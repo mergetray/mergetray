@@ -27,7 +27,7 @@ published.
 `.github/release-notes.txt` is embedded in each release's `release.json` as
 initial/fallback release notes. When `WEBSITE_DISPATCH_TOKEN` is configured,
 both `Build macOS app` and docs merges on `main` (`.github/workflows/notify-website.yml`)
-dispatch a rebuild in `mergetray/website`, which pulls `apps/docs/` and the
+dispatch a rebuild in `mergetray/mergetray-website`, which pulls `apps/docs/` and the
 latest signed GitHub Release from `mergetray/mergetray` to publish
 `mergetray.com/docs/` and `mergetray.com/updates/` together. Neither the
 signing key nor any Apple credentials live in the website repository.

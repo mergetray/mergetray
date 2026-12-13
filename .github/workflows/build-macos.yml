@@ -167,7 +167,7 @@ jobs:
             exit 0
           fi
           version="0.3.${GITHUB_RUN_NUMBER}"
-          gh api repos/mergetray/website/dispatches \
+          gh api repos/mergetray/mergetray-website/dispatches \
             -f event_type=mergetray-release \
             -f "client_payload[version]=${version}" \
             -f "client_payload[commit]=${BUILD_COMMIT}"

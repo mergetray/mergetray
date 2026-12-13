@@ -24,6 +24,6 @@ jobs:
             echo "WEBSITE_DISPATCH_TOKEN is not configured; skipping website rebuild dispatch."
             exit 0
           fi
-          gh api repos/mergetray/website/dispatches \
+          gh api repos/mergetray/mergetray-website/dispatches \
             -f event_type=mergetray-docs \
             -f "client_payload[commit]=${COMMIT_SHA}"
