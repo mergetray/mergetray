@@ -1,0 +1,607 @@
+//! Authorization and dispatch metadata for state-changing actions.
+
+use crate::actions::{Action, Actor, AttentionChange};
+use crate::error::CoreError;
+use crate::ids::{ReviewCommentId, SessionId, StreamId};
+use crate::service::Core;
+use crate::sessions::store as session_store;
+
+#[derive(Clone, Copy)]
+enum AgentScope {
+    No,
+    Config,
+    OwnStream(StreamId),
+    CreateChild(Option<StreamId>),
+    StartChild(StreamId),
+    ReviewStream(StreamId),
+    ReviewComment(ReviewCommentId),
+    ReviewSession(SessionId),
+    WorkflowMemory(SessionId),
+    Preview,
+}
+
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "permissions for different actors are independent"
+)]
+pub(crate) struct Policy {
+    human: bool,
+    agent: AgentScope,
+    automation: bool,
+    sync: bool,
+    external: bool,
+    denial: &'static str,
+    pub(crate) wakes_runner: bool,
+    pub(crate) stream_id: Option<StreamId>,
+}
+
+const HUMAN: Policy = Policy {
+    human: true,
+    agent: AgentScope::No,
+    automation: false,
+    sync: false,
+    external: false,
+    denial: "This actor cannot take this action.",
+    wakes_runner: false,
+    stream_id: None,
+};
+
+const ATTACHED_WORKFLOW_PERSON: Policy = Policy {
+    denial: "Only a person can turn on, attach, continue, or stop a stream's workflow.",
+    ..HUMAN
+};
+
+impl Action {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive declaration covers every action"
+    )]
+    pub(crate) const fn policy(&self) -> Policy {
+        match self {
+            Action::SaveSharedNode { .. } => Policy {
+                denial: "Only a person can change a shared node.",
+                ..HUMAN
+            },
+            Action::CreateAttachedWorkflow => Policy {
+                denial: "Only a person can create a workflow for streams.",
+                ..HUMAN
+            },
+            Action::AttachWorkflow { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                wakes_runner: true,
+                ..ATTACHED_WORKFLOW_PERSON
+            },
+            Action::ContinueStreamRun { .. } => Policy {
+                wakes_runner: true,
+                ..ATTACHED_WORKFLOW_PERSON
+            },
+            Action::AdvanceStreamRun { .. } => Policy {
+                human: false,
+                automation: true,
+                ..HUMAN
+            },
+            Action::CopyWorkflow { .. }
+            | Action::ApproveWorkflow { .. }
+            | Action::SetRepositoryWorkflow { .. }
+            | Action::StopStreamRun { .. } => ATTACHED_WORKFLOW_PERSON,
+            Action::SetSettings { .. }
+            | Action::SetAgentPreference { .. }
+            | Action::DeleteTaskDefinition { .. }
+            | Action::ReviewWorkflowRun { .. }
+            | Action::DeleteWorkflowMemory { .. }
+            | Action::SaveTaskDefinition { .. }
+            | Action::SetTaskMapping { .. }
+            | Action::RegisterRepository { .. }
+            | Action::SetRepositoryCommands { .. }
+            | Action::SetRepositoryAgentConfigTrust { .. }
+            | Action::SetRepositoryExcludedFiles { .. }
+            | Action::SendFollowUp { .. }
+            | Action::RetrySession { .. }
+            | Action::SuggestSessionFollowUp { .. }
+            | Action::CancelRefillResume { .. }
+            | Action::SteerSession { .. }
+            | Action::QueueSessionMessage { .. }
+            | Action::CancelQueuedMessage { .. }
+            | Action::ResolveApproval { .. }
+            | Action::AnswerSessionQuestion { .. }
+            | Action::RemoveWorktree { .. }
+            | Action::PruneWorktrees { .. }
+            | Action::CloseTerminal { .. }
+            | Action::CleanUpWorktrees { .. }
+            | Action::RetireEnvironment { force: true, .. }
+            | Action::MarkSessionReviewed { .. }
+            | Action::ReReviewPullRequest { .. } => HUMAN,
+            Action::CheckForUpdates | Action::UpdateAndRestart { .. } => Policy {
+                denial: "Only a person can update the app.",
+                ..HUMAN
+            },
+            Action::CommentOnPullRequest { stream_id, .. }
+            | Action::PullLatest { stream_id, .. }
+            | Action::RecreateEnvironment { stream_id, .. }
+            | Action::RequestReview { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                automation: true,
+                ..HUMAN
+            },
+            Action::EditPullRequest { stream_id, .. }
+            | Action::MarkPullRequestReady { stream_id, .. }
+            | Action::ClosePullRequest { stream_id, .. }
+            | Action::ReopenPullRequest { stream_id, .. }
+            | Action::PushPullRequest { stream_id, .. }
+            | Action::UpdatePullRequest { stream_id, .. }
+            | Action::MoveStream { stream_id, .. }
+            | Action::SetInvolvement { stream_id, .. }
+            | Action::SetNote { stream_id, .. }
+            | Action::SetWorkType { stream_id, .. }
+            | Action::CommitChanges { stream_id, .. }
+            | Action::StageFiles { stream_id, .. }
+            | Action::UnstageFiles { stream_id, .. }
+            | Action::EditContext { stream_id, .. }
+            | Action::AcceptContextEdits { stream_id, .. }
+            | Action::UndoContextEdits { stream_id, .. }
+            | Action::RestoreContextVersion { stream_id, .. }
+            | Action::CheckContextCommentTasks { stream_id, .. }
+            | Action::DeleteContextComment { stream_id, .. }
+            | Action::DiscardStream { stream_id, .. }
+            | Action::SetCommentState { stream_id, .. }
+            | Action::EnsureEnvironment { stream_id, .. }
+            | Action::UseLocalCheckout { stream_id, .. }
+            | Action::ReleaseEnvironment { stream_id, .. }
+            | Action::RunRepositoryCommand { stream_id, .. }
+            | Action::OpenTerminal { stream_id, .. }
+            | Action::SetUpPreview { stream_id, .. }
+            | Action::StartAgentTask { stream_id, .. }
+            | Action::StartIssueWork { stream_id, .. }
+            | Action::RespondToIssueComment { stream_id, .. }
+            | Action::SetSourcesRead { stream_id, .. }
+            | Action::LinkPullRequest { stream_id, .. }
+            | Action::CreatePullRequest { stream_id, .. }
+            | Action::MergePullRequest { stream_id, .. }
+            | Action::DismissReviewThreads { stream_id, .. }
+            | Action::ResolveReviewThreads { stream_id, .. }
+            | Action::AddressPullRequestComments { stream_id, .. }
+            | Action::StartLocalReview { stream_id, .. }
+            | Action::StartPlanning { stream_id, .. }
+            | Action::StartSession { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                ..HUMAN
+            },
+            Action::RunWorkflowNow { .. }
+            | Action::RetryWorkflowRun { .. }
+            | Action::CancelWorkflowRun { .. }
+            | Action::InterruptSession { .. }
+            | Action::EndSession { .. } => Policy {
+                wakes_runner: true,
+                ..HUMAN
+            },
+            Action::StartWorkflowInStream { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                wakes_runner: true,
+                denial: "Only a person can start a stream workflow.",
+                ..HUMAN
+            },
+            Action::AdmitWorkflowRun { .. }
+            | Action::ExpireWorkflow { .. }
+            | Action::ExpireWorkflowRun { .. }
+            | Action::AdvanceWorkflowRun { .. }
+            | Action::ResumeAfterRefill { .. }
+            | Action::SendQueuedMessage { .. } => Policy {
+                automation: true,
+                denial: "Only the automation runner can take this action.",
+                human: false,
+                ..HUMAN
+            },
+            Action::AnswerWorkflowReview { .. } => Policy {
+                wakes_runner: true,
+                denial: "Only a person can answer a workflow review.",
+                ..HUMAN
+            },
+            Action::SaveWorkflowMemory { session_id, .. } => Policy {
+                agent: AgentScope::WorkflowMemory(*session_id),
+                automation: true,
+                human: false,
+                ..HUMAN
+            },
+            Action::SetParent { parent_id, .. } => Policy {
+                stream_id: *parent_id,
+                sync: true,
+                ..HUMAN
+            },
+            Action::CreateStream { parent_id, .. } => Policy {
+                stream_id: *parent_id,
+                agent: AgentScope::CreateChild(*parent_id),
+                ..HUMAN
+            },
+            Action::EditStream { stream_id, .. }
+            | Action::AddContextImage { stream_id, .. }
+            | Action::AddContextComment { stream_id, .. }
+            | Action::EditContextComment { stream_id, .. }
+            | Action::ReactToContextComment { stream_id, .. }
+            | Action::ResolveContextThread { stream_id, .. }
+            | Action::LinkSource { stream_id, .. }
+            | Action::UnlinkSource { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::OwnStream(*stream_id),
+                ..HUMAN
+            },
+            Action::NameStream { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                sync: true,
+                human: false,
+                ..HUMAN
+            },
+            Action::SetStreamWorkflow { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can change a stream's workflow.",
+                ..HUMAN
+            },
+            Action::SetAttention { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::OwnStream(*stream_id),
+                automation: true,
+                sync: true,
+                ..HUMAN
+            },
+            Action::AddReviewFinding { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::ReviewStream(*stream_id),
+                human: false,
+                denial: "Only a reviewing agent can post findings.",
+                ..HUMAN
+            },
+            Action::AddReviewComment { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::ReviewStream(*stream_id),
+                denial: "Review changes require a person or an agent working in this stream.",
+                ..HUMAN
+            },
+            Action::ReportReviewCoverage { session_id, .. } => Policy {
+                agent: AgentScope::ReviewSession(*session_id),
+                human: false,
+                denial: "Only the reviewing session can report its coverage.",
+                ..HUMAN
+            },
+            Action::ReplyToReviewComment { comment_id, .. }
+            | Action::EditReviewComment { comment_id, .. }
+            | Action::DeleteReviewComment { comment_id, .. }
+            | Action::SetReviewCommentStatus { comment_id, .. } => Policy {
+                agent: AgentScope::ReviewComment(*comment_id),
+                denial: "Review changes require a person or an agent working in this stream.",
+                ..HUMAN
+            },
+            Action::UpdateReviewComment { comment_id, .. } => Policy {
+                agent: AgentScope::ReviewComment(*comment_id),
+                human: false,
+                denial: "Only an agent session can update a review comment here.",
+                ..HUMAN
+            },
+            Action::ClearReviewComments { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can clear review comments.",
+                ..HUMAN
+            },
+            Action::AgentEditContext { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::OwnStream(*stream_id),
+                human: false,
+                ..HUMAN
+            },
+            Action::RefreshSource { stream_id, .. }
+            | Action::AttachPullRequest { stream_id, .. }
+            | Action::PostAgentReview { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                sync: true,
+                ..HUMAN
+            },
+            Action::RetireEnvironment {
+                stream_id,
+                force: false,
+            } => Policy {
+                stream_id: Some(*stream_id),
+                automation: true,
+                sync: true,
+                ..HUMAN
+            },
+            Action::StopPreview { stream_id, .. } | Action::SavePreviewSetup { stream_id, .. } => {
+                Policy {
+                    stream_id: Some(*stream_id),
+                    agent: AgentScope::Preview,
+                    ..HUMAN
+                }
+            }
+            Action::OpenSetupTerminal { .. } | Action::CloseSetupTerminal { .. } => Policy {
+                denial: "Only a person can set up a coding agent.",
+                ..HUMAN
+            },
+            Action::StartStreamWork { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::StartChild(*stream_id),
+                ..HUMAN
+            },
+            Action::TrackPullRequest { .. } => Policy {
+                sync: true,
+                human: false,
+                ..HUMAN
+            },
+            Action::RefreshPullRequest { .. } => Policy {
+                automation: true,
+                sync: true,
+                ..HUMAN
+            },
+            Action::CreateTrigger { .. }
+            | Action::EditTrigger { .. }
+            | Action::DeleteTrigger { .. }
+            | Action::SaveTriggerSource { .. }
+            | Action::EnableTriggerSource { .. }
+            | Action::PauseTriggerSource { .. }
+            | Action::DeleteTriggerSource { .. }
+            | Action::CreateWorkflow { .. }
+            | Action::PauseWorkflow { .. }
+            | Action::ArchiveWorkflow { .. } => Policy {
+                agent: AgentScope::Config,
+                ..HUMAN
+            },
+            Action::ReceiveExternalEvent { .. } => Policy {
+                external: true,
+                wakes_runner: true,
+                denial: "Only a trigger's source can record an external event.",
+                human: false,
+                ..HUMAN
+            },
+            Action::EditWorkflow { .. } | Action::EnableWorkflow { .. } => Policy {
+                agent: AgentScope::Config,
+                wakes_runner: true,
+                ..HUMAN
+            },
+        }
+    }
+}
+
+impl Core {
+    pub(crate) fn allows(
+        &self,
+        actor: Actor,
+        action: &Action,
+        policy: Policy,
+    ) -> Result<(), CoreError> {
+        let allowed = match actor {
+            Actor::Human => policy.human,
+            Actor::Automation => policy.automation,
+            Actor::Sync => policy.sync,
+            Actor::Hook => false,
+            Actor::External { .. } | Actor::Source { .. } => {
+                return self.allows_delivery(actor, action, policy);
+            }
+            Actor::Agent { session_id } => self.allows_agent(session_id, action, policy.agent)?,
+        };
+        allowed
+            .then_some(())
+            .ok_or_else(|| CoreError::invalid(policy.denial))
+    }
+
+    fn allows_delivery(
+        &self,
+        actor: Actor,
+        action: &Action,
+        policy: Policy,
+    ) -> Result<(), CoreError> {
+        if policy.external
+            && let Action::ReceiveExternalEvent {
+                trigger_id,
+                source_id,
+                external_id,
+                ..
+            } = action
+        {
+            match actor {
+                Actor::External {
+                    trigger_id: target,
+                    source_id: through,
+                } if target == *trigger_id && through == *source_id && external_id.is_none() => {
+                    return Ok(());
+                }
+                Actor::Source {
+                    trigger_id: target,
+                    source_id: through,
+                } if target == *trigger_id && through == *source_id && external_id.is_some() => {
+                    return self.source_may_poll(through, target);
+                }
+                Actor::Human
+                | Actor::Hook
+                | Actor::Sync
+                | Actor::Automation
+                | Actor::Agent { .. }
+                | Actor::External { .. }
+                | Actor::Source { .. } => {}
+            }
+        }
+        Err(CoreError::invalid(
+            if matches!(actor, Actor::Source { .. }) {
+                "A source can only deliver an item to its own trigger."
+            } else {
+                "A delivery can only record its own source's event."
+            },
+        ))
+    }
+
+    fn allows_agent(
+        &self,
+        session_id: SessionId,
+        action: &Action,
+        scope: AgentScope,
+    ) -> Result<bool, CoreError> {
+        let session = session_store::require_session(&*self.lock()?, session_id)?;
+        check_agent_execution_policy(&session.execution_policy, action)?;
+        if session.ended_at.is_some()
+            && !matches!(scope, AgentScope::No | AgentScope::WorkflowMemory(_))
+        {
+            return Err(CoreError::invalid("This session has ended."));
+        }
+        Ok(match scope {
+            AgentScope::No => false,
+            AgentScope::Config => {
+                if !crate::settings::allow_cross_stream_and_automation_mcp(&*self.lock()?)? {
+                    return Err(CoreError::invalid(
+                        "Workflow and trigger MCP access is off. Turn it on in Settings → Agents.",
+                    ));
+                }
+                true
+            }
+            AgentScope::OwnStream(stream_id) => {
+                if stream_id != session.stream_id {
+                    false
+                } else if let Action::SetAttention { change, .. } = action {
+                    *change == AttentionChange::Done
+                } else if let Action::EditStream { title, intent, .. } = action {
+                    title.is_some() && intent.is_none()
+                } else {
+                    true
+                }
+            }
+            AgentScope::CreateChild(parent_id) => {
+                let parent_id = parent_id
+                    .ok_or_else(|| CoreError::invalid("An agent must create a child stream."))?;
+                let _parent = self.control_parent(session.stream_id, parent_id)?;
+                true
+            }
+            AgentScope::StartChild(stream_id) => {
+                if stream_id == session.stream_id {
+                    return Err(CoreError::invalid(
+                        "An agent must start work in a child stream.",
+                    ));
+                }
+                let _child = self.control_parent(session.stream_id, stream_id)?;
+                !matches!(
+                    action,
+                    Action::StartStreamWork {
+                        approval_level: Some(level),
+                        ..
+                    } if level.is_full_access()
+                )
+            }
+            AgentScope::ReviewStream(stream_id) => stream_id == session.stream_id,
+            AgentScope::ReviewComment(comment_id) => {
+                let conn = self.lock()?;
+                let target = crate::review_comments::comment_stream(&conn, comment_id)?;
+                if target != session.stream_id {
+                    return Ok(false);
+                }
+                if matches!(action, Action::SetReviewCommentStatus { status, .. }
+                    if *status != crate::review_comments::CommentStatus::Open)
+                {
+                    return Err(CoreError::invalid(
+                        "Use update_review_comment with an explanatory reply.",
+                    ));
+                }
+                true
+            }
+            AgentScope::ReviewSession(target) | AgentScope::WorkflowMemory(target) => {
+                target == session_id
+            }
+            AgentScope::Preview => {
+                if matches!(
+                    action,
+                    Action::StopPreview {
+                        teardown_command: Some(_),
+                        ..
+                    }
+                ) {
+                    return Err(CoreError::invalid(
+                        "Only a person can change a preview's teardown command.",
+                    ));
+                }
+                if let Action::SavePreviewSetup { stream_id, .. } = action {
+                    *stream_id == session.stream_id && self.is_preview_setup(session.id)?
+                } else if let Action::StopPreview { stream_id, .. } = action {
+                    *stream_id == session.stream_id
+                } else {
+                    false
+                }
+            }
+        })
+    }
+}
+
+fn check_agent_execution_policy(
+    execution_policy: &crate::sessions::ExecutionPolicy,
+    action: &Action,
+) -> Result<(), CoreError> {
+    match execution_policy {
+        crate::sessions::ExecutionPolicy::WorktreeOnly
+            if !matches!(
+                action,
+                Action::AddReviewComment { .. }
+                    | Action::AddReviewFinding { .. }
+                    | Action::ReplyToReviewComment { .. }
+                    | Action::EditReviewComment { .. }
+                    | Action::UpdateReviewComment { .. }
+                    | Action::SetReviewCommentStatus { .. }
+                    | Action::ReportReviewCoverage { .. }
+                    | Action::AgentEditContext { .. }
+                    | Action::AddContextImage { .. }
+                    | Action::AddContextComment { .. }
+                    | Action::EditContextComment { .. }
+            ) =>
+        {
+            return Err(CoreError::invalid(
+                "An automatic step can only change its worktree, reviews, and context.",
+            ));
+        }
+        crate::sessions::ExecutionPolicy::Observation { .. } => {
+            return Err(CoreError::invalid(
+                "Observation sessions cannot change MergeTray state.",
+            ));
+        }
+        crate::sessions::ExecutionPolicy::Ordinary
+        | crate::sessions::ExecutionPolicy::WorktreeOnly => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn require_workflow_edit_access(
+    conn: &rusqlite::Connection,
+    actor: Actor,
+    current: &crate::workflows::WorkflowDefinition,
+    definition: &crate::workflows::WorkflowDefinition,
+) -> Result<(), CoreError> {
+    if actor != Actor::Human
+        && (current.uses_full_access(conn)? || definition.uses_full_access(conn)?)
+    {
+        return Err(CoreError::invalid(
+            "Only a person can edit a workflow with Full access.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_workflow_enable_access(
+    conn: &rusqlite::Connection,
+    actor: Actor,
+    workflow: &crate::workflows::Workflow,
+) -> Result<(), CoreError> {
+    if workflow.state == crate::workflows::WorkflowState::Enabled {
+        return Ok(());
+    }
+    if actor != Actor::Human && workflow.definition.uses_full_access(conn)? {
+        return Err(CoreError::invalid(
+            "Only a person can enable a workflow with Full access.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_workflow_kind_change(actor: Actor) -> Result<(), CoreError> {
+    if matches!(actor, Actor::Agent { .. }) {
+        return Err(CoreError::invalid(
+            "An agent can't change between a stream workflow and a routine.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn agent_session(actor: Actor) -> Result<SessionId, CoreError> {
+    actor
+        .session_id()
+        .ok_or_else(|| CoreError::invalid("This action requires an agent session."))
+}

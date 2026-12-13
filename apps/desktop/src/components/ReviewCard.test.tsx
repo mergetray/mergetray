@@ -1,0 +1,80 @@
+import { expect, it } from "vitest";
+import type { CodeComment } from "../bindings/CodeComment";
+import type { CodeReview } from "../bindings/CodeReview";
+import { commentRounds } from "./ReviewCard";
+
+const review: CodeReview = {
+  id: "review",
+  sessionId: "reviewer",
+  turnId: "first",
+  kind: "review",
+  status: "completed",
+  commentIds: [],
+  previousReviewId: null,
+  verifiedCommentIds: [],
+  snapshot: "tree",
+  head: "head",
+  reviewedFiles: ["src/a.ts"],
+  findingCount: 2,
+  detail: null,
+  createdAt: 1,
+  finishedAt: 2,
+  commentsClearedAt: null,
+};
+const finding: CodeComment = {
+  id: "finding",
+  reviewId: "review",
+  author: { type: "agent", sessionId: "reviewer" },
+  path: "src/streams/queue.ts",
+  side: "new",
+  line: 19,
+  lineText: "line",
+  anchor: 20,
+  body: "flush() can wedge the queue",
+  severity: "blocking",
+  status: "open",
+  resolvedBy: null,
+  fixingBy: null,
+  edited: false,
+  createdAt: 1,
+  replies: [],
+};
+const nit: CodeComment = { ...finding, id: "nit", severity: "nit", body: "Rename the metric" };
+
+it("groups the stream's comments by review round, newest round first", () => {
+  const first = { ...review, id: "first", createdAt: 10 };
+  const clean = { ...review, id: "clean", previousReviewId: "first", createdAt: 20 };
+  const third = { ...review, id: "third", previousReviewId: "clean", createdAt: 30 };
+  const address = { ...review, id: "fix", kind: "address" as const, createdAt: 25 };
+  const old = { ...finding, id: "old", reviewId: "first", status: "resolved" as const };
+  const oldNit = { ...nit, id: "old-nit", reviewId: "first" };
+  const fresh = { ...finding, id: "fresh", reviewId: "third", severity: "nit" as const };
+  const mine = {
+    ...finding,
+    id: "mine",
+    reviewId: null,
+    severity: null,
+    author: { type: "person" as const },
+    createdAt: 15,
+  };
+  const rounds = commentRounds({
+    reviews: [first, clean, address, third],
+    files: [{ comments: [old, fresh, mine] }],
+    unlistedComments: [oldNit],
+  });
+  expect(rounds.map((round) => [round.key, round.title, round.at])).toEqual([
+    ["third", "Review 3", 30],
+    ["other", "Your comments", 15],
+    ["first", "Review 1", 10],
+  ]);
+  // Open comments lead within a round.
+  expect(rounds[2]?.comments.map((c) => c.id)).toEqual(["old-nit", "old"]);
+  expect(rounds.map((round) => round.open)).toEqual([1, 1, 1]);
+  // Agent comments outside any round are grouped apart from the people's.
+  const stray = { ...finding, id: "stray", reviewId: "gone" };
+  expect(
+    commentRounds({ reviews: [], files: [{ comments: [stray, mine] }], unlistedComments: [] }).map(
+      (round) => round.title,
+    ),
+  ).toEqual(["Other comments"]);
+});

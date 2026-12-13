@@ -1,0 +1,28 @@
+---
+title: Open, review, and merge pull requests
+description: Publish a branch, review the changes on GitHub, and merge the reviewed commit.
+sidebar:
+  order: 6
+---
+
+Open the stream’s **Pull Request** tab and choose **Create PR**. MergeTray drafts a title and description using the repository’s pull request template when one is present, or a standard summary otherwise. Read the proposed title and description and edit them for the reviewer. Choose **Write it myself** if you want to start writing while the agent is drafting.
+
+## Choose what to publish
+
+A pull request needs a commit. When files have uncommitted edits, **Commit the … uncommitted files first** is checked each time the dialog opens. Clear it to publish only the commits already on your branch. To include some edits, cancel and [commit the files you want](/docs/code/inspect-changes-and-commit/). Reopen **Create PR** and clear the checkbox before creating the pull request so the remaining files stay local.
+
+Select **Open as a draft** if you want to share the branch before it’s ready for review. **Create PR** or **Create draft PR** pushes the branch and opens the pull request on GitHub. When a draft is ready for reviewers, choose **Ready for review**.
+
+## Review the current changes
+
+Read the conversation in **Pull Request**. Check the head and base branches and inspect the diff in **Code**. For someone else’s pull request, choose **Check out** if prompted. To inspect findings in the diff, follow the [local agent review guide](/docs/agents/agent-reviews-and-findings/). To leave a message on GitHub, write in **Add a comment** and choose **Comment**.
+
+Read the review and check results before merging. Open **Details** beside a failed check to see its output. After fixing a problem, commit the changes and choose **Push to #…** to update the pull request. Choose **Refresh** to fetch the latest GitHub status.
+
+## Merge
+
+Use the merge button for the method you want. Its menu lists other methods the repository allows. **Squash and merge** combines the pull request’s commits into one commit on the base branch. A **when ready** option asks GitHub to merge once its requirements pass. If auto-merge is unavailable, wait for checks and refresh. When the base branch has a merge queue enabled, the button reads **Merge when ready** without a method menu because GitHub’s merge queue controls how it merges.
+
+When GitHub adds your pull request to its merge queue, MergeTray shows it as waiting while GitHub handles the merge. Review feedback and failed checks still show up under **Needs you**. If GitHub removes it from the merge queue, the stream returns to **Needs you** and says why until you push a new commit or re-queue it.
+
+Merging uses the head commit on GitHub. If MergeTray warns about local edits or unpushed commits, update the pull request first to include them. If the head changed since your review, refresh and inspect the new changes before trying again.

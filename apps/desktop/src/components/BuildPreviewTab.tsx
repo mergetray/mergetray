@@ -1,0 +1,869 @@
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+
+import { apiErrorOf, backend } from "../api";
+import type { PreviewBounds, PreviewView } from "../api/backend";
+import { windowLabelOf } from "../lib/panelWindows";
+import { readStored, writeStored } from "../lib/storage";
+import { useDispatch, useStreamPreview } from "../api/queries";
+import type { SessionId } from "../bindings/SessionId";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import type { TerminalId } from "../bindings/TerminalId";
+import { Button } from "./Button";
+import { ErrorNotice } from "./ErrorNotice";
+import { IconButton } from "./IconButton";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChatIcon,
+  MonitorIcon,
+  PhoneIcon,
+  PlayIcon,
+  RefreshIcon,
+  StopIcon,
+  TabletIcon,
+  TerminalIcon,
+} from "./Icons";
+import { SegmentedControl } from "./SegmentedControl";
+import { Spinner } from "./Spinner";
+import { TextInput } from "./TextInput";
+import { ExplodedModule } from "./ExplodedModule";
+
+interface BuildPreviewTabProps {
+  detail: StreamDetail;
+  /**
+   * Where the browser controls go: the stream's tab row, or null while it
+   * isn't drawn yet. Without one they sit at the top of the tab.
+   */
+  toolbar?: HTMLElement | null | undefined;
+  onShowOutput: (terminalId: TerminalId) => void;
+  onOpenSession: (sessionId: SessionId) => void;
+}
+
+/** Browser navigation and this stream's optional start/teardown commands. */
+export function BuildPreviewTab({
+  detail,
+  toolbar,
+  onShowOutput,
+  onOpenSession,
+}: BuildPreviewTabProps) {
+  const streamId = detail.summary.stream.id;
+  const repository = detail.repository?.repository;
+  const configuredUrl = repository?.previewUrl ?? "";
+  const preview = useStreamPreview(streamId);
+  const dispatch = useDispatch();
+  const state = preview.data;
+  const owned =
+    state?.state === "starting" ||
+    state?.state === "running" ||
+    state?.state === "cleanup_required";
+  const terminalId = state && "terminalId" in state ? state.terminalId : null;
+  const detectedUrl = state?.state === "running" ? state.url : "";
+  const error = dispatch.isError ? <ErrorNotice error={apiErrorOf(dispatch.error)} /> : null;
+  const command = repository?.previewCommand ?? "";
+  const phase = state?.state;
+  const run = dispatch.mutate;
+  const canStart =
+    repository !== undefined &&
+    phase !== "setting_up" &&
+    phase !== "cleanup_required" &&
+    !owned &&
+    !dispatch.isPending &&
+    !preview.isPending;
+  // Re-renders when a Start waits on setup, so the empty state says it will start.
+  const [, setWaiting] = useState(0);
+  /** Starts the preview, first having an agent work out how when it hasn't yet. */
+  const start = () => {
+    if (command) {
+      run({ type: "run_repository_command", streamId, command: "preview", rows: 24, cols: 100 });
+      return;
+    }
+    startAfterSetup.add(streamId);
+    setWaiting((count) => count + 1);
+    run(
+      { type: "set_up_preview", streamId },
+      {
+        onError: () => {
+          startAfterSetup.delete(streamId);
+        },
+      },
+    );
+  };
+  // Once setup saves a command, start the preview it was asked for.
+  useEffect(() => {
+    if (!startAfterSetup.has(streamId)) return;
+    if (phase === "unavailable") {
+      startAfterSetup.delete(streamId);
+      return;
+    }
+    if (phase !== "stopped" || !command) return;
+    startAfterSetup.delete(streamId);
+    run({ type: "run_repository_command", streamId, command: "preview", rows: 24, cols: 100 });
+  }, [streamId, phase, command, run]);
+  const willStart = startAfterSetup.has(streamId);
+  const startTitle = command
+    ? `Start: ${command}`
+    : "Start: an agent works out how to run this repository, then it starts";
+  const output = terminalId !== null && (
+    <IconButton
+      variant="outline"
+      size="standard"
+      label="Show output"
+      onClick={() => {
+        onShowOutput(terminalId);
+      }}
+    >
+      <TerminalIcon />
+    </IconButton>
+  );
+  const startButton = (
+    <IconButton
+      variant="outline"
+      size="standard"
+      label="Start"
+      title={startTitle}
+      loading={phase === "setting_up" || (dispatch.isPending && !owned)}
+      disabled={!canStart}
+      onClick={start}
+    >
+      <PlayIcon />
+    </IconButton>
+  );
+  const emptyHasStart =
+    repository !== undefined &&
+    (phase === "not_configured" ||
+      phase === "stopped" ||
+      phase === "unavailable" ||
+      phase === "setting_up");
+  const controls = (hasPage: boolean) => (
+    <>
+      {/* One button that starts the preview or tears it down. While cleanup is
+          needed, the cleanup form below takes over. While the empty state
+          already shows "Start the preview", don't duplicate the play icon here. */}
+      {phase === "cleanup_required" ? null : owned ? (
+        <IconButton
+          variant="outline"
+          size="standard"
+          label="Teardown"
+          title={
+            repository?.previewTeardownCommand
+              ? `Teardown: ${repository.previewTeardownCommand}`
+              : "Teardown: stop the preview process"
+          }
+          loading={dispatch.isPending && dispatch.variables.type === "stop_preview"}
+          disabled={dispatch.isPending}
+          onClick={() => {
+            run({ type: "stop_preview", streamId, teardownCommand: null });
+          }}
+        >
+          <StopIcon />
+        </IconButton>
+      ) : hasPage || !emptyHasStart ? (
+        startButton
+      ) : null}
+      {phase !== "cleanup_required" && output}
+    </>
+  );
+  const showSession = state?.state === "setting_up" && state.streamId === streamId && (
+    <Button
+      variant="ghost"
+      size="compact"
+      iconLeft={<ChatIcon />}
+      onClick={() => {
+        onOpenSession(state.sessionId);
+      }}
+    >
+      Show session
+    </Button>
+  );
+  const showOutput = terminalId !== null && (
+    <Button
+      variant="ghost"
+      size="compact"
+      iconLeft={<TerminalIcon />}
+      onClick={() => {
+        onShowOutput(terminalId);
+      }}
+    >
+      Show output
+    </Button>
+  );
+  const bigStart = (busy: boolean, label: string) => (
+    <button
+      type="button"
+      className="preview-start"
+      aria-label={label}
+      title={busy ? undefined : startTitle}
+      disabled={busy || !canStart}
+      onClick={start}
+    >
+      {busy ? <Spinner label={label} /> : <PlayIcon />}
+    </button>
+  );
+  let empty: ReactNode = null;
+  switch (state?.state) {
+    case undefined:
+      empty = <PreviewEmpty action={<Spinner label="Loading the preview" />} />;
+      break;
+    case "not_configured":
+    case "stopped":
+    case "unavailable":
+      if (!repository) {
+        empty = (
+          <PreviewEmptyArt title="Nothing to run here">
+            This stream has no repository. Enter an address above to open a page.
+          </PreviewEmptyArt>
+        );
+        break;
+      }
+      empty = (
+        <PreviewEmptyArt
+          title={phase === "unavailable" ? "No web preview yet" : "No preview yet"}
+          action={
+            <Button
+              variant="outline"
+              size="large"
+              loading={dispatch.isPending}
+              disabled={dispatch.isPending || !canStart}
+              title={startTitle}
+              iconLeft={<PlayIcon />}
+              onClick={start}
+            >
+              Start the preview
+            </Button>
+          }
+        >
+          {phase === "unavailable" && state.reason}
+        </PreviewEmptyArt>
+      );
+      break;
+    case "setting_up":
+      empty = (
+        <PreviewEmpty
+          action={bigStart(true, "Working out how to run it")}
+          title="Working out how to run it"
+          hint={showSession}
+        >
+          An agent is finding this repository's dev server command.{" "}
+          {willStart ? "The preview starts as soon as it's done." : "Start it when it's done."}
+        </PreviewEmpty>
+      );
+      break;
+    case "starting":
+      empty = (
+        <PreviewEmpty
+          action={bigStart(true, "Starting the preview")}
+          title="Starting the preview"
+          hint={showOutput}
+        >
+          Waiting for the dev server to print its address.
+        </PreviewEmpty>
+      );
+      break;
+    case "running":
+      empty = <PreviewEmpty title="The preview is running" />;
+      break;
+    case "cleanup_required":
+      break;
+  }
+  // Shown above a page; without one, the empty state says the same.
+  let status: ReactNode = null;
+  switch (state?.state) {
+    case "starting":
+      status = <p className="text-sm text-[var(--text-muted)]">Starting the preview…</p>;
+      break;
+    case "setting_up":
+      status = (
+        <p className="text-sm text-[var(--text-muted)]">Working out how to run this repository…</p>
+      );
+      break;
+    case "unavailable":
+      status = <p className="text-sm text-[var(--text-muted)]">{state.reason}</p>;
+      break;
+    case undefined:
+    case "not_configured":
+    case "stopped":
+    case "running":
+    case "cleanup_required":
+      break;
+  }
+  const notice = (
+    <>
+      {state?.state === "cleanup_required" && (
+        <PreviewCleanup
+          command={state.teardownCommand}
+          detail={state.detail}
+          output={output}
+          error={error}
+          pending={dispatch.isPending}
+          onStop={(teardown) => {
+            run({ type: "stop_preview", streamId, teardownCommand: teardown });
+          }}
+        />
+      )}
+      {phase !== "cleanup_required" && error}
+      {preview.isError && <ErrorNotice error={apiErrorOf(preview.error)} />}
+    </>
+  );
+  return (
+    <PreviewBrowser
+      streamId={streamId}
+      toolbar={toolbar}
+      stopped={owned ? false : phase === "stopped" ? true : undefined}
+      url={configuredUrl === "" ? detectedUrl : configuredUrl}
+      detectedUrl={detectedUrl}
+      controls={controls}
+      status={status}
+      notice={notice}
+      empty={empty}
+    />
+  );
+}
+
+/** Streams whose Start asked setup to find the commands, so it starts once they're saved. */
+const startAfterSetup = new Set<string>();
+
+/** Nothing open and nothing started: the module fills the tab, with the action under it. The title is for screen readers only. */
+function PreviewEmptyArt({
+  title,
+  action,
+  children,
+}: {
+  title: string;
+  action?: ReactNode;
+  /** A line under the action, for a real reason only. */
+  children?: ReactNode;
+}) {
+  return (
+    <div className="preview-empty preview-empty-art">
+      <strong className="sr-only">{title}</strong>
+      <ExplodedModule variant="build" fill>
+        {action}
+        {children && <p>{children}</p>}
+      </ExplodedModule>
+    </div>
+  );
+}
+
+/** The tab's centered call to action while no page is open. */
+function PreviewEmpty({
+  action,
+  title,
+  hint,
+  children,
+}: {
+  action?: ReactNode;
+  title?: string;
+  hint?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="preview-empty">
+      {action}
+      {title && <strong>{title}</strong>}
+      {children && <p>{children}</p>}
+      {hint && <div className="preview-empty-hint">{hint}</div>}
+    </div>
+  );
+}
+
+function PreviewCleanup({
+  command,
+  detail,
+  output,
+  error,
+  pending,
+  onStop,
+}: {
+  command: string;
+  detail: string;
+  output: ReactNode;
+  error: ReactNode;
+  pending: boolean;
+  onStop: (command: string) => void;
+}) {
+  const [teardown, setTeardown] = useState(command);
+  return (
+    <div className="flex flex-col gap-2 p-3">
+      <strong>Preview resources</strong>
+      <p>{detail}</p>
+      <form
+        className="flex w-full max-w-xl flex-col gap-2 pt-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onStop(teardown);
+        }}
+      >
+        <TextInput
+          label="Preview teardown command"
+          value={teardown}
+          onChange={setTeardown}
+          mono
+          noAutoCorrect
+        />
+        <p>Correct this stream's teardown command if needed, then retry.</p>
+        <div className="flex justify-center gap-2">
+          <Button
+            type="submit"
+            title={teardown || "Stop the preview process"}
+            variant="outline"
+            size="standard"
+            iconLeft={<StopIcon />}
+            loading={pending}
+            disabled={pending}
+          >
+            Teardown
+          </Button>
+          {output}
+        </div>
+        {error}
+      </form>
+    </div>
+  );
+}
+
+interface PreviewBrowserProps {
+  streamId: string;
+  toolbar: HTMLElement | null | undefined;
+  stopped: boolean | undefined;
+  url: string;
+  detectedUrl: string;
+  controls: (hasPage: boolean) => ReactNode;
+  /** Shown above a page while one is open. */
+  status: ReactNode;
+  /** Shown above the page or the empty state. */
+  notice: ReactNode;
+  /** Shown while no page is open. */
+  empty: ReactNode;
+}
+
+/** Viewport sizes the page can be shown at; desktop fills the tab. */
+const devices = {
+  desktop: null,
+  tablet: { width: 768, height: 1024 },
+  mobile: { width: 390, height: 844 },
+} as const;
+type Device = keyof typeof devices;
+const deviceOptions = [
+  { value: "desktop", label: "Desktop", icon: <MonitorIcon /> },
+  { value: "tablet", label: "Tablet", icon: <TabletIcon /> },
+  { value: "mobile", label: "Mobile", icon: <PhoneIcon /> },
+] satisfies { value: Device; label: string; icon: ReactNode }[];
+
+/** A browser whose address is independent of the environment lifecycle. */
+function PreviewBrowser({
+  streamId,
+  toolbar,
+  stopped,
+  url,
+  detectedUrl,
+  controls,
+  status,
+  notice,
+  empty,
+}: PreviewBrowserProps) {
+  const storageKey = `mergetray.preview-url.${streamId}`;
+  // An address the person chose for this stream. Teardown forgets it by
+  // saving "", which counts as none, so the running preview's own address opens.
+  const [remembered] = useState(() => {
+    const saved = readStored(storageKey);
+    return saved === "" ? null : saved;
+  });
+  const [manual, setManual] = useState(Boolean(remembered));
+  const initial = remembered ?? url;
+  const [source, setSource] = useState(url);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [address, setAddress] = useState(initial);
+  const [current, setCurrent] = useState(initial);
+  const [page, setPage] = useState({ src: initial, load: 0 });
+  const [refused, setRefused] = useState(false);
+  const [device, setDevice] = useState<Device>("desktop");
+  const size = devices[device];
+  const frameStyle = size === null ? undefined : { width: size.width, maxHeight: size.height };
+  const [wasStopped, setWasStopped] = useState(stopped);
+  if (stopped !== wasStopped) {
+    setWasStopped(stopped);
+    if (stopped && wasStopped === false) {
+      setManual(false);
+      setSource("");
+      setPage({ src: "", load: page.load + 1 });
+      setCurrent("");
+      setAddress("");
+      writeStored(storageKey, "");
+    }
+  }
+  if (!stopped && url && url !== source) {
+    setSource(url);
+    if (!manual) {
+      setAddress(url);
+      setCurrent(url);
+      setPage({ src: url, load: page.load + 1 });
+    }
+  }
+  // A running preview's own address opens by itself, once per address, unless
+  // a configured URL takes precedence or the person chose an address for this
+  // stream. Moving to another site afterwards sticks.
+  const [autoOpened, setAutoOpened] = useState("");
+  const detected = parsed(detectedUrl);
+  if (
+    detected &&
+    !manual &&
+    url === detectedUrl &&
+    detectedUrl !== autoOpened &&
+    detected.origin !== parsed(current)?.origin
+  ) {
+    setAutoOpened(detectedUrl);
+    setManual(false);
+    writeStored(storageKey, "");
+    setAddress(detected.href);
+    setCurrent(detected.href);
+    setPage({ src: detected.href, load: page.load + 1 });
+  }
+  const open = (next: URL) => {
+    setManual(true);
+    writeStored(storageKey, next.href);
+    setRefused(false);
+    setAddress(next.href);
+    setCurrent(next.href);
+    setPage({ src: next.href, load: page.load + 1 });
+  };
+  const view = backend.previewView;
+  const command = (action: "read" | "reload" | "back" | "forward") => {
+    if (view) {
+      // The native view reports its own address; there is nothing to read.
+      if (action !== "read") inOrder(() => view.go(action));
+      return;
+    }
+    const origin = parsed(current)?.origin;
+    if (origin)
+      frame.current?.contentWindow?.postMessage(
+        { type: `mergetray-preview-${action}` },
+        origin === "null" ? "*" : origin,
+      );
+  };
+  useEffect(() => {
+    const receive = (event: MessageEvent<unknown>) => {
+      const data = event.data;
+      if (
+        event.source !== frame.current?.contentWindow ||
+        typeof data !== "object" ||
+        data === null ||
+        !("type" in data) ||
+        data.type !== "mergetray-preview-location" ||
+        !("url" in data) ||
+        typeof data.url !== "string"
+      )
+        return;
+      const next = parsed(data.url);
+      if (
+        next?.origin !== event.origin ||
+        (!webAddress(next) && !(backend.kind === "mock" && next.protocol === "data:"))
+      )
+        return;
+      setCurrent(next.href);
+      setAddress(next.href);
+    };
+    window.addEventListener("message", receive);
+    return () => {
+      window.removeEventListener("message", receive);
+    };
+  }, []);
+  const controlsForm = (
+    <form
+      className="design-toolbar"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const next = parsed(address, current || undefined);
+        if (!next || !webAddress(next)) {
+          setRefused(true);
+          return;
+        }
+        setRefused(false);
+        setAddress(next.href);
+        if (next.href === current) {
+          command("reload");
+        } else {
+          open(next);
+        }
+      }}
+    >
+      <IconButton
+        variant="ghost"
+        size="standard"
+        label="Back"
+        onClick={() => {
+          command("back");
+        }}
+      >
+        <ArrowLeftIcon />
+      </IconButton>
+      <IconButton
+        variant="ghost"
+        size="standard"
+        label="Forward"
+        onClick={() => {
+          command("forward");
+        }}
+      >
+        <ArrowRightIcon />
+      </IconButton>
+      <IconButton
+        type="submit"
+        variant="ghost"
+        size="standard"
+        label="Reload"
+        title="Reload, or go to the address"
+      >
+        <RefreshIcon />
+      </IconButton>
+      <TextInput
+        label="Address"
+        placeholder="https://..."
+        size="standard"
+        value={address}
+        onChange={(value) => {
+          setAddress(value);
+          setRefused(false);
+        }}
+        invalid={refused}
+        mono
+        noAutoCorrect
+        className="design-address flex-1"
+      />
+      <SegmentedControl
+        value={device}
+        onChange={setDevice}
+        options={deviceOptions}
+        label="Device"
+        size="standard"
+        iconOnly
+        className="flex-none"
+      />
+      <div className="flex flex-none items-center gap-2 pl-2">
+        {controls(Boolean(page.src))}
+        {/* With a configured or chosen URL, the detected one opens only when asked. */}
+        {detectedUrl &&
+          (manual || url !== detectedUrl) &&
+          parsed(detectedUrl)?.origin !== parsed(current)?.origin && (
+            <Button
+              variant="ghost"
+              size="standard"
+              onClick={() => {
+                const next = parsed(detectedUrl);
+                if (next) open(next);
+              }}
+            >
+              Open detected URL
+            </Button>
+          )}
+      </div>
+    </form>
+  );
+  return (
+    <div className="design-tab">
+      {toolbar === undefined ? controlsForm : toolbar && createPortal(controlsForm, toolbar)}
+      {refused && <p className="design-refused">Enter an http:// or https:// address.</p>}
+      {notice}
+      {page.src && status}
+      <div className="design-stage">
+        {page.src && view ? (
+          <NativePage
+            view={view}
+            src={page.src}
+            load={page.load}
+            style={frameStyle}
+            onLocation={(url) => {
+              const next = parsed(url);
+              if (!next || !webAddress(next)) return;
+              setCurrent(next.href);
+              setAddress(next.href);
+            }}
+          />
+        ) : page.src ? (
+          <iframe
+            ref={frame}
+            key={page.load}
+            className="design-frame"
+            title="Preview"
+            src={page.src}
+            onLoad={() => {
+              command("read");
+            }}
+            sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads"
+            style={frameStyle}
+          />
+        ) : (
+          empty
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Calls to the native view, one at a time and in order, across every tab
+ * that uses it: a stream's page can close only after it opened, and the next
+ * stream's page opens only after that close.
+ */
+let viewCalls = Promise.resolve();
+function inOrder(call: () => Promise<void>, onError?: (error: unknown) => void) {
+  viewCalls = viewCalls.then(call).catch((error: unknown) => {
+    if (onError) onError(error);
+    // Moving, hiding and closing are best effort; the address bar and controls still work.
+    else console.warn("Preview view:", error);
+  });
+}
+
+interface NativePageProps {
+  view: PreviewView;
+  src: string;
+  /** Changes to open `src` again, reloading it. */
+  load: number;
+  style: CSSProperties | undefined;
+  onLocation: (url: string) => void;
+}
+
+/**
+ * Keeps the native view's place in the layout. The view is drawn above the
+ * interface, so it follows this box as the layout moves, and hides while
+ * anything else (a menu, a dialog) is drawn over the box.
+ */
+function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
+  const slot = useRef<HTMLDivElement>(null);
+  const placed = useRef("");
+  const located = useRef(onLocation);
+  // Why opening this page failed; kept with the attempt so a new one clears it.
+  const [failed, setFailed] = useState<{ attempt: string; error: unknown } | null>(null);
+  const attempt = `${String(load)} ${src}`;
+  useEffect(() => {
+    located.current = onLocation;
+  });
+  useEffect(() => {
+    const bounds = slot.current ? visibleBounds(slot.current) : null;
+    placed.current = JSON.stringify(bounds);
+    inOrder(
+      () => view.open(src, bounds),
+      (error) => {
+        setFailed({ attempt: `${String(load)} ${src}`, error });
+      },
+    );
+  }, [view, src, load]);
+  useEffect(() => {
+    // The window and page the slot is in: an undocked panel's are its own.
+    // A window covered by another, as the main window can be by an undocked
+    // panel, stops getting frames.
+    const doc = slot.current?.ownerDocument ?? document;
+    const frames = doc.defaultView ?? window;
+    let frame = 0;
+    const syncBounds = () => {
+      frame = 0;
+      const bounds = slot.current ? visibleBounds(slot.current) : null;
+      const key = JSON.stringify(bounds);
+      if (key !== placed.current) {
+        placed.current = key;
+        inOrder(() => view.place(bounds));
+      }
+    };
+    const schedule = () => {
+      if (frame === 0) frame = frames.requestAnimationFrame(syncBounds);
+    };
+    schedule();
+    const resize = new frames.ResizeObserver(schedule);
+    if (slot.current) {
+      resize.observe(slot.current);
+      if (slot.current.parentElement) resize.observe(slot.current.parentElement);
+    }
+    resize.observe(doc.documentElement);
+    const mutations = new frames.MutationObserver(schedule);
+    mutations.observe(doc.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style", "class", "open", "hidden", "aria-hidden", "data-state"],
+    });
+    frames.addEventListener("resize", schedule);
+    doc.addEventListener("scroll", schedule, true);
+    doc.addEventListener("toggle", schedule, true);
+    doc.addEventListener("transitionend", schedule, true);
+    doc.addEventListener("animationend", schedule, true);
+    doc.addEventListener("visibilitychange", schedule);
+    let last = "";
+    const poll = setInterval(() => {
+      if (doc.hidden) return;
+      // Covers in-page routes too, which fire no load events.
+      view.url().then(
+        (url) => {
+          if (url === null || url === last) return;
+          last = url;
+          located.current(url);
+        },
+        () => undefined,
+      );
+    }, 500);
+    return () => {
+      frames.cancelAnimationFrame(frame);
+      resize.disconnect();
+      mutations.disconnect();
+      frames.removeEventListener("resize", schedule);
+      doc.removeEventListener("scroll", schedule, true);
+      doc.removeEventListener("toggle", schedule, true);
+      doc.removeEventListener("transitionend", schedule, true);
+      doc.removeEventListener("animationend", schedule, true);
+      doc.removeEventListener("visibilitychange", schedule);
+      clearInterval(poll);
+      inOrder(() => view.close());
+    };
+  }, [view]);
+  return (
+    <div ref={slot} className="design-frame" style={style}>
+      {failed?.attempt === attempt && <ErrorNotice error={apiErrorOf(failed.error)} />}
+    </div>
+  );
+}
+
+/**
+ * Where the native view can be drawn over `slot`: the part of it inside the
+ * stage, or `null` when none of it shows or something covers it. Points across
+ * the box are hit-tested, since an overlay there would sit under the view, and
+ * open popovers (menus, pickers) are checked whole, since a small one can fall
+ * between those points.
+ */
+function visibleBounds(slot: HTMLElement): PreviewBounds | null {
+  // In an undocked panel's window, the slot is in that window's document.
+  const document = slot.ownerDocument;
+  const box = slot.getBoundingClientRect();
+  const stage = slot.parentElement?.getBoundingClientRect() ?? box;
+  const left = Math.round(Math.max(box.left, stage.left));
+  const top = Math.round(Math.max(box.top, stage.top));
+  const width = Math.round(Math.min(box.right, stage.right)) - left;
+  const height = Math.round(Math.min(box.bottom, stage.bottom)) - top;
+  if (width < 1 || height < 1) return null;
+  for (const popover of document.querySelectorAll(":popover-open")) {
+    const over = popover.getBoundingClientRect();
+    if (
+      over.left < left + width &&
+      over.right > left &&
+      over.top < top + height &&
+      over.bottom > top
+    )
+      return null;
+  }
+  for (const fx of [0.02, 0.5, 0.98])
+    for (const fy of [0.02, 0.5, 0.98])
+      if (document.elementFromPoint(left + width * fx, top + height * fy) !== slot) return null;
+  const viewportHeight = document.defaultView?.innerHeight ?? document.documentElement.clientHeight;
+  return { window: windowLabelOf(document), x: left, y: top, width, height, viewportHeight };
+}
+
+function webAddress(url: URL): boolean {
+  return url.protocol === "http:" || url.protocol === "https:";
+}
+
+/** `text` as an address, relative to `base` when it's a path. */
+function parsed(text: string, base?: string): URL | null {
+  try {
+    return new URL(text.trim(), base);
+  } catch {
+    return null;
+  }
+}

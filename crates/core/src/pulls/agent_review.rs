@@ -1,0 +1,471 @@
+//! The agent's local review, posted to the stream's pull request as a real
+//! GitHub review. A re-review after a push posts again, and resolves the
+//! threads its earlier review posted that are now fixed.
+
+use std::fmt::Write as _;
+
+use rusqlite::Connection;
+
+use super::{PullRequestSnapshot, PullRequestState, store};
+use crate::actions::{ActionOutcome, Actor};
+use crate::code_reviews::{self, CodeReview, ReviewKind, ReviewStatus};
+use crate::db;
+use crate::domain::RepoRef;
+use crate::error::CoreError;
+use crate::events::{Event, EventPayload};
+use crate::ids::{ActionId, CodeReviewId, EventId, ReviewCommentId, StreamId};
+use crate::review_comments::{
+    CodeComment, CommentAuthor, CommentSeverity, CommentSide, CommentStatus,
+};
+use crate::service::Core;
+use crate::tools::github::{NewReview, NewReviewComment, ReviewEvent};
+
+use super::actions::SyncReport;
+
+/// An agent review posted to the pull request.
+pub(crate) struct Posted {
+    pub review_id: CodeReviewId,
+    /// The head it was posted at, which retries keep to. A review of fixes
+    /// pushed after it started is posted at a later head than it started at.
+    pub head_sha: String,
+    /// The comments it posted inline.
+    pub comment_ids: Vec<ReviewCommentId>,
+}
+
+/// The stream's agent reviews already posted, oldest first.
+pub(crate) fn posted(conn: &Connection, stream_id: StreamId) -> Result<Vec<Posted>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT payload_json FROM events WHERE stream_id = ?1 AND kind = 'agent_review_posted'
+         ORDER BY occurred_at, recorded_sequence",
+    )?;
+    let rows = statement.query_map([stream_id], |row| db::json_column(row, 0))?;
+    let mut posted = Vec::new();
+    for row in rows {
+        if let EventPayload::AgentReviewPosted {
+            review_id,
+            head_sha,
+            comment_ids,
+            ..
+        } = row?
+        {
+            posted.push(Posted {
+                review_id,
+                head_sha,
+                comment_ids,
+            });
+        }
+    }
+    Ok(posted)
+}
+
+/// The stream's latest finished agent review, unless its comments were
+/// cleared.
+fn latest(conn: &Connection, stream_id: StreamId) -> Result<Option<CodeReview>, CoreError> {
+    Ok(code_reviews::list(conn, stream_id)?
+        .into_iter()
+        .rev()
+        .find(|review| {
+            review.kind == ReviewKind::Review
+                && review.status == ReviewStatus::Completed
+                && review.comments_cleared_at.is_none()
+        }))
+}
+
+/// How a finding reads on GitHub.
+fn comment_body(comment: &CodeComment) -> String {
+    let severity = match comment.severity {
+        Some(CommentSeverity::Blocking) => "**Blocking:** ",
+        Some(CommentSeverity::Suggestion) => "**Suggestion:** ",
+        Some(CommentSeverity::Nit) => "**Nit:** ",
+        None => "",
+    };
+    format!("{severity}{}", comment.body)
+}
+
+/// Stable across line moves and edits to a finding's wording. Unmarked
+/// legacy threads cannot be matched safely and remain for manual resolution.
+fn comment_marker(id: ReviewCommentId) -> String {
+    format!("<!-- mergetray-review-comment:{id} -->")
+}
+
+fn plural(count: usize, word: &str) -> String {
+    format!("{count} {word}{}", if count == 1 { "" } else { "s" })
+}
+
+/// The review's summary line: its verdict and what's still open.
+fn summary(short: &str, open: &[&CodeComment], blocking: usize) -> String {
+    let mut body = format!(
+        "**Agent review** of `{short}`: {}. ",
+        if blocking == 0 {
+            "Approved"
+        } else {
+            "Changes requested"
+        }
+    );
+    if open.is_empty() {
+        body.push_str("No open comments.");
+    } else {
+        body.push_str(&plural(open.len(), "open comment"));
+        if blocking > 0 {
+            let _written = write!(body, " ({blocking} blocking)");
+        }
+        body.push('.');
+    }
+    body
+}
+
+/// Lists comments in a review's body, for those that can't go inline.
+fn list(body: &mut String, comments: &[&CodeComment]) {
+    for comment in comments {
+        let _written = write!(
+            body,
+            "\n- `{}:{}` {}",
+            comment.path,
+            comment.line,
+            comment_body(comment)
+        );
+    }
+}
+
+/// GitHub's open threads for comments an earlier review posted that are
+/// no longer open here: the re-review verified them as fixed.
+fn fixed_threads(
+    snapshot: &PullRequestSnapshot,
+    agents: &[&CodeComment],
+    earlier: &[ReviewCommentId],
+) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|comment| comment.status != CommentStatus::Open && earlier.contains(&comment.id))
+        .flat_map(|comment| {
+            let marker = comment_marker(comment.id);
+            snapshot
+                .review_threads
+                .iter()
+                .filter(move |thread| !thread.resolved && thread.body.ends_with(&marker))
+                .filter_map(|thread| thread.id.clone())
+        })
+        .collect()
+}
+
+/// The local comment a thread's marker names, if MergeTray posted it.
+fn marked_comment(body: &str) -> Option<&str> {
+    let (_, rest) = body.rsplit_once("<!-- mergetray-review-comment:")?;
+    rest.strip_suffix(" -->")
+}
+
+/// GitHub's open threads for agent comments already closed here. They stay
+/// open until the re-review of the fixes is posted, which resolves them.
+pub(crate) fn fixed_here(
+    conn: &Connection,
+    stream_id: StreamId,
+    snapshot: &PullRequestSnapshot,
+) -> Result<u32, CoreError> {
+    if snapshot.state != PullRequestState::Open {
+        return Ok(0);
+    }
+    let mut closed = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM review_comments WHERE id = ?1 AND stream_id = ?2
+         AND status != 'open' AND author_session_id IS NOT NULL)",
+    )?;
+    let mut count: u32 = 0;
+    for thread in snapshot
+        .review_threads
+        .iter()
+        .filter(|thread| !thread.resolved)
+    {
+        let Some(id) = marked_comment(&thread.body) else {
+            continue;
+        };
+        if closed.query_row(rusqlite::params![id, stream_id], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+impl Core {
+    pub(crate) fn post_agent_review(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let mut pull = self.open_pull_request(stream_id)?;
+        // Review what GitHub has now: its head, author and threads.
+        pull.snapshot = self.fetch_snapshot(&pull.repo, pull.snapshot.number)?;
+        let number = pull.snapshot.number;
+        let head = pull.snapshot.head_sha.clone();
+        let (review, posted, comments) = {
+            let conn = self.lock()?;
+            (
+                latest(&conn, stream_id)?,
+                posted(&conn, stream_id)?,
+                crate::review_comments::stream_comments(&conn, stream_id)?,
+            )
+        };
+        let short: String = head.chars().take(7).collect();
+        let (review, already_posted) =
+            self.review_of_head(stream_id, review, &posted, number, &head)?;
+        let earlier: Vec<ReviewCommentId> = posted
+            .into_iter()
+            .filter(|earlier| earlier.review_id != review.id)
+            .flat_map(|earlier| earlier.comment_ids)
+            .collect();
+        let agents: Vec<&CodeComment> = comments
+            .iter()
+            .filter(|comment| matches!(comment.author, CommentAuthor::Agent { .. }))
+            .collect();
+        let open: Vec<&CodeComment> = agents
+            .iter()
+            .copied()
+            .filter(|comment| comment.status == CommentStatus::Open)
+            .collect();
+        let blocking = open
+            .iter()
+            .filter(|comment| comment.severity == Some(CommentSeverity::Blocking))
+            .count();
+        let approved = blocking == 0;
+        let fresh: Vec<&CodeComment> = open
+            .iter()
+            .copied()
+            .filter(|comment| !earlier.contains(&comment.id))
+            .collect();
+        // GitHub only takes inline comments on files the pull request changes.
+        let in_diff = |comment: &CodeComment| {
+            pull.snapshot.files.is_empty()
+                || pull
+                    .snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.path == comment.path)
+        };
+        let (inline, elsewhere): (Vec<&CodeComment>, Vec<&CodeComment>) =
+            fresh.iter().copied().partition(|comment| in_diff(comment));
+        let mut body = summary(&short, &open, blocking);
+        list(&mut body, &elsewhere);
+        let event = if pull.snapshot.viewer_is_author {
+            ReviewEvent::Comment
+        } else if approved {
+            ReviewEvent::Approve
+        } else {
+            ReviewEvent::RequestChanges
+        };
+        if !already_posted {
+            self.send_review(&pull.repo, number, &head, body, event, &inline)?;
+            // Posting succeeded externally. Keep that fact even if a later step fails.
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let stream = db::require_stream(&tx, stream_id)?;
+            db::insert_event(
+                &tx,
+                &Event {
+                    id: EventId::generate(),
+                    stream_id: Some(stream_id),
+                    repository_id: stream.repository_id,
+                    action_id: Some(id),
+                    payload: EventPayload::AgentReviewPosted {
+                        review_id: review.id,
+                        number,
+                        head_sha: head.clone(),
+                        approved,
+                        comment_ids: fresh.iter().map(|comment| comment.id).collect(),
+                    },
+                    occurred_at: self.now(),
+                },
+            )?;
+            tx.commit()?;
+        }
+        // Retries only finish thread resolution and refresh; never repost the review.
+        for thread in &fixed_threads(&pull.snapshot, &agents, &earlier) {
+            self.deps.github.resolve_review_thread(&pull.repo, thread)?;
+        }
+        self.refresh_pull_request(id, pull.id)
+    }
+
+    /// The review that counts for `head`, and whether it was posted already.
+    /// An unposted review counts for the head that has the code it reviewed:
+    /// the commit it started from, or fixes it reviewed that were pushed
+    /// since. A posted one stays with the head it was posted at.
+    fn review_of_head(
+        &self,
+        stream_id: StreamId,
+        review: Option<CodeReview>,
+        posted: &[Posted],
+        number: u32,
+        head: &str,
+    ) -> Result<(CodeReview, bool), CoreError> {
+        let short: String = head.chars().take(7).collect();
+        let none = || {
+            CoreError::invalid(format!(
+                "No finished agent review of #{number} at {short}. Run an agent review first."
+            ))
+        };
+        let review = review.ok_or_else(none)?;
+        let started_here = review.head.as_deref() == Some(head);
+        if let Some(earlier) = posted.iter().find(|earlier| earlier.review_id == review.id) {
+            return if earlier.head_sha == head {
+                Ok((review, true))
+            } else {
+                Err(none())
+            };
+        }
+        if self.reviewed_tree_is(stream_id, &review, head)? {
+            return Ok((review, false));
+        }
+        Err(if started_here {
+            CoreError::invalid(
+                "The agent review snapshot differs from the pull request's code. Commit and push the reviewed changes, then run an agent review again.",
+            )
+        } else {
+            none()
+        })
+    }
+
+    /// Whether the review's snapshot is the code at `head`. A local snapshot
+    /// may include fixes that have not reached GitHub yet.
+    fn reviewed_tree_is(
+        &self,
+        stream_id: StreamId,
+        review: &CodeReview,
+        head: &str,
+    ) -> Result<bool, CoreError> {
+        let snapshot = review.snapshot.as_deref().ok_or_else(|| {
+            CoreError::invalid("The agent review has no code snapshot. Run an agent review first.")
+        })?;
+        let environment = self.code_checkout(stream_id)?.ok_or_else(|| {
+            CoreError::invalid("The agent review needs a worktree to verify its snapshot.")
+        })?;
+        let head = crate::tools::git::check_ref_arg(head, "commit")?;
+        let tree = self
+            .git()?
+            .command(std::path::Path::new(&environment.path))
+            .args([
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{head}^{{tree}}"),
+            ])
+            .run()?
+            .stdout;
+        Ok(snapshot == tree.trim())
+    }
+
+    /// Posts a review with `inline` as line comments. A line outside the
+    /// diff makes GitHub refuse the whole review and post nothing, so then
+    /// they're listed in its body instead.
+    fn send_review(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        head: &str,
+        mut body: String,
+        event: ReviewEvent,
+        inline: &[&CodeComment],
+    ) -> Result<(), CoreError> {
+        let mut request = NewReview {
+            commit_id: head.to_owned(),
+            body: body.clone(),
+            event,
+            comments: inline
+                .iter()
+                .map(|comment| NewReviewComment {
+                    path: comment.path.clone(),
+                    line: comment.line,
+                    old_side: comment.side == CommentSide::Old,
+                    body: format!(
+                        "{}\n\n{}",
+                        comment_body(comment),
+                        comment_marker(comment.id)
+                    ),
+                })
+                .collect(),
+        };
+        if let Err(error) = self.deps.github.post_review(repo, number, &request) {
+            if request.comments.is_empty() {
+                return Err(error.into());
+            }
+            tracing::warn!(%error, "GitHub refused the inline review comments");
+            list(&mut body, inline);
+            request.body = body;
+            request.comments.clear();
+            self.deps.github.post_review(repo, number, &request)?;
+        }
+        Ok(())
+    }
+
+    /// Posts each open pull request's finished agent review of its head,
+    /// once, through `post_agent_review` as actor `sync`. Retries unfinished
+    /// thread resolution without posting another review.
+    pub(super) fn post_agent_reviews(&self, report: &mut SyncReport) {
+        let due = self.lock().and_then(|conn| {
+            let mut due = Vec::new();
+            for pull in store::all(&conn)? {
+                if pull.snapshot.state != PullRequestState::Open {
+                    continue;
+                }
+                let Some(review) = latest(&conn, pull.stream_id)? else {
+                    continue;
+                };
+                let posted = posted(&conn, pull.stream_id)?;
+                let posted_at = posted
+                    .iter()
+                    .find(|earlier| earlier.review_id == review.id)
+                    .map(|earlier| earlier.head_sha.clone());
+                let already_posted = posted_at.is_some();
+                // A posted review only finishes resolving threads at the head it was posted at.
+                if posted_at.is_some_and(|head| head != pull.snapshot.head_sha) {
+                    continue;
+                }
+                let comments = crate::review_comments::stream_comments(&conn, pull.stream_id)?;
+                let agents: Vec<_> = comments
+                    .iter()
+                    .filter(|comment| matches!(comment.author, CommentAuthor::Agent { .. }))
+                    .collect();
+                let earlier: Vec<_> = posted
+                    .into_iter()
+                    .filter(|earlier| earlier.review_id != review.id)
+                    .flat_map(|earlier| earlier.comment_ids)
+                    .collect();
+                if !already_posted {
+                    due.push((
+                        pull.stream_id,
+                        Some((review, pull.snapshot.head_sha.clone())),
+                    ));
+                } else if !fixed_threads(&pull.snapshot, &agents, &earlier).is_empty() {
+                    due.push((pull.stream_id, None));
+                }
+            }
+            Ok::<_, CoreError>(due)
+        });
+        match due {
+            Ok(due) => {
+                for (stream_id, unposted) in due {
+                    if self.is_stopping() {
+                        break;
+                    }
+                    // A review of fixes not pushed yet waits for them, quietly.
+                    if let Some((review, head)) = unposted {
+                        match self.reviewed_tree_is(stream_id, &review, &head) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                report.errors.push(error.to_string());
+                                continue;
+                            }
+                        }
+                    }
+                    match self.dispatch(
+                        Actor::Sync,
+                        crate::actions::Action::PostAgentReview { stream_id },
+                    ) {
+                        Ok(_) => report.updated += 1,
+                        Err(error) => report.errors.push(error.to_string()),
+                    }
+                }
+            }
+            Err(error) => report.errors.push(error.to_string()),
+        }
+    }
+}

@@ -1,0 +1,124 @@
+# Security Policy
+
+## Supported versions
+
+MergeTray is in early development and currently supports macOS 14 (Sonoma) or
+later. Security fixes are applied to the latest release and the `main` branch.
+
+## Reporting a vulnerability
+
+Please **do not** report security vulnerabilities through public GitHub issues
+or pull requests.
+
+Instead, report them privately using
+[GitHub Security Advisories](https://github.com/mergetray/mergetray/security/advisories/new).
+
+Please include as much detail as you can:
+
+- A description of the vulnerability and its potential impact
+- Steps to reproduce or a minimal proof of concept
+- The MergeTray version (or commit SHA) and macOS version you tested on
+
+We will acknowledge receipt and work with you on a fix and coordinated
+disclosure.
+
+## Security boundaries
+
+MergeTray is designed as a local-first macOS application:
+
+- **UI isolation:** The desktop interface runs in Tauri 2 with a strict CSP and
+  capabilities scoped to `webviews: ["main"]`. The UI has no direct filesystem,
+  process, network, or credential access; `capabilities/default.json` grants
+  only folder/file dialogs and opening `http://`/`https://` links. Revealing
+  paths in Finder goes through a scoped Rust command (`reveal_path`) limited to
+  tracked repositories, active environments, MergeTray worktree/chat folders,
+  and registered git worktrees without following symlinks. Markdown links
+  rendered outside a session never reveal host paths in Finder; inside a
+  session, file links and inline session images (`session_image`) are validated
+  by the Rust core for symlink-free worktree containment, and agent messages
+  cannot authorize out-of-worktree image reads.
+- **Preview webview isolation:** Embedded Build & Preview pages run in a
+  separate child webview with its own persistent `WKWebsiteDataStore` on
+  macOS 14+ (falling back to a non-persistent ephemeral store rather than the
+  default data store if ever built and run on an earlier macOS), no Tauri IPC
+  access, `http://`/`https://`-only navigation, and browser permissions and
+  popups denied.
+- **Local listeners and private storage:** HTTP webhook listeners bind to
+  loopback (`127.0.0.1`), and local control/MCP Unix sockets, `mergetray.sqlite`
+  (with WAL/SHM/lock sidecars), and ephemeral MCP control token files live in
+  owner-only (`0700`/`0600`) application directories outside `$TMPDIR`.
+- **Agent execution, MCP defaults, and repository trust:** MergeTray delegates
+  to your installed agent CLIs using your own sign-in and prompts before
+  trusting repository-local agent configuration. In **Settings → Agents**, two
+  convenience defaults are enabled out of the box and can be turned off anytime:
+  **Allow cross-stream reads and workflow configuration**
+  (`allow_cross_stream_and_automation_mcp`), which lets ordinary agent sessions
+  read other streams and inspect or configure workflows and triggers via
+  MergeTray's local MCP server (automatic and observation sessions never gain
+  these tools), and **Allow Full access in automatic steps**
+  (`allow_automatic_full_access`), which runs automatic Google Antigravity steps
+  without a per-step approval level with `agy acp --dangerously-skip-permissions`
+  in trusted repositories.
+
+## Threat model and provider confinement limits
+
+### Single-UID local threat model
+
+MergeTray runs your installed agent CLIs (`codex`, `claude`, `pi`, `agy`) and
+integrated terminals under your own macOS user account (same UID). Owner-only
+filesystem permissions (`0700`/`0600`) on `mergetray.sqlite`, control sockets,
+and active MCP control token files protect MergeTray's state from *other user
+accounts* on the same Mac, not from unsandboxed processes or interactive agent
+sessions running as your own user.
+
+Any unsandboxed process running as your UID can read files your account can
+read (including `mergetray.sqlite`, active control token files, and provider
+credentials) and connect to user-owned Unix sockets. MergeTray's boundaries are
+therefore focused on:
+
+1. Preventing untrusted UI content (pull request bodies/comments, Markdown
+   links, preview pages, agent output) from escalating into host filesystem
+   access or Tauri IPC.
+2. Enforcing per-actor and per-session scope inside MergeTray's own `Core`
+   policy and local MCP server.
+3. Requiring explicit repository trust before loading project-local agent
+   configuration.
+4. Applying provider-specific confinement on automatic (`WorktreeOnly`) and
+   `Observation` steps within each CLI's capabilities.
+
+### Automatic (`WorktreeOnly`) provider confinement limits
+
+Automatic workflow steps (`WorktreeOnly`) disable non-MergeTray MCP servers and
+decline escalation prompts, but OS-level confinement varies by provider:
+
+- **Codex:** Runs under Codex's `workspace-write` sandbox with
+  `networkAccess: false`, `writableRoots: []`, `approvalPolicy: "never"`, and
+  unsandboxed features disabled. This confines filesystem writes and network
+  access, but Codex's macOS Seatbelt `workspace-write` sandbox still permits
+  reading host files accessible to your user account outside the worktree (and
+  writing temporary files in `$TMPDIR`/`/tmp` for build tools).
+- **Claude Code:** Runs with `--tools Read,Glob,Grep,Edit,Write`,
+  `--strict-mcp-config`, `--setting-sources ""`, hooks/slash commands/auto-memory
+  disabled, and all read, search (including `Glob` patterns and `Grep` `glob`
+  filters), and write tools gated by MergeTray's symlink-free worktree
+  containment checks (blocking outside paths, `..`, symlinks, hardlinks, and
+  `.git`). Confinement relies on Claude Code enforcing `--tools` and its
+  `can_use_tool` permission hook rather than an OS sandbox.
+- **Pi:** Runs with `--offline`, `--no-extensions`, `--no-skills`,
+  `--no-prompt-templates`, `--no-approve`, an isolated `PI_CODING_AGENT_DIR`
+  inside MergeTray's private launch directory (outside `$TMPDIR`), and
+  `--tools read,grep,find,ls,edit,write,mcp__mergetray__*`, with MergeTray's
+  extension gating all read, search (including `find.pattern` and `grep.glob`),
+  and write tools to symlink-free paths inside the worktree. Confinement relies
+  on Pi enforcing `--tools` and its extension `tool_call` hook rather than an OS
+  sandbox.
+- **Google Antigravity:** Requires an explicitly trusted repository. When
+  **Allow Full access in automatic steps** (`allow_automatic_full_access`) is
+  enabled in **Settings → Agents** (the default) or Full access is configured on
+  the step, it runs `agy acp --dangerously-skip-permissions`; otherwise it runs
+  in ACP `auto` mode, allowing MergeTray's own MCP tools and declining other
+  permission prompts. MergeTray currently cannot independently enforce a
+  worktree filesystem or command sandbox on Antigravity.
+
+For details on anonymous launch counts and how to opt out, see the
+[Telemetry section in README.md](README.md#telemetry).

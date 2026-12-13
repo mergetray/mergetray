@@ -1,0 +1,29 @@
+---
+// Replaces Starlight's social icons with links to the rest of mergetray.com and GitHub.
+// Site links are outside the docs, so they are not prefixed with the /docs base.
+const links = [
+  { label: "Home", href: "/", external: false },
+  { label: "Updates", href: "/updates/", external: false },
+  { label: "GitHub", href: "https://github.com/mergetray/mergetray", external: true },
+];
+---
+
+{
+  links.map(({ label, href, external }) => (
+    <a {href} target={external ? "_blank" : undefined} rel={external ? "noopener noreferrer" : undefined}>
+      {label}
+    </a>
+  ))
+}
+
+<style>
+  a {
+    color: var(--sl-color-gray-2);
+    font-size: var(--sl-text-sm);
+    font-weight: 500;
+    text-decoration: none;
+  }
+  a:hover {
+    color: var(--sl-color-text-accent);
+  }
+</style>

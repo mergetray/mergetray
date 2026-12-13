@@ -1,0 +1,255 @@
+import "@xterm/xterm/css/xterm.css";
+
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal, type ITheme } from "@xterm/xterm";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+
+import { backend } from "../api";
+import type { TerminalId } from "../bindings/TerminalId";
+import { droppedPathsText } from "../lib/droppedPaths";
+import { windowOf } from "../lib/realms";
+
+interface TerminalViewProps {
+  terminalId: TerminalId;
+  /** False for an ended session: output only, no input. */
+  interactive: boolean;
+  /** Called when the shell ends, with its exit code when it has one. */
+  onExit?: (code: number | null) => void;
+}
+
+function decodeBase64(data: string): Uint8Array {
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+/** ANSI colors tuned for the dark terminal background. */
+const PALETTE = {
+  black: "#3a3a3e",
+  red: "#ff6b6b",
+  green: "#4fd18b",
+  yellow: "#f5c451",
+  blue: "#6aa9ff",
+  magenta: "#d59bff",
+  cyan: "#5ed8e0",
+  white: "#d9d9de",
+  brightBlack: "#8e8e95",
+  brightRed: "#ff8a8a",
+  brightGreen: "#72e3a5",
+  brightYellow: "#ffd56b",
+  brightBlue: "#8fbfff",
+  brightMagenta: "#e3b6ff",
+  brightCyan: "#86e8ee",
+  brightWhite: "#ffffff",
+} satisfies ITheme;
+
+const FONT = {
+  family: '"SF Mono", ui-monospace, Menlo, monospace',
+  size: 12.5,
+  lineHeight: 1.2,
+} as const;
+/** `.terminal-view`'s padding and border around xterm, from styles.css. */
+const FRAME = { x: 12 + 12 + 2, y: 10 + 14 + 2 } as const;
+/** Room xterm may keep for its scrollbar. */
+const SCROLLBAR = 16;
+/**
+ * How long the view's size holds before the shell hears of it. A drag resizes
+ * the view every frame; the shell redraws once, at the end.
+ */
+const RESIZE_SHELL_AFTER_MS = 80;
+
+/**
+ * The rows and columns a terminal view of this outer size shows, to start its
+ * shell at that size. It errs small: zsh pads its first prompt to the width it
+ * started at, and a narrower view wraps that padding onto a line of its own.
+ */
+export function terminalSize(width: number, height: number): { rows: number; cols: number } {
+  const context = document.createElement("canvas").getContext("2d");
+  let cell = FONT.size * 0.6;
+  if (context) {
+    context.font = `${String(FONT.size)}px ${FONT.family}`;
+    cell = context.measureText("W".repeat(10)).width / 10 || cell;
+  }
+  return {
+    // One column spare, in case xterm rounds its cell wider than the canvas.
+    cols: Math.max(20, Math.floor((width - FRAME.x - SCROLLBAR) / cell) - 1),
+    rows: Math.max(4, Math.floor((height - FRAME.y) / (FONT.size * FONT.lineHeight))),
+  };
+}
+
+/** Terminal colors: the CSS tokens for the surface, and the palette above. */
+function themeFromCss(): ITheme {
+  const style = getComputedStyle(document.documentElement);
+  const token = (name: string) => style.getPropertyValue(name).trim();
+  return {
+    ...PALETTE,
+    background: token("--terminal-bg"),
+    foreground: token("--terminal-fg"),
+    cursor: token("--terminal-fg"),
+    selectionBackground: token("--terminal-selection"),
+  };
+}
+
+/**
+ * An xterm.js view of a terminal owned by the Rust core. The shell keeps
+ * running when this view unmounts; remounting reattaches and replays scrollback.
+ */
+export function TerminalView({ terminalId, interactive, onExit }: TerminalViewProps) {
+  const container = useRef<HTMLDivElement>(null);
+  const [dropTarget, setDropTarget] = useState(false);
+  // Read when the shell ends, so a new callback doesn't reattach the terminal.
+  const exitHandler = useRef(onExit);
+  const inputEnabled = useRef(interactive);
+  const view = useRef<Terminal | null>(null);
+  useLayoutEffect(() => {
+    exitHandler.current = onExit;
+    inputEnabled.current = interactive;
+    if (view.current) {
+      view.current.options.disableStdin = !interactive;
+      view.current.options.cursorBlink = interactive;
+    }
+  });
+
+  useEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const terminal = new Terminal({
+      fontFamily: FONT.family,
+      fontSize: FONT.size,
+      lineHeight: FONT.lineHeight,
+      cursorBlink: inputEnabled.current,
+      disableStdin: !inputEnabled.current,
+      scrollback: 10_000,
+      theme: themeFromCss(),
+      // Brightens any text a program draws too dim to read (WCAG AA).
+      minimumContrastRatio: 4.5,
+    });
+    view.current = terminal;
+    const fit = new FitAddon();
+    terminal.loadAddon(fit);
+    terminal.open(element);
+    fit.fit();
+
+    let disposed = false;
+    let token: number | null = null;
+    void backend
+      .attachTerminal(terminalId, (event) => {
+        if (disposed) return;
+        if (event.type === "output") {
+          terminal.write(decodeBase64(event.data));
+        } else {
+          const code = event.code === null ? "" : ` (exit code ${event.code})`;
+          terminal.write(`\r\n\x1b[2m[session ended${code}]\x1b[0m\r\n`);
+          exitHandler.current?.(event.code);
+        }
+      })
+      .then((attached) => {
+        token = attached;
+        if (disposed && attached !== null) void backend.detachTerminal(terminalId, attached);
+      });
+
+    let resizeTimer: number | undefined;
+    const subscriptions = [
+      terminal.onData((data) => {
+        if (inputEnabled.current) void backend.writeTerminal(terminalId, data);
+      }),
+      terminal.onResize(({ rows, cols }) => {
+        if (!inputEnabled.current) return;
+        window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(() => {
+          void backend.resizeTerminal(terminalId, rows, cols);
+        }, RESIZE_SHELL_AFTER_MS);
+      }),
+    ];
+    if (inputEnabled.current) {
+      void backend.resizeTerminal(terminalId, terminal.rows, terminal.cols);
+      terminal.focus();
+    }
+
+    // Files dropped on the terminal paste their escaped paths, as Ghostty
+    // does. Claude Code attaches a pasted image path as an image.
+    const within = (x: number, y: number) => {
+      const box = element.getBoundingClientRect();
+      return (
+        inputEnabled.current && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
+      );
+    };
+    let stopFileDrag: (() => void) | null = null;
+    if (inputEnabled.current) {
+      void backend
+        .onFileDrag((event) => {
+          switch (event.type) {
+            case "over":
+              setDropTarget(within(event.x, event.y));
+              break;
+            case "drop":
+              setDropTarget(false);
+              if (event.paths.length > 0 && within(event.x, event.y)) {
+                terminal.paste(droppedPathsText(event.paths));
+                terminal.focus();
+              }
+              break;
+            case "leave":
+              setDropTarget(false);
+              break;
+          }
+        })
+        .then((stop) => {
+          if (disposed) stop();
+          else stopFileDrag = stop;
+        });
+    }
+
+    // Pasting files copied in Finder pastes their paths, as Ghostty does.
+    // The web view would paste only their names, and Claude Code would then
+    // attach the clipboard's image, which is the file's icon. Everything else
+    // pastes as xterm would.
+    const onPaste = (event: ClipboardEvent) => {
+      if (!inputEnabled.current || !event.clipboardData) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const text = event.clipboardData.getData("text/plain");
+      void backend
+        .clipboardFilePaths()
+        .catch(() => [])
+        .then((paths) => {
+          if (!disposed) terminal.paste(paths.length > 0 ? droppedPathsText(paths) : text);
+        });
+    };
+    if (inputEnabled.current) element.addEventListener("paste", onPaste, { capture: true });
+
+    let frame = 0;
+    const frames = windowOf(element);
+    const observer = new frames.ResizeObserver(() => {
+      frames.cancelAnimationFrame(frame);
+      frame = frames.requestAnimationFrame(() => {
+        // Hidden (a closed dock), there's nothing to fit to.
+        if (element.clientWidth > 0 && element.clientHeight > 0) fit.fit();
+      });
+    });
+    observer.observe(element);
+
+    return () => {
+      disposed = true;
+      frames.cancelAnimationFrame(frame);
+      window.clearTimeout(resizeTimer);
+      observer.disconnect();
+      for (const subscription of subscriptions) subscription.dispose();
+      stopFileDrag?.();
+      element.removeEventListener("paste", onPaste, { capture: true });
+      setDropTarget(false);
+      if (token !== null) void backend.detachTerminal(terminalId, token);
+      view.current = null;
+      terminal.dispose();
+    };
+  }, [terminalId]);
+
+  // xterm's fit measures its parent's box, padding included, so the padding
+  // lives on the outer frame and xterm gets an unpadded host of its own.
+  return (
+    <div className={dropTarget ? "terminal-view drop-target" : "terminal-view"}>
+      <div ref={container} className="terminal-host" />
+    </div>
+  );
+}

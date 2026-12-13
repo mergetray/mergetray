@@ -1,0 +1,478 @@
+// @vitest-environment happy-dom
+import { act, createElement, useEffect, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  MutationObserver,
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from "@tanstack/react-query";
+import { afterEach, expect, it, vi } from "vitest";
+import type { Settings } from "../bindings/Settings";
+import type { Stream } from "../bindings/Stream";
+import type { Backend } from "./backend";
+import {
+  dispatchOptions,
+  GIT_REFRESH_MS,
+  queryKeys,
+  requestStateRefresh,
+  useDispatch,
+  useStateChangeSubscription,
+  useStreamDetail,
+} from "./queries";
+import { pendingActions } from "./optimistic";
+import { actionFeedback } from "./actionFeedback";
+
+const dispatch = vi.hoisted(() => vi.fn<Backend["dispatch"]>());
+const streamDetail = vi.hoisted(() => vi.fn<Backend["streamDetail"]>());
+const onStateChanged = vi.hoisted(() => vi.fn<Backend["onStateChanged"]>());
+const onStreamGitChanged = vi.hoisted(() => vi.fn<Backend["onStreamGitChanged"]>());
+vi.mock("./index", async () => {
+  const { mockBackend } = await import("./mock");
+  const { apiErrorOf } = await import("./backend");
+  return {
+    backend: { ...mockBackend, dispatch, streamDetail, onStateChanged, onStreamGitChanged },
+    apiErrorOf,
+  };
+});
+
+let root: ReturnType<typeof createRoot> | undefined;
+function mount(client: QueryClient, Probe: () => ReactNode, host = document.createElement("div")) {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const mounted = createRoot(host);
+  root = mounted;
+  act(() => {
+    mounted.render(createElement(QueryClientProvider, { client }, createElement(Probe)));
+  });
+}
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  vi.unstubAllGlobals();
+  dispatch.mockReset();
+  streamDetail.mockReset();
+  onStateChanged.mockReset();
+  onStreamGitChanged.mockReset();
+  for (const entry of actionFeedback.snapshot()) actionFeedback.dismiss(entry.id);
+  vi.useRealTimers();
+});
+const delay = (ms: number) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+const stream: Stream = {
+  id: "a",
+  title: "Before",
+  intent: "",
+  repositoryId: null,
+  parentId: null,
+  origin: "user",
+  attention: "active",
+  snoozedUntil: null,
+  snoozedAt: null,
+  snoozeScope: null,
+  wokenAt: null,
+  parentRelation: "work",
+  closure: null,
+  note: null,
+  workType: null,
+  createdAt: 0,
+  updatedAt: 0,
+};
+
+const settings: Settings = {
+  defaultAgent: null,
+  theme: "dark",
+  colorVision: "standard",
+  notificationsEnabled: true,
+  notificationSound: true,
+  notifyWhenFocused: false,
+  activitySnoozeDays: 7,
+  snoozeMorningHour: 8,
+  alphaFeatures: [],
+  launchTelemetry: "enabled",
+  hiddenModels: [],
+  modelSelections: [],
+  approvalLevels: [],
+  automaticStepLimit: 2,
+  allowCrossStreamAndAutomationMcp: false,
+  allowAutomaticFullAccess: false,
+  sessionReuse: [],
+  workflowClassifier: null,
+};
+
+it("coalesces agent notifications and delivers changes arriving during a slow refresh", async () => {
+  vi.useFakeTimers();
+  const client = new QueryClient();
+  let state = "working";
+  const fetch = vi.fn(async () => {
+    const snapshot = state;
+    await delay(1000);
+    return snapshot;
+  });
+  client.setQueryData(queryKeys.streams, "before");
+  const query = new QueryObserver(client, {
+    queryKey: queryKeys.streams,
+    queryFn: fetch,
+    staleTime: Infinity,
+  });
+  const stop = query.subscribe(() => undefined);
+  for (let i = 0; i < 60; i++) requestStateRefresh(client);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  state = "needs approval";
+  for (let i = 0; i < 60; i++) {
+    requestStateRefresh(client);
+    await vi.advanceTimersByTimeAsync(10);
+  }
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(client.getQueryData(queryKeys.streams)).toBe("working");
+  await vi.advanceTimersByTimeAsync(2250);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(client.getQueryData(queryKeys.streams)).toBe("needs approval");
+  stop();
+  client.clear();
+});
+
+it("inspects a worktree with git at most every ten seconds while an agent works", async () => {
+  vi.useFakeTimers();
+  const client = new QueryClient();
+  client.setQueryData(queryKeys.environment("a"), "before");
+  client.setQueryData(queryKeys.streams, "before");
+  const inspect = vi.fn(() => Promise.resolve("inspected"));
+  const streamsFetch = vi.fn(() => Promise.resolve("streams"));
+  const environment = new QueryObserver(client, {
+    queryKey: queryKeys.environment("a"),
+    queryFn: inspect,
+    staleTime: Infinity,
+  });
+  const streams = new QueryObserver(client, {
+    queryKey: queryKeys.streams,
+    queryFn: streamsFetch,
+    staleTime: Infinity,
+  });
+  const stopEnvironment = environment.subscribe(() => undefined);
+  const stopStreams = streams.subscribe(() => undefined);
+  for (let i = 0; i < 100; i++) {
+    requestStateRefresh(client);
+    await vi.advanceTimersByTimeAsync(100);
+  }
+  expect(inspect).toHaveBeenCalledTimes(1);
+  expect(streamsFetch.mock.calls.length).toBeGreaterThanOrEqual(9);
+  stopEnvironment();
+  stopStreams();
+  client.clear();
+});
+
+it("keeps an optimistic action through delayed dispatch and revalidation, then clears it", async () => {
+  vi.useFakeTimers();
+  const action = { type: "set_attention", streamId: "a", change: { state: "done" } } as const;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  dispatch.mockImplementationOnce(async () => {
+    await delay(1000);
+    return { type: "attention_set", stream: { ...stream, attention: "done" } };
+  });
+  client.setQueryData(queryKeys.streams, ["before"]);
+  const query = new QueryObserver(client, {
+    queryKey: queryKeys.streams,
+    queryFn: async () => {
+      await delay(2000);
+      return ["after"];
+    },
+    staleTime: Infinity,
+  });
+  const stop = query.subscribe(() => undefined);
+  const mutation = new MutationObserver(client, dispatchOptions(client));
+  const result = mutation.mutate(action);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(pendingActions.snapshot()).toEqual([action]);
+  // A stale state-change refresh must not drop the overlay.
+  client.setQueryData(queryKeys.streams, ["before"]);
+  expect(pendingActions.snapshot()).toEqual([action]);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(query.getCurrentResult().isFetching).toBe(true);
+  expect(mutation.getCurrentResult().status).toBe("success");
+  expect(pendingActions.snapshot()).toEqual([action]);
+  await vi.advanceTimersByTimeAsync(2000);
+  await result;
+  expect(client.getQueryData(queryKeys.streams)).toEqual(["after"]);
+  expect(pendingActions.snapshot()).toEqual([]);
+  stop();
+  client.clear();
+});
+
+it("reverts a failed edit immediately without removing another pending action", async () => {
+  vi.useFakeTimers();
+  const client = new QueryClient();
+  dispatch
+    .mockImplementationOnce(async () => {
+      await delay(1000);
+      throw new Error("Dispatch failed");
+    })
+    .mockImplementationOnce(async () => {
+      await delay(3000);
+      return { type: "stream_edited", stream: { ...stream, id: "b", title: "New" } };
+    });
+  const first = new MutationObserver(client, dispatchOptions(client));
+  const second = new MutationObserver(client, dispatchOptions(client));
+  const edit = { type: "edit_stream", streamId: "b", title: "New", intent: null } as const;
+  const failed = first
+    .mutate({ type: "end_session", sessionId: "session" })
+    .catch((error: unknown) => error);
+  const succeeded = second.mutate(edit);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(pendingActions.snapshot()).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await failed).toEqual(new Error("Dispatch failed"));
+  expect(pendingActions.snapshot()).toEqual([edit]);
+  await vi.advanceTimersByTimeAsync(2000);
+  await succeeded;
+  expect(pendingActions.snapshot()).toEqual([]);
+  client.clear();
+});
+
+it("serializes model saves through refresh and awaits settlement on success and failure", async () => {
+  vi.useFakeTimers();
+  const client = new QueryClient();
+  const first = { type: "set_settings", settings } as const;
+  const second: typeof first = {
+    type: "set_settings",
+    settings: { ...settings, hiddenModels: [{ provider: "codex", model: "model" }] },
+  };
+  const failed = new Error("Could not save model settings");
+  dispatch
+    .mockResolvedValueOnce({ type: "settings_saved", settings })
+    .mockRejectedValueOnce(failed);
+
+  client.setQueryData(queryKeys.settings, settings);
+  const stop = new QueryObserver(client, {
+    queryKey: queryKeys.settings,
+    staleTime: Infinity,
+    queryFn: async () => {
+      await delay(100);
+      return settings;
+    },
+  }).subscribe(() => undefined);
+  const onSettled = vi.fn(async () => {
+    await delay(100);
+  });
+  const onError = vi.fn();
+  function Probe() {
+    const { mutateAsync } = useDispatch(onError, { scope: { id: "model-visibility" }, onSettled });
+    useEffect(() => {
+      void mutateAsync(first);
+      void mutateAsync(second).catch(() => undefined);
+    }, [mutateAsync]);
+    return null;
+  }
+  mount(client, Probe);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(50));
+    expect(dispatch.mock.calls).toEqual([[first]]);
+    expect(onSettled).not.toHaveBeenCalled();
+
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(pendingActions.snapshot()).toEqual([second]);
+    expect(dispatch.mock.calls).toEqual([[first]]);
+
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(dispatch.mock.calls).toEqual([[first], [second]]);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(failed);
+    expect(onSettled).toHaveBeenCalledTimes(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(onSettled).toHaveBeenCalledTimes(2);
+    expect(pendingActions.snapshot()).toEqual([]);
+    expect(client.isMutating()).toBe(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(client.isMutating()).toBe(0);
+    expect(onSettled).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
+    client.clear();
+  }
+});
+
+it("does not poll streamDetail every 15 seconds while focused", async () => {
+  const { mockBackend } = await import("./mock");
+  const streams = await mockBackend.listStreams();
+  const target = streams.find((entry) => entry.stream.repositoryId !== null);
+  expect(target).toBeDefined();
+  if (target === undefined) return;
+  const streamId = target.stream.id;
+  const fixture = await mockBackend.streamDetail(streamId);
+  vi.useFakeTimers();
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const localFixture = {
+    ...fixture,
+    pullRequest: null,
+    environment: fixture.environment ?? {
+      environment: {
+        id: "env-1",
+        streamId,
+        repositoryId: target.stream.repositoryId,
+        kind: "worktree" as const,
+        path: "/tmp/worktree",
+        branch: "mergetray/test",
+        baseRef: "origin/main",
+        baseCommit: "abc123",
+        state: "active" as const,
+        createdAt: 0,
+        retiredAt: null,
+      },
+      health: { state: "ready" as const },
+    },
+  };
+  streamDetail.mockResolvedValue(localFixture);
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function Probe() {
+    useStreamDetail(streamId);
+    return null;
+  }
+  mount(client, Probe);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(streamDetail).toHaveBeenCalledTimes(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(GIT_REFRESH_MS * 3));
+    expect(streamDetail).toHaveBeenCalledTimes(1);
+  } finally {
+    client.clear();
+  }
+});
+
+it("invalidates only the affected stream immediately when onStreamGitChanged fires", async () => {
+  vi.useFakeTimers();
+  let emitGitChanged: ((streamId: string) => void) | undefined;
+  onStateChanged.mockResolvedValue(() => undefined);
+  onStreamGitChanged.mockImplementation((listener) => {
+    emitGitChanged = listener;
+    return Promise.resolve(() => {
+      emitGitChanged = undefined;
+    });
+  });
+
+  const client = new QueryClient();
+  const streamA = vi.fn(() => Promise.resolve("stream-a"));
+  const streamB = vi.fn(() => Promise.resolve("stream-b"));
+  const envA = vi.fn(() => Promise.resolve("env-a"));
+  const streamsFetch = vi.fn(() => Promise.resolve("streams"));
+  client.setQueryData(queryKeys.stream("a"), "before-a");
+  client.setQueryData(queryKeys.stream("b"), "before-b");
+  client.setQueryData(queryKeys.environment("a"), "before-env");
+  client.setQueryData(queryKeys.streams, "before-streams");
+
+  const stops = [
+    new QueryObserver(client, {
+      queryKey: queryKeys.stream("a"),
+      queryFn: streamA,
+      staleTime: Infinity,
+    }).subscribe(() => undefined),
+    new QueryObserver(client, {
+      queryKey: queryKeys.stream("b"),
+      queryFn: streamB,
+      staleTime: Infinity,
+    }).subscribe(() => undefined),
+    new QueryObserver(client, {
+      queryKey: queryKeys.environment("a"),
+      queryFn: envA,
+      staleTime: Infinity,
+    }).subscribe(() => undefined),
+    new QueryObserver(client, {
+      queryKey: queryKeys.streams,
+      queryFn: streamsFetch,
+      staleTime: Infinity,
+    }).subscribe(() => undefined),
+  ];
+
+  function Probe() {
+    useStateChangeSubscription();
+    return null;
+  }
+  mount(client, Probe);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(emitGitChanged).toBeDefined();
+    emitGitChanged?.("a");
+    await act(() => vi.advanceTimersByTimeAsync(0));
+
+    expect(streamA).toHaveBeenCalledTimes(1);
+    expect(streamB).not.toHaveBeenCalled();
+    expect(envA).not.toHaveBeenCalled();
+    expect(streamsFetch).not.toHaveBeenCalled();
+  } finally {
+    for (const stop of stops) stop();
+    client.clear();
+  }
+});
+
+it("refreshes environment inspection immediately when active stream work finishes", async () => {
+  const { mockBackend } = await import("./mock");
+  const streams = await mockBackend.listStreams();
+  const target = streams.find((entry) => entry.stream.repositoryId !== null);
+  expect(target).toBeDefined();
+  if (target === undefined) return;
+  const streamId = target.stream.id;
+  const base = await mockBackend.streamDetail(streamId);
+  vi.useFakeTimers();
+  const env = base.environment ?? {
+    environment: {
+      id: "env-1",
+      streamId,
+      repositoryId: target.stream.repositoryId,
+      kind: "worktree" as const,
+      path: "/tmp/worktree",
+      branch: "mergetray/test",
+      baseRef: "origin/main",
+      baseCommit: "abc123",
+      state: "active" as const,
+      createdAt: 0,
+      retiredAt: null,
+    },
+    health: { state: "ready" as const },
+  };
+  const working = {
+    ...base,
+    environment: env,
+    summary: { ...base.summary, workingSessions: 1 },
+  };
+  const idle = {
+    ...base,
+    environment: env,
+    summary: { ...base.summary, workingSessions: 0 },
+  };
+  streamDetail.mockResolvedValueOnce(working).mockResolvedValueOnce(idle);
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const inspect = vi.fn(() => Promise.resolve("inspected"));
+  client.setQueryData(queryKeys.environment(streamId), "before");
+  const stopEnv = new QueryObserver(client, {
+    queryKey: queryKeys.environment(streamId),
+    queryFn: inspect,
+    staleTime: Infinity,
+  }).subscribe(() => undefined);
+
+  function Probe() {
+    useStreamDetail(streamId);
+    return null;
+  }
+  mount(client, Probe);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(inspect).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.stream(streamId), exact: true });
+    });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(inspect).toHaveBeenCalledTimes(1);
+  } finally {
+    stopEnv();
+    client.clear();
+  }
+});

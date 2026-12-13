@@ -1,0 +1,152 @@
+{"tools": [
+  {
+    "name": "read_review_diff",
+    "description": "Read changes in this session's active review snapshot, including untracked files. Omit path to list changed files, then pass a repository-relative path for its unified patch. Compare with the branch base for Code tab line numbers or with the previous pinned review to see what changed since then.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "comparison": { "type": "string", "enum": ["branch_base", "previous_review"] },
+        "path": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_review_comments",
+    "description": "Read all local comments on this session's stream, including authors, severity, status and replies. Read before reviewing to avoid duplicate findings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "add_review_comment",
+    "description": "Post a finding into the Code tab during this session's active review. Use a repository-relative path, exact lineText and the line number on its diff side. Severity: blocking for broken behavior, suggestion for an improvement, nit for a minor issue. Changes no files. During re-review, reply to existing findings instead of duplicating them; suggestions and nits require a line changed since the earlier pinned snapshot.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "new",
+            "old"
+          ],
+          "default": "new"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lineText": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "blocking",
+            "suggestion",
+            "nit"
+          ]
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "path",
+        "line",
+        "lineText",
+        "severity",
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "report_review_coverage",
+    "description": "Report the repository-relative paths you inspected in this active review. Set complete to true only after finishing the review, including posting findings and verifying earlier comments in a re-review. Use an empty paths array if there are no additional files to report. Completion also requires the turn to finish successfully.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "paths",
+        "complete"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_review_comment",
+    "description": "Reply to a local review comment. To update its status, provide open, resolved, or wont_fix with an explanatory reply. During re-review, an explained status update verifies the earlier finding. Use fixing for selected comments during an addressing turn.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "commentId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "open",
+            "fixing",
+            "resolved",
+            "wont_fix"
+          ]
+        },
+        "reply": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "commentId"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  }
+]}

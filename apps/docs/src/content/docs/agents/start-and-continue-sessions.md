@@ -1,0 +1,32 @@
+---
+title: Start and continue sessions
+description: Give an agent its first task, follow its work, and continue the conversation.
+sidebar:
+  order: 1
+---
+
+Open a stream and choose **Sessions**, then find **Start a session**. Choose an agent and send a prompt. Stay in that session for follow-up questions or corrections. Choose **New session** when you want a fresh conversation about the same stream.
+
+## Start the first turn
+
+1. Open the stream where the work belongs. Check its **Context** tab for the goal and what counts as done.
+2. In **Sessions**, use **Start a session**. Choose the agent and, if needed, its model, reasoning effort, and **Approval** level.
+3. Describe the result you want. For example, “Reproduce the sign-out after an update. Tell me which step loses the session before changing any code.” Use **@** to find a file or **Attach files** to include one. Press **Return** to start, or **Shift+Return** for a new line.
+
+The agent receives a brief with the stream’s context and working folder. Expand **Session context** in the session to see what it received at startup. The context doc can change later, so put decisions that future sessions need in the [Context tab](/docs/streams/context-docs-and-comments/).
+
+## Follow the work
+
+Switch conversations with the session menu at the top of **Sessions**: open it to choose any session, including ended ones, or use **‹** and **›** (⌘⇧[ and ⌘⇧]) to step through the open sessions. Drag the **Sessions** tool tab to move the whole panel. Hiding the panel leaves your sessions running. To bring it back, choose **Sessions** from the **View** menu.
+
+The transcript groups work into turns. Read the reply for the outcome, then inspect individual commands, output, and file changes when you need the evidence. If Codex, Claude Code, or Pi asks a question, choose or type an answer and select **Send answer**. A permission request has its own **Approve** and **Decline** controls.
+
+While the agent works, use **Steer** (for example, **Steer Codex**) on Codex, Claude Code, or Pi to supply a mid-turn correction such as “Use the release build for the reproduction,” or use **Queue** to line up the next follow-up for after the current turn finishes. On Antigravity, submitting while a turn is active queues the message for the next turn automatically. Queued messages appear above the composer and can be removed before they run; if a turn is interrupted or fails, queued messages stay paused. Use **Stop session** to interrupt the work. Check the transcript and diff before restarting because an interruption can come after a command or file edit has already finished.
+
+## Continue or start fresh
+
+Choose the existing session from the session menu and send a follow-up to keep its conversation. Sending a follow-up can reopen an ended session. If a turn failed, read the error first. A missing agent and a provider usage limit need different responses.
+
+Choose **New session** for an independent review, a different provider, or work that would benefit from a fresh conversation. The new session has the same stream brief sources and its own transcript. Put any handoff details from the first conversation in Context. For task buttons that should routinely reuse a session, see [Choose agents, models, and permissions](/docs/agents/choose-agents-models-and-permissions/).
+
+To hand off a reply, select **Send to session** beside **Copy**. Choose another session in the same stream that can accept a follow-up, add a short instruction such as “Fix the issue found in this review,” and select **Send**. The receiving session gets your instruction and the reply together.

@@ -1,0 +1,191 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+import { mockBackend } from "../api/mock";
+import type { Session } from "../bindings/Session";
+import { rememberTab } from "../lib/streamTabs";
+import { closePanelWindows } from "./StreamToolDock";
+import { StreamView } from "./StreamView";
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("CSS", { ...globalThis.CSS, highlights: new Map() });
+  // happy-dom has no top layer for the picker's menu.
+  for (const method of ["showPopover", "hidePopover"])
+    Object.defineProperty(HTMLElement.prototype, method, {
+      configurable: true,
+      value: () => undefined,
+    });
+});
+afterEach(() => {
+  closePanelWindows();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  document.body.replaceChildren();
+});
+
+const settle = async (ms = 300) => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+};
+
+/** Starts a session that works until it's interrupted. */
+async function startHanging(streamId: string, title: string): Promise<Session> {
+  const outcome = await mockBackend.dispatch({
+    type: "start_session",
+    streamId,
+    executionPolicy: { kind: "ordinary" },
+    provider: "codex",
+    prompt: `hang ${title}`,
+    files: [],
+    model: null,
+    effort: null,
+  });
+  if (outcome.type !== "session_started") throw new Error("Expected a session");
+  // Sessions keep the order they started in; keep each start in its own millisecond.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  return outcome.session;
+}
+
+/** Starts a session that has stopped working, so it can be ended. */
+async function startStopped(streamId: string, title: string): Promise<Session> {
+  const session = await startHanging(streamId, title);
+  await mockBackend.dispatch({ type: "interrupt_session", sessionId: session.id });
+  return session;
+}
+
+async function openAt(streamId: string, session: Session) {
+  rememberTab(streamId, "context");
+  const client = new QueryClient();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <StreamView
+          chrome={null}
+          streamId={streamId}
+          onSelectStream={() => undefined}
+          onLeaving={() => () => undefined}
+          onOpenWorkflow={() => undefined}
+          onOpenWorkflowRun={() => undefined}
+          onMaximizePreview={() => undefined}
+          destination={{
+            type: "session_output",
+            sessionId: session.id,
+            turnId: session.currentTurnId ?? "",
+          }}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  await settle();
+  return {
+    host,
+    close: () => {
+      act(() => {
+        root.unmount();
+      });
+      client.clear();
+      host.remove();
+    },
+  };
+}
+
+it("ends sessions from their rows in the menu, by pointer or by key", async () => {
+  const [summary] = await mockBackend.listStreams();
+  if (!summary) throw new Error("Expected a preview stream");
+  const id = summary.stream.id;
+  const first = await startStopped(id, "Row end first");
+  const shown = await startStopped(id, "Row end shown");
+  const other = await startStopped(id, "Row end other");
+  const working = await startHanging(id, "Row end working");
+
+  const stream = await openAt(id, shown);
+  try {
+    const picker = stream.host.querySelector(".sessions-head .session-picker");
+    const shownTitle = () => picker?.querySelector(".session-picker-title")?.textContent;
+    expect(shownTitle()).toBe(shown.title);
+
+    const button = picker?.querySelector<HTMLButtonElement>(".session-picker-button");
+    if (!button) throw new Error("Expected the session picker");
+    act(() => {
+      button.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    await settle(50);
+    const menu = document.querySelector<HTMLElement>(".session-picker-menu");
+    if (!menu) throw new Error("Expected the picker's menu");
+
+    // New session comes first, above the sessions.
+    const [command, separator, group] = [...menu.children];
+    expect(command?.textContent).toBe("New session");
+    expect(separator?.getAttribute("role")).toBe("separator");
+    expect(group?.classList).toContain("session-picker-group");
+
+    const row = (session: Session) => {
+      const found = [...menu.querySelectorAll<HTMLElement>("[role='option']")].find(
+        (option) =>
+          option.querySelector(".session-picker-option-title")?.textContent === session.title,
+      );
+      if (!found) throw new Error(`No row for ${session.title}`);
+      return found;
+    };
+    const groupOf = (session: Session) => {
+      let heading: string | null = null;
+      for (const child of menu.children) {
+        if (child.classList.contains("session-picker-group")) heading = child.textContent;
+        if (child === row(session)) return heading;
+      }
+      return null;
+    };
+    const endButton = (session: Session) =>
+      row(session).querySelector<HTMLButtonElement>(".session-picker-end");
+
+    // Only open sessions that have stopped working can be ended.
+    expect(endButton(first)).not.toBeNull();
+    expect(endButton(shown)).not.toBeNull();
+    expect(endButton(working)).toBeNull();
+    expect(row(working).hasAttribute("aria-keyshortcuts")).toBe(false);
+    expect(endButton(shown)?.getAttribute("aria-hidden")).toBe("true");
+    expect(endButton(shown)?.tabIndex).toBe(-1);
+
+    // Ending a session that isn't on screen leaves the one on screen.
+    act(() => {
+      endButton(other)?.click();
+    });
+    await settle();
+    expect(shownTitle()).toBe(shown.title);
+    expect(groupOf(other)).toBe("Ended");
+    expect(endButton(other)).toBeNull();
+    expect(document.querySelector(".session-picker-menu")).toBe(menu);
+
+    // ⌫ ends the focused row. Ending the one on screen moves to the next open one.
+    act(() => {
+      row(shown).dispatchEvent(
+        new PointerEvent("pointermove", { bubbles: true, screenX: 10, screenY: 10 }),
+      );
+    });
+    expect(row(shown).hasAttribute("data-focus")).toBe(true);
+    act(() => {
+      menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }));
+    });
+    await settle();
+    expect(shownTitle()).toBe(working.title);
+    expect(groupOf(shown)).toBe("Ended");
+    const detail = await mockBackend.streamDetail(id);
+    const ended = (session: Session) =>
+      detail.sessions.find((item) => item.session.id === session.id)?.session.endedAt ?? null;
+    expect(ended(other)).not.toBeNull();
+    expect(ended(shown)).not.toBeNull();
+    expect(ended(first)).toBeNull();
+  } finally {
+    stream.close();
+    await mockBackend.dispatch({ type: "interrupt_session", sessionId: working.id });
+  }
+});

@@ -1,0 +1,223 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+
+import { backend } from "../api";
+import { streamCodeQuery } from "../api/queries";
+import type { CodeFile } from "../bindings/CodeFile";
+import type { SessionSummary } from "../bindings/SessionSummary";
+import type { StreamId } from "../bindings/StreamId";
+import {
+  editsEnded,
+  nextChange,
+  nextLookDelay,
+  pruneEdits,
+  worktreeChanged,
+  worktreeEdits,
+  writesCode,
+  writingFinished,
+  writingStarted,
+  type LiveEdit,
+} from "../lib/liveEdits";
+import { isActive } from "./SessionView";
+
+/** The ids of the sessions that pass `keep`, as one stable string. */
+const sessionIds = (
+  sessions: readonly SessionSummary[] | undefined,
+  keep: (session: SessionSummary["session"]) => boolean,
+) =>
+  (sessions ?? [])
+    .filter(({ session }) => keep(session))
+    .map(({ session }) => session.id)
+    .sort()
+    .join("\n");
+
+/** One session's live events, for as long as it works. */
+interface Attachment {
+  token: number | null;
+  released: boolean;
+}
+
+function release(sessionId: string, attachment: Attachment) {
+  attachment.released = true;
+  if (attachment.token !== null) void backend.detachSession(sessionId, attachment.token);
+}
+
+const nothing = () => undefined;
+
+/**
+ * Code the stream's working sessions are writing, and the moment it was last
+ * looked at. While an agent writes code, the worktree is read every couple of
+ * seconds (less often while nothing changes), and right away when an agent
+ * reports an edit or ends its turn: agents often edit from the shell, which
+ * they don't report. `active` says whether any session is working.
+ */
+export function useLiveEdits(
+  streamId: StreamId,
+  sessions: readonly SessionSummary[] | undefined,
+): { edits: LiveEdit[]; now: number; active: boolean } {
+  const client = useQueryClient();
+  const [edits, setEdits] = useState<LiveEdit[]>([]);
+  const [now, setNow] = useState(() => Date.now());
+  const working = useMemo(
+    () => sessionIds(sessions, (session) => isActive(session.state)),
+    [sessions],
+  );
+  // Sessions writing code this moment, not waiting on someone: the worktree
+  // is read on a timer only while there are some.
+  const busy = useMemo(
+    () =>
+      sessionIds(sessions, (session) => session.state === "working" && writesCode(session.task)),
+    [sessions],
+  );
+  const active = working !== "";
+
+  // A session that stopped working leaves its in-progress marks behind.
+  const [watched, setWatched] = useState(working);
+  if (watched !== working) {
+    setWatched(working);
+    const ids = new Set(working.split("\n"));
+    setEdits((current) => editsEnded(current, ids));
+  }
+
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // Reads the worktree now, while sessions work.
+  const lookNow = useRef<() => void>(nothing);
+  const polling = useRef(busy !== "");
+
+  useEffect(() => {
+    if (!active) return;
+    // Once the sessions stop, no more looks are scheduled; one already asked
+    // for (the turn ending) still happens.
+    let stopped = false;
+    let looking = false;
+    let again = false;
+    // The worktree's files at the last look: the first look is where things stand.
+    let seen: CodeFile[] | null = null;
+    let delay: number | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const branch = streamCodeQuery(streamId, { type: "branch" });
+    const schedule = (changed: boolean) => {
+      clearTimeout(timer);
+      delay = nextLookDelay(delay, changed);
+      if (!stopped && polling.current) timer = setTimeout(() => void look(), delay);
+    };
+    const look = async () => {
+      if (looking) {
+        again = true;
+        return;
+      }
+      looking = true;
+      let changed = false;
+      try {
+        const code = await backend.streamCode(streamId, { type: "branch" });
+        // A look started before the turn ended still counts; leaving the stream doesn't.
+        if (!mounted.current) return;
+        const after = code?.files ?? [];
+        const previous = seen;
+        seen = after;
+        if (previous === null || !worktreeChanged(previous, after)) return;
+        changed = true;
+        const at = Date.now();
+        setEdits((current) => worktreeEdits(current, previous, after, at));
+        setNow(at);
+        // The list catches up; changed files show their turn as they type.
+        client.setQueryData(branch.queryKey, code);
+      } catch {
+        // No worktree yet, or git is busy: the next look tries again.
+      } finally {
+        looking = false;
+        if (again && mounted.current) {
+          again = false;
+          void look();
+        } else schedule(changed);
+      }
+    };
+    lookNow.current = () => {
+      delay = null;
+      void look();
+    };
+    void look();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      lookNow.current = nothing;
+    };
+  }, [active, streamId, client]);
+
+  // An agent starting to write again reads the worktree right away.
+  useEffect(() => {
+    const was = polling.current;
+    polling.current = busy !== "";
+    if (polling.current && !was) lookNow.current();
+  }, [busy]);
+
+  // Each working session's events, attached once while it works.
+  const attached = useRef(new Map<string, Attachment>());
+  useEffect(() => {
+    const map = attached.current;
+    const ids = new Set(working === "" ? [] : working.split("\n"));
+    for (const [sessionId, attachment] of map) {
+      if (ids.has(sessionId)) continue;
+      map.delete(sessionId);
+      release(sessionId, attachment);
+    }
+    for (const sessionId of ids) {
+      if (map.has(sessionId)) continue;
+      const attachment: Attachment = { token: null, released: false };
+      map.set(sessionId, attachment);
+      void backend
+        .attachSession(sessionId, (event) => {
+          if (map.get(sessionId) !== attachment) return;
+          if (event.type === "item_started" && event.item.type === "file_change") {
+            const paths = event.item.changes.map((change) => change.path);
+            setEdits((current) => writingStarted(current, sessionId, event.itemId, paths));
+          } else if (event.type === "item_completed") {
+            const { itemId, item } = event.record;
+            if (item.type === "file_change") {
+              setEdits((current) => writingFinished(current, itemId));
+              lookNow.current();
+            } else if (item.type === "turn_diff") lookNow.current();
+          }
+        })
+        .then((token) => {
+          if (attachment.released) void backend.detachSession(sessionId, token);
+          else attachment.token = token;
+        })
+        // A session that ended between listing and attaching has nothing to show.
+        .catch(nothing);
+    }
+  }, [working]);
+  useEffect(() => {
+    const map = attached.current;
+    return () => {
+      for (const [sessionId, attachment] of map) release(sessionId, attachment);
+      map.clear();
+    };
+  }, []);
+
+  // Redraw when a file starts or stops typing, and drop the ones done.
+  useEffect(() => {
+    const next = nextChange(edits, now);
+    if (next === null) return;
+    const timer = setTimeout(
+      () => {
+        const at = Date.now();
+        setEdits((current) => pruneEdits(current, at));
+        setNow(at);
+      },
+      Math.max(0, next - Date.now()),
+    );
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [edits, now]);
+
+  return { edits, now, active };
+}

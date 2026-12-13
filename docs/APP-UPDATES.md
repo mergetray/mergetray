@@ -1,0 +1,110 @@
+# App updates
+
+See also the [local updater test harness](LOCAL-UPDATER.md) for running packaged
+updater verification locally.
+
+Manually run **Actions → Build macOS app → Run workflow** on `main` to publish
+an update. Merges do not trigger app builds. Each run checks the full gate and
+builds an Apple Silicon app with version
+`0.3.<Build macOS app workflow run number>`. The version is embedded in the app
+and the release metadata; rerunning a workflow keeps its version. Local builds
+keep their existing configuration and do not require the release signing key.
+`pnpm install:app` refuses to replace an app with a different version, including
+a CI `0.3.N` app, with the local `0.1.0` build. It checks again after building,
+before replacement. Use in-app updates for CI builds and `pnpm dev` for isolated
+development; the local installer does not join the update feed.
+
+CI merges `tauri.updater.conf.json`, signs the Tauri updater package with
+`TAURI_SIGNING_PRIVATE_KEY` from repository Actions secrets, verifies the
+archive's extracted app with `codesign` and checks that `LICENSE`, `NOTICE`, and
+`THIRD-PARTY-LICENSES.txt` are bundled in `Contents/Resources/`, and publishes
+the signed archive (`MergeTray.app.tar.gz`, `MergeTray.app.tar.gz.sig`, and
+`release.json`) to a GitHub Release (`v0.3.N`) on `mergetray/mergetray`. Signing
+and publishing are guarded to `mergetray/mergetray` on `refs/heads/main`, so
+forks and manual dispatches of other branches are skipped and never signed or
+published.
+
+`.github/release-notes.txt` is embedded in each release's `release.json` as
+initial/fallback release notes. When `WEBSITE_DISPATCH_TOKEN` is configured,
+both `Build macOS app` and docs merges on `main` (`.github/workflows/notify-website.yml`)
+dispatch a rebuild in `mergetray/website`, which pulls `apps/docs/` and the
+latest signed GitHub Release from `mergetray/mergetray` to publish
+`mergetray.com/docs/` and `mergetray.com/updates/` together. Neither the
+signing key nor any Apple credentials live in the website repository.
+
+- Feed: `https://mergetray.com/updates/latest.json`
+- Package: `https://mergetray.com/updates/<full commit>/MergeTray.app.tar.gz`
+- Build identity metadata: `https://mergetray.com/updates/edge.json`
+
+The manifest uses Tauri's static updater format, including version, notes,
+publication date, platform, download URL and signature. Public downloads need no
+GitHub account. Pages contains the latest package; a checked update whose package
+has since been replaced may return 404. Check again to get the current release.
+Artifacts are retained for 90 days so a website-only rebuild can republish the
+latest build. If that artifact expires, build main again first.
+
+The core observes the update feed on startup and every 30 minutes, independently
+of the interface. Background checks update status without writing action logs;
+manual checks remain human actions.
+Checks retain the known candidate while checking and on feed failures. A
+successful check may replace or clear it. The confirmation dialog keeps the
+version and notes it opened with; the install action refuses a different current
+version and asks the person to review it again.
+The bottom-left **Update available…** button opens release notes and an explicit
+**Update and restart** confirmation. Settings → General retains manual checking.
+Download, signature verification, extraction, replacement and restart use the
+existing Rust updater actions. Before confirmation, the update dialog displays
+how many terminals and streams are currently running and warns that applying the
+update interrupts running work. Once confirmed, `UpdateAndRestart` takes an
+exclusive core action lease (blocking concurrent actions and pausing new actions
+and automation admission), downloads and installs the verified package, shuts
+down active agent sessions and terminals, and restarts the app.
+
+Replacing `MergeTray.app` manually leaves
+`~/Library/Application Support/com.mergetray.app/` and `~/.mergetray/worktrees`
+in place. Database migrations have no automatic rollback, so quit the app and
+back up `~/Library/Application Support/com.mergetray.app/` before updating. Do
+not run an older app against a newer database schema.
+
+The updater signature authenticates packages but is separate from Apple signing.
+CI requires a Developer ID Application certificate and notarization credentials.
+Tauri signs with hardened runtime (its default), submits to Apple, and staples
+the ticket before creating the updater archive. CI checks the ticket and
+Gatekeeper assessment on both the built app and the extracted updater package.
+Do not bypass Gatekeeper to install a blocked build.
+
+Publication contract tests cover build selection, artifact identity and expiry,
+metadata previews, API failures, and feed publishing. Cryptographic signature
+verification is owned by Tauri. Run the [local updater test harness](LOCAL-UPDATER.md)
+(`scripts/local-updater.py`) when changing signing or updater packaging.
+
+Protect and back up the private signing key in a password manager or equivalent
+secure storage. GitHub secrets cannot be read back. Losing the key requires a
+manual installation of a build with a replacement public key. Never generate a
+fresh key on every build or commit a private key.
+
+## App launch counts
+
+To enable launch counting in release builds, add a dedicated site in Plausible
+and set the repository Actions variable `MERGETRAY_PLAUSIBLE_SITE` to its site
+domain (a hostname without a scheme or path). Leave the variable empty to ship
+with counting disabled. Use the Pages report's total pageviews for each
+`/versions/<version>` path to count launches by build.
+
+## Apple signing credentials
+
+Following [Tauri's macOS signing setup](https://v2.tauri.app/distribute/sign/macos/),
+configure these repository Actions secrets before running the macOS workflow:
+
+- `APPLE_CERTIFICATE`: base64-encoded Developer ID Application `.p12`, including its private key.
+- `APPLE_CERTIFICATE_PASSWORD`: the `.p12` export password.
+- `APPLE_SIGNING_IDENTITY`: the exact Developer ID Application identity from `security find-identity -v -p codesigning`.
+- `APPLE_API_ISSUER`: the App Store Connect team API key issuer ID.
+- `APPLE_API_KEY`: the API key ID.
+- `APPLE_API_PRIVATE_KEY`: the downloaded `.p8` file contents.
+
+CI imports the certificate into a temporary keychain and removes it and the
+credential files after packaging, including on failure. These Apple credentials
+are separate from `TAURI_SIGNING_PRIVATE_KEY`; retain the existing updater key.
+Keep the bundle identifier `com.mergetray.app` and the same developer
+team across releases so macOS can recognize the app across updates.

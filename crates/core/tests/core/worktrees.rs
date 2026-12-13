@@ -1,0 +1,532 @@
+//! Worktree cleanup: retiring on done, and finding worktrees nothing uses.
+
+use mergetray_core::domain::{Environment, EnvironmentState};
+use mergetray_core::worktrees::{WorktreeEntry, WorktreeKind};
+
+use super::*;
+
+impl Harness {
+    fn worktree_for(&self, stream: StreamId) -> Environment {
+        match self
+            .dispatch(Action::EnsureEnvironment { stream_id: stream })
+            .unwrap()
+        {
+            ActionOutcome::EnvironmentReady { environment, .. } => *environment,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn mark_done(&self, stream: StreamId) {
+        let _done = self
+            .dispatch(Action::SetAttention {
+                stream_id: stream,
+                change: AttentionChange::Done,
+            })
+            .unwrap();
+    }
+
+    fn entry(&self, path: &Path) -> Option<WorktreeEntry> {
+        let wanted = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.core
+            .worktrees()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| Path::new(&entry.path) == wanted)
+    }
+}
+
+/// A worktree of the repository's clone that no stream knows about.
+fn stray_worktree(fixture: &CloneFixture, dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    git(
+        &fixture.clone,
+        &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
+    );
+    path
+}
+
+fn state_of(h: &Harness, stream: StreamId) -> EnvironmentState {
+    h.detail(stream).environment.unwrap().environment.state
+}
+
+#[test]
+fn marking_done_retires_a_worktree_that_loses_nothing() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Finished work", Some(fixture.repository), None);
+    let environment = h.worktree_for(stream);
+    let _sha = commit(
+        Path::new(&environment.path),
+        "the work, committed but not pushed",
+    );
+
+    h.mark_done(stream);
+    assert_eq!(state_of(&h, stream), EnvironmentState::Retired);
+    assert!(!Path::new(&environment.path).exists());
+    // Its files are deleted in the background, from the trash.
+    let trash = h.worktrees.path().join(".trash");
+    wait_until("the trash to empty", || {
+        std::fs::read_dir(&trash).map_or(true, |mut entries| entries.next().is_none())
+    });
+    assert!(
+        h.core
+            .worktrees()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| !entry.path.contains(".trash")),
+        "the trash isn't listed"
+    );
+    // The branch, with its unpushed commit, stays.
+    let branches = git_output(&fixture.clone, &["branch", "--list", &environment.branch]);
+    assert!(branches.contains(&environment.branch), "{branches}");
+    // Two actions in the log: marking done, then retiring.
+    let kinds: Vec<String> = h
+        .core
+        .action_log(2)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.kind)
+        .collect();
+    assert_eq!(kinds, ["retire_environment", "set_attention"]);
+}
+
+#[test]
+fn orphaned_worktrees_are_found_and_removed_only_when_clean() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("In use", Some(fixture.repository), None);
+    let used = h.worktree_for(stream);
+    let group = h.worktrees.path().join("acme-widgets");
+    let orphan = stray_worktree(&fixture, &group, "orphan");
+
+    assert_eq!(
+        h.entry(Path::new(&used.path)).unwrap().kind,
+        WorktreeKind::InUse
+    );
+    let entry = h.entry(&orphan).unwrap();
+    assert_eq!(entry.kind, WorktreeKind::Orphaned);
+    assert_eq!(entry.branch.as_deref(), Some("orphan"));
+    assert_eq!(entry.blocker, None);
+
+    // Uncommitted work blocks removal.
+    std::fs::write(orphan.join("draft.txt"), "keep me").unwrap();
+    let blocked = ApiError::from(
+        h.dispatch(Action::RemoveWorktree {
+            repository_id: fixture.repository,
+            path: orphan.display().to_string(),
+            force: false,
+        })
+        .unwrap_err(),
+    );
+    assert_eq!(blocked.kind, ApiErrorKind::Conflict);
+    assert!(orphan.join("draft.txt").exists());
+
+    std::fs::remove_file(orphan.join("draft.txt")).unwrap();
+    let removed = h
+        .dispatch(Action::RemoveWorktree {
+            repository_id: fixture.repository,
+            path: orphan.display().to_string(),
+            force: false,
+        })
+        .unwrap();
+    assert!(matches!(removed, ActionOutcome::WorktreeRemoved { .. }));
+    assert!(!orphan.exists());
+    assert!(h.entry(&orphan).is_none());
+    // The branch stays.
+    assert!(git_output(&fixture.clone, &["branch", "--list", "orphan"]).contains("orphan"));
+
+    // A stream's worktree can't be removed this way.
+    let refused = ApiError::from(
+        h.dispatch(Action::RemoveWorktree {
+            repository_id: fixture.repository,
+            path: used.path.clone(),
+            force: false,
+        })
+        .unwrap_err(),
+    );
+    assert_eq!(refused.kind, ApiErrorKind::Invalid);
+}
+
+#[test]
+fn worktrees_outside_mergetrays_folder_are_listed_but_never_removed() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = stray_worktree(&fixture, &elsewhere.path().join("folder\n\"é\t"), "mine");
+    let path_env = std::env::var("PATH").unwrap();
+    let paths = mergetray_core::tools::git::Git::new(Path::new("git"), &path_env)
+        .with_isolated_config()
+        .worktree_paths(&fixture.clone)
+        .unwrap();
+    assert!(
+        paths.contains(&outside.canonicalize().unwrap()),
+        "{paths:?}"
+    );
+
+    assert_eq!(h.entry(&outside).unwrap().kind, WorktreeKind::Outside);
+    let refused = ApiError::from(
+        h.dispatch(Action::RemoveWorktree {
+            repository_id: fixture.repository,
+            path: outside.display().to_string(),
+            force: false,
+        })
+        .unwrap_err(),
+    );
+    assert_eq!(refused.kind, ApiErrorKind::Invalid);
+    assert!(outside.exists());
+}
+
+#[test]
+fn cleanup_preserves_files_hidden_by_git_index_flags() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Hidden edits", Some(fixture.repository), None);
+    let environment = h.worktree_for(stream);
+    let orphan = stray_worktree(&fixture, &h.worktrees.path().join("acme-widgets"), "hidden");
+
+    for (path, flag, action) in [
+        (
+            Path::new(&environment.path),
+            "--assume-unchanged",
+            Action::RetireEnvironment {
+                stream_id: stream,
+                force: false,
+            },
+        ),
+        (
+            orphan.as_path(),
+            "--skip-worktree",
+            Action::RemoveWorktree {
+                repository_id: fixture.repository,
+                path: orphan.display().to_string(),
+                force: false,
+            },
+        ),
+    ] {
+        std::fs::write(path.join("hidden.txt"), "committed").unwrap();
+        git(path, &["add", "hidden.txt"]);
+        let _sha = commit(path, "tracked file");
+        git(path, &["update-index", flag, "hidden.txt"]);
+        std::fs::write(path.join("hidden.txt"), "keep these edits").unwrap();
+        assert!(git_output(path, &["status", "--porcelain"]).is_empty());
+
+        let error = h.dispatch(action).unwrap_err();
+        assert!(error.to_string().contains("index flags"), "{error}");
+        assert!(
+            h.entry(path)
+                .unwrap()
+                .blocker
+                .unwrap()
+                .contains("index flags")
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("hidden.txt")).unwrap(),
+            "keep these edits"
+        );
+        assert_eq!(
+            h.core.action_log(1).unwrap()[0].status,
+            ActionStatus::Failed
+        );
+    }
+}
+
+#[test]
+fn cleanup_preserves_detached_worktree_history_until_a_branch_is_created() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Detached work", Some(fixture.repository), None);
+    let environment = h.worktree_for(stream);
+    let orphan = stray_worktree(
+        &fixture,
+        &h.worktrees.path().join("acme-widgets"),
+        "detached",
+    );
+
+    for (path, action) in [
+        (
+            Path::new(&environment.path),
+            Action::RetireEnvironment {
+                stream_id: stream,
+                force: false,
+            },
+        ),
+        (
+            orphan.as_path(),
+            Action::RemoveWorktree {
+                repository_id: fixture.repository,
+                path: orphan.display().to_string(),
+                force: false,
+            },
+        ),
+    ] {
+        git(path, &["checkout", "-q", "--detach"]);
+        let sha = commit(path, &format!("only reachable from {}", path.display()));
+        assert!(
+            git_output(
+                path,
+                &[
+                    "for-each-ref",
+                    "--contains",
+                    &sha,
+                    "--format=%(refname)",
+                    "refs/heads"
+                ]
+            )
+            .is_empty()
+        );
+
+        let blocker = h.entry(path).unwrap().blocker.unwrap();
+        assert!(blocker.contains("detached HEAD"), "{blocker}");
+        let error = h.dispatch(action).unwrap_err();
+        assert!(error.to_string().contains("detached HEAD"), "{error}");
+        assert_eq!(
+            h.core.action_log(1).unwrap()[0].status,
+            ActionStatus::Failed
+        );
+        assert_eq!(git_output(path, &["rev-parse", "HEAD"]), sha);
+        git(path, &["switch", "-q", "-c", &format!("keep-{sha}")]);
+    }
+
+    // Retirement requires the stream's recorded branch; the rescue branch stays.
+    git(
+        Path::new(&environment.path),
+        &["switch", "-q", &environment.branch],
+    );
+    h.mark_done(stream);
+    assert_eq!(state_of(&h, stream), EnvironmentState::Retired);
+    assert!(matches!(
+        h.dispatch(Action::CleanUpWorktrees { force: false })
+            .unwrap(),
+        ActionOutcome::WorktreesCleanedUp { cleaned: 1 }
+    ));
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn clean_up_all_removes_every_safe_worktree() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let group = h.worktrees.path().join("acme-widgets");
+
+    let finished = h.create("Finished", Some(fixture.repository), None);
+    let finished_environment = h.worktree_for(finished);
+    let finished_draft = Path::new(&finished_environment.path).join("draft.txt");
+    std::fs::write(&finished_draft, "keep until done").unwrap();
+    h.mark_done(finished);
+    std::fs::remove_file(finished_draft).unwrap();
+
+    let blocked = h.create("Blocked", Some(fixture.repository), None);
+    let blocked_environment = h.worktree_for(blocked);
+    std::fs::write(
+        Path::new(&blocked_environment.path).join("draft.txt"),
+        "keep me",
+    )
+    .unwrap();
+    h.mark_done(blocked);
+
+    let orphan = stray_worktree(&fixture, &group, "orphan");
+    let blocked_orphan = stray_worktree(&fixture, &group, "blocked-orphan");
+    std::fs::write(blocked_orphan.join("draft.txt"), "keep me").unwrap();
+    let missing = stray_worktree(&fixture, &group, "missing");
+    std::fs::remove_dir_all(&missing).unwrap();
+
+    let outcome = h
+        .dispatch(Action::CleanUpWorktrees { force: false })
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ActionOutcome::WorktreesCleanedUp { cleaned: 3 }
+    ));
+    assert_eq!(state_of(&h, finished), EnvironmentState::Retired);
+    assert!(!orphan.exists());
+    assert!(h.entry(&missing).is_none());
+    assert_eq!(state_of(&h, blocked), EnvironmentState::Active);
+    assert!(blocked_orphan.exists());
+
+    let records = h.core.action_log(10).unwrap();
+    for kind in [
+        "clean_up_worktrees",
+        "retire_environment",
+        "remove_worktree",
+        "prune_worktrees",
+    ] {
+        assert!(
+            records
+                .iter()
+                .any(|record| { record.kind == kind && record.status == ActionStatus::Succeeded })
+        );
+    }
+}
+
+#[test]
+fn force_clean_up_closes_terminals_and_discards_uncommitted_changes() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let group = h.worktrees.path().join("acme-widgets");
+
+    // 1. A clean finished stream (removed by safe cleanup first).
+    let clean = h.create("Clean finished", Some(fixture.repository), None);
+    let clean_env = h.worktree_for(clean);
+    let clean_draft = Path::new(&clean_env.path).join("temp.txt");
+    std::fs::write(&clean_draft, "hold until done").unwrap();
+    h.mark_done(clean);
+    std::fs::remove_file(clean_draft).unwrap();
+
+    // 2. A finished stream with uncommitted changes.
+    let dirty = h.create("Dirty finished", Some(fixture.repository), None);
+    let dirty_env = h.worktree_for(dirty);
+    std::fs::write(
+        Path::new(&dirty_env.path).join("untracked.txt"),
+        "discard me",
+    )
+    .unwrap();
+    h.mark_done(dirty);
+
+    // 3. A finished stream with an open terminal AND uncommitted changes.
+    let with_terminal = h.create("Terminal finished", Some(fixture.repository), None);
+    let terminal_env = h.worktree_for(with_terminal);
+    let _opened = h
+        .dispatch(Action::OpenTerminal {
+            stream_id: with_terminal,
+            rows: 24,
+            cols: 100,
+        })
+        .unwrap();
+    std::fs::write(Path::new(&terminal_env.path).join("wip.txt"), "discard me").unwrap();
+    h.mark_done(with_terminal);
+
+    // 4. A dirty orphaned worktree.
+    let dirty_orphan = stray_worktree(&fixture, &group, "dirty-orphan");
+    std::fs::write(dirty_orphan.join("draft.txt"), "discard me").unwrap();
+
+    // 5. A finished stream with a hard blocker (detached HEAD): never force-cleaned.
+    let detached = h.create("Detached finished", Some(fixture.repository), None);
+    let detached_env = h.worktree_for(detached);
+    git(
+        Path::new(&detached_env.path),
+        &["checkout", "-q", "--detach"],
+    );
+    let _sha = commit(Path::new(&detached_env.path), "unreferenced commit");
+    h.mark_done(detached);
+
+    let dirty_entry = h.entry(Path::new(&dirty_env.path)).unwrap();
+    assert!(dirty_entry.blocker.is_some());
+    assert!(dirty_entry.force_cleanable);
+
+    let terminal_entry = h.entry(Path::new(&terminal_env.path)).unwrap();
+    assert!(terminal_entry.blocker.is_some());
+    assert!(terminal_entry.force_cleanable);
+
+    let orphan_entry = h.entry(&dirty_orphan).unwrap();
+    assert!(orphan_entry.blocker.is_some());
+    assert!(orphan_entry.force_cleanable);
+
+    let detached_entry = h.entry(Path::new(&detached_env.path)).unwrap();
+    assert!(detached_entry.blocker.is_some());
+    assert!(!detached_entry.force_cleanable);
+
+    // Safe cleanup removes only the clean finished stream.
+    let safe = h
+        .dispatch(Action::CleanUpWorktrees { force: false })
+        .unwrap();
+    assert!(matches!(
+        safe,
+        ActionOutcome::WorktreesCleanedUp { cleaned: 1 }
+    ));
+    assert_eq!(state_of(&h, clean), EnvironmentState::Retired);
+    assert_eq!(state_of(&h, dirty), EnvironmentState::Active);
+    assert_eq!(state_of(&h, with_terminal), EnvironmentState::Active);
+    assert!(dirty_orphan.exists());
+
+    // Force cleanup closes terminals and removes the dirty finished & orphaned worktrees,
+    // keeping their branches, while leaving the hard-blocked detached-HEAD stream alone.
+    let forced = h
+        .dispatch(Action::CleanUpWorktrees { force: true })
+        .unwrap();
+    assert!(matches!(
+        forced,
+        ActionOutcome::WorktreesCleanedUp { cleaned: 3 }
+    ));
+    assert_eq!(state_of(&h, dirty), EnvironmentState::Retired);
+    assert!(!Path::new(&dirty_env.path).exists());
+    assert_eq!(state_of(&h, with_terminal), EnvironmentState::Retired);
+    assert!(!Path::new(&terminal_env.path).exists());
+    assert!(
+        h.detail(with_terminal)
+            .terminals
+            .iter()
+            .all(|terminal| !terminal.running),
+        "running terminal should be closed"
+    );
+    assert!(!dirty_orphan.exists());
+    assert_eq!(state_of(&h, detached), EnvironmentState::Active);
+    assert!(Path::new(&detached_env.path).exists());
+
+    // Branches stay.
+    for branch in [&dirty_env.branch, &terminal_env.branch, "dirty-orphan"] {
+        assert!(
+            git_output(&fixture.clone, &["branch", "--list", branch]).contains(branch),
+            "branch {branch} should remain"
+        );
+    }
+
+    let records = h.core.action_log(20).unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.kind == "close_terminal" && r.status == ActionStatus::Succeeded)
+    );
+}
+
+#[test]
+fn force_retire_respects_hard_blockers_and_policy() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Hard blocked", Some(fixture.repository), None);
+    let environment = h.worktree_for(stream);
+    let _opened = h
+        .dispatch(Action::OpenTerminal {
+            stream_id: stream,
+            rows: 24,
+            cols: 100,
+        })
+        .unwrap();
+    git(
+        Path::new(&environment.path),
+        &["checkout", "-q", "--detach"],
+    );
+    let _sha = commit(Path::new(&environment.path), "detached commit");
+    h.mark_done(stream);
+
+    // Automation cannot force-retire.
+    let denied = ApiError::from(
+        h.core
+            .dispatch(
+                Actor::Automation,
+                Action::RetireEnvironment {
+                    stream_id: stream,
+                    force: true,
+                },
+            )
+            .unwrap_err(),
+    );
+    assert_eq!(denied.kind, ApiErrorKind::Invalid);
+
+    // Even a human cannot force-retire past a hard blocker, and the running terminal stays open.
+    let error = h
+        .dispatch(Action::RetireEnvironment {
+            stream_id: stream,
+            force: true,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("detached HEAD"), "{error}");
+    assert!(
+        h.detail(stream)
+            .terminals
+            .iter()
+            .any(|terminal| terminal.running),
+        "terminal should not be closed when a hard blocker prevents retirement"
+    );
+}

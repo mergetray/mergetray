@@ -1,0 +1,259 @@
+import { useSessionImage } from "../api/queries";
+import { Checkbox } from "./Checkbox";
+import { createContext, memo, useContext, type ReactNode } from "react";
+import { useMutation } from "@tanstack/react-query";
+import type { SessionId } from "../bindings/SessionId";
+import { apiErrorOf, backend } from "../api";
+import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
+import { taskBoxes } from "../lib/markdownTasks";
+import { CodeBlock } from "./CodeBlock";
+
+export const ImageSession = createContext<SessionId | null>(null);
+
+/** Task boxes as one render numbers them, in the order `taskBoxes` finds them. */
+interface Tasks {
+  next: number;
+  /** Tick or untick the task at this index; null when the boxes are read-only. */
+  onTask: ((index: number, checked: boolean) => void) | null;
+}
+
+/** Text a person, an agent, or an issue tracker wrote, shown as Markdown.
+ * With `onTask`, its task boxes can be ticked. */
+export const Prose = memo(function Prose({
+  text,
+  muted = false,
+  onTask = null,
+}: {
+  text: string;
+  muted?: boolean;
+  onTask?: ((index: number, checked: boolean) => void) | null;
+}) {
+  const blocks = parseMarkdown(text);
+  // Boxes the source scan and the parser disagree on stay read-only.
+  const tickable = onTask !== null && countTasks(blocks) === taskBoxes(text).length;
+  const tasks: Tasks = { next: 0, onTask: tickable ? onTask : null };
+  return <div className={muted ? "prose prose-muted" : "prose"}>{renderBlocks(blocks, tasks)}</div>;
+});
+
+function countTasks(blocks: readonly Block[]): number {
+  let count = 0;
+  for (const block of blocks) {
+    if (block.kind === "list")
+      for (const item of block.items)
+        count += (item.checked === null ? 0 : 1) + countTasks(item.blocks);
+    else if (block.kind === "quote" || block.kind === "details") count += countTasks(block.blocks);
+  }
+  return count;
+}
+
+function renderBlocks(blocks: readonly Block[], tasks: Tasks): ReactNode[] {
+  return blocks.map((block, index) => renderBlock(block, index, tasks));
+}
+
+function renderBlock(block: Block, key: number, tasks: Tasks): ReactNode {
+  switch (block.kind) {
+    case "code":
+      return <CodeBlock key={key} text={block.text} language={block.language} />;
+    case "paragraph":
+      return <p key={key}>{renderInlines(block.parts)}</p>;
+    case "table":
+      return (
+        <div key={key} className="prose-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                {block.headers.map((cell, index) => (
+                  <th key={index} scope="col">
+                    {renderInlines(cell, true)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {block.rows.map((row, index) => (
+                <tr key={index}>
+                  {row.map((cell, cellIndex) => (
+                    <td key={cellIndex}>{renderInlines(cell, true)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    case "heading": {
+      const Heading = block.level <= 1 ? "h3" : block.level === 2 ? "h4" : "h5";
+      return <Heading key={key}>{renderInlines(block.parts)}</Heading>;
+    }
+    case "list": {
+      const items = block.items.map((item, index) => {
+        if (item.checked === null) return <li key={index}>{renderBlocks(item.blocks, tasks)}</li>;
+        const task = tasks.next;
+        tasks.next += 1;
+        const { onTask } = tasks;
+        return (
+          <li key={index} className="prose-task">
+            <Checkbox
+              compact
+              hideLabel
+              checked={item.checked}
+              disabled={onTask === null}
+              label="Task"
+              onChange={(checked) => {
+                onTask?.(task, checked);
+              }}
+            />
+            <div>{renderBlocks(item.blocks, tasks)}</div>
+          </li>
+        );
+      });
+      return block.ordered ? (
+        <ol key={key} start={block.start}>
+          {items}
+        </ol>
+      ) : (
+        <ul key={key}>{items}</ul>
+      );
+    }
+    case "details":
+      return (
+        <details key={key} open={block.open}>
+          <summary>{renderInlines(block.summary)}</summary>
+          {renderBlocks(block.blocks, tasks)}
+        </details>
+      );
+    case "quote":
+      return <blockquote key={key}>{renderBlocks(block.blocks, tasks)}</blockquote>;
+    case "rule":
+      return <hr key={key} />;
+  }
+}
+
+function renderInlines(parts: readonly Inline[], inTable = false): ReactNode[] {
+  return parts.map((part, index) => renderInline(part, index, inTable));
+}
+
+function renderInline(part: Inline, key: number, inTable = false): ReactNode {
+  switch (part.kind) {
+    case "text":
+      return <span key={key}>{part.text}</span>;
+    case "code":
+      return <code key={key}>{part.text}</code>;
+    case "strong":
+      return <strong key={key}>{renderInlines(part.parts, inTable)}</strong>;
+    case "emphasis":
+      return <em key={key}>{renderInlines(part.parts, inTable)}</em>;
+    case "strike":
+      return <s key={key}>{renderInlines(part.parts, inTable)}</s>;
+    case "image":
+      return <MarkdownImage key={key} image={part} compact={inTable} />;
+    case "link":
+      return part.external ? (
+        <a
+          key={key}
+          href={part.href}
+          className="prose-link"
+          onClick={(event) => {
+            event.preventDefault();
+            void backend.openUrl(part.href);
+          }}
+        >
+          {part.text}
+        </a>
+      ) : (
+        <FileLink key={key} href={part.href} text={part.text} />
+      );
+  }
+}
+
+function MarkdownImage({
+  image,
+  compact = false,
+}: {
+  image: Extract<Inline, { kind: "image" }>;
+  compact?: boolean;
+}) {
+  const sessionId = useContext(ImageSession);
+  const preview = useSessionImage(sessionId, image.href, !image.external);
+  if (image.external)
+    return (
+      <a
+        className="prose-link"
+        href={image.href}
+        title={image.href}
+        onClick={(event) => {
+          event.preventDefault();
+          void backend.openUrl(image.href);
+        }}
+      >
+        {compact ? image.text : `Open image: ${image.text}`}
+      </a>
+    );
+  return preview.data ? (
+    <img className="prose-image" src={preview.data} alt={image.text} loading="lazy" />
+  ) : (
+    <span title={image.href}>
+      {image.text}
+      {preview.error && `: ${apiErrorOf(preview.error).message}`}
+    </span>
+  );
+}
+
+/** Parses a local file link destination for a session, rejecting remote hosts,
+ * unsupported URI schemes, and malformed percent-escapes. */
+export function parseSessionFileLink(href: string): string | null {
+  const cleaned = href.replace(/:\d+(?::\d+)?$|#L\d+(?:C\d+)?(?:-L\d+)?$/g, "");
+  if (cleaned === "") return null;
+  if (/^file:\/\//i.test(cleaned)) {
+    try {
+      const url = new URL(cleaned);
+      if (url.host !== "" && url.host !== "localhost") return null;
+      const decoded = decodeURIComponent(url.pathname);
+      return decoded === "" ? null : decoded;
+    } catch {
+      return null;
+    }
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) return null;
+  try {
+    const decoded = decodeURIComponent(cleaned);
+    return decoded === "" ? null : decoded;
+  } catch {
+    return null;
+  }
+}
+
+function FileLink({ href, text }: { href: string; text: string }) {
+  const sessionId = useContext(ImageSession);
+  const parsedPath = sessionId === null ? null : parseSessionFileLink(href);
+  const reveal = useMutation({
+    mutationFn: async () => {
+      if (sessionId === null || parsedPath === null) {
+        throw new Error("File link is outside a session working folder");
+      }
+      const verified = await backend.sessionFilePath(sessionId, parsedPath);
+      await backend.revealPath(verified);
+    },
+  });
+  if (sessionId === null || parsedPath === null) {
+    return <span>{text}</span>;
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="prose-link"
+        title={`Show in Finder: ${href}`}
+        onClick={() => {
+          reveal.mutate();
+        }}
+        disabled={reveal.isPending}
+        aria-busy={reveal.isPending}
+      >
+        {reveal.isPending ? "Opening… " : ""}
+        {text}
+      </button>
+      {reveal.error && <span role="alert"> {apiErrorOf(reveal.error).message}</span>}
+    </>
+  );
+}

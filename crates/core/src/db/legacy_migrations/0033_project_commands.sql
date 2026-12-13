@@ -1,0 +1,2 @@
+ALTER TABLE projects ADD COLUMN launch_command TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN checks_command TEXT NOT NULL DEFAULT '';

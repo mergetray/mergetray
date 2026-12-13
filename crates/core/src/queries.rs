@@ -1,0 +1,3032 @@
+//! Read-only views over core state. Queries never change state and are not logged.
+//! Readiness facts combine current records, event-derived activity, query-time
+//! attention, and fresh environment health checks.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use ts_rs::TS;
+
+use crate::actions::{ActionRecord, SourceInput};
+use crate::db::{self, SESSION_WORKING_STATES, WORKFLOW_EXECUTING_STATUSES};
+use crate::domain::{
+    Attention, Environment, EnvironmentKind, IssueRef, LinkedSource, RepoRef, Repository, Stream,
+    StreamLink, StreamOrigin, TerminalSession,
+};
+use crate::environments::{self, EnvironmentHealth};
+use crate::error::CoreError;
+use crate::events::Event;
+use crate::ids::{RepositoryId, SessionId, StreamId};
+use crate::pulls::PullRequest;
+use crate::pulls::store as pull_store;
+use crate::readiness::{self, Facts, Readiness, ReadinessCounts, SessionFact, StreamRef};
+use crate::service::Core;
+use crate::sessions::store as session_store;
+use crate::sessions::{Approval, Session, SessionItemRecord, SessionTurn};
+use crate::sources::parse_reference;
+use crate::time::Timestamp;
+use crate::tools::env::ToolPaths;
+use crate::tools::git::parse_github_remote;
+use crate::tools::limits;
+
+/// Whether a repository's registered clone is still usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RepositoryHealth {
+    Ok,
+    /// Nothing exists at the registered path; the clone was moved or deleted.
+    CloneMissing,
+    /// Something exists at the path, but it is no longer a git checkout.
+    NotARepository,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RepositoryView {
+    pub repository: Repository,
+    pub health: RepositoryHealth,
+    /// Whether Codex's own user config (`config.toml`) already marks this
+    /// repository path as trusted.
+    pub codex_config_trusted: bool,
+}
+
+/// A stream with the derived facts every list needs.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StreamSummary {
+    /// Exact unread sources owned by this stream, including ended sessions.
+    pub unread_sources: Vec<crate::reading::ReadSource>,
+    /// Independent own facts and distinct descendant signals beside legacy readiness.
+    pub status: crate::status::StreamStatus,
+    pub stream: Stream,
+    /// Attention after applying snooze expiry at query time.
+    pub effective_attention: Attention,
+    /// Short reference to the origin source, such as `acme/widgets#12`.
+    pub origin_reference: Option<String>,
+    /// Who owns the attached PR, or how work without a PR started.
+    pub source_label: String,
+    pub last_activity_at: Timestamp,
+    /// Sessions on this stream that are working right now.
+    pub working_sessions: u32,
+    /// Agent requests on this stream waiting for a person.
+    pub pending_approvals: u32,
+    /// What needs doing next, from this stream or its active descendants.
+    pub readiness: Readiness,
+    /// Active descendants that need you, are working, or are waiting.
+    pub descendant_counts: ReadinessCounts,
+    /// When the earliest timed snooze on one of its issue comments ends, so
+    /// the interface can refresh then.
+    pub comment_wakes_at: Option<Timestamp>,
+}
+
+/// Everything the stream overview shows.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StreamDetail {
+    pub stream_workflow: crate::stream_workflow::StreamWorkflowView,
+    pub attached_workflow: crate::workflows::AttachedWorkflowView,
+    pub read_sources: Vec<crate::reading::ReadSource>,
+    pub summary: StreamSummary,
+    pub repository: Option<RepositoryView>,
+    /// From the root down to the direct parent.
+    pub ancestors: Vec<StreamSummary>,
+    /// Every stream under this one, depth first, in any attention state, each
+    /// with its pull request: where a parent sees its whole effort.
+    pub descendants: Vec<DescendantStream>,
+    pub links: Vec<StreamLink>,
+    /// The context doc's revision and agents' edits waiting for a person.
+    pub context: crate::context::ContextState,
+    /// Comments on the context doc, by thread, oldest first.
+    pub context_threads: Vec<crate::context_comments::ContextThread>,
+    /// What the person has done about comments on the linked issues.
+    pub comment_states: Vec<crate::domain::CommentState>,
+    /// Newest first.
+    pub actions: Vec<ActionRecord>,
+    /// Newest first.
+    pub events: Vec<Event>,
+    pub environment: Option<EnvironmentView>,
+    /// Most recent first, running or ended.
+    pub terminals: Vec<TerminalSummary>,
+    /// Most recent first.
+    pub sessions: Vec<SessionSummary>,
+    /// Oldest first.
+    /// A stream has at most one pull request; more work means sub-streams.
+    pub pull_request: Option<PullRequest>,
+    /// The attached PR needs you, independently of sessions and descendant readiness.
+    pub pull_request_needs_you: bool,
+    /// The pull request's open threads for agent comments already closed
+    /// here. GitHub resolves them when the re-review of the fixes is posted.
+    pub fixed_review_threads: u32,
+    /// Manual local review, built by the same core path as suggested tasks.
+    pub review_actions: Vec<readiness::CallToAction>,
+    pub local_comment_actions: Vec<readiness::CallToAction>,
+    pub local_review_actions: Vec<readiness::CallToAction>,
+    /// Manual updates of an open pull request from its base branch.
+    pub branch_update_actions: Vec<readiness::CallToAction>,
+}
+
+/// A stream under another, with its pull request.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DescendantStream {
+    pub summary: StreamSummary,
+    /// 1 for a child, 2 for a grandchild, and so on.
+    pub depth: u32,
+    pub pull_request: Option<PullRequest>,
+}
+
+/// A session with what the overview needs to explain it without opening it.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SessionSummary {
+    pub session: Session,
+    /// The latest thing the agent said, usually the last turn's answer.
+    pub last_message: Option<String>,
+    pub changed_files: Vec<String>,
+    pub commands_run: u32,
+    pub turns: u32,
+    pub pending_approvals: u32,
+    /// A person marked the latest finished turn as reviewed.
+    pub reviewed: bool,
+}
+
+/// Everything the session view shows.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SessionDetail {
+    pub refill_resume_at: Option<Timestamp>,
+    pub read_sources: Vec<crate::reading::ReadSource>,
+    pub unread_sources: Vec<crate::reading::ReadSource>,
+    pub summary: SessionSummary,
+    /// For an agent that runs in a terminal: the latest terminal it ran in.
+    pub terminal: Option<TerminalSummary>,
+    pub items: Vec<SessionItemRecord>,
+    pub turns: Vec<SessionTurn>,
+    pub approvals: Vec<Approval>,
+    pub queued_messages: Vec<crate::sessions::QueuedMessage>,
+    pub task_result: Option<crate::sessions::TaskResult>,
+    /// Harness-provided follow-up suggestion for the latest completed turn, when available.
+    pub suggestion: Option<crate::sessions::SessionSuggestion>,
+}
+
+/// An environment with a quick health check (no subprocesses).
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EnvironmentView {
+    pub environment: Environment,
+    pub health: EnvironmentHealth,
+}
+
+/// A terminal session and the last lines it showed.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TerminalSummary {
+    pub session: TerminalSession,
+    pub running: bool,
+    /// Readable last lines (ANSI removed), oldest first.
+    pub tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunningTerminal {
+    pub terminal: TerminalSession,
+    pub stream_title: String,
+}
+
+/// A thorough look at an environment, using git. Slower than [`EnvironmentView`].
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EnvironmentInspection {
+    pub environment: Environment,
+    pub health: EnvironmentHealth,
+    /// The branch actually checked out, when it differs from the recorded one.
+    pub unexpected_branch: Option<String>,
+    /// Changed paths, including untracked files. `None` when not inspectable.
+    pub changed_paths: Option<u32>,
+    pub commits_ahead_of_base: Option<u32>,
+    /// Commits on the branch that are on no remote.
+    pub unpushed_commits: Option<u32>,
+    pub running_terminals: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum DefaultBranchSource {
+    /// Read locally from `refs/remotes/origin/HEAD`.
+    OriginHead,
+    /// Asked GitHub, because the clone does not record `origin/HEAD`.
+    Github,
+    /// The checked-out local branch, including an unborn branch.
+    LocalHead,
+}
+
+/// What registering a folder as a repository would record.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RepositoryInspection {
+    /// The repository root, which may differ from the folder chosen.
+    pub path: String,
+    pub repo: Option<RepoRef>,
+    pub default_branch: String,
+    pub default_branch_source: DefaultBranchSource,
+    pub existing_repository_id: Option<RepositoryId>,
+}
+
+/// The result of resolving a pasted source reference.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SourceResolution {
+    /// What to pass to `create_stream` or `link_source` for this source.
+    pub input: SourceInput,
+    /// Facts fetched from the source, ready to populate the creation form.
+    pub source: LinkedSource,
+    /// The registered repository for a GitHub issue's repository. Linear issues
+    /// have no repository, so they never match one.
+    pub matched_repository_id: Option<RepositoryId>,
+    /// Streams that already link this source. Informational: a source may
+    /// belong to several streams.
+    pub linked_streams: Vec<StreamSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Diagnostics {
+    pub tools: ToolPaths,
+    pub database_path: Option<String>,
+    pub build: BuildInfo,
+    pub tool_activity: Vec<crate::tools::process::ToolActivity>,
+    /// The most files each process may have open. Tools inherit MergeTray's.
+    pub open_file_limit: Option<u32>,
+    /// Files, pipes, and sockets MergeTray has open.
+    pub open_files: Option<u32>,
+    /// The Codex App Server, while it runs.
+    pub codex: Option<CodexProcess>,
+}
+
+/// The one Codex process every Codex session shares.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CodexProcess {
+    pub pid: u32,
+    /// Files, pipes, and sockets it has open. At the limit, every command
+    /// it runs fails with "Too many open files".
+    pub open_files: Option<u32>,
+    /// Threads MergeTray keeps loaded in it: those with a turn under way.
+    /// Codex unloads the others about a minute after their turn ends.
+    pub threads_loaded: u32,
+}
+
+crate::domain::text_enum!(
+    /// Which kind of app build is running.
+    BuildKind {
+        /// `pnpm dev`: rebuilds on every change, with its own data.
+        Dev => "dev",
+        /// A bundled app, such as the one `pnpm install:app` installs.
+        Release => "release",
+    }
+);
+
+/// What build of the app is running, as the app was compiled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BuildInfo {
+    pub kind: BuildKind,
+    /// The commit it was built from, when the build recorded it (for example
+    /// `e5324c6`, with a note if there were uncommitted changes).
+    pub commit: Option<String>,
+}
+
+const ACTIVITY_LIMIT: u32 = 200;
+const RECENT_TERMINALS: u32 = 5;
+const TAIL_LINES: usize = 12;
+const RECENT_SESSIONS: u32 = 20;
+
+impl Core {
+    pub fn list_repositories(&self) -> Result<Vec<RepositoryView>, CoreError> {
+        let repositories = db::all_repositories(&*self.lock()?)?;
+        Ok(repositories
+            .into_iter()
+            .map(|repository| repository_view(repository, self.deps.codex_home.as_deref()))
+            .collect())
+    }
+
+    /// Every attached pull request, including closed PRs and inactive streams.
+    pub fn list_pull_requests(&self) -> Result<Vec<PullRequest>, CoreError> {
+        pull_store::all(&*self.lock()?)
+    }
+
+    pub fn list_streams(&self) -> Result<Vec<StreamSummary>, CoreError> {
+        let conn = self.lock()?;
+        all_summaries(&conn, self.now())
+    }
+
+    /// Streams with an active agent session or executing workflow run.
+    pub fn working_stream_count(&self) -> Result<usize, CoreError> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM (
+                     SELECT stream_id FROM sessions
+                     WHERE ended_at IS NULL AND state IN {SESSION_WORKING_STATES}
+                     UNION
+                     SELECT stream_id FROM stream_runs
+                     WHERE active = 1 AND json_extract(run_json, '$.state') = 'running'
+                     UNION
+                     SELECT stream_id FROM workflow_runs
+                     WHERE status IN {WORKFLOW_EXECUTING_STATUSES} AND stream_id IS NOT NULL
+                 )"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Shell terminals still running, with the stream needed to find them.
+    pub fn running_terminals(&self) -> Result<Vec<RunningTerminal>, CoreError> {
+        let conn = self.lock()?;
+        let columns = db::TERMINAL_COLUMNS
+            .split(", ")
+            .map(|column| format!("terminals.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = conn.prepare(&format!(
+            "SELECT {columns}, streams.title AS stream_title FROM terminals JOIN streams ON streams.id = terminals.stream_id
+             WHERE terminals.ended_at IS NULL AND terminals.session_id IS NULL
+             ORDER BY terminals.started_at DESC, terminals.id DESC"
+        ))?;
+        Ok(statement
+            .query_map([], |row| {
+                Ok(RunningTerminal {
+                    terminal: db::terminal_from_row(row)?,
+                    stream_title: row.get("stream_title")?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// What the stream page checks outside the database lock: the viewed
+    /// stream's local changes (raw for the Workflow, withheld from readiness
+    /// while a session works) and its latest session activity.
+    fn detail_observations(&self, id: StreamId) -> Result<DetailObservations, CoreError> {
+        let (workflow, readiness, environment, head, dirty_tree) =
+            match self.local_change_probe(id, false) {
+                Ok(probe) => {
+                    let readiness = (!probe.active_session)
+                        .then_some(probe.facts)
+                        .flatten()
+                        .map(Ok);
+                    (
+                        probe.facts,
+                        readiness,
+                        probe.environment,
+                        probe.head,
+                        probe.dirty_tree,
+                    )
+                }
+                Err(error) => (None, Some(Err(error.to_string())), None, None, None),
+            };
+        let (session_activity, session_activity_error) = self.workflow_session_activity(
+            id,
+            readiness
+                .as_ref()
+                .and_then(|facts| facts.as_ref().ok())
+                .copied(),
+            environment.as_ref(),
+            head.as_deref(),
+            dirty_tree.as_deref(),
+        )?;
+        Ok(DetailObservations {
+            workflow,
+            readiness,
+            session_activity,
+            session_activity_error,
+            environment,
+            head,
+        })
+    }
+
+    /// Projects the viewed stream's latest cached git observation against live
+    /// database state without spawning any git subprocesses.
+    fn cached_detail_observations(&self, id: StreamId) -> Result<DetailObservations, CoreError> {
+        use crate::stream_code::ProbedOutcome;
+        let inputs = self.probe_inputs(id)?;
+        let current_env = db::environment_for_stream(&*self.lock()?, id)?;
+        let (workflow, readiness, environment, head, dirty_tree) = if inputs.merged {
+            (None, None, None, None, None)
+        } else if let Some(cached) = self
+            .cached_git_observation(id)
+            .filter(|cached| cached.environment == current_env)
+        {
+            let active_session = match &current_env {
+                Some(env) => self.active_session_for_environment(env, None)?.is_some(),
+                None => false,
+            };
+            match cached.outcome {
+                ProbedOutcome::Empty => (None, None, None, None, None),
+                ProbedOutcome::Error(error) => (None, Some(Err(error)), None, None, None),
+                ProbedOutcome::BrokenBranch(error) => {
+                    if active_session {
+                        (None, None, current_env, None, None)
+                    } else {
+                        (None, Some(Err(error)), None, None, None)
+                    }
+                }
+                ProbedOutcome::Facts(probed) => {
+                    let review = crate::stream_code::local_review_state_from_trees(
+                        inputs.latest_review.as_ref(),
+                        probed.dirty,
+                        probed.head_tree.as_deref(),
+                        probed.dirty_tree.as_deref(),
+                    );
+                    let unpushed = match (&inputs.open, &current_env) {
+                        (Some(pull), Some(env)) if env.branch == pull.head_branch => {
+                            if probed.head.as_deref() == Some(pull.head_sha.as_str()) {
+                                false
+                            } else {
+                                probed.unpushed
+                            }
+                        }
+                        _ => false,
+                    };
+                    let facts = readiness::LocalChangesFact {
+                        has_commits: probed.has_commits,
+                        dirty: probed.dirty,
+                        review,
+                        unpushed,
+                    };
+                    let readiness = (!active_session).then_some(Ok(facts));
+                    (
+                        Some(facts),
+                        readiness,
+                        current_env,
+                        probed.head,
+                        probed.dirty_tree,
+                    )
+                }
+            }
+        } else {
+            (None, None, None, None, None)
+        };
+        let (session_activity, session_activity_error) = self.workflow_session_activity_cached(
+            id,
+            readiness
+                .as_ref()
+                .and_then(|facts| facts.as_ref().ok())
+                .copied(),
+            head.as_deref(),
+            dirty_tree.as_deref(),
+        )?;
+        Ok(DetailObservations {
+            workflow,
+            readiness,
+            session_activity,
+            session_activity_error,
+            environment,
+            head,
+        })
+    }
+
+    pub fn stream_detail(&self, id: StreamId) -> Result<StreamDetail, CoreError> {
+        // Check only the viewed stream, outside the database lock. List refreshes
+        // remain subprocess-free and never infer a current review from old output.
+        let mut observed = self.detail_observations(id)?;
+        let checkout = observed.environment.take();
+        let head = observed.head.take();
+        let mut detail = self.load_stream_detail(id, observed)?;
+        if let Some(run) = &mut detail.attached_workflow.run {
+            self.describe_check_wait_with_head(run, checkout.as_ref(), head.as_deref(), true);
+        }
+        Ok(detail)
+    }
+
+    /// Reads stream detail without spawning git subprocesses, projecting the
+    /// latest git facts cached by `inspect_environment_and_probe` against live
+    /// database state.
+    pub fn stream_detail_cached(&self, id: StreamId) -> Result<StreamDetail, CoreError> {
+        let mut observed = self.cached_detail_observations(id)?;
+        let checkout = observed.environment.take();
+        let head = observed.head.take();
+        let mut detail = self.load_stream_detail(id, observed)?;
+        if let Some(run) = &mut detail.attached_workflow.run {
+            self.describe_check_wait_with_head(run, checkout.as_ref(), head.as_deref(), false);
+        }
+        Ok(detail)
+    }
+
+    fn load_stream_detail(
+        &self,
+        id: StreamId,
+        observed: DetailObservations,
+    ) -> Result<StreamDetail, CoreError> {
+        let conn = self.lock()?;
+        let summaries = tree_summaries_with_code(&conn, self.now(), id, observed.readiness)?;
+        let by_id: HashMap<StreamId, &StreamSummary> = summaries
+            .iter()
+            .map(|summary| (summary.stream.id, summary))
+            .collect();
+        let summary = (*by_id
+            .get(&id)
+            .ok_or_else(|| CoreError::not_found("Stream", &id))?)
+        .clone();
+
+        let ancestors = ancestors_of(&by_id, &summary);
+
+        let descendants = descendants_of(&conn, &summaries, id)?;
+
+        let repository = summary
+            .stream
+            .repository_id
+            .map(|repository_id| db::load_repository(&conn, repository_id))
+            .transpose()?
+            .flatten()
+            .map(|repository| repository_view(repository, self.deps.codex_home.as_deref()));
+
+        let links = db::links_for_stream(&conn, id)?;
+        let actions = stream_actions(&conn, id)?;
+        let events = stream_events(&conn, id)?;
+
+        let sessions = session_store::sessions_for_stream(&conn, id, RECENT_SESSIONS)?
+            .into_iter()
+            .map(|session| summarize_session(&conn, session))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let pull_request = pull_store::for_stream(&conn, id)?;
+        let fixed_review_threads = fixed_here(&conn, pull_request.as_ref())?;
+        let available = |rule| -> Result<_, CoreError> {
+            crate::workflows::attached_actions_for_rule(
+                &conn,
+                &summary,
+                pull_request.as_ref(),
+                rule,
+            )
+        };
+        let local_comment_actions = available(readiness::RuleId::LocalCommentsOpen)?;
+        let local_review_actions = available(readiness::RuleId::LocalReviewAvailable)?;
+        let mut review_actions = available(readiness::RuleId::PrReviewCommentsOpen)?;
+        // On your own PR, unresolved threads ask to be addressed before another
+        // review; on a teammate's PR, open threads shouldn't hide reviewing it.
+        if pull_request.as_ref().is_none_or(|pull| {
+            !pull.snapshot.viewer_is_author || pull.snapshot.unresolved_threads == 0
+        }) {
+            review_actions.extend(available(readiness::RuleId::PrReviewRequestedFromYou)?);
+            review_actions.extend(available(readiness::RuleId::PrChangedSinceYourReview)?);
+            review_actions.extend(available(readiness::RuleId::PrReviewAvailable)?);
+            review_actions.extend(available(readiness::RuleId::PrReReviewAvailable)?);
+        }
+        let branch_update_actions = available(readiness::RuleId::PrBranchUpdateAvailable)?;
+        let environment = environment_view(&conn, id, repository.as_ref())?;
+        let mut stream_workflow = crate::stream_workflow::view(
+            &conn,
+            &workflow_input(
+                &summary,
+                pull_request.as_ref(),
+                environment.as_ref(),
+                observed.workflow,
+                &sessions,
+            ),
+        )?;
+        stream_workflow.session_activity = observed.session_activity;
+        stream_workflow.session_activity_error = observed.session_activity_error;
+        let attached_workflow = crate::workflows::attached_view(
+            &conn,
+            &summary,
+            pull_request.as_ref(),
+            &sessions,
+            observed.session_activity,
+        )?;
+        Ok(StreamDetail {
+            stream_workflow,
+            attached_workflow,
+            read_sources: crate::reading::sources(&conn, id, false)?,
+            summary,
+            environment,
+            repository,
+            ancestors,
+            descendants,
+            comment_states: db::comment_states_for_stream(&conn, id)?,
+            context: crate::context::state(&conn, id)?,
+            context_threads: crate::context_comments::threads(&conn, id)?,
+            links,
+            actions,
+            events,
+            terminals: self.terminal_summaries(&conn, id)?,
+            sessions,
+            pull_request_needs_you: pull_request
+                .as_ref()
+                .is_some_and(|pr| readiness::pull_request_needs_you(&pr.snapshot)),
+            fixed_review_threads,
+            branch_update_actions,
+            local_review_actions,
+            local_comment_actions,
+            review_actions,
+            pull_request,
+        })
+    }
+
+    /// The most recent actions across the app, newest first.
+    pub fn action_log(&self, limit: u32) -> Result<Vec<ActionRecord>, CoreError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {} FROM actions ORDER BY started_at DESC, id DESC LIMIT ?1",
+            db::ACTION_COLUMNS
+        ))?;
+        Ok(statement
+            .query_map(params![limit.min(1000)], db::action_from_row)?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Describes what registering `path` as a repository would record, without registering it.
+    pub fn inspect_repository(&self, path: &str) -> Result<RepositoryInspection, CoreError> {
+        let chosen = expand_home(path);
+        if !chosen.is_absolute() {
+            return Err(CoreError::invalid("Choose a folder by its full path."));
+        }
+        if !chosen.is_dir() {
+            return Err(CoreError::invalid(format!(
+                "There is no folder at {}.",
+                chosen.display()
+            )));
+        }
+        let git = self.git()?;
+        let root = git.toplevel(&chosen)?;
+        if git.is_bare(&root)? {
+            return Err(CoreError::invalid(
+                "Bare repositories can't be added yet. Choose a regular checkout.",
+            ));
+        }
+        if git.is_linked_worktree(&root)? {
+            return Err(CoreError::invalid(
+                "This folder is a linked git worktree. Choose the main repository folder instead.",
+            ));
+        }
+        let root_text = root
+            .to_str()
+            .ok_or_else(|| CoreError::invalid("The repository path must be valid UTF-8."))?
+            .to_owned();
+        let origin = git.origin_url(&root)?;
+        let repo = origin
+            .as_deref()
+            .map(|origin| {
+                parse_github_remote(origin).ok_or_else(|| {
+                    CoreError::invalid(format!(
+                        "The origin remote ({origin}) isn't a GitHub repository."
+                    ))
+                })
+            })
+            .transpose()?;
+        let (default_branch, default_branch_source) = if let Some(repo) = &repo {
+            match git.origin_head_branch(&root)? {
+                Some(branch) => (branch, DefaultBranchSource::OriginHead),
+                None => (
+                    self.deps.github.default_branch(repo)?,
+                    DefaultBranchSource::Github,
+                ),
+            }
+        } else {
+            let branch = git.current_branch(&root)?.ok_or_else(|| CoreError::invalid(
+                "Choose a local repository with a checked-out branch, rather than a detached HEAD.",
+            ))?;
+            (branch, DefaultBranchSource::LocalHead)
+        };
+        let existing_repository_id = {
+            let conn = self.lock()?;
+            repo.as_ref()
+                .map(|repo| db::find_repository_by_repo(&conn, repo))
+                .transpose()?
+                .flatten()
+                .or(db::find_repository_by_path(&conn, &root_text)?)
+                .map(|repository| repository.id)
+        };
+        Ok(RepositoryInspection {
+            path: root_text,
+            repo,
+            default_branch,
+            default_branch_source,
+            existing_repository_id,
+        })
+    }
+
+    /// Parses an issue reference without contacting GitHub.
+    pub(crate) fn parse_source_reference(
+        &self,
+        input: &str,
+        context_repository: Option<RepositoryId>,
+    ) -> Result<IssueRef, CoreError> {
+        let default_repo = match context_repository {
+            Some(repository_id) => db::require_repository(&*self.lock()?, repository_id)?.repo,
+            None => None,
+        };
+        Ok(parse_reference(input, default_repo.as_ref())?)
+    }
+
+    /// Resolves a pasted reference into source facts, without creating anything.
+    ///
+    /// `context_repository` supplies the repository for shorthand like `#12`.
+    pub fn resolve_source(
+        &self,
+        input: &str,
+        context_repository: Option<RepositoryId>,
+    ) -> Result<SourceResolution, CoreError> {
+        let issue = self.parse_source_reference(input, context_repository)?;
+        let snapshot = self.deps.github.fetch_issue(&issue, self.now())?;
+        let input = SourceInput::GithubIssue {
+            issue: issue.clone(),
+        };
+        let source = LinkedSource::GithubIssue {
+            issue: issue.clone(),
+            snapshot,
+        };
+
+        let conn = self.lock()?;
+        let linked_ids = db::streams_linked_to(&conn, source.kind(), &source.external_id())?;
+        let linked_streams = all_summaries(&conn, self.now())?
+            .into_iter()
+            .filter(|summary| linked_ids.contains(&summary.stream.id))
+            .collect();
+        let matched_repository_id =
+            db::find_repository_by_repo(&conn, &issue.repo)?.map(|repository| repository.id);
+        Ok(SourceResolution {
+            input,
+            source,
+            matched_repository_id,
+            linked_streams,
+        })
+    }
+
+    /// Inspects a stream's environment with git: health, changes, and commits.
+    /// Returns `None` when the stream has no environment.
+    pub fn inspect_environment(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<Option<EnvironmentInspection>, CoreError> {
+        Ok(self.inspect_environment_and_probe(stream_id)?.0)
+    }
+
+    /// Inspects a stream's environment with git and updates the cached local
+    /// git observations for `stream_detail_cached` in the same pass. Returns
+    /// `(inspection, git_changed)`.
+    pub fn inspect_environment_and_probe(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(Option<EnvironmentInspection>, bool), CoreError> {
+        let (environment, repository) = {
+            let conn = self.lock()?;
+            let Some(environment) = db::environment_for_stream(&conn, stream_id)? else {
+                drop(conn);
+                let changed = self.update_git_observation_from_inspection(
+                    stream_id, None, None, None, None, None,
+                )?;
+                return Ok((None, changed));
+            };
+            let repository = environment
+                .repository_id
+                .map(|id| db::load_repository(&conn, id))
+                .transpose()?
+                .flatten();
+            (environment, repository)
+        };
+        let running_terminals =
+            u32::try_from(self.terminals.running_for_stream(stream_id)?.len()).unwrap_or(u32::MAX);
+        let health = environments::quick_health(&environment, repository.as_ref());
+        let mut inspection = EnvironmentInspection {
+            environment,
+            health,
+            unexpected_branch: None,
+            changed_paths: None,
+            commits_ahead_of_base: None,
+            unpushed_commits: None,
+            running_terminals,
+        };
+        if inspection.environment.kind == EnvironmentKind::Standalone {
+            let changed = self.update_git_observation_from_inspection(
+                stream_id,
+                Some(&inspection.environment),
+                None,
+                None,
+                None,
+                None,
+            )?;
+            return Ok((Some(inspection), changed));
+        }
+        let repository =
+            repository.ok_or_else(|| CoreError::invalid("A worktree requires a repository."))?;
+        let git = self.git()?;
+        inspection.health = environments::inspect_health(
+            git,
+            &self.deps.worktrees_root,
+            &inspection.environment,
+            &repository,
+        );
+        if matches!(inspection.health, EnvironmentHealth::Unrecognized { .. }) {
+            let changed = self.update_git_observation_from_inspection(
+                stream_id,
+                Some(&inspection.environment),
+                Some(&repository),
+                Some(&inspection.health),
+                None,
+                None,
+            )?;
+            return Ok((Some(inspection), changed));
+        }
+        let mut current_branch = None;
+        if inspection.health == EnvironmentHealth::Ready {
+            let path = Path::new(&inspection.environment.path);
+            let current = git.current_branch(path)?;
+            if current.as_deref() != Some(inspection.environment.branch.as_str()) {
+                inspection.unexpected_branch = Some(
+                    current
+                        .clone()
+                        .unwrap_or_else(|| "detached HEAD".to_owned()),
+                );
+            }
+            current_branch = current;
+            inspection.changed_paths = Some(git.changed_paths(path)?);
+        }
+        // Commit counts come from the branch itself, so they work while retired too.
+        let clone = Path::new(&repository.clone_path);
+        if clone.exists() && git.branch_exists(clone, &inspection.environment.branch)? {
+            let base_commit =
+                crate::tools::git::check_ref_arg(&inspection.environment.base_commit, "commit")?;
+            let branch_name = crate::tools::git::check_branch_arg(&inspection.environment.branch)?;
+            let branch = format!("refs/heads/{branch_name}");
+            let range = format!("{base_commit}..{branch}");
+            inspection.commits_ahead_of_base =
+                Some(git.count_commits(clone, &["--end-of-options", &range, "--"])?);
+            inspection.unpushed_commits =
+                Some(git.count_commits(clone, &[&branch, "--not", "--remotes", "--"])?);
+        }
+        let changed = self.update_git_observation_from_inspection(
+            stream_id,
+            Some(&inspection.environment),
+            Some(&repository),
+            Some(&inspection.health),
+            current_branch.as_deref(),
+            inspection.changed_paths,
+        )?;
+        Ok((Some(inspection), changed))
+    }
+
+    fn terminal_summaries(
+        &self,
+        conn: &Connection,
+        stream_id: StreamId,
+    ) -> Result<Vec<TerminalSummary>, CoreError> {
+        db::recent_terminals(conn, stream_id, RECENT_TERMINALS)?
+            .into_iter()
+            .map(|session| self.terminal_summary(conn, session))
+            .collect()
+    }
+
+    fn terminal_summary(
+        &self,
+        conn: &Connection,
+        session: TerminalSession,
+    ) -> Result<TerminalSummary, CoreError> {
+        let live = self.terminals.scrollback(session.id)?;
+        let running = live.is_some();
+        let scrollback = match live {
+            Some(bytes) => bytes,
+            None => db::terminal_scrollback(conn, session.id)?,
+        };
+        Ok(TerminalSummary {
+            tail: environments::readable_tail(&scrollback, TAIL_LINES),
+            running,
+            session,
+        })
+    }
+
+    /// Read a screenshot from the session's working folder for inline display.
+    /// Symlinks are never followed. Images outside the working folder are read
+    /// only for ordinary sessions when explicitly linked in a user message.
+    pub fn session_image(&self, session_id: SessionId, path: &str) -> Result<String, CoreError> {
+        let conn = self.lock()?;
+        let session = session_store::require_session(&conn, session_id)?;
+        let environment = db::environment_for_stream(&conn, session.stream_id)?
+            .ok_or_else(|| CoreError::invalid("Session has no working folder"))?;
+        let source = Path::new(path);
+        let mime = crate::context_images::image_mime(source)
+            .ok_or_else(|| CoreError::invalid("Unsupported image format"))?;
+        let file = match crate::context_images::open_worktree_image(
+            Path::new(&environment.path),
+            source,
+            true,
+        )? {
+            crate::context_images::WorktreeImage::Inside(file) => file,
+            crate::context_images::WorktreeImage::Outside => {
+                let referenced_by_user = session.execution_policy.is_ordinary()
+                    && source.is_absolute()
+                    && session_store::items_for_session(&conn, session_id)?
+                        .iter()
+                        .any(|record| {
+                            let crate::sessions::SessionItem::UserMessage { text } = &record.item
+                            else {
+                                return false;
+                            };
+                            text.contains(&format!("]({path})"))
+                                || text.contains(&format!("](<{path}>)"))
+                        });
+                if !referenced_by_user {
+                    return Err(CoreError::invalid(
+                        "Image is outside the working folder and is not linked in this session",
+                    ));
+                }
+                crate::context_images::open_source_nofollow(source)?
+            }
+        };
+        crate::context_images::data_url_from_file(file, mime)
+    }
+
+    /// Resolve a Markdown file link inside a session to a verified, symlink-free
+    /// path within that session's working folder before revealing it in Finder.
+    pub fn session_file_path(
+        &self,
+        session_id: SessionId,
+        path: &str,
+    ) -> Result<String, CoreError> {
+        use std::path::Component;
+
+        let conn = self.lock()?;
+        let session = session_store::require_session(&conn, session_id)?;
+        let environment = db::environment_for_stream(&conn, session.stream_id)?
+            .ok_or_else(|| CoreError::invalid("Session has no working folder"))?;
+        let worktree = Path::new(&environment.path);
+        let canonical_worktree = worktree.canonicalize()?;
+        let source = Path::new(path);
+        let normalized_source;
+        let relative = if source.is_absolute() {
+            normalized_source = crate::fs_security::normalize_system_prefix(source);
+            source
+                .strip_prefix(worktree)
+                .or_else(|_| source.strip_prefix(&canonical_worktree))
+                .or_else(|_| normalized_source.strip_prefix(&canonical_worktree))
+                .map_err(|_outside| CoreError::invalid("File is outside the working folder"))?
+        } else {
+            source
+        };
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(part) => parts.push(part),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(CoreError::invalid("File is outside the working folder"));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(CoreError::invalid("File is outside the working folder"));
+        }
+        let last_index = parts.len().saturating_sub(1);
+        let mut cursor = canonical_worktree.clone();
+        for (index, part) in parts.into_iter().enumerate() {
+            cursor.push(part);
+            let metadata = std::fs::symlink_metadata(&cursor)?;
+            if metadata.file_type().is_symlink() {
+                return Err(CoreError::invalid(
+                    "File links cannot follow symbolic links.",
+                ));
+            }
+            if index < last_index && !metadata.file_type().is_dir() {
+                return Err(CoreError::invalid("File path is not inside a directory."));
+            }
+        }
+        if cursor.canonicalize()? != cursor || !cursor.starts_with(&canonical_worktree) {
+            return Err(CoreError::invalid(
+                "File links cannot follow symbolic links.",
+            ));
+        }
+        cursor
+            .to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| CoreError::invalid("File path isn't valid UTF-8."))
+    }
+
+    /// Verify that `path` belongs to a tracked repository, active environment,
+    /// MergeTray worktree/chat folder, or registered git worktree before
+    /// revealing it in Finder. Refuses relative paths, traversal, and symlinks.
+    pub fn verify_reveal_path(&self, path: &str) -> Result<PathBuf, CoreError> {
+        use std::path::Component;
+
+        let source = Path::new(path);
+        if path.is_empty()
+            || !source.is_absolute()
+            || source
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(CoreError::invalid("Path cannot be revealed in Finder."));
+        }
+
+        let (repositories, environments) = {
+            let conn = self.lock()?;
+            (
+                db::all_repositories(&conn)?,
+                db::active_environments(&conn)?,
+            )
+        };
+
+        for environment in &environments {
+            if let Some(verified) = resolve_contained_path(
+                Path::new(&environment.path),
+                source,
+                RevealScope::RootOrDescendant,
+            )? {
+                return Ok(verified);
+            }
+        }
+        for repository in &repositories {
+            if let Some(verified) = resolve_contained_path(
+                Path::new(&repository.clone_path),
+                source,
+                RevealScope::RootOnly,
+            )? {
+                return Ok(verified);
+            }
+        }
+        for root in [&self.deps.worktrees_root, &self.deps.chats_root] {
+            if let Some(verified) =
+                resolve_contained_path(root, source, RevealScope::VisibleDescendant)?
+            {
+                return Ok(verified);
+            }
+        }
+
+        if let Ok(git) = self.git() {
+            for repository in &repositories {
+                let Ok(worktrees) = git.worktrees(Path::new(&repository.clone_path)) else {
+                    continue;
+                };
+                for worktree in worktrees {
+                    if let Some(verified) =
+                        resolve_contained_path(&worktree.path, source, RevealScope::RootOnly)?
+                    {
+                        return Ok(verified);
+                    }
+                }
+            }
+        }
+
+        Err(CoreError::invalid(
+            "Path is outside MergeTray's tracked repositories and worktrees.",
+        ))
+    }
+
+    /// A stream's sessions, newest first.
+    pub fn stream_sessions(
+        &self,
+        stream_id: StreamId,
+        limit: u32,
+    ) -> Result<Vec<SessionSummary>, CoreError> {
+        let conn = self.lock()?;
+        let _stream = db::require_stream(&conn, stream_id)?;
+        session_store::sessions_for_stream(&conn, stream_id, limit)?
+            .into_iter()
+            .map(|session| summarize_session(&conn, session))
+            .collect()
+    }
+
+    pub fn session_detail(&self, session_id: SessionId) -> Result<SessionDetail, CoreError> {
+        let conn = self.lock()?;
+        let session = session_store::require_session(&conn, session_id)?;
+        let terminal = match db::latest_session_terminal(&conn, session_id)? {
+            Some(terminal) => Some(self.terminal_summary(&conn, terminal)?),
+            None => None,
+        };
+        let read_sources = crate::reading::sources(&conn, session.stream_id, false)?
+            .into_iter()
+            .filter(|source| matches!(source, crate::reading::ReadSource::SessionOutput { session_id: id, .. } if *id == session_id))
+            .collect();
+        let unread_sources = crate::reading::sources(&conn, session.stream_id, true)?
+            .into_iter()
+            .filter(|source| matches!(source, crate::reading::ReadSource::SessionOutput { session_id: id, .. } if *id == session_id))
+            .collect();
+        let turns = session_store::turns_for_session(&conn, session_id)?;
+        let suggestion = self
+            .sessions
+            .suggestion_for(session_id)
+            .filter(|suggestion| {
+                session.state == crate::sessions::SessionState::Idle
+                    && session.ended_at.is_none()
+                    && turns.last().is_some_and(|turn| {
+                        turn.turn_id == suggestion.turn_id
+                            && turn.status == crate::sessions::TurnStatus::Completed
+                    })
+            });
+        Ok(SessionDetail {
+            refill_resume_at: conn.query_row(
+                "SELECT resume_at FROM session_refill_resumes r WHERE session_id = ?1 AND attempted = 0
+                 AND EXISTS(SELECT 1 FROM sessions s WHERE s.id = r.session_id AND s.state = 'failed' AND s.ended_at IS NULL)
+                 AND NOT EXISTS(SELECT 1 FROM session_turns WHERE session_id = r.session_id AND rowid >
+                    (SELECT rowid FROM session_turns WHERE session_id = r.session_id AND turn_id = r.turn_id))",
+                [session_id], |row| row.get(0),
+            ).optional()?,
+            read_sources,
+            unread_sources,
+            terminal,
+            task_result: crate::sessions::results::load(&conn, session_id)?,
+            items: session_store::items_for_session(&conn, session_id)?,
+            turns,
+            approvals: session_store::approvals_for_session(&conn, session_id)?,
+            queued_messages: session_store::queued_messages(&conn, session_id)?,
+            suggestion,
+            summary: summarize_session(&conn, session)?,
+        })
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics {
+        Diagnostics {
+            tools: self.deps.tools.clone(),
+            database_path: self.database_path().map(|path| path.display().to_string()),
+            build: self.deps.build.clone(),
+            tool_activity: crate::tools::process::recent_activity(),
+            open_file_limit: limits::open_file_limit(),
+            open_files: limits::open_files(std::process::id()),
+            codex: self.codex.running().and_then(|rpc| {
+                let pid = rpc.pid()?;
+                Some(CodexProcess {
+                    pid,
+                    open_files: limits::open_files(pid),
+                    threads_loaded: u32::try_from(rpc.loaded_count()).unwrap_or(u32::MAX),
+                })
+            }),
+        }
+    }
+}
+
+struct DetailObservations {
+    workflow: Option<readiness::LocalChangesFact>,
+    readiness: Option<Result<readiness::LocalChangesFact, String>>,
+    session_activity: Option<crate::stream_workflow::WorkflowSessionActivity>,
+    session_activity_error: Option<String>,
+    environment: Option<Environment>,
+    head: Option<String>,
+}
+
+/// What the stream Workflow projects its stage from.
+fn workflow_input<'a>(
+    summary: &'a StreamSummary,
+    pr: Option<&'a PullRequest>,
+    environment: Option<&EnvironmentView>,
+    local_changes: Option<readiness::LocalChangesFact>,
+    sessions: &'a [SessionSummary],
+) -> crate::stream_workflow::ProjectionInput<'a> {
+    crate::stream_workflow::ProjectionInput {
+        summary,
+        pr,
+        checked_out: environment.is_some_and(|env| env.health == EnvironmentHealth::Ready),
+        on_pr_branch: environment
+            .zip(pr)
+            .is_some_and(|(env, pr)| env.environment.branch == pr.snapshot.head_branch),
+        local_changes,
+        sessions,
+    }
+}
+
+fn stream_actions(conn: &Connection, id: StreamId) -> Result<Vec<ActionRecord>, CoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {} FROM actions WHERE stream_id = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2",
+        db::ACTION_COLUMNS
+    ))?;
+    Ok(statement
+        .query_map(params![id, ACTIVITY_LIMIT], db::action_from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+fn stream_events(conn: &Connection, id: StreamId) -> Result<Vec<Event>, CoreError> {
+    // Find each set through its index before loading events. An OR here scans
+    // the stream's entire history, including old non-PR activity.
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {} FROM events WHERE id IN (
+            SELECT id FROM events WHERE stream_id = ?1 AND kind = 'pull_request_changed'
+            UNION ALL
+            SELECT id FROM (SELECT id FROM events WHERE stream_id = ?1
+                ORDER BY occurred_at DESC, id DESC LIMIT ?2)
+         ) ORDER BY occurred_at DESC, id DESC",
+        db::EVENT_COLUMNS
+    ))?;
+    Ok(statement
+        .query_map(params![id, ACTIVITY_LIMIT], db::event_from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Most rules are checked against the current readiness and pending actions."
+)]
+pub(crate) fn supplemental_rule_holds(
+    conn: &Connection,
+    summary: &StreamSummary,
+    pull: Option<&PullRequest>,
+    rule: readiness::RuleId,
+) -> Result<bool, CoreError> {
+    use readiness::RuleId;
+    let open = pull.filter(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Open);
+    // Your own pull request gets the local review, which is posted to it.
+    let local_review = summary.stream.repository_id.is_some()
+        && pull.is_none_or(|pull| {
+            pull.snapshot.state == crate::pulls::PullRequestState::Closed
+                || (pull.snapshot.state == crate::pulls::PullRequestState::Open
+                    && pull.snapshot.viewer_is_author)
+        });
+    Ok(match rule {
+        RuleId::LocalReviewAvailable => local_review,
+        // A re-review follows a review this stream has. Admission can't run
+        // Git to see the worktree, so it reads the stored review instead.
+        RuleId::LocalReReviewAvailable => {
+            local_review
+                && crate::code_reviews::list(conn, summary.stream.id)?
+                    .iter()
+                    .any(|review| review.kind == crate::code_reviews::ReviewKind::Review)
+        }
+        // Your pull request no agent has reviewed can always get a review,
+        // whatever leads (checks running, open threads, a draft), until it's
+        // set to merge on its own or joins the merge queue.
+        RuleId::PrAgentReviewNeeded => {
+            open.is_some_and(|pull| {
+                pull.snapshot.viewer_is_author
+                    && !pull.snapshot.in_merge_queue
+                    && !readiness::pull_request_rule_holds(&pull.snapshot, RuleId::PrAutoMerge)
+            }) && !agent_reviewed(conn, summary.stream.id)?
+        }
+        RuleId::PrAgentReReviewNeeded => {
+            open.is_some_and(|pull| pull.snapshot.viewer_is_author)
+                && agent_reviewed(conn, summary.stream.id)?
+        }
+        RuleId::PrReviewAvailable => open.is_some_and(|pull| {
+            !pull.snapshot.viewer_is_author
+                && !readiness::pull_request_rule_holds(
+                    &pull.snapshot,
+                    RuleId::PrReviewRequestedFromYou,
+                )
+                && !readiness::pull_request_rule_holds(
+                    &pull.snapshot,
+                    RuleId::PrChangedSinceYourReview,
+                )
+        }),
+        RuleId::PrReReviewAvailable => {
+            let sessions = session_store::sessions_for_stream(conn, summary.stream.id, 1)?;
+            open.is_some_and(|pull| {
+                !pull.snapshot.viewer_is_author
+                    && !readiness::pull_request_rule_holds(
+                        &pull.snapshot,
+                        RuleId::PrChangedSinceYourReview,
+                    )
+                    && sessions.first().is_some_and(|session| {
+                        !session.state.is_active()
+                            && session.task.as_ref().is_some_and(|task| {
+                                task.kind() == crate::prompts::AgentTaskKind::ReviewPullRequest
+                                    && task.pull_request().ok() == Some(pull.snapshot.number)
+                            })
+                    })
+            })
+        }
+        RuleId::PrBranchUpdateAvailable => open.is_some_and(|pull| {
+            pull.snapshot.viewer_is_author
+                && pull.snapshot.mergeable != crate::pulls::Mergeability::Conflicting
+        }),
+        _ => readiness_holds(summary, rule),
+    })
+}
+
+/// The rule is the stream's own next step, or one of its pending actions.
+fn readiness_holds(summary: &StreamSummary, rule: readiness::RuleId) -> bool {
+    summary
+        .status
+        .pending_actions
+        .iter()
+        .any(|item| item.rule == rule)
+        || (summary.readiness.rule == rule && summary.readiness.from_stream.is_none())
+}
+
+/// An agent has posted a review of the stream's pull request.
+fn agent_reviewed(conn: &Connection, stream_id: StreamId) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE stream_id = ?1 AND kind = 'agent_review_posted')",
+        params![stream_id],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+pub(crate) fn workflow_rule_holds(
+    conn: &Connection,
+    stream_id: StreamId,
+    rule: readiness::RuleId,
+    now: Timestamp,
+) -> Result<bool, CoreError> {
+    let summary = tree_summaries(conn, now, stream_id)?
+        .into_iter()
+        .find(|summary| summary.stream.id == stream_id)
+        .ok_or_else(|| CoreError::not_found("Stream", &stream_id))?;
+    supplemental_rule_holds(
+        conn,
+        &summary,
+        pull_store::for_stream(conn, stream_id)?.as_ref(),
+        rule,
+    )
+}
+
+/// Whether an automatic State → Action rule may fire. Agent review on your
+/// pull request is offered whenever no agent has reviewed it, but starts on
+/// its own only when it's the stream's next step: not on a draft, while
+/// checks run, or with threads open.
+pub(crate) fn automatic_rule_holds(
+    conn: &Connection,
+    stream_id: StreamId,
+    rule: readiness::RuleId,
+    now: Timestamp,
+) -> Result<bool, CoreError> {
+    if rule != readiness::RuleId::PrAgentReviewNeeded {
+        return workflow_rule_holds(conn, stream_id, rule, now);
+    }
+    let summary = tree_summaries(conn, now, stream_id)?
+        .into_iter()
+        .find(|summary| summary.stream.id == stream_id)
+        .ok_or_else(|| CoreError::not_found("Stream", &stream_id))?;
+    Ok(readiness_holds(&summary, rule)
+        && supplemental_rule_holds(
+            conn,
+            &summary,
+            pull_store::for_stream(conn, stream_id)?.as_ref(),
+            rule,
+        )?)
+}
+
+fn environment_view(
+    conn: &Connection,
+    stream_id: StreamId,
+    repository: Option<&RepositoryView>,
+) -> Result<Option<EnvironmentView>, CoreError> {
+    Ok(
+        db::environment_for_stream(conn, stream_id)?.map(|environment| EnvironmentView {
+            health: environments::quick_health(
+                &environment,
+                repository.map(|view| &view.repository),
+            ),
+            environment,
+        }),
+    )
+}
+
+fn summarize_session(conn: &Connection, session: Session) -> Result<SessionSummary, CoreError> {
+    let outline = session_store::outline(conn, session.id)?;
+    let latest_turn = session_store::latest_finished_turn(conn, session.id)?;
+    Ok(SessionSummary {
+        reviewed: latest_turn.is_some() && latest_turn == session.reviewed_turn_id,
+        pending_approvals: session_store::pending_approval_count(conn, session.id)?,
+        session,
+        last_message: outline.last_message,
+        changed_files: outline.changed_files,
+        commands_run: outline.commands_run,
+        turns: outline.turns,
+    })
+}
+
+fn repository_view(repository: Repository, codex_home: Option<&Path>) -> RepositoryView {
+    let path = Path::new(&repository.clone_path);
+    let health = if !path.exists() {
+        RepositoryHealth::CloneMissing
+    } else if path.join(".git").exists() {
+        RepositoryHealth::Ok
+    } else {
+        RepositoryHealth::NotARepository
+    };
+    let codex_config_trusted = crate::codex::user_config_trusts_paths(codex_home, &[path]);
+    RepositoryView {
+        repository,
+        health,
+        codex_config_trusted,
+    }
+}
+
+/// For every stream, or only `scope`.
+fn status_occurrences(
+    conn: &Connection,
+    scope: Option<&[StreamId]>,
+) -> Result<HashMap<(StreamId, readiness::RuleId), i64>, CoreError> {
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let (index, only) = if scope.is_some() {
+        (
+            "INDEXED BY events_stream_kind_recorded",
+            "AND e.stream_id IN (SELECT value FROM json_each(?1))",
+        )
+    } else {
+        ("", "")
+    };
+    let mut statement = conn.prepare(&format!(
+        "SELECT e.stream_id, json_extract(c.value, '$.type'), MAX(e.recorded_sequence)
+        FROM events e {index}, json_each(e.payload_json, '$.changes') c
+        WHERE e.kind = 'pull_request_changed' {only} AND json_extract(c.value, '$.type') IN
+        ('conflicts_appeared', 'checks_failed', 'changes_requested', 'viewer_review_requested')
+        GROUP BY e.stream_id, json_extract(c.value, '$.type')",
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(&scope), |row| {
+        let kind: String = row.get(1)?;
+        let rule = match kind.as_str() {
+            "conflicts_appeared" => readiness::RuleId::PrConflicts,
+            "checks_failed" => readiness::RuleId::PrChecksFailing,
+            "changes_requested" => readiness::RuleId::PrChangesRequested,
+            _ => readiness::RuleId::PrReviewRequestedFromYou,
+        };
+        Ok(((row.get(0)?, rule), row.get(2)?))
+    })?;
+    rows.collect::<Result<_, _>>().map_err(CoreError::from)
+}
+
+fn all_summaries(conn: &Connection, now: Timestamp) -> Result<Vec<StreamSummary>, CoreError> {
+    summaries(conn, now, None, &crate::snooze::load(conn, now)?, None)
+}
+
+/// Summaries for the whole tree that contains `id`, the same as `all_summaries`
+/// gives for those streams, including descendant counts. Empty if `id` doesn't exist.
+fn tree_summaries(
+    conn: &Connection,
+    now: Timestamp,
+    id: StreamId,
+) -> Result<Vec<StreamSummary>, CoreError> {
+    tree_summaries_with_code(conn, now, id, None)
+}
+
+fn tree_summaries_with_code(
+    conn: &Connection,
+    now: Timestamp,
+    id: StreamId,
+    local_changes: Option<Result<readiness::LocalChangesFact, String>>,
+) -> Result<Vec<StreamSummary>, CoreError> {
+    let tree = crate::snooze::tree(conn, id)?;
+    if tree.is_empty() {
+        return Ok(Vec::new());
+    }
+    summaries(
+        conn,
+        now,
+        Some(&tree),
+        &crate::snooze::load_tree(conn, now, id)?,
+        local_changes.map(|code| (id, code)),
+    )
+}
+
+/// Group stack bases once by repository and branch, including closed history.
+fn pull_requests_by_head<'a>(
+    pulls: impl Iterator<Item = &'a PullRequest>,
+) -> HashMap<(&'a RepoRef, &'a str), Vec<&'a PullRequest>> {
+    let mut by_head = HashMap::new();
+    for pull in pulls {
+        by_head
+            .entry((&pull.repo, pull.snapshot.head_branch.as_str()))
+            .or_insert_with(Vec::new)
+            .push(pull);
+    }
+    for pulls in by_head.values_mut() {
+        pulls.sort_by_key(|pull| (pull.created_at, pull.id));
+    }
+    by_head
+}
+
+/// Summaries for every stream, or only `scope`, which must be whole trees.
+/// `snoozes` covers at least the streams summarized.
+fn summaries(
+    conn: &Connection,
+    now: Timestamp,
+    scope: Option<&[StreamId]>,
+    snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
+    local_changes: Option<(StreamId, Result<readiness::LocalChangesFact, String>)>,
+) -> Result<Vec<StreamSummary>, CoreError> {
+    let mut summaries = base_summaries(conn, now, scope, snoozes)?;
+    let mut inputs = ReadinessInputs::load(conn, now, scope)?;
+    if let Some((id, code)) = local_changes {
+        let _previous = inputs.local_changes.insert(id, code);
+    }
+    inputs.track_progress(&summaries);
+    let catalog = crate::tasks::load(conn)?;
+    let occurrences = status_occurrences(conn, scope)?;
+    let pulls_by_head = scope
+        .is_none()
+        .then(|| pull_requests_by_head(inputs.pull_requests.values().flatten()));
+    for summary in &mut summaries {
+        if let Some(label) = inputs.pull_request_source_label(summary.stream.id) {
+            summary.source_label = label;
+        }
+        let facts = inputs.facts(summary);
+        let mut status = crate::status::project(&facts, Some(&catalog));
+        status.lifecycle = crate::status::LifecycleStatus::of(&summary.stream);
+        status.recently_finished = status
+            .lifecycle
+            .changed_at
+            .is_some_and(|closed| closed.plus_millis(7 * 86_400_000) > now);
+        if summary.stream.attention != Attention::Done {
+            status.completion = crate::status::completion_blockers(
+                status.execution.iter().map(|s| (s.session_id, s.state)),
+                facts.open_work,
+                None,
+            );
+        }
+        if let Some(pull) = inputs
+            .pull_requests
+            .get(&summary.stream.id)
+            .and_then(|pulls| pulls.first())
+        {
+            let stored_base;
+            let base = if let Some(by_head) = &pulls_by_head {
+                by_head
+                    .get(&(&pull.repo, pull.snapshot.base_branch.as_str()))
+                    .and_then(|pulls| pulls.iter().rev().copied().find(|base| base.id != pull.id))
+            } else {
+                stored_base = pull_store::stack_base(conn, pull)?;
+                stored_base.as_ref()
+            };
+            crate::status::attach_pull_request(&mut status, pull, base, facts.fixed_review_threads);
+        }
+        for action in &mut status.pending_actions {
+            if let Some(occurrence) = occurrences.get(&(summary.stream.id, action.rule)) {
+                action.stable_key = format!("{}:{occurrence}", action.stable_key);
+            }
+        }
+        (status.involvement, status.involvement_override) = crate::status::involvement(
+            conn,
+            &summary.stream,
+            inputs
+                .pull_requests
+                .get(&summary.stream.id)
+                .and_then(|pulls| pulls.first())
+                .map(|p| &p.snapshot),
+        )?;
+        let mut readiness = readiness::evaluate_with_tasks(&facts, &catalog);
+        if status.involvement == crate::status::Involvement::Team {
+            readiness.category = readiness::ReadinessCategory::Quiet;
+        }
+        if let Some(pulls) = inputs.pull_requests.get(&summary.stream.id) {
+            for pull in pulls {
+                readiness.explanation.facts.push(format!(
+                    "PR #{} fetched at {} (Unix milliseconds).",
+                    pull.snapshot.number,
+                    pull.fetched_at.as_millis()
+                ));
+            }
+        }
+        status.snooze = std::mem::take(&mut summary.status.snooze);
+        status.set_read_sources(summary.unread_sources.clone());
+        summary.status = status;
+        summary.readiness = readiness;
+    }
+    apply_rollup(&mut summaries);
+    for summary in &mut summaries {
+        let progress = inputs
+            .progress
+            .get(&summary.stream.id)
+            .copied()
+            .unwrap_or_default();
+        let descendants = &mut summary.status.descendants;
+        descendants.work = progress.work;
+        descendants.stacked_pull_requests = progress.stacked_pull_requests;
+        descendants.delivery = progress.delivery;
+    }
+    Ok(summaries)
+}
+
+/// Own-stream facts for condition admission. Temporary guards never rearm a condition.
+pub(crate) fn pr_condition_candidates(
+    conn: &Connection,
+    definition: &crate::workflows::WorkflowDefinition,
+    now: Timestamp,
+) -> Result<Vec<(PullRequest, bool)>, CoreError> {
+    let inputs = ReadinessInputs::load(conn, now, None)?;
+    let mut candidates = Vec::new();
+    for summary in base_summaries(conn, now, None, &crate::snooze::load(conn, now)?)? {
+        let matches = match definition.target {
+            crate::workflows::WorkflowTarget::Stream { stream_id } => {
+                summary.stream.id == stream_id
+            }
+            crate::workflows::WorkflowTarget::NewStream
+            | crate::workflows::WorkflowTarget::TriggerStream => {
+                definition.matches_repository(summary.stream.repository_id)
+            }
+        };
+        if !matches {
+            continue;
+        }
+        let facts = inputs.facts(&summary);
+        let clone_ready = summary
+            .stream
+            .repository_id
+            .and_then(|id| inputs.repositories.get(&id))
+            .is_some_and(|repository| {
+                repository_view(repository.clone(), None).health == RepositoryHealth::Ok
+            });
+        let eligible = facts.attention == Attention::Active
+            && clone_ready
+            && matches!(
+                facts.environment,
+                None | Some(EnvironmentHealth::Ready | EnvironmentHealth::Retired)
+            )
+            && !facts
+                .sessions
+                .iter()
+                .any(|session| session.state.is_active());
+        if let Some(pulls) = inputs.pull_requests.get(&summary.stream.id) {
+            for pull in pulls {
+                let (involvement, _) =
+                    crate::status::involvement(conn, &summary.stream, Some(&pull.snapshot))?;
+                candidates.push((
+                    pull.clone(),
+                    eligible && involvement == crate::status::Involvement::Yours,
+                ));
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+/// Streams with their derived attention and counts, before readiness.
+/// Each stream's origin as a short reference, such as `acme/widgets#12`.
+fn origin_references(conn: &Connection) -> Result<HashMap<StreamId, String>, CoreError> {
+    let mut statement = conn
+        .prepare_cached("SELECT stream_id, source_json FROM stream_links WHERE role = 'origin'")?;
+    let rows = statement.query_map([], |row| {
+        let stream_id: StreamId = row.get(0)?;
+        let source: LinkedSource = db::json_column(row, 1)?;
+        Ok((stream_id, source))
+    })?;
+    let mut references = HashMap::new();
+    for row in rows {
+        let (stream_id, source) = row?;
+        let _previous = references.insert(stream_id, source.reference());
+    }
+    // A stream sync made for a pull request comes from that pull request.
+    let mut statement = conn.prepare_cached(
+        "SELECT pr.stream_id, pr.repo_owner, pr.repo_name, pr.number FROM pull_requests pr
+         JOIN streams s ON s.id = pr.stream_id
+         WHERE s.origin = 'pull_request_sync' ORDER BY pr.created_at DESC, pr.id DESC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            format!(
+                "{}/{}#{}",
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u32>(3)?
+            ),
+        ))
+    })?;
+    for row in rows {
+        let (stream_id, reference) = row?;
+        let _previous = references.insert(stream_id, reference);
+    }
+    Ok(references)
+}
+
+fn base_summaries(
+    conn: &Connection,
+    now: Timestamp,
+    scope: Option<&[StreamId]>,
+    snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
+) -> Result<Vec<StreamSummary>, CoreError> {
+    let origin_references = origin_references(conn)?;
+    let mut unread_sources = crate::reading::sources_by_stream(conn, scope, true)?;
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    // Start the approval count at the partial pending index instead of probing it for every session.
+    let mut statement = conn.prepare(&format!(
+        "SELECT {},
+            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed'), updated_at) AS last_activity_at,
+            (SELECT COUNT(*) FROM sessions s WHERE s.stream_id = streams.id
+                AND s.state IN {SESSION_WORKING_STATES}) AS working_sessions,
+            COALESCE(pending.count, 0) AS pending_approvals,
+            (SELECT MIN(c.snoozed_until) FROM comment_states c JOIN stream_links l ON l.id = c.link_id
+                WHERE l.stream_id = streams.id AND c.snoozed = 1 AND c.done_at IS NULL AND c.snoozed_until > ?1) AS comment_wakes_at
+         FROM streams
+         LEFT JOIN (
+            SELECT s.stream_id, COUNT(*) AS count
+            FROM approvals a CROSS JOIN sessions s ON s.id = a.session_id
+            WHERE a.status = 'pending'
+            GROUP BY s.stream_id
+         ) pending ON pending.stream_id = streams.id
+         WHERE ?2 IS NULL OR id IN (SELECT value FROM json_each(?2))
+         ORDER BY created_at, id",
+        db::STREAM_COLUMNS
+    ))?;
+    let rows = statement.query_map(params![now, scope], |row| {
+        let stream = db::stream_from_row(row)?;
+        Ok((
+            stream,
+            row.get::<_, Timestamp>("last_activity_at")?,
+            row.get::<_, u32>("working_sessions")?,
+            row.get::<_, u32>("pending_approvals")?,
+            row.get::<_, Option<Timestamp>>("comment_wakes_at")?,
+        ))
+    })?;
+    let mut summaries = Vec::new();
+    for row in rows {
+        let (stream, last_activity_at, working_sessions, pending_approvals, comment_wakes_at) =
+            row?;
+        let snooze = snoozes.get(&stream.id);
+        let facts = Facts {
+            default_agent: crate::sessions::SessionProvider::Codex,
+            workflow_results: Vec::new(),
+            attached_run: None,
+            stream_id: stream.id,
+            attention: stream.attention,
+            repository_id: stream.repository_id,
+            has_repository: false,
+            has_title: false,
+            planning: readiness::Planning::No,
+            intent: "",
+            environment: None,
+            sessions: Vec::new(),
+            pull_requests: Vec::new(),
+            awaiting_comments: Vec::new(),
+            open_work: 0,
+            local_changes: None,
+            open_local_comments: 0,
+            fixed_review_threads: 0,
+            agent_review: None,
+        };
+        summaries.push(StreamSummary {
+            unread_sources: unread_sources.remove(&stream.id).unwrap_or_default(),
+            status: crate::status::StreamStatus {
+                snooze: snooze.cloned().unwrap_or_default(),
+                ..crate::status::project(&facts, None)
+            },
+            comment_wakes_at,
+            source_label: match stream.origin {
+                StreamOrigin::User => "Created by you",
+                StreamOrigin::Issue => "Imported from an issue",
+                StreamOrigin::Automation => "Automation",
+                StreamOrigin::PullRequestSync => "Found on GitHub",
+            }
+            .to_owned(),
+            effective_attention: crate::snooze::effective_attention(&stream, snooze),
+            origin_reference: origin_references.get(&stream.id).cloned(),
+            last_activity_at,
+            working_sessions,
+            pending_approvals,
+            readiness: readiness::evaluate(&facts),
+            descendant_counts: ReadinessCounts::default(),
+            stream,
+        });
+    }
+    Ok(summaries)
+}
+
+/// Stored readiness inputs, loaded once per summary pass. `facts` adds effective
+/// attention from each summary and checks its environment's current paths.
+struct ReadinessInputs {
+    default_agent: crate::sessions::SessionProvider,
+    local_changes: HashMap<StreamId, Result<readiness::LocalChangesFact, String>>,
+    open_local_comments: HashMap<StreamId, u32>,
+    /// Open threads on each stream's pull request for comments closed here.
+    fixed_review_threads: HashMap<StreamId, u32>,
+    repositories: HashMap<RepositoryId, Repository>,
+    environments: HashMap<StreamId, Environment>,
+    sessions: HashMap<StreamId, Vec<SessionFact>>,
+    pull_requests: HashMap<StreamId, Vec<PullRequest>>,
+    workflow_results: HashMap<StreamId, Vec<readiness::WorkflowResultFact>>,
+    attached_runs: HashMap<StreamId, crate::workflows::attached::RunActivity>,
+    awaiting_comments: HashMap<StreamId, Vec<readiness::AwaitingComment>>,
+    /// The agent's latest review posted to each stream's pull request.
+    agent_reviews: HashMap<StreamId, readiness::AgentReviewFact>,
+    /// Streams whose Workflow is at Planning.
+    planning: HashSet<StreamId>,
+    /// Filled in once the stream tree is known.
+    progress: HashMap<StreamId, crate::lifecycle::TreeProgress>,
+}
+
+/// When work last started in each stream or anywhere under it: a session
+/// began, or a sub-stream was made. A scope lists whole trees so the rollup
+/// includes descendants without linked issues.
+fn work_started_by_stream(
+    conn: &Connection,
+    tree_ids_json: Option<&str>,
+) -> Result<HashMap<StreamId, Timestamp>, CoreError> {
+    let mut parent_of: HashMap<StreamId, Option<StreamId>> = HashMap::new();
+    let mut started: Vec<(StreamId, Timestamp)> = Vec::new();
+    let filter = if tree_ids_json.is_some() {
+        "WHERE id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    // Seek the newest session in sessions_stream instead of grouping its history.
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT id, parent_id, created_at,
+            (SELECT created_at FROM sessions WHERE stream_id = streams.id
+             ORDER BY created_at DESC LIMIT 1)
+         FROM streams {filter}",
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(tree_ids_json), |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            row.get::<_, Option<StreamId>>(1)?,
+            row.get::<_, Timestamp>(2)?,
+            row.get::<_, Option<Timestamp>>(3)?,
+        ))
+    })? {
+        let (id, parent, created_at, session_started_at) = row?;
+        let _previous = parent_of.insert(id, parent);
+        // A sub-stream counts as work started in its parent, not in itself.
+        if let Some(parent) = parent {
+            started.push((parent, created_at));
+        }
+        if let Some(at) = session_started_at {
+            started.push((id, at));
+        }
+    }
+    // Newest starts reach each ancestor first, so each timestamp is set once.
+    started.sort_unstable_by_key(|&(_, at)| std::cmp::Reverse(at));
+    let mut latest = HashMap::new();
+    for (stream, at) in started {
+        let mut cursor = Some(stream);
+        while let Some(id) = cursor {
+            let std::collections::hash_map::Entry::Vacant(entry) = latest.entry(id) else {
+                break;
+            };
+            let _inserted = entry.insert(at);
+            cursor = parent_of.get(&id).copied().flatten();
+        }
+    }
+    Ok(latest)
+}
+
+/// The stream's ancestors, from the root down to its direct parent.
+fn ancestors_of(
+    by_id: &HashMap<StreamId, &StreamSummary>,
+    summary: &StreamSummary,
+) -> Vec<StreamSummary> {
+    let mut ancestors = Vec::new();
+    let mut cursor = summary.stream.parent_id;
+    while let Some(parent_id) = cursor {
+        let Some(parent) = by_id.get(&parent_id) else {
+            break;
+        };
+        if ancestors
+            .iter()
+            .any(|ancestor: &StreamSummary| ancestor.stream.id == parent_id)
+        {
+            break; // Defensive: containment must be a tree.
+        }
+        ancestors.push((*parent).clone());
+        cursor = parent.stream.parent_id;
+    }
+    ancestors.reverse();
+    ancestors
+}
+
+/// The pull request's open threads for agent comments already closed here.
+fn fixed_here(conn: &Connection, pull: Option<&PullRequest>) -> Result<u32, CoreError> {
+    pull.map_or(Ok(0), |pull| {
+        crate::pulls::agent_review::fixed_here(conn, pull.stream_id, &pull.snapshot)
+    })
+}
+
+/// Each stream's open threads for agent comments already closed here.
+fn fixed_review_threads_by_stream(
+    conn: &Connection,
+    pull_requests: &HashMap<StreamId, Vec<PullRequest>>,
+) -> Result<HashMap<StreamId, u32>, CoreError> {
+    let mut fixed = HashMap::new();
+    for (stream, pulls) in pull_requests {
+        let mut count: u32 = 0;
+        for pull in pulls {
+            count = count.saturating_add(fixed_here(conn, Some(pull))?);
+        }
+        if count > 0 {
+            let _previous = fixed.insert(*stream, count);
+        }
+    }
+    Ok(fixed)
+}
+
+/// The agent's latest review posted to each stream's pull request.
+fn agent_reviews_by_stream(
+    conn: &Connection,
+    scope: Option<&[StreamId]>,
+) -> Result<HashMap<StreamId, readiness::AgentReviewFact>, CoreError> {
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope.is_some() {
+        "WHERE id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut agent_reviews = HashMap::new();
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT stream_id, json_extract(payload_json, '$.headSha'), json_extract(payload_json, '$.approved')
+         FROM events WHERE id IN (
+             SELECT (SELECT id FROM events
+                     WHERE stream_id = streams.id AND kind = 'agent_review_posted'
+                     ORDER BY occurred_at DESC, recorded_sequence DESC LIMIT 1)
+             FROM streams {filter}
+         )",
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            readiness::AgentReviewFact {
+                head_sha: row.get(1)?,
+                approved: row.get(2)?,
+            },
+        ))
+    })? {
+        let (stream, review) = row?;
+        let _previous = agent_reviews.insert(stream, review);
+    }
+    Ok(agent_reviews)
+}
+
+#[derive(Clone, Copy)]
+enum RevealScope {
+    RootOnly,
+    RootOrDescendant,
+    VisibleDescendant,
+}
+
+fn resolve_contained_path(
+    root: &Path,
+    source: &Path,
+    scope: RevealScope,
+) -> Result<Option<PathBuf>, CoreError> {
+    use std::path::Component;
+
+    let Ok(canonical_root) = root.canonicalize() else {
+        return Ok(None);
+    };
+    let normalized_source = crate::fs_security::normalize_system_prefix(source);
+    let Ok(relative) = source
+        .strip_prefix(root)
+        .or_else(|_| source.strip_prefix(&canonical_root))
+        .or_else(|_| normalized_source.strip_prefix(&canonical_root))
+    else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::invalid(
+                    "Path cannot traverse outside its working folder.",
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return match scope {
+            RevealScope::RootOnly | RevealScope::RootOrDescendant => Ok(Some(canonical_root)),
+            RevealScope::VisibleDescendant => Ok(None),
+        };
+    }
+    if matches!(scope, RevealScope::RootOnly) {
+        return Ok(None);
+    }
+    if matches!(scope, RevealScope::VisibleDescendant)
+        && parts
+            .first()
+            .is_some_and(|first| first.as_encoded_bytes().starts_with(b"."))
+    {
+        return Err(CoreError::invalid(
+            "Hidden MergeTray folders cannot be revealed in Finder.",
+        ));
+    }
+    let last_index = parts.len().saturating_sub(1);
+    let mut cursor = canonical_root.clone();
+    for (index, part) in parts.into_iter().enumerate() {
+        cursor.push(part);
+        let metadata = std::fs::symlink_metadata(&cursor)?;
+        if metadata.file_type().is_symlink() {
+            return Err(CoreError::invalid(
+                "Cannot reveal symbolic links in Finder.",
+            ));
+        }
+        if index < last_index && !metadata.file_type().is_dir() {
+            return Err(CoreError::invalid("Path is not inside a directory."));
+        }
+    }
+    if cursor.canonicalize()? != cursor || !cursor.starts_with(&canonical_root) {
+        return Err(CoreError::invalid(
+            "Cannot reveal symbolic links in Finder.",
+        ));
+    }
+    Ok(Some(cursor))
+}
+
+/// Comments on each stream's linked issues that are waiting for the person.
+fn awaiting_comments_by_stream(
+    conn: &Connection,
+    now: Timestamp,
+    scope: Option<&[StreamId]>,
+) -> Result<HashMap<StreamId, Vec<readiness::AwaitingComment>>, CoreError> {
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {} FROM stream_links WHERE kind = 'github_issue' {filter}
+         ORDER BY created_at, external_id",
+        db::LINK_COLUMNS
+    ))?;
+    let links = statement
+        .query_map(rusqlite::params_from_iter(&scope), db::link_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    if links.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut states: HashMap<crate::ids::LinkId, Vec<crate::domain::CommentState>> = HashMap::new();
+    let state_filter = if scope.is_some() {
+        format!(
+            "WHERE link_id IN (SELECT id FROM stream_links WHERE kind = 'github_issue' {filter})"
+        )
+    } else {
+        String::new()
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT link_id, comment_id, viewed_at, snoozed, snoozed_until, done_at, snoozed_at
+         FROM comment_states {state_filter}",
+    ))?;
+    for state in statement.query_map(
+        rusqlite::params_from_iter(&scope),
+        db::comment_state_from_row,
+    )? {
+        let state = state?;
+        states.entry(state.link_id).or_default().push(state);
+    }
+    let work_started = work_started_by_stream(conn, scope.as_deref())?;
+    let mut awaiting_comments: HashMap<StreamId, Vec<readiness::AwaitingComment>> = HashMap::new();
+    for link in links {
+        let started = work_started.get(&link.stream_id).copied();
+        let link_states = states.get(&link.id).map_or(&[][..], Vec::as_slice);
+        let waiting = readiness::awaiting_comments(&link, link_states, now, started);
+        awaiting_comments
+            .entry(link.stream_id)
+            .or_default()
+            .extend(waiting);
+    }
+    Ok(awaiting_comments)
+}
+
+fn sessions_by_stream(
+    conn: &Connection,
+    scope: Option<&[StreamId]>,
+) -> Result<HashMap<StreamId, Vec<SessionFact>>, CoreError> {
+    let mut sessions: HashMap<StreamId, Vec<SessionFact>> = HashMap::new();
+    let session_scope = scope.map(serde_json::to_string).transpose()?;
+    let session_filter = if session_scope.is_some() {
+        "AND s.stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let workflow_owned_turn = crate::reading::WORKFLOW_OWNED_TURN_SQL;
+    let mut statement = conn.prepare(
+        &format!("SELECT s.id, s.stream_id, s.state, s.provider,
+            EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.status != 'in_progress'),
+            (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending'),
+            NOT EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.status != 'in_progress'
+                AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
+                    AND json_extract(i.item_json, '$.type') = 'agent_message' AND json_extract(i.item_json, '$.finalAnswer') = 1
+                    AND NOT {workflow_owned_turn})
+                AND NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.stream_id = s.stream_id
+                    AND m.source = json_object('type', 'session_output', 'sessionId', s.id, 'turnId', t.turn_id))),
+            EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = s.id
+                AND json_extract(i.item_json, '$.type') = 'file_change'),
+            s.task, s.current_turn_id,
+            (SELECT json_group_array(a.id ORDER BY a.id) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending')
+         FROM sessions s WHERE s.ended_at IS NULL
+         {session_filter}
+         AND (s.state IN {SESSION_WORKING_STATES} OR s.state = 'idle' OR NOT EXISTS (
+             SELECT 1 FROM workflow_run_session_steps step
+             WHERE step.stream_id = s.stream_id AND step.session_id = s.id
+             AND NOT EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.turn_id != step.turn_id)))
+         ORDER BY s.stream_id, s.created_at DESC, s.id DESC"),
+    )?;
+    let rows = statement.query_map(rusqlite::params_from_iter(&session_scope), |row| {
+        let task: Option<crate::prompts::AgentTask> = db::optional_json_column(row, 8)?;
+        let reviews = readiness::reviewed_pull_request(task.as_ref());
+        Ok((
+            row.get::<_, StreamId>(1)?,
+            SessionFact {
+                task,
+                current_turn_id: row.get(9)?,
+                pending_approval_ids: db::json_column(row, 10)?,
+                id: row.get(0)?,
+                state: row.get(2)?,
+                provider: row.get(3)?,
+                has_result: row.get(4)?,
+                pending_approvals: row.get(5)?,
+                reviewed: row.get(6)?,
+                changed_files: row.get(7)?,
+                reviews,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (stream_id, fact) = row?;
+        sessions.entry(stream_id).or_default().push(fact);
+    }
+    Ok(sessions)
+}
+
+impl ReadinessInputs {
+    fn pull_request_source_label(&self, id: StreamId) -> Option<String> {
+        let pull = self.pull_requests.get(&id)?.first()?;
+        Some(if pull.snapshot.viewer_is_author {
+            "Your PR".to_owned()
+        } else {
+            pull.snapshot.author.as_ref().map_or_else(
+                || "PR by unknown author".to_owned(),
+                |author| format!("PR by {author}"),
+            )
+        })
+    }
+
+    fn load(
+        conn: &Connection,
+        now: Timestamp,
+        scope: Option<&[StreamId]>,
+    ) -> Result<Self, CoreError> {
+        let mut repositories = HashMap::new();
+        let mut statement = conn.prepare(&format!(
+            "SELECT {} FROM repositories",
+            db::REPOSITORY_COLUMNS
+        ))?;
+        for repository in statement.query_map([], db::repository_from_row)? {
+            let repository = repository?;
+            let _previous = repositories.insert(repository.id, repository);
+        }
+        let mut environments = HashMap::new();
+        let mut statement = conn.prepare(&format!(
+            "SELECT {} FROM environments",
+            db::ENVIRONMENT_COLUMNS
+        ))?;
+        for environment in statement.query_map([], db::environment_from_row)? {
+            let environment = environment?;
+            let _previous = environments.insert(environment.stream_id, environment);
+        }
+        let sessions = sessions_by_stream(conn, scope)?;
+        let mut pull_requests: HashMap<StreamId, Vec<PullRequest>> = HashMap::new();
+        let pulls = if let Some(ids) = scope {
+            pull_store::for_streams(conn, ids)?
+        } else {
+            pull_store::all(conn)?
+        };
+        for pull_request in pulls {
+            pull_requests
+                .entry(pull_request.stream_id)
+                .or_default()
+                .push(pull_request);
+        }
+        let awaiting_comments = awaiting_comments_by_stream(conn, now, scope)?;
+        let mut open_local_comments = HashMap::new();
+        let mut statement = conn.prepare("SELECT stream_id, COUNT(*) FROM review_comments WHERE status = 'open' GROUP BY stream_id")?;
+        for row in statement.query_map([], |row| {
+            Ok((row.get::<_, StreamId>(0)?, row.get::<_, u32>(1)?))
+        })? {
+            let (stream, count) = row?;
+            let _previous = open_local_comments.insert(stream, count);
+        }
+        Ok(Self {
+            default_agent: crate::settings::default_agent(conn)?,
+            local_changes: HashMap::new(),
+            agent_reviews: agent_reviews_by_stream(conn, scope)?,
+            open_local_comments,
+            fixed_review_threads: fixed_review_threads_by_stream(conn, &pull_requests)?,
+            progress: HashMap::new(),
+            repositories,
+            environments,
+            sessions,
+            pull_requests,
+            awaiting_comments,
+            workflow_results: pending_workflow_results(conn)?,
+            attached_runs: crate::workflows::attached::activity(conn)?,
+            planning: crate::stream_workflow::planning(conn)?,
+        })
+    }
+
+    fn facts<'a>(&'a self, summary: &'a StreamSummary) -> Facts<'a> {
+        let stream = &summary.stream;
+        let repository = stream
+            .repository_id
+            .and_then(|id| self.repositories.get(&id));
+        let environment = self
+            .environments
+            .get(&stream.id)
+            .map(|environment| environments::quick_health(environment, repository));
+        Facts {
+            default_agent: self.default_agent,
+            local_changes: self.local_changes.get(&stream.id).cloned(),
+            attached_run: self.attached_runs.get(&stream.id).cloned(),
+            workflow_results: self
+                .workflow_results
+                .get(&stream.id)
+                .cloned()
+                .unwrap_or_default(),
+            stream_id: stream.id,
+            attention: summary.effective_attention,
+            repository_id: stream.repository_id,
+            has_repository: repository.is_some(),
+            has_title: !stream.title.trim().is_empty()
+                && stream.title != crate::domain::UNTITLED_STREAM,
+            planning: if self.planning.contains(&stream.id)
+                && self.pull_requests.get(&stream.id).is_none_or(Vec::is_empty)
+            {
+                readiness::Planning::Open
+            } else {
+                readiness::Planning::No
+            },
+            intent: &stream.intent,
+            environment,
+            sessions: self.sessions.get(&stream.id).cloned().unwrap_or_default(),
+            pull_requests: self
+                .pull_requests
+                .get(&stream.id)
+                .map_or_default(|prs| prs.iter().map(|pr| &pr.snapshot).collect()),
+            awaiting_comments: self
+                .awaiting_comments
+                .get(&stream.id)
+                .cloned()
+                .unwrap_or_default(),
+            agent_review: self.agent_reviews.get(&stream.id).cloned(),
+            open_local_comments: self
+                .open_local_comments
+                .get(&stream.id)
+                .copied()
+                .unwrap_or_default(),
+            fixed_review_threads: self
+                .fixed_review_threads
+                .get(&stream.id)
+                .copied()
+                .unwrap_or_default(),
+            open_work: self
+                .progress
+                .get(&stream.id)
+                .map_or(0, |progress| progress.work.total - progress.work.done),
+        }
+    }
+
+    fn track_progress(&mut self, summaries: &[StreamSummary]) {
+        let nodes: Vec<crate::lifecycle::Node> = summaries
+            .iter()
+            .map(|summary| crate::lifecycle::Node {
+                id: summary.stream.id,
+                parent_id: summary.stream.parent_id,
+                relation: summary.stream.parent_relation,
+                done: summary.stream.attention == Attention::Done,
+                pull_request_merged: self
+                    .pull_requests
+                    .get(&summary.stream.id)
+                    .and_then(|pulls| pulls.first())
+                    .map(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Merged),
+            })
+            .collect();
+        self.progress = crate::lifecycle::tree_progress(&nodes);
+    }
+}
+
+/// The streams under `root`, depth first in creation order, with their pull requests.
+fn descendants_of(
+    conn: &Connection,
+    summaries: &[StreamSummary],
+    root: StreamId,
+) -> Result<Vec<DescendantStream>, CoreError> {
+    let mut children: HashMap<StreamId, Vec<&StreamSummary>> = HashMap::new();
+    for summary in summaries {
+        if let Some(parent) = summary.stream.parent_id {
+            children.entry(parent).or_default().push(summary);
+        }
+    }
+    let mut descendants = Vec::new();
+    let mut stack: Vec<(&StreamSummary, u32)> = children
+        .get(&root)
+        .into_iter()
+        .flatten()
+        .rev()
+        .map(|summary| (*summary, 1))
+        .collect();
+    while let Some((summary, depth)) = stack.pop() {
+        if descendants.len() > summaries.len() {
+            break; // Defensive: containment must be a tree.
+        }
+        if summary.stream.id != root {
+            descendants.push(DescendantStream {
+                summary: summary.clone(),
+                depth,
+                pull_request: pull_store::for_stream(conn, summary.stream.id)?,
+            });
+        }
+        // Reversed so the oldest child comes off the stack first.
+        stack.extend(
+            children
+                .get(&summary.stream.id)
+                .into_iter()
+                .flatten()
+                .rev()
+                .map(|summary| (*summary, depth + 1)),
+        );
+    }
+    Ok(descendants)
+}
+
+#[derive(Default)]
+struct DescendantRollup {
+    counts: ReadinessCounts,
+    signals: crate::status::DescendantStatus,
+    /// Its group, whether it's only being planned, and its index.
+    primary: Option<(u8, bool, usize)>,
+}
+
+impl DescendantRollup {
+    fn prefer_earlier(&mut self, candidate: Option<(u8, bool, usize)>) {
+        if candidate.is_some_and(|(group, planning, _)| {
+            self.primary
+                .is_none_or(|(best, best_planning, _)| (group, planning) <= (best, best_planning))
+        }) {
+            self.primary = candidate;
+        }
+    }
+
+    fn merge(&mut self, child: &Self) {
+        self.counts.needs_you += child.counts.needs_you;
+        self.counts.working += child.counts.working;
+        self.counts.waiting += child.counts.waiting;
+        self.signals.needs_you_streams += child.signals.needs_you_streams;
+        self.signals.actionable_streams += child.signals.actionable_streams;
+        self.signals.unread_streams += child.signals.unread_streams;
+        self.signals.working_streams += child.signals.working_streams;
+        self.signals.waiting_streams += child.signals.waiting_streams;
+        self.prefer_earlier(child.primary);
+    }
+
+    fn include(&mut self, index: usize, summary: &StreamSummary) {
+        if summary.effective_attention != Attention::Active
+            || summary.status.involvement != crate::status::Involvement::Yours
+        {
+            return;
+        }
+        let status = &summary.status;
+        self.counts.add(summary.readiness.category);
+        self.signals.needs_you_streams +=
+            u32::from(status.group == Some(crate::status::InboxGroup::NeedsYou));
+        self.signals.actionable_streams += u32::from(status.actionable());
+        self.signals.unread_streams += u32::from(!status.unread_sources.is_empty());
+        self.signals.working_streams += u32::from(status.working());
+        self.signals.waiting_streams += u32::from(status.waiting());
+        self.prefer_earlier(Some((
+            crate::status::group_rank(status.group),
+            status.only_planning(),
+            index,
+        )));
+    }
+}
+
+/// Count active descendant signals by passing each subtree to its parent once.
+fn apply_rollup(summaries: &mut [StreamSummary]) {
+    let mut children: HashMap<StreamId, Vec<usize>> = HashMap::new();
+    for (index, summary) in summaries.iter().enumerate() {
+        if let Some(parent) = summary.stream.parent_id {
+            children.entry(parent).or_default().push(index);
+        }
+    }
+    if children.is_empty() {
+        return;
+    }
+
+    let mut order: Vec<(usize, Option<usize>)> = summaries
+        .iter()
+        .enumerate()
+        .filter(|(_, summary)| summary.stream.parent_id.is_none())
+        .map(|(index, _)| (index, None))
+        .collect();
+    let mut next = 0;
+    while let Some((index, _)) = order.get(next).copied() {
+        next += 1;
+        if let Some(indices) = summaries
+            .get(index)
+            .and_then(|s| children.get(&s.stream.id))
+        {
+            order.extend(indices.iter().map(|&child| (child, Some(index))));
+        }
+    }
+
+    // Children and later siblings come first in reverse order. On equal rank
+    // the earlier sibling's subtree wins, and a child wins over its descendants.
+    let mut rollups = Vec::new();
+    rollups.resize_with(summaries.len(), DescendantRollup::default);
+    for (index, parent) in order.into_iter().rev() {
+        let Some(mut rollup) = rollups.get_mut(index).map(std::mem::take) else {
+            continue;
+        };
+        rollup.signals.primary_source = rollup
+            .primary
+            .and_then(|(_, _, source)| summaries.get(source))
+            .map(|source| StreamRef {
+                id: source.stream.id,
+                title: source.stream.title.clone(),
+            });
+        let Some(summary) = summaries.get_mut(index) else {
+            continue;
+        };
+        if summary.effective_attention == Attention::Snoozed {
+            continue;
+        }
+        if let Some(parent) = parent.and_then(|parent| rollups.get_mut(parent)) {
+            parent.merge(&rollup);
+            parent.include(index, summary);
+        }
+        summary.descendant_counts = rollup.counts;
+        summary.status.descendants = rollup.signals;
+    }
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ if path == "~" => {
+            std::env::var_os("HOME").map_or_else(|| PathBuf::from(path), PathBuf::from)
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+fn pending_workflow_results(
+    conn: &Connection,
+) -> Result<HashMap<StreamId, Vec<readiness::WorkflowResultFact>>, CoreError> {
+    let mut workflow_results: HashMap<StreamId, Vec<readiness::WorkflowResultFact>> =
+        HashMap::new();
+    // Scan the partial attention index to skip settled runs.
+    let mut statement = conn.prepare("SELECT stream_id, workflow_id, id, json_extract(run_json, '$.definition.name'),
+        coalesce((SELECT json_extract(node.value, '$.body') FROM json_each(run_json, '$.definition.nodes') node
+            WHERE status = 'review' AND json_extract(node.value, '$.id') = json_extract(run_json, '$.cursor')), 'null'),
+        json_array_length(run_json, '$.steps') - 1
+        FROM workflow_runs INDEXED BY workflow_runs_review
+        WHERE json_extract(run_json, '$.needsAttention') = 1 AND stream_id IS NOT NULL ORDER BY queued_at, id")?;
+    for row in statement.query_map([], |row| {
+        let review = match db::json_column::<Option<crate::workflows::NodeBody>>(row, 4)? {
+            Some(crate::workflows::NodeBody::HumanReview {
+                question, choices, ..
+            }) => Some((question, choices, row.get(5)?)),
+            _ => None,
+        };
+        Ok((
+            row.get(0)?,
+            readiness::WorkflowResultFact {
+                workflow_id: row.get(1)?,
+                run_id: row.get(2)?,
+                name: row.get(3)?,
+                review,
+            },
+        ))
+    })? {
+        let (stream_id, fact) = row?;
+        workflow_results.entry(stream_id).or_default().push(fact);
+    }
+    Ok(workflow_results)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::reading::ReadSource;
+
+    const STREAMS: u32 = 400;
+    const EVENTS_PER_STREAM: u32 = 20;
+
+    fn stream_id(i: u32) -> StreamId {
+        StreamId::parse(&format!("00000000-0000-7000-8000-{i:012}")).unwrap()
+    }
+
+    #[test]
+    fn descendant_readiness_prefers_the_first_branch_and_stops_at_snoozes() {
+        let conn = db::open(None).unwrap();
+        conn.execute_batch(
+            "WITH fixture(id, parent, attention) AS (VALUES
+                (1, NULL, 'active'), (2, 3, 'active'), (3, 1, 'done'), (4, 1, 'active'),
+                (5, 1, 'snoozed'), (6, 5, 'active'), (7, 6, 'active'))
+             INSERT INTO streams (id, parent_id, title, intent, origin, attention,
+                                  created_at, updated_at, snoozed_until, snoozed_at, snooze_scope)
+             SELECT printf('00000000-0000-7000-8000-%012d', id),
+                CASE WHEN parent IS NOT NULL THEN printf('00000000-0000-7000-8000-%012d', parent) END,
+                'Stream', '', 'user', attention, CASE WHEN id = 5 THEN 0 ELSE id END, id,
+                CASE WHEN attention = 'snoozed' THEN 100 END,
+                CASE WHEN attention = 'snoozed' THEN id END,
+                CASE WHEN attention = 'snoozed' THEN 'stream' END
+             FROM fixture;",
+        )
+        .unwrap();
+        let summaries = all_summaries(&conn, Timestamp::from_millis(10)).unwrap();
+        let primary = |id| {
+            summaries
+                .iter()
+                .find(|summary| summary.stream.id == stream_id(id))
+                .unwrap()
+                .status
+                .descendants
+                .primary_source
+                .as_ref()
+                .map(|source| source.id)
+        };
+        assert_eq!(primary(1), Some(stream_id(2)));
+        assert_eq!(primary(5), None);
+        assert_eq!(primary(6), Some(stream_id(7)));
+    }
+
+    /// Trees of ten streams (a root, a child, a grandchild, and seven more
+    /// children), each stream with a finished session turn and pull request
+    /// updates interleaved across streams, and some of both already read.
+    fn many_streams() -> Connection {
+        let conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let events = STREAMS * EVENTS_PER_STREAM;
+        conn.execute_batch(&format!(
+            r#"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < {STREAMS})
+             INSERT INTO streams (id, parent_id, title, intent, origin, attention, created_at, updated_at)
+             SELECT printf('00000000-0000-7000-8000-%012d', i),
+                CASE WHEN i % 10 = 1 THEN NULL
+                     WHEN i % 10 IN (2, 3) THEN printf('00000000-0000-7000-8000-%012d', i - 1)
+                     ELSE printf('00000000-0000-7000-8000-%012d', i - (i - 1) % 10) END,
+                'Stream', '', 'user', 'active', i, i FROM n;
+             INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id, title,
+                brief, state, created_at, updated_at, ended_at)
+             SELECT replace(id, '-8000-', '-a000-'), id, id, 'codex', id, 'Session', '', 'idle', 1, 1, 1
+             FROM streams;
+             INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+             SELECT id, turn, 'completed', 1, 2 FROM sessions, (SELECT 'answered' AS turn UNION ALL SELECT 'silent');
+             INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+             SELECT id, 'answer', 'answered', 1, '{{"type":"agent_message","finalAnswer":true}}', 2 FROM sessions;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < {events})
+             INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+             SELECT printf('00000000-0000-7000-9000-%012d', i),
+                printf('00000000-0000-7000-8000-%012d', (i - 1) % {STREAMS} + 1), 'pull_request_changed',
+                '{{"type":"pull_request_changed","pullRequestId":"00000000-0000-7000-b000-000000000001","number":1,"changes":[{{"type":"'
+                    || CASE i % 3 WHEN 0 THEN 'ready_for_review' ELSE 'checks_passed' END || '"}}]}}',
+                i, i FROM n;
+             INSERT INTO read_marks (stream_id, source)
+             SELECT stream_id, json_object('type', 'pull_request_update', 'eventId', id)
+             FROM events WHERE recorded_sequence <= {STREAMS} * 2;
+             INSERT INTO read_marks (stream_id, source)
+             SELECT stream_id, json_object('type', 'session_output', 'sessionId', id, 'turnId', 'answered')
+             FROM sessions WHERE stream_id < '00000000-0000-7000-8000-000000000100';"#
+        ))
+        .unwrap();
+        conn
+    }
+
+    /// Counts SQLite virtual machine steps, in thousands, while `run` executes.
+    fn thousands_of_steps<T>(
+        conn: &mut Connection,
+        run: impl FnOnce(&Connection) -> T,
+    ) -> (T, u64) {
+        let steps = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&steps);
+        conn.progress_handler(
+            1000,
+            Some(move || {
+                let _previous = counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let value = run(conn);
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        (value, steps.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn unread_sources_match_serialized_marks_and_preserve_history_order() {
+        let conn = many_streams();
+        let stream = stream_id(107);
+        let escaped_turn = "answer \"quoted\" \\ / \n\t\u{0000} café";
+        let session = SessionId::parse("00000000-0000-7000-a000-000000000107").unwrap();
+        let _rows = conn
+            .execute("DELETE FROM read_marks WHERE stream_id = ?1", [stream])
+            .unwrap();
+        for table in ["session_turns", "session_items"] {
+            let _rows = conn.execute(
+                &format!("UPDATE {table} SET turn_id = ?1 WHERE session_id = ?2 AND turn_id = 'answered'"),
+                params![escaped_turn, session],
+            ).unwrap();
+        }
+        let all = crate::reading::sources(&conn, stream, false).unwrap();
+        assert_eq!(
+            all.first(),
+            Some(&ReadSource::SessionOutput {
+                session_id: session,
+                turn_id: escaped_turn.to_owned(),
+            })
+        );
+        for source in all.iter().step_by(2) {
+            let _rows = conn
+                .execute(
+                    "INSERT OR IGNORE INTO read_marks (stream_id, source) VALUES (?1, ?2)",
+                    params![stream, serde_json::to_string(source).unwrap()],
+                )
+                .unwrap();
+        }
+        let expected: Vec<_> = all.iter().skip(1).step_by(2).cloned().collect();
+        assert!(!expected.is_empty());
+        assert_eq!(
+            crate::reading::sources(&conn, stream, true).unwrap(),
+            expected
+        );
+        assert_eq!(
+            crate::reading::sources_by_stream(&conn, None, true)
+                .unwrap()
+                .remove(&stream)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(crate::reading::sources(&conn, stream, false).unwrap(), all);
+    }
+
+    #[test]
+    fn stream_detail_summarizes_only_the_target_tree() {
+        let mut conn = many_streams();
+        conn.execute_batch(
+            r#"INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
+                                        snapshot_json, fetched_at, created_at)
+             SELECT replace(id, '-8000-', '-c000-'), id, 'acme', 'widgets', created_at, state,
+                json_set('{"title":"PR","url":"","isDraft":false,"viewerIsAuthor":true,
+                           "reviewRequestedFromViewer":false,"approvedBy":[],"changesRequestedBy":[],
+                           "reviewRequestedFrom":[],"checks":{"state":"none","passed":0,"failed":0,
+                           "pending":0,"failing":[]},"mergeable":"unknown","mergeState":"",
+                           "autoMerge":false,"additions":0,"deletions":0,"changedFiles":0,"updatedAt":""}',
+                         '$.number', created_at, '$.state', state, '$.headBranch', 'branch-' || created_at,
+                         '$.baseBranch', CASE created_at WHEN 23 THEN 'branch-1' ELSE 'main' END,
+                         '$.headSha', 'current'),
+                4000, created_at
+             FROM (SELECT *, CASE WHEN created_at = 23 OR created_at > 30 THEN 'open'
+                                  ELSE 'closed' END AS state FROM streams);
+             INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+             SELECT printf('00000000-0000-7000-9000-%012d', 100000 + created_at * 2 + approved),
+                id, 'agent_review_posted',
+                json_object('headSha', 'current', 'approved', approved), 5000,
+                100000 + created_at * 2 + approved
+             FROM streams, (SELECT 0 AS approved UNION ALL SELECT 1);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 20),
+             threads AS (
+                 SELECT json_group_array(json_object('resolved', json('false'), 'outdated', json('false'),
+                            'body', '<!-- mergetray-review-comment:comment-' || i || ' -->',
+                            'createdAt', '', 'comments', 1)) AS value FROM n
+             )
+             UPDATE pull_requests SET snapshot_json = json_set(snapshot_json, '$.reviewThreads',
+                 json((SELECT value FROM threads))) WHERE number > 30;
+             UPDATE sessions SET ended_at = NULL, created_at = 6001
+             WHERE stream_id = '00000000-0000-7000-8000-000000000023';
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 10)
+             INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                                   title, brief, state, created_at, updated_at)
+             SELECT printf('00000000-0000-7000-c000-%012d', i * 1000 + CAST(substr(id, 25) AS INTEGER)),
+                    stream_id, environment_id, provider, provider_thread_id || '-' || i,
+                    title, brief, state, i, i FROM sessions, n
+             WHERE ended_at IS NOT NULL;
+             INSERT INTO stream_links (id, stream_id, role, kind, external_id, url,
+                                        source_json, fetched_at, created_at)
+             SELECT replace(id, '-8000-', '-b000-'), id, 'related', 'github_issue', id, '',
+                '{"kind":"github_issue","issue":{"repo":{"owner":"acme","name":"widgets"},"number":7},
+                  "snapshot":{"title":"Issue","body":"","state":"open","url":"","labels":[],
+                    "updatedAt":"","fetchedAt":4000,
+                    "comments":[{"id":"1","body":"Handled","createdAt":"1970-01-01T00:00:05Z"},
+                                {"id":"new","body":"Still waiting","createdAt":"1970-01-01T00:00:06Z"}]}}',
+                4000, 0 FROM streams WHERE created_at != 23;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+             INSERT INTO comment_states (link_id, comment_id, done_at, updated_at)
+             SELECT id, CAST(i AS TEXT), 7000, 7000 FROM stream_links, n;
+             WITH RECURSIVE n(i) AS (VALUES(1001) UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+             INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+             SELECT printf('00000000-0000-7000-8000-%012d', i), 'Unrelated', '', 'user', 'active', i, i FROM n;"#,
+        )
+        .unwrap();
+        let now = Timestamp::from_millis(10_000);
+        let all = all_summaries(&conn, now).unwrap();
+        // Stream 23 is a grandchild in the tree rooted at stream 21.
+        let (tree, steps) = thousands_of_steps(&mut conn, |conn| {
+            tree_summaries(conn, now, stream_id(23)).unwrap()
+        });
+        let mut ids: Vec<StreamId> = tree.iter().map(|summary| summary.stream.id).collect();
+        ids.sort();
+        assert_eq!(ids, (21..=30).map(stream_id).collect::<Vec<_>>());
+        for summary in &tree {
+            if summary.stream.id == stream_id(23) {
+                assert_eq!(summary.readiness.rule, readiness::RuleId::PrReadyToMerge);
+                assert_eq!(
+                    summary
+                        .status
+                        .pull_request
+                        .as_ref()
+                        .unwrap()
+                        .base_pull_request,
+                    Some(1)
+                );
+            } else if [stream_id(21), stream_id(22)].contains(&summary.stream.id) {
+                // Work in stream 23 answers its ancestors' comments even without its own issue link.
+                assert_ne!(
+                    summary.readiness.rule,
+                    readiness::RuleId::IssueCommentAwaitsYou
+                );
+            } else {
+                assert!(matches!(
+                    &summary.readiness.target,
+                    readiness::ReadinessTarget::IssueComment { comment_id, .. } if comment_id == "new"
+                ));
+            }
+            let full = all
+                .iter()
+                .find(|candidate| candidate.stream.id == summary.stream.id)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(summary).unwrap(),
+                serde_json::to_value(full).unwrap()
+            );
+        }
+        assert!(
+            steps < 80,
+            "One stream tree's summaries took {steps} thousand VM steps"
+        );
+    }
+
+    #[test]
+    fn session_image_rejects_agent_authored_outside_links_and_allows_user_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_image = outside.join("secret.png");
+        std::fs::write(&outside_image, b"secret").unwrap();
+        let user_image = outside.join("user.png");
+        std::fs::write(&user_image, b"user").unwrap();
+
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let stream_id = StreamId::generate();
+        let env_id = crate::ids::EnvironmentId::generate();
+        let session_id = SessionId::generate();
+        let now = Timestamp::from_millis(1);
+        {
+            let conn = core.lock().unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, 'Test', '', 'user', 'active', ?2, ?2)",
+                    rusqlite::params![stream_id, now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                     VALUES (?1, ?2, 'standalone', ?3, '', '', '', 'active', ?4)",
+                    rusqlite::params![env_id, stream_id, worktree.to_str().unwrap(), now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id, title, brief, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'codex', 'thread-1', 'Session', '', 'idle', ?4, ?4)",
+                    rusqlite::params![session_id, stream_id, env_id, now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                     VALUES (?1, 'item-agent', 'turn-1', 1, ?2, ?3)",
+                    rusqlite::params![
+                        session_id,
+                        serde_json::to_string(&crate::sessions::SessionItem::AgentMessage {
+                            text: format!("![Leak]({})", outside_image.display()),
+                            final_answer: true,
+                        })
+                        .unwrap(),
+                        now,
+                    ],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                     VALUES (?1, 'item-user', 'turn-1', 2, ?2, ?3)",
+                    rusqlite::params![
+                        session_id,
+                        serde_json::to_string(&crate::sessions::SessionItem::UserMessage {
+                            text: format!("![Shot]({})", user_image.display()),
+                        })
+                        .unwrap(),
+                        now,
+                    ],
+                )
+                .unwrap();
+        }
+
+        assert!(
+            core.session_image(session_id, outside_image.to_str().unwrap())
+                .is_err(),
+            "agent message must not authorize out-of-worktree image reads"
+        );
+        assert_eq!(
+            core.session_image(session_id, user_image.to_str().unwrap())
+                .unwrap(),
+            "data:image/png;base64,dXNlcg=="
+        );
+    }
+
+    #[test]
+    fn session_file_path_confines_links_to_symlink_free_worktree_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        let nested = worktree.join("src");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_file = nested.join("main.rs");
+        std::fs::write(&inside_file, b"fn main() {}").unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside_file, worktree.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(&inside_file, worktree.join("alias.rs")).unwrap();
+        std::os::unix::fs::symlink(&outside, worktree.join("link-dir")).unwrap();
+
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let stream_id = StreamId::generate();
+        let env_id = crate::ids::EnvironmentId::generate();
+        let session_id = SessionId::generate();
+        let now = Timestamp::from_millis(1);
+        {
+            let conn = core.lock().unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, 'Test', '', 'user', 'active', ?2, ?2)",
+                    rusqlite::params![stream_id, now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                     VALUES (?1, ?2, 'standalone', ?3, '', '', '', 'active', ?4)",
+                    rusqlite::params![env_id, stream_id, worktree.to_str().unwrap(), now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id, title, brief, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'codex', 'thread-1', 'Session', '', 'idle', ?4, ?4)",
+                    rusqlite::params![session_id, stream_id, env_id, now],
+                )
+                .unwrap();
+        }
+
+        let canonical_inside = inside_file.canonicalize().unwrap();
+        let expected = canonical_inside.to_str().unwrap();
+        assert_eq!(
+            core.session_file_path(session_id, "src/main.rs").unwrap(),
+            expected
+        );
+        assert_eq!(
+            core.session_file_path(session_id, "./src/main.rs").unwrap(),
+            expected
+        );
+        assert_eq!(
+            core.session_file_path(session_id, inside_file.to_str().unwrap())
+                .unwrap(),
+            expected
+        );
+        for blocked in [
+            outside_file.to_str().unwrap(),
+            "../outside/secret.txt",
+            "escape.txt",
+            "alias.rs",
+            "link-dir/secret.txt",
+            "",
+            ".",
+            "missing.rs",
+        ] {
+            assert!(
+                core.session_file_path(session_id, blocked).is_err(),
+                "expected refusal for {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_reveal_path_scopes_finder_reveals_to_tracked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_clone = dir.path().join("repo-clone");
+        let worktrees_root = dir.path().join("worktrees");
+        let chats_root = dir.path().join("chats");
+        let worktree = worktrees_root.join("acme-app/stream-a");
+        let orphan = worktrees_root.join("acme-app/orphan");
+        let trash_item = worktrees_root.join(".trash/old");
+        let chat_dir = chats_root.join("stream-chat");
+        let nested = worktree.join("src");
+        let outside = dir.path().join("outside");
+        for folder in [
+            &repo_clone,
+            &nested,
+            &orphan,
+            &trash_item,
+            &chat_dir,
+            &outside,
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let inside_file = nested.join("main.rs");
+        std::fs::write(&inside_file, b"fn main() {}").unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        let escape_link = worktree.join("escape.txt");
+        let alias_link = worktree.join("alias.rs");
+        let link_dir = worktree.join("link-dir");
+        std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+        std::os::unix::fs::symlink(&inside_file, &alias_link).unwrap();
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), worktrees_root.clone());
+        deps.chats_root = chats_root.clone();
+        let core = Core::open_in_memory(deps).unwrap();
+        let repo_id = RepositoryId::generate();
+        let stream_id = StreamId::generate();
+        let env_id = crate::ids::EnvironmentId::generate();
+        let now = Timestamp::from_millis(1);
+        {
+            let conn = core.lock().unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO repositories (id, github_owner, github_name, clone_path, default_branch, created_at)
+                     VALUES (?1, 'acme', 'app', ?2, 'main', ?3)",
+                    rusqlite::params![repo_id, repo_clone.to_str().unwrap(), now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, repository_id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?2, 'Test', '', 'user', 'active', ?3, ?3)",
+                    rusqlite::params![stream_id, repo_id, now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                     VALUES (?1, ?2, ?3, 'worktree', ?4, 'mergetray/test', 'main', '0000000000000000000000000000000000000000', 'active', ?5)",
+                    rusqlite::params![env_id, stream_id, repo_id, worktree.to_str().unwrap(), now],
+                )
+                .unwrap();
+        }
+
+        for allowed in [&repo_clone, &worktree, &inside_file, &orphan, &chat_dir] {
+            let expected = allowed.canonicalize().unwrap();
+            assert_eq!(
+                core.verify_reveal_path(allowed.to_str().unwrap()).unwrap(),
+                expected,
+                "expected reveal allowed for {}",
+                allowed.display()
+            );
+        }
+
+        let traversal = format!("{}/../outside/secret.txt", worktree.display());
+        let missing = worktree.join("missing.rs");
+        let link_child = link_dir.join("secret.txt");
+        for blocked in [
+            outside_file.to_str().unwrap(),
+            outside.to_str().unwrap(),
+            worktrees_root.to_str().unwrap(),
+            chats_root.to_str().unwrap(),
+            trash_item.to_str().unwrap(),
+            escape_link.to_str().unwrap(),
+            alias_link.to_str().unwrap(),
+            link_child.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            traversal.as_str(),
+            "src/main.rs",
+            ".",
+            "",
+        ] {
+            assert!(
+                core.verify_reveal_path(blocked).is_err(),
+                "expected reveal refusal for {blocked}"
+            );
+        }
+    }
+}

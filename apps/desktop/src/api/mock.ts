@@ -1,0 +1,6538 @@
+import { SESSION_PROVIDERS } from "../lib/sessionProviders";
+import type { ApprovalLevel } from "../bindings/ApprovalLevel";
+import type { StreamWorkflowInstance } from "../bindings/StreamWorkflowInstance";
+import type { StreamWorkflowView } from "../bindings/StreamWorkflowView";
+import type { StreamPreview } from "../bindings/StreamPreview";
+import { mockPreviewBridge } from "./mockPreviewBridge";
+import type { CodeComment } from "../bindings/CodeComment";
+import type { CodeReview } from "../bindings/CodeReview";
+import type { SessionId } from "../bindings/SessionId";
+import {
+  mockCode,
+  changeMockCode,
+  mockComments,
+  mockReviews,
+  seedMockReview,
+  findMockComment,
+  addMockReview,
+} from "./mockCode";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
+import { repositoryLabel, repositoryName } from "../lib/repository";
+import type { AgentTools } from "../bindings/AgentTools";
+import type { SessionProvider } from "../bindings/SessionProvider";
+import type { SessionAction } from "../bindings/SessionAction";
+import type { ReadSource } from "../bindings/ReadSource";
+import type { SessionDetail } from "../bindings/SessionDetail";
+/**
+ * In-memory stand-in for the Rust core, used only when the interface runs in a
+ * plain browser. It mirrors the core's rules loosely; the Rust tests are the
+ * source of truth for behavior. Add `?empty` to the URL to start with no data.
+ */
+import type { Action } from "../bindings/Action";
+import type { ActionOutcome } from "../bindings/ActionOutcome";
+import type { ActionRecord } from "../bindings/ActionRecord";
+import type { Event } from "../bindings/Event";
+import type { EventPayload } from "../bindings/EventPayload";
+import type { GithubWatch } from "../bindings/GithubWatch";
+import type { TriggerDefinition } from "../bindings/TriggerDefinition";
+import type { TriggerDelivery } from "../bindings/TriggerDelivery";
+import type { TriggerSourceInput } from "../bindings/TriggerSourceInput";
+import type { IssueRef } from "../bindings/IssueRef";
+import type { IssueSnapshot } from "../bindings/IssueSnapshot";
+import type { LinkedSource } from "../bindings/LinkedSource";
+import type { RepoRef } from "../bindings/RepoRef";
+import type { SourceInput } from "../bindings/SourceInput";
+import type { RepositoryView } from "../bindings/RepositoryView";
+import type { StreamId } from "../bindings/StreamId";
+import type { Snooze } from "../bindings/Snooze";
+import type { SnoozeStatus } from "../bindings/SnoozeStatus";
+import type { Stream } from "../bindings/Stream";
+import type { StreamLink } from "../bindings/StreamLink";
+import type { CommentState } from "../bindings/CommentState";
+import type { Involvement } from "../bindings/Involvement";
+import type { StreamStatus } from "../bindings/StreamStatus";
+import type { WakeCondition } from "../bindings/WakeCondition";
+import type { StreamSummary } from "../bindings/StreamSummary";
+import type { Environment } from "../bindings/Environment";
+import type { WorktreeEntry } from "../bindings/WorktreeEntry";
+import type { TerminalEvent } from "../bindings/TerminalEvent";
+import type { TerminalSession } from "../bindings/TerminalSession";
+import type { Approval } from "../bindings/Approval";
+import type { DescendantStream } from "../bindings/DescendantStream";
+import type { MergeMethod } from "../bindings/MergeMethod";
+import type { PullRequest } from "../bindings/PullRequest";
+import type { PullRequestSnapshot } from "../bindings/PullRequestSnapshot";
+import type { PullRequestTimelineItem } from "../bindings/PullRequestTimelineItem";
+import type { Readiness } from "../bindings/Readiness";
+import type { RuleId } from "../bindings/RuleId";
+import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
+import type { CallToAction } from "../bindings/CallToAction";
+import type { NextStep } from "../bindings/NextStep";
+import type { AgentTaskKind } from "../bindings/AgentTaskKind";
+import type { TaskDefinition } from "../bindings/TaskDefinition";
+import type { TaskParameter } from "../bindings/TaskParameter";
+import type { AgentTask } from "../bindings/AgentTask";
+import type { Session } from "../bindings/Session";
+import type { SessionEvent } from "../bindings/SessionEvent";
+import type { SessionItem } from "../bindings/SessionItem";
+import type { SessionItemRecord } from "../bindings/SessionItemRecord";
+import type { FileChangeSummary } from "../bindings/FileChangeSummary";
+import type { Settings } from "../bindings/Settings";
+import type { SessionSummary } from "../bindings/SessionSummary";
+import type { SessionTurn } from "../bindings/SessionTurn";
+import { DAY, HOUR } from "../lib/format";
+import { sourceFacts } from "../lib/sources";
+import { BackendError, type Backend, type FailWith, type ToolMenuEntry } from "./backend";
+import { applyCommentChange, newCommentState, previewInInbox } from "./optimistic";
+import {
+  awaitingAPerson,
+  canMerge,
+  canMergeWhenReady,
+  mergeBlocker,
+  needsReviewRequest,
+} from "./mockPulls";
+import { createAttachedWorkflowsMock } from "./mockAttachedWorkflows";
+import { mockContext } from "./mockContext";
+import { mockContextComments } from "./mockContextComments";
+import { applyAgentPreference, withAgentPreferences } from "../lib/agentPreference";
+
+import { mockTriggers, TASK_PARAMETERS } from "./mockTriggers";
+import { validate, mockWorkflows } from "./mockWorkflows";
+import { mockMetrics } from "./mockMetrics";
+
+const repositories: RepositoryView[] = [];
+const streams: Stream[] = [];
+const links: StreamLink[] = [];
+const commentStates: CommentState[] = [];
+const actions: ActionRecord[] = [];
+const events: Event[] = [];
+const listeners = new Set<() => void>();
+let updateStatus: UpdateStatus = {
+  configured: true,
+  runningTerminals: 0,
+  runningStreams: 0,
+  currentVersion: "0.2.98",
+  phase: "idle",
+  update: null,
+  downloadedBytes: 0,
+  totalBytes: null,
+  error: null,
+};
+let settings: Settings = {
+  defaultAgent: null,
+  theme: "system",
+  colorVision: "standard",
+  notificationsEnabled: true,
+  notificationSound: true,
+  notifyWhenFocused: false,
+  activitySnoozeDays: 7,
+  snoozeMorningHour: 8,
+  automaticStepLimit: 2,
+  allowCrossStreamAndAutomationMcp: true,
+  allowAutomaticFullAccess: true,
+  alphaFeatures: [],
+  launchTelemetry: "enabled",
+  hiddenModels: [],
+  modelSelections: [],
+  approvalLevels: [],
+  sessionReuse: [],
+  workflowClassifier: null,
+};
+/** The core's shipped prompts, mirrored for the browser preview. */
+const agentPrompts: { kind: AgentTaskKind; name: string; instructions: string }[] = [
+  {
+    kind: "review_pull_request",
+    name: "Review PR",
+    instructions:
+      "Review #{{pr_number}} ({{pr_url}}). Pull the latest branch changes, read the PR description " +
+      "and diff against its base, and run checks where practical. Report bugs, edge cases, security " +
+      "issues, and missing tests (most severe first, with file/line and suggested fix), or say if " +
+      "it looks good. Don't edit files, commit, push, or post to GitHub.",
+  },
+  {
+    kind: "resolve_merge_conflicts",
+    name: "Resolve conflicts",
+    instructions:
+      "Resolve merge conflicts on #{{pr_number}} ({{pr_url}}). Fetch the remote and merge the PR's " +
+      "base branch into this branch without rebasing, preserving intended behavior from both sides. " +
+      "Run checks, commit the merge, and push without force-pushing.",
+  },
+  {
+    kind: "address_review",
+    name: "Address review",
+    instructions:
+      "Address the open review comments on #{{pr_number}} ({{pr_url}}). Assess each comment against " +
+      "the current code, fix what's valid, and explain why you skipped any others. Run the project's " +
+      "checks and leave changes uncommitted for review. Don't commit, push, or post to GitHub.",
+  },
+  {
+    kind: "fix_failing_checks",
+    name: "Fix failing checks",
+    instructions:
+      "Fix the failing CI checks on #{{pr_number}} ({{pr_url}}). Diagnose each failure, reproduce it " +
+      "locally, and fix the underlying cause rather than weakening the check. If a failure is " +
+      "unrelated (flaky test or broken base), say so instead of working around it. Run checks and " +
+      "leave changes uncommitted for review. Don't commit, push, or post to GitHub.",
+  },
+  {
+    kind: "merge_base_branch",
+    name: "Merge base branch",
+    instructions:
+      "Merge #{{pr_number}}'s base branch into this branch ({{pr_url}}). Stop if the worktree isn't " +
+      "clean or isn't on the PR branch. Fetch the remote and merge the base branch without rebasing " +
+      "— abort and report if there are conflicts. Run checks and push without force-pushing.",
+  },
+  {
+    kind: "rebase_branch",
+    name: "Rebase branch",
+    instructions:
+      "Rebase #{{pr_number}} onto its base branch ({{pr_url}}). Stop if the worktree isn't clean or " +
+      "isn't on the PR branch. Fetch the remote and rebase onto the base branch — abort and report " +
+      "if there are conflicts. Run checks and push with `--force-with-lease` (never `--force`).",
+  },
+];
+
+interface MockTaskCatalog {
+  definitions: TaskDefinition[];
+  builtIns: [AgentTaskKind, string][];
+  parameters: TaskParameter[];
+  mappings: { rule: RuleId; definitionId: string | null }[];
+}
+
+const taskCatalog: MockTaskCatalog = {
+  definitions: agentPrompts.map((prompt, index) => ({
+    id: `00000000-0000-7000-8000-${String(index < 4 ? index + 1 : index + 2).padStart(12, "0")}`,
+    name: prompt.name,
+    revision: 1,
+    plainText: false,
+    template: prompt.instructions,
+    parameters: ["pr_number", "pr_url"],
+    executionPolicy: { kind: "ordinary" },
+    resultSchema: null,
+  })),
+  builtIns: agentPrompts.map((prompt, index) => [
+    prompt.kind,
+    `00000000-0000-7000-8000-${String(index < 4 ? index + 1 : index + 2).padStart(12, "0")}`,
+  ]),
+  parameters: [...TASK_PARAMETERS],
+  mappings: [
+    { rule: "pr_conflicts", definitionId: "00000000-0000-7000-8000-000000000002" },
+    { rule: "pr_changes_requested", definitionId: "00000000-0000-7000-8000-000000000003" },
+    { rule: "pr_checks_failing", definitionId: "00000000-0000-7000-8000-000000000004" },
+    { rule: "pr_review_requested_from_you", definitionId: "00000000-0000-7000-8000-000000000001" },
+    { rule: "pr_changed_since_your_review", definitionId: "00000000-0000-7000-8000-000000000001" },
+  ],
+};
+
+taskCatalog.definitions.push({
+  id: "00000000-0000-7000-8000-000000000005",
+  name: "Review local work",
+  plainText: false,
+  revision: 1,
+  template:
+    "Review local work for {{stream_title}}\n\nReview this stream's work before a pull request is opened. Use the repository's default branch as the base and inspect the full branch diff, staged and unstaged changes, and untracked files. Do not pull or require a remote branch. Look for bugs, unhandled edge cases, missing tests, security problems, and code that does not fit the surrounding code. Run the project's checks and tests locally where practical. Report findings most severe first, each with its file and line, the problem, and a suggested fix; say plainly if you found nothing that matters. Don't change, commit, or push code, and don't post anything to GitHub unless I ask.\n\nIntent: {{stream_intent}}",
+  parameters: ["stream_title", "stream_intent"],
+  executionPolicy: { kind: "ordinary" },
+  resultSchema: null,
+});
+
+/** A task about one pull request, as the readiness actions start them. */
+type PullTask = Extract<AgentTask, { number: number }>;
+
+function taskDefinition(task: PullTask): TaskDefinition {
+  const id =
+    task.kind === "definition"
+      ? task.definitionId
+      : taskCatalog.builtIns.find(([kind]) => kind === task.kind)?.[1];
+  const definition = taskCatalog.definitions.find((definition) => definition.id === id);
+  if (!definition) fail({ kind: "invalid", message: "The task definition no longer exists." });
+  return definition;
+}
+
+const environments = new Map<string, Environment>();
+/** Worktrees no stream knows, for the Worktrees page. */
+let strayWorktrees: WorktreeEntry[] = [];
+let seededStrays = false;
+
+interface MockTerminal {
+  session: TerminalSession;
+  output: string;
+  viewer: ((event: TerminalEvent) => void) | null;
+  /** The agent a setup terminal installs when Return is pressed. */
+  installs?: SessionProvider;
+}
+const terminals: MockTerminal[] = [];
+/** The terminal serving each stream's preview. */
+const previews = new Map<StreamId, string>();
+const previewOwnership = new Set<StreamId>();
+/** Stands in for a dev server's page; the browser preview runs no servers. */
+const MOCK_PREVIEW_URL = `data:text/html,${encodeURIComponent(
+  `<!doctype html><script>(${mockPreviewBridge.toString()})()</script><title>Preview</title><body style='font:16px system-ui;display:grid;place-items:center;height:100vh;margin:0;background:#f4f1ea'><main><h1>Widgets</h1><p>A stand-in for the stream's dev server.</p><button onclick="this.textContent='Clicked'">Click me</button></main>`,
+)}`;
+
+function runningPreview(streamId: StreamId): MockTerminal | undefined {
+  const id = previews.get(streamId);
+  return terminals.find((t) => t.session.id === id && t.session.endedAt === null);
+}
+
+/** Each repository's latest preview setup session; the mock plays its agent. */
+const previewSetups = new Map<string, { sessionId: string; working: boolean }>();
+
+function repositoryOf(streamId: StreamId) {
+  return repositories.find((view) => view.repository.id === findStream(streamId).repositoryId)
+    ?.repository;
+}
+
+function mockPreview(streamId: StreamId): StreamPreview {
+  const running = runningPreview(streamId);
+  if (running) return { state: "running", terminalId: running.session.id, url: MOCK_PREVIEW_URL };
+  if (previewOwnership.has(streamId))
+    return {
+      state: "cleanup_required",
+      teardownCommand: repositoryOf(streamId)?.previewTeardownCommand ?? "",
+      terminalId: previews.get(streamId) ?? null,
+      detail: "The preview process ended. Stop the preview to clean up its resources.",
+    };
+  const repository = repositoryOf(streamId);
+  if (!repository) return { state: "not_configured" };
+  if (repository.previewCommand)
+    return { state: "stopped", terminalId: previews.get(streamId) ?? null };
+  const setup = previewSetups.get(repository.id);
+  if (setup?.working) {
+    const session = mockSessions.find((item) => item.session.id === setup.sessionId);
+    return {
+      state: "setting_up",
+      sessionId: setup.sessionId,
+      streamId: session?.session.streamId ?? streamId,
+    };
+  }
+  if (repository.previewUnavailable)
+    return { state: "unavailable", reason: repository.previewUnavailable };
+  return { state: "not_configured" };
+}
+/** Where each agent is; a setup terminal "installs" one. */
+const mockAgents: AgentTools = {
+  codex: null,
+  claude: "/Users/demo/.local/bin/claude",
+  pi: null,
+  agy: "/Users/demo/.local/bin/agy",
+};
+
+const encode = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+
+function terminalOutput(terminal: MockTerminal, text: string) {
+  terminal.output += text;
+  terminal.viewer?.({ type: "output", data: encode(text) });
+}
+
+const mockRuns = (state: "passing" | "pending") =>
+  ["Lint and types", "Unit tests", "Playwright", "Preview deploy"].map((name, index) => ({
+    name,
+    state,
+    url: `https://github.com/acme/widgets/actions/runs/${String(1000 + index)}`,
+  }));
+
+/** The stream's pull request in any state, if it has one. */
+function streamPull(streamId: StreamId): PullRequest | undefined {
+  return mockPulls.find((p) => p.streamId === streamId);
+}
+
+/** The stream's open pull request, if it has one. */
+function openPull(streamId: StreamId): PullRequest | undefined {
+  return mockPulls.find((p) => p.streamId === streamId && p.snapshot.state === "open");
+}
+
+/** Open threads on the stream's pull request for agent comments closed here,
+ *  matched by the marker the core posts them with. */
+function mockFixedThreads(streamId: StreamId): number {
+  const pr = openPull(streamId);
+  if (!pr) return 0;
+  const closed = mockComments(streamId)
+    .filter((comment) => comment.author.type === "agent" && comment.status !== "open")
+    .map((comment) => `<!-- mergetray-review-comment:${comment.id} -->`);
+  return pr.snapshot.reviewThreads.filter(
+    (thread) => !thread.resolved && closed.some((marker) => thread.body.endsWith(marker)),
+  ).length;
+}
+
+function pullOf(stream: Stream): PullRequest["snapshot"] | undefined {
+  return openPull(stream.id)?.snapshot;
+}
+
+function ensureMockEnvironment(stream: Stream, now: number): [Environment, boolean] {
+  const existing = environments.get(stream.id);
+  if (existing) {
+    if (existing.state === "retired") {
+      fail({
+        kind: "conflict",
+        message: "This stream's worktree was retired. Recreate it to keep working.",
+      });
+    }
+    return [existing, false];
+  }
+  const pull = pullOf(stream);
+  const checkout =
+    pull &&
+    [...environments.values()].find(
+      (environment) =>
+        environment.repositoryId === stream.repositoryId && environment.branch === pull.headBranch,
+    );
+  if (checkout) {
+    const owner = [...environments.values()].find(
+      (environment) => environment.path === checkout.path && environment.state === "active",
+    );
+    if (owner)
+      fail({
+        kind: "conflict",
+        message: `${findStream(owner.streamId).title} is working in ${owner.path}. Release its folder before checking out here.`,
+        existingStreamId: owner.streamId,
+      });
+    const adopted = {
+      ...checkout,
+      id: crypto.randomUUID(),
+      streamId: stream.id,
+      state: "active" as const,
+      retiredAt: null,
+      createdAt: now,
+    };
+    environments.set(stream.id, adopted);
+    return [adopted, true];
+  }
+  const repository = repositories.find((view) => view.repository.id === stream.repositoryId);
+  const slug = `${stream.title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")}-${stream.id.slice(-6)}`;
+  const environment: Environment = {
+    id: crypto.randomUUID(),
+    streamId: stream.id,
+    repositoryId: repository?.repository.id ?? null,
+    kind: repository ? "worktree" : "standalone",
+    path: repository
+      ? `/Users/demo/.mergetray/worktrees/acme-${repositoryName(repository.repository)}/${slug}`
+      : `/Users/demo/.mergetray/chats/${stream.id}`,
+    // A pull request's stream checks out the pull request's branch.
+    branch: repository ? (pullOf(stream)?.headBranch ?? `mergetray/${slug}`) : "",
+    baseRef: repository
+      ? `${repository.repository.repo ? "origin/" : ""}${pullOf(stream)?.baseBranch ?? repository.repository.defaultBranch}`
+      : "",
+    baseCommit: repository ? "3f2c9a1e8b7d6c5a4f3e2d1c0b9a8f7e6d5c4b3a" : "",
+    state: "active",
+    createdAt: now,
+    retiredAt: null,
+  };
+  environments.set(stream.id, environment);
+  return [environment, true];
+}
+
+/** Puts a stream in its repository's own checkout, one stream at a time. */
+function attachMockLocalCheckout(stream: Stream, now: number): Environment {
+  const repository = repositories.find((view) => view.repository.id === stream.repositoryId);
+  if (!repository) {
+    fail({
+      kind: "invalid",
+      message: "Only a stream in a repository can work in its local checkout.",
+    });
+  }
+  const holder = [...environments.values()].find(
+    (environment) =>
+      environment.state === "active" && environment.path === repository.repository.clonePath,
+  );
+  if (holder) {
+    fail({
+      kind: "conflict",
+      message: `\u201c${findStream(holder.streamId).title}\u201d is working in ${holder.path}. Mark it done, or stop using the local checkout there, first.`,
+    });
+  }
+  const environment: Environment = {
+    id: crypto.randomUUID(),
+    streamId: stream.id,
+    repositoryId: repository.repository.id,
+    kind: "local_checkout",
+    path: repository.repository.clonePath,
+    branch: repository.repository.defaultBranch,
+    baseRef: repository.repository.defaultBranch,
+    baseCommit: "3f2c9a1e8b7d6c5a4f3e2d1c0b9a8f7e6d5c4b3a",
+    state: "active",
+    createdAt: now,
+    retiredAt: null,
+  };
+  environments.set(stream.id, environment);
+  return environment;
+}
+
+const fakeIssues = new Map<string, Omit<IssueSnapshot, "fetchedAt">>(
+  [12, 14, 21].map((number) => [
+    `acme/widgets#${number}`,
+    {
+      title:
+        number === 12
+          ? "Checkout crashes when a coupon expires mid-session"
+          : number === 14
+            ? "Package comparison on one page"
+            : "Keyboard navigation for the booking calendar",
+      body: `Steps to reproduce and context for issue #${number}.\n\nThis text is sample data from the browser mock.`,
+      state: "OPEN",
+      url: `https://github.com/acme/widgets/issues/${number}`,
+      author: "octocat",
+      labels: number === 12 ? ["bug", "checkout"] : ["enhancement"],
+      updatedAt: "2026-09-20T14:03:00Z",
+      createdAt: "2026-09-18T09:30:00Z",
+      comments:
+        number === 12
+          ? [
+              {
+                id: "IC_hubot",
+                url: `https://github.com/acme/widgets/issues/${number}#issuecomment-1`,
+                author: "hubot",
+                body: "Reproduced on staging. It only happens when the coupon expires between the cart and the payment step.",
+                createdAt: "2026-09-19T11:12:00Z",
+                viewerDidAuthor: false,
+                reactions: [{ content: "HEART", count: 2 }],
+              },
+              {
+                id: "IC_mona",
+                url: `https://github.com/acme/widgets/issues/${number}#issuecomment-2`,
+                author: "mona",
+                body: "We should keep the cart and show why the price changed, rather than failing the checkout.",
+                reviewId: null,
+                diffHunk: "",
+                createdAt: "2026-09-20T14:03:00Z",
+                viewerDidAuthor: false,
+                reactions: [],
+              },
+              {
+                id: "IC_mona_q",
+                url: `https://github.com/acme/widgets/issues/${number}#issuecomment-3`,
+                author: "mona",
+                body: "Should the cart keep the old price until the person confirms?",
+                reviewId: null,
+                diffHunk: "",
+                createdAt: "2026-09-21T09:00:00Z",
+                viewerDidAuthor: false,
+                reactions: [{ content: "EYES", count: 1 }],
+              },
+            ]
+          : number === 14
+            ? [
+                {
+                  id: "IC_sounds_good",
+                  url: `https://github.com/acme/widgets/issues/${number}#issuecomment-4`,
+                  author: "hubot",
+                  body: "Sounds good, let's do it.",
+                  reviewId: null,
+                  diffHunk: "",
+                  createdAt: "2026-09-22T10:00:00Z",
+                  viewerDidAuthor: false,
+                  reactions: [{ content: "ROCKET", count: 1 }],
+                },
+              ]
+            : [],
+      reactions: number === 12 ? [{ content: "THUMBS_UP", count: 3 }] : [],
+    },
+  ]),
+);
+
+const fail: FailWith = (error) => {
+  throw new BackendError({
+    detail: null,
+    existingStreamId: null,
+    existingRepositoryId: null,
+    ...error,
+  });
+};
+
+function issueKey(issue: IssueRef): string {
+  return `${issue.repo.owner}/${issue.repo.name}#${issue.number}`.toLowerCase();
+}
+
+/** The stable id the core uses to tell whether a source is already linked. */
+function sourceKey(source: LinkedSource): string {
+  return source.kind === "github_issue"
+    ? `github:${issueKey(source.issue)}`
+    : `linear:${source.issue.id}`;
+}
+
+/** Fetches a source's facts the way the core does, failing like it for unknown issues. */
+function fetchMockSource(input: SourceInput, fetchedAt: number): LinkedSource {
+  switch (input.kind) {
+    case "github_issue": {
+      const facts = fakeIssues.get(issueKey(input.issue));
+      if (!facts) {
+        fail({
+          kind: "source",
+          message: `${issueKey(input.issue)} could not be found, or your GitHub account can't access it.`,
+          detail:
+            "GraphQL: Could not resolve to an issue or pull request with the number of " +
+            String(input.issue.number) +
+            ". (repository.issue)",
+        });
+      }
+      return { kind: "github_issue", issue: input.issue, snapshot: { ...facts, fetchedAt } };
+    }
+    case "linear_issue": {
+      fail({
+        kind: "source",
+        message: "Open this issue in MergeTray from Linear's Custom script instead.",
+      });
+    }
+  }
+}
+
+/** A reference the way the core's parser reads it, or null if it isn't one. */
+function parseMockReference(input: string, contextRepo: RepoRef | undefined): SourceInput | null {
+  const linear =
+    /^(?:https?:\/\/linear\.app\/[^/]+\/issue\/)?([A-Za-z][A-Za-z0-9]{0,9}-\d+)(?:[/?#].*)?$/.exec(
+      input,
+    );
+  if (linear?.[1]) return { kind: "linear_issue", id: linear[1].toUpperCase() };
+  const match = /(?:github\.com\/)?([\w.-]+)\/([\w.-]+)(?:\/issues\/|#)(\d+)/.exec(input);
+  if (match?.[1] && match[2] && match[3]) {
+    return {
+      kind: "github_issue",
+      issue: { repo: { owner: match[1], name: match[2] }, number: Number(match[3]) },
+    };
+  }
+  const bare = /^#?(\d+)$/.exec(input);
+  if (bare?.[1] && contextRepo) {
+    return { kind: "github_issue", issue: { repo: contextRepo, number: Number(bare[1]) } };
+  }
+  return null;
+}
+
+// ---- simulated Codex sessions ----------------------------------------------
+
+interface MockSession {
+  session: Session;
+  items: SessionItemRecord[];
+  turns: SessionTurn[];
+  approvals: Approval[];
+  taskResult: SessionDetail["taskResult"];
+  /** Attached viewers by token: the session panel, and the Code tab watching edits. */
+  viewers: Map<number, (event: SessionEvent) => void>;
+}
+const mockSessions: MockSession[] = [];
+let viewerTokens = 0;
+
+function notify(m: MockSession, event: SessionEvent) {
+  for (const viewer of m.viewers.values()) viewer(event);
+}
+const refillResumes = new Map<string, number>();
+const queuedMessages = new Map<
+  string,
+  { id: string; text: string; files: string[]; createdAt: number }[]
+>();
+
+const contextMock = mockContext(fail);
+const threadsMock = mockContextComments(fail);
+const PERSON = { actor: "human", sessionId: null } as const;
+
+const triggersMock = mockTriggers({
+  fail,
+  repositories: () => repositories.map((view) => view.repository),
+  workflowsUsing: (triggerId) =>
+    workflowsMock
+      .list()
+      .filter(
+        ({ workflow }) =>
+          workflow.state !== "archived" &&
+          workflow.definition.nodes.some(
+            ({ body }) =>
+              (body.kind === "trigger" &&
+                body.source.kind === "webhook" &&
+                body.source.triggerId === triggerId) ||
+              (body.kind === "wait" &&
+                body.until.kind === "webhook" &&
+                body.until.triggerId === triggerId),
+          ),
+      )
+      .map(({ workflow }) => workflow.definition.name),
+});
+
+/** Names of workflows whose end hands off to this stream workflow. */
+function handoffFrom(workflowId: string): string[] {
+  return workflowsMock
+    .list()
+    .filter(
+      ({ workflow }) =>
+        workflow.state !== "archived" &&
+        workflow.state !== "draft" &&
+        workflow.definition.nodes.some(
+          ({ body }) =>
+            body.kind === "end" &&
+            body.handoff?.kind === "workflow" &&
+            body.handoff.workflowId === workflowId,
+        ),
+    )
+    .map(({ workflow }) => workflow.definition.name);
+}
+
+const unpublishedHeads = new Map<string, string>();
+
+function hasUncommittedChanges(streamId: StreamId): boolean {
+  const environment = environments.get(streamId);
+  return (
+    environment?.state === "active" &&
+    environment.kind !== "standalone" &&
+    mockCode(environment, { type: "uncommitted" }, null).uncommittedFiles > 0
+  );
+}
+
+const attachedMock = createAttachedWorkflowsMock(
+  () => {
+    for (const listener of listeners) listener();
+  },
+  (streamId) => mockPulls.find((pull) => pull.streamId === streamId)?.snapshot.state ?? null,
+  (streamId) =>
+    streamWorkflows.get(streamId)?.stage === "revise" ||
+    unpublishedHeads.has(streamId) ||
+    hasUncommittedChanges(streamId),
+);
+const workflowsMock = mockWorkflows({
+  fail,
+  repositoryExists: (id) => repositories.some((view) => view.repository.id === id),
+});
+
+/** Gives a started session its task, and a pending result when the task types one. */
+function attachTask(started: MockSession, task: AgentTask, definition: TaskDefinition): void {
+  started.session.task = task;
+  // Like the core, a task's session is named for its step.
+  if (definition.name.trim() !== "") started.session.title = definition.name.trim();
+  if (definition.resultSchema !== null)
+    started.taskResult = {
+      sessionId: started.session.id,
+      turnId: started.session.currentTurnId,
+      status: "pending",
+      output: null,
+      value: null,
+      error: null,
+    };
+}
+
+function findMockSession(id: string): MockSession {
+  return (
+    mockSessions.find((m) => m.session.id === id) ??
+    fail({ kind: "not_found", message: `Session ${id} does not exist` })
+  );
+}
+
+function reviewTurn(m: MockSession): SessionTurn | undefined {
+  return (
+    m.turns.findLast((turn) => turn.status === "completed") ??
+    m.turns.findLast((turn) => turn.status !== "in_progress")
+  );
+}
+
+const readMarks = new Set<string>();
+function readingSources(streamId: string): ReadSource[] {
+  return [
+    ...mockSessions
+      .filter((m) => m.session.streamId === streamId)
+      .flatMap((m) =>
+        m.turns
+          .filter(
+            (turn) =>
+              turn.status !== "in_progress" &&
+              m.items.some(
+                (record) =>
+                  record.turnId === turn.turnId &&
+                  record.item.type === "agent_message" &&
+                  record.item.finalAnswer,
+              ),
+          )
+          .map((turn) => ({
+            type: "session_output" as const,
+            sessionId: m.session.id,
+            turnId: turn.turnId,
+          })),
+      ),
+    ...events
+      .filter(
+        (event) =>
+          event.streamId === streamId &&
+          event.payload.type === "pull_request_changed" &&
+          event.payload.changes.some((change) =>
+            [
+              "merged",
+              "closed",
+              "reopened",
+              "viewer_mentioned",
+              "viewer_review_requested",
+              "approved",
+              "changes_requested",
+              "checks_failed",
+              "checks_passed",
+              "checks_settled",
+              "review_updated",
+            ].includes(change.type),
+          ),
+      )
+      .map((event) => ({ type: "pull_request_update" as const, eventId: event.id })),
+  ];
+}
+function unreadSources(streamId: string): ReadSource[] {
+  return readingSources(streamId).filter((source) => !readMarks.has(JSON.stringify(source)));
+}
+function hasUnread(m: MockSession): boolean {
+  return unreadSources(m.session.streamId).some(
+    (source) => source.type === "session_output" && source.sessionId === m.session.id,
+  );
+}
+
+function sessionSummary(m: MockSession): SessionSummary {
+  const messages = m.items.flatMap((r) => (r.item.type === "agent_message" ? [r.item.text] : []));
+  return {
+    session: { ...m.session },
+    lastMessage: messages.at(-1) ?? null,
+    changedFiles: m.items.flatMap((r) =>
+      r.item.type === "file_change" || r.item.type === "turn_diff"
+        ? r.item.changes.map((c) => c.path)
+        : [],
+    ),
+    commandsRun: m.items.filter((r) => r.item.type === "command").length,
+    turns: m.turns.length,
+    pendingApprovals: m.approvals.filter((a) => a.status === "pending").length,
+    reviewed:
+      m.session.reviewedTurnId !== null && m.session.reviewedTurnId === reviewTurn(m)?.turnId,
+  };
+}
+
+const agentName = (session: Session) => SESSION_PROVIDERS[session.provider].name;
+
+/** The model a new session reports when none was chosen. */
+const DEFAULT_MODEL: Record<SessionProvider, string> = {
+  codex: "gpt-6-astra",
+  claude_code: "claude-opus-5-5",
+  pi: "anthropic/claude-sonnet-5-5",
+  antigravity: "gemini-4-hydrogen",
+};
+
+/** Like Claude Code, a session records the full id its alias means ("opus" → "claude-opus-5-5"). */
+function claudeModel(alias: string): string {
+  return alias.startsWith("claude-") ? alias : `claude-${alias}-5-5`;
+}
+
+function changed(m: MockSession) {
+  m.session.updatedAt = Date.now();
+  notify(m, { type: "changed" });
+  for (const listener of listeners) listener();
+}
+
+function addItem(m: MockSession, turnId: string, item: SessionItem) {
+  const record: SessionItemRecord = {
+    itemId: crypto.randomUUID(),
+    turnId,
+    item,
+    completedAt: Date.now(),
+  };
+  m.items.push(record);
+  notify(m, { type: "item_completed", record });
+}
+
+function finishTurn(m: MockSession, turnId: string, reply: string) {
+  const itemId = crypto.randomUUID();
+  const words = reply.split(" ");
+  words.forEach((word, index) => {
+    setTimeout(
+      () => {
+        notify(m, { type: "agent_delta", itemId, delta: index === 0 ? word : ` ${word}` });
+        if (index === words.length - 1) {
+          m.items.push({
+            itemId,
+            turnId,
+            item: { type: "agent_message", text: reply, finalAnswer: true },
+            completedAt: Date.now(),
+          });
+          notify(m, {
+            type: "item_completed",
+            record: m.items[m.items.length - 1] ?? fail({ kind: "internal", message: "no item" }),
+          });
+          const turn = m.turns.find((t) => t.turnId === turnId);
+          if (turn) {
+            turn.status = "completed";
+            turn.completedAt = Date.now();
+          }
+          if (m.taskResult?.status === "pending" && m.taskResult.turnId === turnId) {
+            // Preview cannot certify a result; Rust owns schema validation.
+            m.taskResult.status = "unsuccessful";
+            m.taskResult.output = reply;
+            m.taskResult.error =
+              "Browser preview does not validate typed results. Use the native app.";
+          }
+          m.session.state = "idle";
+          m.session.currentTurnId = null;
+          changed(m);
+        }
+      },
+      120 * (index + 1),
+    );
+  });
+}
+
+/** A script belongs to the session and turn that launched it. */
+const scriptedTurns = new Map<
+  SessionId,
+  { turnId: string; play: (m: MockSession, turnId: string) => void }
+>();
+
+function scriptPreviewTurn(outcome: ActionOutcome, play: (m: MockSession, turnId: string) => void) {
+  if (
+    (outcome.type === "session_started" || outcome.type === "session_updated") &&
+    outcome.session.currentTurnId !== null
+  ) {
+    scriptedTurns.set(outcome.session.id, { turnId: outcome.session.currentTurnId, play });
+  }
+  return outcome;
+}
+
+/** Runs steps in order while the turn is still current, a beat apart. */
+function playTurn(m: MockSession, turnId: string, steps: (() => void)[], gap = 700) {
+  steps.forEach((step, index) => {
+    setTimeout(
+      () => {
+        if (m.session.currentTurnId !== turnId) return;
+        step();
+        changed(m);
+      },
+      gap * (index + 1),
+    );
+  });
+}
+
+/** What the preview's agent review finds each round: two findings, one more, then nothing. */
+const PREVIEW_FINDINGS: {
+  path: string;
+  line: number;
+  lineText: string;
+  severity: CodeComment["severity"];
+  body: string;
+  fix: string;
+}[][] = [
+  [
+    {
+      path: "src/checkout.ts",
+      line: 12,
+      lineText: "  validate(order);",
+      severity: "blocking",
+      body: "`buildOrder` already reads the currency, so an empty one throws inside the provider before `validate` runs. Validate the options first.",
+      fix: "Moved validation ahead of `buildOrder`.",
+    },
+    {
+      path: "src/checkout.test.ts",
+      line: 4,
+      lineText: '  expect(() => checkout({ currency: "", customerId: "" })).toThrow();',
+      severity: "suggestion",
+      body: "This only checks that something throws. Assert the validation error, so a provider error can't pass it.",
+      fix: "The test now expects the validation error by name.",
+    },
+  ],
+  [
+    {
+      path: "src/checkout.ts",
+      line: 13,
+      lineText: "  return pay(order);",
+      severity: "nit",
+      body: "Name the result: `const receipt = pay(order)` reads better in the logs we add next.",
+      fix: "Named the result `receipt`.",
+    },
+  ],
+  [],
+];
+const previewFixes = new Map<string, string>();
+
+/** The preview's agent review: in the stream's review session, or a new one. */
+function previewLocalReview(streamId: StreamId, provider: SessionProvider): ActionOutcome {
+  const reviewer = mockSessions.find(
+    ({ session }) =>
+      session.streamId === streamId &&
+      session.endedAt === null &&
+      session.task?.kind === "local_review" &&
+      !isActiveSession(session),
+  );
+  const play = (m: MockSession, turnId: string) => {
+    const earlier = mockReviews(streamId).filter(
+      (review) => review.kind === "review" && review.commentsClearedAt === null,
+    );
+    const previous = earlier.at(-1) ?? null;
+    const round = PREVIEW_FINDINGS[Math.min(earlier.length, PREVIEW_FINDINGS.length - 1)] ?? [];
+    const prior = mockComments(streamId).filter((comment) => comment.author.type === "agent");
+    const review: CodeReview = {
+      id: crypto.randomUUID(),
+      kind: "review",
+      sessionId: m.session.id,
+      turnId,
+      snapshot: null,
+      head: null,
+      status: "running",
+      reviewedFiles: [],
+      commentIds: previous === null ? [] : prior.map((comment) => comment.id),
+      previousReviewId: previous?.id ?? null,
+      verifiedCommentIds: [],
+      findingCount: 0,
+      detail: null,
+      createdAt: Date.now(),
+      finishedAt: null,
+      commentsClearedAt: null,
+    };
+    addMockReview(streamId, review);
+    const read = (path: string) => () => {
+      addItem(m, turnId, { type: "tool_call", name: "Read", status: "completed", detail: path });
+    };
+    const post = (finding: (typeof round)[number]) => () => {
+      const id = crypto.randomUUID();
+      previewFixes.set(id, finding.fix);
+      mockComments(streamId).push({
+        id,
+        path: finding.path,
+        side: "new",
+        line: finding.line,
+        lineText: finding.lineText,
+        anchor: null,
+        author: { type: "agent", sessionId: m.session.id },
+        severity: finding.severity,
+        reviewId: review.id,
+        body: finding.body,
+        edited: false,
+        status: "open",
+        resolvedBy: null,
+        fixingBy: null,
+        createdAt: Date.now(),
+        replies: [],
+      });
+    };
+    const blocking = round.filter((finding) => finding.severity === "blocking").length;
+    const reply =
+      round.length === 0
+        ? "No new comments. The fixes cover what I flagged last time. Looks ready for a pull request."
+        : previous === null
+          ? `Left ${String(round.length)} comments${blocking > 0 ? `. ${String(blocking)} is blocking: the currency is read before it's validated` : ""}. Address them in the build session, or reply in the diff if you disagree.`
+          : `The earlier comments are fixed. Left ${String(round.length)} new comment${round.length === 1 ? "" : "s"}. Address ${round.length === 1 ? "it" : "them"} in the build session, or reply in the diff.`;
+    playTurn(m, turnId, [
+      read("src/checkout.ts"),
+      ...(round[0] ? [post(round[0])] : []),
+      read("src/checkout.test.ts"),
+      ...round.slice(1).map(post),
+      () => {
+        addItem(m, turnId, {
+          type: "command",
+          command: "pnpm test",
+          cwd: "/Users/demo/.mergetray/worktrees/…",
+          status: "completed",
+          exitCode: 0,
+          output: "Tests  14 passed (14)",
+          outputTruncated: false,
+        });
+      },
+      () => {
+        review.status = "completed";
+        review.finishedAt = Date.now();
+        review.findingCount = round.length;
+        review.reviewedFiles = ["src/checkout.ts", "src/checkout.test.ts"];
+        review.verifiedCommentIds = prior
+          .filter((comment) => comment.status !== "open")
+          .map((comment) => comment.id);
+        finishTurn(m, turnId, reply);
+      },
+    ]);
+  };
+  const outcome = reviewer
+    ? execute({
+        type: "send_follow_up",
+        sessionId: reviewer.session.id,
+        text: "The build session addressed your comments. Review the changes again and resolve anything that's fixed.",
+        files: [],
+        model: null,
+        effort: null,
+      })
+    : execute({ type: "start_local_review", streamId, provider });
+  return scriptPreviewTurn(outcome, play);
+}
+
+/** The preview's addressing run: back in the session that built the change. */
+function previewAddress(
+  streamId: StreamId,
+  provider: SessionProvider,
+  ids: string[],
+): ActionOutcome {
+  const builder = mockSessions
+    .filter(
+      ({ session }) =>
+        session.streamId === streamId &&
+        session.endedAt === null &&
+        session.task?.kind !== "local_review" &&
+        !isActiveSession(session),
+    )
+    .sort((a, b) => b.session.createdAt - a.session.createdAt)[0];
+  const comments = ids.flatMap((id) => mockComments(streamId).filter((c) => c.id === id));
+  const prompt = `Address the ${comments.length === 1 ? "open comment" : `${String(comments.length)} open comments`} from the agent review.`;
+  const play = (m: MockSession, turnId: string) => {
+    const review: CodeReview = {
+      id: crypto.randomUUID(),
+      kind: "address",
+      sessionId: m.session.id,
+      turnId,
+      snapshot: null,
+      head: null,
+      status: "running",
+      reviewedFiles: [],
+      commentIds: comments.map((comment) => comment.id),
+      previousReviewId: null,
+      verifiedCommentIds: [],
+      findingCount: 0,
+      detail: null,
+      createdAt: Date.now(),
+      finishedAt: null,
+      commentsClearedAt: null,
+    };
+    addMockReview(streamId, review);
+    playTurn(
+      m,
+      turnId,
+      [
+        ...comments.flatMap((comment) => [
+          () => {
+            comment.fixingBy = m.session.id;
+          },
+          () => {
+            const fix = previewFixes.get(comment.id) ?? "Done.";
+            addItem(m, turnId, {
+              type: "tool_call",
+              name: "Edit",
+              status: "completed",
+              detail: comment.path,
+            });
+            comment.replies.push({
+              id: crypto.randomUUID(),
+              author: { type: "agent", sessionId: m.session.id },
+              body: fix,
+              edited: false,
+              createdAt: Date.now(),
+            });
+            comment.fixingBy = null;
+            comment.status = "resolved";
+            comment.resolvedBy = { type: "agent", sessionId: m.session.id };
+          },
+        ]),
+        () => {
+          addItem(m, turnId, {
+            type: "command",
+            command: "pnpm test",
+            cwd: "/Users/demo/.mergetray/worktrees/…",
+            status: "completed",
+            exitCode: 0,
+            output: "Tests  15 passed (15)",
+            outputTruncated: false,
+          });
+        },
+        () => {
+          review.status = "completed";
+          review.finishedAt = Date.now();
+          finishTurn(
+            m,
+            turnId,
+            `Fixed ${String(comments.length)}: ${comments
+              .map((comment) => (previewFixes.get(comment.id) ?? "done").replace(/\.$/, ""))
+              .join("; ")}. All review comments are addressed. Tests pass.`,
+          );
+        },
+      ],
+      900,
+    );
+  };
+  const outcome = builder
+    ? execute({
+        type: "send_follow_up",
+        sessionId: builder.session.id,
+        text: prompt,
+        files: [],
+        model: null,
+        effort: null,
+      })
+    : execute({
+        type: "start_session",
+        executionPolicy: { kind: "ordinary" },
+        provider,
+        streamId,
+        prompt,
+        files: [],
+        model: null,
+        effort: null,
+      });
+  return scriptPreviewTurn(outcome, play);
+}
+
+function runTurn(m: MockSession, text: string) {
+  let stream: Stream | undefined = findStream(m.session.streamId);
+  while (stream !== undefined) {
+    wakeMock(stream, Date.now());
+    const parentId: Stream["parentId"] = stream.parentId;
+    stream = streams.find((parent) => parent.id === parentId);
+  }
+  const turnId = crypto.randomUUID();
+  m.turns.push({
+    turnId,
+    status: "in_progress",
+    error: null,
+    startedAt: Date.now(),
+    completedAt: null,
+  });
+  m.session.state = "working";
+  m.session.currentTurnId = turnId;
+  addItem(m, turnId, { type: "user_message", text });
+  changed(m);
+  setTimeout(() => {
+    if (m.session.currentTurnId !== turnId) return;
+    const script = scriptedTurns.get(m.session.id);
+    if (script) {
+      scriptedTurns.delete(m.session.id);
+      if (script.turnId === turnId) {
+        script.play(m, turnId);
+        return;
+      }
+    }
+    if (text.startsWith("hang")) return; // Works until interrupted, like the fake App Server.
+    if (text === "ask") {
+      m.approvals.push({
+        id: crypto.randomUUID(),
+        sessionId: m.session.id,
+        turnId,
+        kind: "question",
+        status: "pending",
+        decision: null,
+        request: {
+          itemId: "ask",
+          command: null,
+          cwd: null,
+          reason: null,
+          permissions: null,
+          configuration: null,
+          path: null,
+          copiedPath: null,
+          questions: [
+            {
+              id: "How should the customer pay?",
+              header: "Payment",
+              question: "How should the customer pay?",
+              isOther: true,
+              isSecret: false,
+              multiSelect: false,
+              options: [
+                { label: "Payment link", description: "Text or email a checkout link." },
+                { label: "Admin enters card", description: "Charge the card right away." },
+              ],
+            },
+            {
+              id: "Which emails should go out?",
+              header: "Emails",
+              question: "Which emails should go out?",
+              isOther: true,
+              isSecret: false,
+              multiSelect: true,
+              options: [
+                { label: "Receipt", description: "The usual receipt." },
+                { label: "Shipping", description: "When the order ships." },
+              ],
+            },
+          ],
+        },
+        createdAt: Date.now(),
+        resolvedAt: null,
+      });
+      m.session.state = "waiting_for_input";
+      changed(m);
+      return;
+    }
+    if (text.startsWith("run ")) {
+      m.approvals.push({
+        id: crypto.randomUUID(),
+        sessionId: m.session.id,
+        turnId,
+        kind: "command",
+        status: "pending",
+        decision: null,
+        request: {
+          itemId: "cmd",
+          command: text.slice(4),
+          cwd: "/Users/demo/.mergetray/worktrees/…",
+          reason: "Needs network access.",
+          permissions: null,
+          configuration: null,
+          path: null,
+          copiedPath: null,
+          questions: [],
+        },
+        createdAt: Date.now(),
+        resolvedAt: null,
+      });
+      m.session.state = "waiting_for_approval";
+      changed(m);
+      return;
+    }
+    if (streamWorkflows.get(m.session.streamId)?.stage === "planning") {
+      finishTurn(
+        m,
+        turnId,
+        "Preview findings: the examples use two different assumptions. Confirm which one applies before making a change.",
+      );
+      return;
+    }
+    addItem(m, turnId, {
+      type: "reasoning",
+      summary: "Reading the relevant files before changing anything.",
+    });
+    addItem(m, turnId, {
+      type: "tool_call",
+      name: "Read",
+      status: "completed",
+      detail: "src/checkout.ts",
+    });
+    addItem(m, turnId, {
+      type: "tool_call",
+      name: "Grep",
+      status: "completed",
+      detail: "checkout(",
+    });
+    addItem(m, turnId, {
+      type: "command",
+      command: "rg -n checkout src",
+      cwd: "/Users/demo/.mergetray/worktrees/…",
+      status: "completed",
+      exitCode: 0,
+      output: "src/checkout.ts:12: export function checkout() {",
+      outputTruncated: false,
+    });
+    const edits: SessionItem = {
+      type: "file_change",
+      changes: [
+        {
+          path: "src/checkout.ts",
+          kind: "update",
+          additions: 4,
+          deletions: 1,
+          diff: "@@ -12,3 +12,6 @@\n export function checkout() {\n-  return pay();\n+  const order = buildOrder();\n+  validate(order);\n+  return pay(order);\n+  // Browser preview diff\n }\n",
+        },
+        {
+          path: "src/checkout.test.ts",
+          kind: "add",
+          additions: 12,
+          deletions: 0,
+          diff:
+            "@@ -0,0 +1,12 @@\n" +
+            [
+              'import { describe, expect, it } from "vitest";',
+              'import { checkout } from "./checkout";',
+              "",
+              'describe("checkout", () => {',
+              '  it("validates the order before paying", () => {',
+              '    expect(() => checkout({ currency: "" })).toThrow("currency");',
+              "  });",
+              "",
+              '  it("pays for a valid order", () => {',
+              '    expect(checkout({ currency: "usd" }).paid).toBe(true);',
+              "  });",
+              "});",
+            ]
+              .map((line) => `+${line}\n`)
+              .join(""),
+        },
+      ],
+      status: "completed",
+    };
+    // Edits start, take a moment, then land, as a real agent's do.
+    const editId = crypto.randomUUID();
+    notify(m, {
+      type: "item_started",
+      itemId: editId,
+      item: { ...edits, status: "in_progress" },
+    });
+    setTimeout(() => {
+      if (m.session.currentTurnId !== turnId) return;
+      const record: SessionItemRecord = {
+        itemId: editId,
+        turnId,
+        item: edits,
+        completedAt: Date.now(),
+      };
+      m.items.push(record);
+      notify(m, { type: "item_completed", record });
+      finishEditedTurn(m, turnId, text, edits.changes);
+    }, 1600);
+  }, 500);
+}
+
+function finishEditedTurn(
+  m: MockSession,
+  turnId: string,
+  text: string,
+  edited: FileChangeSummary[],
+) {
+  addItem(m, turnId, {
+    type: "command",
+    command: "pnpm test",
+    cwd: "/Users/demo/.mergetray/worktrees/…",
+    status: "completed",
+    exitCode: 0,
+    output: "Test Files  3 passed (3)\nTests  14 passed (14)",
+    outputTruncated: false,
+  });
+  if (streams.some((stream) => stream.id === m.session.streamId && stream.repositoryId !== null)) {
+    addItem(m, turnId, {
+      type: "turn_diff",
+      changes: [
+        ...edited,
+        {
+          path: "src/legacy-checkout.ts",
+          kind: "delete",
+          additions: 0,
+          deletions: 1200,
+          diff: "@@ -1,1200 +0,0 @@\n" + "-old checkout\n".repeat(1200),
+        },
+      ],
+    });
+  }
+  finishTurn(
+    m,
+    turnId,
+    `Browser preview: a real session would now work on "${text}". I changed src/checkout.ts.`,
+  );
+}
+
+// ---- pull requests and readiness (simplified; the real rules are in Rust) ----
+
+const mockPulls: PullRequest[] = [];
+/** The merge method last picked, as the core remembers it per repository. */
+let mockMergeMethod: MergeMethod | null = null;
+const MOCK_MERGE_METHODS: MergeMethod[] = ["merge", "squash", "rebase"];
+
+/** The core's calls to action (`readiness.rs`), approximately. */
+function mockActions(
+  streamId: StreamId,
+  rule: RuleId,
+  target: Readiness["target"],
+): CallToAction[] {
+  const defaultAgent = settings.defaultAgent ?? "codex";
+  const workflows = workflowsMock.actions(
+    streamId,
+    findStream(streamId).repositoryId,
+    rule,
+    defaultAgent,
+  );
+  switch (target.kind) {
+    case "pull_request": {
+      const open = { kind: "open_pull_request" as const, number: target.number, url: target.url };
+      const merge = target.canMerge
+        ? [
+            {
+              kind: "run_action" as const,
+              name: target.mergeQueueEnabled ? "Merge when ready" : "Merge",
+              action: {
+                type: "merge_pull_request" as const,
+                streamId,
+                method: null,
+                leaveLocalWork: false,
+                whenReady: false,
+              },
+            },
+          ]
+        : [];
+      if (rule === "pr_merged")
+        return [
+          {
+            kind: "run_action",
+            name: "Archive",
+            action: { type: "set_attention", streamId, change: { state: "done" } },
+          },
+          open,
+        ];
+      if (rule === "pr_review_not_requested" || rule === "pr_awaiting_review")
+        return [...workflows, { kind: "request_review", number: target.number }, ...merge, open];
+      if (rule === "pr_review_comments_open")
+        return [
+          ...workflows,
+          {
+            kind: "run_action",
+            name: "Dismiss all comments",
+            action: { type: "dismiss_review_threads", streamId },
+          },
+          open,
+        ];
+      if (rule === "pr_ready_to_merge") return [...workflows, ...merge, open];
+      if (rule === "pr_draft")
+        return [
+          ...workflows,
+          {
+            kind: "run_action",
+            name: "Ready for review",
+            action: { type: "mark_pull_request_ready", streamId },
+          },
+          open,
+        ];
+      return [...workflows, open];
+    }
+    case "session":
+      return [
+        ...workflows,
+        ...(rule === "session_working" && target.reviewOf === null
+          ? []
+          : [{ kind: "open_session" as const, sessionId: target.sessionId }]),
+        ...(target.reviewOf !== null && target.reviewUrl !== null
+          ? [{ kind: "open_pull_request" as const, number: target.reviewOf, url: target.reviewUrl }]
+          : []),
+      ];
+    case "sessions":
+      return [...workflows, { kind: "start_session" }];
+    case "workflow_run":
+      return [
+        ...workflows,
+        { kind: "open_workflow_run", workflowId: target.workflowId, runId: target.runId },
+        {
+          kind: "run_action",
+          name: "Dismiss result",
+          action: { type: "review_workflow_run", runId: target.runId },
+        },
+      ];
+    case "issue_comment":
+      return [
+        ...workflows,
+        { kind: "open_issue_comment", number: target.number, url: target.url },
+        {
+          kind: "run_action",
+          name: "Start a session",
+          action: {
+            type: "respond_to_issue_comment",
+            streamId,
+            linkId: target.linkId,
+            commentId: target.commentId,
+            provider: defaultAgent,
+          },
+        },
+        {
+          kind: "run_action",
+          name: "Mark done",
+          action: {
+            type: "set_comment_state",
+            streamId,
+            linkId: target.linkId,
+            commentId: target.commentId,
+            change: { state: "done" },
+          },
+        },
+      ];
+    case "intent":
+    case "nothing":
+    case "pull_requests":
+    case "worktree":
+      return workflows;
+  }
+}
+
+/** The core's Next Up steps (`readiness::next_steps`), approximately. */
+function mockSteps(
+  stream: Stream,
+  rule: RuleId,
+  category: Readiness["category"],
+  target: Readiness["target"],
+): NextStep[] {
+  const streamId = stream.id;
+  const step = (action: CallToAction, unavailable: string | null = null): NextStep => ({
+    action,
+    primary: false,
+    unavailable,
+    caution: null,
+  });
+  const lead = (steps: NextStep[], primary: boolean) =>
+    steps.map((item, index) => (index === 0 ? { ...item, primary } : item));
+  const defaultAgent = settings.defaultAgent ?? "codex";
+  const agents = (count: number | null = null) =>
+    workflowsMock
+      .actions(streamId, stream.repositoryId, rule, defaultAgent)
+      .map((action) =>
+        count === null || action.kind !== "run_action"
+          ? action
+          : { ...action, name: `${action.name} (${String(count)})` },
+      );
+  const build: CallToAction = {
+    kind: "run_action",
+    name: "Build it",
+    action: {
+      type: "start_stream_work",
+      streamId,
+      provider: defaultAgent,
+      rows: 0,
+      cols: 0,
+      model: null,
+      effort: null,
+    },
+  };
+  const planning = isPlanning(streamId);
+  const plan: CallToAction = {
+    kind: "run_action",
+    name: "Plan",
+    action: {
+      type: "start_planning",
+      streamId,
+      provider: defaultAgent,
+      model: null,
+      effort: null,
+    },
+  };
+  const planningSteps = (unavailable: string | null = null): NextStep[] => [
+    { ...step(build, unavailable), primary: true },
+    ...(planning ? [step(plan, unavailable)] : []),
+  ];
+  const dirty = hasUncommittedChanges(streamId);
+  const commit = step({ kind: "commit" }, dirty ? null : "No uncommitted changes");
+  const create = step({ kind: "prepare_pull_request" });
+  if (rule === "no_intent") return [];
+  if (rule === "no_sessions" || rule === "planning") {
+    const { title, intent } = findStream(streamId);
+    const titled = title.trim() !== "" && title !== "Untitled stream";
+    return planningSteps(intent.trim() === "" && !titled ? "Add context first" : null);
+  }
+  if (
+    rule === "local_review_available" ||
+    rule === "local_re_review_available" ||
+    rule === "local_comments_open"
+  ) {
+    const open = mockComments(streamId).filter((comment) => comment.status === "open").length;
+    const first = agents(rule === "local_comments_open" ? open : null).map((action) =>
+      step(action),
+    );
+    return [...lead(first, first.length > 0), commit, create, ...(planning ? [step(build)] : [])];
+  }
+  if (rule === "pr_ready_to_create")
+    return [{ ...create, primary: true }, commit, ...(planning ? [step(build)] : [])];
+  const pr = openPull(streamId);
+  if (
+    target.kind === "pull_request" &&
+    pr?.snapshot.viewerIsAuthor &&
+    pr.snapshot.number === target.number
+  ) {
+    if (pr.snapshot.inMergeQueue) return [];
+    const whenReady = canMergeWhenReady(pr.snapshot);
+    const merge = {
+      ...step(
+        {
+          kind: "run_action",
+          name: whenReady || pr.snapshot.mergeQueueEnabled ? "Merge when ready" : "Merge",
+          action: {
+            type: "merge_pull_request",
+            streamId,
+            method: null,
+            leaveLocalWork: false,
+            whenReady,
+          },
+        },
+        whenReady ? (pr.snapshot.autoMerge ? "Auto-merge is on" : null) : mergeBlocker(pr.snapshot),
+      ),
+      caution: dirty
+        ? `#${String(pr.snapshot.number)} doesn't have your uncommitted changes.`
+        : null,
+    };
+    if (rule === "pr_draft")
+      return [
+        {
+          ...step({
+            kind: "run_action",
+            name: "Ready for review",
+            action: { type: "mark_pull_request_ready", streamId },
+          }),
+          primary: true,
+        },
+      ];
+    if (rule === "pr_ready_to_merge") return [{ ...merge, primary: true }];
+    const update = step({ kind: "update_pull_request" });
+    const first =
+      rule === "pr_push_needed"
+        ? [update]
+        : (rule === "pr_review_comments_open"
+            ? agents(pr.snapshot.unresolvedThreads - mockFixedThreads(streamId))
+            : agents()
+          ).map((action) => step(action));
+    return [
+      ...lead(
+        first,
+        first.length > 0 && category === "needs_you" && rule !== "pr_agent_review_needed",
+      ),
+      ...(dirty && rule !== "pr_push_needed" ? [update] : []),
+      step({ kind: "request_review", number: pr.snapshot.number }),
+      merge,
+    ];
+  }
+  // A pull request's next action already links to it in its label.
+  return lead(
+    mockActions(streamId, rule, target)
+      .filter((action) => !(target.kind === "pull_request" && action.kind === "open_pull_request"))
+      .map((action) => step(action)),
+    category === "needs_you",
+  );
+}
+
+/** The core's `local_change_rules` and `local_comment_rules`, approximately. */
+function mockLocalRule(stream: Stream): [RuleId, string] | null {
+  const environment = environments.get(stream.id);
+  if (
+    environment?.state !== "active" ||
+    environment.kind === "standalone" ||
+    mockPulls.some((p) => p.streamId === stream.id && p.snapshot.state !== "closed")
+  )
+    return null;
+  const open = mockComments(stream.id).filter((comment) => comment.status === "open").length;
+  if (open > 0)
+    return [
+      "local_comments_open",
+      `Address ${String(open)} open local comment${open === 1 ? "" : "s"}`,
+    ];
+  const code = mockCode(environment, { type: "uncommitted" }, null);
+  if (code.uncommittedFiles === 0 && code.commits.length === 0) return null;
+  const reviews = mockReviews(stream.id);
+  const latest = reviews
+    .filter((review) => review.kind === "review" && review.commentsClearedAt === null)
+    .at(-1);
+  if (latest === undefined)
+    return ["local_review_available", "Review changes before creating a pull request"];
+  if (latest.status === "failed") return ["local_review_available", "Retry the failed review"];
+  if (latest.status !== "completed") return ["local_review_available", "Finish reviewing changes"];
+  // The preview has no pinned trees: addressing comments since stands for changed code.
+  return reviews.some((review) => review.kind === "address" && review.createdAt > latest.createdAt)
+    ? ["local_re_review_available", "Review changes since the last review"]
+    : ["pr_ready_to_create", "Create a pull request"];
+}
+
+function mockMergeQueueRejection(s: PullRequestSnapshot): string | null {
+  if (s.state !== "open" || s.inMergeQueue || s.autoMerge || s.isDraft) return null;
+  for (let i = s.timeline.length - 1; i >= 0; i -= 1) {
+    const item = s.timeline[i];
+    if (item === undefined) continue;
+    if (item.kind === "commit") return null;
+    if (item.kind === "removed_from_merge_queue") {
+      if (
+        item.actorIsBot &&
+        item.actor === "github-merge-queue" &&
+        item.mergeQueueRemovalReason !== undefined &&
+        item.mergeQueueRemovalReason !== "merged" &&
+        item.mergeQueueRemovalReason !== "stack_invalidated"
+      ) {
+        return item.mergeQueueRemovalReason;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function mockReadiness(stream: Stream): Readiness {
+  const make = (
+    category: Readiness["category"],
+    nextAction: string,
+    target: Readiness["target"],
+    // Only the rule ids the interface acts on need to match the core's.
+    rule: RuleId = nextAction.startsWith("Review ") ? "session_finished" : "nothing",
+  ): Readiness => ({
+    category,
+    nextAction,
+    rule,
+    target,
+    fromStream: null,
+    explanation: { facts: ["Browser preview uses mock readiness."], candidates: [], rollup: [] },
+    actions: mockSteps(stream, rule, category, target),
+  });
+  const attached = attachedMock.activity(stream.id);
+  if (attached !== null)
+    return make(
+      attached.busy ? "working" : "needs_you",
+      attached.text,
+      { kind: "nothing" },
+      attached.busy ? "workflow_working" : "workflow_stopped",
+    );
+  // As in the core, a completed workflow's result is read when nothing else is next.
+  const workflowResult = workflowsMock.pending(stream.id)[0];
+  const resultOf = (run: NonNullable<typeof workflowResult>) =>
+    make(
+      "needs_you",
+      `Review result from ${run.definition.name}`,
+      { kind: "workflow_run", workflowId: run.workflowId, runId: run.id },
+      "workflow_result",
+    );
+  if (stream.attention === "done") return make("done", "Archived", { kind: "nothing" });
+  const sessionsHere = mockSessions.filter(
+    (m) => m.session.streamId === stream.id && m.session.endedAt === null,
+  );
+  const approval = sessionsHere.find((m) => m.approvals.some((a) => a.status === "pending"));
+  if (approval)
+    return make(
+      "needs_you",
+      // As in the core, a question asks for an answer, not an approval.
+      approval.session.state === "waiting_for_input"
+        ? `Answer ${agentName(approval.session)}`
+        : `Approve ${agentName(approval.session)}'s request`,
+      { kind: "session", sessionId: approval.session.id, reviewOf: null, reviewUrl: null },
+    );
+  const pr = openPull(stream.id);
+  const failed = sessionsHere[0];
+  const failedReviewOf = failed?.session.state === "failed" ? reviewOf(failed.session) : null;
+  const snapshot = pr?.snapshot;
+  // As in the core, a failed agent review of the open pull request needs you
+  // until a person takes the review over.
+  if (failed && snapshot?.number === failedReviewOf && snapshot.state === "open") {
+    const person = (login: string) =>
+      !snapshot.botReviewers.some((bot) => bot.toLowerCase() === login.toLowerCase());
+    const humanReview = snapshot.viewerIsAuthor
+      ? awaitingAPerson(snapshot) ||
+        snapshot.approvedBy.some(person) ||
+        snapshot.changesRequestedBy.some(person) ||
+        snapshot.commentedBy.some(person)
+      : snapshot.viewerReview === "approved" || snapshot.viewerReview === "changes_requested";
+    if (!humanReview)
+      return make(
+        "needs_you",
+        "Check the failed session",
+        {
+          kind: "session",
+          sessionId: failed.session.id,
+          reviewOf: snapshot.number,
+          reviewUrl: snapshot.url,
+        },
+        "agent_review_failed",
+      );
+  }
+  if (pr && !pr.snapshot.viewerIsAuthor) {
+    const target = {
+      kind: "pull_request",
+      number: pr.snapshot.number,
+      url: pr.snapshot.url,
+      canMerge: false,
+      mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+    } as const;
+    if (
+      pr.snapshot.viewerReview === "changes_requested" &&
+      pr.snapshot.viewerReviewedCommit !== null &&
+      pr.snapshot.viewerReviewedCommit !== pr.snapshot.headSha
+    ) {
+      return make(
+        "needs_you",
+        `Re-review #${String(pr.snapshot.number)}`,
+        target,
+        "pr_changed_since_your_review",
+      );
+    }
+    return pr.snapshot.reviewRequestedFromViewer
+      ? make("needs_you", `Review #${pr.snapshot.number}`, target, "pr_review_requested_from_you")
+      : make("quiet", `#${pr.snapshot.number} doesn't need you`, target, "pr_not_yours");
+  }
+  const environment = environments.get(stream.id);
+  if (
+    pr?.snapshot.viewerIsAuthor &&
+    !pr.snapshot.isDraft &&
+    environment?.state === "active" &&
+    environment.kind !== "standalone" &&
+    mockCode(environment, { type: "uncommitted" }, null).uncommittedFiles > 0
+  )
+    return make(
+      "needs_you",
+      `Update #${String(pr.snapshot.number)} with your changes`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_push_needed",
+    );
+  if (pr?.snapshot.changesRequestedBy.length || pr?.snapshot.reviewDecision === "changes_requested")
+    return make(
+      "needs_you",
+      `Address requested changes on #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_changes_requested",
+    );
+  const fixed = mockFixedThreads(stream.id);
+  if (pr && pr.snapshot.unresolvedThreads > fixed)
+    return make(
+      "needs_you",
+      `Address ${String(pr.snapshot.unresolvedThreads - fixed)} review comments on #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_review_comments_open",
+    );
+  if (pr && fixed > 0)
+    return make(
+      "needs_you",
+      `Re-review #${String(pr.snapshot.number)} to resolve ${String(fixed)} fixed comment${fixed === 1 ? "" : "s"} on GitHub`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_agent_re_review_needed",
+    );
+  if (pr?.snapshot.checks.state === "failing")
+    return make(
+      "needs_you",
+      `A check failed on #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_checks_failing",
+    );
+  if (pr?.snapshot.isDraft)
+    return make(
+      "needs_you",
+      `Check the draft of #${String(pr.snapshot.number)}, then mark it ready`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_draft",
+    );
+  if (pr?.snapshot.inMergeQueue)
+    return make(
+      "waiting",
+      `#${String(pr.snapshot.number)} is in the merge queue`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_merge_queued",
+    );
+  const queueRejection = pr ? mockMergeQueueRejection(pr.snapshot) : null;
+  if (pr && queueRejection !== null)
+    return make(
+      "needs_you",
+      `#${String(pr.snapshot.number)} was removed from the merge queue (${queueRejection.replaceAll("_", " ")})`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: canMerge(pr.snapshot),
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_merge_queue_rejected",
+    );
+  // As in the core, a person still asked to review keeps it waiting.
+  if (pr?.snapshot.approvedBy.length && (pr.snapshot.autoMerge || !awaitingAPerson(pr.snapshot)))
+    return make(
+      "needs_you",
+      `Merge #${pr.snapshot.number}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: canMerge(pr.snapshot),
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_ready_to_merge",
+    );
+  const working = sessionsHere.find((m) => isActiveSession(m.session));
+  if (working) {
+    const reviewing = reviewOf(working.session);
+    return make(
+      "working",
+      reviewing === null
+        ? `${agentName(working.session)} is working`
+        : `${agentName(working.session)} is reviewing #${String(reviewing)}`,
+      { kind: "session", sessionId: working.session.id, reviewOf: reviewing, reviewUrl: null },
+      "session_working",
+    );
+  }
+  const review = sessionsHere.find(
+    (m) =>
+      m.session.state === "idle" &&
+      reviewOf(m.session) !== null &&
+      reviewTurn(m) !== undefined &&
+      hasUnread(m),
+  );
+  if (review) {
+    const number = reviewOf(review.session);
+    return make(
+      "needs_you",
+      `Read ${agentName(review.session)}'s review of #${String(number)}`,
+      {
+        kind: "session",
+        sessionId: review.session.id,
+        reviewOf: number,
+        reviewUrl: pr?.snapshot.number === number ? pr.snapshot.url : null,
+      },
+      "agent_review_finished",
+    );
+  }
+  if (pr?.snapshot.checks.state === "pending")
+    return make(
+      "waiting",
+      `Checks running on #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_checks_pending",
+    );
+  if (pr) {
+    const { number, reviewRequestedFrom: asked, reviewRequestedFromBots: bots } = pr.snapshot;
+    const name = (login: string) => (bots.includes(login) ? `${login} (agent)` : login);
+    const [first = "", second] = asked;
+    const who =
+      asked.length > 2
+        ? `${name(first)} and ${String(asked.length - 1)} others`
+        : second === undefined
+          ? name(first)
+          : `${name(first)} and ${name(second)}`;
+    return make(
+      "waiting",
+      asked.length === 0
+        ? `No review requested on #${String(number)}`
+        : `Wait for ${who} to review #${String(number)}`,
+      {
+        kind: "pull_request",
+        number,
+        url: pr.snapshot.url,
+        canMerge: canMerge(pr.snapshot),
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      asked.length === 0 ? "pr_review_not_requested" : "pr_awaiting_review",
+    );
+  }
+  const local = mockLocalRule(stream);
+  if (local) {
+    const [rule, label] = local;
+    return make(
+      "needs_you",
+      label,
+      rule === "pr_ready_to_create" ? { kind: "pull_requests" } : { kind: "worktree" },
+      rule,
+    );
+  }
+  const latest = sessionsHere[0];
+  if (latest?.session.state === "idle" && latest.turns.length > 0 && hasUnread(latest))
+    return workflowResult
+      ? resultOf(workflowResult)
+      : make("needs_you", `Review ${agentName(latest.session)}'s result`, {
+          kind: "session",
+          sessionId: latest.session.id,
+          reviewOf: null,
+          reviewUrl: null,
+        });
+  const merged = mockPulls.find((p) => p.streamId === stream.id && p.snapshot.state === "merged");
+  if (merged)
+    return make(
+      "needs_you",
+      `#${String(merged.snapshot.number)} merged into ${merged.snapshot.baseBranch}: archive the stream`,
+      {
+        kind: "pull_request",
+        number: merged.snapshot.number,
+        url: merged.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: merged.snapshot.mergeQueueEnabled,
+      },
+      "pr_merged",
+    );
+  if (workflowResult) return resultOf(workflowResult);
+  // A title of its own is enough context to build.
+  const titled = stream.title.trim() !== "" && stream.title !== "Untitled stream";
+  const hasContext = titled || stream.intent.trim() !== "" || sessionsHere.length > 0;
+  if (!hasContext)
+    return make("quiet", "Add context or start a session", { kind: "intent" }, "no_intent");
+  if (isPlanning(stream.id))
+    return make(
+      "needs_you",
+      planningLabel(stream, sessionsHere.length),
+      { kind: "sessions" },
+      "planning",
+    );
+  if (sessionsHere.length === 0)
+    return make("quiet", "Start a session", { kind: "sessions" }, "no_sessions");
+  return make("quiet", "No next step yet", { kind: "nothing" });
+}
+
+/** Like the core: planning starts with context or a session. */
+function planningLabel(stream: Stream, sessions: number): string {
+  return stream.intent.trim() !== "" || sessions > 0
+    ? "Continue planning or build it"
+    : "Start planning";
+}
+
+function pullReference(streamId: string): string | null {
+  const pr = mockPulls.find((p) => p.streamId === streamId);
+  return pr ? `${pr.repo.owner}/${pr.repo.name}#${pr.snapshot.number}` : null;
+}
+
+/** A teammate's pull request with the stream sync would make for it. */
+function seedTheirPullRequest(
+  repositoryId: string,
+  number: number,
+  title: string,
+  author: string,
+  reviewRequested: boolean,
+  basedOn: PullRequest | null = null,
+) {
+  const now = Date.now() - 2 * HOUR;
+  const stream: Stream = {
+    id: crypto.randomUUID(),
+    repositoryId,
+    parentId: null,
+    title,
+    intent: "",
+    origin: "pull_request_sync",
+    attention: "active",
+    snoozedUntil: null,
+    snoozedAt: null,
+    snoozeScope: null,
+    wokenAt: null,
+    parentRelation: "work",
+    closure: null,
+    note: null,
+    workType: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  streams.push(stream);
+  mockPulls.push({
+    id: crypto.randomUUID(),
+    streamId: stream.id,
+    repo: { owner: "acme", name: "widgets" },
+    fetchedAt: Date.now(),
+    createdAt: now,
+    snapshot: {
+      number,
+      title,
+      body: "",
+      url: `https://github.com/acme/widgets/pull/${number}`,
+      state: "open",
+      isDraft: false,
+      headBranch: `${author}/${title.toLowerCase().replaceAll(" ", "-")}`,
+      headSha: crypto.randomUUID().replaceAll("-", ""),
+      baseBranch: basedOn?.snapshot.headBranch ?? "main",
+      author,
+      viewerIsAuthor: false,
+      viewerMentioned: false,
+      reviewRequestedFromViewer: reviewRequested,
+      viewerReview: null,
+      viewerReviewedCommit: null,
+      reviewDecision: "review_required",
+      approvedBy: [],
+      changesRequestedBy: [],
+      changesRequestedOn: [],
+      changesRequestedAt: [],
+      reviewRequestedFrom: reviewRequested ? ["demo"] : [],
+      reviewRequestedFromBots: [],
+      botReviewers: [],
+      commentedBy: [],
+      unresolvedThreads: reviewRequested ? 2 : 0,
+      reviewThreads: reviewRequested
+        ? [
+            ["PRRT_balance", 42, "Guard against a null balance before charging the card."],
+            ["PRRT_name", 57, "Consider a clearer name than `amt`."],
+          ].map(([id, line, body]) => ({
+            id: String(id),
+            resolved: false,
+            outdated: false,
+            path: "src/checkout/giftCards.ts",
+            line: Number(line),
+            author: "coderabbitai",
+            body: String(body),
+            url: null,
+            createdAt: new Date(now - 3_300_000).toISOString(),
+            comments: 1,
+            reviewId: null,
+            diffHunk:
+              "@@ -40,3 +40,4 @@\n const total = cart.total;\n-charge(total);\n+const amt = total - card.balance;",
+          }))
+        : [],
+      checks: {
+        state: "passing",
+        passed: 4,
+        failed: 0,
+        pending: 0,
+        failing: [],
+        runs: mockRuns("passing"),
+      },
+      mergeable: "mergeable",
+      mergeState: "blocked",
+      autoMerge: false,
+      inMergeQueue: false,
+      mergeQueueEnabled: false,
+      additions: 120,
+      deletions: 18,
+      changedFiles: 6,
+      files: [],
+      filteredAdditions: null,
+      filteredDeletions: null,
+      updatedAt: new Date(now).toISOString(),
+      mergedAt: null,
+      closedAt: null,
+      timeline: [
+        mockEvent({
+          kind: "commit",
+          actor: author,
+          sha: "d8c9933",
+          text: "Commit: Add gift card balance to checkout",
+          occurredAt: new Date(now - 3_600_000).toISOString(),
+        }),
+        mockEvent({
+          kind: "commit",
+          actor: author,
+          sha: "2b9c444",
+          text: "Commit: Check the balance before charging",
+          occurredAt: new Date(now - 3_500_000).toISOString(),
+        }),
+        mockEvent({
+          kind: "comment",
+          actor: "vercel",
+          actorIsBot: true,
+          editedAt: new Date(now - 3_000_000).toISOString(),
+          occurredAt: new Date(now - 3_400_000).toISOString(),
+          body: [
+            "[vc]: #Al7+MwFg02+SwmbiuQI5LnXrjPn2PHzJbq5K4bx39fM=:eyJpc01vbm9yZXBvIjp0cnVl",
+            "The latest updates on your projects. Learn more about [Vercel for GitHub](https://vercel.link/github-learn-more).",
+            "",
+            "| Project | Deployment | Actions | Updated (UTC) |",
+            "| :--- | :----- | :------ | :------ |",
+            '| <a href="https://vercel.com/acme/widgets"><sup><img src="https://vercel.com/api/www/avatar?s=32" width="16" height="16" align="middle" alt="" /></sup></a> [widgets](https://vercel.com/acme/widgets) | ![Ready](https://vercel.com/static/status/ready.svg) [Ready](https://vercel.com/acme/widgets/1) | [Preview](https://widgets-git.vercel.app) | <relative-time datetime="2026-11-06T00:57:41.905Z">Nov 6, 2026 12:57am</relative-time> |',
+          ].join("\n"),
+        }),
+      ],
+      deployments: [],
+    },
+  });
+  attachedMock.attachForPullRequest(stream.id, repositoryId, true);
+}
+
+/** Preview approximation. Rust owns classification and all pending conditions. */
+/** A stream's own snooze while it holds. Activity wakes are left to the core. */
+function heldSnooze(stream: Stream, now: number): Snooze | null {
+  if (stream.attention !== "snoozed" || stream.snoozedAt === null) return null;
+  const wake: WakeCondition =
+    stream.snoozedUntil === null
+      ? { kind: "activity", fallbackAt: stream.snoozedAt + 7 * DAY }
+      : { kind: "time", at: stream.snoozedUntil };
+  if ((wake.kind === "time" ? wake.at : wake.fallbackAt) <= now) return null;
+  return {
+    source: { id: stream.id, title: stream.title },
+    scope: stream.snoozeScope ?? "stream",
+    snoozedAt: stream.snoozedAt,
+    wake,
+  };
+}
+
+/** Like the core: own and inherited branch snoozes, the one waking last in effect. */
+function mockSnooze(stream: Stream, now = Date.now()): SnoozeStatus {
+  if (stream.attention === "done") return { effective: null, own: null, inherited: [] };
+  const defers = (snooze: Snooze) => stream.wokenAt === null || snooze.snoozedAt > stream.wokenAt;
+  const own = heldSnooze(stream, now);
+  const inherited: Snooze[] = [];
+  let parentId = stream.parentId;
+  const seen = new Set([stream.id]);
+  while (parentId !== null && !seen.has(parentId)) {
+    seen.add(parentId);
+    const parent = streams.find((s) => s.id === parentId);
+    if (parent === undefined) break;
+    const held = heldSnooze(parent, now);
+    if (held?.scope === "branch" && defers(held)) inherited.push(held);
+    parentId = parent.parentId;
+  }
+  const wakesAt = (snooze: Snooze) =>
+    snooze.wake.kind === "time" ? snooze.wake.at : snooze.wake.fallbackAt;
+  const effective = [
+    ...(own !== null && defers(own) ? [own] : []),
+    ...inherited,
+  ].reduce<Snooze | null>(
+    (latest, snooze) => (latest !== null && wakesAt(latest) >= wakesAt(snooze) ? latest : snooze),
+    null,
+  );
+  return { effective, own, inherited };
+}
+
+/** Like the core: brings a stream back, keeping a branch snooze that still covers others. */
+function wakeMock(stream: Stream, now: number) {
+  const snooze = mockSnooze(stream, now);
+  if (stream.attention === "active" && snooze.effective === null) return;
+  if (!(stream.attention === "snoozed" && snooze.own?.scope === "branch")) {
+    stream.attention = "active";
+    stream.snoozedUntil = null;
+    stream.snoozedAt = null;
+    stream.snoozeScope = null;
+  }
+  stream.wokenAt = now;
+}
+
+const involvementOverrides = new Map<StreamId, Involvement>();
+
+const streamWorkflows = new Map<StreamId, StreamWorkflowInstance>();
+
+/** Only Build it or a pull request ends Planning. */
+
+function isPlanning(streamId: StreamId): boolean {
+  return (
+    streamWorkflows.get(streamId)?.stage === "planning" &&
+    !mockPulls.some((pull) => pull.streamId === streamId)
+  );
+}
+
+function mockStreamWorkflow(streamId: StreamId): StreamWorkflowView {
+  const saved = streamWorkflows.get(streamId) ?? null;
+  const stored = saved?.stage === "planning" && !isPlanning(streamId) ? null : saved;
+  const stream = findStream(streamId);
+  const pr = mockPullRequest(streamId)?.snapshot;
+  const checkedOut = environments.get(streamId)?.state === "active";
+  const revised =
+    pr?.viewerReview === "changes_requested" &&
+    pr.viewerReviewedCommit !== null &&
+    pr.viewerReviewedCommit !== pr.headSha;
+  const waiting =
+    pr?.viewerReview === "changes_requested" && !revised && !pr.reviewRequestedFromViewer;
+  const reviewStage = waiting
+    ? "waiting_for_author"
+    : revised || checkedOut
+      ? "review"
+      : "checkout";
+  const inferred: StreamWorkflowInstance =
+    pr?.viewerIsAuthor === false
+      ? { template: "review", stage: pr.state !== "open" ? "finished" : reviewStage }
+      : { template: "deliver", stage: pr !== undefined ? "pull_request" : "implement" };
+  const instance = stored ?? inferred;
+  const rule = pr === undefined ? mockReadiness(stream).rule : null;
+  const localStage =
+    rule === "pr_ready_to_create"
+      ? "create_pull_request"
+      : rule === "local_comments_open"
+        ? "local_review"
+        : null;
+  return {
+    sessionActivity: null,
+    sessionActivityError: null,
+    instance,
+    current:
+      instance.template === "review"
+        ? instance.stage === "finished" || pr?.state === "closed" || pr?.state === "merged"
+          ? "finished"
+          : instance.stage === "share" && !revised && !waiting
+            ? "share"
+            : reviewStage
+        : instance.stage === "findings"
+          ? "findings"
+          : pr?.state === "merged"
+            ? "merge"
+            : pr
+              ? "pull_request"
+              : instance.stage === "planning"
+                ? "planning"
+                : (localStage ?? instance.stage),
+    suggestedTemplate: pr?.viewerIsAuthor === false ? "review" : "deliver",
+    deliverStarts:
+      pr === undefined
+        ? localStage === null
+          ? ["planning", "implement"]
+          : ["implement", "planning"]
+        : pr.viewerIsAuthor
+          ? ["pull_request"]
+          : [],
+    reviewStarts:
+      pr === undefined
+        ? ["checkout"]
+        : pr.viewerIsAuthor || pr.state !== "open"
+          ? []
+          : waiting
+            ? ["waiting_for_author"]
+            : checkedOut
+              ? ["review", "share"]
+              : ["checkout"],
+    decisions:
+      instance.template === "review" && instance.stage !== "finished" && pr?.state === "open"
+        ? checkedOut && !waiting && instance.stage !== "share"
+          ? ["share", "finished"]
+          : ["finished"]
+        : instance.stage === "planning" && pr === undefined
+          ? ["implement"]
+          : [],
+  };
+}
+
+function mockStatus(stream: Stream): StreamStatus {
+  const sessions = mockSessions.filter(
+    (m) => m.session.streamId === stream.id && m.session.endedAt === null,
+  );
+  const pull = mockPulls.find((p) => p.streamId === stream.id);
+  const pr = pull?.snapshot;
+  const involvementOverride = involvementOverrides.get(stream.id) ?? null;
+  const involvement =
+    involvementOverride ??
+    (stream.origin === "pull_request_sync" &&
+    !pr?.viewerIsAuthor &&
+    !pr?.reviewRequestedFromViewer &&
+    !pr?.viewerReview &&
+    !pr?.viewerMentioned &&
+    !stream.intent &&
+    !stream.note &&
+    sessions.length === 0
+      ? "team"
+      : "yours");
+  const own = mockReadiness(stream);
+  const sources = unreadSources(stream.id);
+  const unread = [
+    ...new Set(
+      sources.flatMap((source) => (source.type === "session_output" ? [source.sessionId] : [])),
+    ),
+  ];
+  const pending =
+    own.category === "needs_you" &&
+    !["session_finished", "agent_review_finished", "pr_merged"].includes(own.rule);
+  const requestReview = pr !== undefined && needsReviewRequest(pr);
+  const pendingActions: StreamStatus["pendingActions"] = pending
+    ? [
+        {
+          stableKey: `${stream.id}:${own.rule}`,
+          category: own.category,
+          rule: own.rule,
+          priority: 0,
+          label: own.nextAction,
+          target: own.target,
+          responsible: { kind: "you" },
+          handledBy: null,
+          actions: mockActions(stream.id, own.rule, own.target),
+        },
+      ]
+    : [];
+  if (
+    pr?.state === "open" &&
+    pr.viewerIsAuthor &&
+    pr.checks.state === "failing" &&
+    own.rule !== "pr_checks_failing"
+  ) {
+    const target = {
+      kind: "pull_request",
+      number: pr.number,
+      url: pr.url,
+      canMerge: false,
+      mergeQueueEnabled: pr.mergeQueueEnabled,
+    } as const;
+    pendingActions.push({
+      stableKey: `${stream.id}:pr_checks_failing`,
+      category: "needs_you",
+      rule: "pr_checks_failing",
+      priority: 2,
+      label: `A check failed on #${String(pr.number)}`,
+      target,
+      responsible: { kind: "you" },
+      handledBy: null,
+      actions: mockActions(stream.id, "pr_checks_failing", target),
+    });
+  }
+  if (pr?.state === "open" && pr.viewerIsAuthor && pr.inMergeQueue) {
+    const label = `#${String(pr.number)} is in the merge queue`;
+    pendingActions.push({
+      stableKey: `${stream.id}:pr_merge_queued`,
+      category: "waiting",
+      rule: "pr_merge_queued",
+      priority: 17,
+      label,
+      target: {
+        kind: "pull_request",
+        number: pr.number,
+        url: pr.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.mergeQueueEnabled,
+      },
+      responsible: { kind: "external", process: label },
+      handledBy: null,
+      actions: [],
+    });
+  }
+  const rejectedReason = pr ? mockMergeQueueRejection(pr) : null;
+  if (
+    pr?.state === "open" &&
+    pr.viewerIsAuthor &&
+    rejectedReason !== null &&
+    own.rule !== "pr_merge_queue_rejected"
+  ) {
+    const target = {
+      kind: "pull_request",
+      number: pr.number,
+      url: pr.url,
+      canMerge: canMerge(pr),
+      mergeQueueEnabled: pr.mergeQueueEnabled,
+    } as const;
+    pendingActions.push({
+      stableKey: `${stream.id}:pr_merge_queue_rejected`,
+      category: "needs_you",
+      rule: "pr_merge_queue_rejected",
+      priority: 14,
+      label: `#${String(pr.number)} was removed from the merge queue (${rejectedReason.replaceAll("_", " ")})`,
+      target,
+      responsible: { kind: "you" },
+      handledBy: null,
+      actions: mockActions(stream.id, "pr_merge_queue_rejected", target),
+    });
+  }
+  if (requestReview)
+    pendingActions.push({
+      stableKey: `${stream.id}:pr_review_not_requested`,
+      category: "needs_you",
+      rule: "pr_review_not_requested",
+      priority: 1,
+      label: `Request review on #${String(pr.number)}`,
+      target: {
+        kind: "pull_request",
+        number: pr.number,
+        url: pr.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.mergeQueueEnabled,
+      },
+      responsible: { kind: "you" },
+      handledBy: null,
+      actions: [{ kind: "request_review", number: pr.number }],
+    });
+  const progress = mockProgress(stream);
+  const done = stream.attention === "done";
+  const snooze = mockSnooze(stream);
+  const completion: StreamStatus["completion"] = done
+    ? []
+    : [
+        ...sessions.flatMap(({ session }): StreamStatus["completion"] =>
+          session.state === "starting" || session.state === "working"
+            ? [{ kind: "executing", sessionId: session.id }]
+            : session.state === "waiting_for_approval" || session.state === "waiting_for_input"
+              ? [{ kind: "awaiting_input", sessionId: session.id }]
+              : [],
+        ),
+        ...(progress.work.total > progress.work.done
+          ? [{ kind: "open_work" as const, streams: progress.work.total - progress.work.done }]
+          : []),
+      ];
+  return {
+    snooze,
+    planning: isPlanning(stream.id),
+    inInbox: previewInInbox({
+      involvement,
+      snooze,
+      lifecycle: { state: done ? "done" : "open", reason: null, changedAt: null, closedBy: null },
+      unreadSources: sources,
+    }),
+    lifecycle: {
+      state: done ? "done" : "open",
+      reason: done ? (stream.closure?.reason ?? null) : null,
+      changedAt: done ? (stream.closure?.closedAt ?? null) : null,
+      closedBy: done ? (stream.closure?.closedBy ?? null) : null,
+    },
+    completion,
+    recentlyFinished:
+      done && stream.closure !== null && stream.closure.closedAt > Date.now() - 7 * 86400000,
+    involvement,
+    involvementOverride,
+    group:
+      involvement === "team"
+        ? null
+        : sessions.some(
+              (m) =>
+                m.session.state === "waiting_for_approval" ||
+                m.session.state === "waiting_for_input",
+            ) ||
+            pendingActions.some(
+              (action) =>
+                action.rule === "approval_pending" || action.rule === "session_needs_input",
+            )
+          ? "needs_you"
+          : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
+            ? "working"
+            : sources.length > 0 || pendingActions.some((action) => action.category === "needs_you")
+              ? "needs_you"
+              : own.category === "waiting"
+                ? "waiting"
+                : "idle",
+    execution: sessions.map(({ session }) => ({
+      sessionId: session.id,
+      provider: session.provider,
+      state: session.state,
+      purpose:
+        session.task?.kind === "definition" ? session.task.purpose : (session.task?.kind ?? null),
+      pullRequest: session.task && "number" in session.task ? session.task.number : null,
+    })),
+    unreadSources: sources,
+    unreadSessions: unread,
+    pendingActions,
+    delivery: pr
+      ? pr.state === "merged"
+        ? "merged"
+        : pr.state === "closed"
+          ? "closed_without_merge"
+          : pr.isDraft
+            ? "draft"
+            : canMerge(pr) && !awaitingAPerson(pr)
+              ? "ready_to_merge"
+              : "in_review"
+      : sessions.some((m) => sessionSummary(m).changedFiles.length > 0)
+        ? "local_work"
+        : null,
+    pullRequest:
+      pull && pr
+        ? {
+            repo: pull.repo,
+            number: pr.number,
+            url: pr.url,
+            author: pr.author,
+            viewerIsAuthor: pr.viewerIsAuthor,
+            state: pr.state,
+            checks: pr.checks,
+            reviewDecision: pr.reviewDecision,
+            approvedBy: pr.approvedBy,
+            changesRequestedBy: pr.changesRequestedBy,
+            reviewRequestedFrom: pr.reviewRequestedFrom,
+            unresolvedThreads: pr.unresolvedThreads,
+            fixedThreads: mockFixedThreads(stream.id),
+            mergeable: pr.mergeable,
+            mergeState: pr.mergeState,
+            canMerge: canMerge(pr),
+            autoMerge: pr.autoMerge,
+            additions: pr.additions,
+            deletions: pr.deletions,
+            fetchedAt: pull.fetchedAt,
+            basePullRequest: null,
+            basePullRequestState: null,
+          }
+        : null,
+    descendants: {
+      needsYouStreams: 0,
+      actionableStreams: 0,
+      unreadStreams: 0,
+      workingStreams: 0,
+      waitingStreams: 0,
+      primarySource: null,
+      ...progress,
+    },
+  };
+}
+
+/** Like the core: work links make everything below required; stack links don't. */
+function mockProgress(
+  root: Stream,
+): Pick<StreamStatus["descendants"], "work" | "stackedPullRequests" | "delivery"> {
+  const work = { done: 0, total: 0 };
+  const stackedPullRequests = { done: 0, total: 0 };
+  const delivery = { done: 0, total: 0 };
+  const visit = (parent: Stream, required: boolean | null) => {
+    for (const child of streams.filter((s) => s.parentId === parent.id)) {
+      const isRequired = required ?? child.parentRelation === "work";
+      const pr = mockPulls.find((p) => p.streamId === child.id)?.snapshot;
+      const merged = pr?.state === "merged";
+      if (pr) {
+        delivery.total += 1;
+        if (merged) delivery.done += 1;
+      }
+      if (isRequired) {
+        work.total += 1;
+        if (child.attention === "done") work.done += 1;
+      } else if (pr) {
+        stackedPullRequests.total += 1;
+        if (merged) stackedPullRequests.done += 1;
+      }
+      visit(child, isRequired);
+    }
+  };
+  visit(root, null);
+  return { work, stackedPullRequests, delivery };
+}
+
+function summarize(stream: Stream): StreamSummary {
+  const now = Date.now();
+  const origin = links.find((link) => link.streamId === stream.id && link.role === "origin");
+  const pull = mockPulls.find((pull) => pull.streamId === stream.id)?.snapshot;
+  const lastEvent = events
+    .filter((event) => event.streamId === stream.id)
+    .reduce((latest, event) => Math.max(latest, event.occurredAt), stream.updatedAt);
+  return {
+    unreadSources: unreadSources(stream.id),
+    stream,
+    effectiveAttention:
+      stream.attention === "done"
+        ? "done"
+        : mockSnooze(stream, now).effective === null
+          ? "active"
+          : "snoozed",
+    sourceLabel: pull
+      ? pull.viewerIsAuthor
+        ? "Your PR"
+        : `PR by ${pull.author ?? "unknown author"}`
+      : {
+          user: "Created by you",
+          issue: "Imported from an issue",
+          automation: "Automation",
+          pull_request_sync: "Found on GitHub",
+        }[stream.origin],
+    originReference: origin
+      ? sourceFacts(origin.source).reference
+      : stream.origin === "pull_request_sync"
+        ? pullReference(stream.id)
+        : null,
+    lastActivityAt: lastEvent,
+    readiness: mockReadiness(stream),
+    status: mockStatus(stream),
+    descendantCounts: { needsYou: 0, working: 0, waiting: 0 },
+    commentWakesAt: null,
+    workingSessions: mockSessions.filter(
+      (m) => m.session.streamId === stream.id && isActiveSession(m.session),
+    ).length,
+    pendingApprovals: mockSessions
+      .filter((m) => m.session.streamId === stream.id)
+      .reduce((count, m) => count + m.approvals.filter((a) => a.status === "pending").length, 0),
+  };
+}
+
+/** Notifies views only when `notify`, like the app: the interface refreshes after its own dispatches. */
+function record(
+  action: Action,
+  notify: boolean,
+  run: (actionId: string, now: number) => ActionOutcome,
+): ActionOutcome {
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  const entry: ActionRecord = {
+    id,
+    actor: "human",
+    actorSessionId: null,
+    actorTriggerId: null,
+    actorSourceId: null,
+    kind: action.type,
+    arguments: structuredClone(action),
+    status: "running",
+    outcome: null,
+    error: null,
+    streamId: "streamId" in action ? action.streamId : null,
+    repositoryId: null,
+    startedAt: now,
+    finishedAt: null,
+  };
+  actions.unshift(entry);
+  try {
+    const outcome = run(id, now);
+    entry.status = "succeeded";
+    entry.outcome = structuredClone(outcome);
+    entry.finishedAt = Date.now();
+    if ("stream" in outcome) {
+      entry.streamId = outcome.stream.id;
+      entry.repositoryId = outcome.stream.repositoryId;
+    } else if ("repository" in outcome) {
+      entry.repositoryId = outcome.repository.id;
+    }
+    return outcome;
+  } catch (error) {
+    entry.status = "failed";
+    entry.error = error instanceof Error ? error.message : String(error);
+    entry.finishedAt = Date.now();
+    throw error;
+  } finally {
+    if (notify) for (const listener of listeners) listener();
+  }
+}
+
+function emit(actionId: string | null, stream: Stream | null, payload: EventPayload, at: number) {
+  const event: Event = {
+    id: crypto.randomUUID(),
+    streamId: stream?.id ?? null,
+    repositoryId: stream?.repositoryId ?? null,
+    actionId,
+    payload,
+    occurredAt: at,
+  };
+  events.unshift(event);
+}
+
+function findStream(id: string): Stream {
+  return (
+    streams.find((stream) => stream.id === id) ??
+    fail({ kind: "not_found", message: `Stream ${id} does not exist` })
+  );
+}
+
+function continueTask(
+  action: SessionAction,
+  streamId: StreamId,
+  provider: SessionProvider,
+  prompt: string,
+  task: AgentTask | null,
+  model: string | null = null,
+  effort: string | null = null,
+  approvalLevel?: ApprovalLevel,
+): ActionOutcome | null {
+  const stream = findStream(streamId);
+  if (
+    !settings.sessionReuse.some(
+      (item) => item.repositoryId === stream.repositoryId && item.action === action,
+    )
+  )
+    return null;
+  const kind = (task: AgentTask) => (task.kind === "definition" ? task.purpose : task.kind);
+  const review = (task: AgentTask) => ["local_review", "review_pull_request"].includes(kind(task));
+  const schema = (task: AgentTask) =>
+    (task.kind === "definition" ||
+      task.kind === "local_review" ||
+      task.kind === "address_comments" ||
+      task.kind === "automation_task") &&
+    task.snapshot?.definition.resultSchema != null;
+  if (task !== null && schema(task)) return null;
+  const session = mockSessions
+    .filter(({ session }) => {
+      const previous = session.task;
+      return (
+        session.streamId === streamId &&
+        session.provider === provider &&
+        session.executionPolicy.kind === "ordinary" &&
+        session.endedAt === null &&
+        (previous === null ||
+          (!schema(previous) &&
+            (kind(previous) !== "automation_task" ||
+              (previous.kind === "automation_task" && previous.personStartedBuild)))) &&
+        (task !== null && review(task)
+          ? previous !== null &&
+            kind(previous) === kind(task) &&
+            (task.kind !== "definition" ||
+              (previous.kind === "definition" && previous.number === task.number))
+          : previous === null || !review(previous))
+      );
+    })
+    .sort(
+      (a, b) =>
+        b.session.createdAt - a.session.createdAt || b.session.id.localeCompare(a.session.id),
+    )[0];
+  return session
+    ? execute({
+        type: "send_follow_up",
+        sessionId: session.session.id,
+        text: prompt,
+        files: [],
+        model,
+        effort,
+        ...(approvalLevel === undefined ? {} : { approvalLevel }),
+      })
+    : null;
+}
+
+function execute(action: Action, notify = true): ActionOutcome {
+  return record(action, notify, (actionId, now) => {
+    switch (action.type) {
+      case "add_review_finding":
+      case "report_review_coverage":
+        return fail({
+          kind: "invalid",
+          message: "Only an agent review can report findings or coverage.",
+        });
+      case "add_review_comment": {
+        const stream = findStream(action.streamId);
+        const body = action.body.trim();
+        if (body === "") fail({ kind: "invalid", message: "Write a comment first." });
+        const commentId = crypto.randomUUID();
+        mockComments(stream.id).push({
+          id: commentId,
+          path: action.path,
+          side: action.side,
+          line: action.line,
+          lineText: action.lineText,
+          anchor: null,
+          author: { type: "person" },
+          severity: null,
+          reviewId: null,
+          body,
+          edited: false,
+          status: "open",
+          resolvedBy: null,
+          fixingBy: null,
+          createdAt: now,
+          replies: [],
+        });
+        emit(
+          actionId,
+          stream,
+          { type: "review_comment_added", commentId, path: action.path, line: action.line },
+          now,
+        );
+        return { type: "review_comments_changed", stream, commentId };
+      }
+      case "clear_review_comments": {
+        const stream = findStream(action.streamId);
+        const reviews = mockReviews(stream.id);
+        if (reviews.some((review) => review.status === "running"))
+          fail({
+            kind: "invalid",
+            message: "Wait for the review or addressing run to finish before clearing comments.",
+          });
+        const comments = mockComments(stream.id);
+        const count = comments.length;
+        comments.splice(0);
+        for (const review of reviews) review.commentsClearedAt ??= now;
+        emit(actionId, stream, { type: "review_comments_cleared", count }, now);
+        return { type: "review_history_changed", stream };
+      }
+      case "update_review_comment":
+        return fail({ kind: "invalid", message: "Only an addressing agent can report progress." });
+      case "reply_to_review_comment":
+      case "edit_review_comment":
+      case "delete_review_comment":
+      case "set_review_comment_status": {
+        const found = findMockComment(action.commentId);
+        if (found === null)
+          fail({ kind: "not_found", message: `Review comment ${action.commentId} does not exist` });
+        const { streamId, comment } = found;
+        const stream = findStream(streamId);
+        const changed = {
+          type: "review_comments_changed",
+          stream,
+          commentId: comment.id,
+        } as const;
+        if (action.type === "set_review_comment_status") {
+          comment.status = action.status;
+          comment.resolvedBy = action.status === "open" ? null : { type: "person" };
+          emit(
+            actionId,
+            stream,
+            { type: "review_comment_status_changed", commentId: comment.id, status: action.status },
+            now,
+          );
+          return changed;
+        }
+        if (action.type === "delete_review_comment") {
+          const target =
+            action.replyId === null
+              ? comment
+              : comment.replies.find((r) => r.id === action.replyId);
+          if (target?.author.type !== "person")
+            fail({ kind: "invalid", message: "Only its author can delete this comment." });
+          if (action.replyId !== null) {
+            comment.replies = comment.replies.filter((r) => r.id !== action.replyId);
+            emit(
+              actionId,
+              stream,
+              { type: "review_comment_deleted", commentId: comment.id, replyId: action.replyId },
+              now,
+            );
+            return changed;
+          }
+          const list = mockComments(streamId);
+          list.splice(list.indexOf(comment), 1);
+          emit(
+            actionId,
+            stream,
+            { type: "review_comment_deleted", commentId: comment.id, replyId: null },
+            now,
+          );
+          return changed;
+        }
+        const body = action.body.trim();
+        if (body === "") fail({ kind: "invalid", message: "Write a comment first." });
+        if (action.type === "reply_to_review_comment") {
+          comment.replies.push({
+            id: crypto.randomUUID(),
+            author: { type: "person" },
+            body,
+            edited: false,
+            createdAt: now,
+          });
+          emit(actionId, stream, { type: "review_comment_replied", commentId: comment.id }, now);
+          return changed;
+        }
+        const target =
+          action.replyId === null ? comment : comment.replies.find((r) => r.id === action.replyId);
+        if (target?.author.type !== "person")
+          fail({ kind: "invalid", message: "Only its author can edit this comment." });
+        target.body = body;
+        target.edited = true;
+        emit(
+          actionId,
+          stream,
+          { type: "review_comment_edited", commentId: comment.id, replyId: action.replyId },
+          now,
+        );
+        return changed;
+      }
+      case "stage_files":
+      case "unstage_files":
+      case "commit_changes": {
+        const stream = findStream(action.streamId);
+        const environment = environments.get(stream.id);
+        if (environment === undefined || environment.kind === "standalone")
+          fail({ kind: "invalid", message: "This stream has no worktree." });
+        if (action.paths.length === 0) fail({ kind: "invalid", message: "Choose the files." });
+        if (action.type === "commit_changes" && action.title.trim() === "")
+          fail({ kind: "invalid", message: "Give the commit a message." });
+        const sha = changeMockCode(environment, action);
+        if (sha === null) return { type: "staging_changed", streamId: stream.id };
+        if (action.type !== "commit_changes")
+          fail({ kind: "internal", message: "Expected a commit." });
+        if (streamPull(stream.id)) unpublishedHeads.set(stream.id, sha);
+        emit(
+          actionId,
+          stream,
+          {
+            type: "changes_committed",
+            sha,
+            title: action.title,
+            files: new Set(action.paths).size,
+          },
+          now,
+        );
+        return { type: "changes_committed", stream, sha };
+      }
+      case "save_task_definition": {
+        if (!action.name.trim() || !action.template.trim())
+          fail({ kind: "invalid", message: "Give the task a name and a prompt template." });
+        const existing = taskCatalog.definitions.find((definition) => definition.id === action.id);
+        const keys = [...action.template.matchAll(/\{\{(.*?)\}\}/g)].map((match) => match[1]);
+        if (!existing?.plainText) {
+          for (const key of keys) {
+            if (!taskCatalog.parameters.some((parameter) => parameter === key))
+              fail({ kind: "invalid", message: `Unknown template parameter: ${key ?? ""}.` });
+            if (!action.parameters.some((parameter) => parameter === key))
+              fail({
+                kind: "invalid",
+                message: `Declare the ${key ?? ""} parameter before using it.`,
+              });
+          }
+          if (/\{\{|\}\}/.exec(action.template.replace(/\{\{(.*?)\}\}/g, "")))
+            fail({ kind: "invalid", message: "Unclosed or unexpected parameter braces." });
+          if (
+            action.parameters.some((parameter) => !keys.includes(parameter)) ||
+            new Set(action.parameters).size !== action.parameters.length
+          )
+            fail({ kind: "invalid", message: "Declare each used parameter once." });
+        }
+        if (action.id !== null && !existing)
+          fail({ kind: "invalid", message: "The task definition no longer exists." });
+        if (existing && action.expectedRevision !== existing.revision)
+          fail({ kind: "invalid", message: "This task changed. Reload it before saving." });
+        const definition: TaskDefinition = {
+          id: action.id ?? crypto.randomUUID(),
+          revision: (existing?.revision ?? 0) + 1,
+          name: action.name.trim(),
+          template: action.template,
+          plainText: existing?.plainText ?? false,
+          parameters: action.parameters,
+          resultSchema: action.resultSchema,
+          executionPolicy: action.executionPolicy,
+        };
+        if (existing) Object.assign(existing, definition);
+        else taskCatalog.definitions.push(definition);
+        return { type: "task_definition_saved", definition };
+      }
+      case "set_task_mapping": {
+        const mapping = taskCatalog.mappings.find((mapping) => mapping.rule === action.rule);
+        if (!mapping)
+          fail({
+            kind: "invalid",
+            message: "This readiness rule has no configurable task button.",
+          });
+        if (
+          action.definitionId !== null &&
+          !taskCatalog.definitions.some((definition) => definition.id === action.definitionId)
+        )
+          fail({ kind: "invalid", message: "The task definition no longer exists." });
+        mapping.definitionId = action.definitionId;
+        return { type: "task_mapping_saved", mapping: { ...mapping } };
+      }
+      case "check_for_updates":
+        updateStatus = {
+          ...updateStatus,
+          phase: "available",
+          error: null,
+          update: {
+            version: "0.2.100",
+            notes:
+              "## Version 0.2.100\n\n- Render **release notes** as Markdown.\n- Show the installed version in the footer.\n\n## Version 0.2.99\n\n- Keep notes for every skipped update.\n\n## Version 0.2.98\n\n- Already installed.",
+          },
+        };
+        return { type: "update_status_changed", status: updateStatus };
+      case "update_and_restart": {
+        updateStatus = { ...updateStatus, phase: "restarting", error: null };
+        return { type: "update_status_changed", status: updateStatus };
+      }
+      case "set_settings":
+        settings = withAgentPreferences(settings, action.settings);
+        return { type: "settings_saved", settings };
+      case "set_agent_preference":
+        settings = applyAgentPreference(settings, action.preference);
+        return { type: "settings_saved", settings };
+      case "register_repository": {
+        if (!action.path.startsWith("/"))
+          fail({ kind: "invalid", message: "Choose a folder by its full path." });
+        const existing = repositories.find((view) => view.repository.clonePath === action.path);
+        if (existing) {
+          fail({
+            kind: "conflict",
+            message: `${repositoryLabel(existing.repository)} is already added as a repository.`,
+            existingRepositoryId: existing.repository.id,
+          });
+        }
+        const repository = {
+          id: crypto.randomUUID(),
+          repo: null,
+          clonePath: action.path,
+          defaultBranch: "main",
+          createdAt: now,
+          launchCommand: "",
+          checksCommand: "",
+          excludedFiles: [],
+          mergeMethod: null,
+          previewCommand: "",
+          previewTeardownCommand: "",
+          previewUrl: "",
+          previewUnavailable: "",
+          agentConfigTrusted: null,
+        };
+        repositories.push({ repository, health: "ok", codexConfigTrusted: false });
+        return { type: "repository_registered", repository };
+      }
+      case "set_repository_agent_config_trust": {
+        const repository = repositories.find(
+          (view) => view.repository.id === action.repositoryId,
+        )?.repository;
+        if (!repository) fail({ kind: "not_found", message: "Repository not found." });
+        repository.agentConfigTrusted = action.trusted;
+        return { type: "repository_agent_config_trust_saved", repository: { ...repository } };
+      }
+      case "set_repository_commands": {
+        const repository = repositories.find(
+          (view) => view.repository.id === action.repositoryId,
+        )?.repository;
+        if (!repository) fail({ kind: "not_found", message: "Repository not found." });
+        const address = action.previewUrl.trim();
+        if (address !== "") {
+          let parsed: URL;
+          try {
+            parsed = new URL(address);
+          } catch {
+            fail({
+              kind: "invalid",
+              message: "Preview URL must be an http:// or https:// address.",
+            });
+          }
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+            fail({
+              kind: "invalid",
+              message: "Preview URL must be an http:// or https:// address.",
+            });
+        }
+        repository.launchCommand = action.launchCommand.trim();
+        repository.checksCommand = action.checksCommand.trim();
+        repository.previewCommand = action.previewCommand.trim();
+        repository.previewTeardownCommand = action.previewTeardownCommand.trim();
+        repository.previewUrl = address;
+        if (repository.previewCommand !== "") repository.previewUnavailable = "";
+        return { type: "repository_commands_saved", repository: { ...repository } };
+      }
+      case "set_repository_excluded_files": {
+        const repository = repositories.find(
+          (view) => view.repository.id === action.repositoryId,
+        )?.repository;
+        if (!repository) fail({ kind: "not_found", message: "Repository not found." });
+        repository.excludedFiles = action.patterns.map((pattern) => pattern.trim()).filter(Boolean);
+        return { type: "repository_excluded_files_saved", repository: { ...repository } };
+      }
+      case "create_stream": {
+        const source = action.source === null ? null : fetchMockSource(action.source, now);
+        // As in the core: a blank title becomes the issue's title or the
+        // intent's first line. The core replaces the latter with a generated
+        // title in the background; the preview keeps it.
+        const firstLine = (text: string) =>
+          Array.from(
+            (text.split("\n").find((line) => line.trim() !== "") ?? "")
+              .trim()
+              .replace(/^[#*\- ]+/, "")
+              .replace(/^["'`*“”]+|["'`*“”]+$/g, "")
+              .trim(),
+          )
+            .slice(0, 200)
+            .join("");
+        const title =
+          action.title.trim() ||
+          (source === null ? firstLine(action.intent) : firstLine(sourceFacts(source).title)) ||
+          (action.repositoryId !== null && source === null ? "Untitled stream" : "");
+        if (title === "") fail({ kind: "invalid", message: "A stream needs a title." });
+        if (Array.from(title).length > 200)
+          fail({ kind: "invalid", message: "Titles are limited to 200 characters." });
+        if (action.parentId !== null) findStream(action.parentId);
+        if (action.localCheckout && action.repositoryId === null) {
+          fail({
+            kind: "invalid",
+            message: "Only a stream in a repository can work in its local checkout.",
+          });
+        }
+        const stream: Stream = {
+          id: crypto.randomUUID(),
+          repositoryId: action.repositoryId,
+          parentId: action.parentId,
+          title,
+          intent: action.intent.trim(),
+          origin: action.source === null ? "user" : "issue",
+          attention: "active",
+          snoozedUntil: null,
+          snoozedAt: null,
+          snoozeScope: null,
+          wokenAt: null,
+          parentRelation: "work",
+          closure: null,
+          note: null,
+          workType: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        if (action.localCheckout) attachMockLocalCheckout(stream, now);
+        streams.push(stream);
+        streamWorkflows.set(stream.id, { template: "deliver", stage: "planning" });
+        attachedMock.created(stream.id, stream.repositoryId);
+        contextMock.created(stream, now);
+        emit(
+          actionId,
+          stream,
+          {
+            type: "stream_created",
+            origin: stream.origin,
+            parentId: stream.parentId,
+            repositoryId: stream.repositoryId,
+          },
+          now,
+        );
+        if (source !== null) {
+          links.push({
+            id: crypto.randomUUID(),
+            streamId: stream.id,
+            role: "origin",
+            source,
+            createdAt: now,
+          });
+          emit(
+            actionId,
+            stream,
+            { type: "source_linked", externalId: sourceKey(source), url: source.snapshot.url },
+            now,
+          );
+        }
+        return { type: "stream_created", stream };
+      }
+      case "add_context_image": {
+        const stream = findStream(action.streamId);
+        const extension = /\.(png|jpe?g|gif|webp)$/i.exec(action.path)?.[1]?.toLowerCase();
+        if (extension === undefined)
+          fail({ kind: "invalid", message: "Choose a PNG, JPEG, GIF, or WebP image." });
+        return {
+          type: "context_image_added",
+          stream,
+          path: `/Users/demo/.mergetray/context-images/${stream.id}/${actionId}.${extension}`,
+        };
+      }
+      case "edit_stream": {
+        const stream = findStream(action.streamId);
+        const fields: ("title" | "intent")[] = [];
+        if (action.title !== null) {
+          const title = action.title.trim();
+          if (title === "") fail({ kind: "invalid", message: "A stream needs a title." });
+          if (title !== stream.title) {
+            stream.title = title;
+            fields.push("title");
+          }
+        }
+        if (action.intent !== null && action.intent.trim() !== stream.intent) {
+          contextMock.replaced(stream, action.intent, now);
+          fields.push("intent");
+        }
+        if (fields.length > 0) {
+          stream.updatedAt = now;
+          emit(actionId, stream, { type: "stream_edited", fields }, now);
+        }
+        return { type: "stream_edited", stream: { ...stream } };
+      }
+      case "name_stream":
+      case "agent_edit_context":
+        return fail({ kind: "invalid", message: "This actor cannot take this action." });
+      case "edit_context": {
+        const stream = findStream(action.streamId);
+        const before = contextMock.state(stream.id).revision;
+        const revision = contextMock.edit(
+          stream,
+          action.baseRevision,
+          action.markdown,
+          action.reason,
+          now,
+        );
+        if (revision !== before) {
+          const version = contextMock.history(stream.id)[0];
+          emit(
+            actionId,
+            stream,
+            {
+              type: "context_edited",
+              revision,
+              sections: version?.sections ?? [],
+              reason: action.reason.trim(),
+              sessionId: null,
+              restoredFrom: null,
+            },
+            now,
+          );
+        }
+        return { type: "context_changed", stream: { ...stream }, revision };
+      }
+      case "accept_context_edits":
+      case "undo_context_edits": {
+        const stream = findStream(action.streamId);
+        const accepted = action.type === "accept_context_edits";
+        const { revision, sections } = contextMock.decide(
+          stream,
+          action.proposalIds,
+          accepted,
+          now,
+        );
+        emit(
+          actionId,
+          stream,
+          {
+            type: "context_edits_decided",
+            accepted,
+            count: action.proposalIds.length,
+            sections,
+            revision,
+          },
+          now,
+        );
+        return { type: "context_changed", stream: { ...stream }, revision };
+      }
+      case "restore_context_version": {
+        const stream = findStream(action.streamId);
+        const revision = contextMock.restore(stream, action.revision, action.baseRevision, now);
+        emit(
+          actionId,
+          stream,
+          {
+            type: "context_edited",
+            revision,
+            sections: contextMock.history(stream.id)[0]?.sections ?? [],
+            reason: `Restored version ${String(action.revision)}`,
+            sessionId: null,
+            restoredFrom: action.revision,
+          },
+          now,
+        );
+        return { type: "context_changed", stream: { ...stream }, revision };
+      }
+      case "add_context_comment": {
+        const stream = findStream(action.streamId);
+        const comment = threadsMock.add(
+          stream,
+          contextMock.state(stream.id).revision,
+          PERSON,
+          action.replyTo,
+          action.section,
+          action.quote,
+          action.body,
+          now,
+        );
+        if (comment.reopened)
+          emit(
+            actionId,
+            stream,
+            {
+              type: "context_thread_resolved",
+              threadId: comment.threadId,
+              resolved: false,
+              sessionId: null,
+            },
+            now,
+          );
+        emit(
+          actionId,
+          stream,
+          {
+            type: "context_commented",
+            commentId: comment.id,
+            threadId: comment.threadId,
+            parentId: comment.parentId,
+            sessionId: null,
+            section: comment.section,
+            reply: comment.threadId !== comment.id,
+            excerpt: comment.body.split(/\s+/).join(" ").slice(0, 140),
+          },
+          now,
+        );
+        return { type: "context_comments_changed", stream: { ...stream }, commentId: comment.id };
+      }
+      case "edit_context_comment": {
+        const stream = findStream(action.streamId);
+        threadsMock.edit(stream.id, action.commentId, action.base, action.body, now);
+        emit(
+          actionId,
+          stream,
+          { type: "context_comment_edited", commentId: action.commentId },
+          now,
+        );
+        return {
+          type: "context_comments_changed",
+          stream: { ...stream },
+          commentId: action.commentId,
+        };
+      }
+      case "check_context_comment_tasks": {
+        const stream = findStream(action.streamId);
+        threadsMock.check(stream.id, action.commentId, action.base, action.body);
+        emit(
+          actionId,
+          stream,
+          { type: "context_comment_edited", commentId: action.commentId },
+          now,
+        );
+        return {
+          type: "context_comments_changed",
+          stream: { ...stream },
+          commentId: action.commentId,
+        };
+      }
+      case "delete_context_comment": {
+        const stream = findStream(action.streamId);
+        threadsMock.remove(stream.id, action.commentId, now);
+        emit(
+          actionId,
+          stream,
+          { type: "context_comment_deleted", commentId: action.commentId },
+          now,
+        );
+        return {
+          type: "context_comments_changed",
+          stream: { ...stream },
+          commentId: action.commentId,
+        };
+      }
+      case "react_to_context_comment": {
+        const stream = findStream(action.streamId);
+        const changed = threadsMock.react(
+          stream.id,
+          action.commentId,
+          PERSON,
+          action.emoji,
+          action.add,
+        );
+        if (changed)
+          emit(
+            actionId,
+            stream,
+            {
+              type: "context_comment_reacted",
+              commentId: action.commentId,
+              emoji: action.emoji,
+              added: action.add,
+            },
+            now,
+          );
+        return {
+          type: "context_comments_changed",
+          stream: { ...stream },
+          commentId: action.commentId,
+        };
+      }
+      case "resolve_context_thread": {
+        const stream = findStream(action.streamId);
+        const threadId = threadsMock.resolve(
+          stream.id,
+          action.threadId,
+          PERSON,
+          action.resolved,
+          now,
+        );
+        emit(
+          actionId,
+          stream,
+          { type: "context_thread_resolved", threadId, resolved: action.resolved, sessionId: null },
+          now,
+        );
+        return { type: "context_comments_changed", stream: { ...stream }, commentId: threadId };
+      }
+      case "move_stream": {
+        const stream = findStream(action.streamId);
+        const from = stream.repositoryId;
+        if (from === action.repositoryId) return { type: "stream_moved", stream: { ...stream } };
+        if (
+          action.repositoryId !== null &&
+          !repositories.some((view) => view.repository.id === action.repositoryId)
+        ) {
+          fail({ kind: "not_found", message: `Repository ${action.repositoryId} does not exist` });
+        }
+        const pinnedBy = environments.has(stream.id)
+          ? "a worktree"
+          : mockPulls.some((pull) => pull.streamId === stream.id)
+            ? "pull requests"
+            : null;
+        if (pinnedBy !== null) {
+          const repository = repositories.find((view) => view.repository.id === from);
+          const repo = repository ? repositoryLabel(repository.repository) : "its repository";
+          fail({
+            kind: "conflict",
+            message: `This stream has ${pinnedBy} in ${repo}, so it can't move to another repository.`,
+          });
+        }
+        stream.repositoryId = action.repositoryId;
+        stream.updatedAt = now;
+        emit(actionId, stream, { type: "stream_moved", from, to: action.repositoryId }, now);
+        return { type: "stream_moved", stream: { ...stream } };
+      }
+      case "set_stream_workflow": {
+        const stream = findStream(action.streamId);
+        const view = mockStreamWorkflow(stream.id);
+        const starts = action.template === "deliver" ? view.deliverStarts : view.reviewStarts;
+        const allowed = view.instance === null ? starts : view.decisions;
+        if (
+          action.expectedStage !== (view.instance?.stage ?? null) ||
+          !allowed.includes(action.stage) ||
+          (view.instance !== null && action.template !== view.instance.template)
+        ) {
+          fail({ kind: "invalid", message: "This workflow stage is unavailable." });
+        }
+        streamWorkflows.set(stream.id, { template: action.template, stage: action.stage });
+        emit(
+          actionId,
+          stream,
+          {
+            type: "stream_workflow_changed",
+            template: action.template,
+            stage: action.stage,
+            attached: view.instance === null,
+          },
+          now,
+        );
+        return { type: "stream_workflow_set", stream: { ...stream } };
+      }
+      case "set_involvement": {
+        const stream = findStream(action.streamId);
+        if (action.involvement === null) involvementOverrides.delete(stream.id);
+        else involvementOverrides.set(stream.id, action.involvement);
+        stream.updatedAt = now;
+        emit(
+          actionId,
+          stream,
+          { type: "involvement_changed", involvement: action.involvement },
+          now,
+        );
+        return { type: "involvement_set", stream, involvement: action.involvement };
+      }
+      case "discard_stream": {
+        const stream = findStream(action.streamId);
+        const touched =
+          (streamWorkflows.get(stream.id)?.stage ?? "planning") !== "planning" ||
+          stream.intent.trim() !== "" ||
+          stream.note !== null ||
+          links.some((l) => l.streamId === stream.id) ||
+          streams.some((s) => s.parentId === stream.id);
+        if (touched)
+          fail({ kind: "invalid", message: "This stream has work in it. Archive it instead." });
+        streams.splice(streams.indexOf(stream), 1);
+        return { type: "stream_discarded", streamId: stream.id };
+      }
+      case "set_note": {
+        const stream = findStream(action.streamId);
+        const text = action.text.trim();
+        if (text === (stream.note?.text ?? "")) return { type: "note_set", stream: { ...stream } };
+        const previous = stream.note;
+        stream.note = text === "" ? null : { text, writtenAt: now };
+        stream.updatedAt = now;
+        emit(
+          actionId,
+          stream,
+          previous !== null && text === ""
+            ? { type: "note_cleared", text: previous.text }
+            : { type: "note_written", text },
+          now,
+        );
+        return { type: "note_set", stream: { ...stream } };
+      }
+      case "set_work_type": {
+        const stream = findStream(action.streamId);
+        const workType = action.workType.trim();
+        if (/[\r\n]/.test(workType))
+          fail({ kind: "invalid", message: "A type is one line, such as Epic or Issue." });
+        if (Array.from(workType).length > 40)
+          fail({ kind: "invalid", message: "A type is at most 40 characters." });
+        const to = workType === "" ? null : workType;
+        if (to === stream.workType) return { type: "work_type_set", stream: { ...stream } };
+        const from = stream.workType;
+        stream.workType = to;
+        stream.updatedAt = now;
+        emit(actionId, stream, { type: "work_type_changed", from, to }, now);
+        return { type: "work_type_set", stream: { ...stream } };
+      }
+      case "link_source": {
+        const stream = findStream(action.streamId);
+        const source = fetchMockSource(action.source, now);
+        if (
+          links.some((l) => l.streamId === stream.id && sourceKey(l.source) === sourceKey(source))
+        ) {
+          fail({
+            kind: "conflict",
+            message: `This stream already links ${sourceFacts(source).reference}.`,
+          });
+        }
+        const link: StreamLink = {
+          id: crypto.randomUUID(),
+          streamId: stream.id,
+          role: "related",
+          source,
+          createdAt: now,
+        };
+        links.push(link);
+        stream.updatedAt = now;
+        emit(
+          actionId,
+          stream,
+          { type: "source_linked", externalId: sourceKey(source), url: source.snapshot.url },
+          now,
+        );
+        return { type: "source_linked", stream: { ...stream }, link };
+      }
+      case "unlink_source": {
+        const stream = findStream(action.streamId);
+        const index = links.findIndex(
+          (link) => link.id === action.linkId && link.streamId === stream.id,
+        );
+        const link = links[index];
+        if (!link) fail({ kind: "not_found", message: "Link not found." });
+        links.splice(index, 1);
+        stream.updatedAt = now;
+        emit(
+          actionId,
+          stream,
+          {
+            type: "source_unlinked",
+            externalId: sourceKey(link.source),
+            url: link.source.snapshot.url,
+          },
+          now,
+        );
+        return { type: "source_unlinked", stream: { ...stream }, link };
+      }
+      case "refresh_source": {
+        const stream = findStream(action.streamId);
+        const link = links.find((l) => l.id === action.linkId && l.streamId === stream.id);
+        if (link === undefined) fail({ kind: "not_found", message: "Link not found." });
+        link.source = fetchMockSource(
+          link.source.kind === "github_issue"
+            ? { kind: "github_issue", issue: link.source.issue }
+            : { kind: "linear_issue", id: link.source.issue.id },
+          now,
+        );
+        return { type: "source_refreshed", stream: { ...stream }, link };
+      }
+      case "set_parent": {
+        if (action.streamIds.length === 0)
+          fail({ kind: "invalid", message: "Choose streams to move." });
+        let cursor = action.parentId;
+        while (cursor !== null) {
+          if (action.streamIds.includes(cursor))
+            fail({
+              kind: "invalid",
+              message: "A stream can't go inside itself or one of its own sub-streams.",
+            });
+          cursor = findStream(cursor).parentId;
+        }
+        const moved = action.streamIds.map((id) => findStream(id));
+        for (const stream of moved) {
+          if (stream.parentId !== action.parentId) {
+            stream.parentId = action.parentId;
+            stream.updatedAt = now;
+          }
+        }
+        return { type: "parent_set", streams: moved.map((stream) => ({ ...stream })) };
+      }
+      case "request_review": {
+        const stream = findStream(action.streamId);
+        if (action.reviewers.length === 0)
+          fail({ kind: "invalid", message: "Choose someone to review." });
+        const pr = openPull(stream.id);
+        if (pr === undefined)
+          fail({ kind: "invalid", message: "This stream has no open pull request." });
+        if (pr.snapshot.number !== action.number)
+          fail({
+            kind: "invalid",
+            message: "The pull request changed. Refresh before requesting a review.",
+          });
+        pr.snapshot.reviewRequestedFrom.push(...action.reviewers);
+        return {
+          type: "pull_request_recorded",
+          stream: { ...stream },
+          pullRequest: { ...pr },
+          changes: [],
+        };
+      }
+      case "merge_pull_request": {
+        const stream = findStream(action.streamId);
+        const pr = openPull(stream.id);
+        if (pr === undefined)
+          fail({ kind: "invalid", message: "This stream has no pull request." });
+        const checkout = environments.get(stream.id);
+        if (
+          !action.leaveLocalWork &&
+          checkout?.state === "active" &&
+          mockCode(checkout, { type: "uncommitted" }, null).uncommittedFiles > 0
+        )
+          fail({
+            kind: "invalid",
+            message: `#${String(pr.snapshot.number)} doesn't have your uncommitted changes. Update the pull request first, or merge without them.`,
+          });
+        const queue = !canMerge(pr.snapshot) && action.whenReady && canMergeWhenReady(pr.snapshot);
+        if (!canMerge(pr.snapshot) && !queue)
+          fail({
+            kind: "invalid",
+            message: `GitHub says #${pr.snapshot.number} can't be merged right now.`,
+          });
+        if (action.method !== null) mockMergeMethod = action.method;
+        if (queue) pr.snapshot.autoMerge = true;
+        else {
+          pr.snapshot.state = "merged";
+          pr.snapshot.mergedAt = new Date(now).toISOString();
+        }
+        return {
+          type: "pull_request_recorded",
+          stream: { ...stream },
+          pullRequest: { ...pr },
+          changes: [],
+        };
+      }
+      case "resolve_review_threads": {
+        const stream = findStream(action.streamId);
+        const pr = openPull(stream.id);
+        if (pr === undefined)
+          fail({ kind: "invalid", message: "This stream has no open pull request." });
+        const picked = pr.snapshot.reviewThreads.filter(
+          (thread) => thread.id !== null && action.threadIds.includes(thread.id),
+        );
+        if (picked.length !== action.threadIds.length || picked.some((thread) => thread.resolved))
+          fail({ kind: "invalid", message: "That review thread isn't open." });
+        for (const thread of picked) thread.resolved = true;
+        pr.snapshot.unresolvedThreads = Math.max(0, pr.snapshot.unresolvedThreads - picked.length);
+        return {
+          type: "pull_request_recorded",
+          stream: { ...stream },
+          pullRequest: { ...pr },
+          changes: [],
+        };
+      }
+      case "dismiss_review_threads": {
+        const stream = findStream(action.streamId);
+        const pr = openPull(stream.id);
+        if (pr === undefined)
+          fail({ kind: "invalid", message: "This stream has no open pull request." });
+        if (pr.snapshot.unresolvedThreads === 0)
+          fail({ kind: "invalid", message: "This pull request has no open review comments." });
+        for (const thread of pr.snapshot.reviewThreads) thread.resolved = true;
+        pr.snapshot.unresolvedThreads = 0;
+        return {
+          type: "pull_request_recorded",
+          stream: { ...stream },
+          pullRequest: { ...pr },
+          changes: [],
+        };
+      }
+      case "set_comment_state": {
+        const stream = findStream(action.streamId);
+        const link = links.find((l) => l.id === action.linkId && l.streamId === stream.id);
+        if (link === undefined) fail({ kind: "not_found", message: "Link not found." });
+        let state = commentStates.find(
+          (s) => s.linkId === action.linkId && s.commentId === action.commentId,
+        );
+        if (state === undefined) {
+          state = newCommentState(action.linkId, action.commentId);
+          commentStates.push(state);
+        }
+        applyCommentChange(state, action.change, now);
+        return { type: "comment_state_set", stream: { ...stream }, state: { ...state } };
+      }
+      case "ensure_environment": {
+        const stream = findStream(action.streamId);
+        const [environment, created] = ensureMockEnvironment(stream, now);
+        return { type: "environment_ready", stream: { ...stream }, environment, created };
+      }
+      case "pull_latest": {
+        const stream = findStream(action.streamId);
+        return { type: "environment_pulled", stream: { ...stream } };
+      }
+      case "use_local_checkout": {
+        const stream = findStream(action.streamId);
+        if (environments.has(stream.id)) {
+          fail({ kind: "conflict", message: "This stream already has a worktree." });
+        }
+        const environment = attachMockLocalCheckout(stream, now);
+        return { type: "environment_ready", stream: { ...stream }, environment, created: true };
+      }
+      case "remove_worktree": {
+        const repository = repositories.find((view) => view.repository.id === action.repositoryId);
+        if (!repository) fail({ kind: "not_found", message: "Repository not found" });
+        const index = strayWorktrees.findIndex(
+          (entry) => entry.path === action.path && entry.kind === "orphaned",
+        );
+        if (index === -1) fail({ kind: "invalid", message: "No stream-less worktree is there." });
+        strayWorktrees.splice(index, 1);
+        return {
+          type: "worktree_removed",
+          repository: { ...repository.repository },
+          path: action.path,
+        };
+      }
+      case "prune_worktrees": {
+        const repository = repositories.find((view) => view.repository.id === action.repositoryId);
+        if (!repository) fail({ kind: "not_found", message: "Repository not found" });
+        const before = strayWorktrees.length;
+        strayWorktrees = strayWorktrees.filter(
+          (entry) => !(entry.kind === "missing" && entry.repositoryId === action.repositoryId),
+        );
+        return {
+          type: "worktrees_pruned",
+          repository: { ...repository.repository },
+          pruned: before - strayWorktrees.length,
+        };
+      }
+      case "clean_up_worktrees": {
+        const cleanableEnvironments = [...environments.values()].filter(
+          (environment) =>
+            environment.state === "active" &&
+            findStream(environment.streamId).attention === "done" &&
+            (action.force ||
+              !terminals.some(
+                (t) => t.session.streamId === environment.streamId && t.session.endedAt === null,
+              )),
+        );
+        for (const environment of cleanableEnvironments) {
+          if (action.force) {
+            for (const t of terminals) {
+              if (t.session.streamId === environment.streamId && t.session.endedAt === null) {
+                t.session.endedAt = now;
+              }
+            }
+          }
+          environment.state = "retired";
+          environment.retiredAt = now;
+        }
+        const before = strayWorktrees.length;
+        strayWorktrees = strayWorktrees.filter(
+          (entry) =>
+            (entry.blocker !== null && !(action.force && entry.forceCleanable)) ||
+            (entry.kind !== "orphaned" && entry.kind !== "missing"),
+        );
+        return {
+          type: "worktrees_cleaned_up",
+          cleaned: cleanableEnvironments.length + before - strayWorktrees.length,
+        };
+      }
+      case "release_environment":
+      case "retire_environment": {
+        const stream = findStream(action.streamId);
+        const environment = environments.get(stream.id);
+        if (environment?.state !== "active")
+          fail({ kind: "invalid", message: "This stream has no active worktree to retire." });
+        if (action.type === "release_environment") {
+          if (environment.id !== action.environmentId)
+            fail({
+              kind: "invalid",
+              message: "Folder changed. Check out again.",
+            });
+          if (environment.kind !== "local_checkout" && environment.kind !== "existing_worktree")
+            fail({
+              kind: "invalid",
+              message: "This worktree cannot be released without deleting its folder.",
+            });
+        }
+        if (
+          mockSessions.some(
+            ({ session }) =>
+              session.environmentId === environment.id &&
+              ["starting", "working", "waiting_for_input", "waiting_for_approval"].includes(
+                session.state,
+              ),
+          )
+        )
+          fail({
+            kind: "conflict",
+            message: "A session is still working here. Wait for it or interrupt it first.",
+          });
+        if (terminals.some((t) => t.session.streamId === stream.id && t.session.endedAt === null)) {
+          if (action.type === "retire_environment" && action.force) {
+            for (const t of terminals) {
+              if (t.session.streamId === stream.id && t.session.endedAt === null) {
+                t.session.endedAt = now;
+              }
+            }
+          } else {
+            fail({
+              kind: "conflict",
+              message: "Close this stream's terminal before retiring its worktree.",
+            });
+          }
+        }
+        environment.state = "retired";
+        environment.retiredAt = now;
+        return {
+          type: "environment_retired",
+          stream: { ...stream },
+          environment: { ...environment },
+        };
+      }
+      case "recreate_environment": {
+        const stream = findStream(action.streamId);
+        const environment = environments.get(stream.id);
+        if (!environment)
+          fail({ kind: "invalid", message: "This stream has never had a worktree." });
+        environment.state = "active";
+        environment.retiredAt = null;
+        return {
+          type: "environment_ready",
+          stream: { ...stream },
+          environment: { ...environment },
+          created: true,
+        };
+      }
+      case "open_terminal":
+      case "run_repository_command": {
+        const stream = findStream(action.streamId);
+        if (action.type === "run_repository_command") {
+          const repository = repositories.find(
+            (view) => view.repository.id === stream.repositoryId,
+          )?.repository;
+          const command = {
+            launch: repository?.launchCommand,
+            checks: repository?.checksCommand,
+            preview: repository?.previewCommand,
+          }[action.command];
+          if (!command)
+            fail({
+              kind: "invalid",
+              message: "Configure this command in repository settings first.",
+            });
+          if (action.command === "preview" && previewOwnership.has(stream.id))
+            fail({ kind: "conflict", message: "This stream's preview is already running." });
+        }
+        const [environment, environmentCreated] = ensureMockEnvironment(stream, now);
+        const session: TerminalSession = {
+          id: crypto.randomUUID(),
+          streamId: stream.id,
+          environmentId: environment.id,
+          cwd: environment.path,
+          shell: "/bin/zsh",
+          sessionId: null,
+          startedAt: now,
+          endedAt: null,
+          exitCode: null,
+          endReason: null,
+        };
+        const terminal: MockTerminal = { session, output: "", viewer: null };
+        terminals.unshift(terminal);
+        if (action.type === "run_repository_command" && action.command === "preview") {
+          previews.set(stream.id, session.id);
+          previewOwnership.add(stream.id);
+          terminalOutput(
+            terminal,
+            `Browser preview: a fake dev server.\r\n  Local:   ${MOCK_PREVIEW_URL}\r\n`,
+          );
+        } else {
+          terminalOutput(
+            terminal,
+            `Browser preview: this is a fake shell that echoes input.\r\n${environment.path} $ `,
+          );
+        }
+        return {
+          type: "terminal_opened",
+          stream: { ...stream },
+          terminal: session,
+          environmentCreated,
+        };
+      }
+      case "set_up_preview": {
+        const stream = findStream(action.streamId);
+        const repository = repositoryOf(stream.id);
+        if (!repository)
+          fail({ kind: "invalid", message: "Setting up a preview needs a repository." });
+        if (previewSetups.get(repository.id)?.working)
+          fail({
+            kind: "conflict",
+            message: "An agent is already setting up this repository's preview.",
+          });
+        const outcome = execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider: action.provider ?? settings.defaultAgent ?? "codex",
+          streamId: stream.id,
+          prompt: `Set up the Build and Preview tab preview for ${repositoryLabel(repository)}`,
+          files: [],
+          model: null,
+          effort: null,
+        });
+        if (outcome.type !== "session_started") return outcome;
+        previewSetups.set(repository.id, { sessionId: outcome.session.id, working: true });
+        // Plays the agent: it works out a command and saves it.
+        setTimeout(() => {
+          previewSetups.set(repository.id, { sessionId: outcome.session.id, working: false });
+          execute({
+            type: "save_preview_setup",
+            streamId: stream.id,
+            setup: { kind: "command", command: "pnpm install && pnpm dev", teardownCommand: "" },
+          });
+        }, 2500);
+        return outcome;
+      }
+      case "save_preview_setup": {
+        const repository = repositoryOf(action.streamId);
+        if (!repository) fail({ kind: "invalid", message: "This stream has no repository." });
+        if (action.setup.kind === "command") {
+          repository.previewCommand = action.setup.command.trim();
+          repository.previewTeardownCommand = action.setup.teardownCommand.trim();
+          repository.previewUnavailable = "";
+        } else {
+          repository.previewUnavailable = action.setup.reason.trim();
+          repository.previewCommand = "";
+        }
+        return { type: "repository_commands_saved", repository: { ...repository } };
+      }
+      case "stop_preview": {
+        const stream = findStream(action.streamId);
+        const running = runningPreview(stream.id);
+        if (running) execute({ type: "close_terminal", terminalId: running.session.id });
+        if (previewOwnership.delete(stream.id))
+          emit(actionId, stream, { type: "preview_stopped" }, now);
+        return { type: "preview_stopped", stream: { ...stream } };
+      }
+      case "close_terminal": {
+        const terminal = terminals.find((t) => t.session.id === action.terminalId);
+        if (terminal?.session.endedAt !== null)
+          fail({ kind: "invalid", message: "This terminal has already ended." });
+        terminal.session.endedAt = now;
+        terminal.session.endReason = "closed";
+        terminal.viewer?.({ type: "exited", code: null });
+        return {
+          type: "terminal_closed",
+          stream: { ...findStream(terminal.session.streamId) },
+          terminal: terminal.session,
+        };
+      }
+      case "open_setup_terminal": {
+        // The core's commands; the fake shell only echoes them.
+        const command = {
+          codex: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+          claude_code: "curl -fsSL https://claude.ai/install.sh | bash",
+          pi: "curl -fsSL https://pi.dev/install.sh | sh",
+          antigravity: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        }[action.agent];
+        const session: TerminalSession = {
+          id: crypto.randomUUID(),
+          // A setup terminal belongs to no stream.
+          streamId: "",
+          environmentId: "",
+          cwd: "/Users/demo",
+          shell: "/bin/zsh",
+          sessionId: null,
+          startedAt: now,
+          endedAt: null,
+          exitCode: null,
+          endReason: null,
+        };
+        const terminal: MockTerminal = {
+          session,
+          output: "",
+          viewer: null,
+          installs: action.agent,
+        };
+        terminals.unshift(terminal);
+        terminalOutput(
+          terminal,
+          `Browser preview: this is a fake shell that echoes input.\r\n~ $ ${command}`,
+        );
+        return {
+          type: "setup_terminal_opened",
+          terminalId: session.id,
+          agent: action.agent,
+          command,
+        };
+      }
+      case "close_setup_terminal": {
+        const terminal = terminals.find((t) => t.session.id === action.terminalId);
+        if (terminal?.session.endedAt !== null || terminal.session.streamId !== "")
+          fail({ kind: "invalid", message: "This isn't a running setup terminal." });
+        terminal.session.endedAt = now;
+        terminal.session.endReason = "closed";
+        terminal.viewer?.({ type: "exited", code: null });
+        return { type: "setup_terminal_closed", terminalId: terminal.session.id };
+      }
+      case "start_session": {
+        if (action.executionPolicy.kind !== "ordinary")
+          fail({
+            kind: "invalid",
+            message: "Browser preview cannot enforce observation permissions.",
+          });
+        const stream = findStream(action.streamId);
+        if (
+          action.provider === "antigravity" &&
+          stream.repositoryId !== null &&
+          repositories.find(({ repository }) => repository.id === stream.repositoryId)?.repository
+            .agentConfigTrusted !== true
+        )
+          fail({
+            kind: "invalid",
+            message:
+              "Antigravity requires repository config trust. Change it in Settings → Repositories.",
+          });
+        if (action.prompt.trim() === "")
+          fail({ kind: "invalid", message: "Write what you want Codex to do." });
+        const [environment, environmentCreated] = ensureMockEnvironment(stream, now);
+        const m: MockSession = {
+          session: {
+            id: crypto.randomUUID(),
+            streamId: stream.id,
+            environmentId: environment.id,
+            provider: action.provider,
+            providerThreadId: crypto.randomUUID(),
+            title: action.prompt.trim().split("\n")[0]?.slice(0, 200) ?? "Session",
+            brief: `You are working on a MergeTray stream: "${stream.title}".${stream.intent.trim() ? `\n\nIntent:\n${stream.intent.trim()}` : ""}\n\nWorkspace: ${environment.path} ${environment.kind === "standalone" ? "is this stream’s persistent working folder. This stream has no repository." : `is a git worktree on branch ${environment.branch}.`}`,
+            state: "starting",
+            stateDetail: null,
+            currentTurnId: null,
+            reviewedTurnId: null,
+            endedAt: null,
+            executionPolicy: { kind: "ordinary" },
+            task: null,
+            model:
+              action.model === null
+                ? DEFAULT_MODEL[action.provider]
+                : action.provider === "claude_code"
+                  ? claudeModel(action.model)
+                  : action.model,
+            approvalLevel:
+              action.approvalLevel ??
+              settings.approvalLevels.find((entry) => entry.provider === action.provider)?.level ??
+              null,
+            reasoningEffort: action.effort ?? (action.provider === "claude_code" ? null : "medium"),
+            createdAt: now,
+            updatedAt: now,
+          },
+          items: [],
+          turns: [],
+          approvals: [],
+          taskResult: null,
+          viewers: new Map(),
+        };
+        mockSessions.unshift(m);
+        runTurn(
+          m,
+          action.files.length > 0
+            ? `${action.prompt.trim() || "Please inspect the attached files."}\n\nFiles to inspect:\n${action.files.join("\n")}`
+            : action.prompt.trim(),
+        );
+        return {
+          type: "session_started",
+          stream: { ...stream },
+          session: { ...m.session },
+          environmentCreated,
+        };
+      }
+      case "start_agent_task": {
+        if (
+          action.task.kind === "automation_task" ||
+          action.task.kind === "local_review" ||
+          action.task.kind === "address_comments"
+        )
+          fail({
+            kind: "invalid",
+            message: "Stored tasks must launch through a workflow run.",
+          });
+        const number = action.task.number;
+        const pull = mockPulls.find(
+          (p) => p.streamId === action.streamId && p.snapshot.number === number,
+        );
+        if (!pull)
+          fail({
+            kind: "invalid",
+            message: `#${String(action.task.number)} isn't one of this stream's pull requests.`,
+          });
+        const definition = structuredClone(taskDefinition(action.task));
+        if (definition.executionPolicy.kind !== "ordinary")
+          fail({
+            kind: "invalid",
+            message: "Browser preview cannot enforce observation permissions.",
+          });
+        if (definition.resultSchema !== null && action.provider !== "codex")
+          fail({
+            kind: "invalid",
+            message: `Typed task results are supported only by Codex. ${SESSION_PROVIDERS[action.provider].name} structured output is not implemented.`,
+          });
+        const stream = findStream(action.streamId);
+        const context = {
+          pr_number: String(pull.snapshot.number),
+          pr_url: pull.snapshot.url,
+          pr_title: pull.snapshot.title,
+          head_branch: pull.snapshot.headBranch,
+          base_branch: pull.snapshot.baseBranch,
+          stream_title: stream.title,
+          stream_intent: stream.intent,
+        };
+        let prompt = definition.template.replace(
+          /\{\{(.*?)\}\}/g,
+          (_match: string, key: string) => {
+            const parameter = taskCatalog.parameters.find((parameter) => parameter === key);
+            if (!parameter)
+              fail({ kind: "invalid", message: `Unknown template parameter: ${key}.` });
+            return context[parameter];
+          },
+        );
+        const reviews =
+          (action.task.kind === "definition" ? action.task.purpose : action.task.kind) ===
+          "address_review"
+            ? mockSessions
+                .filter(
+                  (m) =>
+                    m.session.streamId === stream.id &&
+                    m.session.state === "idle" &&
+                    m.session.endedAt === null &&
+                    hasUnread(m) &&
+                    reviewOf(m.session) === number,
+                )
+                .flatMap((session) => {
+                  const turn = reviewTurn(session);
+                  return turn === undefined ? [] : [{ session, turnId: turn.turnId }];
+                })
+            : [];
+        for (const { session, turnId } of reviews) {
+          const turns = session.turns
+            .slice(
+              session.turns.findIndex((turn) => turn.turnId === session.session.reviewedTurnId) + 1,
+              session.turns.findIndex((turn) => turn.turnId === turnId) + 1,
+            )
+            .filter((turn) => turn.status === "completed");
+          for (const record of session.items) {
+            if (
+              turns.some((turn) => turn.turnId === record.turnId) &&
+              record.item.type === "agent_message" &&
+              record.item.finalAnswer
+            )
+              prompt += `\n\nLocal review findings from ${session.session.provider} (session ${session.session.id}):\n${record.item.text}`;
+          }
+        }
+        const task: AgentTask = {
+          kind: "definition",
+          number: action.task.number,
+          definitionId: definition.id,
+          purpose: action.task.kind === "definition" ? action.task.purpose : action.task.kind,
+          snapshot: { definition, prompt },
+        };
+        const sessionAction =
+          task.purpose === "merge_base_branch" || task.purpose === "rebase_branch"
+            ? "update_branch"
+            : task.purpose;
+        if (
+          sessionAction === "automation_task" ||
+          sessionAction === "local_review" ||
+          sessionAction === "address_comments"
+        )
+          fail({ kind: "invalid", message: "This task needs its dedicated launch action." });
+        const continued = continueTask(sessionAction, stream.id, action.provider, prompt, task);
+        if (continued) {
+          for (const { session, turnId } of reviews) session.session.reviewedTurnId = turnId;
+          return continued;
+        }
+        // Unlike the core, the preview logs this start as a second action.
+        const outcome = execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider: action.provider,
+          streamId: action.streamId,
+          prompt,
+          files: [],
+          model: null,
+          effort: null,
+        });
+        if (outcome.type === "session_started") {
+          for (const { session, turnId } of reviews) session.session.reviewedTurnId = turnId;
+          const started = findMockSession(outcome.session.id);
+          attachTask(started, task, definition);
+          outcome.session = { ...started.session };
+        }
+        return outcome;
+      }
+      case "start_local_review": {
+        const stream = findStream(action.streamId);
+        if (stream.repositoryId === null)
+          fail({ kind: "invalid", message: "Local review needs a repository." });
+        const definition = taskCatalog.definitions.find(
+          (task) => task.id === "00000000-0000-7000-8000-000000000005",
+        );
+        if (!definition) fail({ kind: "invalid", message: "Local review task is missing." });
+        const prompt = definition.template
+          .replaceAll("{{stream_title}}", stream.title)
+          .replaceAll("{{stream_intent}}", stream.intent);
+        const continued = continueTask("local_review", stream.id, action.provider, prompt, {
+          kind: "local_review",
+          previousReviewId: null,
+          snapshot: { definition, prompt },
+        });
+        if (continued) return continued;
+        const outcome = execute({
+          type: "start_session",
+          executionPolicy: definition.executionPolicy,
+          provider: action.provider,
+          streamId: action.streamId,
+          prompt,
+          files: [],
+          model: null,
+          effort: null,
+        });
+        if (outcome.type === "session_started") {
+          const task: AgentTask = {
+            kind: "local_review",
+            previousReviewId: null,
+            snapshot: { definition: structuredClone(definition), prompt },
+          };
+          const started = findMockSession(outcome.session.id);
+          attachTask(started, task, definition);
+          outcome.session = { ...started.session };
+        }
+        return outcome;
+      }
+      case "start_planning":
+      case "start_stream_work":
+      case "start_issue_work": {
+        const link = links.find(
+          (link) =>
+            link.streamId === action.streamId &&
+            link.role === "origin" &&
+            link.source.kind === "github_issue",
+        );
+        if (action.type === "start_issue_work" && link?.source.kind !== "github_issue")
+          fail({
+            kind: "invalid",
+            message: "This stream needs a linked GitHub issue to start issue work.",
+          });
+        const stream = findStream(action.streamId);
+        let prompt = `Work on ${stream.title}\n\n${stream.repositoryId === null ? "Carry out the stream's intent using this stream's working folder." : "Implement the stream's intent from the context doc, following the repository instructions. Run the relevant checks and leave your changes uncommitted for review."}`;
+        if (action.type === "start_planning") {
+          prompt = `Work on ${stream.title}\n\nPlan this stream. Research the code, then write a concise approach and verification plan in the context doc with edit_context (naming key files, or recommending against the change if it isn't worth doing). Don't edit repository files or start building.`;
+        }
+        if (action.type === "start_issue_work" && link?.source.kind === "github_issue") {
+          const { issue, snapshot } = link.source;
+          const reference = `${issue.repo.owner}/${issue.repo.name}#${String(issue.number)}`;
+          prompt = `Implement ${reference} (${snapshot.url}). Follow the repository instructions, run the relevant checks, and leave your changes uncommitted for review.`;
+        }
+        const continued = continueTask(
+          action.type === "start_issue_work" ? "issue_work" : "stream_work",
+          stream.id,
+          action.provider,
+          prompt,
+          null,
+          action.model ?? null,
+          action.effort ?? null,
+          action.approvalLevel,
+        );
+        const endPlanning = () => {
+          if (action.type !== "start_planning" && isPlanning(stream.id))
+            streamWorkflows.set(stream.id, { template: "deliver", stage: "implement" });
+        };
+        if (continued) {
+          endPlanning();
+          return continued;
+        }
+        if (action.type !== "start_planning") attachedMock.build(stream.id);
+        const started = execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider: action.provider,
+          streamId: action.streamId,
+          prompt,
+          files: [],
+          model: action.model ?? null,
+          ...(action.approvalLevel === undefined ? {} : { approvalLevel: action.approvalLevel }),
+          effort: action.effort ?? null,
+        });
+        endPlanning();
+        return started;
+      }
+      case "respond_to_issue_comment": {
+        const stream = findStream(action.streamId);
+        const link = links.find(
+          (candidate) => candidate.id === action.linkId && candidate.streamId === stream.id,
+        );
+        if (link?.source.kind !== "github_issue")
+          fail({ kind: "invalid", message: "That issue comment isn't linked to this stream." });
+        const comment = link.source.snapshot.comments.find(
+          (candidate) => candidate.id === action.commentId,
+        );
+        if (comment === undefined)
+          fail({ kind: "invalid", message: "That issue comment isn't linked to this stream." });
+        const author = comment.author ?? "ghost";
+        const { issue } = link.source;
+        const linkLine = comment.url === null ? "" : `\n\nComment: ${comment.url}`;
+        const prompt = `Respond to @${author}'s comment on ${issue.repo.owner}/${issue.repo.name}#${String(issue.number)}.\n\n${comment.body.trim()}${linkLine}`;
+        return execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider: action.provider ?? settings.defaultAgent ?? "codex",
+          streamId: stream.id,
+          prompt,
+          files: [],
+          model: null,
+          effort: null,
+          ...(action.approvalLevel === undefined ? {} : { approvalLevel: action.approvalLevel }),
+        });
+      }
+      case "suggest_session_follow_up": {
+        const m = findMockSession(action.sessionId);
+        return {
+          type: "session_suggestion",
+          sessionId: action.sessionId,
+          turnId: action.turnId,
+          text: m.session.state === "idle" ? "Compare the approaches before implementing." : null,
+        };
+      }
+      case "retry_session":
+        return execute({
+          ...action,
+          type: "send_follow_up",
+          text: "Continue where you left off.",
+          files: [],
+        });
+      case "send_follow_up": {
+        const m = findMockSession(action.sessionId);
+        if (isActiveSession(m.session))
+          fail({ kind: "conflict", message: "Codex is still working on this session." });
+        m.session.endedAt = null;
+        if (action.model !== null)
+          m.session.model =
+            m.session.provider === "claude_code" ? claudeModel(action.model) : action.model;
+        if (action.effort !== null) m.session.reasoningEffort = action.effort;
+        if (action.approvalLevel !== undefined) m.session.approvalLevel = action.approvalLevel;
+        runTurn(m, action.text.trim());
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "re_review_pull_request": {
+        const m = findMockSession(action.sessionId);
+        const task = m.session.task;
+        const pr = mockPulls.find((p) => p.streamId === m.session.streamId);
+        if (!pr) fail({ kind: "invalid", message: "This review has no pull request." });
+        if (
+          task?.kind !== "definition" ||
+          task.purpose !== "review_pull_request" ||
+          task.number !== pr.snapshot.number
+        )
+          fail({ kind: "invalid", message: "This session is not a local pull request review." });
+        return execute({
+          type: "send_follow_up",
+          sessionId: action.sessionId,
+          text: `Re-review #${String(pr.snapshot.number)}. Check previous findings and look for new issues.`,
+          files: [],
+          model: null,
+          effort: null,
+        });
+      }
+      case "cancel_refill_resume": {
+        const m = findMockSession(action.sessionId);
+        if (!refillResumes.delete(action.sessionId))
+          return fail({ kind: "invalid", message: "No automatic resume is scheduled." });
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "resume_after_refill":
+        return fail({
+          kind: "invalid",
+          message: "Only the automation runner can take this action.",
+        });
+      case "steer_session": {
+        const m = findMockSession(action.sessionId);
+        if (!isActiveSession(m.session))
+          fail({ kind: "invalid", message: "This session has no active turn to steer." });
+        if (m.session.provider === "antigravity")
+          fail({
+            kind: "invalid",
+            message:
+              "Antigravity doesn't support steering mid-turn. Queue the message for the next turn instead.",
+          });
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "queue_session_message": {
+        const m = findMockSession(action.sessionId);
+        if (!isActiveSession(m.session))
+          fail({
+            kind: "invalid",
+            message: "This session has no active turn; send a follow-up instead.",
+          });
+        const list = queuedMessages.get(action.sessionId) ?? [];
+        list.push({
+          id: `queued-${String(Date.now())}-${String(list.length + 1)}`,
+          text: action.text.trim(),
+          files: [...action.files],
+          createdAt: now,
+        });
+        queuedMessages.set(action.sessionId, list);
+        changed(m);
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "cancel_queued_message": {
+        const m = findMockSession(action.sessionId);
+        const list = queuedMessages.get(action.sessionId) ?? [];
+        const next = list.filter((entry) => entry.id !== action.messageId);
+        if (next.length === list.length)
+          fail({
+            kind: "invalid",
+            message: "That queued message was already sent or removed.",
+          });
+        if (next.length === 0) queuedMessages.delete(action.sessionId);
+        else queuedMessages.set(action.sessionId, next);
+        changed(m);
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "send_queued_message":
+        return fail({
+          kind: "invalid",
+          message: "Only the automation runner can take this action.",
+        });
+      case "interrupt_session": {
+        const m = findMockSession(action.sessionId);
+        const turn = m.turns.find((t) => t.turnId === m.session.currentTurnId);
+        if (turn) {
+          if (m.taskResult?.status === "pending") {
+            m.taskResult.status = "unsuccessful";
+            m.taskResult.error = "The task turn was cancelled.";
+          }
+          turn.status = "interrupted";
+          turn.completedAt = now;
+        }
+        for (const approval of m.approvals)
+          if (approval.status === "pending") approval.status = "expired";
+        m.session.state = "interrupted";
+        m.session.currentTurnId = null;
+        changed(m);
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "resolve_approval": {
+        const m = mockSessions.find((candidate) =>
+          candidate.approvals.some((a) => a.id === action.approvalId),
+        );
+        const approval = m?.approvals.find((a) => a.id === action.approvalId);
+        if (!m || approval?.status !== "pending")
+          fail({ kind: "invalid", message: "This request was already answered or has expired." });
+        const accepted = action.decision !== "decline";
+        approval.status = accepted ? "accepted" : "declined";
+        approval.decision = action.decision;
+        approval.resolvedAt = now;
+        m.session.state = "working";
+        changed(m);
+        addItem(m, approval.turnId, {
+          type: "command",
+          command: approval.request.command ?? "",
+          cwd: approval.request.cwd ?? "",
+          status: accepted ? "completed" : "declined",
+          exitCode: accepted ? 0 : null,
+          output: accepted ? "Everything up-to-date" : "",
+          outputTruncated: false,
+        });
+        finishTurn(m, approval.turnId, accepted ? "Done." : "Command declined.");
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "answer_session_question": {
+        const m = mockSessions.find((candidate) =>
+          candidate.approvals.some((a) => a.id === action.approvalId),
+        );
+        const question = m?.approvals.find((a) => a.id === action.approvalId);
+        if (!m || question?.status !== "pending" || question.kind !== "question")
+          fail({ kind: "invalid", message: "This question was already answered or has expired." });
+        question.status = "accepted";
+        question.resolvedAt = now;
+        m.session.state = "working";
+        changed(m);
+        finishTurn(m, question.turnId, Object.values(action.answers).flat().join(", "));
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "set_sources_read": {
+        const stream = findStream(action.streamId);
+        for (const source of action.sources) {
+          if (action.read) readMarks.add(JSON.stringify(source));
+          else readMarks.delete(JSON.stringify(source));
+        }
+        for (const m of mockSessions.filter((m) => m.session.streamId === stream.id)) changed(m);
+        return { type: "sources_read_changed", stream: { ...stream } };
+      }
+      case "mark_session_reviewed": {
+        const m = findMockSession(action.sessionId);
+        m.session.reviewedTurnId = reviewTurn(m)?.turnId ?? null;
+        for (const source of readingSources(m.session.streamId)) {
+          if (source.type === "session_output" && source.sessionId === m.session.id)
+            readMarks.add(JSON.stringify(source));
+        }
+        changed(m);
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "end_session": {
+        const m = findMockSession(action.sessionId);
+        if (isActiveSession(m.session))
+          fail({ kind: "invalid", message: "Codex is still working. Interrupt it first." });
+        m.session.endedAt = now;
+        changed(m);
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "create_pull_request":
+        if (action.title.trim() === "")
+          fail({ kind: "invalid", message: "Give the pull request a title." });
+        {
+          // Like the core: push the branch, open the pull request, attach it.
+          const stream = findStream(action.streamId);
+          const branch = environments.get(stream.id)?.branch;
+          const template = mockPulls[0];
+          if (branch === undefined || template === undefined)
+            return fail({ kind: "invalid", message: "This stream has no worktree branch." });
+          if (openPull(stream.id) !== undefined)
+            return fail({ kind: "invalid", message: "This stream already has a pull request." });
+          const number = Math.max(...mockPulls.map((p) => p.snapshot.number)) + 1;
+          const created: PullRequest = {
+            id: crypto.randomUUID(),
+            streamId: stream.id,
+            repo: template.repo,
+            fetchedAt: now,
+            createdAt: now,
+            snapshot: {
+              ...template.snapshot,
+              number,
+              title: action.title.trim(),
+              body: action.body,
+              url: `https://github.com/acme/widgets/pull/${String(number)}`,
+              state: "open",
+              isDraft: action.draft,
+              inMergeQueue: false,
+              mergeQueueEnabled: false,
+              headBranch: branch,
+              // Yours and not reviewed yet, whatever the template PR was.
+              author: "you",
+              viewerIsAuthor: true,
+              reviewRequestedFromViewer: false,
+              viewerReview: null,
+              viewerReviewedCommit: null,
+              reviewDecision: "review_required",
+              approvedBy: [],
+              changesRequestedBy: [],
+              changesRequestedOn: [],
+              changesRequestedAt: [],
+              reviewRequestedFrom: [],
+              reviewRequestedFromBots: [],
+              commentedBy: [],
+              reviewThreads: [],
+              unresolvedThreads: 0,
+              timeline: [],
+            },
+          };
+          mockPulls.push(created);
+          return {
+            type: "pull_request_recorded",
+            stream: { ...stream },
+            pullRequest: created,
+            changes: [],
+          };
+        }
+      case "attach_pull_request":
+      case "link_pull_request":
+      case "track_pull_request":
+        fail({ kind: "source", message: "Browser preview can't reach GitHub." });
+      // falls through: fail() never returns
+      case "refresh_pull_request": {
+        const pr = mockPulls.find((p) => p.id === action.pullRequestId);
+        if (!pr) fail({ kind: "not_found", message: "Pull request not found" });
+        pr.fetchedAt = now;
+        return {
+          type: "pull_request_recorded",
+          stream: { ...findStream(pr.streamId) },
+          pullRequest: { ...pr },
+          changes: [],
+        };
+      }
+      case "admit_workflow_run":
+      case "expire_workflow":
+      case "expire_workflow_run":
+      case "advance_workflow_run":
+      case "advance_stream_run":
+        return fail({
+          kind: "invalid",
+          message: "Only the automation runner can take this action.",
+        });
+      case "attach_workflow": {
+        const stream = findStream(action.streamId);
+        return {
+          type: "stream_run_updated",
+          run: attachedMock.attach(stream.id, action.workflowId),
+        };
+      }
+      case "continue_stream_run": {
+        const run = attachedMock.continue(action.runId, action.visit, action.choice);
+        const stage =
+          run.cursor == null ? undefined : run.definition.attached?.nodes[run.cursor]?.stage;
+        if (
+          action.choice.kind === "move" &&
+          streamWorkflows.get(run.streamId)?.stage === "findings" &&
+          (stage === "build" || stage === "local_review")
+        ) {
+          streamWorkflows.set(run.streamId, { template: "deliver", stage: "implement" });
+        } else if (action.choice.kind === "move" && run.cursor === "planning") {
+          streamWorkflows.set(run.streamId, { template: "deliver", stage: "planning" });
+        } else if (
+          (action.choice.kind === "move" || run.steps[0]?.port !== null) &&
+          isPlanning(run.streamId) &&
+          run.cursor !== "planning"
+        ) {
+          streamWorkflows.set(run.streamId, { template: "deliver", stage: "implement" });
+        }
+        return { type: "stream_run_updated", run };
+      }
+      case "stop_stream_run":
+        return { type: "stream_run_updated", run: attachedMock.stop(action.runId) };
+      case "set_repository_workflow": {
+        const repository = repositories.find(
+          (view) => view.repository.id === action.repositoryId,
+        )?.repository;
+        if (!repository) fail({ kind: "not_found", message: "Repository not found." });
+        attachedMock.setDefault(action.repositoryId, action.workflowId, action.kind);
+        return { type: "repository_workflow_set", repository: { ...repository } };
+      }
+      case "approve_workflow":
+        return {
+          type: "workflow_saved",
+          workflow: attachedMock.approve(action.workflowId, action.revision),
+        };
+      case "copy_workflow":
+        return { type: "workflow_saved", workflow: attachedMock.copy(action.workflowId) };
+      case "create_attached_workflow":
+        return { type: "workflow_saved", workflow: attachedMock.create() };
+      case "save_shared_node":
+        return {
+          type: "shared_node_saved",
+          node: workflowsMock.saveSharedNode(
+            action.nodeId,
+            action.expectedRevision,
+            action.settings,
+            now,
+          ),
+          updatedWorkflows: [],
+        };
+      case "create_trigger":
+      case "edit_trigger":
+      case "delete_trigger":
+      case "save_trigger_source":
+      case "enable_trigger_source":
+      case "pause_trigger_source":
+      case "delete_trigger_source":
+        return triggersMock.handle(action, now);
+      case "start_workflow_in_stream": {
+        const workflow = workflowsMock.get(action.workflowId).workflow;
+        const addressing = workflow.definition.nodes.some(
+          (node) =>
+            node.body.kind === "trigger" &&
+            node.body.source.kind === "person_started" &&
+            node.body.source.rule === "local_comments_open",
+        );
+        if (addressing) {
+          const comments = mockComments(action.streamId).filter(
+            (comment) => comment.status === "open",
+          );
+          const ids = action.commentIds ?? comments.map((comment) => comment.id);
+          if (
+            comments.length === 0 ||
+            ids.some((id) => !comments.some((comment) => comment.id === id))
+          )
+            return fail({
+              kind: "invalid",
+              message: "The selected comments are no longer open in this stream.",
+            });
+          const outcome = workflowsMock.handle({ ...action, commentIds: ids }, now);
+          previewAddress(action.streamId, action.provider, ids);
+          return outcome;
+        }
+        const reviewing = workflow.definition.nodes.some(
+          (node) =>
+            node.body.kind === "trigger" &&
+            node.body.source.kind === "person_started" &&
+            (node.body.source.rule === "local_review_available" ||
+              node.body.source.rule === "local_re_review_available"),
+        );
+        if (reviewing) {
+          const outcome = workflowsMock.handle(action, now);
+          previewLocalReview(action.streamId, action.provider);
+          return outcome;
+        }
+        return workflowsMock.handle(action, now);
+      }
+      case "edit_workflow":
+        if (attachedMock.has(action.definition.id))
+          return {
+            type: "workflow_saved",
+            workflow: attachedMock.edit(action.definition, action.expectedRevision),
+          };
+        return workflowsMock.handle(action, now);
+      case "archive_workflow":
+        if (attachedMock.has(action.workflowId))
+          return {
+            type: "workflow_saved",
+            workflow: attachedMock.archive(
+              action.workflowId,
+              repositories.map((view) => view.repository.id),
+              handoffFrom,
+            ),
+          };
+        return workflowsMock.handle(action, now);
+      case "create_workflow":
+      case "enable_workflow":
+      case "pause_workflow":
+      case "delete_workflow_memory":
+      case "run_workflow_now":
+      case "retry_workflow_run":
+      case "cancel_workflow_run":
+      case "answer_workflow_review":
+      case "review_workflow_run":
+        return workflowsMock.handle(action, now);
+      case "receive_external_event":
+        return fail({
+          kind: "invalid",
+          message: "Only a trigger's source can record an external event.",
+        });
+      case "delete_task_definition":
+      case "comment_on_pull_request":
+      case "post_agent_review":
+      case "address_pull_request_comments":
+        return fail({ kind: "invalid", message: "This action requires the native core." });
+      case "edit_pull_request":
+      case "mark_pull_request_ready":
+      case "close_pull_request":
+      case "reopen_pull_request": {
+        const stream = findStream(action.streamId);
+        const pr =
+          action.type === "close_pull_request" || action.type === "mark_pull_request_ready"
+            ? openPull(stream.id)
+            : streamPull(stream.id);
+        if (pr === undefined)
+          return fail({ kind: "invalid", message: "This stream has no pull request." });
+        const snapshot = pr.snapshot;
+        const number = String(snapshot.number);
+        if (action.type === "edit_pull_request") {
+          if (action.title.trim() === "")
+            fail({ kind: "invalid", message: "Give the pull request a title." });
+          if (snapshot.title !== action.fromTitle || snapshot.body !== action.fromBody)
+            fail({
+              kind: "invalid",
+              message:
+                "The description changed on GitHub since you started editing, so your edit wasn't saved. Refresh to see GitHub's version, then edit again.",
+            });
+          snapshot.title = action.title.trim();
+          snapshot.body = action.body;
+        } else if (action.type === "mark_pull_request_ready") {
+          if (!snapshot.isDraft) fail({ kind: "invalid", message: `#${number} isn't a draft.` });
+          snapshot.isDraft = false;
+        } else if (action.type === "close_pull_request") {
+          snapshot.state = "closed";
+          snapshot.closedAt = new Date(now).toISOString();
+        } else {
+          if (snapshot.state !== "closed")
+            fail({ kind: "invalid", message: `#${number} isn't closed.` });
+          snapshot.state = "open";
+          snapshot.closedAt = null;
+        }
+        snapshot.updatedAt = new Date(now).toISOString();
+        pr.fetchedAt = now;
+        return {
+          type: "pull_request_recorded",
+          stream: { ...stream },
+          pullRequest: { ...pr, snapshot: { ...snapshot } },
+          changes: [],
+        };
+      }
+      case "update_pull_request": {
+        // The preview commits what's here; pushing is the native app's.
+        const stream = findStream(action.streamId);
+        const pr = openPull(stream.id);
+        const checkout = environments.get(stream.id);
+        if (pr === undefined || checkout === undefined)
+          return fail({ kind: "invalid", message: "This stream has no open pull request." });
+        const files = mockCode(checkout, { type: "uncommitted" }, null).files;
+        let head = unpublishedHeads.get(stream.id);
+        if (files.length > 0) {
+          if (action.title.trim() === "")
+            return fail({ kind: "invalid", message: "Give the commit a message." });
+          head =
+            changeMockCode(checkout, {
+              type: "commit_changes",
+              streamId: stream.id,
+              paths: files.map((file) => file.path),
+              title: action.title,
+              body: action.body,
+              staged: false,
+            }) ?? undefined;
+        }
+        if (!head)
+          return fail({
+            kind: "invalid",
+            message: `Nothing to push: #${String(pr.snapshot.number)} already has your latest commit.`,
+          });
+        pr.snapshot.headSha = head;
+        unpublishedHeads.delete(stream.id);
+        return {
+          type: "pull_request_recorded",
+          stream: { ...stream },
+          pullRequest: { ...pr },
+          changes: [],
+        };
+      }
+      case "push_pull_request":
+        return fail({
+          kind: "source",
+          message: "Browser preview can't push a branch.",
+          detail: "Pushing requires the native app.",
+        });
+      case "save_workflow_memory":
+        return fail({ kind: "invalid", message: "Only a workflow session can save memory." });
+      case "set_attention": {
+        const stream = findStream(action.streamId);
+        const from = stream.attention;
+        const shown = summarize(stream).effectiveAttention;
+        const change = action.change;
+        const until = change.state === "snoozed" ? change.until : null;
+        if (until !== null && until <= now)
+          fail({ kind: "invalid", message: "A snooze must end in the future." });
+        const attention = change.state === "cancelled" ? "done" : change.state;
+        const closing = attention === "done" && from !== "done";
+        // Like the core: required sub-streams keep a stream open.
+        const openWork = closing
+          ? streams.filter(
+              (s) =>
+                s.parentId === stream.id && s.parentRelation === "work" && s.attention !== "done",
+            ).length
+          : 0;
+        if (openWork > 0)
+          fail({
+            kind: "invalid",
+            message:
+              openWork === 1
+                ? "1 sub-stream is still open. Finish or cancel it first."
+                : `${String(openWork)} sub-streams are still open. Finish or cancel them first.`,
+          });
+        if (attention === "done" && previewOwnership.has(stream.id)) {
+          execute({ type: "stop_preview", streamId: stream.id, teardownCommand: null });
+        }
+        stream.attention = attention;
+        if (attention !== "done") stream.closure = null;
+        else if (from !== "done" || change.state === "cancelled")
+          stream.closure = {
+            reason: change.state === "cancelled" ? "cancelled" : "resolved",
+            closedAt: now,
+            closedBy: "human",
+          };
+        const scope =
+          change.state === "snoozed"
+            ? (change.scope ??
+              (mockPulls.some((pull) => pull.streamId === stream.id) ? "stream" : "branch"))
+            : null;
+        stream.snoozedUntil = until;
+        stream.snoozedAt = attention === "snoozed" ? now : null;
+        stream.snoozeScope = scope;
+        if (attention === "active") stream.wokenAt = now;
+        stream.updatedAt = now;
+        // Like the core: marking done retires a worktree that loses nothing.
+        const environment = environments.get(stream.id);
+        if (
+          attention === "done" &&
+          environment?.state === "active" &&
+          !terminals.some((t) => t.session.streamId === stream.id && t.session.endedAt === null)
+        ) {
+          environment.state = "retired";
+          environment.retiredAt = now;
+        }
+        emit(
+          actionId,
+          stream,
+          {
+            type: "attention_changed",
+            from: from === "active" ? shown : from,
+            to: attention,
+            snoozedUntil: until,
+            scope,
+          },
+          now,
+        );
+        return { type: "attention_set", stream: { ...stream } };
+      }
+    }
+  });
+}
+
+function seed() {
+  if (new URLSearchParams(window.location.search).has("empty")) return;
+  const repository = execute({ type: "register_repository", path: "/Users/demo/code/widgets" });
+  if (repository.type !== "repository_registered") return;
+  repository.repository.repo = { owner: "acme", name: "widgets" };
+  const repositoryId = repository.repository.id;
+  const create = (
+    title: string,
+    intent: string,
+    parentId: string | null,
+    withRepository = true,
+  ) => {
+    const outcome = execute({
+      type: "create_stream",
+      title,
+      intent,
+      repositoryId: withRepository ? repositoryId : null,
+      parentId,
+      source: null,
+      localCheckout: false,
+    });
+    return outcome.type === "stream_created" ? outcome.stream.id : "";
+  };
+  const checkout = create(
+    "A smoother checkout",
+    "Make it easier for new students to choose a package and finish booking.",
+    null,
+  );
+  const compare = create(
+    "Compare lesson packages",
+    "Show packages side by side with total price.",
+    checkout,
+  );
+  const keyboard = create(
+    "Keyboard navigation",
+    "Make the comparison usable without a mouse.",
+    compare,
+  );
+  const recovery = create("Recover interrupted payments", "", checkout);
+  execute({ type: "set_attention", streamId: recovery, change: { state: "done" } });
+  create("Company story", "Figure out how to tell the company story on the site.", null, false);
+  seedTheirPullRequest(repositoryId, 87, "Add gift cards", "ana", true);
+  seedTheirPullRequest(repositoryId, 91, "Upgrade the date picker", "bo", false);
+  const giftCards = mockPulls.find((pr) => pr.snapshot.number === 87);
+  if (giftCards) {
+    const holder = create("Gift cards working folder", "Try the gift cards branch locally.", null);
+    const environment = attachMockLocalCheckout(findStream(holder), Date.now());
+    environment.branch = giftCards.snapshot.headBranch;
+  }
+  // A stack with a quiet base and a follow-up that needs review.
+  const base = mockPulls.find((pr) => pr.snapshot.number === 91);
+  if (base) seedTheirPullRequest(repositoryId, 92, "Style the new date picker", "bo", true, base);
+  seedActivity(checkout, compare, keyboard, recovery, create);
+  seedTriggers(repositoryId);
+  workflowsMock.seed(repositoryId, Date.now());
+  // Seed shared nodes corresponding to shipped PR & review tasks (one-step workflows are retired).
+  for (const [taskId, name, purpose] of [
+    ["00000000-0000-7000-8000-000000000002", "Resolve merge conflicts", "resolve_merge_conflicts"],
+    ["00000000-0000-7000-8000-000000000003", "Address review", "address_review"],
+    ["00000000-0000-7000-8000-000000000004", "Fix failing checks", "fix_failing_checks"],
+    ["00000000-0000-7000-8000-000000000001", "Review pull request", "review_pull_request"],
+    ["00000000-0000-7000-8000-000000000005", "Agent review", "local_review"],
+    ["00000000-0000-7000-8000-000000000006", "Merge base branch", "merge_base_branch"],
+    ["00000000-0000-7000-8000-000000000007", "Rebase branch", "rebase_branch"],
+  ] as const) {
+    const task = taskCatalog.definitions.find((t) => t.id === taskId);
+    if (task) {
+      workflowsMock.saveSharedNode(
+        null,
+        null,
+        {
+          name,
+          purpose,
+          provider: null,
+          model: null,
+          effort: null,
+          instructions: task.template,
+          prompt: {
+            plainText: task.plainText,
+            parameters: task.parameters,
+            resultSchema: task.resultSchema,
+          },
+          taskDefinitionId: null,
+          executionPolicy: task.executionPolicy,
+          resultSchema: null,
+          outputs: [],
+        },
+        Date.now(),
+      );
+    }
+  }
+  const workflowResult = create(
+    "Dependency audit result",
+    "Review the dependency audit's findings.",
+    null,
+  );
+  workflowsMock.seedResult(workflowResult, Date.now() - HOUR);
+  const later = create("Offline trail notes", "", null);
+  execute({
+    type: "set_attention",
+    streamId: later,
+    change: { state: "snoozed", until: Date.now() + 3 * DAY, scope: null },
+  });
+  execute({
+    type: "set_note",
+    streamId: later,
+    text: "Snoozed until the trail maps are licensed. Ask Dana on Monday.",
+  });
+}
+
+/**
+ * Three triggers: Grafana alerts over HTTP, with a few deliveries; issues
+ * labeled agent on GitHub, polling; and production deploys on GitHub,
+ * failing.
+ */
+function seedTriggers(repositoryId: string) {
+  const create = (definition: TriggerDefinition, source: TriggerSourceInput) => {
+    const outcome = execute({ type: "create_trigger", definition, source });
+    if (outcome.type !== "trigger_saved")
+      fail({ kind: "invalid", message: "Creating a trigger didn't save one." });
+    return outcome.trigger.id;
+  };
+  const github = (watch: GithubWatch): TriggerSourceInput => ({
+    definition: { kind: "github", repositoryId, watch },
+    secret: null,
+    includeExisting: false,
+  });
+  const grafana = create(
+    {
+      name: "Grafana alerts",
+      matchRule: { path: "status", equals: "firing" },
+      bindings: [{ path: "alerts[0].labels.alertname", variable: "alert_name" }],
+    },
+    {
+      // Grafana sends no delivery ID, and groupKey repeats each time an
+      // alert fires again; each firing's body differs (startsAt), so hash it.
+      definition: { kind: "http", auth: { kind: "bearer" }, deliveryId: { kind: "body_hash" } },
+      secret: "a-preview-secret-of-some-length",
+      includeExisting: false,
+    },
+  );
+  seedGrafanaDeliveries(grafana);
+  create(
+    { name: "Agent issues", matchRule: null, bindings: [] },
+    github({ kind: "issue_labeled", label: "agent" }),
+  );
+  const polling = triggersMock.list().at(-1)?.sources[0]?.source.id;
+  if (polling !== undefined) triggersMock.simulatePoll(polling, Date.now() - 40_000, 1, null);
+  create(
+    { name: "Production deploys", matchRule: null, bindings: [] },
+    github({ kind: "deployment_status", environment: "production" }),
+  );
+  const failing = triggersMock.list().at(-1)?.sources[0]?.source.id;
+  if (failing !== undefined)
+    triggersMock.simulatePoll(
+      failing,
+      Date.now() - 90_000,
+      0,
+      "GitHub request failed. `gh api --method GET -H Accept: application/vnd.github+json repos/demo/widgets/deployments?environment=production&per_page=10` failed: HTTP 502: Bad Gateway",
+    );
+}
+
+function seedGrafanaDeliveries(triggerId: string) {
+  const now = Date.now();
+  const sourceId = triggersMock.list().find((summary) => summary.trigger.id === triggerId)
+    ?.sources[0]?.source.id;
+  if (sourceId === undefined) return;
+  const payload = (status: string, at: number) => ({
+    receiver: "mergetray",
+    status,
+    groupKey: '{}:{alertname="Latency"}',
+    alerts: [
+      {
+        status,
+        labels: { alertname: "Latency", service: "api" },
+        startsAt: new Date(at).toISOString(),
+      },
+    ],
+  });
+  const delivery = (
+    at: number,
+    status: TriggerDelivery["status"],
+    identity: string | null,
+    detail: string | null = null,
+  ): TriggerDelivery => ({
+    actionId: crypto.randomUUID(),
+    receivedAt: at,
+    status,
+    detail,
+    externalId: identity,
+    sourceId,
+    event:
+      identity === null || status === "duplicate"
+        ? null
+        : {
+            id: crypto.randomUUID(),
+            streamId: null,
+            repositoryId: null,
+            actionId: null,
+            occurredAt: at,
+            payload: {
+              type: "external_event_received",
+              triggerId,
+              sourceId,
+              externalId: identity,
+              matched: status === "accepted",
+              bindings: { alert_name: "Latency" },
+              payload: payload(status === "accepted" ? "firing" : "resolved", at),
+            },
+          },
+  });
+  triggersMock.seedDeliveries(triggerId, [
+    delivery(now - 20 * 60 * 1000, "rejected", null, "The token doesn't match."),
+    delivery(now - 50 * 60 * 1000, "unmatched", "sha256:7c1e09d4a2f3b1e8"),
+    delivery(now - 2 * 60 * 60 * 1000, "duplicate", "sha256:3b9f0a6c12d4e5f7"),
+    delivery(now - 2 * 60 * 60 * 1000 - 5000, "accepted", "sha256:3b9f0a6c12d4e5f7"),
+  ]);
+}
+
+/** Sessions and pull requests in flight, so "Happening now" has something to show. */
+function seedActivity(
+  checkout: string,
+  compare: string,
+  keyboard: string,
+  recovery: string,
+  create: (title: string, intent: string, parentId: string | null) => string,
+) {
+  const search = create("Search by instructor", "Let students find lessons by teacher.", null);
+  const receipts = create("Email receipts", "Send a receipt after every booking.", null);
+  execute({
+    type: "set_note",
+    streamId: receipts,
+    text: "Wait for the new logo before styling the template.",
+  });
+  execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    provider: "codex",
+    streamId: compare,
+    prompt: "hang Build the side-by-side table",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    streamId: search,
+    provider: "claude_code",
+    prompt: "hang Add an instructor filter",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  const searchStream = findStream(search);
+  execute({
+    type: "edit_context",
+    streamId: search,
+    baseRevision: contextMock.state(search).revision,
+    markdown:
+      "## Problem\n\nStudents can only browse lessons by date. Most of them already know which instructor they want.\n\n## Approach\n\nAdd an instructor filter to the lessons list.",
+    reason: "",
+  });
+  const planner = mockSessions.find((m) => m.session.streamId === search);
+  if (planner) {
+    contextMock.agentEdit(
+      searchStream,
+      planner.session.id,
+      "Approach",
+      "Filter by instructor on the server, so paging stays right.\n\n1. Add an `instructor` query parameter to `GET /lessons`.\n2. Show a searchable instructor picker above the list.\n3. Keep the choice in the URL so a link reopens the same view.",
+      "The list pages on the server; filtering in the browser would miss lessons on later pages.",
+      Date.now(),
+    );
+    contextMock.agentEdit(
+      searchStream,
+      planner.session.id,
+      "Acceptance",
+      "- [ ] Picking an instructor shows only their lessons, across every page\n- [ ] The filter survives a reload\n- [ ] Clearing it shows every lesson again",
+      "Wrote down what done looks like from the issue thread.",
+      Date.now(),
+    );
+    // A conversation under the doc: an agent's update, a person's inline question, and replies.
+    const agent = { actor: "agent", sessionId: planner.session.id } as const;
+    const revision = contextMock.state(search).revision;
+    const minutes = (n: number) => Date.now() - n * 60_000;
+    const update = threadsMock.add(
+      searchStream,
+      revision,
+      agent,
+      null,
+      "Approach",
+      null,
+      "Planned the filter on the server side. `GET /lessons` already pages there, so filtering in the browser would drop lessons on later pages.\n\n- [x] Read how `GET /lessons` pages\n- [ ] Add the `instructor` parameter\n- [ ] Test paging with a filter",
+      minutes(42),
+    );
+    threadsMock.react(search, update.id, PERSON, "👍", true);
+    const question = threadsMock.add(
+      searchStream,
+      revision,
+      PERSON,
+      null,
+      "Approach",
+      "searchable instructor picker",
+      "Do we have enough instructors to need search? A plain select might do.",
+      minutes(30),
+    );
+    const answer = threadsMock.add(
+      searchStream,
+      revision,
+      agent,
+      question.id,
+      null,
+      null,
+      "There are 140 instructors in the seed data, so a plain select would be a long scroll. I'd keep search.",
+      minutes(28),
+    );
+    const followUp = threadsMock.add(
+      searchStream,
+      revision,
+      PERSON,
+      answer.id,
+      null,
+      null,
+      "Fair. Should it search by last name too?",
+      minutes(20),
+    );
+    threadsMock.add(
+      searchStream,
+      revision,
+      agent,
+      followUp.id,
+      null,
+      null,
+      "Yes: it matches any part of the name, so last names work.",
+      minutes(18),
+    );
+    threadsMock.add(
+      searchStream,
+      revision,
+      PERSON,
+      question.id,
+      null,
+      null,
+      "Also, keep the picker keyboard friendly.",
+      minutes(15),
+    );
+    threadsMock.react(search, question.id, agent, "👀", true);
+    const done = threadsMock.add(
+      searchStream,
+      revision,
+      PERSON,
+      null,
+      null,
+      null,
+      "Link the issue in the PR description when you open it.",
+      minutes(55),
+    );
+    threadsMock.add(searchStream, revision, agent, done.id, null, null, "Will do.", minutes(54));
+    threadsMock.resolve(search, done.id, agent, true, minutes(54));
+  }
+  execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    provider: "codex",
+    streamId: keyboard,
+    prompt: "run git push origin HEAD",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    provider: "codex",
+    streamId: receipts,
+    prompt: "Draft the receipt template",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  const pull = (streamId: string, number: number, snapshot: Partial<PullRequestSnapshot>) => {
+    const environment = environments.get(streamId);
+    const now = Date.now();
+    mockPulls.push({
+      id: crypto.randomUUID(),
+      streamId,
+      repo: { owner: "acme", name: "widgets" },
+      fetchedAt: now,
+      createdAt: now,
+      snapshot: {
+        number,
+        title: findStream(streamId).title,
+        body: "## Summary\nWhat this pull request changes and why.\n\n## Testing\n- Ran the unit tests",
+        url: `https://github.com/acme/widgets/pull/${String(number)}`,
+        state: "open",
+        isDraft: false,
+        headBranch: environment?.branch ?? `mergetray/demo-${String(number)}`,
+        headSha: crypto.randomUUID().replaceAll("-", ""),
+        baseBranch: "main",
+        author: "demo",
+        viewerIsAuthor: true,
+        viewerMentioned: false,
+        reviewRequestedFromViewer: false,
+        viewerReview: null,
+        viewerReviewedCommit: null,
+        reviewDecision: "review_required",
+        approvedBy: [],
+        changesRequestedBy: [],
+        changesRequestedOn: [],
+        changesRequestedAt: [],
+        reviewRequestedFrom: [],
+        reviewRequestedFromBots: [],
+        botReviewers: [],
+        commentedBy: [],
+        unresolvedThreads: 0,
+        reviewThreads: [],
+        checks: { state: "none", passed: 0, failed: 0, pending: 0, failing: [], runs: [] },
+        mergeable: "mergeable",
+        mergeState: "blocked",
+        autoMerge: false,
+        inMergeQueue: false,
+        mergeQueueEnabled: false,
+        additions: 120,
+        deletions: 14,
+        changedFiles: 6,
+        files: [],
+        filteredAdditions: null,
+        filteredDeletions: null,
+        updatedAt: new Date(now).toISOString(),
+        mergedAt: null,
+        closedAt: null,
+        timeline: [],
+        deployments: [],
+        ...snapshot,
+      },
+    });
+  };
+  const failedReview = create(
+    "Recover a failed agent review",
+    "Get a review of the checkout changes.",
+    null,
+  );
+  pull(failedReview, 98, {});
+  execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    streamId: failedReview,
+    provider: "claude_code",
+    prompt: "Review #98",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  const failedSession = mockSessions.find((m) => m.session.streamId === failedReview);
+  if (failedSession) {
+    failedSession.session.task = { kind: "review_pull_request", number: 98 };
+    failedSession.session.state = "failed";
+    failedSession.session.stateDetail = "Claude Code login expired.";
+    failedSession.session.currentTurnId = null;
+    const turn = failedSession.turns.at(-1);
+    if (turn) {
+      turn.status = "failed";
+      turn.error = "Claude Code login expired.";
+      turn.completedAt = Date.now();
+    }
+  }
+  const refill = create("Resume after credit reset", "Continue when credits refill.", null);
+  execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    streamId: refill,
+    provider: "codex",
+    prompt: "Continue the implementation",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  const quotaSession = mockSessions.find((m) => m.session.streamId === refill);
+  if (quotaSession) {
+    quotaSession.session.state = "failed";
+    quotaSession.session.stateDetail = "You've hit your 5-hour limit.";
+    refillResumes.set(quotaSession.session.id, Date.now() + 3_600_000);
+    const turn = quotaSession.turns.at(-1);
+    if (turn) {
+      turn.status = "failed";
+      turn.error = quotaSession.session.stateDetail;
+      turn.completedAt = Date.now();
+    }
+  }
+  const review = create("Polish checkout wording", "Clarify the booking confirmation.", null);
+  // The agent's two comments are fixed here; their threads wait on the re-review.
+  const fixedHere = [
+    { path: "src/checkout/Confirm.tsx", line: 12, body: "Say which booking was confirmed." },
+    { path: "src/checkout/Confirm.tsx", line: 30, body: "Drop the exclamation mark." },
+  ].map((finding, index) => {
+    const id = crypto.randomUUID();
+    const agent = { type: "agent", sessionId: crypto.randomUUID() } as const;
+    mockComments(review).push({
+      id,
+      path: finding.path,
+      side: "new",
+      line: finding.line,
+      lineText: "",
+      anchor: null,
+      author: agent,
+      severity: "suggestion",
+      reviewId: null,
+      body: finding.body,
+      edited: false,
+      status: "resolved",
+      resolvedBy: agent,
+      fixingBy: null,
+      createdAt: Date.now(),
+      replies: [],
+    });
+    return {
+      id: `PRRT_97_${String(index)}`,
+      resolved: false,
+      outdated: true,
+      path: finding.path,
+      line: finding.line,
+      author: "demo",
+      body: `**Suggestion:** ${finding.body}\n\n<!-- mergetray-review-comment:${id} -->`,
+      url: `https://github.com/acme/widgets/pull/97#discussion_r97${String(index)}`,
+      reviewId: "PRR_agent_97",
+      diffHunk: "",
+      createdAt: "2026-11-10T10:00:00Z",
+      comments: 1,
+    };
+  });
+  pull(review, 97, {
+    mergeState: "clean",
+    unresolvedThreads: fixedHere.length,
+    reviewThreads: fixedHere,
+  });
+  const runs = (states: ("passing" | "pending" | "failing")[]) =>
+    states.map((state, index) => ({
+      name:
+        ["Lint", "Unit tests", "Build", "e2e", "Preview deploy"][index] ?? `Check ${String(index)}`,
+      state,
+      url: null,
+    }));
+  pull(compare, 93, {
+    reviewRequestedFrom: ["Copilot", "ana"],
+    reviewRequestedFromBots: ["Copilot"],
+    botReviewers: ["Copilot"],
+    checks: {
+      state: "pending",
+      passed: 3,
+      failed: 0,
+      pending: 2,
+      failing: [],
+      runs: runs(["passing", "passing", "passing", "pending", "pending"]),
+    },
+  });
+  pull(checkout, 94, {
+    reviewRequestedFrom: [],
+    botReviewers: ["coderabbitai"],
+    reviewDecision: null,
+    changesRequestedBy: [],
+    changesRequestedOn: [],
+    changesRequestedAt: [],
+    unresolvedThreads: 3,
+    reviewThreads: [
+      {
+        id: "PRRT_1",
+        resolved: false,
+        outdated: false,
+        path: "src/checkout/coupon.ts",
+        line: 42,
+        author: "ana",
+        body: "Expired coupons still apply when the cart is restored from a saved session.",
+        url: "https://github.com/acme/widgets/pull/94#discussion_r1",
+        reviewId: "PRR_ana",
+        diffHunk:
+          "   const coupon = restore(session);\n-  if (coupon) apply(coupon);\n+  if (coupon && !coupon.expired) apply(coupon);",
+        createdAt: "2026-09-21T10:00:00Z",
+        comments: 2,
+      },
+      {
+        id: "PRRT_2",
+        resolved: false,
+        outdated: false,
+        path: "src/checkout/total.ts",
+        line: 88,
+        author: "coderabbitai",
+        body: "The total is rounded before the discount, so it can be off by a cent.",
+        url: "https://github.com/acme/widgets/pull/94#discussion_r2",
+        reviewId: "PRR_rabbit",
+        diffHunk:
+          "   const subtotal = sum(items);\n-  return round(subtotal) - discount;\n+  return round(subtotal - discount);",
+        createdAt: "2026-09-22T10:00:00Z",
+        comments: 1,
+      },
+      {
+        id: "PRRT_3",
+        resolved: true,
+        outdated: false,
+        path: "src/checkout/Cart.tsx",
+        line: 15,
+        author: "ana",
+        body: 'Rename this prop; "items" is ambiguous here.',
+        url: "https://github.com/acme/widgets/pull/94#discussion_r3",
+        reviewId: null,
+        diffHunk: "",
+        createdAt: "2026-09-23T10:00:00Z",
+        comments: 3,
+      },
+      {
+        id: "PRRT_4",
+        resolved: false,
+        outdated: false,
+        path: "src/checkout/coupon.test.ts",
+        line: 10,
+        author: "ana",
+        body: "Add a test for a coupon that expires mid-checkout.",
+        url: "https://github.com/acme/widgets/pull/94#discussion_r4",
+        reviewId: null,
+        diffHunk: "",
+        createdAt: "2026-09-24T10:00:00Z",
+        comments: 1,
+      },
+    ],
+    checks: {
+      state: "passing",
+      passed: 5,
+      failed: 0,
+      pending: 0,
+      failing: [],
+      runs: runs(["passing", "passing", "passing", "passing", "passing"]),
+    },
+    timeline: [
+      mockEvent({
+        kind: "commit",
+        text: "Commit: Restore saved carts with their coupons",
+        actor: "demo",
+        sha: "a1b2c3d",
+        occurredAt: "2026-09-20T10:00:00Z",
+      }),
+      mockEvent({
+        kind: "deployed",
+        text: "vercel deployed to Preview",
+        actor: "vercel",
+        environment: "Preview",
+        url: "https://widgets-git-checkout.vercel.app",
+        occurredAt: "2026-09-20T10:05:00Z",
+      }),
+      mockEvent({
+        kind: "comment",
+        text: "vercel commented",
+        actor: "vercel",
+        actorIsBot: true,
+        body: "**The latest updates on your projects.**\n\n| Name | Status | Preview |\n| --- | --- | --- |\n| widgets | Ready | [Visit Preview](https://widgets-git-checkout.vercel.app) |",
+        editedAt: "2026-09-20T10:05:00Z",
+        url: "https://github.com/acme/widgets/pull/94#issuecomment-1",
+        occurredAt: "2026-09-20T10:01:00Z",
+      }),
+      mockEvent({
+        kind: "review",
+        id: "PRR_ana",
+        isReview: true,
+        text: "ana requested changes",
+        actor: "ana",
+        reviewState: "changes_requested",
+        body: "Close, but restored carts can still apply expired coupons.",
+        url: "https://github.com/acme/widgets/pull/94#pullrequestreview-1",
+        occurredAt: "2026-09-21T10:00:00Z",
+      }),
+      mockEvent({
+        kind: "review",
+        id: "PRR_rabbit",
+        isReview: true,
+        text: "coderabbitai reviewed",
+        actor: "coderabbitai",
+        actorIsBot: true,
+        reviewState: "commented",
+        body: "**Actionable comments posted: 1**",
+        url: "https://github.com/acme/widgets/pull/94#pullrequestreview-2",
+        occurredAt: "2026-09-22T10:00:00Z",
+      }),
+    ],
+    deployments: [
+      {
+        environment: "Preview",
+        state: "active",
+        url: "https://widgets-git-checkout.vercel.app",
+        sha: "a1b2c3d4e5f6",
+        creator: "vercel",
+        updatedAt: "2026-09-20T10:05:00Z",
+      },
+    ],
+  });
+  // An agent working on the review, as "Address review" starts it (but one that keeps working).
+  const addressing = execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    provider: "codex",
+    streamId: checkout,
+    prompt: "hang Address the review on #94",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  if (addressing.type === "session_started") {
+    seedMockReview(checkout, addressing.session.id);
+    const preview = findMockSession(addressing.session.id);
+    for (const review of mockReviews(checkout)) {
+      if (review.turnId === null) continue;
+      preview.turns.push({
+        turnId: review.turnId,
+        status: "completed",
+        error: null,
+        startedAt: review.createdAt,
+        completedAt: review.finishedAt,
+      });
+      addItem(preview, review.turnId, {
+        type: "user_message",
+        text:
+          review.kind === "address"
+            ? "Address the selected local finding."
+            : "Review the local changes.",
+      });
+    }
+    findMockSession(addressing.session.id).session.task = { kind: "address_review", number: 94 };
+    emit(
+      null,
+      findStream(checkout),
+      { type: "session_turn_started", sessionId: addressing.session.id, turnId: "preview-turn" },
+      Date.now(),
+    );
+  }
+  const checkoutPull = mockPullRequest(checkout);
+  if (checkoutPull !== null)
+    emit(
+      null,
+      findStream(checkout),
+      {
+        type: "pull_request_changed",
+        pullRequestId: checkoutPull.id,
+        number: 94,
+        changes: [{ type: "changes_requested", by: "ana" }],
+      },
+      Date.now() - HOUR,
+    );
+  pull(keyboard, 96, { isDraft: true, reviewDecision: null });
+  pull(recovery, 90, {
+    state: "merged",
+    reviewDecision: "approved",
+    approvedBy: ["ana"],
+    mergedAt: new Date(Date.now() - DAY).toISOString(),
+  });
+  const ready = create("Ship receipt formatting", "", null);
+  pull(ready, 99, { reviewDecision: "approved", approvedBy: ["ana"], mergeState: "clean" });
+  const queued = create("Update the receipt footer", "", null);
+  pull(queued, 103, {
+    reviewDecision: "approved",
+    approvedBy: ["ana"],
+    mergeState: "clean",
+    inMergeQueue: true,
+  });
+  const monitoring = create("Watch checkout rollout", "Monitor the merged change.", null);
+  pull(monitoring, 100, { state: "merged", mergedAt: new Date().toISOString() });
+  const cancelled = create("Replace the old booking form", "", null);
+  pull(cancelled, 101, { state: "closed", closedAt: new Date().toISOString() });
+  execute({ type: "set_attention", streamId: cancelled, change: { state: "cancelled" } });
+  const deferred = create("Wait for receipt translations", "", null);
+  pull(deferred, 102, { isDraft: true });
+  execute({
+    type: "set_attention",
+    streamId: deferred,
+    change: { state: "snoozed", until: Date.now() + DAY, scope: null },
+  });
+  pull(search, 95, {
+    timeline: [
+      mockEvent({
+        kind: "removed_from_merge_queue",
+        actor: "github-merge-queue",
+        actorIsBot: true,
+        text: "Removed from the merge queue (failed checks)",
+        mergeQueueRemovalReason: "failed_checks",
+      }),
+    ],
+    checks: {
+      state: "failing",
+      passed: 4,
+      failed: 1,
+      pending: 0,
+      failing: ["e2e"],
+      runs: runs(["passing", "passing", "passing", "failing", "passing"]),
+    },
+  });
+}
+
+/** A timeline item, with only what the caller says filled in. */
+function mockEvent(item: Partial<PullRequestTimelineItem>): PullRequestTimelineItem {
+  return {
+    kind: "other",
+    id: null,
+    isReview: false,
+    text: "",
+    occurredAt: new Date().toISOString(),
+    url: null,
+    actor: null,
+    actorIsBot: false,
+    body: "",
+    editedAt: null,
+    reviewState: null,
+    sha: null,
+    environment: null,
+    ...item,
+  };
+}
+
+function mockPullRequest(streamId: string): PullRequest | null {
+  const pr = mockPulls.find((p) => p.streamId === streamId);
+  return pr ? { ...pr } : null;
+}
+
+/** Every stream under `root`, depth first in creation order, as the core lists them. */
+function mockDescendants(root: string, depth = 1): DescendantStream[] {
+  return streams
+    .filter((stream) => stream.parentId === root)
+    .flatMap((stream) => [
+      { summary: summarize(stream), depth, pullRequest: mockPullRequest(stream.id) },
+      ...mockDescendants(stream.id, depth + 1),
+    ]);
+}
+
+const delay = <T>(value: () => T): Promise<T> =>
+  new Promise((resolve, reject) => {
+    setTimeout(() => {
+      try {
+        resolve(value());
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    }, 120);
+  });
+
+export const mockBackend: Backend = {
+  kind: "mock",
+  dispatch: (action) => delay(() => execute(action, false)),
+  settings: () => delay(() => settings),
+  launchTelemetryStatus: () =>
+    delay(() => ({
+      state: { type: "local_build" as const },
+      samplePayload: {
+        name: "pageview",
+        domain: "<plausible-site>",
+        url: `https://<plausible-site>/versions/${updateStatus.currentVersion}`,
+      },
+    })),
+  updateStatus: () => delay(() => structuredClone(updateStatus)),
+  listRepositories: () => delay(() => repositories.map((view) => ({ ...view }))),
+  listMergeMethods: () =>
+    delay(() => ({
+      allowed: MOCK_MERGE_METHODS,
+      preferred: mockMergeMethod ?? "merge",
+      autoMerge: true,
+    })),
+  draftPullRequest: (streamId) =>
+    new Promise((resolve) => {
+      setTimeout(() => {
+        const stream = findStream(streamId);
+        resolve({
+          title: stream.title,
+          body: `## Summary\n${stream.intent.trim() || "What this changes and why."}\n\n## Changes\n- Drafted by an agent in the browser preview\n\n## Testing\n- Ran the unit tests`,
+        });
+      }, 1500);
+    }),
+  listReviewers: () => delay(() => ["hubot", "mona", "octocat"]),
+  listPullRequests: () => delay(() => mockPulls.map((pr) => ({ ...pr }))),
+  listStreams: () => delay(() => streams.map(summarize)),
+  runningTerminals: () =>
+    delay(() =>
+      terminals
+        .filter((entry) => entry.session.endedAt === null && entry.session.sessionId === null)
+        .flatMap((entry) =>
+          streams
+            .filter((stream) => stream.id === entry.session.streamId)
+            .map((stream) => ({ terminal: entry.session, streamTitle: stream.title })),
+        ),
+    ),
+  metrics: (query) => delay(() => mockMetrics(query)),
+  listTriggers: () => delay(() => triggersMock.list()),
+  // The preview doesn't check workflows attached to streams. The core does.
+  validateWorkflow: (definition) => delay(() => validate(definition)),
+  attachedWorkflows: () =>
+    delay(() =>
+      attachedMock.list(
+        repositories.map((view) => view.repository.id),
+        handoffFrom,
+      ),
+    ),
+  sharedNodes: () => delay(() => workflowsMock.sharedNodes()),
+  listWorkflows: () => delay(() => workflowsMock.list()),
+  streamWorkflowRuns: (streamId) => delay(() => workflowsMock.history(streamId)),
+  workflow: (workflowId) =>
+    delay(() =>
+      attachedMock.has(workflowId) ? attachedMock.get(workflowId) : workflowsMock.get(workflowId),
+    ),
+  triggerDeliveries: (triggerId, limit) => delay(() => triggersMock.deliveries(triggerId, limit)),
+  streamCode: (streamId, scope) =>
+    delay(() => {
+      const environment = environments.get(findStream(streamId).id);
+      return environment === undefined || environment.kind === "standalone"
+        ? null
+        : mockCode(
+            environment,
+            scope,
+            mockSessions.find((m) => m.session.streamId === streamId)?.session ?? null,
+          );
+    }),
+  contextHistory: (streamId) => delay(() => contextMock.history(findStream(streamId).id)),
+  streamDetail: (streamId) =>
+    delay(() => {
+      const stream = findStream(streamId);
+      const ancestors: StreamSummary[] = [];
+      let cursor = stream.parentId;
+      while (cursor !== null) {
+        const parent = findStream(cursor);
+        ancestors.unshift(summarize(parent));
+        cursor = parent.parentId;
+      }
+      const summary = summarize(stream);
+      const pr = openPull(stream.id);
+      const activeRules: RuleId[] = [];
+      for (const item of summary.status.pendingActions) {
+        if (!activeRules.includes(item.rule)) activeRules.push(item.rule);
+      }
+      if (pr !== undefined) {
+        if (pr.snapshot.mergeable === "conflicting" && !activeRules.includes("pr_conflicts")) {
+          activeRules.push("pr_conflicts");
+        }
+        if (pr.snapshot.checks.state === "failing" && !activeRules.includes("pr_checks_failing")) {
+          activeRules.push("pr_checks_failing");
+        }
+        if (
+          pr.snapshot.viewerIsAuthor &&
+          pr.snapshot.mergeable !== "conflicting" &&
+          !activeRules.includes("pr_branch_update_available")
+        ) {
+          activeRules.push("pr_branch_update_available");
+        }
+        if (
+          !pr.snapshot.viewerIsAuthor &&
+          !activeRules.includes("pr_review_requested_from_you") &&
+          !activeRules.includes("pr_changed_since_your_review")
+        ) {
+          activeRules.push("pr_review_available");
+        }
+      }
+      if (mockComments(stream.id).some((comment) => comment.status === "open")) {
+        activeRules.push("local_comments_open");
+      }
+      const interruptActions: StreamWorkflowAction[] = [];
+      const streamSessions = mockSessions.filter(
+        (m) => m.session.streamId === stream.id && m.session.endedAt === null,
+      );
+      for (const m of streamSessions) {
+        if (m.session.state === "waiting_for_approval") {
+          interruptActions.push({
+            id: `interrupt:approval:${m.session.id}`,
+            label: "Review approval",
+            source: { kind: "interrupt" },
+            action: { kind: "open_session", sessionId: m.session.id },
+            primary: false,
+            unavailable: null,
+            provider: m.session.provider,
+          });
+        } else if (m.session.state === "waiting_for_input") {
+          interruptActions.push({
+            id: `interrupt:input:${m.session.id}`,
+            label: "Answer agent",
+            source: { kind: "interrupt" },
+            action: { kind: "open_session", sessionId: m.session.id },
+            primary: false,
+            unavailable: null,
+            provider: m.session.provider,
+          });
+        }
+      }
+      const titled = stream.title.trim() !== "" && stream.title !== "Untitled stream";
+      const hasContext = titled || stream.intent.trim() !== "" || streamSessions.length > 0;
+      return {
+        readSources: readingSources(streamId),
+        streamWorkflow: mockStreamWorkflow(streamId),
+        attachedWorkflow: attachedMock.view(
+          streamId,
+          stream.repositoryId,
+          settings.defaultAgent ?? "codex",
+          activeRules,
+          interruptActions,
+          hasContext,
+        ),
+        context: contextMock.state(stream.id),
+        contextThreads: threadsMock.threads(stream.id),
+        summary,
+        commentStates: commentStates.filter((state) =>
+          links.some((link) => link.id === state.linkId && link.streamId === stream.id),
+        ),
+        branchUpdateActions:
+          pr && pr.snapshot.viewerIsAuthor && pr.snapshot.mergeable !== "conflicting"
+            ? attachedMock.actionsForRule(stream.id, "pr_branch_update_available")
+            : [],
+        localCommentActions: mockComments(stream.id).some((comment) => comment.status === "open")
+          ? attachedMock.actionsForRule(stream.id, "local_comments_open")
+          : [],
+        fixedReviewThreads: mockFixedThreads(stream.id),
+        localReviewActions: pr
+          ? []
+          : attachedMock.actionsForRule(stream.id, "local_review_available"),
+        reviewActions:
+          pr &&
+          !summary.status.pendingActions.some(
+            (item) =>
+              item.rule === "pr_review_requested_from_you" ||
+              item.rule === "pr_changed_since_your_review",
+          )
+            ? attachedMock.actionsForRule(stream.id, "pr_review_available")
+            : [],
+        repository: repositories.find((view) => view.repository.id === stream.repositoryId) ?? null,
+        ancestors,
+        descendants: mockDescendants(stream.id),
+        links: links.filter((link) => link.streamId === stream.id),
+        actions: actions.filter((entry) => entry.streamId === stream.id),
+        events: events.filter((event) => event.streamId === stream.id),
+        environment: (() => {
+          const environment = environments.get(stream.id);
+          if (!environment) return null;
+          return {
+            environment: { ...environment },
+            health:
+              environment.state === "retired"
+                ? { state: "retired" as const }
+                : { state: "ready" as const },
+          };
+        })(),
+        sessions: mockSessions.filter((m) => m.session.streamId === stream.id).map(sessionSummary),
+        pullRequest: mockPullRequest(stream.id),
+        pullRequestNeedsYou: (() => {
+          const readiness = mockReadiness(stream);
+          return readiness.target.kind === "pull_request" && readiness.category === "needs_you";
+        })(),
+        terminals: terminals
+          .filter((t) => t.session.streamId === stream.id && t.session.sessionId === null)
+          .slice(0, 5)
+          .map((t) => ({
+            session: { ...t.session },
+            running: t.session.endedAt === null,
+            tail: t.output
+              .split(/\r?\n/)
+              .filter((line) => line.trim() !== "")
+              .slice(-12),
+          })),
+      };
+    }),
+  actionLog: (limit) => delay(() => actions.slice(0, limit)),
+  inspectRepository: (path) =>
+    delay(() => {
+      if (!path.startsWith("/"))
+        fail({ kind: "invalid", message: "Choose a folder by its full path." });
+      const existing = repositories.find((view) => view.repository.clonePath === path);
+      return {
+        path,
+        repo: existing?.repository.repo ?? null,
+        defaultBranch: "main",
+        defaultBranchSource: existing?.repository.repo
+          ? ("origin_head" as const)
+          : ("local_head" as const),
+        existingRepositoryId: existing?.repository.id ?? null,
+      };
+    }),
+  resolveSource: (text, repositoryId) =>
+    delay(() => {
+      const trimmed = text.trim();
+      const contextRepo = repositories.find((view) => view.repository.id === repositoryId)
+        ?.repository.repo;
+      const reference = parseMockReference(trimmed, contextRepo ?? undefined);
+      if (reference === null) {
+        fail({
+          kind: "source",
+          message: `That doesn't look like a GitHub issue link or reference: "${trimmed}".`,
+        });
+      }
+      const source = fetchMockSource(reference, Date.now());
+      return {
+        input: reference,
+        source,
+        linkedStreams: links
+          .filter((link) => sourceKey(link.source) === sourceKey(source))
+          .map((link) => summarize(findStream(link.streamId))),
+        matchedRepositoryId:
+          source.kind === "github_issue"
+            ? (repositories.find(
+                (view) =>
+                  view.repository.repo?.owner === source.issue.repo.owner &&
+                  view.repository.repo.name === source.issue.repo.name,
+              )?.repository.id ?? null)
+            : null,
+      };
+    }),
+  streamPreview: (streamId) => delay(() => mockPreview(streamId)),
+  inspectEnvironment: (streamId) =>
+    delay(() => {
+      const environment = environments.get(streamId);
+      if (!environment) return null;
+      const active = environment.state === "active";
+      return {
+        environment: { ...environment },
+        health: active ? { state: "ready" as const } : { state: "retired" as const },
+        unexpectedBranch: null,
+        changedPaths:
+          active && environment.kind !== "standalone"
+            ? mockCode(environment, { type: "uncommitted" }, null).uncommittedFiles
+            : null,
+        commitsAheadOfBase: 0,
+        unpushedCommits: 0,
+        runningTerminals: terminals.filter(
+          (t) => t.session.streamId === streamId && t.session.endedAt === null,
+        ).length,
+      };
+    }),
+  attachTerminal: (terminalId, onEvent) =>
+    delay(() => {
+      const terminal = terminals.find((t) => t.session.id === terminalId);
+      if (!terminal) fail({ kind: "not_found", message: "Terminal not found" });
+      onEvent({ type: "output", data: encode(terminal.output) });
+      if (terminal.session.endedAt !== null) {
+        onEvent({ type: "exited", code: terminal.session.exitCode });
+        return null;
+      }
+      terminal.viewer = onEvent;
+      return 1;
+    }),
+  detachTerminal: async () => {
+    await Promise.resolve();
+  },
+  writeTerminal: async (terminalId, data) => {
+    const terminal = terminals.find((t) => t.session.id === terminalId);
+    if (
+      terminal?.session.endedAt === null &&
+      terminal.installs !== undefined &&
+      data.includes("\r")
+    ) {
+      const command = SESSION_PROVIDERS[terminal.installs].command;
+      const bin = `/Users/demo/.local/bin/${command}`;
+      mockAgents[command] = bin;
+      terminalOutput(terminal, `\r\nInstalled ${bin}`);
+    }
+    if (terminal?.session.endedAt === null) {
+      terminalOutput(terminal, data.replace(/\r/g, `\r\n${terminal.session.cwd} $ `));
+    }
+    await Promise.resolve();
+  },
+  resizeTerminal: async () => {
+    await Promise.resolve();
+  },
+  contextImage: (_streamId, path) =>
+    delay(() => {
+      if (!path.startsWith("/Users/demo/.mergetray/context-images/"))
+        fail({ kind: "invalid", message: "That image isn't in this stream's context." });
+      return `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300"><rect width="600" height="300" fill="#d8dee9"/><text x="300" y="158" font-family="sans-serif" font-size="22" text-anchor="middle" fill="#4c566a">Uploaded image</text></svg>')}`;
+    }),
+  sessionImage: () =>
+    Promise.resolve(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZYkAAAAASUVORK5CYII=",
+    ),
+  sessionFilePath: (sessionId, path) =>
+    delay(() => {
+      const m = findMockSession(sessionId);
+      const root = environments.get(m.session.streamId)?.path;
+      if (!root) fail({ kind: "invalid", message: "Session has no working folder" });
+      if (path.includes(".."))
+        fail({ kind: "invalid", message: "File is outside the working folder" });
+      if (path.startsWith("/")) {
+        if (!path.startsWith(`${root}/`))
+          fail({ kind: "invalid", message: "File is outside the working folder" });
+        return path;
+      }
+      return `${root}/${path.replace(/^\.\//, "")}`;
+    }),
+  sessionDetail: (sessionId) =>
+    delay(() => {
+      const m = findMockSession(sessionId);
+      const terminal = terminals.find((t) => t.session.sessionId === m.session.id);
+      return {
+        terminal: terminal
+          ? {
+              session: { ...terminal.session },
+              running: terminal.session.endedAt === null,
+              tail: terminal.output.split("\n").slice(-5),
+            }
+          : null,
+        readSources: readingSources(m.session.streamId).filter(
+          (source) => source.type === "session_output" && source.sessionId === sessionId,
+        ),
+        unreadSources: unreadSources(m.session.streamId).filter(
+          (source) => source.type === "session_output" && source.sessionId === sessionId,
+        ),
+        refillResumeAt: refillResumes.get(sessionId) ?? null,
+        summary: sessionSummary(m),
+        items: [...m.items],
+        taskResult: m.taskResult,
+        suggestion:
+          m.session.provider === "claude_code" &&
+          m.session.state === "idle" &&
+          m.session.endedAt === null &&
+          m.turns.at(-1)?.status === "completed"
+            ? {
+                turnId: m.turns.at(-1)?.turnId ?? "",
+                text: "Compare the approaches before implementing.",
+              }
+            : null,
+        turns: m.turns.map((t) => ({ ...t })),
+        approvals: m.approvals.map((a) => ({ ...a })),
+        queuedMessages: (queuedMessages.get(sessionId) ?? []).map((q) => ({
+          ...q,
+          files: [...q.files],
+        })),
+      };
+    }),
+  attachSession: (sessionId, onEvent) =>
+    delay(() => {
+      const m = findMockSession(sessionId);
+      onEvent({ type: "snapshot", streaming: [] });
+      viewerTokens += 1;
+      m.viewers.set(viewerTokens, onEvent);
+      return viewerTokens;
+    }),
+  detachSession: async (sessionId, token) => {
+    await Promise.resolve();
+    mockSessions.find((m) => m.session.id === sessionId)?.viewers.delete(token);
+  },
+  focusStream: () => Promise.resolve(),
+  onLinearHandoff: () => Promise.resolve(() => undefined),
+  observationTools: () =>
+    Promise.reject(
+      new Error("Browser preview cannot discover or enforce Codex observation tools."),
+    ),
+  promptCommands: (_streamId, provider) =>
+    delay(() => [
+      {
+        name: "review",
+        description: "Review the current changes",
+        invocation: provider === "codex" ? "$review" : "/review",
+      },
+      {
+        name: "test-audit",
+        description: "Audit meaningful test coverage",
+        invocation: provider === "codex" ? "$test-audit" : "/test-audit",
+      },
+    ]),
+  searchPromptFiles: (_streamId, _provider, query) =>
+    delay(() =>
+      ["src/main.rs", "src/App.tsx", "docs/STATE-AND-EVENTS.md", "README.md"]
+        .filter((path) => path.toLowerCase().includes(query.toLowerCase()))
+        .map((relativePath) => ({ relativePath, path: `/Users/demo/project/${relativePath}` })),
+    ),
+  listModels: (provider) =>
+    delay(() =>
+      provider === "antigravity"
+        ? [
+            {
+              id: "gemini-4-hydrogen",
+              displayName: "Gemini 4 Hydrogen",
+              resolvedId: null,
+              isDefault: true,
+              efforts: ["low", "medium", "high", "xhigh"],
+              defaultEffort: "high",
+            },
+          ]
+        : provider === "pi"
+          ? [
+              {
+                id: "anthropic/claude-sonnet-5-5",
+                displayName: "Claude Sonnet 5.5 (anthropic)",
+                resolvedId: null,
+                isDefault: true,
+                efforts: ["off", "minimal", "low", "medium", "high"],
+                defaultEffort: "medium",
+              },
+              {
+                id: "openrouter/~openai/gpt-luna-latest",
+                displayName: "GPT Luna (openrouter)",
+                resolvedId: null,
+                isDefault: false,
+                efforts: ["off", "low", "medium", "high", "xhigh"],
+                defaultEffort: null,
+              },
+              {
+                id: "ollama/qwen3.8-coder",
+                displayName: "qwen3.8-coder (ollama)",
+                resolvedId: null,
+                isDefault: false,
+                efforts: [],
+                defaultEffort: null,
+              },
+            ]
+          : provider === "claude_code"
+            ? ["Fable", "Opus", "Sonnet", "Haiku"].map((name) => ({
+                id: name.toLowerCase(),
+                displayName: `${name} 5.5`,
+                resolvedId: claudeModel(name.toLowerCase()),
+                isDefault: name === "Opus",
+                efforts: ["low", "medium", "high", "xhigh", "max"],
+                defaultEffort: null,
+              }))
+            : [
+                {
+                  id: "gpt-6-astra",
+                  displayName: "GPT-6-Astra",
+                  resolvedId: null,
+                  isDefault: true,
+                  efforts: ["low", "medium", "high", "xhigh"],
+                  defaultEffort: "medium",
+                },
+                {
+                  id: "gpt-6-luna",
+                  displayName: "GPT-6-Luna",
+                  resolvedId: null,
+                  isDefault: false,
+                  efforts: ["low", "medium", "high"],
+                  defaultEffort: "medium",
+                },
+              ],
+    ),
+  worktrees: () =>
+    delay(() => {
+      const root = "/Users/demo/.mergetray/worktrees";
+      const repository = repositories[0]?.repository;
+      if (repository && strayWorktrees.length === 0 && !seededStrays) {
+        seededStrays = true;
+        strayWorktrees = [
+          {
+            path: `${root}/acme-widgets/old-experiment-1a2b3c`,
+            kind: "orphaned",
+            repositoryId: repository.id,
+            repository: "acme/widgets",
+            branch: "mergetray/old-experiment-1a2b3c",
+            stream: null,
+            changedPaths: 0,
+            blocker: null,
+            forceCleanable: false,
+          },
+          {
+            path: `${root}/acme-widgets/deleted-by-hand-4d5e6f`,
+            kind: "missing",
+            repositoryId: repository.id,
+            repository: "acme/widgets",
+            branch: "mergetray/deleted-by-hand-4d5e6f",
+            stream: null,
+            changedPaths: null,
+            blocker: null,
+            forceCleanable: false,
+          },
+        ];
+      }
+      const fromStreams: WorktreeEntry[] = [...environments.values()]
+        .filter(
+          (environment) => environment.state === "active" && environment.kind !== "standalone",
+        )
+        .map((environment) => {
+          const stream = findStream(environment.streamId);
+          const hasTerminal = terminals.some(
+            (t) => t.session.streamId === stream.id && t.session.endedAt === null,
+          );
+          const kind = stream.attention === "done" ? ("finished" as const) : ("in_use" as const);
+          return {
+            path: environment.path,
+            kind,
+            repositoryId: environment.repositoryId,
+            repository: "acme/widgets",
+            branch: environment.branch,
+            stream: { id: stream.id, title: stream.title, attention: stream.attention },
+            changedPaths: 0,
+            blocker: hasTerminal ? "a terminal or agent is running in it" : null,
+            forceCleanable: kind === "finished" && hasTerminal,
+          };
+        });
+      return { root, entries: [...fromStreams, ...strayWorktrees], problems: [] };
+    }),
+  diagnostics: () =>
+    delay(() => ({
+      tools: {
+        git: "/usr/bin/git",
+        gh: "/opt/homebrew/bin/gh",
+        codex: null,
+        claude: "/Users/demo/.local/bin/claude",
+        pi: "/Users/demo/.nvm/versions/node/v24.22.1/bin/pi",
+        agy: "/Users/demo/.local/bin/agy",
+        pathEnv: "/opt/homebrew/bin:/usr/bin:/bin",
+        pathSource: "fallback" as const,
+        pathNote: "Browser preview: no real tools are used.",
+      },
+      databasePath: null,
+      build: { kind: "dev", commit: null },
+      toolActivity: [],
+      openFileLimit: 10240,
+      openFiles: 42,
+      codex: null,
+    })),
+  agentTools: () => delay(() => ({ ...mockAgents })),
+  runningSetupTerminals: () =>
+    delay(() =>
+      terminals
+        .filter((t) => t.session.streamId === "" && t.session.endedAt === null)
+        .map((t) => t.session.id),
+    ),
+  pickFolder: () => delay(() => "/Users/demo/code/gadgets"),
+  pickFiles: () => delay(() => ["/Users/demo/Desktop/screenshot.png"]),
+  pickImages: () =>
+    delay(() => ["/Users/demo/Desktop/mockup.png", "/Users/demo/Desktop/mockup-detail.png"]),
+  revealPath: async () => {
+    await Promise.resolve();
+  },
+  openUrl: async (url) => {
+    window.open(url, "_blank", "noopener");
+    await Promise.resolve();
+  },
+  clipboardFilePaths: () => delay(() => []),
+  // A browser has no native views; the preview falls back to an iframe.
+  previewView: null,
+  // The browser preview has one window; a drag let go outside it has no target.
+  windowUnderPointer: () => Promise.resolve({ window: "main", x: -1, y: -1 }),
+  // The browser preview's windows close with \`window.close()\`.
+  closePanelWindow: () => Promise.resolve(),
+  // The browser's own \`screenX\` and \`screenY\` are right here.
+  panelWindowPlace: () => Promise.resolve(null),
+  onPanelWindowMoved: () =>
+    Promise.resolve(() => {
+      // The browser mock's windows only know their own place.
+    }),
+  onFileDrag: async (listener) => {
+    // A browser gives dropped files' names, not their paths, so the mock
+    // pretends they came from the desktop.
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    document.addEventListener(
+      "dragover",
+      (event) => {
+        event.preventDefault();
+        listener({ type: "over", x: event.clientX, y: event.clientY });
+      },
+      options,
+    );
+    document.addEventListener(
+      "dragleave",
+      (event) => {
+        if (event.relatedTarget === null) listener({ type: "leave" });
+      },
+      options,
+    );
+    document.addEventListener(
+      "drop",
+      (event) => {
+        event.preventDefault();
+        const files = Array.from(event.dataTransfer?.files ?? []);
+        const paths = files.map((file) => `/Users/demo/Desktop/${file.name}`);
+        listener({ type: "drop", paths, x: event.clientX, y: event.clientY });
+      },
+      options,
+    );
+    await Promise.resolve();
+    return () => {
+      controller.abort();
+    };
+  },
+  onStateChanged: async (listener) => {
+    listeners.add(listener);
+    await Promise.resolve();
+    return () => listeners.delete(listener);
+  },
+  onStreamGitChanged: () => Promise.resolve(() => undefined),
+  // The browser preview has no URL scheme, command line, notifications, or app menu.
+  onLink: () => Promise.resolve(() => undefined),
+  setToolsMenu: (entries) => {
+    toolsMenuEntries = entries;
+    return Promise.resolve();
+  },
+  onToolMenu: async (listener) => {
+    toolMenuListeners.add(listener);
+    await Promise.resolve();
+    return () => {
+      toolMenuListeners.delete(listener);
+    };
+  },
+};
+
+let toolsMenuEntries: ToolMenuEntry[] = [];
+const toolMenuListeners = new Set<(id: string) => void>();
+
+/** The current View menu entries registered by the open stream, for tests. */
+export function currentToolsMenu(): ToolMenuEntry[] {
+  return toolsMenuEntries;
+}
+
+/** Triggers a View menu item by id, for tests. */
+export function selectToolMenuItem(id: string): void {
+  for (const listener of toolMenuListeners) listener(id);
+}
+
+seed();
+
+/** The pull request a session reviews, when started for a pull-request review task. */
+function reviewOf(session: Session): number | null {
+  const task = session.task;
+  if (task === null) return null;
+  if (task.kind === "review_pull_request") return task.number;
+  if (task.kind === "definition" && task.purpose === "review_pull_request") return task.number;
+  return null;
+}
+
+function isActiveSession(session: Session): boolean {
+  const state = session.state;
+  return (
+    state === "starting" ||
+    state === "working" ||
+    state === "waiting_for_approval" ||
+    state === "waiting_for_input"
+  );
+}

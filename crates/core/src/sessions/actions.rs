@@ -1,0 +1,1716 @@
+//! Session actions. Every requested change goes through the action interface.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::antigravity::{self, Antigravity};
+use super::headless_provider::HeadlessProvider;
+use super::runtime::SessionSink;
+use super::store;
+use super::{
+    ApprovalDecision, ApprovalKind, ApprovalStatus, ModelOption, Session, SessionProvider,
+    SessionState, TurnOptions, TurnPurpose,
+};
+use crate::actions::ActionOutcome;
+use crate::claude::process::ClaudeProcess;
+use crate::codex::rpc::RpcConnection;
+use crate::codex::{self, REQUEST_TIMEOUT};
+use crate::db;
+use crate::domain::{Environment, EnvironmentState, Stream};
+use crate::environments::{self, EnvironmentHealth};
+use crate::error::CoreError;
+use crate::events::EventPayload;
+use crate::ids::{ActionId, ApprovalId, EnvironmentId, SessionId, StreamId};
+use crate::pi::process::PiProcess;
+use crate::prompts::AgentTask;
+use crate::service::{Core, MAX_TITLE_CHARS};
+
+pub(super) fn prompt_with_files(
+    prompt: &str,
+    files: &[String],
+) -> Result<(String, Vec<String>), CoreError> {
+    if prompt.trim().is_empty() && files.is_empty() {
+        return Err(CoreError::invalid("Write what you want Codex to do."));
+    }
+    let paths: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let path = Path::new(file);
+            if !path.is_absolute() || !path.is_file() {
+                return Err(CoreError::invalid(format!(
+                    "File is missing or not a file: {file}"
+                )));
+            }
+            Ok(file.clone())
+        })
+        .collect::<Result<_, _>>()?;
+    let mut message = prompt.trim().to_owned();
+    if !paths.is_empty() {
+        if message.is_empty() {
+            message.push_str("Please inspect the attached files.");
+        }
+        message.push_str("\n\nFiles to inspect:");
+        for path in &paths {
+            message.push_str("\n- ");
+            message.push_str(path);
+        }
+    }
+    Ok((message, paths))
+}
+
+/// Codex turn input: the prompt text, then each image among `files`.
+fn input_with_images(text: &str, files: &[String]) -> Value {
+    let mut input = codex::text_input(text);
+    if let Value::Array(parts) = &mut input {
+        parts.extend(
+            files
+                .iter()
+                .filter(|path| is_image(path))
+                .map(|path| json!({ "type": "localImage", "path": path })),
+        );
+    }
+    input
+}
+
+fn is_image(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["png", "jpg", "jpeg", "gif", "webp"]
+                .iter()
+                .any(|image| extension.eq_ignore_ascii_case(image))
+        })
+}
+
+/// A workflow step's session is named for its step, such as "Build"; a
+/// session a person starts, for the first line they typed.
+pub(super) fn session_title(prompt: &str, task: Option<&AgentTask>) -> String {
+    let step = task
+        .and_then(AgentTask::snapshot)
+        .map(|snapshot| snapshot.definition.name.trim())
+        .filter(|name| !name.is_empty());
+    let line = step.unwrap_or_else(|| {
+        prompt
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+    });
+    if line.chars().count() <= MAX_TITLE_CHARS {
+        return line.to_owned();
+    }
+    let mut title: String = line.chars().take(MAX_TITLE_CHARS - 1).collect();
+    title.push('…');
+    title
+}
+
+impl Core {
+    pub(crate) fn steer_session(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        text: &str,
+        files: &[String],
+    ) -> Result<ActionOutcome, CoreError> {
+        let (text, files) = prompt_with_files(text, files)?;
+        let session = store::require_session(&*self.lock()?, session_id)?;
+        let turn_id = session
+            .current_turn_id
+            .as_deref()
+            .filter(|_| session.state.is_active())
+            .ok_or_else(|| CoreError::invalid("This session has no active turn to steer."))?;
+        match session.provider {
+            SessionProvider::ClaudeCode => {
+                return self.steer_headless::<ClaudeProcess>(id, &session, turn_id, &text);
+            }
+            SessionProvider::Pi => {
+                return self.steer_headless::<PiProcess>(id, &session, turn_id, &text);
+            }
+            SessionProvider::Antigravity => {
+                return Err(CoreError::invalid(
+                    "Antigravity doesn't support steering mid-turn. Queue the message for the next turn instead.",
+                ));
+            }
+            SessionProvider::Codex => {}
+        }
+        let input = input_with_images(&text, &files);
+        let rpc = self
+            .codex
+            .running()
+            .ok_or_else(|| CoreError::invalid("Codex is not running."))?;
+        let _result = rpc.request(
+            "turn/steer",
+            &json!({
+                "threadId": session.provider_thread_id,
+                "expectedTurnId": turn_id,
+                "input": input,
+            }),
+            REQUEST_TIMEOUT,
+        )?;
+        self.commit(id, |tx| {
+            let current = store::require_session(tx, session_id)?;
+            self.sessions.wake_for_turn(tx, &current, Some(id))?;
+            let stream = db::require_stream(tx, current.stream_id)?;
+            Ok(ActionOutcome::SessionUpdated {
+                stream,
+                session: Box::new(current),
+            })
+        })
+    }
+
+    pub(crate) fn queue_session_message(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        text: &str,
+        files: &[String],
+    ) -> Result<ActionOutcome, CoreError> {
+        let (_formatted, files) = prompt_with_files(text, files)?;
+        let trimmed = text.trim();
+        let message_id = uuid::Uuid::now_v7().to_string();
+        let now = self.now();
+        let outcome = self.commit(id, |tx| {
+            let session = store::require_session(tx, session_id)?;
+            if !session.state.is_active() {
+                return Err(CoreError::invalid(
+                    "This session has no active turn; send a follow-up instead.",
+                ));
+            }
+            store::enqueue_message(tx, session_id, &message_id, trimmed, &files, now)?;
+            let stream = db::require_stream(tx, session.stream_id)?;
+            Ok(ActionOutcome::SessionUpdated {
+                stream,
+                session: Box::new(session),
+            })
+        })?;
+        self.sessions.changed(session_id);
+        Ok(outcome)
+    }
+
+    pub(crate) fn cancel_queued_message(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        message_id: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        let outcome = self.commit(id, |tx| {
+            let session = store::require_session(tx, session_id)?;
+            if !store::cancel_queued_message(tx, session_id, message_id)? {
+                return Err(CoreError::invalid(
+                    "That queued message was already sent or removed.",
+                ));
+            }
+            let stream = db::require_stream(tx, session.stream_id)?;
+            Ok(ActionOutcome::SessionUpdated {
+                stream,
+                session: Box::new(session),
+            })
+        })?;
+        self.sessions.changed(session_id);
+        Ok(outcome)
+    }
+
+    pub(crate) fn send_queued_session_messages(&self) -> Result<(), CoreError> {
+        let ready = {
+            let conn = self.lock()?;
+            store::sessions_with_queued_messages(&conn)?
+        };
+        for session_id in ready {
+            if let Err(error) = self.dispatch(
+                crate::actions::Actor::Automation,
+                crate::actions::Action::SendQueuedMessage { session_id },
+            ) {
+                tracing::warn!(%session_id, %error, "couldn't send queued session message");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_queued_message(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let admission = self.sessions.follow_up_admission(session_id)?;
+        let _admission = admission.lock()?;
+        let queued = {
+            let conn = self.lock()?;
+            let session = store::require_session(&conn, session_id)?;
+            if session.state != SessionState::Idle || session.ended_at.is_some() {
+                return Err(CoreError::invalid(
+                    "This session is not ready for a queued message.",
+                ));
+            }
+            store::next_queued_message(&conn, session_id)?
+                .ok_or_else(|| CoreError::invalid("No queued message is waiting."))?
+        };
+        let outcome = self.send_follow_up_admitted(
+            id,
+            session_id,
+            &queued.text,
+            &queued.files,
+            TurnOptions {
+                approval_level: None,
+                model: None,
+                effort: None,
+                purpose: TurnPurpose::Message,
+            },
+        )?;
+        let _removed = store::cancel_queued_message(&*self.lock()?, session_id, &queued.id)?;
+        self.sessions.changed(session_id);
+        Ok(outcome)
+    }
+
+    fn codex_git_writable_roots(
+        &self,
+        environment: &Environment,
+    ) -> Result<Vec<String>, CoreError> {
+        let tools = &self.deps.tools;
+        let git = tools.git()?;
+        git.worktree_commit_writable_roots(Path::new(&environment.path))
+            .map_err(CoreError::from)
+    }
+
+    pub(super) fn session_settings(
+        &self,
+        rpc: &RpcConnection,
+        policy: &super::ExecutionPolicy,
+        environment: &Environment,
+        session_id: SessionId,
+        brief: &str,
+        scope: crate::external_actions::SessionToolScope,
+    ) -> Result<Value, CoreError> {
+        let writable_roots = if policy.is_ordinary() && environment.repository_id.is_some() {
+            self.codex_git_writable_roots(environment)?
+        } else {
+            Vec::new()
+        };
+        let repository_clone_path = environment
+            .repository_id
+            .map(|id| self.repository(id).map(|repo| repo.clone_path))
+            .transpose()?;
+        let codex_trusted = policy.is_ordinary()
+            && self.trusts_codex_config(environment.repository_id, Path::new(&environment.path))?;
+        let mut settings = codex::thread_settings(&environment.path, &writable_roots, brief);
+        if !policy.is_ordinary() {
+            super::policy::configure(rpc, &mut settings, policy)?;
+        }
+        if let Some(Value::Object(config)) = settings.get_mut("config") {
+            codex::apply_project_trust(
+                config,
+                &environment.path,
+                repository_clone_path.as_deref(),
+                codex_trusted,
+            );
+        }
+        if let Some(server) = self.control_server(
+            session_id,
+            policy,
+            SessionProvider::Codex,
+            rpc.generation,
+            scope,
+        )? && let Some(Value::Object(config)) = settings.get_mut("config")
+        {
+            super::policy::install_mergetray_server(
+                config,
+                server,
+                matches!(policy, super::ExecutionPolicy::WorktreeOnly),
+            );
+        }
+        Ok(settings)
+    }
+
+    pub(super) fn resume_settings(
+        &self,
+        rpc: &RpcConnection,
+        session: &Session,
+        environment: &Environment,
+        exclude_turns: bool,
+    ) -> Result<Value, CoreError> {
+        let scope = self.session_tool_scope(session)?;
+        let mut settings = self.session_settings(
+            rpc,
+            &session.execution_policy,
+            environment,
+            session.id,
+            &session.brief,
+            scope,
+        )?;
+        if let Some(level) = session.approval_level {
+            level.apply_codex_thread(&mut settings);
+        }
+        if let Value::Object(map) = &mut settings {
+            let _id = map.insert("threadId".to_owned(), json!(session.provider_thread_id));
+            let _service = map.remove("serviceName");
+            let _exclude = map.insert("excludeTurns".to_owned(), json!(exclude_turns));
+        }
+        Ok(settings)
+    }
+
+    pub(super) fn brief_for(
+        &self,
+        stream: &Stream,
+        environment: &Environment,
+    ) -> Result<String, CoreError> {
+        let conn = self.lock()?;
+        let mut ancestors = Vec::new();
+        let mut cursor = stream.parent_id;
+        while let Some(parent_id) = cursor {
+            let Some(parent) = db::load_stream(&conn, parent_id)? else {
+                break;
+            };
+            if ancestors
+                .iter()
+                .any(|ancestor: &Stream| ancestor.id == parent.id)
+            {
+                break;
+            }
+            cursor = parent.parent_id;
+            ancestors.push(parent);
+        }
+        ancestors.reverse();
+        let children = db::stream_descendants(&conn, stream.id)?
+            .into_iter()
+            .filter(|child| child.parent_id == Some(stream.id))
+            .collect::<Vec<_>>();
+        let links = db::links_for_stream(&conn, stream.id)?;
+        Ok(super::brief::build(
+            stream,
+            &ancestors,
+            &children,
+            &links,
+            environment,
+        ))
+    }
+
+    /// The environment a session runs in, which must be usable right now.
+    pub(super) fn usable_environment(&self, session: &Session) -> Result<Environment, CoreError> {
+        let conn = self.lock()?;
+        let environment = db::environment_for_stream(&conn, session.stream_id)?
+            .filter(|environment| environment.id == session.environment_id)
+            .ok_or_else(|| CoreError::invalid("This session's worktree no longer exists."))?;
+        let repository = environment
+            .repository_id
+            .map(|id| db::load_repository(&conn, id))
+            .transpose()?
+            .flatten();
+        match environments::quick_health(&environment, repository.as_ref()) {
+            EnvironmentHealth::Ready => Ok(environment),
+            EnvironmentHealth::Retired => Err(CoreError::invalid(
+                "This session's worktree is retired. Recreate it to continue the session.",
+            )),
+            EnvironmentHealth::Missing
+            | EnvironmentHealth::CloneMissing
+            | EnvironmentHealth::Unrecognized { .. } => Err(CoreError::invalid(
+                "This session's working folder is missing or unusable. Restore it before continuing.",
+            )),
+        }
+    }
+
+    pub(super) fn trusts_agent_config(
+        &self,
+        repository_id: Option<crate::ids::RepositoryId>,
+    ) -> Result<bool, CoreError> {
+        repository_id.map_or(Ok(false), |id| {
+            Ok(self.repository(id)?.agent_config_trusted == Some(true))
+        })
+    }
+
+    /// Whether Codex should trust project configuration for `cwd` in `repository_id`.
+    /// An explicit choice in MergeTray (`Some(true)` / `Some(false)`) always wins;
+    /// when unset (`None`), falls back to whether Codex's own user config already marks
+    /// the repository or worktree path as trusted.
+    pub(super) fn trusts_codex_config(
+        &self,
+        repository_id: Option<crate::ids::RepositoryId>,
+        cwd: &Path,
+    ) -> Result<bool, CoreError> {
+        let Some(id) = repository_id else {
+            return Ok(codex::user_config_trusts_paths(
+                self.deps.codex_home.as_deref(),
+                &[cwd],
+            ));
+        };
+        let repo = self.repository(id)?;
+        match repo.agent_config_trusted {
+            Some(trusted) => Ok(trusted),
+            None => Ok(codex::user_config_trusts_paths(
+                self.deps.codex_home.as_deref(),
+                &[Path::new(&repo.clone_path), cwd],
+            )),
+        }
+    }
+
+    pub(crate) fn start_session(
+        &self,
+        id: ActionId,
+        launch: &SessionLaunch<'_>,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.launch_session(id, launch, |tx, session, _turn_id, environment_created| {
+            Ok(ActionOutcome::SessionStarted {
+                stream: db::require_stream(tx, session.stream_id)?,
+                session: Box::new(session),
+                environment_created,
+            })
+        })
+    }
+
+    /// Starts a session in the stream's worktree (created if needed).
+    /// With `run`, the automation run is linked to the session in the
+    /// transaction that records the session. `outcome` completes the action
+    /// in the transaction that records the first turn.
+    pub(crate) fn launch_session<F>(
+        &self,
+        id: ActionId,
+        launch: &SessionLaunch<'_>,
+        outcome: F,
+    ) -> Result<ActionOutcome, CoreError>
+    where
+        F: FnOnce(
+            &rusqlite::Transaction<'_>,
+            Session,
+            &str,
+            bool,
+        ) -> Result<ActionOutcome, CoreError>,
+    {
+        let mut resolved = launch.clone();
+        if resolved.approval_level.is_none() {
+            let (default, allow_automatic_full_access) = {
+                let conn = self.lock()?;
+                (
+                    crate::settings::default_approval_level(&conn, resolved.provider)?,
+                    crate::settings::allow_automatic_full_access(&conn)?,
+                )
+            };
+            resolved.approval_level = super::ApprovalLevel::resolve_for_launch(
+                None,
+                default,
+                resolved.provider,
+                &resolved.execution_policy,
+                allow_automatic_full_access,
+            );
+        }
+        let launch = &resolved;
+        super::ApprovalLevel::validate(
+            launch.approval_level,
+            launch.provider,
+            &launch.execution_policy,
+        )?;
+        match launch.provider {
+            SessionProvider::ClaudeCode => {
+                self.launch_headless_session::<ClaudeProcess, _>(id, launch, outcome)
+            }
+            SessionProvider::Pi => {
+                self.launch_headless_session::<PiProcess, _>(id, launch, outcome)
+            }
+            SessionProvider::Antigravity => {
+                {
+                    let conn = self.lock()?;
+                    let stream = db::require_stream(&conn, launch.stream_id)?;
+                    antigravity::require_repository_trust(&conn, stream.repository_id)?;
+                }
+                self.launch_headless_session::<Antigravity, _>(id, launch, outcome)
+            }
+            SessionProvider::Codex => self.launch_codex_session(id, launch, outcome),
+        }
+    }
+
+    fn start_codex_thread(
+        &self,
+        rpc: &RpcConnection,
+        launch: &SessionLaunch<'_>,
+        environment: &Environment,
+        session_id: SessionId,
+        brief: &str,
+    ) -> Result<(String, Value), CoreError> {
+        let allow_cross_stream =
+            crate::settings::allow_cross_stream_and_automation_mcp(&*self.lock()?)?;
+        let mut settings = self.session_settings(
+            rpc,
+            &launch.execution_policy,
+            environment,
+            session_id,
+            brief,
+            launch.tool_scope(allow_cross_stream),
+        )?;
+        if let Some(level) = launch.approval_level {
+            level.apply_codex_thread(&mut settings);
+        }
+        if let (Value::Object(map), Some(model)) = (&mut settings, launch.model) {
+            let _previous = map.insert("model".to_owned(), Value::String(model.to_owned()));
+        }
+        let started = rpc
+            .request("thread/start", &settings, REQUEST_TIMEOUT)
+            .inspect_err(|_| {
+                self.revoke_control_session(session_id);
+            })?;
+        let thread_id = codex::required_str(&started, "/thread/id")?;
+        rpc.mark_loaded(&thread_id);
+        super::policy::verify_settings(&started, &launch.execution_policy)?;
+        Ok((thread_id, started))
+    }
+
+    fn launch_codex_session<F>(
+        &self,
+        id: ActionId,
+        launch: &SessionLaunch<'_>,
+        outcome: F,
+    ) -> Result<ActionOutcome, CoreError>
+    where
+        F: FnOnce(
+            &rusqlite::Transaction<'_>,
+            Session,
+            &str,
+            bool,
+        ) -> Result<ActionOutcome, CoreError>,
+    {
+        let SessionLaunch {
+            ref execution_policy,
+            approval_level,
+            stream_id,
+            prompt,
+            files,
+            effort,
+            ref task,
+            preview_setup,
+            ..
+        } = *launch;
+        let (prompt, files) = prompt_with_files(prompt, files)?;
+        let (environment, environment_created) = self.ensure_environment(id, stream_id)?;
+        let stream = db::require_stream(&*self.lock()?, stream_id)?;
+        let brief = self.brief_for(&stream, &environment)?;
+        let rpc = self.codex.connection()?;
+        let session_id = SessionId::generate();
+        let (thread_id, started) =
+            self.start_codex_thread(&rpc, launch, &environment, session_id, &brief)?;
+        let now = self.now();
+        let session = Session {
+            execution_policy: execution_policy.clone(),
+            approval_level,
+            id: session_id,
+            stream_id,
+            environment_id: environment.id,
+            provider: SessionProvider::Codex,
+            provider_thread_id: thread_id.clone(),
+            title: session_title(&prompt, task.as_ref()),
+            brief,
+            state: SessionState::Starting,
+            state_detail: None,
+            current_turn_id: None,
+            reviewed_turn_id: None,
+            ended_at: None,
+            task: task.clone(),
+            // What Codex actually picked (the user's config when not chosen here).
+            model: started
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            reasoning_effort: effort.map(ToOwned::to_owned).or_else(|| {
+                started
+                    .get("reasoningEffort")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            }),
+            created_at: now,
+            updated_at: now,
+        };
+        // Recorded before the first turn starts, so Codex's notifications for it
+        // always find their session.
+        self.record_new_session(id, &session, stream.repository_id, preview_setup)?;
+
+        self.sessions
+            .begin_turn_diff(&session, &environment, TurnPurpose::Task)?;
+        let turn_id = match start_turn(
+            &rpc,
+            &session,
+            &prompt,
+            &files,
+            TurnOptions {
+                model: None,
+                effort,
+                approval_level: None,
+                purpose: TurnPurpose::Task,
+            },
+            None,
+            true,
+        ) {
+            Ok(turn_id) => turn_id,
+            Err(error) => {
+                if preview_setup && let Some(repository_id) = stream.repository_id {
+                    self.clear_preview_setup(repository_id, session.id);
+                }
+                rpc.unload(&thread_id);
+                self.fail_session(id, session.id, &error.to_string())?;
+                return Err(error);
+            }
+        };
+        self.commit(id, |tx| {
+            let mut current = store::require_session(tx, session.id)?;
+            if current.state == SessionState::Starting {
+                current.state = SessionState::Working;
+                current.current_turn_id = Some(turn_id.clone());
+                current.updated_at = self.now();
+                store::settle_state(tx, &mut current)?;
+                store::save_session_state(tx, &current)?;
+            }
+            outcome(tx, current, &turn_id, environment_created)
+        })
+    }
+
+    /// Records a session that is starting, linked to its automation run if
+    /// it does one's work.
+    pub(super) fn record_new_session(
+        &self,
+        id: ActionId,
+        session: &Session,
+        repository_id: Option<crate::ids::RepositoryId>,
+        preview_setup: bool,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        store::insert_session(&tx, session)?;
+        crate::workflows::runs::link_session(&tx, id, session)?;
+        crate::workflows::attached::link_session(&tx, id, session.id)?;
+        db::insert_event(
+            &tx,
+            &self.event(
+                id,
+                Some(session.stream_id),
+                repository_id,
+                EventPayload::SessionStarted {
+                    session_id: session.id,
+                    provider: session.provider,
+                    title: session.title.clone(),
+                },
+            ),
+        )?;
+        tx.commit()?;
+        drop(conn);
+        if preview_setup && let Some(repository_id) = repository_id {
+            self.register_preview_setup(repository_id, session.id)?;
+        }
+        Ok(())
+    }
+
+    /// Marks a session failed with a reason, recording why.
+    pub(super) fn fail_session(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        message: &str,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut session = store::require_session(&tx, session_id)?;
+        session.state = SessionState::Failed;
+        session.state_detail = Some(message.to_owned());
+        session.current_turn_id = None;
+        session.updated_at = self.now();
+        store::save_session_state(&tx, &session)?;
+        db::insert_event(
+            &tx,
+            &self.event(
+                id,
+                Some(session.stream_id),
+                None,
+                EventPayload::SessionFailed {
+                    session_id,
+                    message: message.to_owned(),
+                },
+            ),
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.sessions.changed(session_id);
+        Ok(())
+    }
+
+    /// Marks the session as starting before asking Codex. A fast turn can start
+    /// and finish before `turn/start` even returns; its notifications then
+    /// move the session on, and nothing after may move it back.
+    fn mark_starting(&self, session_id: SessionId) -> Result<(), CoreError> {
+        let conn = self.lock()?;
+        let mut starting = store::require_session(&conn, session_id)?;
+        starting.state = SessionState::Starting;
+        starting.state_detail = None;
+        starting.current_turn_id = None;
+        starting.updated_at = self.now();
+        store::save_session_state(&conn, &starting)
+    }
+
+    pub(crate) fn send_follow_up(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        text: &str,
+        files: &[String],
+        options: TurnOptions<'_>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let admission = self.sessions.follow_up_admission(session_id)?;
+        let _admission = admission.lock()?;
+        self.send_follow_up_admitted(id, session_id, text, files, options)
+    }
+
+    fn send_follow_up_admitted(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        text: &str,
+        files: &[String],
+        options: TurnOptions<'_>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let (text, files) = prompt_with_files(text, files)?;
+        let TurnOptions {
+            model,
+            effort,
+            purpose,
+            approval_level,
+        } = options;
+        let session = store::require_session(&*self.lock()?, session_id)?;
+        let execution_policy = &session.execution_policy;
+        validate_follow_up(&session)?;
+        super::ApprovalLevel::validate(approval_level, session.provider, execution_policy)?;
+        self.reopen_if_ended(id, &session)?;
+        let environment = self.usable_environment(&session)?;
+        match session.provider {
+            SessionProvider::ClaudeCode => {
+                return self.headless_follow_up::<ClaudeProcess>(
+                    id,
+                    &session,
+                    &environment,
+                    &text,
+                    options,
+                );
+            }
+            SessionProvider::Pi => {
+                return self.headless_follow_up::<PiProcess>(
+                    id,
+                    &session,
+                    &environment,
+                    &text,
+                    options,
+                );
+            }
+            SessionProvider::Antigravity => {
+                antigravity::require_repository_trust(&*self.lock()?, environment.repository_id)?;
+                return self.headless_follow_up::<Antigravity>(
+                    id,
+                    &session,
+                    &environment,
+                    &text,
+                    options,
+                );
+            }
+            SessionProvider::Codex => {}
+        }
+
+        let rpc = self.codex.connection()?;
+        self.resume_codex_session(id, &rpc, &session, &environment)?;
+        let approval = approval_level
+            .or(session.approval_level)
+            .map(|level| -> Result<_, CoreError> {
+                let roots = if level.codex_workspace() && environment.repository_id.is_some() {
+                    self.codex_git_writable_roots(&environment)?
+                } else {
+                    Vec::new()
+                };
+                Ok(level.codex_turn(&roots))
+            })
+            .transpose()?;
+        self.mark_starting(session_id)?;
+        self.sessions
+            .begin_turn_diff(&session, &environment, purpose)?;
+        let turn_id = match start_turn(&rpc, &session, &text, &files, options, approval, false) {
+            Ok(turn_id) => turn_id,
+            Err(error) => {
+                let conn = self.lock()?;
+                let mut restored = session.clone();
+                restored.state_detail = Some(error.to_string());
+                restored.updated_at = self.now();
+                store::save_session_state(&conn, &restored)?;
+                return Err(error);
+            }
+        };
+        store::save_session_model(&*self.lock()?, session_id, model, effort)?;
+        self.commit(id, |tx| {
+            store::save_approval_level(tx, session_id, approval_level)?;
+            let mut current = store::require_session(tx, session_id)?;
+            if current.state == SessionState::Starting {
+                current.state = SessionState::Working;
+                current.current_turn_id = Some(turn_id.clone());
+                current.updated_at = self.now();
+                store::settle_state(tx, &mut current)?;
+                store::save_session_state(tx, &current)?;
+            }
+            self.sessions.wake_for_turn(tx, &current, Some(id))?;
+            let stream = db::require_stream(tx, current.stream_id)?;
+            Ok(ActionOutcome::SessionUpdated {
+                stream,
+                session: Box::new(current),
+            })
+        })
+    }
+
+    fn resume_codex_session(
+        &self,
+        id: ActionId,
+        rpc: &RpcConnection,
+        session: &Session,
+        environment: &Environment,
+    ) -> Result<(), CoreError> {
+        let session_id = session.id;
+        let execution_policy = &session.execution_policy;
+        if !rpc.is_loaded(&session.provider_thread_id) {
+            rpc.settle_unload(&session.provider_thread_id, REQUEST_TIMEOUT);
+            // Provider history lives outside MergeTray (in Codex's home). A moved
+            // worktree or a cleared history breaks resume; say so instead of
+            // pretending.
+            let settings = self.resume_settings(rpc, session, environment, false)?;
+            let resumed = rpc.request("thread/resume", &settings, REQUEST_TIMEOUT);
+            if let Ok(resumed) = &resumed {
+                super::policy::verify_settings(resumed, execution_policy)?;
+                self.sessions.import_codex_history(session_id, resumed)?;
+                store::save_session_model(
+                    &*self.lock()?,
+                    session_id,
+                    resumed.get("model").and_then(Value::as_str),
+                    resumed.get("reasoningEffort").and_then(Value::as_str),
+                )?;
+            }
+            if let Err(error) = resumed {
+                self.revoke_control_session(session_id);
+                let message = if error.to_string().contains("already has an active writer") {
+                    format!(
+                        "Codex has this session open in another app. Close the conversation there (or quit that app), then send your message again here. ({error})"
+                    )
+                } else {
+                    format!(
+                        "Codex couldn't resume this session ({error}). Start a new session to continue; this one's transcript stays here."
+                    )
+                };
+                self.fail_session(id, session_id, &message)?;
+                return Err(CoreError::invalid(message));
+            }
+            rpc.mark_loaded(&session.provider_thread_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interrupt_session(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.stop_turn(session_id)?;
+        self.commit(id, |tx| {
+            let current = store::require_session(tx, session_id)?;
+            let stream = db::require_stream(tx, current.stream_id)?;
+            Ok(ActionOutcome::SessionUpdated {
+                stream,
+                session: Box::new(current),
+            })
+        })
+    }
+
+    /// Asks the agent to stop the session's current turn: Codex is asked to
+    /// interrupt it; headless Claude Code's or Pi's process is stopped. The session
+    /// becomes interrupted when that's reported (or at once, if nothing is
+    /// running it anymore).
+    pub(crate) fn stop_turn(&self, session_id: SessionId) -> Result<(), CoreError> {
+        let session = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let mut session = store::require_session(&tx, session_id)?;
+            if !session.state.is_active() {
+                return Err(CoreError::invalid(
+                    "This session isn't working on anything.",
+                ));
+            }
+            let now = self.now();
+            for approval_id in store::expire_pending_approvals(&tx, session_id, now, false)? {
+                db::insert_event(
+                    &tx,
+                    &crate::events::Event {
+                        id: crate::ids::EventId::generate(),
+                        stream_id: Some(session.stream_id),
+                        repository_id: None,
+                        action_id: None,
+                        payload: EventPayload::ApprovalResolved {
+                            session_id,
+                            approval_id,
+                            status: ApprovalStatus::Expired,
+                            kind: None,
+                        },
+                        occurred_at: now,
+                    },
+                )?;
+            }
+            if session.current_turn_id.is_none() {
+                session.state = SessionState::Interrupted;
+                session.updated_at = now;
+                store::save_session_state(&tx, &session)?;
+            }
+            tx.commit()?;
+            session
+        };
+        self.sessions.changed(session_id);
+        let Some(turn_id) = session.current_turn_id.clone() else {
+            return Ok(());
+        };
+        super::results::unsuccessful(&*self.lock()?, session_id, "The task turn was cancelled.")?;
+        let stopped = match session.provider {
+            SessionProvider::ClaudeCode => ClaudeProcess::interrupt(&self.sessions, session_id),
+            SessionProvider::Pi => PiProcess::interrupt(&self.sessions, session_id),
+            SessionProvider::Antigravity => Antigravity::interrupt(&self.sessions, session_id),
+            SessionProvider::Codex => false,
+        };
+        if stopped {
+            // The provider records the interruption.
+        } else if let Some(rpc) = self
+            .codex
+            .running()
+            .filter(|_| session.provider == SessionProvider::Codex)
+        {
+            let _result = rpc.request(
+                "turn/interrupt",
+                &json!({ "threadId": session.provider_thread_id, "turnId": turn_id }),
+                Duration::from_secs(30),
+            )?;
+        } else {
+            // Nothing is running it anymore; record that it stopped.
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let _recorded = store::record_turn_finished(
+                &tx,
+                session_id,
+                &turn_id,
+                super::TurnStatus::Interrupted,
+                None,
+                self.now(),
+            )?;
+            let mut current = store::require_session(&tx, session_id)?;
+            current.state = SessionState::Interrupted;
+            current.current_turn_id = None;
+            current.updated_at = self.now();
+            store::save_session_state(&tx, &current)?;
+            tx.commit()?;
+            drop(conn);
+            self.sessions.changed(session_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_approval(
+        &self,
+        id: ActionId,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+    ) -> Result<ActionOutcome, CoreError> {
+        let stored = store::load_approval(&*self.lock()?, approval_id)?
+            .ok_or_else(|| CoreError::not_found("Approval", &approval_id))?;
+        if stored.approval.kind == ApprovalKind::WorkflowChange {
+            return self.resolve_workflow_change(id, &stored, decision);
+        }
+        if stored.approval.kind == ApprovalKind::ContextImage {
+            return self.resolve_context_image_approval(id, &stored, decision);
+        }
+        self.resolve_session_request(id, &stored, Some(decision), None)
+    }
+
+    pub(crate) fn answer_session_question(
+        &self,
+        id: ActionId,
+        approval_id: ApprovalId,
+        answers: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let stored = store::load_approval(&*self.lock()?, approval_id)?
+            .ok_or_else(|| CoreError::not_found("Approval", &approval_id))?;
+        if stored.request.get("async").and_then(Value::as_bool) == Some(true) {
+            return self.answer_async_question(id, &stored, &answers);
+        }
+        self.resolve_session_request(id, &stored, None, Some(answers))
+    }
+
+    fn answer_async_question(
+        &self,
+        id: ActionId,
+        stored: &store::StoredApproval,
+        answers: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<ActionOutcome, CoreError> {
+        validate_answer(stored, Some(answers))?;
+        let session = store::require_session(&*self.lock()?, stored.approval.session_id)?;
+        let approval_id = stored.approval.id;
+        let text = stored
+            .approval
+            .request
+            .questions
+            .iter()
+            .map(|question| {
+                format!(
+                    "{}\n{}",
+                    question.question,
+                    answers.get(&question.id).map_or_default(|a| a.join("\n"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if session.current_turn_id.is_some() {
+            let _steered = self.steer_session(id, session.id, &text, &[])?;
+        } else {
+            let _started = self.send_follow_up(
+                id,
+                session.id,
+                &text,
+                &[],
+                TurnOptions {
+                    model: None,
+                    effort: None,
+                    purpose: TurnPurpose::Task,
+                    approval_level: None,
+                },
+            )?;
+        }
+        let outcome = self.commit(id, |tx| {
+            let _resolved = store::resolve_approval(
+                tx,
+                approval_id,
+                ApprovalStatus::Accepted,
+                None,
+                self.now(),
+            )?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(session.stream_id),
+                    None,
+                    EventPayload::ApprovalResolved {
+                        session_id: session.id,
+                        approval_id,
+                        status: ApprovalStatus::Accepted,
+                        kind: Some(ApprovalKind::Question),
+                    },
+                ),
+            )?;
+            let mut current = store::require_session(tx, session.id)?;
+            store::settle_state(tx, &mut current)?;
+            store::save_session_state(tx, &current)?;
+            Ok(ActionOutcome::SessionUpdated {
+                stream: db::require_stream(tx, session.stream_id)?,
+                session: Box::new(current),
+            })
+        })?;
+        self.sessions.changed(session.id);
+        Ok(outcome)
+    }
+
+    fn approval_connection(
+        &self,
+        session: &Session,
+        generation: u64,
+    ) -> Option<ApprovalConnection> {
+        match session.provider {
+            SessionProvider::Codex => self
+                .codex
+                .running()
+                .filter(|rpc| rpc.generation == generation)
+                .map(ApprovalConnection::Codex),
+            SessionProvider::ClaudeCode => self
+                .sessions
+                .claude
+                .running(session.id)
+                .filter(|process| process.generation == generation)
+                .map(ApprovalConnection::Claude),
+            SessionProvider::Pi => self
+                .sessions
+                .pi
+                .running(session.id)
+                .filter(|process| process.generation == generation)
+                .map(ApprovalConnection::Pi),
+            SessionProvider::Antigravity => self
+                .sessions
+                .antigravity
+                .running(session.id)
+                .filter(|process| process.generation == generation)
+                .map(ApprovalConnection::Antigravity),
+        }
+    }
+
+    fn resolve_session_request(
+        &self,
+        id: ActionId,
+        stored: &store::StoredApproval,
+        decision: Option<ApprovalDecision>,
+        answers: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let approval_id = stored.approval.id;
+        validate_answer(stored, answers.as_ref())?;
+        let session = store::require_session(&*self.lock()?, stored.approval.session_id)?;
+        let generation = stored.connection_generation;
+        let Some(connection) = self.approval_connection(&session, generation) else {
+            let _expired = store::resolve_approval(
+                &*self.lock()?,
+                approval_id,
+                ApprovalStatus::Expired,
+                None,
+                self.now(),
+            )?;
+            self.sessions.changed(session.id);
+            return Err(CoreError::invalid(
+                "This request expired: the agent restarted since it asked. Send a follow-up to continue.",
+            ));
+        };
+        let policy = session.execution_policy;
+        if !policy.is_ordinary()
+            && matches!(
+                decision,
+                Some(ApprovalDecision::Accept | ApprovalDecision::AcceptForSession)
+            )
+        {
+            return Err(CoreError::invalid(
+                "A session with limited permissions cannot grant additional permissions.",
+            ));
+        }
+        let response = provider_response(session.provider, stored, decision, answers)?;
+
+        let status = if decision == Some(ApprovalDecision::Decline) {
+            ApprovalStatus::Declined
+        } else {
+            ApprovalStatus::Accepted
+        };
+        let session_id = stored.approval.session_id;
+        let outcome = self.commit(id, |tx| {
+            if !store::resolve_approval(tx, approval_id, status, decision, self.now())? {
+                return Err(CoreError::invalid(
+                    "This request was already answered or has expired.",
+                ));
+            }
+            // Keep an immediate provider result from expiring the request before its decision commits.
+            match &connection {
+                ApprovalConnection::Claude(process) => {
+                    process.respond(&stored.rpc_request_id, &response)?;
+                }
+                ApprovalConnection::Pi(process) => {
+                    process.respond_ui(&stored.rpc_request_id, &response)?;
+                }
+                ApprovalConnection::Antigravity(process) => {
+                    process.respond(&stored.rpc_request_id, &response)?;
+                }
+                ApprovalConnection::Codex(rpc) => rpc.respond(&stored.rpc_request_id, &response)?,
+            }
+            let mut session = store::require_session(tx, session_id)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(session.stream_id),
+                    None,
+                    EventPayload::ApprovalResolved {
+                        session_id,
+                        approval_id,
+                        status,
+                        kind: Some(stored.approval.kind),
+                    },
+                ),
+            )?;
+            session.updated_at = self.now();
+            store::settle_state(tx, &mut session)?;
+            store::save_session_state(tx, &session)?;
+            let stream = db::require_stream(tx, session.stream_id)?;
+            Ok(ActionOutcome::SessionUpdated {
+                stream,
+                session: Box::new(session),
+            })
+        })?;
+        self.sessions.changed(session_id);
+        Ok(outcome)
+    }
+
+    /// A follow-up reopens an ended session.
+    pub(super) fn reopen_if_ended(&self, id: ActionId, session: &Session) -> Result<(), CoreError> {
+        if session.ended_at.is_none() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        let mut reopened = session.clone();
+        reopened.ended_at = None;
+        reopened.updated_at = self.now();
+        store::save_session_marks(&conn, &reopened)?;
+        db::insert_event(
+            &conn,
+            &self.event(
+                id,
+                Some(session.stream_id),
+                None,
+                EventPayload::SessionReopened {
+                    session_id: session.id,
+                },
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// Marks the session's latest finished turn as reviewed by a person.
+    pub(crate) fn mark_session_reviewed(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.commit(id, |tx| {
+            let mut session = store::require_session(tx, session_id)?;
+            if session.state.is_active() {
+                return Err(CoreError::invalid(
+                    "Codex is still working; review it once the turn finishes.",
+                ));
+            }
+            let turn_id = store::latest_finished_turn(tx, session_id)?
+                .ok_or_else(|| CoreError::invalid("This session hasn't finished a turn yet."))?;
+            self.record_review(tx, id, &mut session, turn_id)?;
+            Ok(ActionOutcome::SessionUpdated {
+                stream: db::require_stream(tx, session.stream_id)?,
+                session: Box::new(session),
+            })
+        })
+    }
+
+    /// Records that a person reviewed a session's turn, once.
+    pub(crate) fn record_review(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: ActionId,
+        session: &mut Session,
+        turn_id: String,
+    ) -> Result<(), CoreError> {
+        // Keep the legacy cursor's covered history read, using recording order.
+        let _marks = tx.execute(
+            "INSERT OR IGNORE INTO read_marks (stream_id, source)
+             SELECT ?1, json_object('type', 'session_output', 'sessionId', session_id, 'turnId', turn_id)
+             FROM session_turns WHERE session_id = ?2 AND status != 'in_progress'
+             AND rowid <= (SELECT rowid FROM session_turns WHERE session_id = ?2 AND turn_id = ?3)",
+            rusqlite::params![session.stream_id, session.id, turn_id],
+        )?;
+        if session.reviewed_turn_id.as_deref() == Some(turn_id.as_str()) {
+            return Ok(());
+        }
+        session.reviewed_turn_id = Some(turn_id.clone());
+        session.updated_at = self.now();
+        store::save_session_marks(tx, session)?;
+        db::insert_event(
+            tx,
+            &self.event(
+                id,
+                Some(session.stream_id),
+                None,
+                EventPayload::SessionReviewed {
+                    session_id: session.id,
+                    turn_id,
+                },
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// Ends a session: nothing more to do in it. The stream stays open, the
+    /// transcript stays, and a follow-up reopens it.
+    pub(crate) fn end_session(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let admission = self.sessions.follow_up_admission(session_id)?;
+        let _admission = admission.lock()?;
+        let session = store::require_session(&*self.lock()?, session_id)?;
+        if session.state.is_active() {
+            return Err(CoreError::invalid(
+                "The session is still working. Interrupt it first, then end it.",
+            ));
+        }
+        // A headless agent's process isn't needed until a follow-up resumes it.
+        self.sessions.remove_headless(session_id);
+        let outcome = self.commit(id, |tx| {
+            let mut session = store::require_session(tx, session_id)?;
+            if session.state.is_active() {
+                return Err(CoreError::invalid(
+                    "The session is still working. Interrupt it first, then end it.",
+                ));
+            }
+            if session.ended_at.is_none() {
+                session.ended_at = Some(self.now());
+                session.updated_at = self.now();
+                store::save_session_marks(tx, &session)?;
+                db::insert_event(
+                    tx,
+                    &self.event(
+                        id,
+                        Some(session.stream_id),
+                        None,
+                        EventPayload::SessionEnded { session_id },
+                    ),
+                )?;
+            }
+            Ok(ActionOutcome::SessionUpdated {
+                stream: db::require_stream(tx, session.stream_id)?,
+                session: Box::new(session),
+            })
+        })?;
+        self.revoke_control_session(session_id);
+        self.sessions.changed(session_id);
+        Ok(outcome)
+    }
+
+    /// Streams a session's live updates to `sink`: first what's being written
+    /// now, then deltas, items, and change notices. Returns a detach token.
+    pub fn attach_session(
+        &self,
+        session_id: SessionId,
+        sink: SessionSink,
+    ) -> Result<u64, CoreError> {
+        let session = store::require_session(&*self.lock()?, session_id)?;
+        if session.provider == SessionProvider::Codex && !session.state.is_active() {
+            let history = self.codex.connection()?.request(
+                "thread/read",
+                &json!({ "threadId": session.provider_thread_id, "includeTurns": true }),
+                REQUEST_TIMEOUT,
+            )?;
+            self.sessions.import_codex_history(session_id, &history)?;
+        }
+        let token = self.sessions.attach(session_id, sink)?;
+        self.sessions.changed(session_id);
+        Ok(token)
+    }
+
+    pub fn detach_session(&self, session_id: SessionId, token: u64) -> Result<(), CoreError> {
+        self.sessions.detach(session_id, token)
+    }
+
+    /// Models an agent offers. Codex lists its own (starting it if needed);
+    /// Claude Code has no list, so its model aliases are offered; Pi lists
+    /// the models it is configured with.
+    pub fn list_models(&self, provider: SessionProvider) -> Result<Vec<ModelOption>, CoreError> {
+        match provider {
+            SessionProvider::ClaudeCode => return ClaudeProcess::models(self),
+            SessionProvider::Pi => return PiProcess::models(self),
+            SessionProvider::Antigravity => return Antigravity::models(self),
+            SessionProvider::Codex => {}
+        }
+        let rpc = self.codex.connection()?;
+        let mut models = Vec::new();
+        let mut cursor: Option<String> = None;
+        // A handful of pages at most; guards against a server that never ends.
+        for _page in 0..10 {
+            let listed =
+                rpc.request("model/list", &json!({ "cursor": cursor }), REQUEST_TIMEOUT)?;
+            models.extend(
+                listed
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(model_option),
+            );
+            cursor = listed
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(models)
+    }
+
+    /// Reserves a worktree while it is being recreated.
+    pub(crate) fn claim_environment(
+        &self,
+        environment: &Environment,
+        except: Option<SessionId>,
+    ) -> Result<EnvironmentClaim<'_>, CoreError> {
+        let mut starting = self
+            .starting
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+        if starting.contains(&environment.id) {
+            return Err(CoreError::Conflict {
+                message: "Another session is starting in this worktree. Wait for it to begin, then try again."
+                    .to_owned(),
+                stream_id: Some(environment.stream_id),
+                repository_id: environment.repository_id,
+            });
+        }
+        if let Some(other) = self.active_session_for_environment(environment, except)? {
+            return Err(CoreError::Conflict {
+                message: format!(
+                    "The session \u{201c}{}\u{201d} is still working here. Wait for it or interrupt it first.",
+                    other.title
+                ),
+                stream_id: Some(other.stream_id),
+                repository_id: environment.repository_id,
+            });
+        }
+        let _inserted = starting.insert(environment.id);
+        Ok(EnvironmentClaim {
+            starting: &self.starting,
+            environment_id: environment.id,
+        })
+    }
+
+    /// Whether any session may be changing this stream's worktree right now.
+    pub(crate) fn active_session_for_environment(
+        &self,
+        environment: &Environment,
+        except: Option<SessionId>,
+    ) -> Result<Option<Session>, CoreError> {
+        if environment.state != EnvironmentState::Active {
+            return Ok(None);
+        }
+        store::active_session_in_environment(&*self.lock()?, environment.id, except)
+    }
+}
+
+/// What `launch_session` starts.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionLaunch<'a> {
+    pub execution_policy: super::ExecutionPolicy,
+    /// The agent: Codex, or Claude Code or Pi inside MergeTray.
+    pub provider: SessionProvider,
+    pub stream_id: StreamId,
+    pub prompt: &'a str,
+    pub files: &'a [String],
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub approval_level: Option<super::ApprovalLevel>,
+    /// The automation run this session does the work of.
+    /// The agent task the session does, when one started it.
+    pub task: Option<AgentTask>,
+    /// Whether this session was launched to discover a repository's preview command.
+    pub preview_setup: bool,
+    /// Whether this session belongs to a workflow run with memory enabled.
+    pub workflow_memory: bool,
+}
+
+impl SessionLaunch<'_> {
+    pub(super) const fn tool_scope(
+        &self,
+        allow_cross_stream_and_automation_mcp: bool,
+    ) -> crate::external_actions::SessionToolScope {
+        crate::external_actions::SessionToolScope {
+            ordinary: self.execution_policy.is_ordinary(),
+            preview_setup: self.preview_setup,
+            active_review: matches!(self.task, Some(AgentTask::LocalReview { .. })),
+            workflow_memory: self.workflow_memory,
+            cross_stream_and_automation: self.execution_policy.is_ordinary()
+                && allow_cross_stream_and_automation_mcp,
+        }
+    }
+}
+
+/// A worktree reserved for a starting session; released when dropped.
+#[derive(Debug)]
+pub(crate) struct EnvironmentClaim<'a> {
+    starting: &'a Mutex<HashSet<EnvironmentId>>,
+    environment_id: EnvironmentId,
+}
+
+impl Drop for EnvironmentClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut starting) = self.starting.lock() {
+            let _removed = starting.remove(&self.environment_id);
+        }
+    }
+}
+
+/// Starts a turn. `model` and `effort` apply from this turn on; `None` keeps them.
+fn start_turn(
+    rpc: &RpcConnection,
+    session: &Session,
+    text: &str,
+    files: &[String],
+    options: TurnOptions<'_>,
+    approval: Option<Value>,
+    task_turn: bool,
+) -> Result<String, CoreError> {
+    if !session.execution_policy.is_ordinary() {
+        super::policy::verify_inventory(
+            rpc,
+            &session.provider_thread_id,
+            &session.execution_policy,
+        )?;
+    }
+    let input = input_with_images(text, files);
+    let mut params = approval.unwrap_or_else(|| json!({}));
+    let TurnOptions { model, effort, .. } = options;
+    if let Value::Object(map) = &mut params {
+        let _thread = map.insert("threadId".to_owned(), json!(session.provider_thread_id));
+        let _input = map.insert("input".to_owned(), json!(input));
+        if task_turn && let Some(schema) = session.task.as_ref().and_then(AgentTask::result_schema)
+        {
+            let _previous = map.insert("outputSchema".to_owned(), schema.clone());
+        }
+        if let Some(model) = model {
+            let _previous = map.insert("model".to_owned(), Value::String(model.to_owned()));
+        }
+        if let Some(effort) = effort {
+            let _previous = map.insert("effort".to_owned(), Value::String(effort.to_owned()));
+        }
+    }
+    let turn = rpc.request("turn/start", &params, REQUEST_TIMEOUT)?;
+    codex::required_str(&turn, "/turn/id")
+}
+
+fn model_option(model: &Value) -> Option<ModelOption> {
+    if model.get("hidden").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let id = model.get("id").and_then(Value::as_str)?.to_owned();
+    Some(ModelOption {
+        resolved_id: None,
+        display_name: model
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map_or_else(|| id.clone(), ToOwned::to_owned),
+        is_default: model
+            .get("isDefault")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        efforts: model
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .map_or_default(|efforts| {
+                efforts
+                    .iter()
+                    .filter_map(|effort| effort.get("reasoningEffort").and_then(Value::as_str))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            }),
+        default_effort: model
+            .get("defaultReasoningEffort")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        id,
+    })
+}
+
+enum ApprovalConnection {
+    Claude(Arc<ClaudeProcess>),
+    Pi(Arc<PiProcess>),
+    Antigravity(Arc<Antigravity>),
+    Codex(Arc<RpcConnection>),
+}
+
+/// What the agent is told about a person's answer, in its own protocol.
+fn provider_response(
+    provider: SessionProvider,
+    stored: &store::StoredApproval,
+    decision: Option<ApprovalDecision>,
+    answers: Option<std::collections::BTreeMap<String, Vec<String>>>,
+) -> Result<Value, CoreError> {
+    match provider {
+        SessionProvider::ClaudeCode => ClaudeProcess::approval_response(stored, decision, answers),
+        SessionProvider::Pi => PiProcess::approval_response(stored, decision, answers),
+        SessionProvider::Antigravity => Antigravity::approval_response(stored, decision, answers),
+        SessionProvider::Codex => {
+            if let Some(answers) = answers {
+                Ok(
+                    json!({ "answers": answers.into_iter().map(|(id, answers)| (id, json!({ "answers": answers }))).collect::<serde_json::Map<_, _>>() }),
+                )
+            } else if let Some(decision) = decision {
+                Ok(approval_response(
+                    stored.approval.kind,
+                    decision,
+                    &stored.request,
+                ))
+            } else {
+                Err(CoreError::invalid("No answer was provided."))
+            }
+        }
+    }
+}
+
+fn validate_follow_up(session: &Session) -> Result<(), CoreError> {
+    if session.state.is_active()
+        && (session.state != SessionState::WaitingForInput || session.current_turn_id.is_some())
+    {
+        return Err(CoreError::Conflict {
+            message: format!(
+                "{} is still working on this session. Wait for it to finish or interrupt it.",
+                session.provider.name()
+            ),
+            stream_id: Some(session.stream_id),
+            repository_id: None,
+        });
+    }
+    Ok(())
+}
+
+fn validate_answer(
+    stored: &store::StoredApproval,
+    answers: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+) -> Result<(), CoreError> {
+    if (stored.approval.kind == ApprovalKind::Question) != answers.is_some() {
+        return Err(CoreError::invalid(
+            "Use the question form to answer the agent's questions.",
+        ));
+    }
+    if stored.approval.status != ApprovalStatus::Pending {
+        return Err(CoreError::invalid(
+            "This request was already answered or has expired.",
+        ));
+    }
+    if let Some(answers) = answers {
+        let questions = &stored.approval.request.questions;
+        if questions.is_empty()
+            || questions.len() != answers.len()
+            || questions.iter().any(|question| {
+                answers.get(&question.id).is_none_or(|answer| {
+                    answer.is_empty() || answer.iter().any(|text| text.trim().is_empty())
+                })
+            })
+        {
+            return Err(CoreError::invalid(
+                "Answer every question before continuing.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The provider's response for a decision, by request kind.
+fn approval_response(kind: ApprovalKind, decision: ApprovalDecision, request: &Value) -> Value {
+    match kind {
+        ApprovalKind::Command | ApprovalKind::FileChange => json!({
+            "decision": match decision {
+                ApprovalDecision::Accept => "accept",
+                ApprovalDecision::AcceptForSession => "acceptForSession",
+                ApprovalDecision::Decline => "decline",
+            }
+        }),
+        ApprovalKind::Permissions => {
+            let requested = request
+                .get("permissions")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            // Grant exactly what was asked, dropping nulls; decline grants nothing.
+            let granted = match (decision, requested) {
+                (ApprovalDecision::Decline, _) | (_, Value::Null) => json!({}),
+                (_, Value::Object(map)) => Value::Object(
+                    map.into_iter()
+                        .filter(|(_, value)| !value.is_null())
+                        .collect(),
+                ),
+                (_, other) => other,
+            };
+            json!({
+                "permissions": granted,
+                "scope": if decision == ApprovalDecision::AcceptForSession { "session" } else { "turn" },
+            })
+        }
+        ApprovalKind::Question | ApprovalKind::WorkflowChange | ApprovalKind::ContextImage => {
+            json!({})
+        }
+    }
+}

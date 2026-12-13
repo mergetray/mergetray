@@ -1,0 +1,1355 @@
+// @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { act, Fragment, StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Window } from "happy-dom";
+import { Orientation, type DockviewApi } from "dockview-react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+import { backend } from "../api";
+import { currentToolsMenu, mockBackend, selectToolMenuItem } from "../api/mock";
+import type { AlphaFeature } from "../bindings/AlphaFeature";
+import type { ReadSource } from "../bindings/ReadSource";
+import { rememberTab } from "../lib/streamTabs";
+import {
+  defaultToolLayout,
+  rememberDefaultToolLayout,
+  rememberToolLayout,
+  rememberedToolLayout,
+  TOOL_LAYOUT_KEY,
+} from "../lib/toolLayouts";
+import { closePanelWindows, watchDockTabOverflow } from "./StreamToolDock";
+import { StreamView } from "./StreamView";
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("CSS", { ...globalThis.CSS, highlights: new Map() });
+  // happy-dom has no top layer for the Tools menu.
+  for (const method of ["showPopover", "hidePopover"])
+    Object.defineProperty(HTMLElement.prototype, method, {
+      configurable: true,
+      value: () => undefined,
+    });
+});
+afterEach(() => {
+  // Undocked windows outlive a stream, so close any a test left open.
+  closePanelWindows();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  document.body.replaceChildren();
+});
+
+const settle = async (ms = 300) => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+};
+
+async function streamIds() {
+  const [first, second] = await mockBackend.listStreams();
+  if (!first || !second) throw new Error("Expected two preview streams");
+  return [first.stream.id, second.stream.id] as const;
+}
+
+async function threeStreams() {
+  const [first, second, third] = await mockBackend.listStreams();
+  if (!first || !second || !third) throw new Error("Expected three preview streams");
+  return [first.stream.id, second.stream.id, third.stream.id] as const;
+}
+
+async function setAlpha(features: AlphaFeature[]) {
+  const settings = await mockBackend.settings();
+  await mockBackend.dispatch({
+    type: "set_settings",
+    settings: { ...settings, alphaFeatures: features },
+  });
+}
+
+/** Opens a stream, left on Context unless its layout says otherwise. */
+async function open(
+  streamId: string,
+  {
+    destination,
+    onMaximizePreview = () => undefined,
+    strict = false,
+  }: {
+    destination?: ReadSource;
+    onMaximizePreview?: (maximized: boolean) => void;
+    /** Renders as the app does, mounting effects twice. */
+    strict?: boolean;
+  } = {},
+) {
+  rememberTab(streamId, "context");
+  const client = new QueryClient();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const Mode = strict ? StrictMode : Fragment;
+  act(() => {
+    root.render(
+      <Mode>
+        <QueryClientProvider client={client}>
+          <StreamView
+            chrome={null}
+            streamId={streamId}
+            onSelectStream={() => undefined}
+            onLeaving={() => () => undefined}
+            onOpenWorkflow={() => undefined}
+            onOpenWorkflowRun={() => undefined}
+            onMaximizePreview={onMaximizePreview}
+            {...(destination === undefined ? {} : { destination })}
+          />
+        </QueryClientProvider>
+      </Mode>,
+    );
+  });
+  await settle();
+  return {
+    host,
+    close: () => {
+      act(() => {
+        root.unmount();
+      });
+      client.clear();
+      host.remove();
+    },
+  };
+}
+
+/** A tab's tool name, without its count or badge. */
+const label = (tab: Element) =>
+  tab.querySelector(".dv-default-tab-content")?.firstChild?.textContent?.trim() ?? "";
+
+/** Each dock group's tools, the selected one marked with a star. */
+function groups(host: HTMLElement) {
+  return [...host.querySelectorAll("[aria-label='Stream'] .dv-groupview")].map((group) =>
+    [...group.querySelectorAll(".dv-tab[role='tab']")].map((tab) =>
+      tab.getAttribute("aria-selected") === "true" ? `*${label(tab)}` : label(tab),
+    ),
+  );
+}
+
+function pressTab(host: HTMLElement, name: string) {
+  const tab = [...host.querySelectorAll("[aria-label='Stream'] .dv-tab[role='tab']")].find(
+    (item) => label(item) === name,
+  );
+  if (!tab) throw new Error(`No ${name} tab`);
+  act(() => {
+    tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+  });
+}
+
+function tabNamed(host: HTMLElement, name: string) {
+  const tab = [...host.querySelectorAll("[aria-label='Stream'] .dv-tab[role='tab']")].find(
+    (item) => label(item) === name,
+  );
+  if (!tab) throw new Error(`No ${name} tab`);
+  return tab;
+}
+
+/** Opens a tab's menu from its three-dot button and returns the menu's items. */
+function tabMenu(host: HTMLElement, name: string) {
+  const button = tabNamed(host, name).querySelector<HTMLButtonElement>(".dock-tab-more");
+  if (!button) throw new Error(`No menu button on the ${name} tab`);
+  act(() => {
+    button.click();
+  });
+  return [...document.querySelectorAll<HTMLButtonElement>(".dock-tab-menu [role='menuitem']")];
+}
+
+/** Chooses an entry from the app's View menu. */
+async function chooseTool(_host: HTMLElement, entry: string) {
+  const item = currentToolsMenu().find(
+    (candidate) => candidate.type === "item" && candidate.label === entry,
+  );
+  if (item?.type !== "item") throw new Error(`No ${entry} in the View menu`);
+  act(() => {
+    selectToolMenuItem(item.id);
+  });
+  await settle(50);
+}
+
+it("moves Tools out of the stream header and into the app View menu", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  expect(currentToolsMenu()).toEqual([]);
+
+  const stream = await open(id);
+  try {
+    const toolsButton = [
+      ...stream.host.querySelectorAll<HTMLButtonElement>(".stream-toolbar button"),
+    ].find((item) => item.textContent.trim() === "Tools");
+    expect(toolsButton).toBeUndefined();
+
+    const labels = currentToolsMenu()
+      .filter((entry) => entry.type !== "separator")
+      .map((entry) => entry.label);
+    expect(labels).toContain("Open panels");
+    expect(labels).toContain("Sessions");
+    expect(labels).toContain("Context");
+    expect(labels).toContain("Layout");
+    expect(labels).toContain("Save layout as default");
+    expect(labels).toContain("Reset layout");
+  } finally {
+    stream.close();
+  }
+
+  expect(currentToolsMenu()).toEqual([]);
+});
+
+const DEFAULT = [
+  ["*Sessions"],
+  ["*Context", "Build & Preview", "Code", "Pull Request", "Workflow", "Activity"],
+];
+
+it("closes Sessions, remembers it, and reopens it for a session link", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const session = (await mockBackend.streamDetail(id)).sessions[0]?.session;
+  if (!session) throw new Error("Expected a preview session");
+
+  const stream = await open(id);
+  try {
+    expect(groups(stream.host).flat()).toContain("*Sessions");
+    expect(stream.host.querySelector(".session-picker")).not.toBeNull();
+    await chooseTool(stream.host, "Sessions");
+    await chooseTool(stream.host, "Hide Sessions");
+    expect(groups(stream.host).flat().join()).not.toContain("Sessions");
+  } finally {
+    stream.close();
+  }
+
+  const restored = await open(id);
+  try {
+    expect(groups(restored.host).flat().join()).not.toContain("Sessions");
+  } finally {
+    restored.close();
+  }
+
+  const linked = await open(id, {
+    destination: { type: "session_output", sessionId: session.id, turnId: "linked-turn" },
+  });
+  try {
+    expect(groups(linked.host).flat()).toContain("*Sessions");
+    expect(linked.host.querySelector(".session-picker-title")?.textContent).toContain(
+      session.title,
+    );
+  } finally {
+    linked.close();
+  }
+});
+
+it("preserves an unsent answer when switching between Sessions and Code", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const outcome = await mockBackend.dispatch({
+    type: "start_session",
+    streamId: id,
+    executionPolicy: { kind: "ordinary" },
+    provider: "codex",
+    prompt: "ask",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  if (outcome.type !== "session_started") throw new Error("Expected a question session");
+  await settle(550);
+  const stream = await open(id, {
+    destination: {
+      type: "session_output",
+      sessionId: outcome.session.id,
+      turnId: outcome.session.currentTurnId ?? "",
+    },
+  });
+  try {
+    await chooseTool(stream.host, "Move to group with Context");
+    const receipt = () =>
+      stream.host.querySelector<HTMLElement>('form[aria-label="Codex question"] [role="checkbox"]');
+    const option = receipt();
+    if (!option) throw new Error("Expected the answer choices");
+    act(() => {
+      option.click();
+    });
+    expect(receipt()?.getAttribute("aria-checked")).toBe("true");
+    pressTab(stream.host, "Code");
+    await settle();
+    pressTab(stream.host, "Sessions");
+    await settle();
+    expect(receipt()?.getAttribute("aria-checked")).toBe("true");
+  } finally {
+    stream.close();
+  }
+});
+
+it("arranges tools from the Tools menu", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const stream = await open(id);
+  try {
+    expect(groups(stream.host)).toEqual(DEFAULT);
+    await chooseTool(stream.host, "Move tab right");
+    expect(groups(stream.host)[1]?.slice(0, 2)).toEqual(["Build & Preview", "*Context"]);
+    await chooseTool(stream.host, "Move tab left");
+    expect(groups(stream.host)).toEqual(DEFAULT);
+
+    await chooseTool(stream.host, "Pull Request");
+    await chooseTool(stream.host, "Split right");
+    expect(groups(stream.host)).toEqual([
+      ["*Sessions"],
+      ["Context", "Build & Preview", "Code", "Workflow", "*Activity"],
+      ["*Pull Request"],
+    ]);
+    await chooseTool(stream.host, "Move to group with Activity");
+    expect(groups(stream.host)).toEqual([
+      ["*Sessions"],
+      ["Context", "Build & Preview", "Code", "Workflow", "Activity", "*Pull Request"],
+    ]);
+    await chooseTool(stream.host, "Split below");
+    expect(groups(stream.host)).toHaveLength(3);
+
+    await chooseTool(stream.host, "Hide Pull Request");
+    expect(groups(stream.host).flat().join()).not.toContain("Pull Request");
+    await chooseTool(stream.host, "Pull Request");
+    expect(groups(stream.host).flat()).toContain("*Pull Request");
+  } finally {
+    stream.close();
+  }
+});
+
+it("restores a split layout with the selected tool in each group", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const first = await open(id);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  pressTab(first.host, "Build & Preview");
+  await settle();
+  const arranged = groups(first.host);
+  expect(arranged).toEqual([
+    ["*Sessions"],
+    ["Context", "*Build & Preview", "Code", "Workflow", "Activity"],
+    ["*Pull Request"],
+  ]);
+  first.close();
+
+  const again = await open(id);
+  try {
+    expect(groups(again.host)).toEqual(arranged);
+  } finally {
+    again.close();
+  }
+});
+
+it("uses the same layout for every stream", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = await open(one);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  const split = groups(first.host);
+  first.close();
+
+  const other = await open(two);
+  expect(groups(other.host)).toEqual(split);
+  // Rearranging any stream changes it for all of them.
+  await chooseTool(other.host, "Move to group with Activity");
+  const moved = groups(other.host);
+  expect(moved).toHaveLength(2);
+  other.close();
+
+  const back = await open(one);
+  try {
+    expect(groups(back.host)).toEqual(moved);
+  } finally {
+    back.close();
+  }
+});
+
+it("resets the layout for every stream", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = await open(one);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  first.close();
+
+  const other = await open(two);
+  await chooseTool(other.host, "Reset layout");
+  expect(groups(other.host)).toEqual(DEFAULT);
+  other.close();
+
+  const back = await open(one);
+  try {
+    expect(groups(back.host)).toEqual(DEFAULT);
+  } finally {
+    back.close();
+  }
+});
+
+it("opens at its destination over a restored layout", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const first = await open(id);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  first.close();
+
+  const update = await open(id, { destination: { type: "pull_request_update", eventId: "e" } });
+  try {
+    const restored = groups(update.host);
+    expect(restored).toHaveLength(3);
+    expect(restored.flat()).toContain("*Activity");
+    expect(restored.flat()).toContain("*Pull Request");
+  } finally {
+    update.close();
+  }
+});
+
+/** Adds a retired tool to a saved layout: in a group of its own, and beside every tool. */
+function withRetiredTool(layout: unknown) {
+  if (
+    typeof layout !== "object" ||
+    layout === null ||
+    !("panels" in layout) ||
+    typeof layout.panels !== "object" ||
+    !("grid" in layout) ||
+    typeof layout.grid !== "object" ||
+    layout.grid === null ||
+    !("root" in layout.grid)
+  )
+    throw new Error("Expected a saved layout");
+  const retire = (node: unknown): unknown => {
+    if (typeof node !== "object" || node === null || !("data" in node)) return node;
+    if (Array.isArray(node.data)) {
+      const children: unknown[] = node.data.map(retire);
+      return {
+        ...node,
+        data: [
+          ...children,
+          { type: "leaf", size: 100, data: { id: "retired-group", views: ["retired"] } },
+        ],
+      };
+    }
+    const data: unknown = node.data;
+    if (typeof data === "object" && data !== null && "views" in data && Array.isArray(data.views)) {
+      const views: unknown[] = data.views;
+      return { ...node, data: { ...data, views: ["retired", ...views], activeView: "retired" } };
+    }
+    return node;
+  };
+  return {
+    ...layout,
+    grid: { ...layout.grid, root: retire(layout.grid.root) },
+    panels: {
+      ...layout.panels,
+      retired: { id: "retired", contentComponent: "tool", title: "Old" },
+    },
+    activeGroup: "retired-group",
+  };
+}
+
+it("leaves out tools it doesn't know and keeps the rest of a layout", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const first = await open(id);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  const arranged = groups(first.host);
+  first.close();
+
+  rememberToolLayout("workflow", withRetiredTool(rememberedToolLayout("workflow")));
+  const fromUnknown = await open(id);
+  try {
+    expect(
+      groups(fromUnknown.host).map((group) => group.map((tool) => tool.replace("*", ""))),
+    ).toEqual(arranged.map((group) => group.map((tool) => tool.replace("*", ""))));
+    expect(
+      groups(fromUnknown.host).every((group) => group.some((tool) => tool.startsWith("*"))),
+    ).toBe(true);
+  } finally {
+    fromUnknown.close();
+  }
+});
+
+it("falls back to the built-in tools from a damaged layout", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  rememberToolLayout("workflow", { grid: {}, panels: { retired: {} } });
+  const fromRetired = await open(id);
+  expect(groups(fromRetired.host)).toEqual(DEFAULT);
+  fromRetired.close();
+
+  localStorage.setItem(TOOL_LAYOUT_KEY, "{damaged");
+  const fromDamaged = await open(id);
+  try {
+    expect(groups(fromDamaged.host)).toEqual(DEFAULT);
+  } finally {
+    fromDamaged.close();
+  }
+});
+
+const SPLIT = [
+  ["*Sessions"],
+  ["Context", "Build & Preview", "Code", "Workflow", "*Activity"],
+  ["*Pull Request"],
+];
+
+it("opens in the saved default until you arrange the tools", async () => {
+  await setAlpha([]);
+  const [one, two, three] = await threeStreams();
+  const first = await open(one);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  await chooseTool(first.host, "Save layout as default");
+  first.close();
+  // Arranging before saving the default was itself remembered; drop it.
+  localStorage.removeItem(TOOL_LAYOUT_KEY);
+
+  const second = await open(two);
+  expect(groups(second.host)).toEqual(SPLIT);
+  second.close();
+  // Showing the default saves nothing.
+  expect(rememberedToolLayout("workflow")).toBeNull();
+
+  // Rearranging changes every stream, and leaves the default alone.
+  const third = await open(three);
+  await chooseTool(third.host, "Move to group with Activity");
+  const moved = groups(third.host);
+  expect(moved).toHaveLength(2);
+  third.close();
+  const secondAgain = await open(two);
+  expect(groups(secondAgain.host)).toEqual(moved);
+  secondAgain.close();
+
+  const reset = await open(one);
+  try {
+    await chooseTool(reset.host, "Reset layout");
+    expect(groups(reset.host)).toEqual(SPLIT);
+  } finally {
+    reset.close();
+  }
+});
+
+it("opens a terminal without saving an override of the default layout", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = await open(one);
+  await chooseTool(first.host, "Sessions");
+  await chooseTool(first.host, "Hide Sessions");
+  await chooseTool(first.host, "Save layout as default");
+
+  const second = await open(two);
+  try {
+    expect(groups(second.host)).toEqual(DEFAULT.slice(1));
+    const terminal = second.host.querySelector<HTMLButtonElement>(".stream-footer-terminal");
+    if (!terminal) throw new Error("Expected the Terminal button");
+    act(() => {
+      terminal.click();
+    });
+    await settle();
+    expect(groups(second.host).flat()).toContain("*Sessions");
+    expect(second.host.querySelector('[aria-label="Terminal"]:not([hidden])')).not.toBeNull();
+  } finally {
+    second.close();
+  }
+
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Hide Pull Request");
+  const replacement = groups(first.host);
+  await chooseTool(first.host, "Save layout as default");
+  first.close();
+
+  const reopened = await open(two);
+  try {
+    expect(groups(reopened.host)).toEqual(replacement);
+    await chooseTool(reopened.host, "Sessions");
+    expect(rememberedToolLayout("workflow")).not.toBeNull();
+  } finally {
+    reopened.close();
+  }
+});
+
+it("resets a stream to the default, or to the built-in tools without one", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const first = await open(one);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  pressTab(first.host, "Context");
+  await settle();
+  const comment = () =>
+    first.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Comment"]');
+  const typeComment = () => {
+    act(() => {
+      const field = comment();
+      if (!field) throw new Error("Expected the Context comment composer");
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        field,
+        "An unsent comment",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  typeComment();
+  await chooseTool(first.host, "Reset layout");
+  expect(groups(first.host)).toEqual(DEFAULT);
+  expect(rememberedToolLayout("workflow")).toBeNull();
+  expect(comment()?.value).toBe("An unsent comment");
+
+  // Rearranging after a reset saves for the stream again.
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Hide Pull Request");
+  expect(rememberedToolLayout("workflow")).not.toBeNull();
+  pressTab(first.host, "Context");
+  await settle();
+  const closed = groups(first.host);
+  await chooseTool(first.host, "Save layout as default");
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  pressTab(first.host, "Context");
+  await settle();
+  typeComment();
+  await chooseTool(first.host, "Reset layout");
+  expect(groups(first.host)).toEqual(closed);
+  expect(comment()?.value).toBe("An unsent comment");
+  first.close();
+
+  const again = await open(one);
+  try {
+    expect(groups(again.host)).toEqual(closed);
+    expect(rememberedToolLayout("workflow")).toBeNull();
+  } finally {
+    again.close();
+  }
+});
+
+it("restores an intentionally empty layout and falls back if every tool is retired", async () => {
+  await setAlpha([]);
+  const [one, two, three] = await threeStreams();
+  const first = await open(one);
+  for (const name of groups(first.host).flat()) {
+    const hide = tabMenu(first.host, name.replace("*", "")).find(
+      (item) => item.textContent === "Hide panel",
+    );
+    act(() => {
+      hide?.click();
+    });
+    await settle(50);
+  }
+  expect(groups(first.host)).toEqual([]);
+  first.close();
+
+  const reopened = await open(one);
+  expect(groups(reopened.host)).toEqual([]);
+  await chooseTool(reopened.host, "Save layout as default");
+  reopened.close();
+
+  const second = await open(two);
+  try {
+    expect(groups(second.host)).toEqual([]);
+    await chooseTool(second.host, "Context");
+    await chooseTool(second.host, "Reset layout");
+    expect(groups(second.host)).toEqual([]);
+  } finally {
+    second.close();
+  }
+
+  rememberDefaultToolLayout("workflow", withRetiredTool(defaultToolLayout("workflow")));
+  const third = await open(three);
+  try {
+    expect(groups(third.host)).toEqual(DEFAULT);
+  } finally {
+    third.close();
+  }
+});
+
+it("opens with the rest of a default that names a tool it doesn't know", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = await open(one);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  await chooseTool(first.host, "Save layout as default");
+  first.close();
+  rememberDefaultToolLayout("workflow", withRetiredTool(defaultToolLayout("workflow")));
+
+  const second = await open(two);
+  try {
+    expect(groups(second.host).map((group) => group.map((tool) => tool.replace("*", "")))).toEqual(
+      SPLIT.map((group) => group.map((tool) => tool.replace("*", ""))),
+    );
+    await chooseTool(second.host, "Hide Sessions");
+    expect(groups(second.host).flat()).not.toContain("*Sessions");
+  } finally {
+    second.close();
+  }
+});
+
+it.each([false, true])(
+  "expands Sessions after closing a pruned split (nested split: %s)",
+  async (nested) => {
+    await setAlpha([]);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1000);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const [id] = await streamIds();
+    const leaf = (id: string, size: number) => ({
+      type: "leaf",
+      size,
+      data: { id, views: [id], activeView: id },
+    });
+    const panels = Object.fromEntries(
+      ["Sessions", "Context", "Retired", ...(nested ? ["Code"] : [])].map((title) => {
+        const id = title.toLowerCase();
+        return [id, { id, title, contentComponent: "tool", tabComponent: "tool" }];
+      }),
+    );
+    rememberDefaultToolLayout("workflow", {
+      sessionsDocked: true,
+      panels,
+      activeGroup: "context",
+      grid: {
+        width: 1000,
+        height: 600,
+        orientation: Orientation.HORIZONTAL,
+        root: {
+          type: "branch",
+          data: [
+            leaf("sessions", 500),
+            {
+              type: "branch",
+              size: 500,
+              data: [
+                nested
+                  ? { type: "branch", size: 300, data: [leaf("context", 200), leaf("code", 300)] }
+                  : leaf("context", 300),
+                leaf("retired", 300),
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const stream = await open(id);
+    try {
+      expect(groups(stream.host)).toEqual([
+        ["*Sessions"],
+        ["*Context"],
+        ...(nested ? [["*Code"]] : []),
+      ]);
+      const width = (name: string) =>
+        stream.host
+          .querySelector(`[aria-label="${name}"][role="tab"]`)
+          ?.closest<HTMLElement>(".dv-view")?.style.width;
+      expect(width("Sessions")).toBe("500px");
+      if (nested) {
+        expect(width("Context")).toBe("200px");
+        expect(width("Code")).toBe("300px");
+        pressTab(stream.host, "Code");
+        await settle();
+        await chooseTool(stream.host, "Hide Code");
+        pressTab(stream.host, "Context");
+        await settle();
+      }
+      await chooseTool(stream.host, "Hide Context");
+      expect(width("Sessions")).toBe("1000px");
+    } finally {
+      stream.close();
+    }
+  },
+);
+
+it("keeps Build & Preview expanded while another group has focus", async () => {
+  await setAlpha(["expand_build_preview"]);
+  const [id] = await streamIds();
+  const maximized: boolean[] = [];
+  const stream = await open(id, {
+    onMaximizePreview: (value) => {
+      maximized.push(value);
+    },
+  });
+  try {
+    await chooseTool(stream.host, "Build & Preview");
+    expect(maximized.at(-1)).toBe(true);
+    await chooseTool(stream.host, "Split right");
+    pressTab(stream.host, "Code");
+    await settle();
+    expect(groups(stream.host)).toEqual([
+      ["*Sessions"],
+      ["Context", "*Code", "Pull Request", "Workflow", "Activity"],
+      ["*Build & Preview"],
+    ]);
+    expect(maximized.at(-1)).toBe(true);
+
+    pressTab(stream.host, "Context");
+    await settle();
+    expect(maximized.at(-1)).toBe(true);
+  } finally {
+    stream.close();
+    await setAlpha([]);
+  }
+});
+
+it("stacks the panel separator below modals and above sticky pane headers", async () => {
+  const styles = document.createElement("style");
+  styles.textContent = readFileSync("src/styles.css", "utf8");
+  const dockview = document.createElement("style");
+  dockview.textContent = readFileSync(
+    "node_modules/dockview-react/dist/styles/dockview.css",
+    "utf8",
+  );
+  // Append dockview.css after styles.css to ensure selector specificity wins regardless of bundle order.
+  document.head.append(styles, dockview);
+  const [id] = await streamIds();
+  const stream = await open(id);
+  try {
+    const sash = stream.host.querySelector<HTMLElement>(".stream-tool-dock .dv-sash");
+    if (!sash) throw new Error("Expected a dock sash");
+    const zIndex = Number(getComputedStyle(sash).zIndex);
+    expect(zIndex).toBeGreaterThan(5);
+    expect(zIndex).toBeLessThan(50);
+  } finally {
+    stream.close();
+    styles.remove();
+    dockview.remove();
+  }
+});
+
+it("gives the leftmost tab in a group the same leading spacing as the gap to its right", async () => {
+  const styles = document.createElement("style");
+  styles.textContent = readFileSync("src/styles.css", "utf8");
+  const dockview = document.createElement("style");
+  dockview.textContent = readFileSync(
+    "node_modules/dockview-react/dist/styles/dockview.css",
+    "utf8",
+  );
+  // Append dockview.css after styles.css to ensure selector specificity wins regardless of bundle order.
+  document.head.append(styles, dockview);
+  const [id] = await streamIds();
+  const stream = await open(id);
+  try {
+    const header = [
+      ...stream.host.querySelectorAll<HTMLElement>(
+        ".stream-tool-dock .dv-tabs-and-actions-container",
+      ),
+    ].find((el) => el.querySelectorAll(".dv-tab").length >= 2);
+    if (!header) throw new Error("Expected a dock tab group with at least two tabs");
+    const [firstTab, secondTab] = header.querySelectorAll<HTMLElement>(".dv-tab");
+    if (!firstTab || !secondTab) throw new Error("Expected two tabs");
+
+    const toPx = (value: string): number => {
+      if (value.endsWith("rem")) return Number.parseFloat(value) * 16;
+      if (value.endsWith("px")) return Number.parseFloat(value);
+      return Number.parseFloat(value) || 0;
+    };
+
+    const headerStyle = getComputedStyle(header);
+    const tabsContainer = header.querySelector<HTMLElement>(".dv-tabs-container");
+    const containerStyle = tabsContainer ? getComputedStyle(tabsContainer) : null;
+    const firstStyle = getComputedStyle(firstTab);
+    const secondStyle = getComputedStyle(secondTab);
+
+    const leftOfFirst =
+      toPx(headerStyle.paddingLeft) +
+      (containerStyle ? toPx(containerStyle.paddingLeft) : 0) +
+      toPx(firstStyle.paddingLeft);
+    const rightOfFirst = toPx(firstStyle.paddingRight) + toPx(secondStyle.paddingLeft);
+
+    expect(rightOfFirst).toBeGreaterThan(0);
+    expect(leftOfFirst).toBe(rightOfFirst);
+  } finally {
+    stream.close();
+    styles.remove();
+    dockview.remove();
+  }
+});
+
+it("ends every tab with a menu button, and has no close button", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const stream = await open(one);
+  try {
+    const tabs = [...stream.host.querySelectorAll("[aria-label='Stream'] .dv-tab[role='tab']")];
+    expect(tabs.length).toBeGreaterThan(1);
+    for (const tab of tabs) {
+      const last = tab.querySelector(".dv-default-tab")?.lastElementChild;
+      expect(last?.classList).toContain("dock-tab-more");
+      expect(last?.getAttribute("aria-label")).toBe(`${label(tab)} options`);
+    }
+    expect(stream.host.querySelector(".dv-default-tab-action")).toBeNull();
+  } finally {
+    stream.close();
+  }
+});
+
+it("hides a panel from its tab's menu", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const stream = await open(one);
+  try {
+    const items = tabMenu(stream.host, "Code");
+    expect(items.map((item) => item.textContent)).toEqual(["Hide panel", "Undock"]);
+    act(() => {
+      items[0]?.click();
+    });
+    await settle(50);
+    expect(groups(stream.host).flat()).not.toContain("Code");
+    expect(document.querySelector(".dock-tab-menu")).toBeNull();
+  } finally {
+    stream.close();
+  }
+});
+
+it("undocks a panel into a window of its own", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const stream = await open(one);
+  const opened = vi.spyOn(window, "open").mockReturnValue(null);
+  try {
+    const undock = tabMenu(stream.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    await settle(50);
+    expect(opened).toHaveBeenCalledOnce();
+    expect(String(opened.mock.calls[0]?.[0])).toMatch(
+      /\/popout\.html\?window=[\w-]+&from=main&left=-?\d+&top=-?\d+$/,
+    );
+    // A window that doesn't open leaves the panel where it was.
+    expect(
+      groups(stream.host)
+        .flat()
+        .map((name) => name.replace("*", "")),
+    ).toContain("Code");
+  } finally {
+    stream.close();
+  }
+});
+
+it("offers Undock for Build & Preview, whose view follows it", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const stream = await open(one);
+  try {
+    expect(tabMenu(stream.host, "Build & Preview").map((item) => item.textContent)).toEqual([
+      "Hide panel",
+      "Undock",
+    ]);
+  } finally {
+    stream.close();
+  }
+});
+
+/**
+ * Stands in for an undocked window. The app's run on the main window's
+ * JavaScript; this one shares the test's page, and its dock is drawn there.
+ */
+function fakePanelWindow() {
+  const events = new EventTarget();
+  const close = vi.fn(() => {
+    events.dispatchEvent(new Event("pagehide"));
+  });
+  const own: Record<PropertyKey, unknown> = {
+    close,
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
+  };
+  const panelWindow = new Proxy(window, {
+    get: (target, key): unknown => {
+      if (key in own) return own[key];
+      const value: unknown = Reflect.get(target, key);
+      return value;
+    },
+  });
+  vi.spyOn(window, "open").mockReturnValue(panelWindow);
+  return { panelWindow, close };
+}
+
+/** The tabs in the undocked window's dock. */
+const tabsIn = (doc: Document) =>
+  [...doc.querySelectorAll(".stream-tool-window-root .dv-tab[role='tab']")].map((tab) =>
+    label(tab),
+  );
+const docked = (host: HTMLElement) =>
+  groups(host)
+    .flat()
+    .map((name) => name.replace("*", ""));
+
+it("moves an undocked panel into its window's own dock, and back", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const stream = await open(one);
+  const { panelWindow, close } = fakePanelWindow();
+  const closeNative = vi.spyOn(backend, "closePanelWindow");
+  try {
+    const undock = tabMenu(stream.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(panelWindow.document)).toEqual(["Code"]);
+    expect(docked(stream.host)).not.toContain("Code");
+    // The View menu still counts it as open.
+    const openPanels = currentToolsMenu().flatMap((entry) =>
+      entry.type === "item" ? [entry.label] : entry.type === "heading" ? [`# ${entry.label}`] : [],
+    );
+    expect(openPanels.slice(0, openPanels.indexOf("# Layout"))).toContain("Code");
+    expect(openPanels).not.toContain("# Hidden panels");
+
+    act(() => {
+      panelWindow.document
+        .querySelector<HTMLButtonElement>(".stream-tool-window-root .dock-tab-more")
+        ?.click();
+    });
+    const back = [
+      ...panelWindow.document.querySelectorAll<HTMLButtonElement>(
+        ".dock-tab-menu [role='menuitem']",
+      ),
+    ].find((item) => item.textContent === "Dock");
+    act(() => {
+      back?.click();
+    });
+    await settle();
+    expect(docked(stream.host)).toContain("Code");
+    // The emptied window closes. A native window doesn't close for
+    // \`window.close()\` from the main window, so the app closes it too.
+    expect(close).toHaveBeenCalled();
+    expect(closeNative).toHaveBeenCalledWith(expect.stringMatching(/^panel-/));
+  } finally {
+    closeNative.mockRestore();
+    stream.close();
+  }
+});
+
+it("puts an undocked window's panels back in the main window when it closes", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const stream = await open(one);
+  const { panelWindow } = fakePanelWindow();
+  try {
+    const undock = tabMenu(stream.host, "Activity").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(panelWindow.document)).toEqual(["Activity"]);
+    act(() => {
+      panelWindow.dispatchEvent(new Event("pagehide"));
+    });
+    await settle();
+    expect(docked(stream.host)).toContain("Activity");
+  } finally {
+    stream.close();
+  }
+});
+
+it("keeps track of an undocked window's dock when effects mount twice, as in the app", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const stream = await open(one, { strict: true });
+  const { panelWindow } = fakePanelWindow();
+  try {
+    const undock = tabMenu(stream.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(panelWindow.document)).toEqual(["Code"]);
+    const labels = currentToolsMenu().flatMap((entry) =>
+      entry.type === "item" ? [entry.label] : entry.type === "heading" ? [`# ${entry.label}`] : [],
+    );
+    expect(labels).not.toContain("# Hidden panels");
+  } finally {
+    stream.close();
+  }
+});
+
+it("sends Panels menu updates one at a time, so an older one can't land last", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const send = backend.setToolsMenu.bind(backend);
+  let inFlight = 0;
+  let most = 0;
+  // Each update takes a moment, as a real request to the app does.
+  const spy = vi.spyOn(backend, "setToolsMenu").mockImplementation(async (entries) => {
+    inFlight += 1;
+    most = Math.max(most, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await send(entries);
+    inFlight -= 1;
+  });
+  const stream = await open(one, { strict: true });
+  try {
+    await settle(100);
+    expect(most).toBe(1);
+    expect(currentToolsMenu()).not.toEqual([]);
+  } finally {
+    stream.close();
+    spy.mockRestore();
+  }
+});
+
+it("keeps undocked windows open between streams, then fills them again", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const { panelWindow, close } = fakePanelWindow();
+  const first = await open(one);
+  const undock = tabMenu(first.host, "Code").find((item) => item.textContent === "Undock");
+  act(() => {
+    undock?.click();
+  });
+  act(() => {
+    panelWindow.dispatchEvent(new Event("load"));
+  });
+  await settle();
+  expect(tabsIn(panelWindow.document)).toEqual(["Code"]);
+
+  // No stream open: the window stays, empty, and says so.
+  first.close();
+  expect(close).not.toHaveBeenCalled();
+  expect(tabsIn(panelWindow.document)).toEqual([]);
+  expect(panelWindow.document.querySelector(".stream-tool-window-empty")?.textContent).toContain(
+    "No stream open",
+  );
+
+  // The next stream puts its panels back where they were.
+  const second = await open(two);
+  try {
+    expect(tabsIn(panelWindow.document)).toEqual(["Code"]);
+    expect(docked(second.host)).not.toContain("Code");
+  } finally {
+    second.close();
+  }
+});
+
+it("remembers undocked windows with the layout, through the app closing, and opens them again", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const first = fakePanelWindow();
+  const stream = await open(one);
+  try {
+    const undock = tabMenu(stream.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      first.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(first.panelWindow.document)).toEqual(["Code"]);
+    // The app going away closes its windows, which mustn't bring their
+    // panels home and save that.
+    act(() => {
+      closePanelWindows();
+    });
+    await settle();
+  } finally {
+    stream.close();
+  }
+  expect(JSON.stringify(rememberedToolLayout("workflow"))).toContain('"windows"');
+
+  const second = fakePanelWindow();
+  // The spy fakePanelWindow set up.
+  const opened = vi.spyOn(window, "open");
+  const again = await open(one);
+  try {
+    expect(opened).toHaveBeenCalledWith(
+      expect.stringMatching(/left=.*top=/),
+      expect.stringMatching(/^panel-/),
+      expect.stringMatching(/width=\d+,height=\d+/),
+    );
+    act(() => {
+      second.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(second.panelWindow.document)).toEqual(["Code"]);
+    expect(docked(again.host)).not.toContain("Code");
+  } finally {
+    again.close();
+  }
+});
+
+it("saves undocked windows in the default, and opens them for streams that follow it", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = fakePanelWindow();
+  const stream = await open(one);
+  try {
+    const undock = tabMenu(stream.host, "Activity").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      first.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    await chooseTool(stream.host, "Save layout as default");
+    act(() => {
+      closePanelWindows();
+    });
+    await settle();
+  } finally {
+    stream.close();
+  }
+
+  const second = fakePanelWindow();
+  const other = await open(two);
+  try {
+    act(() => {
+      second.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(second.panelWindow.document)).toEqual(["Activity"]);
+    expect(docked(other.host)).not.toContain("Activity");
+  } finally {
+    other.close();
+  }
+});
+
+it("demotes right-pane primary actions when a visible approval card already owns the primary CTA", async () => {
+  await setAlpha([]);
+  const streams = await mockBackend.listStreams();
+  const search = streams.find((item) => item.stream.title === "Search by instructor");
+  if (!search) throw new Error("Expected Search by instructor preview stream");
+  const realDetail = await mockBackend.streamDetail(search.stream.id);
+  const firstSession = realDetail.sessions[0];
+  if (!firstSession) throw new Error("Expected a session on Search by instructor");
+  const sessionId = firstSession.session.id;
+
+  // Simulate an open approval card on the visible session while the PR tab
+  // still has an unpushed commit (`Push to #95`): the header demotes its
+  // `Review approval` interrupt because the card is already open, so right-pane
+  // primary CTAs must also demote instead of competing with the approval card.
+  vi.spyOn(backend, "streamDetail").mockResolvedValue({
+    ...realDetail,
+    sessions: realDetail.sessions.map((entry, index) =>
+      index === 0 ? { ...entry, pendingApprovals: 1 } : entry,
+    ),
+    attachedWorkflow: {
+      ...realDetail.attachedWorkflow,
+      actions: [
+        {
+          id: "review-approval",
+          label: "Review approval",
+          action: { kind: "open_session", sessionId },
+          source: { kind: "interrupt" },
+          primary: true,
+          unavailable: null,
+          provider: null,
+        },
+      ],
+    },
+  });
+
+  const stream = await open(search.stream.id);
+  try {
+    pressTab(stream.host, "Pull Request");
+    await settle();
+
+    const pushButton = [...stream.host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent.trim().startsWith("Push to #"),
+    );
+    expect(pushButton).toBeDefined();
+    expect(pushButton?.dataset["variant"]).toBe("outline");
+  } finally {
+    stream.close();
+  }
+});
+
+it("resyncs clipped dock tabs on scroll events from an undocked window's realm", () => {
+  const other = new Window();
+  const root = other.document.createElement("div");
+  const strip = other.document.createElement("div");
+  strip.className = "dv-tabs-container";
+  other.document.body.append(root);
+  root.append(strip);
+
+  const tabs = [0, 1, 2].map((index) => {
+    const tab = other.document.createElement("div");
+    tab.className = "dv-tab";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", index === 0 ? "true" : "false");
+    strip.append(tab);
+    return tab;
+  });
+
+  Object.defineProperty(strip, "clientWidth", { configurable: true, value: 200 });
+  let scrollLeft = 0;
+  Object.defineProperty(strip, "scrollLeft", {
+    configurable: true,
+    get: () => scrollLeft,
+    set: (value: number) => {
+      scrollLeft = value;
+    },
+  });
+  strip.getBoundingClientRect = () => new other.DOMRect(0, 0, 200, 32);
+  tabs.forEach((tab, index) => {
+    tab.getBoundingClientRect = () => new other.DOMRect(index * 100 - scrollLeft, 0, 100, 32);
+  });
+
+  const frames: FrameRequestCallback[] = [];
+  Object.defineProperty(other, "requestAnimationFrame", {
+    configurable: true,
+    value: (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    },
+  });
+  Object.defineProperty(other, "cancelAnimationFrame", {
+    configurable: true,
+    value: () => undefined,
+  });
+
+  const rootElement: unknown = root;
+  if (!(rootElement instanceof HTMLElement)) throw new Error("Expected HTMLElement");
+
+  // Simulate an undocked window whose HTMLElement constructor is distinct from
+  // the main window's global HTMLElement.
+  vi.stubGlobal("HTMLElement", function MainWindowHTMLElement() {
+    return undefined;
+  });
+  expect(strip instanceof globalThis.HTMLElement).toBe(false);
+  expect(strip instanceof other.HTMLElement).toBe(true);
+
+  const disposable = { dispose: () => undefined };
+  const fakeApi: Pick<
+    DockviewApi,
+    "onDidLayoutChange" | "onDidActivePanelChange" | "onDidAddPanel" | "onDidRemovePanel"
+  > = {
+    onDidLayoutChange: () => disposable,
+    onDidActivePanelChange: () => disposable,
+    onDidAddPanel: () => disposable,
+    onDidRemovePanel: () => disposable,
+  };
+
+  const stop = watchDockTabOverflow(rootElement, fakeApi);
+  try {
+    // Run the initial scheduled sync: tab 2 is outside [0..200].
+    frames.shift()?.(0);
+    expect(tabs[0]?.dataset["dockTabClipped"]).toBeUndefined();
+    expect(tabs[2]?.dataset["dockTabClipped"]).toBe("true");
+
+    // Simulate scrolling in the undocked window so tab 0 scrolls out and tab 2 scrolls in.
+    scrollLeft = 100;
+    strip.dispatchEvent(new other.Event("scroll"));
+    expect(frames.length).toBe(1);
+    frames.shift()?.(16);
+    expect(tabs[0]?.dataset["dockTabClipped"]).toBe("true");
+    expect(tabs[2]?.dataset["dockTabClipped"]).toBeUndefined();
+  } finally {
+    stop();
+    void other.happyDOM.close();
+  }
+});

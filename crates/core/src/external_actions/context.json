@@ -1,0 +1,258 @@
+{"tools": [
+  {
+    "name": "read_context",
+    "description": "Read this stream's current context doc: its Markdown, docs and section headings, revision, and unreviewed edits. Not a repository file; read before editing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "edit_context",
+    "description": "Edit this stream's context doc (never write it to a repository file). Name a section heading to replace its body with `replace` (missing sections are appended), or replace an exact unique `oldText` with `newText`. Pass `baseRevision` from read_context; if stale, nothing changes and the latest text is returned. To embed images, use add_context_image first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "doc": {
+          "type": "string",
+          "description": "A linked issue's doc, such as owner/repo#12. Omit to find the section in any doc."
+        },
+        "section": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The heading's text, without #."
+        },
+        "replace": {
+          "type": "string",
+          "description": "The section's new text, in Markdown, without its heading."
+        },
+        "oldText": {
+          "type": "string",
+          "minLength": 1
+        },
+        "newText": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why, in one line, as the person will read it beside the edit."
+        },
+        "baseRevision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "reason",
+        "baseRevision"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "add_context_image",
+    "description": "Add an image (PNG, JPEG, GIF or WebP, max 20 MB, not a symlink) to this stream's context and return a Markdown line to paste via edit_context. Images inside the stream's own worktree copy directly; images outside require human approval (returns status approval_required).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The image's absolute path, such as a screenshot you saved."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_history",
+    "description": "Recent versions of this stream's context doc, newest first: who wrote each, why, and the sections it changed. Use it to see what changed since you last read the doc.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 10
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_context_comments",
+    "description": "List comment threads on this stream's context doc, oldest first (with parentId for threaded replies and author markers). Resolved threads are omitted unless includeResolved is true.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "includeResolved": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "add_context_comment",
+    "description": "Post a comment or reply on this stream's context doc. Pass replyTo to answer a specific comment (reopens resolved threads); otherwise starts a new thread, optionally anchored to a section heading and quote. Use edit_context to change the doc itself.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Markdown, as the person will read it."
+        },
+        "section": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For a new thread: the heading it's about, without #."
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For a new thread: the doc's text it's about, which must appear in the section (or the doc)."
+        },
+        "replyTo": {
+          "type": "string",
+          "description": "The comment to answer: any comment, at any depth. Its thread is reopened if resolved."
+        }
+      },
+      "required": [
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "edit_context_comment",
+    "description": "Edit the full body of one of your own context comments (author \"you\" in list_context_comments). Pass its current body as base to avoid overwriting concurrent edits.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "commentId": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string",
+          "description": "The comment's body as you last read it, from list_context_comments."
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The comment's full new Markdown."
+        }
+      },
+      "required": [
+        "commentId",
+        "base",
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "react_to_context_comment",
+    "description": "React to a comment on the context doc with one of 👍 👎 👀 ✅ 🎉: for example 👀 when you've seen a request and are on it, ✅ when it's done. Set remove to take your reaction back.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "commentId": {
+          "type": "string"
+        },
+        "emoji": {
+          "type": "string",
+          "enum": [
+            "👍",
+            "👎",
+            "👀",
+            "✅",
+            "🎉"
+          ]
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "commentId",
+        "emoji"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "resolve_context_thread",
+    "description": "Resolve a comment thread on the context doc once its question is answered or its request is done; it folds away in the Context tab. Set reopen to open it again.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Any comment in the thread."
+        },
+        "reopen": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  }
+]}

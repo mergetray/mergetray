@@ -1,0 +1,1162 @@
+//! What a stream shows about its attached workflow: what's happening, what
+//! can come next, where it next stops for a person, what it could use
+//! instead, and the single ordered list of active actions shared by the
+//! stream header and Workflow tab.
+
+use std::collections::{HashSet, VecDeque};
+
+use rusqlite::{Connection, OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+use uuid::Uuid;
+
+use super::attached::{
+    self, StreamRun, StreamRunChoice, StreamRunState, StreamStepStatus, has_flow, missing_stage,
+    place, starting_node,
+};
+use super::{
+    NodeBody, PersonTask, RepositoryWorkflowKind, Workflow, WorkflowDefinition, WorkflowHandoff,
+    WorkflowNode, WorkflowState, state_action_label, store,
+};
+use crate::actions::{Action, ActionOutcome};
+use crate::db;
+use crate::domain::Stream;
+use crate::error::CoreError;
+use crate::ids::{ActionId, RepositoryId, WorkflowId};
+use crate::prompts::AgentTaskKind;
+use crate::pulls::{PullRequest, PullRequestState};
+use crate::queries::{SessionSummary, StreamSummary};
+use crate::readiness::{CallToAction, RuleId};
+use crate::service::Core;
+use crate::sessions::{SessionProvider, SessionState};
+use crate::stream_workflow::{WorkflowSessionActivity, WorkflowStage};
+
+/// The shipped Manual workflow, which repositories start with for own streams.
+fn manual() -> WorkflowId {
+    WorkflowId::from_uuid(Uuid::from_u128(0x7002_8000_0000_0000_0001))
+}
+
+/// The shipped Teammate PR workflow, which repositories start with for teammate PRs.
+fn teammate_pr() -> WorkflowId {
+    WorkflowId::from_uuid(Uuid::from_u128(0x7002_8000_0000_0000_0003))
+}
+
+fn is_shipped(id: WorkflowId) -> bool {
+    id == manual()
+        || id == WorkflowId::from_uuid(Uuid::from_u128(0x7002_8000_0000_0000_0002))
+        || id == teammate_pr()
+}
+
+/// Where an active stream action came from, so the Workflow tab and stream
+/// header can explain why it is offered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum StreamActionSource {
+    /// Live runtime interrupt: approval, question, or stopping active work.
+    Interrupt,
+    /// Current step on the attached workflow's Flow canvas.
+    FlowStep { node_id: String },
+    /// A matching State → Action rule from the attached workflow.
+    StateAction {
+        rule_id: String,
+        state: RuleId,
+        state_label: String,
+        automatic: bool,
+    },
+}
+
+/// One active action for a stream, consumed identically by the stream header
+/// (top 1–2 + overflow) and the Workflow tab (full list).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StreamWorkflowAction {
+    pub id: String,
+    pub label: String,
+    pub source: StreamActionSource,
+    pub action: CallToAction,
+    pub primary: bool,
+    pub unavailable: Option<String>,
+    pub provider: Option<SessionProvider>,
+}
+
+/// A workflow this stream could use.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowChoice {
+    pub workflow_id: WorkflowId,
+    pub name: String,
+    /// Every step where it normally waits for a person, in order.
+    pub stops: Vec<String>,
+    /// Why this stream can't switch to it now.
+    pub unavailable: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AttachedWorkflowView {
+    /// The stream's current run, or its last one if it has finished.
+    pub run: Option<StreamRun>,
+    /// A person has turned on a newer version than this run uses.
+    pub newer_version: bool,
+    /// The current step, or the end step once it has finished. `None` without a cursor.
+    pub now: Option<String>,
+    /// Where it could next stop for a person after the current step.
+    pub stops_next: Vec<String>,
+    pub choices: Vec<WorkflowChoice>,
+    /// What new own streams in this repository get.
+    pub default_workflow: WorkflowId,
+    /// What teammate PR streams in this repository get.
+    pub default_review_workflow: WorkflowId,
+    /// What Take over switches to.
+    pub manual_workflow: WorkflowId,
+    /// The Build it action when the active run is at Planning.
+    pub build_action: Option<Action>,
+    pub review_suggestion: Option<Action>,
+    /// The single ordered list of active actions for this stream: live
+    /// runtime interrupts first, then the workflow's current step and all
+    /// matching State → Action rules in list order.
+    pub actions: Vec<StreamWorkflowAction>,
+}
+
+fn find<'a>(definition: &'a WorkflowDefinition, id: &str) -> Option<&'a WorkflowNode> {
+    definition.nodes.iter().find(|node| node.id == id)
+}
+
+/// A step in an approved stream workflow that a routine can hand off to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HandoffStep {
+    pub id: String,
+    pub label: String,
+}
+
+/// A workflow you can attach to a stream, as the Automate page shows it.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AttachedWorkflowSummary {
+    /// As last saved, which might not be turned on yet.
+    pub definition: WorkflowDefinition,
+    pub revision: u32,
+    /// The revision new streams get. `None` until a person turns one on.
+    pub approved_revision: Option<u32>,
+    /// It came with MergeTray.
+    pub shipped: bool,
+    /// Every step where it normally waits for a person, in order.
+    pub stops: Vec<String>,
+    /// Number of State → Action rules configured on this workflow.
+    pub state_action_count: u32,
+    /// Selectable steps in the approved revision that a routine can hand off to.
+    pub handoff_steps: Vec<HandoffStep>,
+    /// Streams using it now, including older versions.
+    pub active_streams: u32,
+    /// Repositories whose new own streams get it.
+    pub default_for: Vec<RepositoryId>,
+    /// Repositories whose teammate PR streams get it.
+    pub review_default_for: Vec<RepositoryId>,
+    /// Names of workflows whose end hands off to it.
+    pub handoff_from: Vec<String>,
+    /// Repositories that can choose the approved revision as their default.
+    pub available_for: Vec<RepositoryId>,
+}
+
+/// Whether a run normally waits for a person here.
+fn stops_here(definition: &WorkflowDefinition, node: &WorkflowNode) -> bool {
+    !matches!(node.body, NodeBody::End { .. })
+        && place(definition, &node.id).is_some_and(|place| !place.automatic)
+}
+
+fn following<'a>(definition: &'a WorkflowDefinition, id: &str) -> Vec<&'a WorkflowNode> {
+    definition
+        .next_steps(id)
+        .filter(|(edge, _)| edge.port != "failed")
+        .filter_map(|(_, to)| find(definition, to))
+        .collect()
+}
+
+fn push_new(labels: &mut Vec<String>, label: &str) {
+    if !labels.iter().any(|existing| existing == label) {
+        labels.push(label.to_owned());
+    }
+}
+
+/// Finds the first step on each path from `from` that waits for a person.
+fn first_stops_after(definition: &WorkflowDefinition, from: &str) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue: VecDeque<_> = following(definition, from).into();
+    while let Some(node) = queue.pop_front() {
+        if stops_here(definition, node) {
+            push_new(&mut labels, &node.label);
+        } else if seen.insert(node.id.as_str()) {
+            queue.extend(following(definition, &node.id));
+        }
+    }
+    labels
+}
+
+fn stops(definition: &WorkflowDefinition) -> Vec<String> {
+    let mut labels = Vec::new();
+    for node in &definition.nodes {
+        if stops_here(definition, node) {
+            push_new(&mut labels, &node.label);
+        }
+    }
+    if labels.is_empty()
+        && let Some(attached) = &definition.attached
+    {
+        for rule in &attached.state_actions {
+            if !rule.automatic {
+                push_new(&mut labels, &rule.node.label);
+            }
+        }
+    }
+    labels
+}
+
+/// Every workflow a person has turned on, as they turned it on.
+fn approved(conn: &Connection) -> Result<Vec<WorkflowDefinition>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT a.definition_json FROM workflow_approvals a JOIN workflows w ON w.id = a.workflow_id
+         WHERE w.state = ?1 ORDER BY w.created_at, w.id",
+    )?;
+    Ok(statement
+        .query_map([WorkflowState::Enabled], |row| db::json_column(row, 0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Those that work in this repository.
+fn approved_choices(
+    conn: &Connection,
+    repository_id: Option<RepositoryId>,
+) -> Result<Vec<WorkflowDefinition>, CoreError> {
+    Ok(approved(conn)?
+        .into_iter()
+        .filter(|definition| definition.matches_repository(repository_id))
+        .collect())
+}
+
+/// The repository's choice for own streams while it can still be used, or Manual.
+pub(super) fn default_workflow(
+    conn: &Connection,
+    repository_id: Option<RepositoryId>,
+) -> Result<WorkflowId, CoreError> {
+    let chosen: Option<WorkflowDefinition> = conn
+        .query_row(
+            "SELECT a.definition_json FROM repository_workflows r
+             JOIN workflow_approvals a ON a.workflow_id = r.workflow_id
+             JOIN workflows w ON w.id = r.workflow_id
+             WHERE r.repository_id = ?1 AND w.state = ?2",
+            params![repository_id, WorkflowState::Enabled],
+            |row| db::json_column(row, 0),
+        )
+        .optional()?;
+    Ok(chosen
+        .filter(|definition| definition.matches_repository(repository_id))
+        .map_or_else(manual, |definition| definition.id))
+}
+
+/// The repository's choice for teammate PRs while it can still be used, or Teammate PR.
+pub(super) fn default_review_workflow(
+    conn: &Connection,
+    repository_id: Option<RepositoryId>,
+) -> Result<WorkflowId, CoreError> {
+    let chosen: Option<WorkflowDefinition> = conn
+        .query_row(
+            "SELECT a.definition_json FROM repository_review_workflows r
+             JOIN workflow_approvals a ON a.workflow_id = r.workflow_id
+             JOIN workflows w ON w.id = r.workflow_id
+             WHERE r.repository_id = ?1 AND w.state = ?2",
+            params![repository_id, WorkflowState::Enabled],
+            |row| db::json_column(row, 0),
+        )
+        .optional()?;
+    Ok(chosen
+        .filter(|definition| definition.matches_repository(repository_id))
+        .map_or_else(teammate_pr, |definition| definition.id))
+}
+
+fn review_suggestion(run: &StreamRun) -> Option<Action> {
+    let node_id = starting_node(&run.definition, WorkflowStage::LocalReview)?;
+    let node = find(&run.definition, node_id)?;
+    matches!(
+        node.body,
+        NodeBody::AgentTask {
+            purpose: Some(AgentTaskKind::LocalReview),
+            ..
+        }
+    )
+    .then(|| Action::ContinueStreamRun {
+        run_id: run.id,
+        visit: run.visit,
+        choice: StreamRunChoice::Move {
+            node_id: node_id.to_owned(),
+            agent: None,
+            start: false,
+        },
+    })
+}
+
+fn agent_provider(node: &WorkflowNode) -> Option<SessionProvider> {
+    if let NodeBody::AgentTask { provider, .. } = node.body {
+        provider
+    } else {
+        None
+    }
+}
+
+fn run_cta(name: &str, action: Action) -> CallToAction {
+    CallToAction::RunAction {
+        name: name.to_owned(),
+        action: Box::new(action),
+    }
+}
+
+fn push_planning_actions(
+    actions: &mut Vec<StreamWorkflowAction>,
+    cursor: &str,
+    summary: &StreamSummary,
+    default_agent: SessionProvider,
+    busy: Option<String>,
+    has_sessions: bool,
+) {
+    let source = || StreamActionSource::FlowStep {
+        node_id: cursor.to_owned(),
+    };
+    let has_context = !summary.stream.intent.trim().is_empty()
+        || (!summary.stream.title.trim().is_empty()
+            && summary.stream.title.trim() != "Untitled stream");
+    if !has_context && !has_sessions {
+        return;
+    }
+    let unavailable = if has_context {
+        busy
+    } else {
+        Some("Add a title or intent before building.".to_owned())
+    };
+    actions.push(StreamWorkflowAction {
+        id: format!("flow:{cursor}:build"),
+        label: "Build it".to_owned(),
+        source: source(),
+        action: run_cta(
+            "Build it",
+            Action::StartStreamWork {
+                stream_id: summary.stream.id,
+                provider: default_agent,
+                rows: 0,
+                cols: 0,
+                model: None,
+                effort: None,
+                approval_level: None,
+            },
+        ),
+        primary: false,
+        unavailable: unavailable.clone(),
+        provider: Some(default_agent),
+    });
+    // Plan leaves the run at Planning, so Build it stays the main button.
+    actions.push(StreamWorkflowAction {
+        id: format!("flow:{cursor}:plan"),
+        label: "Plan".to_owned(),
+        source: source(),
+        action: run_cta(
+            "Plan",
+            Action::StartPlanning {
+                approval_level: None,
+                stream_id: summary.stream.id,
+                provider: default_agent,
+                model: None,
+                effort: None,
+            },
+        ),
+        primary: false,
+        unavailable,
+        provider: Some(default_agent),
+    });
+}
+
+fn push_task_step_actions(
+    actions: &mut Vec<StreamWorkflowAction>,
+    run: &StreamRun,
+    cursor: &str,
+    node: &WorkflowNode,
+    busy: Option<String>,
+) {
+    let source = || StreamActionSource::FlowStep {
+        node_id: cursor.to_owned(),
+    };
+    let choose = |choice: StreamRunChoice| Action::ContinueStreamRun {
+        run_id: run.id,
+        visit: run.visit,
+        choice,
+    };
+    let last = run.steps.last();
+    let again = last.is_some_and(|step| {
+        step.node_id == cursor
+            && matches!(
+                step.status,
+                StreamStepStatus::Failed | StreamStepStatus::Interrupted
+            )
+    });
+    let provider = agent_provider(node);
+    if run.is_manual_build() {
+        actions.push(StreamWorkflowAction {
+            id: format!("flow:{cursor}:ready_for_review"),
+            label: "Ready for review".to_owned(),
+            source: source(),
+            action: run_cta(
+                "Ready for review",
+                choose(StreamRunChoice::Follow {
+                    port: "next".to_owned(),
+                    agent: None,
+                }),
+            ),
+            primary: false,
+            unavailable: busy.clone(),
+            provider: None,
+        });
+        actions.push(StreamWorkflowAction {
+            id: format!("flow:{cursor}:start"),
+            label: format!("Run {}", node.label),
+            source: source(),
+            action: run_cta(
+                &format!("Run {}", node.label),
+                choose(StreamRunChoice::Start { agent: None }),
+            ),
+            primary: false,
+            unavailable: busy,
+            provider,
+        });
+        return;
+    }
+    let start_label = if again {
+        format!("Run {} again", node.label)
+    } else {
+        node.label.clone()
+    };
+    actions.push(StreamWorkflowAction {
+        id: format!("flow:{cursor}:start"),
+        label: start_label.clone(),
+        source: source(),
+        action: run_cta(&start_label, choose(StreamRunChoice::Start { agent: None })),
+        primary: false,
+        unavailable: busy.clone(),
+        provider,
+    });
+    let is_local_review = matches!(
+        node.body,
+        NodeBody::AgentTask {
+            purpose: Some(AgentTaskKind::LocalReview),
+            ..
+        }
+    );
+    if !is_local_review
+        && run
+            .definition
+            .edges
+            .iter()
+            .any(|edge| edge.from == cursor && edge.port == "next")
+    {
+        let skip_label = if again { "Move on" } else { "Skip" };
+        actions.push(StreamWorkflowAction {
+            id: format!("flow:{cursor}:skip"),
+            label: skip_label.to_owned(),
+            source: source(),
+            action: run_cta(
+                skip_label,
+                choose(StreamRunChoice::Follow {
+                    port: "next".to_owned(),
+                    agent: None,
+                }),
+            ),
+            primary: false,
+            unavailable: busy,
+            provider: None,
+        });
+    }
+}
+
+fn push_flow_step_actions(
+    actions: &mut Vec<StreamWorkflowAction>,
+    run: &StreamRun,
+    summary: &StreamSummary,
+    default_agent: SessionProvider,
+    busy_reason: Option<&str>,
+    has_sessions: bool,
+    pull_open: bool,
+) {
+    let Some(cursor) = run.cursor.as_deref() else {
+        return;
+    };
+    let Some(node) = find(&run.definition, cursor) else {
+        return;
+    };
+    let source = || StreamActionSource::FlowStep {
+        node_id: cursor.to_owned(),
+    };
+    let choose = |choice: StreamRunChoice| Action::ContinueStreamRun {
+        run_id: run.id,
+        visit: run.visit,
+        choice,
+    };
+    let busy = busy_reason.map(str::to_owned);
+    match &node.body {
+        NodeBody::Planning => {
+            push_planning_actions(actions, cursor, summary, default_agent, busy, has_sessions);
+        }
+        // The runner moves past this step on its next pass. Once the pull
+        // request is open, there's nothing left to create.
+        NodeBody::YourTurn {
+            task: PersonTask::OpenPullRequest,
+        } if pull_open => {}
+        NodeBody::YourTurn {
+            task: PersonTask::OpenPullRequest,
+        } => {
+            actions.push(StreamWorkflowAction {
+                id: format!("flow:{cursor}:open_pr"),
+                label: "Create PR".to_owned(),
+                source: source(),
+                action: CallToAction::PreparePullRequest,
+                primary: false,
+                unavailable: busy,
+                provider: None,
+            });
+        }
+        NodeBody::YourTurn {
+            task: PersonTask::UpdatePullRequest,
+        } => {
+            actions.push(StreamWorkflowAction {
+                id: format!("flow:{cursor}:update_pr"),
+                label: "Update PR".to_owned(),
+                source: source(),
+                action: CallToAction::UpdatePullRequest,
+                primary: false,
+                unavailable: busy,
+                provider: None,
+            });
+        }
+        NodeBody::Check { .. } => {
+            actions.push(StreamWorkflowAction {
+                id: format!("flow:{cursor}:continue"),
+                label: "Continue".to_owned(),
+                source: source(),
+                action: run_cta("Continue", choose(StreamRunChoice::Start { agent: None })),
+                primary: false,
+                unavailable: busy,
+                provider: None,
+            });
+        }
+        NodeBody::YourTurn {
+            task: PersonTask::RespondToPullRequest,
+        }
+        | NodeBody::End { .. } => {}
+        NodeBody::Trigger { .. }
+        | NodeBody::AgentTask { .. }
+        | NodeBody::DirectAction { .. }
+        | NodeBody::Wait { .. }
+        | NodeBody::Branch { .. }
+        | NodeBody::HumanReview { .. } => {
+            push_task_step_actions(actions, run, cursor, node, busy);
+        }
+    }
+}
+
+fn push_state_action_items(
+    conn: &Connection,
+    actions: &mut Vec<StreamWorkflowAction>,
+    run: &StreamRun,
+    summary: &StreamSummary,
+    pull: Option<&PullRequest>,
+    busy_reason: Option<&str>,
+) -> Result<(), CoreError> {
+    let Some(attached) = &run.definition.attached else {
+        return Ok(());
+    };
+    let open_comments: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM review_comments WHERE stream_id = ?1 AND status = 'open'",
+        [summary.stream.id],
+        |row| row.get(0),
+    )?;
+    for rule in &attached.state_actions {
+        if !crate::queries::supplemental_rule_holds(conn, summary, pull, rule.state)? {
+            continue;
+        }
+        let label = if rule.state == RuleId::LocalCommentsOpen && open_comments > 0 {
+            format!("{} ({open_comments})", rule.node.label)
+        } else {
+            rule.node.label.clone()
+        };
+        let action = Action::ContinueStreamRun {
+            run_id: run.id,
+            visit: run.visit,
+            choice: StreamRunChoice::StartStateAction {
+                rule_id: rule.id.clone(),
+                agent: None,
+                comment_ids: None,
+            },
+        };
+        actions.push(StreamWorkflowAction {
+            id: format!("state:{}", rule.id),
+            label: label.clone(),
+            source: StreamActionSource::StateAction {
+                rule_id: rule.id.clone(),
+                state: rule.state,
+                state_label: state_action_label(rule.state).to_owned(),
+                automatic: rule.automatic,
+            },
+            action: run_cta(&label, action),
+            primary: false,
+            unavailable: busy_reason.map(str::to_owned),
+            provider: agent_provider(&rule.node),
+        });
+    }
+    Ok(())
+}
+
+fn is_ambient_state_action(action: &StreamWorkflowAction) -> bool {
+    matches!(
+        action.source,
+        StreamActionSource::StateAction {
+            state: RuleId::PrBranchUpdateAvailable,
+            ..
+        }
+    )
+}
+
+fn build_stream_actions(
+    conn: &Connection,
+    summary: &StreamSummary,
+    pull: Option<&PullRequest>,
+    sessions: &[SessionSummary],
+    current: Option<&StreamRun>,
+    default_agent: SessionProvider,
+) -> Result<Vec<StreamWorkflowAction>, CoreError> {
+    let mut actions = Vec::new();
+
+    // 1. Live runtime interrupts always take priority.
+    if let Some(session) = sessions
+        .iter()
+        .find(|s| s.session.state == SessionState::WaitingForApproval)
+    {
+        actions.push(StreamWorkflowAction {
+            id: format!("interrupt:approval:{}", session.session.id),
+            label: "Review approval".to_owned(),
+            source: StreamActionSource::Interrupt,
+            action: CallToAction::OpenSession {
+                session_id: session.session.id,
+            },
+            primary: true,
+            unavailable: None,
+            provider: Some(session.session.provider),
+        });
+        return Ok(actions);
+    }
+    if let Some(session) = sessions
+        .iter()
+        .find(|s| s.session.state == SessionState::WaitingForInput)
+    {
+        actions.push(StreamWorkflowAction {
+            id: format!("interrupt:input:{}", session.session.id),
+            label: "Answer question".to_owned(),
+            source: StreamActionSource::Interrupt,
+            action: CallToAction::OpenSession {
+                session_id: session.session.id,
+            },
+            primary: true,
+            unavailable: None,
+            provider: Some(session.session.provider),
+        });
+        return Ok(actions);
+    }
+    if summary.readiness.rule == RuleId::WorktreeBroken && summary.readiness.from_stream.is_none() {
+        return Ok(actions);
+    }
+
+    let Some(run) = current else {
+        return Ok(actions);
+    };
+
+    if matches!(run.state, StreamRunState::Ready | StreamRunState::Running) {
+        actions.push(StreamWorkflowAction {
+            id: format!("interrupt:stop:{}", run.id),
+            label: "Stop".to_owned(),
+            source: StreamActionSource::Interrupt,
+            action: run_cta("Stop", Action::StopStreamRun { run_id: run.id }),
+            primary: false,
+            unavailable: None,
+            provider: None,
+        });
+        if run.workflow_id != manual() && run.switch_to.is_none() {
+            actions.push(StreamWorkflowAction {
+                id: format!("interrupt:take_over:{}", run.id),
+                label: "Take over".to_owned(),
+                source: StreamActionSource::Interrupt,
+                action: run_cta(
+                    "Take over",
+                    Action::AttachWorkflow {
+                        stream_id: summary.stream.id,
+                        workflow_id: manual(),
+                    },
+                ),
+                primary: false,
+                unavailable: None,
+                provider: None,
+            });
+        }
+        return Ok(actions);
+    }
+
+    let busy = sessions.iter().any(|s| s.session.state.is_active());
+    let busy_reason = busy.then_some("Wait for the current work to finish.");
+
+    // 2. Current Flow step actions (including explicit Open PR / Update PR checkpoints).
+    push_flow_step_actions(
+        &mut actions,
+        run,
+        summary,
+        default_agent,
+        busy_reason,
+        !sessions.is_empty(),
+        pull.is_some_and(|pull| pull.snapshot.state == PullRequestState::Open),
+    );
+
+    // 3. Matching State → Action rules in the workflow's saved list order.
+    push_state_action_items(conn, &mut actions, run, summary, pull, busy_reason)?;
+
+    // Mark the first non-ambient action primary so the header and Workflow tab agree.
+    // Agent review is offered on any pull request no agent has reviewed, but
+    // leads only when it's the stream's next step (not while checks run, say).
+    let offered_only = |action: &StreamWorkflowAction| {
+        matches!(
+            action.source,
+            StreamActionSource::StateAction {
+                state: RuleId::PrAgentReviewNeeded,
+                ..
+            }
+        ) && summary.readiness.rule != RuleId::PrAgentReviewNeeded
+    };
+    if let Some(first) = actions
+        .iter_mut()
+        .find(|action| !is_ambient_state_action(action) && !offered_only(action))
+    {
+        first.primary = true;
+    }
+
+    Ok(actions)
+}
+
+/// Calls to action for a specific rule from the stream's attached workflow
+/// (used by Code / Pull Request tab inline buttons like Address comments,
+/// Agent review, Review PR, and Update branch).
+pub(crate) fn actions_for_rule(
+    conn: &Connection,
+    summary: &StreamSummary,
+    pull: Option<&PullRequest>,
+    rule: RuleId,
+) -> Result<Vec<CallToAction>, CoreError> {
+    if !crate::queries::supplemental_rule_holds(conn, summary, pull, rule)? {
+        return Ok(Vec::new());
+    }
+    let Some(run) = attached::active(conn, summary.stream.id)? else {
+        return Ok(Vec::new());
+    };
+    if run.state != StreamRunState::NeedsYou {
+        return Ok(Vec::new());
+    }
+    let mut actions = Vec::new();
+    if let Some(attached) = &run.definition.attached {
+        for candidate in &attached.state_actions {
+            if candidate.state != rule {
+                continue;
+            }
+            actions.push(run_cta(
+                &candidate.node.label,
+                Action::ContinueStreamRun {
+                    run_id: run.id,
+                    visit: run.visit,
+                    choice: StreamRunChoice::StartStateAction {
+                        rule_id: candidate.id.clone(),
+                        agent: None,
+                        comment_ids: None,
+                    },
+                },
+            ));
+        }
+    }
+    // Fall back to Flow steps for local review / address comments when the
+    // workflow models them on its Flow canvas rather than as state actions.
+    if actions.is_empty() {
+        let wanted = if matches!(
+            rule,
+            RuleId::LocalReviewAvailable | RuleId::LocalReReviewAvailable
+        ) {
+            Some(AgentTaskKind::LocalReview)
+        } else if rule == RuleId::LocalCommentsOpen {
+            Some(AgentTaskKind::AddressComments)
+        } else {
+            None
+        };
+        if let Some(wanted) = wanted
+            && let Some(node) = run.definition.nodes.iter().find(|node| {
+                matches!(
+                    node.body,
+                    NodeBody::AgentTask {
+                        purpose: Some(purpose),
+                        ..
+                    } if purpose == wanted
+                )
+            })
+        {
+            let choice = if run.cursor.as_deref() == Some(node.id.as_str()) {
+                StreamRunChoice::Start { agent: None }
+            } else {
+                StreamRunChoice::Move {
+                    node_id: node.id.clone(),
+                    agent: None,
+                    start: true,
+                }
+            };
+            actions.push(run_cta(
+                &node.label,
+                Action::ContinueStreamRun {
+                    run_id: run.id,
+                    visit: run.visit,
+                    choice,
+                },
+            ));
+        }
+    }
+    Ok(actions)
+}
+
+pub(crate) fn view(
+    conn: &Connection,
+    summary: &StreamSummary,
+    pull: Option<&PullRequest>,
+    sessions: &[SessionSummary],
+    activity: Option<WorkflowSessionActivity>,
+) -> Result<AttachedWorkflowView, CoreError> {
+    let stream = &summary.stream;
+    let run = attached::latest(conn, stream.id)?;
+    let current = run.as_ref().filter(|run| run.is_active());
+    let stage = current.and_then(StreamRun::stage);
+    let choices = approved_choices(conn, stream.repository_id)?
+        .into_iter()
+        .map(|definition| {
+            let unavailable = if has_flow(&definition) {
+                stage
+                    .filter(|stage| starting_node(&definition, *stage).is_none())
+                    .map(|stage| missing_stage(&definition, stage))
+            } else {
+                None
+            };
+            WorkflowChoice {
+                workflow_id: definition.id,
+                unavailable,
+                stops: stops(&definition),
+                name: definition.name,
+            }
+        })
+        .collect();
+    let (mut now, mut stops_next) = (None, Vec::new());
+    if let Some(run) = current {
+        let definition = &run.definition;
+        if let Some(rule) = run.active_state_rule() {
+            now = Some(rule.node.label.clone());
+            if let Some(target) = rule.then_node.as_deref()
+                && find(definition, target).is_some()
+            {
+                stops_next = first_stops_after(definition, target);
+            }
+        } else if let Some(cursor) = run.cursor.as_deref() {
+            now = find(definition, cursor).map(|node| node.label.clone());
+            stops_next = first_stops_after(definition, cursor);
+        }
+    } else if let Some(run) = run
+        .as_ref()
+        .filter(|run| run.state == StreamRunState::Finished)
+    {
+        now = run
+            .cursor
+            .as_deref()
+            .and_then(|cursor| find(&run.definition, cursor))
+            .map(|node| node.label.clone());
+    }
+    let newer_version = match current {
+        Some(run) => approved_revision(conn, run.workflow_id)?
+            .is_some_and(|approved| approved > run.revision),
+        None => false,
+    };
+    let default_agent = crate::settings::default_agent(conn)?;
+    let build_action = current
+        .filter(|run| {
+            run.cursor_node()
+                .is_some_and(|node| matches!(node.body, NodeBody::Planning))
+        })
+        .map(|_| Action::StartStreamWork {
+            approval_level: None,
+            stream_id: stream.id,
+            provider: default_agent,
+            rows: 0,
+            cols: 0,
+            model: None,
+            effort: None,
+        });
+    let review_suggestion = current
+        .filter(|run| {
+            run.state == StreamRunState::NeedsYou
+                && (stage == Some(WorkflowStage::Planning) || run.is_manual_build())
+                && matches!(
+                    activity,
+                    Some(
+                        WorkflowSessionActivity::BuildComplete
+                            | WorkflowSessionActivity::ReviewRequested
+                    )
+                )
+        })
+        .and_then(review_suggestion);
+    let actions = build_stream_actions(conn, summary, pull, sessions, current, default_agent)?;
+    Ok(AttachedWorkflowView {
+        newer_version,
+        now,
+        build_action,
+        review_suggestion,
+        stops_next,
+        choices,
+        default_workflow: default_workflow(conn, stream.repository_id)?,
+        default_review_workflow: default_review_workflow(conn, stream.repository_id)?,
+        manual_workflow: manual(),
+        actions,
+        run,
+    })
+}
+
+/// The revision a person turned on.
+pub(super) fn approved_revision(
+    conn: &Connection,
+    workflow_id: WorkflowId,
+) -> Result<Option<u32>, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT revision FROM workflow_approvals WHERE workflow_id = ?1",
+            [workflow_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn active_streams(conn: &Connection, workflow_id: WorkflowId) -> Result<u32, CoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM stream_runs r
+         JOIN streams s ON s.id = r.stream_id
+         WHERE r.workflow_id = ?1 AND r.active = 1 AND s.attention != ?2",
+        params![workflow_id, crate::domain::Attention::Done],
+        |row| row.get(0),
+    )?)
+}
+
+/// Each handoff target with the name of a workflow whose end hands off to
+/// it, saved or turned on. Drafts and archived workflows don't count: a
+/// draft is checked when it's turned on.
+fn handoffs(conn: &Connection) -> Result<Vec<(WorkflowId, String)>, CoreError> {
+    let mut pairs = Vec::new();
+    for workflow in store::all(conn)? {
+        if matches!(
+            workflow.state,
+            WorkflowState::Draft | WorkflowState::Archived
+        ) {
+            continue;
+        }
+        let approved = attached::approved(conn, workflow.definition.id)?;
+        let definitions = std::iter::once(&workflow.definition)
+            .chain(approved.as_ref().map(|approved| &approved.definition));
+        for definition in definitions {
+            for node in &definition.nodes {
+                if let NodeBody::End {
+                    handoff: Some(WorkflowHandoff::Workflow { workflow_id, .. }),
+                    ..
+                } = &node.body
+                    && *workflow_id != workflow.definition.id
+                {
+                    let pair = (*workflow_id, workflow.definition.name.clone());
+                    if !pairs.contains(&pair) {
+                        pairs.push(pair);
+                    }
+                }
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+fn handoffs_to(pairs: &[(WorkflowId, String)], workflow_id: WorkflowId) -> Vec<String> {
+    pairs
+        .iter()
+        .filter(|(target, _)| *target == workflow_id)
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
+/// Names of workflows whose end hands off to this one.
+pub(super) fn handoff_sources(
+    conn: &Connection,
+    workflow_id: WorkflowId,
+) -> Result<Vec<String>, CoreError> {
+    Ok(handoffs_to(&handoffs(conn)?, workflow_id))
+}
+
+/// Repositories whose new own streams or teammate PRs currently get this workflow.
+pub(super) fn default_repositories(
+    conn: &Connection,
+    workflow_id: WorkflowId,
+) -> Result<Vec<String>, CoreError> {
+    let mut names = Vec::new();
+    for repository in db::all_repositories(conn)? {
+        if default_workflow(conn, Some(repository.id))? == workflow_id
+            || default_review_workflow(conn, Some(repository.id))? == workflow_id
+        {
+            names.push(repository.to_string());
+        }
+    }
+    Ok(names)
+}
+
+impl Core {
+    /// Every workflow you can attach to a stream, drafts included. Ones with
+    /// a trigger are in `list_workflows`.
+    pub fn attached_workflows(&self) -> Result<Vec<AttachedWorkflowSummary>, CoreError> {
+        let conn = self.lock()?;
+        let approved = approved(&conn)?;
+        let repos = db::all_repositories(&conn)?;
+        let defaults = repos
+            .iter()
+            .map(|repository| Ok((repository.id, default_workflow(&conn, Some(repository.id))?)))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let review_defaults = repos
+            .iter()
+            .map(|repository| {
+                Ok((
+                    repository.id,
+                    default_review_workflow(&conn, Some(repository.id))?,
+                ))
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let handoff_pairs = handoffs(&conn)?;
+        store::all(&conn)?
+            .into_iter()
+            .filter(|workflow| {
+                workflow.definition.attached.is_some() && workflow.state != WorkflowState::Archived
+            })
+            .map(
+                |Workflow {
+                     definition,
+                     revision,
+                     ..
+                 }| {
+                    let approved_def = approved.iter().find(|choice| choice.id == definition.id);
+                    let available_for = approved_def.map_or_default(|choice| {
+                        defaults
+                            .iter()
+                            .map(|(repository, _)| *repository)
+                            .filter(|id| choice.matches_repository(Some(*id)))
+                            .collect()
+                    });
+                    let handoff_steps = approved_def.map_or_default(|choice| {
+                        choice
+                            .nodes
+                            .iter()
+                            .filter(|node| attached::is_handoff_step(node))
+                            .map(|node| HandoffStep {
+                                id: node.id.clone(),
+                                label: node.label.clone(),
+                            })
+                            .collect()
+                    });
+                    let state_action_count = definition.attached.as_ref().map_or(0, |attached| {
+                        u32::try_from(attached.state_actions.len()).unwrap_or(u32::MAX)
+                    });
+                    Ok(AttachedWorkflowSummary {
+                        revision,
+                        approved_revision: approved_revision(&conn, definition.id)?,
+                        shipped: is_shipped(definition.id),
+                        active_streams: active_streams(&conn, definition.id)?,
+                        available_for,
+                        handoff_steps,
+                        default_for: defaults
+                            .iter()
+                            .filter(|(_, workflow)| *workflow == definition.id)
+                            .map(|(repository, _)| *repository)
+                            .collect(),
+                        review_default_for: review_defaults
+                            .iter()
+                            .filter(|(_, workflow)| *workflow == definition.id)
+                            .map(|(repository, _)| *repository)
+                            .collect(),
+                        handoff_from: handoffs_to(&handoff_pairs, definition.id),
+                        stops: stops(&definition),
+                        state_action_count,
+                        definition,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Starts a new stream in Planning, with its repository's default workflow.
+    pub(crate) fn start_stream_in_planning(
+        &self,
+        conn: &Connection,
+        id: ActionId,
+        stream: &Stream,
+    ) -> Result<(), CoreError> {
+        crate::stream_workflow::start_in_planning(conn, stream.id)?;
+        if stream.repository_id.is_none() {
+            return Ok(());
+        }
+        let workflow = default_workflow(conn, stream.repository_id)?;
+        attached::attach_new(conn, id, stream, workflow, self.now())
+    }
+
+    /// Changes what new streams get. Existing streams keep their workflow.
+    pub(crate) fn set_repository_workflow(
+        &self,
+        id: ActionId,
+        repository_id: RepositoryId,
+        workflow_id: WorkflowId,
+        kind: RepositoryWorkflowKind,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.commit(id, |tx| {
+            let repository = db::require_repository(tx, repository_id)?;
+            let _workflow = store::require(tx, workflow_id)?;
+            if !approved_choices(tx, Some(repository_id))?
+                .iter()
+                .any(|definition| definition.id == workflow_id)
+            {
+                return Err(CoreError::invalid(
+                    "Turn this workflow on for this repository before making it the default.",
+                ));
+            }
+            let table = match kind {
+                RepositoryWorkflowKind::OwnStreams => "repository_workflows",
+                RepositoryWorkflowKind::TeammatePullRequests => "repository_review_workflows",
+            };
+            let _rows = tx.execute(
+                &format!(
+                    "INSERT INTO {table} (repository_id, workflow_id) VALUES (?1, ?2)
+                     ON CONFLICT(repository_id) DO UPDATE SET workflow_id = excluded.workflow_id"
+                ),
+                params![repository_id, workflow_id],
+            )?;
+            Ok(ActionOutcome::RepositoryWorkflowSet { repository })
+        })
+    }
+}

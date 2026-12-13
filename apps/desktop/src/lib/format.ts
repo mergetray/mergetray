@@ -1,0 +1,232 @@
+import type { Attention } from "../bindings/Attention";
+
+export const MINUTE = 60_000;
+export const HOUR = 60 * MINUTE;
+export const DAY = 24 * HOUR;
+
+export function relativeTime(timestamp: number): string {
+  const delta = Date.now() - timestamp;
+  const future = delta < 0;
+  const abs = Math.abs(delta);
+  let text: string;
+  if (abs < MINUTE) return future ? "in a moment" : "just now";
+  if (abs < HOUR) text = `${Math.round(abs / MINUTE)} min`;
+  else if (abs < DAY) text = `${Math.round(abs / HOUR)} h`;
+  else if (abs < 30 * DAY) {
+    const days = Math.round(abs / DAY);
+    text = `${days} day${days === 1 ? "" : "s"}`;
+  } else return absoluteDate(timestamp);
+  return future ? `in ${text}` : `${text} ago`;
+}
+
+export function absoluteDate(timestamp: number): string {
+  return new Date(timestamp).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+export const attentionLabel: Record<Attention, string> = {
+  active: "Active",
+  snoozed: "Snoozed",
+  done: "Archived",
+};
+
+const ACTION_LABELS: Record<string, string> = {
+  save_task_definition: "Saved a task",
+  delete_task_definition: "Deleted a task",
+  set_task_mapping: "Updated a task mapping",
+  check_for_updates: "Checked for updates",
+  update_and_restart: "Updated and restarted",
+  set_settings: "Updated settings",
+  set_agent_preference: "Saved agent preferences",
+  register_repository: "Added repository",
+  set_repository_commands: "Updated repository commands",
+  set_repository_agent_config_trust: "Updated repository agent config trust",
+  set_repository_excluded_files: "Updated repository file filters",
+  set_repository_workflow: "Updated repository default workflow",
+  remove_worktree: "Removed worktree",
+  join_stack: "Joined its stack",
+  prune_worktrees: "Cleaned up worktree records",
+  clean_up_worktrees: "Cleaned up worktrees",
+  create_stream: "Created stream",
+  edit_stream: "Edited stream",
+  name_stream: "Named stream",
+  discard_stream: "Discarded stream",
+  move_stream: "Moved to another repository",
+  set_parent: "Changed parent stream",
+  set_stream_hold: "Updated stream hold",
+  set_stream_workflow: "Updated the stream workflow",
+  set_involvement: "Changed involvement",
+  set_attention: "Changed attention",
+  set_note: "Set the note",
+  set_work_type: "Changed work type",
+  add_context_image: "Added a context image",
+  edit_context: "Edited context",
+  agent_edit_context: "Proposed a context edit",
+  accept_context_edits: "Accepted context edits",
+  undo_context_edits: "Undid context edits",
+  restore_context_version: "Restored a context version",
+  add_context_comment: "Commented on context",
+  edit_context_comment: "Edited a context comment",
+  check_context_comment_tasks: "Updated context checklist",
+  delete_context_comment: "Deleted a context comment",
+  react_to_context_comment: "Reacted to a context comment",
+  resolve_context_thread: "Updated a context thread",
+  commit_changes: "Committed changes",
+  stage_files: "Staged files",
+  unstage_files: "Unstaged files",
+  add_review_comment: "Added a review comment",
+  add_review_finding: "Added a review finding",
+  report_review_coverage: "Reported review coverage",
+  reply_to_review_comment: "Replied to a review comment",
+  edit_review_comment: "Edited a review comment",
+  clear_review_comments: "Cleared review comments",
+  delete_review_comment: "Deleted a review comment",
+  set_review_comment_status: "Updated a review comment status",
+  update_review_comment: "Updated a review comment",
+  link_source: "Linked an issue",
+  unlink_source: "Unlinked an issue",
+  refresh_source: "Refreshed an issue",
+  set_comment_state: "Updated a comment",
+  ensure_environment: "Prepared worktree",
+  pull_latest: "Pulled latest changes",
+  use_local_checkout: "Switched to local checkout",
+  retire_environment: "Retired worktree",
+  release_environment: "Released worktree",
+  recreate_environment: "Recreated worktree",
+  open_terminal: "Opened terminal",
+  run_repository_command: "Ran a repository command",
+  close_terminal: "Closed terminal",
+  stop_preview: "Stopped preview",
+  set_up_preview: "Set up preview",
+  save_preview_setup: "Saved preview setup",
+  open_setup_terminal: "Opened setup terminal",
+  close_setup_terminal: "Closed setup terminal",
+  start_session: "Started a session",
+  start_agent_task: "Started an agent task",
+  start_local_review: "Started a local review",
+  start_planning: "Started planning",
+  start_stream_work: "Started stream work",
+  start_issue_work: "Started issue work",
+  respond_to_issue_comment: "Started a session from an issue comment",
+  suggest_session_follow_up: "Suggested a follow-up",
+  send_follow_up: "Sent a follow-up",
+  steer_session: "Steered a session",
+  queue_session_message: "Queued a session message",
+  cancel_queued_message: "Cancelled a queued message",
+  send_queued_message: "Sent a queued message",
+  cancel_refill_resume: "Cancelled automatic resume",
+  resume_after_refill: "Resumed after credit refill",
+  retry_session: "Retried session",
+  interrupt_session: "Interrupted a session",
+  resolve_approval: "Answered an approval",
+  answer_session_question: "Answered a session question",
+  set_sources_read: "Changed read marks",
+  mark_session_reviewed: "Marked a session reviewed",
+  end_session: "Ended a session",
+  raise_decision: "Raised a decision",
+  resolve_decision: "Resolved a decision",
+  attach_pull_request: "Attached a pull request",
+  link_pull_request: "Linked a pull request",
+  track_pull_request: "Found a pull request",
+  refresh_pull_request: "Refreshed a pull request",
+  re_review_pull_request: "Re-reviewed a pull request",
+  request_review: "Requested review",
+  merge_pull_request: "Merged the pull request",
+  dismiss_review_threads: "Dismissed review comments",
+  post_agent_review: "Posted the agent review",
+  resolve_review_threads: "Resolved review threads",
+  address_pull_request_comments: "Started addressing kept comments",
+  open_pull_request: "Opened a pull request",
+  create_pull_request: "Created a pull request",
+  edit_pull_request: "Edited the pull request",
+  mark_pull_request_ready: "Marked ready for review",
+  close_pull_request: "Closed the pull request",
+  reopen_pull_request: "Reopened the pull request",
+  push_pull_request: "Pushed to the pull request",
+  update_pull_request: "Updated the pull request",
+  comment_on_pull_request: "Commented on a pull request",
+  create_trigger: "Created a trigger",
+  edit_trigger: "Edited a trigger",
+  delete_trigger: "Deleted a trigger",
+  receive_external_event: "Received a trigger event",
+  save_trigger_source: "Saved a trigger source",
+  enable_trigger_source: "Enabled a trigger source",
+  pause_trigger_source: "Paused a trigger source",
+  delete_trigger_source: "Deleted a trigger source",
+  create_workflow: "Created a workflow",
+  create_attached_workflow: "Created a workflow",
+  copy_workflow: "Copied a workflow",
+  edit_workflow: "Edited a workflow",
+  enable_workflow: "Enabled a workflow",
+  pause_workflow: "Paused a workflow",
+  archive_workflow: "Archived a workflow",
+  run_workflow_now: "Ran a workflow now",
+  start_workflow_in_stream: "Started a workflow in stream",
+  retry_workflow_run: "Retried a workflow run",
+  approve_workflow: "Turned on a workflow",
+  attach_workflow: "Attached a workflow",
+  continue_stream_run: "Continued stream workflow",
+  stop_stream_run: "Stopped stream workflow",
+  advance_stream_run: "Advanced stream workflow",
+  answer_workflow_review: "Answered a workflow review",
+  expire_workflow: "Expired a workflow",
+  delete_workflow_memory: "Deleted workflow memory",
+  save_shared_node: "Saved a shared node",
+  create_automation: "Created an automation",
+  edit_automation: "Edited an automation",
+  duplicate_automation: "Duplicated an automation",
+  enable_automation: "Enabled an automation",
+  pause_automation: "Paused an automation",
+  archive_automation: "Archived an automation",
+  run_automation_now: "Ran an automation now",
+  cancel_automation_run: "Cancelled an automation run",
+  retry_automation_run: "Retried an automation run",
+  review_automation_run: "Reviewed an automation run",
+  review_workflow_run: "Reviewed a workflow result",
+  save_workflow_memory: "Saved workflow memory",
+  admit_workflow_run: "Scheduled a workflow run",
+  cancel_workflow_run: "Cancelled a workflow run",
+  expire_workflow_run: "Stopped a workflow run at its time limit",
+  advance_workflow_run: "Advanced a workflow run",
+  admit_automation_run: "Scheduled an automation run",
+  start_automation_run: "Started an automation run",
+  expire_automation_run: "Stopped an automation run at its time limit",
+};
+
+export function actionLabel(kind: string): string {
+  const known = ACTION_LABELS[kind];
+  if (known !== undefined) return known;
+  const plain = kind.replaceAll("_", " ");
+  return plain === "" ? plain : plain.charAt(0).toUpperCase() + plain.slice(1);
+}
+
+/** Grammatical count of runs awaiting review: "1 needs review", "2 need review". */
+export function reviewCountLabel(count: number): string {
+  return count === 1 ? "1 needs review" : `${String(count)} need review`;
+}
+
+/** `hours` from now. */
+export function hoursFromNow(hours: number): number {
+  return Date.now() + hours * HOUR;
+}
+
+/** The morning at the chosen local hour, `minDays` calendar days away. */
+export function morningAfter(minDays: number, hour: number, now: Date = new Date()): number {
+  const target = new Date(now);
+  target.setDate(target.getDate() + minDays);
+  target.setHours(hour, 0, 0, 0);
+  return target.getTime();
+}
+
+export function nextMonday(hour: number, now: Date = new Date()): number {
+  const target = new Date(now);
+  const daysUntil = (8 - target.getDay()) % 7 || 7;
+  target.setDate(target.getDate() + daysUntil);
+  target.setHours(hour, 0, 0, 0);
+  return target.getTime();
+}

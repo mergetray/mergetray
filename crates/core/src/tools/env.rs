@@ -1,0 +1,520 @@
+//! Locating external tools.
+//!
+//! macOS GUI applications do not inherit the login shell's `PATH`, so a
+//! double-clicked app would not find Homebrew or nvm installs of `git`, `gh`,
+//! `codex`, or `pi`. We ask the user's login shell for its `PATH` once at startup.
+//! Agents install and update themselves while the app runs, so their paths
+//! are looked up again when the one found at startup is gone.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use ts_rs::TS;
+
+use super::process::{Invocation, ToolError};
+
+/// Markers a running Claude Code session puts in its environment. If MergeTray
+/// itself was started from inside one (for example by an agent running
+/// `pnpm dev`), its children must not inherit them: Claude Code sessions in
+/// MergeTray would think they're that session's children (and stop saving
+/// transcripts), and could reach its messaging socket.
+const PARENT_AGENT_MARKERS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+];
+
+/// Explicit environment for children running in a stream's worktree.
+pub(crate) fn child_env(
+    path: &str,
+    stream_id: crate::ids::StreamId,
+    branch: &str,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("PATH", path.to_owned()),
+        ("MERGETRAY_STREAM_ID", stream_id.to_string()),
+        ("MERGETRAY_BRANCH", branch.to_owned()),
+    ]
+}
+
+/// Variables `cargo run` (and so `pnpm dev`) puts in the app's environment:
+/// the `[env]` table in `.cargo/config.toml`, resolved to the checkout the app
+/// was built from, and the package's metadata. Children must not inherit them,
+/// or work in a worktree writes its TypeScript bindings into that checkout.
+/// The person's own Cargo settings (`CARGO_HOME`, `CARGO_TARGET_DIR`,
+/// `CARGO_BUILD_*`, registry tokens, and so on) stay.
+pub(crate) fn child_env_removals() -> impl Iterator<Item = std::ffi::OsString> {
+    std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| key.to_str().is_some_and(is_build_variable))
+        .chain(PARENT_AGENT_MARKERS.iter().map(std::ffi::OsString::from))
+        .chain(
+            [
+                "MERGETRAY_CONTROL_SOCKET",
+                "MERGETRAY_CONTROL_TOKEN",
+                "MERGETRAY_CONTROL_TOKEN_FILE",
+                "MERGETRAY_PI_MCP",
+                "MERGETRAY_PI_MCP_FILE",
+            ]
+            .map(std::ffi::OsString::from),
+        )
+}
+
+/// Whether `key` is one of the variables Cargo sets for the program it runs.
+fn is_build_variable(key: &str) -> bool {
+    matches!(
+        key,
+        "TS_RS_EXPORT_DIR"
+            | "CARGO"
+            | "CARGO_MANIFEST_DIR"
+            | "CARGO_MANIFEST_PATH"
+            | "CARGO_CRATE_NAME"
+            | "CARGO_BIN_NAME"
+            | "CARGO_PRIMARY_PACKAGE"
+            | "CARGO_RUSTC_CURRENT_DIR"
+    ) || key.starts_with("CARGO_PKG_")
+}
+
+const MARK_START: &str = "__MERGETRAY_VALUE_START__";
+const MARK_END: &str = "__MERGETRAY_VALUE_END__";
+const FALLBACK_DIRS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+];
+/// On macOS this is a stub that asks `xcrun` for the selected developer tools
+/// on every call, about doubling the cost of each git command.
+const XCODE_GIT_STUB: &str = "/usr/bin/git";
+
+/// Where the `PATH` used for external tools came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PathSource {
+    LoginShell,
+    Fallback,
+}
+
+/// Resolved locations of the external tools the app uses.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ToolPaths {
+    git: Option<PathBuf>,
+    #[serde(skip)]
+    #[ts(skip)]
+    isolate_git_config: bool,
+    pub gh: Option<PathBuf>,
+    pub codex: Option<PathBuf>,
+    pub claude: Option<PathBuf>,
+    pub pi: Option<PathBuf>,
+    pub path_env: String,
+    pub path_source: PathSource,
+    /// Why the login shell could not be used, when `path_source` is `fallback`.
+    pub path_note: Option<String>,
+    pub agy: Option<PathBuf>,
+}
+
+impl ToolPaths {
+    /// Resolves tools through the user's login shell, falling back to common
+    /// install locations if the shell cannot be queried.
+    pub fn resolve() -> Self {
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        match login_shell_path(&inherited) {
+            Ok(path_env) => Self::from_path_env(&path_env, PathSource::LoginShell, None),
+            Err(error) => {
+                tracing::warn!(%error, "falling back to a default PATH");
+                Self::from_path_env(
+                    &fallback_path(&inherited),
+                    PathSource::Fallback,
+                    Some(error.to_string()),
+                )
+            }
+        }
+    }
+
+    /// Builds tool paths by searching the given `PATH` string.
+    pub fn from_path_env(
+        path_env: &str,
+        path_source: PathSource,
+        path_note: Option<String>,
+    ) -> Self {
+        let path_env = absolute_path_dirs(path_env).collect::<Vec<_>>().join(":");
+        Self {
+            git: find_executable(&path_env, "git")
+                .map(|git| past_xcode_stub(git, || xcode_developer_dir(&path_env))),
+            isolate_git_config: false,
+            gh: find_executable(&path_env, "gh"),
+            codex: find_executable(&path_env, "codex"),
+            claude: find_executable(&path_env, "claude"),
+            pi: find_executable(&path_env, "pi"),
+            agy: find_executable(&path_env, "agy"),
+            path_env,
+            path_source,
+            path_note,
+        }
+    }
+
+    pub fn git(&self) -> Result<super::git::Git<'_>, ToolError> {
+        self.git
+            .as_deref()
+            .map(|exe| {
+                let git = super::git::Git::new(exe, &self.path_env);
+                if self.isolate_git_config {
+                    git.with_isolated_config()
+                } else {
+                    git
+                }
+            })
+            .ok_or(ToolError::Missing { tool: "git" })
+    }
+
+    /// Ignore the user's global and system git config when invoking git (for tests).
+    pub const fn isolate_git_config(&mut self) {
+        self.isolate_git_config = true;
+    }
+
+    /// Override the resolved Git executable for injected tool configurations.
+    pub fn set_git_executable(&mut self, exe: PathBuf) {
+        self.git = Some(exe);
+    }
+
+    pub fn gh(&self) -> Result<&Path, ToolError> {
+        self.gh.as_deref().ok_or(ToolError::Missing { tool: "gh" })
+    }
+
+    pub fn claude(&self) -> Result<PathBuf, ToolError> {
+        locate(self.claude.as_deref(), "claude", &self.path_env)
+    }
+
+    pub fn agy(&self) -> Result<PathBuf, ToolError> {
+        locate(self.agy.as_deref(), "agy", &self.path_env)
+    }
+
+    pub fn pi(&self) -> Result<PathBuf, ToolError> {
+        locate(self.pi.as_deref(), "pi", &self.path_env)
+    }
+}
+
+/// The tool found at startup if it's still there; otherwise it's searched for
+/// again on `path_env`, then on a fresh `PATH` from the login shell. Claude
+/// Code's installer, for one, swaps its binary on every update, and a login
+/// shell that was slow at startup leaves only the fallback `PATH`.
+pub fn locate(
+    cached: Option<&Path>,
+    name: &'static str,
+    path_env: &str,
+) -> Result<PathBuf, ToolError> {
+    if let Some(path) = cached.filter(|path| is_executable(path)) {
+        return Ok(path.to_path_buf());
+    }
+    find_executable(path_env, name)
+        .or_else(|| {
+            let fresh = login_shell_path(path_env)
+                .inspect_err(
+                    |error| tracing::warn!(%error, name, "couldn't ask the login shell for PATH"),
+                )
+                .ok()?;
+            find_executable(&fresh, name)
+        })
+        .inspect(|path| tracing::info!(name, path = %path.display(), "found a tool after startup"))
+        .ok_or(ToolError::Missing { tool: name })
+}
+
+pub(crate) fn login_shell_path(inherited: &str) -> Result<String, ToolError> {
+    login_shell_path_for(Path::new(&user_shell()), inherited)
+}
+
+fn login_shell_path_for(shell: &Path, inherited: &str) -> Result<String, ToolError> {
+    login_shell_print(shell, inherited)?
+        .filter(|path| absolute_path_dirs(path).next().is_some())
+        .ok_or_else(|| ToolError::Output {
+            program: shell.display().to_string(),
+            detail: "login shell did not report any absolute PATH directories".to_owned(),
+        })
+}
+
+pub(crate) fn user_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/zsh".to_owned())
+}
+
+/// Arguments to ask `shell` to print its exported `PATH` between markers.
+///
+/// Using `/usr/bin/printenv PATH` avoids shell-specific `$PATH` expansion
+/// differences: for example, `fish` expands `"$PATH"` as a space-separated
+/// list, while exporting `PATH` to external commands always uses `:`.
+fn login_shell_args(shell: &Path) -> Vec<String> {
+    let script = format!(
+        "/usr/bin/printf '%s' '{MARK_START}'; /usr/bin/printenv PATH; /usr/bin/printf '%s' '{MARK_END}'"
+    );
+    let name = shell
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default();
+    match name {
+        // fish accepts separate flags; interactive + login ensures config.fish
+        // runs both `status is-login` and `status is-interactive` blocks.
+        "fish" => vec!["-l".to_owned(), "-i".to_owned(), "-c".to_owned(), script],
+        // Nushell and xonsh reject combined `-ilc`; `-l -c` loads login config.
+        "nu" | "xonsh" => vec!["-l".to_owned(), "-c".to_owned(), script],
+        // csh/tcsh reject `-l` combined with `-c`, and elvish has no `-l`/`-i` flags.
+        "csh" | "tcsh" | "elvish" => vec!["-c".to_owned(), script],
+        // POSIX-compatible shells (zsh, bash, sh, ksh, etc.).
+        // Interactive + login so both .zprofile and .zshrc run, which is where
+        // Homebrew and version managers usually extend PATH.
+        _ => vec!["-ilc".to_owned(), script],
+    }
+}
+
+/// Asks the login shell for its PATH.
+fn login_shell_print(shell: &Path, inherited: &str) -> Result<Option<String>, ToolError> {
+    let output = Invocation::new(shell, &fallback_path(inherited))
+        .args(login_shell_args(shell))
+        .timeout(Duration::from_secs(10))
+        .run()?;
+    if !output.stdout.contains(MARK_START) {
+        return Err(ToolError::Output {
+            program: shell.display().to_string(),
+            detail: "login shell did not report PATH".to_owned(),
+        });
+    }
+    Ok(extract_marked(&output.stdout))
+}
+
+fn extract_marked(stdout: &str) -> Option<String> {
+    let (_, rest) = stdout.split_once(MARK_START)?;
+    let (path, _) = rest.split_once(MARK_END)?;
+    let path = path.trim_matches(['\r', '\n']);
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
+fn fallback_path(inherited: &str) -> String {
+    let mut dirs: Vec<&str> = absolute_path_dirs(inherited).collect();
+    for dir in FALLBACK_DIRS {
+        if !dirs.contains(dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.join(":")
+}
+
+fn absolute_path_dirs(path_env: &str) -> impl Iterator<Item = &str> {
+    path_env
+        .split(':')
+        .filter(|dir| Path::new(dir).is_absolute())
+}
+
+/// The selected developer tools' own git in place of the Xcode stub, when it's
+/// there. Any other git, including a missing or unusual setup, is kept as found.
+fn past_xcode_stub(git: PathBuf, developer_dir: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    if git != Path::new(XCODE_GIT_STUB) {
+        return git;
+    }
+    developer_dir()
+        .map(|dir| dir.join("usr/bin/git"))
+        .filter(|real| is_executable(real))
+        .unwrap_or(git)
+}
+
+/// The folder `xcode-select` points at (Xcode or the Command Line Tools).
+/// `xcode-select` is not itself a stub, so this never prompts to install them.
+fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
+    let output = Invocation::new(Path::new("/usr/bin/xcode-select"), path_env)
+        .arg("-p")
+        .timeout(Duration::from_secs(5))
+        .run()
+        .inspect_err(|error| tracing::debug!(%error, "no developer tools folder for git"))
+        .ok()?;
+    let dir = output.stdout.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
+    absolute_path_dirs(path_env)
+        .map(|dir| Path::new(dir).join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+pub(crate) fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_the_variables_cargo_sets_for_a_run_are_dropped() {
+        for injected in [
+            "TS_RS_EXPORT_DIR",
+            "CARGO",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION_MAJOR",
+            "CARGO_BIN_NAME",
+        ] {
+            assert!(is_build_variable(injected), "{injected}");
+        }
+        for setting in [
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET",
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER",
+            "CARGO_REGISTRIES_ACME_TOKEN",
+            "CARGO_NET_GIT_FETCH_WITH_CLI",
+        ] {
+            assert!(!is_build_variable(setting), "{setting}");
+        }
+    }
+
+    use super::*;
+
+    #[test]
+    fn the_xcode_git_stub_gives_way_to_the_selected_developer_tools_git() {
+        let developer = tempfile::tempdir().unwrap();
+        let stub = PathBuf::from(XCODE_GIT_STUB);
+        assert_eq!(
+            past_xcode_stub(stub.clone(), || Some(developer.path().to_path_buf())),
+            stub,
+            "keeps the stub when the developer folder has no git"
+        );
+
+        let real = developer.path().join("usr/bin/git");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            past_xcode_stub(stub.clone(), || Some(developer.path().to_path_buf())),
+            real
+        );
+        assert_eq!(past_xcode_stub(stub.clone(), || None), stub);
+
+        // Only the stub is looked past, even with developer tools that have git.
+        let homebrew = PathBuf::from("/opt/homebrew/bin/git");
+        assert_eq!(
+            past_xcode_stub(homebrew.clone(), || Some(developer.path().to_path_buf())),
+            homebrew
+        );
+    }
+
+    #[test]
+    fn tool_paths_keep_only_absolute_path_entries() {
+        let tools = ToolPaths::from_path_env(
+            ".:/custom/bin::bin:/another/bin",
+            PathSource::LoginShell,
+            None,
+        );
+        assert_eq!(tools.path_env, "/custom/bin:/another/bin");
+    }
+
+    #[test]
+    fn extract_marked_trims_newlines_while_preserving_spaces_in_paths() {
+        let with_newline = format!(
+            "Welcome to fish\n{MARK_START}/Applications/Visual Studio Code.app/Contents/Resources/app/bin:/opt/homebrew/bin\n{MARK_END}\n"
+        );
+        assert_eq!(
+            extract_marked(&with_newline).as_deref(),
+            Some(
+                "/Applications/Visual Studio Code.app/Contents/Resources/app/bin:/opt/homebrew/bin"
+            )
+        );
+
+        let empty = format!("{MARK_START}\n{MARK_END}");
+        assert_eq!(extract_marked(&empty), None);
+    }
+
+    #[test]
+    fn login_shell_path_handles_fish_and_other_non_posix_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_fake_shell = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Fake `fish`: requires separate `-l -i -c` flags, rejects POSIX `"$PATH"`
+        // (which fish would expand space-separated), prints a greeting banner, and
+        // exports colon-separated PATH to external commands like `/usr/bin/printenv`.
+        let fish = write_fake_shell(
+            "fish",
+            r#"#!/bin/sh
+if [ "$1" != "-l" ] || [ "$2" != "-i" ] || [ "$3" != "-c" ]; then
+  echo "unexpected fish flags: $*" >&2
+  exit 2
+fi
+case "$4" in
+  *'$PATH'*) echo "fish expands \$PATH with spaces, not colons" >&2; exit 3 ;;
+esac
+echo "Welcome to fish, the friendly interactive shell"
+PATH="/custom/fish/bin:/opt/homebrew/bin" /bin/sh -c "$4"
+"#,
+        );
+        assert_eq!(
+            login_shell_path_for(&fish, "/usr/bin:/bin").unwrap(),
+            "/custom/fish/bin:/opt/homebrew/bin"
+        );
+
+        // Fake `nu`: rejects combined `-ilc`, accepts `-l -c`, exports colon-separated PATH.
+        let nu = write_fake_shell(
+            "nu",
+            r#"#!/bin/sh
+if [ "$1" != "-l" ] || [ "$2" != "-c" ]; then
+  echo "unexpected nu flags: $*" >&2
+  exit 2
+fi
+PATH="/custom/nu/bin:/usr/bin" /bin/sh -c "$3"
+"#,
+        );
+        assert_eq!(
+            login_shell_path_for(&nu, "/usr/bin:/bin").unwrap(),
+            "/custom/nu/bin:/usr/bin"
+        );
+
+        // Fake `tcsh`: rejects `-l` combined with `-c`, accepts `-c`.
+        let tcsh = write_fake_shell(
+            "tcsh",
+            r#"#!/bin/sh
+if [ "$1" != "-c" ]; then
+  echo "unexpected tcsh flags: $*" >&2
+  exit 2
+fi
+PATH="/custom/tcsh/bin:/usr/bin" /bin/sh -c "$2"
+"#,
+        );
+        assert_eq!(
+            login_shell_path_for(&tcsh, "/usr/bin:/bin").unwrap(),
+            "/custom/tcsh/bin:/usr/bin"
+        );
+
+        // Fake `zsh`: keeps POSIX `-ilc`.
+        let zsh = write_fake_shell(
+            "zsh",
+            r#"#!/bin/sh
+if [ "$1" != "-ilc" ]; then
+  echo "unexpected zsh flags: $*" >&2
+  exit 2
+fi
+PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
+"#,
+        );
+        assert_eq!(
+            login_shell_path_for(&zsh, "/usr/bin:/bin").unwrap(),
+            "/custom/zsh/bin:/usr/bin"
+        );
+    }
+}

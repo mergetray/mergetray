@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a bug or unexpected behavior in MergeTray
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open MergeTray
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MergeTray version or commit
+      placeholder: "e.g. 0.1.0 or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and architecture
+      placeholder: "e.g. macOS 15.3 (Apple Silicon)"
+    validations:
+      required: true
+  - type: textarea
+    id: agents
+    attributes:
+      label: Agent CLI versions (if relevant)
+      placeholder: "e.g. codex, claude, pi, agy, gh"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Paste any error messages or logs (redact tokens or private paths).

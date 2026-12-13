@@ -1,0 +1,1092 @@
+import { Popover, PopoverButton, PopoverPanel } from "@headlessui/react";
+import { SESSION_PROVIDERS } from "../lib/sessionProviders";
+import {
+  isAwaitingInput,
+  nextMoveOf,
+  placeAttentionGroups,
+  attentionActivity,
+  type AttentionPlacement,
+  type StreamGroup,
+} from "../lib/tree";
+import { useMutation } from "@tanstack/react-query";
+import { useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { repositoryName } from "../lib/repository";
+import type { RepositoryId } from "../bindings/RepositoryId";
+import type { RepositoryView } from "../bindings/RepositoryView";
+import type { Stream } from "../bindings/Stream";
+import type { StreamId } from "../bindings/StreamId";
+import type { StreamSummary } from "../bindings/StreamSummary";
+import { apiErrorOf, backend } from "../api";
+import { useDispatch, useSettings } from "../api/queries";
+import { absoluteDate, relativeTime } from "../lib/format";
+import { timedWake, wakesText } from "../lib/snooze";
+import {
+  DEFAULT_OVERVIEW_FILTERS,
+  DELIVERY_LABEL,
+  deliveryTone,
+  INBOX_GROUPS,
+  overviewOrder,
+  doneStreams,
+  latestReadSource,
+  hasPrStreams,
+  activePopoverFilters,
+  popoverFilterKeys,
+  resetPopoverFilters,
+  type OverviewFilterKey,
+  type OverviewMode,
+} from "../lib/overview";
+import { Badge } from "./Badge";
+import { Button } from "./Button";
+import { Chip } from "./Chip";
+import { NewStreamButton } from "./NewStreamButton";
+import { Welcome } from "./Welcome";
+import { useScrolledHead } from "./useScrolledHead";
+import { CloseIcon, FilterIcon, NoteIcon } from "./Icons";
+import { Tabs } from "./Tabs";
+import { Select, type SelectOption } from "./Select";
+import { TextInput } from "./TextInput";
+import { StreamSection } from "./StreamSection";
+import { EmptyState } from "./EmptyState";
+import { ErrorNotice } from "./ErrorNotice";
+import { StatusDot } from "./StatusDot";
+import { Menu } from "./Menu";
+import { OverviewPulls } from "./OverviewPulls";
+import { snoozeItems } from "./AttentionMenu";
+import { useTopLayerPopover } from "./useTopLayerPopover";
+
+interface HomeProps {
+  /** Navigation controls shown inline in the header while the sidebar is hidden. */
+  chrome?: ReactNode;
+  attentionGroups: StreamGroup[];
+  mode: Mode;
+  onModeChange: (mode: Mode) => void;
+  state: OverviewState;
+  onStateChange: (state: OverviewState) => void;
+  repositories: RepositoryView[];
+  streams: StreamSummary[];
+  onSelectStream: (id: StreamId) => void;
+  onOpenSource: (summary: StreamSummary, unreadOnly?: boolean) => void;
+  creatingStream?: boolean;
+  onNewStream: () => void;
+  /** The sidebar's own New stream shows while it's open, so this page has one only when it's hidden. */
+  sidebarOpen: boolean;
+  onRegisterRepository: () => void;
+}
+
+export type Mode = OverviewMode;
+export interface OverviewState {
+  repository: string;
+  search: string;
+  signal: string;
+  delivery: string;
+  checks: string;
+  review: string;
+  prFact: string;
+  author: string;
+  responsible: string;
+  sort: string;
+  history: string;
+  prState: string;
+  lifecycle: string;
+}
+export const DEFAULT_OVERVIEW: OverviewState = {
+  repository: "all",
+  search: "",
+  ...DEFAULT_OVERVIEW_FILTERS,
+  sort: "priority",
+  history: "recent",
+  prState: "open",
+  lifecycle: "all",
+};
+
+export function Home({
+  chrome = null,
+  attentionGroups,
+  mode,
+  onModeChange,
+  state,
+  onStateChange,
+  repositories,
+  streams,
+  onSelectStream,
+  onOpenSource,
+  onNewStream,
+  creatingStream = false,
+  sidebarOpen,
+  onRegisterRepository,
+}: HomeProps) {
+  const head = useScrolledHead();
+  const {
+    repository,
+    search,
+    signal,
+    delivery,
+    checks,
+    review,
+    prFact,
+    author,
+    responsible,
+    sort,
+    history,
+    prState,
+    lifecycle,
+  } = state;
+  const set =
+    <K extends keyof OverviewState>(key: K) =>
+    (value: OverviewState[K]) => {
+      setRetained([]);
+      onStateChange({ ...state, [key]: value });
+    };
+  const [recentSince] = useState(() => Date.now() - 30 * 86400000);
+  const [retained, setRetained] = useState<AttentionPlacement[]>([]);
+  const liveRetained = retained.filter((placement) =>
+    streams.some(
+      (summary) =>
+        summary.stream.id === placement.id && attentionActivity(summary) === placement.activity,
+    ),
+  );
+  if (liveRetained.length !== retained.length) setRetained(liveRetained);
+  const scoped = streams.filter(
+    (s) => repository === "all" || s.stream.repositoryId === repository,
+  );
+  const query = search.trim().toLowerCase();
+  const commonMatching = scoped.filter((s) => {
+    const pr = s.status.pullRequest;
+    return (
+      `${s.stream.title} ${s.stream.intent} ${pr?.number ?? ""}`.toLowerCase().includes(query) &&
+      (signal === "all" ||
+        (signal === "unread" ? s.status.unreadSources.length > 0 : s.status.group === signal)) &&
+      (checks === "all" || pr?.checks.state === checks) &&
+      (author === "all" ||
+        (author === "you" ? pr?.viewerIsAuthor === true : pr?.author === author)) &&
+      (prFact === "all" ||
+        (prFact === "conflicts"
+          ? pr?.mergeable === "conflicting"
+          : pr !== null && pr.basePullRequest !== null)) &&
+      (review === "all" ||
+        (review === "you"
+          ? s.status.pendingActions.some((a) => a.rule === "pr_review_requested_from_you")
+          : review.startsWith("reviewer:")
+            ? pr?.reviewRequestedFrom.includes(review.slice(9))
+            : review === "requested"
+              ? (pr?.reviewRequestedFrom.length ?? 0) > 0
+              : pr?.reviewDecision === review)) &&
+      (responsible === "all" ||
+        s.status.pendingActions.some((a) => a.responsible.kind === responsible))
+    );
+  });
+  const matching = commonMatching.filter((s) =>
+    delivery === "all"
+      ? true
+      : delivery === "no_pr"
+        ? s.status.pullRequest === null
+        : delivery === "has_pr"
+          ? s.status.pullRequest !== null
+          : s.status.delivery === delivery,
+  );
+  const compare = (a: StreamSummary, b: StreamSummary) =>
+    (sort === "title"
+      ? a.stream.title.localeCompare(b.stream.title)
+      : sort === "updated"
+        ? b.lastActivityAt - a.lastActivityAt
+        : mode === "snoozed"
+          ? timedWake(a.status.snooze) - timedWake(b.status.snooze)
+          : mode === "done"
+            ? (b.status.lifecycle.changedAt ?? 0) - (a.status.lifecycle.changedAt ?? 0)
+            : overviewOrder(a, b)) || a.stream.id.localeCompare(b.stream.id);
+  const matchingIds = new Set(matching.map((s) => s.stream.id));
+  const classified = attentionGroups.map((group) => ({
+    ...group,
+    roots: group.roots
+      .filter((node) => matchingIds.has(node.summary.stream.id))
+      .sort((a, b) => compare(a.summary, b.summary)),
+  }));
+  const placed = liveRetained.reduce(
+    (groups, placement) => placeAttentionGroups(matching, groups, placement),
+    classified,
+  );
+  const inbox = placed.flatMap((group) => group.roots.map((node) => node.summary));
+  const snoozed = matching
+    .filter(
+      (s) =>
+        s.status.involvement === "yours" &&
+        s.status.snooze.effective !== null &&
+        s.status.lifecycle.state === "open",
+    )
+    .sort(compare);
+  const done = doneStreams(matching, history === "all" ? null : recentSince).sort(compare);
+  const prs = hasPrStreams(commonMatching, prState, lifecycle).sort(compare);
+  const team = matching
+    .filter(
+      (s) =>
+        s.status.involvement === "team" &&
+        (s.status.lifecycle.state === "open" ||
+          (s.status.recentlyFinished &&
+            s.status.pullRequest !== null &&
+            s.status.pullRequest.state !== "open")),
+    )
+    .sort(compare);
+  const groups =
+    mode === "inbox"
+      ? placed.map((group) => ({
+          value: group.key,
+          label: group.label,
+          rows: group.roots.map((node) => node.summary),
+        }))
+      : mode === "pr"
+        ? (["ready_to_merge", "in_review", "draft", "merged", "closed_without_merge"] as const)
+            .map((phase) => ({
+              value: phase,
+              label: DELIVERY_LABEL[phase],
+              rows: prs.filter((s) => s.status.delivery === phase),
+            }))
+            .filter((group) => group.rows.length > 0)
+        : [
+            {
+              value: mode,
+              label:
+                mode === "team"
+                  ? "Team"
+                  : mode === "snoozed"
+                    ? "Snoozed"
+                    : history === "all"
+                      ? "Archived · all history"
+                      : "Archived · last 30 days",
+              rows: mode === "team" ? team : mode === "snoozed" ? snoozed : done,
+            },
+          ];
+  if (streams.length === 0 && repositories.length === 0) {
+    return (
+      <>
+        {chrome !== null && (
+          <div className="welcome-chrome" data-tauri-drag-region>
+            {chrome}
+          </div>
+        )}
+        <Welcome
+          repositories={repositories}
+          onRegisterRepository={onRegisterRepository}
+          onNewStream={onNewStream}
+          creatingStream={creatingStream}
+        />
+      </>
+    );
+  }
+  const filterMeta: Record<
+    OverviewFilterKey,
+    { label: string; ariaLabel: string; anyLabel: string; options: readonly SelectOption[] }
+  > = {
+    signal: {
+      label: "Attention",
+      ariaLabel: "Attention filter",
+      anyLabel: "Attention: Any",
+      options: [{ value: "unread", label: "Unread" }, ...INBOX_GROUPS],
+    },
+    delivery: {
+      label: "Delivery",
+      ariaLabel: "Delivery filter",
+      anyLabel: "Delivery: Any",
+      options: [
+        { value: "has_pr", label: "Has PR" },
+        { value: "no_pr", label: "No PR" },
+        ...Object.entries(DELIVERY_LABEL).map(([value, label]) => ({ value, label })),
+      ],
+    },
+    review: {
+      label: "Review",
+      ariaLabel: "Review filter",
+      anyLabel: "Review: Any",
+      options: [
+        { value: "requested", label: "Requested" },
+        { value: "you", label: "Requested from you" },
+        ...[...new Set(scoped.flatMap((s) => s.status.pullRequest?.reviewRequestedFrom ?? []))]
+          .sort()
+          .map((login) => ({ value: `reviewer:${login}`, label: login })),
+        { value: "approved", label: "Approved" },
+        { value: "changes_requested", label: "Changes requested" },
+      ],
+    },
+    checks: {
+      label: "Checks",
+      ariaLabel: "Checks filter",
+      anyLabel: "Checks: Any",
+      options: [
+        { value: "failing", label: "Failing" },
+        { value: "pending", label: "Running" },
+        { value: "passing", label: "Passing" },
+        { value: "none", label: "None" },
+      ],
+    },
+    prFact: {
+      label: "PR facts",
+      ariaLabel: "PR facts filter",
+      anyLabel: "PR facts: Any",
+      options: [
+        { value: "conflicts", label: "Conflicts" },
+        { value: "stack", label: "Stack dependency" },
+      ],
+    },
+    author: {
+      label: "Author",
+      ariaLabel: "Author filter",
+      anyLabel: "Author: Any",
+      options: [
+        { value: "you", label: "You" },
+        ...[
+          ...new Set(
+            scoped.flatMap((s) =>
+              s.status.pullRequest?.author ? [s.status.pullRequest.author] : [],
+            ),
+          ),
+        ]
+          .sort()
+          .map((login) => ({ value: login, label: login })),
+      ],
+    },
+    responsible: {
+      label: "Responsible",
+      ariaLabel: "Responsibility filter",
+      anyLabel: "Responsible: Any",
+      options: [
+        { value: "you", label: "You" },
+        { value: "reviewers", label: "Reviewers" },
+        { value: "external", label: "External process" },
+      ],
+    },
+  };
+  const secondaryKeys = popoverFilterKeys(mode);
+  const activeSecondary = activePopoverFilters(state, mode);
+
+  return (
+    <div className="main-content overview">
+      {/* The title, then the scope and search filling the row, then New stream
+          while the sidebar (which has its own) is hidden. */}
+      <div ref={head} className="sticky-head">
+        <header className="stream-header overview-header" data-tauri-drag-region>
+          <div className="page-title-with-chrome">
+            {chrome}
+            <h1 className="stream-title">Overview</h1>
+          </div>
+          <div className="overview-filters">
+            <Select
+              size="large"
+              label="Repository scope"
+              value={repository}
+              onChange={set("repository")}
+              options={[
+                { value: "all", label: "All repositories" },
+                ...repositories.map((r) => ({
+                  value: r.repository.id,
+                  label: repositoryName(r.repository),
+                })),
+              ]}
+            />
+            <TextInput
+              type="search"
+              label="Search streams"
+              placeholder="Search streams…"
+              value={search}
+              onChange={set("search")}
+              size="large"
+              fill
+            />
+          </div>
+          {!sidebarOpen && <NewStreamButton creating={creatingStream} onClick={onNewStream} />}
+        </header>
+        <OverviewTabs
+          mode={mode}
+          onChange={(m) => {
+            setRetained([]);
+            onModeChange(m);
+          }}
+          counts={{
+            inbox: inbox.filter((s) => s.status.group === "needs_you").length,
+            pr: prs.length,
+            team: team.length,
+            snoozed: snoozed.length,
+            done: done.length,
+          }}
+        />
+      </div>
+      <div className="overview-toolbar">
+        <div className="overview-toolbar-filters">
+          {mode === "pr" && (
+            <>
+              <Select
+                label="PR state filter"
+                value={prState}
+                onChange={set("prState")}
+                options={[
+                  { value: "open", label: "Open PRs" },
+                  { value: "merged", label: "Merged PRs" },
+                  { value: "closed", label: "Closed without merge" },
+                  { value: "all", label: "All PR states" },
+                ]}
+              />
+              <Select
+                label="Lifecycle filter"
+                value={lifecycle}
+                onChange={set("lifecycle")}
+                options={[
+                  { value: "all", label: "All streams" },
+                  { value: "open", label: "Open streams" },
+                  { value: "unsnoozed", label: "Open, unsnoozed" },
+                  { value: "snoozed", label: "Snoozed streams" },
+                  { value: "done", label: "Archived streams" },
+                ]}
+              />
+            </>
+          )}
+          {mode === "inbox" && (
+            <Select
+              label={filterMeta.signal.ariaLabel}
+              value={signal}
+              onChange={set("signal")}
+              options={[
+                { value: "all", label: filterMeta.signal.anyLabel },
+                ...filterMeta.signal.options,
+              ]}
+            />
+          )}
+          {(mode === "inbox" || mode === "team" || mode === "snoozed") && (
+            <Select
+              label={filterMeta.delivery.ariaLabel}
+              value={delivery}
+              onChange={set("delivery")}
+              options={[
+                { value: "all", label: filterMeta.delivery.anyLabel },
+                ...filterMeta.delivery.options,
+              ]}
+            />
+          )}
+          {mode === "done" && (
+            <Select
+              label="Archived history"
+              value={history}
+              onChange={set("history")}
+              options={[
+                { value: "recent", label: "Last 30 days" },
+                { value: "all", label: "All history" },
+              ]}
+            />
+          )}
+          <OverviewFiltersPopover
+            keys={secondaryKeys}
+            activeCount={activeSecondary.length}
+            state={state}
+            meta={filterMeta}
+            onChange={(key, value) => {
+              set(key)(value);
+            }}
+            onReset={() => {
+              setRetained([]);
+              onStateChange(resetPopoverFilters(state, mode));
+            }}
+          />
+        </div>
+        <div className="overview-toolbar-sort">
+          <Select
+            label="Sort streams"
+            selectionPrefix="Sort: "
+            value={sort}
+            onChange={set("sort")}
+            options={[
+              { value: "priority", label: "Priority" },
+              { value: "updated", label: "Updated" },
+              { value: "title", label: "Title" },
+            ]}
+          />
+        </div>
+      </div>
+      {activeSecondary.length > 0 && (
+        <div className="overview-active-filters" aria-label="Active filters">
+          {activeSecondary.map(({ key, value }) => {
+            const facet = filterMeta[key];
+            const optionLabel =
+              facet.options.find((option) => option.value === value)?.label ?? value;
+            return (
+              <span key={key} className="overview-filter-chip">
+                <span className="overview-filter-chip-label">{facet.label}:</span>
+                <span>{optionLabel}</span>
+                <button
+                  type="button"
+                  className="overview-filter-chip-remove"
+                  aria-label={`Remove ${facet.label}: ${optionLabel} filter`}
+                  onClick={() => {
+                    set(key)("all");
+                  }}
+                >
+                  <CloseIcon />
+                </button>
+              </span>
+            );
+          })}
+          <Button
+            variant="link"
+            className="overview-context"
+            onClick={() => {
+              setRetained([]);
+              onStateChange(resetPopoverFilters(state, mode));
+            }}
+          >
+            Clear filters
+          </Button>
+        </div>
+      )}
+      {mode === "pr" && groups.length === 0 && (
+        <EmptyState title="No matching streams with pull requests." />
+      )}
+      {mode === "team" ? (
+        <OverviewPulls streams={team} teamOnly onSelectStream={onSelectStream} />
+      ) : (
+        groups.map((group) => (
+          <div className="overview-card" key={group.value}>
+            <StreamSection title={`${group.label} · ${String(group.rows.length)}`}>
+              {group.rows.length === 0 ? (
+                <EmptyState title="No matching streams." className="p-4" />
+              ) : (
+                <OverviewTable
+                  mode={mode}
+                  rows={group.rows}
+                  streams={streams}
+                  repositories={repositories}
+                  onSelectStream={onSelectStream}
+                  onOpenSource={onOpenSource}
+                  onRead={(summary) => {
+                    if (mode !== "inbox") return;
+                    const placement = {
+                      id: summary.stream.id,
+                      group: group.value,
+                      index: group.rows.findIndex((s) => s.stream.id === summary.stream.id),
+                      activity: attentionActivity(summary),
+                    };
+                    setRetained((current) => [
+                      ...current.filter((p) => p.id !== placement.id),
+                      placement,
+                    ]);
+                  }}
+                />
+              )}
+            </StreamSection>
+          </div>
+        ))
+      )}
+      <p className="overview-context">⌘J next in inbox · Counts are streams</p>
+    </div>
+  );
+}
+
+function OverviewTabs({
+  mode,
+  onChange,
+  counts,
+}: {
+  mode: Mode;
+  onChange: (mode: Mode) => void;
+  counts: Record<Mode, number>;
+}) {
+  return (
+    <Tabs<Mode>
+      className="full-bleed-line"
+      label="Overview modes"
+      size="page"
+      value={mode}
+      onChange={onChange}
+      items={[
+        {
+          value: "inbox",
+          label: "Inbox",
+          badge: <Chip>{counts.inbox}</Chip>,
+        },
+        {
+          value: "pr",
+          label: "Has PR",
+          badge: <Chip>{counts.pr}</Chip>,
+        },
+        { value: "team", label: "Team", badge: <Chip>{counts.team}</Chip> },
+        { value: "snoozed", label: "Snoozed", badge: <Chip>{counts.snoozed}</Chip> },
+        { value: "done", label: "Archived", badge: <Chip>{counts.done}</Chip> },
+      ]}
+    />
+  );
+}
+
+/** Shared row anatomy for attention and delivery phase groups. */
+function OverviewTable({
+  mode,
+  rows,
+  streams,
+  repositories,
+  onSelectStream,
+  onOpenSource,
+  onRead,
+}: Pick<HomeProps, "streams" | "repositories" | "onSelectStream" | "onOpenSource"> & {
+  mode: Mode;
+  rows: StreamSummary[];
+  onRead: (summary: StreamSummary) => void;
+}) {
+  const dispatch = useDispatch();
+  const settings = useSettings();
+  const streamsById = useMemo(
+    () => new Map(streams.map((summary) => [summary.stream.id, summary])),
+    [streams],
+  );
+  const changeAttention = (id: StreamId) => {
+    dispatch.mutate({ type: "set_attention", streamId: id, change: { state: "active" } });
+  };
+  const markRead = useMutation({
+    mutationFn: async (summary: StreamSummary) => {
+      const unread = summary.status.unreadSources;
+      if (unread.length > 0 && summary.status.group === "needs_you") onRead(summary);
+      const latest =
+        unread.length === 0
+          ? latestReadSource((await backend.streamDetail(summary.stream.id)).readSources)
+          : undefined;
+      const sources = unread.length > 0 ? unread : latest ? [latest] : [];
+      if (sources.length === 0)
+        throw new Error("This stream has no output or updates to mark unread.");
+      await dispatch.mutateAsync({
+        type: "set_sources_read",
+        streamId: summary.stream.id,
+        sources,
+        read: unread.length > 0,
+      });
+    },
+  });
+
+  return (
+    <>
+      {(dispatch.isError || markRead.isError) && (
+        <ErrorNotice error={apiErrorOf(markRead.error ?? dispatch.error)} />
+      )}
+      <div className="overview-table-wrap">
+        <table className="overview-table">
+          <thead>
+            <tr>
+              <th>Stream</th>
+              <th>{mode === "snoozed" ? "Wakes" : mode === "done" ? "Closed as" : "Next move"}</th>
+              <th>Delivery</th>
+              <th className="overview-updated">
+                {mode === "done" ? "Closed" : mode === "snoozed" ? "Snoozed" : "Updated"}
+              </th>
+              <th>
+                <span className="sr-only">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((summary) => {
+              const { stream, status } = summary;
+              const unread = status.unreadSources.length > 0;
+              const snooze = status.snooze.effective;
+              const parent =
+                stream.parentId === null ? undefined : streamsById.get(stream.parentId);
+              const next = nextMoveOf(summary);
+              const timestamp =
+                mode === "done"
+                  ? status.lifecycle.changedAt
+                  : mode === "snoozed"
+                    ? (snooze?.snoozedAt ?? null)
+                    : summary.lastActivityAt;
+              return (
+                <tr key={stream.id} className={unread ? "overview-unread" : "overview-read"}>
+                  <td>
+                    <div className="overview-title">
+                      {mode === "inbox" && status.group === "needs_you" && (
+                        <StatusDot tone="warning" pulse={isAwaitingInput(status)} />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectStream(stream.id);
+                        }}
+                      >
+                        <RowTitle stream={stream} />
+                      </button>
+                      {status.lifecycle.state === "done" && <Badge>Archived</Badge>}
+                      {mode === "pr" && status.lifecycle.state === "open" && snooze !== null && (
+                        <Badge>Snoozed</Badge>
+                      )}
+                    </div>
+                    <div className="overview-context">
+                      {parent && `${parent.stream.title} › `}
+                      {repositoryOf(repositories, stream.repositoryId)}
+                      {unread && (
+                        <>
+                          {" · "}
+                          <Button
+                            variant="link"
+                            onClick={() => {
+                              onOpenSource(summary, true);
+                            }}
+                          >
+                            {status.unreadSources.length > 1
+                              ? `${String(status.unreadSources.length)} unread`
+                              : "Read output"}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </td>
+                  <td>
+                    {mode === "snoozed" ? (
+                      <>
+                        <div>{wakesText(status.snooze, stream.id)}</div>
+                        {snooze && (
+                          <Button
+                            variant="link"
+                            onClick={() => {
+                              changeAttention(snooze.source.id);
+                            }}
+                          >
+                            {snooze.source.id === stream.id
+                              ? "Wake now"
+                              : `Wake ${snooze.source.title}`}
+                          </Button>
+                        )}
+                        <div className="overview-context">{next}</div>
+                      </>
+                    ) : mode === "done" ? (
+                      <>
+                        <Button
+                          variant="link"
+                          onClick={() => {
+                            changeAttention(stream.id);
+                          }}
+                        >
+                          Reactivate
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        {next !== null && (
+                          <Button
+                            variant="link"
+                            onClick={() => {
+                              onOpenSource(summary);
+                            }}
+                          >
+                            {next}
+                          </Button>
+                        )}
+                        {status.group !== "working" &&
+                          status.execution.some(
+                            (s) => s.state === "working" || s.state === "starting",
+                          ) && (
+                            <div className="overview-context">
+                              {status.execution
+                                .filter((s) => s.state === "working" || s.state === "starting")
+                                .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
+                                .join(", ")}
+                            </div>
+                          )}
+                      </>
+                    )}
+                  </td>
+                  <td>
+                    <OverviewDelivery summary={summary} />
+                  </td>
+                  <td
+                    className="overview-context overview-updated"
+                    title={timestamp === null ? "Time not recorded" : absoluteDate(timestamp)}
+                  >
+                    {timestamp === null ? "Unknown" : relativeTime(timestamp)}
+                  </td>
+                  <td>
+                    <Menu
+                      label={`Actions for ${stream.title}`}
+                      icon={<span>…</span>}
+                      variant="ghost"
+                      align="end"
+                      disabled={dispatch.isPending || markRead.isPending}
+                      loading={markRead.isPending && markRead.variables.stream.id === stream.id}
+                      items={[
+                        {
+                          label: unread ? "Mark read" : "Mark unread",
+                          onSelect: () => {
+                            markRead.mutate(summary);
+                          },
+                        },
+                        {
+                          label: status.involvement === "team" ? "Move to Inbox" : "Move to Team",
+                          onSelect: () => {
+                            dispatch.mutate({
+                              type: "set_involvement",
+                              streamId: stream.id,
+                              involvement: status.involvement === "team" ? "yours" : "team",
+                            });
+                          },
+                        },
+                        ...(status.involvementOverride === null
+                          ? []
+                          : [
+                              {
+                                label: "Use automatic involvement",
+                                onSelect: () => {
+                                  dispatch.mutate({
+                                    type: "set_involvement",
+                                    streamId: stream.id,
+                                    involvement: null,
+                                  });
+                                },
+                              },
+                            ]),
+                        ...(status.lifecycle.state === "open"
+                          ? [
+                              { type: "heading" as const, label: "Snooze" },
+                              ...snoozeItems(
+                                settings.data?.snoozeMorningHour ?? 8,
+                                (until) => {
+                                  dispatch.mutate({
+                                    type: "set_attention",
+                                    streamId: stream.id,
+                                    change: { state: "snoozed", until, scope: null },
+                                  });
+                                },
+                                "Until new activity",
+                              ),
+                            ]
+                          : []),
+                      ]}
+                    />
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+/** Shared delivery cell for Overview modes. */
+function OverviewDelivery({ summary }: { summary: StreamSummary }) {
+  const { pullRequest: pr, delivery, descendants } = summary.status;
+  if (pr === null)
+    return delivery !== null ? (
+      <Badge>{DELIVERY_LABEL[delivery]}</Badge>
+    ) : descendants.work.total > 0 ? (
+      <span>
+        {descendants.work.done}/{descendants.work.total} sub-streams done
+      </span>
+    ) : null;
+  const facts = [
+    pr.checks.failed > 0
+      ? `${String(pr.checks.failed)} ${pr.checks.failed === 1 ? "check" : "checks"} failing`
+      : null,
+    pr.mergeable === "conflicting" ? "Conflicts" : null,
+    pr.basePullRequest !== null
+      ? `Builds on #${String(pr.basePullRequest)}${pr.basePullRequestState === "closed" ? " · Base PR closed without merge" : ""}`
+      : null,
+    pr.unresolvedThreads > pr.fixedThreads
+      ? `${String(pr.unresolvedThreads - pr.fixedThreads)} open comments`
+      : null,
+    pr.fixedThreads > 0 ? `${String(pr.fixedThreads)} fixed, awaiting re-review` : null,
+    pr.reviewDecision === "changes_requested"
+      ? `Changes requested${pr.changesRequestedBy.length > 0 ? ` by ${pr.changesRequestedBy.join(", ")}` : ""}`
+      : null,
+    summary.status.pendingActions.some((a) => a.rule === "pr_review_requested_from_you")
+      ? "Your review requested"
+      : null,
+    pr.reviewRequestedFrom.length > 0
+      ? `Review: ${pr.reviewRequestedFrom.join(", ")}`
+      : pr.state === "open" &&
+          delivery !== "draft" &&
+          (pr.reviewDecision === null || pr.reviewDecision === "review_required")
+        ? "Review not requested"
+        : null,
+    pr.reviewDecision === "approved"
+      ? `Approved${pr.approvedBy.length > 0 ? ` by ${pr.approvedBy.join(", ")}` : ""}`
+      : null,
+    pr.checks.pending > 0
+      ? "Checks running"
+      : pr.checks.state === "passing"
+        ? "Checks passing"
+        : pr.checks.state === "none"
+          ? "No checks"
+          : null,
+    pr.autoMerge ? "Auto-merge on" : null,
+  ].filter((fact) => fact !== null);
+  return (
+    <>
+      <div className="overview-delivery">
+        <Button variant="link" onClick={() => void backend.openUrl(pr.url)}>
+          {pr.repo.owner}/{pr.repo.name} #{pr.number}
+        </Button>
+        {delivery !== null && (
+          <Badge tone={deliveryTone(delivery)}>{DELIVERY_LABEL[delivery]}</Badge>
+        )}
+      </div>
+      <div className="overview-delivery-meta">
+        <span className="overview-delivery-author overview-context">
+          by {pr.viewerIsAuthor ? "you" : (pr.author ?? "unknown author")}
+        </span>
+        <span className="diff-stat">
+          {(pr.additions > 0 || pr.deletions === 0) && (
+            <span className="diff-add">+{pr.additions}</span>
+          )}
+          {pr.additions > 0 && pr.deletions > 0 && " "}
+          {pr.deletions > 0 && <span className="diff-delete">−{pr.deletions}</span>}
+        </span>
+      </div>
+      {facts.length > 0 && (
+        <details className="overview-context">
+          <summary>
+            {facts[0]}
+            {facts.length > 1 ? ` +${String(facts.length - 1)}` : ""}
+          </summary>
+          <ul>
+            {facts.slice(1).map((fact) => (
+              <li key={fact}>{fact}</li>
+            ))}
+          </ul>
+          <span title={absoluteDate(pr.fetchedAt)}>Checked {relativeTime(pr.fetchedAt)}</span>
+        </details>
+      )}
+    </>
+  );
+}
+
+/** A row's title, with the stream's note under it when it has one. */
+/** The name of a stream's repository, or "No repository" when it has none or it's gone. */
+function repositoryOf(repositories: readonly RepositoryView[], id: RepositoryId | null): string {
+  const repository = repositories.find((view) => view.repository.id === id)?.repository;
+  return repository === undefined ? "No repository" : repositoryName(repository);
+}
+
+function RowTitle({ stream }: { stream: Stream }) {
+  return (
+    <span className="row-title">
+      <span className="truncate">{stream.title}</span>
+      {stream.note !== null && (
+        <span className="row-note" title={stream.note.text}>
+          <NoteIcon />
+          <span className="truncate">{stream.note.text}</span>
+        </span>
+      )}
+    </span>
+  );
+}
+
+interface FilterFacetMeta {
+  label: string;
+  ariaLabel: string;
+  anyLabel: string;
+  options: readonly SelectOption[];
+}
+
+function OverviewFiltersPopover({
+  keys,
+  activeCount,
+  state,
+  meta,
+  onChange,
+  onReset,
+}: {
+  keys: readonly OverviewFilterKey[];
+  activeCount: number;
+  state: OverviewState;
+  meta: Record<OverviewFilterKey, FilterFacetMeta>;
+  onChange: (key: OverviewFilterKey, value: string) => void;
+  onReset: () => void;
+}) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  return (
+    <Popover>
+      {({ open }) => (
+        <>
+          <PopoverButton
+            as={Button}
+            ref={buttonRef}
+            variant="outline"
+            iconLeft={<FilterIcon />}
+            className={activeCount > 0 ? "overview-filters-trigger-active" : ""}
+          >
+            Filters
+            {activeCount > 0 && <Chip tone="accent">{activeCount}</Chip>}
+          </PopoverButton>
+          <OverviewFiltersPopoverPanel
+            buttonRef={buttonRef}
+            panelRef={panelRef}
+            open={open}
+            keys={keys}
+            activeCount={activeCount}
+            state={state}
+            meta={meta}
+            onChange={onChange}
+            onReset={onReset}
+          />
+        </>
+      )}
+    </Popover>
+  );
+}
+
+function OverviewFiltersPopoverPanel({
+  buttonRef,
+  panelRef,
+  open,
+  keys,
+  activeCount,
+  state,
+  meta,
+  onChange,
+  onReset,
+}: {
+  buttonRef: RefObject<HTMLButtonElement | null>;
+  panelRef: RefObject<HTMLDivElement | null>;
+  open: boolean;
+  keys: readonly OverviewFilterKey[];
+  activeCount: number;
+  state: OverviewState;
+  meta: Record<OverviewFilterKey, FilterFacetMeta>;
+  onChange: (key: OverviewFilterKey, value: string) => void;
+  onReset: () => void;
+}) {
+  useTopLayerPopover(buttonRef, panelRef, open, "start", 280);
+
+  return (
+    <PopoverPanel
+      ref={panelRef}
+      popover="manual"
+      className="overview-filters-popover"
+      style={{
+        position: "fixed",
+        margin: 0,
+        maxWidth: "min(320px, calc(100vw - 16px))",
+        maxHeight: "min(480px, calc(100vh - 16px))",
+      }}
+    >
+      <div className="overview-filters-popover-head">
+        <span>More filters</span>
+        {activeCount > 0 && (
+          <Button variant="link" className="overview-context" onClick={onReset}>
+            Clear
+          </Button>
+        )}
+      </div>
+      <div className="overview-filters-popover-fields">
+        {keys.map((key) => {
+          const facet = meta[key];
+          return (
+            <div key={key} className="overview-filters-popover-row">
+              <span className="overview-filters-popover-label">{facet.label}</span>
+              <Select
+                label={facet.ariaLabel}
+                value={state[key]}
+                onChange={(value) => {
+                  onChange(key, value);
+                }}
+                options={[{ value: "all", label: "Any" }, ...facet.options]}
+                fill
+              />
+            </div>
+          );
+        })}
+      </div>
+    </PopoverPanel>
+  );
+}

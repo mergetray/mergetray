@@ -1,0 +1,268 @@
+//! Exercise the real executable and its stdio boundary with fake agents.
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration tests should fail loudly on unexpected state"
+)]
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Engine {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Receiver<Value>,
+    events: VecDeque<Value>,
+}
+
+impl Engine {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Tests control the headless engine directly"
+    )]
+    fn spawn(dir: &TempDir) -> Child {
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        for (name, executable) in [
+            ("codex", env!("CARGO_BIN_EXE_fake-codex-app-server")),
+            ("claude", env!("CARGO_BIN_EXE_fake-claude")),
+            ("pi", env!("CARGO_BIN_EXE_fake-pi")),
+        ] {
+            let path = tools.join(name);
+            if !path.exists() {
+                symlink(executable, path).unwrap();
+            }
+        }
+        // Tool discovery asks the login shell for PATH. Never discover real agents.
+        let shell = tools.join("shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nif [ \"$1\" = -ilc ]; then\n  printf '__MERGETRAY_VALUE_START__%s__MERGETRAY_VALUE_END__' \"$PATH\"\nelse\n  exec /bin/sh \"$@\"\nfi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_mergetray-headless"))
+            .args(["--data-dir", dir.path().to_str().unwrap()])
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("SHELL", shell)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("MERGETRAY_FAKE_STATE_DIR", dir.path().join("fake-state"))
+            .env("RUST_LOG", "warn")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap()
+    }
+
+    fn start(dir: &TempDir) -> Self {
+        let mut child = Self::spawn(dir);
+        let input = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (send, output) = mpsc::channel();
+        let _reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if send
+                    .send(serde_json::from_str(&line.unwrap()).unwrap())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut engine = Self {
+            child,
+            input,
+            output,
+            events: VecDeque::new(),
+        };
+        assert_eq!(engine.receive().get("event"), Some(&json!("ready")));
+        engine
+    }
+
+    fn receive(&mut self) -> Value {
+        self.events
+            .pop_front()
+            .unwrap_or_else(|| self.output.recv_timeout(Duration::from_secs(15)).unwrap())
+    }
+
+    fn request(&mut self, request: &Value) -> Value {
+        writeln!(self.input.as_mut().unwrap(), "{request}").unwrap();
+        loop {
+            let message = self.output.recv_timeout(Duration::from_secs(15)).unwrap();
+            if message.get("id") == request.get("id") {
+                return message;
+            }
+            self.events.push_back(message);
+        }
+    }
+
+    fn stop(&mut self, signal: Option<rustix::process::Signal>) {
+        if let Some(signal) = signal {
+            rustix::process::kill_process(rustix::process::Pid::from_child(&self.child), signal)
+                .unwrap();
+        } else {
+            drop(self.input.take());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "headless engine did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _killed = rustix::process::kill_process(
+            rustix::process::Pid::from_child(&self.child),
+            rustix::process::Signal::KILL,
+        );
+        let _waited = self.child.wait();
+    }
+}
+
+fn create(engine: &mut Engine) -> Value {
+    let reply = engine.request(&json!({"id":1,"method":"dispatch","action":{
+        "type":"create_stream","title":"Headless work","intent":"",
+        "repositoryId":null,"parentId":null,"source":null,"localCheckout":false
+    }}));
+    assert!(reply.get("error").is_none(), "{reply}");
+    reply.pointer("/result/stream/id").unwrap().clone()
+}
+
+#[test]
+fn stdio_queries_actions_output_permissions_and_eof_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::start(&dir);
+    writeln!(engine.input.as_mut().unwrap(), "broken JSON").unwrap();
+    assert!(engine.receive().get("error").is_some());
+    let stream = create(&mut engine);
+    let streams = engine.request(&json!({"id":2,"method":"list_streams"}));
+    assert_eq!(streams["result"][0]["stream"]["id"], stream);
+    let denied = engine.request(&json!({"id":3,"method":"dispatch","action":{
+        "type":"admit_workflow_run","workflowId":"00000000-0000-0000-0000-000000000001"
+    }}));
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("automation"),
+        "{denied}"
+    );
+    let spoofed = engine.request(&json!({"id":4,"method":"dispatch","actor":{"kind":"automation"},"action":{"type":"check_for_updates"}}));
+    assert!(spoofed.get("error").is_some(), "{spoofed}");
+    let session = engine.request(&json!({"id":5,"method":"dispatch","action":{
+        "type":"start_session","streamId":stream,"provider":"codex",
+        "executionPolicy":{"kind":"ordinary"},"prompt":"reply first","files":[],"model":null,"effort":null
+    }}));
+    let session_id = session["result"]["session"]["id"].clone();
+    assert!(session_id.is_string(), "{session}");
+    // Wait for the first turn to finish before asking for output while attached.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < deadline, "first turn did not finish");
+        let detail =
+            engine.request(&json!({"id":7,"method":"session_detail","sessionId":session_id}));
+        if detail["result"]["summary"]["session"]["state"] == "idle" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let attached =
+        engine.request(&json!({"id":6,"method":"attach_session","sessionId":session_id}));
+    assert!(attached["result"].is_u64(), "{attached}");
+    let sent = engine.request(&json!({"id":8,"method":"dispatch","action":{
+        "type":"send_follow_up","sessionId":session_id,"text":"reply streamed words","files":[],"model":null,"effort":null
+    }}));
+    assert!(sent.get("error").is_none(), "{sent}");
+    let mut text = String::new();
+    loop {
+        let message = engine.receive();
+        if message["event"] == "session" && message["sessionId"] == session_id {
+            if let Some(delta) = message["data"]["delta"].as_str() {
+                text.push_str(delta);
+            }
+            if message["data"]["type"] == "item_completed"
+                && message["data"]["record"]["item"]["type"] == "agent_message"
+            {
+                break;
+            }
+        }
+    }
+    assert_eq!(text, "streamed words");
+    let log = engine.request(&json!({"id":9,"method":"action_log","limit":20}));
+    let records = log["result"].as_array().unwrap();
+    assert!(
+        records.iter().any(|entry| entry["kind"] == "create_stream"
+            && entry["actor"] == "human"
+            && entry["status"] == "succeeded"),
+        "{log}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|entry| entry["kind"] == "admit_workflow_run"
+                && entry["actor"] == "human"
+                && entry["status"] == "failed"),
+        "{log}"
+    );
+    engine.stop(None);
+    let mut restarted = Engine::start(&dir);
+    let sessions = restarted
+        .request(&json!({"id":10,"method":"stream_sessions","streamId":stream,"limit":10}));
+    assert_eq!(sessions["result"][0]["session"]["id"], session_id);
+    let detail =
+        restarted.request(&json!({"id":11,"method":"session_detail","sessionId":session_id}));
+    assert!(detail.to_string().contains("streamed words"), "{detail}");
+    restarted.stop(None);
+}
+
+#[test]
+fn signals_stop_active_sessions_and_crash_recovery_releases_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    for signal in [
+        rustix::process::Signal::TERM,
+        rustix::process::Signal::INT,
+        rustix::process::Signal::KILL,
+    ] {
+        let mut engine = Engine::start(&dir);
+        let stream = create(&mut engine);
+        let session = engine.request(&json!({"id":2,"method":"dispatch","action":{
+            "type":"start_session","streamId":stream,"provider":"codex",
+            "executionPolicy":{"kind":"ordinary"},"prompt":"hang","files":[],"model":null,"effort":null
+        }}));
+        let session_id = session["result"]["session"]["id"].clone();
+        assert!(session_id.is_string(), "{session}");
+        if signal == rustix::process::Signal::KILL {
+            rustix::process::kill_process(
+                rustix::process::Pid::from_child(&engine.child),
+                rustix::process::Signal::KILL,
+            )
+            .unwrap();
+            let _status = engine.child.wait().unwrap();
+        } else {
+            engine.stop(Some(signal));
+        }
+        let mut restarted = Engine::start(&dir);
+        let detail =
+            restarted.request(&json!({"id":3,"method":"session_detail","sessionId":session_id}));
+        assert_eq!(
+            detail["result"]["summary"]["session"]["state"], "interrupted",
+            "{detail}"
+        );
+        restarted.stop(None);
+    }
+}

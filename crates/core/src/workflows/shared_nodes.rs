@@ -1,0 +1,458 @@
+//! Nodes that several workflows can use. A workflow only stores which one a
+//! step uses and what it overrides. The node's current settings are filled in
+//! when the workflow loads, and when a step in a stream starts.
+
+use std::collections::HashMap;
+
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use super::{NodeBody, Workflow, WorkflowDefinition, WorkflowNode, WorkflowState, store};
+use crate::actions::ActionOutcome;
+use crate::db;
+use crate::error::CoreError;
+use crate::ids::{ActionId, SharedNodeId, TaskDefinitionId, WorkflowId};
+use crate::prompts::{AgentTaskKind, PromptSettings};
+use crate::service::{Core, MAX_TITLE_CHARS};
+use crate::sessions::{ExecutionPolicy, SessionProvider};
+use crate::time::Timestamp;
+
+/// What a workflow can change about a shared node. Anything else needs a
+/// workflow-only copy, so a node means the same thing everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum NodeSetting {
+    Agent,
+    Model,
+    Effort,
+    Approval,
+}
+
+/// A step's link to its shared node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SharedUse {
+    pub node_id: SharedNodeId,
+    /// The node's revision when the workflow was loaded.
+    pub revision: u32,
+    /// Settings that don't follow the node here.
+    pub overrides: Vec<NodeSetting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SharedNodeSettings {
+    pub name: String,
+    pub purpose: Option<AgentTaskKind>,
+    pub provider: Option<SessionProvider>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approval_level: Option<crate::sessions::ApprovalLevel>,
+    pub instructions: String,
+    pub prompt: Option<PromptSettings>,
+    pub task_definition_id: Option<TaskDefinitionId>,
+    pub execution_policy: ExecutionPolicy,
+    pub result_schema: Option<String>,
+    pub outputs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SharedNode {
+    pub id: SharedNodeId,
+    pub revision: u32,
+    pub settings: SharedNodeSettings,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// A workflow that uses a node, and what it overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SharedNodeUse {
+    pub workflow_id: WorkflowId,
+    pub workflow_name: String,
+    pub state: WorkflowState,
+    pub overrides: Vec<NodeSetting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SharedNodeView {
+    pub node: SharedNode,
+    pub used_by: Vec<SharedNodeUse>,
+}
+
+const COLUMNS: &str = "id, revision, settings_json, created_at, updated_at";
+
+fn from_row(row: &Row<'_>) -> rusqlite::Result<SharedNode> {
+    Ok(SharedNode {
+        id: row.get(0)?,
+        revision: row.get(1)?,
+        settings: db::json_column(row, 2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
+}
+
+fn all(conn: &Connection) -> Result<Vec<SharedNode>, CoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM shared_nodes ORDER BY created_at, id"
+    ))?;
+    Ok(statement
+        .query_map([], from_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn load(conn: &Connection, id: SharedNodeId) -> Result<Option<SharedNode>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM shared_nodes WHERE id = ?1"),
+            [id],
+            from_row,
+        )
+        .optional()?)
+}
+
+/// Fills in a step's settings from its shared node, except what it overrides.
+fn fill(node: &mut WorkflowNode, shared: &SharedNode) {
+    let Some(link) = &mut node.shared else {
+        return;
+    };
+    link.revision = shared.revision;
+    let settings = &shared.settings;
+    let NodeBody::AgentTask {
+        prompt,
+        task_definition_id,
+        purpose,
+        instructions,
+        provider,
+        execution_policy,
+        approval_level,
+        model,
+        effort,
+        result_schema,
+        outputs,
+        ..
+    } = &mut node.body
+    else {
+        return;
+    };
+    node.label.clone_from(&settings.name);
+    prompt.clone_from(&settings.prompt);
+    *task_definition_id = settings.task_definition_id;
+    *purpose = settings.purpose;
+    instructions.clone_from(&settings.instructions);
+    execution_policy.clone_from(&settings.execution_policy);
+    result_schema.clone_from(&settings.result_schema);
+    outputs.clone_from(&settings.outputs);
+    let own = |setting| link.overrides.contains(&setting);
+    if !own(NodeSetting::Agent) {
+        *provider = settings.provider;
+    }
+    // Another agent doesn't have the same models, so it uses its own default.
+    let same_agent = provider.unwrap_or(SessionProvider::Codex)
+        == settings.provider.unwrap_or(SessionProvider::Codex);
+    if !own(NodeSetting::Model) {
+        *model = settings.model.clone().filter(|_| same_agent);
+    }
+    if !own(NodeSetting::Effort) {
+        *effort = settings.effort.clone().filter(|_| same_agent);
+    }
+    if !own(NodeSetting::Approval) {
+        let same_explicit_agent = provider.is_some() && *provider == settings.provider;
+        *approval_level = settings.approval_level.filter(|_| same_explicit_agent);
+    }
+}
+
+/// Fills in every linked step. One whose node is gone keeps what it last had.
+pub(super) fn fill_all<'a>(
+    conn: &Connection,
+    definitions: impl IntoIterator<Item = &'a mut WorkflowDefinition>,
+) -> Result<(), CoreError> {
+    let nodes: HashMap<_, _> = all(conn)?.into_iter().map(|node| (node.id, node)).collect();
+    for step in definitions
+        .into_iter()
+        .flat_map(WorkflowDefinition::all_nodes_mut)
+    {
+        let shared = step
+            .shared
+            .as_ref()
+            .and_then(|link| nodes.get(&link.node_id));
+        if let Some(shared) = shared {
+            fill(step, shared);
+        }
+    }
+    Ok(())
+}
+
+/// Checks a definition about to be saved. A changed agent, model or effort
+/// becomes an override. Any other change to a linked step is refused, since
+/// the shared node would undo it.
+pub(super) fn check_links(
+    conn: &Connection,
+    definition: &mut WorkflowDefinition,
+) -> Result<(), CoreError> {
+    for step in definition.all_nodes_mut() {
+        let Some(link) = step.shared.clone() else {
+            continue;
+        };
+        let shared = load(conn, link.node_id)?
+            .ok_or_else(|| CoreError::not_found("Shared node", &link.node_id))?;
+        if link.revision != shared.revision {
+            return Err(CoreError::invalid(format!(
+                "“{}” changed since you opened this workflow. Reload it, then try again.",
+                shared.settings.name
+            )));
+        }
+        let mut filled = step.clone();
+        fill(&mut filled, &shared);
+        let (
+            NodeBody::AgentTask {
+                provider,
+                model,
+                effort,
+                approval_level,
+                ..
+            },
+            NodeBody::AgentTask {
+                provider: shared_provider,
+                model: shared_model,
+                effort: shared_effort,
+                approval_level: shared_approval_level,
+                ..
+            },
+        ) = (&step.body, &mut filled.body)
+        else {
+            return Err(CoreError::invalid("Only an agent step can be shared."));
+        };
+        let mut overrides = link.overrides;
+        for (setting, changed) in [
+            (NodeSetting::Agent, provider != shared_provider),
+            // Changing only the agent leaves the node's own model and effort
+            // in an editor. Nobody chose those for the new agent.
+            (
+                NodeSetting::Model,
+                model != shared_model && *model != shared.settings.model,
+            ),
+            (
+                NodeSetting::Effort,
+                effort != shared_effort && *effort != shared.settings.effort,
+            ),
+            (
+                NodeSetting::Approval,
+                if provider == shared_provider {
+                    approval_level != shared_approval_level
+                } else {
+                    approval_level.is_some()
+                },
+            ),
+        ] {
+            if changed && !overrides.contains(&setting) {
+                overrides.push(setting);
+            }
+        }
+        *shared_provider = *provider;
+        shared_model.clone_from(model);
+        shared_effort.clone_from(effort);
+        *shared_approval_level = *approval_level;
+        if filled != *step {
+            return Err(CoreError::invalid(format!(
+                "“{}” is shared. Edit it in Nodes, or make a workflow-only copy.",
+                shared.settings.name
+            )));
+        }
+        step.shared = Some(SharedUse { overrides, ..link });
+        fill(step, &shared);
+    }
+    Ok(())
+}
+
+fn check_settings(settings: &mut SharedNodeSettings) -> Result<(), CoreError> {
+    settings.name = settings.name.trim().to_owned();
+    if settings.name.is_empty() {
+        return Err(CoreError::invalid("A node needs a name."));
+    }
+    if settings.name.chars().count() > MAX_TITLE_CHARS {
+        return Err(CoreError::invalid(format!(
+            "Names are limited to {MAX_TITLE_CHARS} characters."
+        )));
+    }
+    if settings.instructions.trim().is_empty() && settings.task_definition_id.is_none() {
+        return Err(CoreError::invalid("A node needs instructions."));
+    }
+    if settings.provider.is_none()
+        && (settings.model.is_some()
+            || settings.effort.is_some()
+            || settings.approval_level.is_some())
+    {
+        return Err(CoreError::invalid(
+            "Choose an agent before choosing its model, effort, or approval level.",
+        ));
+    }
+    let effective_provider = settings.provider.unwrap_or(SessionProvider::Codex);
+    settings.execution_policy.validate(effective_provider)?;
+    crate::sessions::ApprovalLevel::validate(
+        settings.approval_level,
+        effective_provider,
+        &settings.execution_policy,
+    )?;
+    // A task's own schema is checked with each workflow that uses the node.
+    if settings.result_schema.is_some() || settings.task_definition_id.is_none() {
+        let schema = settings
+            .result_schema
+            .as_deref()
+            .map(|text| {
+                serde_json::from_str(text)
+                    .map_err(|error| CoreError::invalid(format!("Invalid result schema: {error}")))
+            })
+            .transpose()?;
+        if let Some(schema) = &schema {
+            crate::sessions::results::validate_schema(schema)?;
+        }
+        super::actions::check_outputs(&settings.outputs, schema.as_ref())?;
+    }
+    Ok(())
+}
+
+fn update_uses(
+    conn: &Connection,
+    node_id: SharedNodeId,
+    now: Timestamp,
+) -> Result<Vec<Workflow>, CoreError> {
+    let mut updated = Vec::new();
+    for mut workflow in store::all(conn)? {
+        if !workflow.definition.all_nodes().any(|step| {
+            step.shared
+                .as_ref()
+                .is_some_and(|link| link.node_id == node_id)
+        }) {
+            continue;
+        }
+        if workflow.definition.attached.is_some() {
+            // A shared-node edit cannot turn on a legacy workflow draft.
+            let publish = workflow.state == WorkflowState::Enabled
+                && super::attached_view::approved_revision(conn, workflow.definition.id)?
+                    == Some(workflow.revision);
+            if publish {
+                super::actions::runnable(conn, &workflow.definition).map_err(|error| {
+                    CoreError::invalid(format!(
+                        "Make a workflow-only copy of this step in “{}” before saving the shared node. {error}",
+                        workflow.definition.name
+                    ))
+                })?;
+            }
+            workflow.revision = workflow.revision.saturating_add(1);
+            workflow.updated_at = now;
+            store::update(conn, &workflow)?;
+            if publish {
+                super::attached::save_approval(conn, &workflow, now)?;
+            }
+            updated.push(workflow);
+        } else if workflow.state == WorkflowState::Enabled {
+            super::actions::runnable(conn, &workflow.definition).map_err(|error| {
+                CoreError::invalid(format!(
+                    "“{}” uses this node and couldn't run with it. Pause that workflow to save this. {error}",
+                    workflow.definition.name
+                ))
+            })?;
+        }
+    }
+    Ok(updated)
+}
+
+impl Core {
+    /// Every shared node once, with the workflows that use it.
+    pub fn shared_nodes(&self) -> Result<Vec<SharedNodeView>, CoreError> {
+        let conn = self.lock()?;
+        let workflows = store::all(&conn)?;
+        Ok(all(&conn)?
+            .into_iter()
+            .map(|node| SharedNodeView {
+                used_by: workflows
+                    .iter()
+                    .flat_map(|workflow| {
+                        workflow
+                            .definition
+                            .all_nodes()
+                            .filter_map(|step| step.shared.as_ref())
+                            .filter(|link| link.node_id == node.id)
+                            .map(|link| SharedNodeUse {
+                                workflow_id: workflow.definition.id,
+                                workflow_name: workflow.definition.name.clone(),
+                                state: workflow.state,
+                                overrides: link.overrides.clone(),
+                            })
+                    })
+                    .collect(),
+                node,
+            })
+            .collect())
+    }
+
+    /// Creates a shared node, or changes it everywhere it's used. Steps that
+    /// are already running keep what they started with.
+    pub(crate) fn save_shared_node(
+        &self,
+        id: ActionId,
+        node_id: Option<SharedNodeId>,
+        expected_revision: Option<u32>,
+        mut settings: SharedNodeSettings,
+    ) -> Result<ActionOutcome, CoreError> {
+        check_settings(&mut settings)?;
+        let now = self.now();
+        self.commit(id, |tx| {
+            let node = match node_id {
+                None => SharedNode {
+                    id: SharedNodeId::generate(),
+                    revision: 1,
+                    settings,
+                    created_at: now,
+                    updated_at: now,
+                },
+                Some(node_id) => {
+                    let node = load(tx, node_id)?
+                        .ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
+                    if expected_revision != Some(node.revision) {
+                        return Err(CoreError::invalid(
+                            "This node changed since you opened it. Reload it, then try again.",
+                        ));
+                    }
+                    SharedNode {
+                        revision: node.revision.saturating_add(1),
+                        settings,
+                        updated_at: now,
+                        ..node
+                    }
+                }
+            };
+            let _rows = tx.execute(
+                "INSERT INTO shared_nodes (id, revision, settings_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+                    settings_json = excluded.settings_json, updated_at = excluded.updated_at",
+                params![
+                    node.id,
+                    node.revision,
+                    serde_json::to_string(&node.settings)?,
+                    node.created_at,
+                    node.updated_at
+                ],
+            )?;
+            let updated_workflows = update_uses(tx, node.id, now)?;
+            Ok(ActionOutcome::SharedNodeSaved {
+                node: Box::new(node),
+                updated_workflows,
+            })
+        })
+    }
+}

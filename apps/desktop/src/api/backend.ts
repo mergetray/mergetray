@@ -1,0 +1,310 @@
+import type { ObservationTool } from "../bindings/ObservationTool";
+import type { LinkEvent } from "../bindings/LinkEvent";
+import type { MergeMethods } from "../bindings/MergeMethods";
+import type { PullRequestDraft } from "../bindings/PullRequestDraft";
+import type { PullRequest } from "../bindings/PullRequest";
+import type { Action } from "../bindings/Action";
+import type { ActionOutcome } from "../bindings/ActionOutcome";
+import type { ActionRecord } from "../bindings/ActionRecord";
+import type { ContextVersion } from "../bindings/ContextVersion";
+import type { ApiError } from "../bindings/ApiError";
+import type { AgentTools } from "../bindings/AgentTools";
+import type { Diagnostics } from "../bindings/Diagnostics";
+import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
+import type { StreamPreview } from "../bindings/StreamPreview";
+import type { Metrics } from "../bindings/Metrics";
+import type { MetricsQuery } from "../bindings/MetricsQuery";
+import type { LinearHandoff } from "../bindings/LinearHandoff";
+import type { ModelOption } from "../bindings/ModelOption";
+import type { RepositoryId } from "../bindings/RepositoryId";
+import type { RepositoryView } from "../bindings/RepositoryView";
+import type { RepositoryInspection } from "../bindings/RepositoryInspection";
+import type { SourceResolution } from "../bindings/SourceResolution";
+import type { CodeScope } from "../bindings/CodeScope";
+import type { StreamCode } from "../bindings/StreamCode";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import type { SessionProvider } from "../bindings/SessionProvider";
+import type { StreamId } from "../bindings/StreamId";
+import type { WorktreesView } from "../bindings/WorktreesView";
+import type { SessionDetail } from "../bindings/SessionDetail";
+import type { SessionEvent } from "../bindings/SessionEvent";
+import type { SessionId } from "../bindings/SessionId";
+import type { Settings } from "../bindings/Settings";
+import type { StreamSummary } from "../bindings/StreamSummary";
+import type { TerminalEvent } from "../bindings/TerminalEvent";
+import type { TerminalId } from "../bindings/TerminalId";
+import type { RunningTerminal } from "../bindings/RunningTerminal";
+
+import type { PromptCommand } from "../bindings/PromptCommand";
+import type { PromptFile } from "../bindings/PromptFile";
+import type { TriggerDelivery } from "../bindings/TriggerDelivery";
+import type { TriggerId } from "../bindings/TriggerId";
+import type { TriggerSummary } from "../bindings/TriggerSummary";
+import type { WorkflowDefinition } from "../bindings/WorkflowDefinition";
+import type { WorkflowProblem } from "../bindings/WorkflowProblem";
+import type { WorkflowId } from "../bindings/WorkflowId";
+import type { WorkflowView } from "../bindings/WorkflowView";
+
+/**
+ * Files dragged from Finder over the window. Positions are CSS pixels in the
+ * viewport, like `clientX` and `clientY`.
+ */
+type FileDragEvent =
+  | { type: "over"; x: number; y: number }
+  | { type: "drop"; paths: string[]; x: number; y: number }
+  | { type: "leave" };
+
+/** Where the preview view goes, in CSS pixels from the window's top-left corner. */
+export interface PreviewBounds {
+  /** The window the view goes in: `main`, or an undocked panel's window. */
+  window: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** The height of the window's page (`innerHeight`), which sits below any native title bar. */
+  viewportHeight: number;
+}
+
+/**
+ * The Build & Preview tab's page as a native web view laid over the
+ * interface. Unlike an iframe, it shows sites that forbid framing. There is
+ * one; calls apply to whichever page it shows. `null` bounds hide it.
+ */
+/** An entry in the native View menu for the open stream. */
+export type ToolMenuEntry =
+  | { type: "item"; id: string; label: string }
+  | { type: "heading"; label: string }
+  | { type: "separator" };
+
+/**
+ * Which of the app's windows is under the pointer (`main`, or an undocked
+ * panel's), and where in it from its content's top left. With no window,
+ * `x` and `y` are the pointer's place on the screen. In CSS pixels.
+ */
+export interface PointerSpot {
+  window: string | null;
+  x: number;
+  y: number;
+}
+
+/**
+ * Where an undocked panel window is: its content's top left (below the title
+ * bar) in points, measured down from the main display's top left, the way
+ * it's opened.
+ */
+export interface PanelWindowPlace {
+  left: number;
+  top: number;
+}
+
+export interface PreviewView {
+  /** Opens `url`, creating the view if needed. Opening the current page reloads it. */
+  open(url: string, bounds: PreviewBounds | null): Promise<void>;
+  place(bounds: PreviewBounds | null): Promise<void>;
+  go(go: "back" | "forward" | "reload"): Promise<void>;
+  /** The page's address, in-page routes included; `null` when no view is open. */
+  url(): Promise<string | null>;
+  /** Ends the page. */
+  close(): Promise<void>;
+}
+
+/**
+ * Everything the interface can ask of the Rust core. The interface has no
+ * filesystem, process, or network access of its own; it goes through this.
+ */
+/** Whether this build and environment can send launch counts, plus the exact payload. */
+export type LaunchTelemetryState =
+  | { type: "supported" }
+  | { type: "local_build" }
+  | { type: "isolated_data_dir" }
+  | { type: "disabled_by_env"; envVar: string };
+
+interface LaunchTelemetryStatus {
+  state: LaunchTelemetryState;
+  samplePayload: Record<string, unknown>;
+}
+
+export interface Backend {
+  readonly kind: "tauri" | "mock";
+  /** The only way to change state. Logged in Rust with actor `human`. */
+  dispatch(action: Action): Promise<ActionOutcome>;
+  settings(): Promise<Settings>;
+  launchTelemetryStatus(): Promise<LaunchTelemetryStatus>;
+  updateStatus(): Promise<import("../bindings/UpdateStatus").UpdateStatus>;
+  listRepositories(): Promise<RepositoryView[]>;
+  /** The merge methods the stream's repository allows, and the one Merge uses. */
+  listMergeMethods(streamId: StreamId): Promise<MergeMethods>;
+  /** An agent's title and description for the stream's pull request. Writes nothing. */
+  draftPullRequest(streamId: StreamId): Promise<PullRequestDraft>;
+  /** People who can be asked to review the stream's pull request. */
+  listReviewers(streamId: StreamId): Promise<string[]>;
+  listPullRequests(): Promise<PullRequest[]>;
+  listStreams(): Promise<StreamSummary[]>;
+  streamCode(streamId: StreamId, scope: CodeScope): Promise<StreamCode | null>;
+  streamDetail(streamId: StreamId): Promise<StreamDetail>;
+  /** The stream's context doc versions, newest first. */
+  contextHistory(streamId: StreamId): Promise<ContextVersion[]>;
+  /** Triggers, with their sources and the variables they offer. */
+  listTriggers(): Promise<TriggerSummary[]>;
+  /** A trigger's newest `limit` deliveries and what each did. */
+  triggerDeliveries(triggerId: TriggerId, limit: number): Promise<TriggerDelivery[]>;
+  /** Every shared node once, with the workflows that use it. */
+  sharedNodes(): Promise<import("../bindings/SharedNodeView").SharedNodeView[]>;
+  /** Every workflow a person can attach to a stream. */
+  attachedWorkflows(): Promise<
+    import("../bindings/AttachedWorkflowSummary").AttachedWorkflowSummary[]
+  >;
+  /** Every saved workflow the editor can open, and what's left to fix in each. */
+  listWorkflows(): Promise<WorkflowView[]>;
+  streamWorkflowRuns(streamId: StreamId): Promise<import("../bindings/WorkflowRun").WorkflowRun[]>;
+  workflow(workflowId: WorkflowId): Promise<WorkflowView>;
+  validateWorkflow(definition: WorkflowDefinition): Promise<WorkflowProblem[]>;
+  actionLog(limit: number): Promise<ActionRecord[]>;
+  /** Counts over a period, where work waits now, and what the agents used. */
+  metrics(query: MetricsQuery): Promise<Metrics>;
+  inspectRepository(path: string): Promise<RepositoryInspection>;
+  resolveSource(input: string, repositoryId: RepositoryId | null): Promise<SourceResolution>;
+  inspectEnvironment(streamId: StreamId): Promise<EnvironmentInspection | null>;
+  /** The stream's preview server, for the Build and Preview tab. */
+  streamPreview(streamId: StreamId): Promise<StreamPreview>;
+  /**
+   * Streams a terminal to `onEvent`: its scrollback first, then live output
+   * (or the saved output and exit, if it has ended).
+   */
+  attachTerminal(
+    terminalId: TerminalId,
+    onEvent: (event: TerminalEvent) => void,
+  ): Promise<number | null>;
+  /** Detaches the viewer that got `token`; a newer viewer stays attached. */
+  detachTerminal(terminalId: TerminalId, token: number): Promise<void>;
+  writeTerminal(terminalId: TerminalId, data: string): Promise<void>;
+  resizeTerminal(terminalId: TerminalId, rows: number, cols: number): Promise<void>;
+  sessionImage(sessionId: SessionId, path: string): Promise<string>;
+  /** Resolves a Markdown file link inside a session to a verified path in its worktree. */
+  sessionFilePath(sessionId: SessionId, path: string): Promise<string>;
+  /** One of the stream's context images (from `add_context_image`) as a data URL. */
+  contextImage(streamId: StreamId, path: string): Promise<string>;
+  sessionDetail(sessionId: SessionId): Promise<SessionDetail>;
+  /**
+   * Streams a session's live updates to `onEvent`: text being written now,
+   * then deltas, finished items, and change notices. Returns a detach token.
+   */
+  attachSession(sessionId: SessionId, onEvent: (event: SessionEvent) => void): Promise<number>;
+  detachSession(sessionId: SessionId, token: number): Promise<void>;
+  /** Says which stream is on screen so its pull requests are polled most often. */
+  focusStream(streamId: StreamId | null): Promise<void>;
+  /** Models an agent offers. Starts Codex if needed. */
+  observationTools(): Promise<ObservationTool[]>;
+  listModels(provider: SessionProvider): Promise<ModelOption[]>;
+  promptCommands(streamId: StreamId, provider: SessionProvider): Promise<PromptCommand[]>;
+  searchPromptFiles(
+    streamId: StreamId,
+    provider: SessionProvider,
+    query: string,
+  ): Promise<PromptFile[]>;
+  diagnostics(): Promise<Diagnostics>;
+  /** Looks for Codex and Claude Code again, so one installed since startup is found. */
+  agentTools(): Promise<AgentTools>;
+  /** Setup terminals whose shell is still running. */
+  runningSetupTerminals(): Promise<TerminalId[]>;
+  /** Every worktree MergeTray can see, sorted by what to do about it. Runs git. */
+  worktrees(): Promise<WorktreesView>;
+  runningTerminals(): Promise<RunningTerminal[]>;
+  pickFolder(): Promise<string | null>;
+  pickFiles(): Promise<string[] | null>;
+  /** Image files to add to a stream's context, in picked order; empty when cancelled. */
+  pickImages(): Promise<string[]>;
+  openUrl(url: string): Promise<void>;
+  revealPath(path: string): Promise<void>;
+  /**
+   * Subscribes to files dragged over and dropped on the window. The app gets
+   * the dropped files' paths, not their contents. Returns an unsubscribe function.
+   */
+  onFileDrag(listener: (event: FileDragEvent) => void): Promise<() => void>;
+  /**
+   * Paths of files copied in Finder, read while the person pastes. The web
+   * view only sees their names and icons. Empty when the clipboard has none.
+   */
+  clipboardFilePaths(): Promise<string[]>;
+  /** The native preview view, or `null` where there is none (the browser mock uses an iframe). */
+  readonly previewView: PreviewView | null;
+  /** Where a panel dragged out of its window was let go. */
+  windowUnderPointer(): Promise<PointerSpot>;
+  /** Closes an undocked panel window, by its label (`panel-<id>`). */
+  closePanelWindow(label: string): Promise<void>;
+  /**
+   * Where an undocked panel window is, by its label, or `null` where only the
+   * page knows (the browser mock). `window.screenX` and `screenY` can't be
+   * used: on macOS, WebKit measures them up from the bottom of the screen.
+   */
+  panelWindowPlace(label: string): Promise<PanelWindowPlace | null>;
+  /**
+   * Subscribes to undocked panel windows moving or changing size, with each
+   * one's label and new place. Never fires in the browser mock.
+   */
+  onPanelWindowMoved(
+    listener: (label: string, place: PanelWindowPlace) => void,
+  ): Promise<() => void>;
+  /** Subscribes to state changes made anywhere. Returns an unsubscribe function. */
+  onStateChanged(listener: () => void): Promise<() => void>;
+  /** Fires with a stream's ID when a git probe observes changed local git facts. */
+  onStreamGitChanged(listener: (streamId: StreamId) => void): Promise<() => void>;
+  /**
+   * Receives views to open (from `mergetray://` links, `mergetray open`, a
+   * clicked notification, or the app menu) and how a delivery or a bad link
+   * went. Includes any that arrived before subscribing, such as the link
+   * that launched the app.
+   */
+  onLink(listener: (event: LinkEvent) => void): Promise<() => void>;
+  /** Receives a draft from Linear's local Custom script. */
+  onLinearHandoff(listener: (handoff: LinearHandoff) => void): Promise<() => void>;
+  /** Replaces the app's View menu entries (empty when no stream is open). */
+  setToolsMenu(entries: ToolMenuEntry[]): Promise<void>;
+  /** Subscribes to clicks on the app's View menu items. */
+  onToolMenu(listener: (id: string) => void): Promise<() => void>;
+}
+
+const API_ERROR_KINDS = new Set(["invalid", "not_found", "conflict", "tool", "source", "internal"]);
+
+function isApiError(value: unknown): value is ApiError {
+  if (typeof value !== "object" || value === null) return false;
+  if (!("kind" in value) || !("message" in value)) return false;
+  return (
+    typeof value.kind === "string" &&
+    API_ERROR_KINDS.has(value.kind) &&
+    typeof value.message === "string"
+  );
+}
+
+/** Normalizes anything thrown by the backend into an {@link ApiError}. */
+export function toApiError(error: unknown): ApiError {
+  if (isApiError(error)) return error;
+  const message =
+    error instanceof Error ? error.message : typeof error === "string" ? error : "Unknown error";
+  return {
+    kind: "internal",
+    message,
+    detail: null,
+    existingStreamId: null,
+    existingRepositoryId: null,
+  };
+}
+
+/** Thrown by backend calls so callers keep the structured error. */
+/** Raises an `ApiError` the way the core would, for the browser mocks. */
+export type FailWith = (error: Partial<ApiError> & Pick<ApiError, "kind" | "message">) => never;
+
+export class BackendError extends Error {
+  readonly api: ApiError;
+
+  constructor(api: ApiError) {
+    super(api.message);
+    this.name = "BackendError";
+    this.api = api;
+  }
+}
+
+export function apiErrorOf(error: unknown): ApiError {
+  return error instanceof BackendError ? error.api : toApiError(error);
+}

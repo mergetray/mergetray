@@ -1,0 +1,66 @@
+//! MergeTray application core.
+//!
+//! Everything privileged lives here: persistence, git, GitHub, and the action
+//! interface. This crate must not depend on Tauri, so the same operations can
+//! later be exposed through another transport. See `AGENTS.md`.
+
+#[cfg(not(target_os = "macos"))]
+compile_error!("MergeTray currently supports macOS only.");
+
+pub mod actions;
+mod claude;
+pub mod code_reviews;
+mod codex;
+pub mod context;
+pub mod context_comments;
+mod context_images;
+mod db;
+pub mod domain;
+pub mod environments;
+pub mod error;
+pub mod events;
+pub mod external_actions;
+pub mod fs_security;
+pub mod handoff;
+pub mod ids;
+mod lifecycle;
+pub mod links;
+pub mod local_socket;
+pub mod metrics;
+pub mod notifications;
+mod pi;
+mod policy;
+pub mod previews;
+pub mod prompts;
+pub mod pulls;
+pub mod queries;
+pub mod readiness;
+pub mod reading;
+pub mod review_comments;
+pub mod runtime;
+mod service;
+pub mod sessions;
+pub mod settings;
+pub mod setup;
+pub mod signals;
+mod snooze;
+pub mod sources;
+pub mod status;
+pub mod stream_code;
+mod stream_title;
+pub mod stream_workflow;
+pub mod terminals;
+pub mod time;
+pub mod tools;
+pub mod triggers;
+pub mod workflows;
+mod workspace;
+pub mod worktrees;
+
+pub use db::legacy::{LegacyDataMigration, migrate_legacy_data_dir};
+pub use pulls::SyncReport;
+pub use service::{ChangeNotifier, Core, CoreDeps};
+
+pub mod tasks;
+
+pub mod updates;

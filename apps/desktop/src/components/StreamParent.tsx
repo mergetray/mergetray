@@ -1,0 +1,130 @@
+import { apiErrorOf } from "../api";
+import { useDispatch, useRepositories, useStreams } from "../api/queries";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import type { StreamId } from "../bindings/StreamId";
+import { repositoryLabel } from "../lib/repository";
+import { ErrorNotice } from "./ErrorNotice";
+import { Menu, type MenuEntry } from "./Menu";
+import { WorkType } from "./WorkType";
+
+/**
+ * The stream's properties under its title: repository, type and parent.
+ * Parent: open it, or make this a sub-stream
+ * of another open stream, or a top-level one. A stream can't go under itself
+ * or its own sub-streams.
+ */
+export function StreamParent({
+  detail,
+  onSelectStream,
+}: {
+  detail: StreamDetail;
+  onSelectStream: (id: StreamId) => void;
+}) {
+  const { stream } = detail.summary;
+  const streams = useStreams();
+  const repositories = useRepositories();
+  const movable =
+    detail.environment === null && detail.pullRequest === null && detail.sessions.length === 0;
+  const repoLabel =
+    detail.repository === null ? "No repository" : repositoryLabel(detail.repository.repository);
+  const dispatch = useDispatch();
+  const parent = detail.ancestors.at(-1)?.stream ?? null;
+  const below = new Set(detail.descendants.map((item) => item.summary.stream.id));
+  const candidates = (streams.data ?? [])
+    .filter(
+      ({ stream: other, effectiveAttention }) =>
+        other.id !== stream.id &&
+        other.id !== parent?.id &&
+        !below.has(other.id) &&
+        effectiveAttention !== "done",
+    )
+    .sort((a, b) => a.stream.title.localeCompare(b.stream.title));
+  const move = (parentId: StreamId | null) => {
+    dispatch.mutate({ type: "set_parent", streamIds: [stream.id], parentId });
+  };
+  const items: MenuEntry[] = [
+    ...(parent === null
+      ? []
+      : [
+          {
+            label: `Open ${parent.title}`,
+            onSelect: () => {
+              onSelectStream(parent.id);
+            },
+          },
+          {
+            label: "Move to the top level",
+            onSelect: () => {
+              move(null);
+            },
+          },
+        ]),
+    ...(candidates.length === 0
+      ? []
+      : [
+          ...(parent === null ? [] : [{ type: "separator" as const }]),
+          { type: "heading" as const, label: "Make this a sub-stream of" },
+          ...candidates.map(({ stream: other }) => ({
+            label: other.title,
+            onSelect: () => {
+              move(other.id);
+            },
+          })),
+        ]),
+  ];
+  return (
+    <div className="doc-props" role="group" aria-label="Stream properties">
+      {movable && (
+        <span className="doc-prop">
+          <span className="doc-prop-key">Repository</span>
+          <span className="doc-prop-value">
+            <Menu
+              variant="ghost"
+              size="compact"
+              disabled={dispatch.isPending}
+              title="Change repository"
+              label={repoLabel}
+              items={[
+                {
+                  label: "No repository",
+                  onSelect: () => {
+                    dispatch.mutate({
+                      type: "move_stream",
+                      streamId: stream.id,
+                      repositoryId: null,
+                    });
+                  },
+                },
+                ...(repositories.data ?? []).map(({ repository }) => ({
+                  label: repositoryLabel(repository),
+                  onSelect: () => {
+                    dispatch.mutate({
+                      type: "move_stream",
+                      streamId: stream.id,
+                      repositoryId: repository.id,
+                    });
+                  },
+                })),
+              ]}
+            />
+          </span>
+        </span>
+      )}
+      <WorkType key={stream.id} stream={stream} />
+      <span className="doc-prop">
+        <span className="doc-prop-key">Parent</span>
+        <span className={parent === null ? "doc-prop-value doc-prop-empty" : "doc-prop-value"}>
+          <Menu
+            variant="ghost"
+            size="compact"
+            disabled={dispatch.isPending || items.length === 0}
+            title={parent === null ? "Make this a sub-stream" : `Parent: ${parent.title}`}
+            label={parent === null ? "None" : parent.title}
+            items={items}
+          />
+        </span>
+      </span>
+      {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+    </div>
+  );
+}

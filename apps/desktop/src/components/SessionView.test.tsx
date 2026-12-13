@@ -1,0 +1,235 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Action } from "../bindings/Action";
+import type { SessionDetail } from "../bindings/SessionDetail";
+import type { SessionEvent } from "../bindings/SessionEvent";
+import { SessionView } from "./SessionView";
+
+const mutate = vi.fn<(action: Action) => void>();
+let onSessionEvent: ((event: SessionEvent) => void) | undefined;
+vi.mock("../api", () => ({
+  backend: {
+    attachSession: vi.fn((_id: string, listener: (event: SessionEvent) => void) => {
+      onSessionEvent = listener;
+      return Promise.resolve(1);
+    }),
+    detachSession: vi.fn(),
+  },
+}));
+vi.mock("../api/queries", async (original) => ({
+  ...(await original<typeof import("../api/queries")>()),
+  useSessionDetail: () => ({ data: detail, isSuccess: true, isPending: false, isError: false }),
+  useDispatch: () => ({ mutate, isPending: false }),
+}));
+vi.mock("./SessionComposer", () => ({
+  SessionComposer: () => null,
+}));
+
+const detail: SessionDetail = {
+  refillResumeAt: null,
+  readSources: [],
+  unreadSources: [],
+  terminal: null,
+  items: [],
+  turns: [],
+  approvals: [],
+  queuedMessages: [],
+  taskResult: null,
+  suggestion: null,
+  summary: {
+    lastMessage: null,
+    changedFiles: [],
+    commandsRun: 0,
+    turns: 0,
+    pendingApprovals: 0,
+    reviewed: false,
+    session: {
+      id: "session",
+      streamId: "stream",
+      environmentId: "environment",
+      provider: "codex",
+      executionPolicy: { kind: "ordinary" },
+      providerThreadId: "thread",
+      title: "Session",
+      brief: "Context",
+      state: "working",
+      stateDetail: null,
+      currentTurnId: null,
+      model: null,
+      reasoningEffort: null,
+      approvalLevel: null,
+      reviewedTurnId: null,
+      endedAt: null,
+      task: null,
+      createdAt: 0,
+      updatedAt: 0,
+    },
+  },
+};
+
+// Supply layout measurements and resize notifications that happy-dom does not calculate.
+const observers = new Set<{ targets: Set<Element>; notify: () => void }>();
+let height: number;
+let top: number;
+let host: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+let scroller: HTMLDivElement;
+const update = async (run: () => void) => {
+  await act(async () => {
+    run();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+};
+const resize = (element: Element) => {
+  for (const observer of observers) if (observer.targets.has(element)) observer.notify();
+};
+const scroll = (value: number) => {
+  scroller.scrollTop = value;
+  scroller.dispatchEvent(new Event("scroll"));
+};
+
+async function mountSession(sessions = [detail.summary.session]) {
+  root = createRoot(host);
+  await update(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <SessionView
+          sessionId="session"
+          sessions={sessions}
+          reviewCode={null}
+          onShowComment={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  const found = host.querySelector(".session-scroll");
+  if (!(found instanceof HTMLDivElement)) throw new Error("Missing transcript");
+  scroller = found;
+}
+
+beforeEach(async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  height = 1000;
+  top = 0;
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => height);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+  vi.spyOn(HTMLElement.prototype, "scrollTop", "get").mockImplementation(() => top);
+  vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation((value) => {
+    top = Math.max(0, Math.min(value, height - 400));
+  });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      targets = new Set<Element>();
+      constructor(public notify: () => void) {
+        observers.add(this);
+      }
+      observe(element: Element) {
+        this.targets.add(element);
+      }
+      disconnect() {
+        this.targets.clear();
+      }
+    },
+  );
+  host = document.createElement("div");
+  document.body.append(host);
+  await mountSession();
+});
+afterEach(async () => {
+  await update(() => {
+    root.unmount();
+  });
+  host.remove();
+  detail.turns = [];
+  detail.items = [];
+  detail.approvals = [];
+  detail.queuedMessages = [];
+  detail.suggestion = null;
+  detail.summary.session.provider = "codex";
+  detail.summary.session.state = "working";
+  detail.summary.session.currentTurnId = null;
+  mutate.mockReset();
+  onSessionEvent = undefined;
+  localStorage.clear();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  observers.clear();
+});
+
+it("batches live text until the next frame and drops buffered text on completion", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.summary.session.currentTurnId = "turn";
+  let frame: FrameRequestCallback | undefined;
+  const requestFrame = vi.fn((callback: FrameRequestCallback) => {
+    frame = callback;
+    return 1;
+  });
+  vi.stubGlobal("requestAnimationFrame", requestFrame);
+  vi.stubGlobal("cancelAnimationFrame", () => {
+    frame = undefined;
+  });
+  await mountSession();
+  const streaming = () => scroller.querySelector(".message-streaming");
+  await update(() => onSessionEvent?.({ type: "agent_delta", itemId: "message", delta: "Hello " }));
+  await update(() => onSessionEvent?.({ type: "agent_delta", itemId: "message", delta: "world" }));
+  expect(streaming()).toBeNull();
+  expect(requestFrame).toHaveBeenCalledTimes(1);
+  await update(() => frame?.(16));
+  expect(streaming()?.textContent).toContain("Hello world");
+
+  await update(() => {
+    onSessionEvent?.({ type: "agent_delta", itemId: "message", delta: "!" });
+    onSessionEvent?.({
+      type: "item_completed",
+      record: {
+        itemId: "message",
+        turnId: "turn",
+        completedAt: 2,
+        item: { type: "agent_message", text: "Hello world!", finalAnswer: true },
+      },
+    });
+  });
+  await update(() => frame?.(32));
+  expect(streaming()).toBeNull();
+});
+
+it("follows content growth until the reader scrolls up and resumes at the bottom", async () => {
+  expect(top).toBe(600);
+  await update(() => {
+    height = 1200;
+    // A layout scroll event with no upward movement must not cancel following.
+    scroller.dispatchEvent(new Event("scroll"));
+  });
+  expect(host.querySelector(".jump-latest")).toBeNull();
+  await update(() => {
+    resize(scroller);
+  });
+  expect(top).toBe(800);
+  await update(() => {
+    scroll(500);
+  });
+  expect(host.querySelector(".jump-latest")).not.toBeNull();
+  await update(() => {
+    height = 1400;
+    resize(scroller);
+  });
+  expect(top).toBe(500);
+  await update(() => {
+    scroll(1000);
+  });
+  expect(host.querySelector(".jump-latest")).toBeNull();
+  await update(() => {
+    height = 1600;
+    resize(scroller);
+  });
+  expect(top).toBe(1200);
+});

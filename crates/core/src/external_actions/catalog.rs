@@ -1,0 +1,217 @@
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::error::CoreError;
+
+/// Specialized session capabilities that unlock extra MergeTray MCP tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each session capability independently enables its scoped MCP tool group"
+)]
+pub(crate) struct SessionToolScope {
+    pub(crate) ordinary: bool,
+    pub(crate) preview_setup: bool,
+    pub(crate) active_review: bool,
+    pub(crate) workflow_memory: bool,
+    pub(crate) cross_stream_and_automation: bool,
+}
+
+impl SessionToolScope {
+    #[cfg(test)]
+    pub(crate) const ALL: Self = Self {
+        ordinary: true,
+        preview_setup: true,
+        active_review: true,
+        workflow_memory: true,
+        cross_stream_and_automation: true,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolScope {
+    Session,
+    Ordinary,
+    PreviewSetup,
+    ActiveReview,
+    WorkflowMemory,
+    CrossStreamAndAutomation,
+}
+
+impl ToolScope {
+    const fn matches(self, scope: SessionToolScope) -> bool {
+        match self {
+            Self::Session => true,
+            Self::Ordinary => scope.ordinary,
+            Self::PreviewSetup => scope.preview_setup,
+            Self::ActiveReview => scope.active_review,
+            Self::WorkflowMemory => scope.workflow_memory,
+            Self::CrossStreamAndAutomation => scope.cross_stream_and_automation,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Group {
+    Session,
+    Configuration,
+    History,
+    Reviews,
+    Context,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    #[serde(default, rename = "$defs")]
+    definitions: Value,
+    tools: Vec<Descriptor>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Annotations {
+    read_only_hint: bool,
+    destructive_hint: bool,
+    open_world_hint: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Descriptor {
+    name: String,
+    description: String,
+    input_schema: serde_json::Map<String, Value>,
+    annotations: Annotations,
+}
+
+struct Tool {
+    scope: ToolScope,
+    group: Group,
+    descriptor: Descriptor,
+    validator: jsonschema::Validator,
+}
+
+pub(super) struct Catalog(Vec<Tool>);
+
+impl Catalog {
+    fn load() -> Result<Self, String> {
+        let mut tools = Vec::new();
+        let groups: &[(Group, &str)] = &[
+            (Group::Session, include_str!("session.json")),
+            (Group::Configuration, include_str!("configuration.json")),
+            (Group::History, include_str!("history.json")),
+            (Group::Reviews, include_str!("reviews.json")),
+            (Group::Context, include_str!("context.json")),
+        ];
+        for &(group, source) in groups {
+            let source: Source = serde_json::from_str(source).map_err(|error| error.to_string())?;
+            for mut descriptor in source.tools {
+                let scope = session_tool_scope(group, descriptor.name.as_str());
+                let mut selected = serde_json::Map::new();
+                for value in descriptor.input_schema.values() {
+                    referenced_definitions(value, &source.definitions, &mut selected);
+                }
+                if !selected.is_empty() {
+                    let _previous = descriptor
+                        .input_schema
+                        .insert("$defs".to_owned(), Value::Object(selected));
+                }
+                let validator = jsonschema::validator_for(&json!(descriptor.input_schema))
+                    .map_err(|error| format!("Invalid schema for {}: {error}", descriptor.name))?;
+                tools.push(Tool {
+                    scope,
+                    group,
+                    descriptor,
+                    validator,
+                });
+            }
+        }
+        Ok(Self(tools))
+    }
+
+    pub(super) fn list(&self, scope: SessionToolScope) -> impl Iterator<Item = &Descriptor> {
+        self.0
+            .iter()
+            .filter(move |tool| tool.scope.matches(scope))
+            .map(|tool| &tool.descriptor)
+    }
+
+    pub(super) fn contains(&self, scope: SessionToolScope, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|tool| tool.scope.matches(scope) && tool.descriptor.name == name)
+    }
+
+    pub(super) fn validate(
+        &self,
+        scope: SessionToolScope,
+        name: &str,
+        args: &Value,
+    ) -> Result<Group, CoreError> {
+        let tool = self
+            .0
+            .iter()
+            .find(|tool| tool.scope.matches(scope) && tool.descriptor.name == name)
+            .ok_or_else(|| CoreError::invalid("Unknown MergeTray tool."))?;
+        tool.validator.validate(args).map_err(|error| {
+            CoreError::invalid(format!(
+                "Invalid {name} arguments at {}.",
+                error.instance_path()
+            ))
+        })?;
+        Ok(tool.group)
+    }
+}
+
+fn session_tool_scope(group: Group, name: &str) -> ToolScope {
+    match (group, name) {
+        (_, "save_preview_command") => ToolScope::PreviewSetup,
+        (_, "read_review_diff" | "add_review_comment" | "report_review_coverage") => {
+            ToolScope::ActiveReview
+        }
+        (_, "save_workflow_memory") => ToolScope::WorkflowMemory,
+        (Group::Configuration, _) => ToolScope::CrossStreamAndAutomation,
+        (Group::History, _) => ToolScope::Ordinary,
+        _ => ToolScope::Session,
+    }
+}
+
+pub(super) fn get() -> Result<&'static Catalog, CoreError> {
+    static CATALOG: LazyLock<Result<Catalog, String>> = LazyLock::new(Catalog::load);
+    CATALOG
+        .as_ref()
+        .map_err(|error| CoreError::invalid(error.as_str()))
+}
+
+// Each tool carries only its reachable definitions, keeping tools/list small.
+fn referenced_definitions(
+    value: &Value,
+    catalog: &Value,
+    selected: &mut serde_json::Map<String, Value>,
+) {
+    match value {
+        Value::Object(object) => {
+            if let Some(name) = object
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                && !selected.contains_key(name)
+                && let Some(definition) = catalog.get(name)
+            {
+                let _previous = selected.insert(name.to_owned(), definition.clone());
+                referenced_definitions(definition, catalog, selected);
+            }
+            for value in object.values() {
+                referenced_definitions(value, catalog, selected);
+            }
+        }
+        Value::Array(array) => {
+            for value in array {
+                referenced_definitions(value, catalog, selected);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}

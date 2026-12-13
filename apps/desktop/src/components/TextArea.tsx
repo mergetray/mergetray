@@ -1,0 +1,110 @@
+import { Textarea } from "@headlessui/react";
+import { useLayoutEffect, useRef, type RefObject, type TextareaHTMLAttributes } from "react";
+
+import { submitOnEnter } from "../lib/submitShortcut";
+import { useFieldState } from "./Field";
+
+export interface TextAreaProps extends Pick<
+  TextareaHTMLAttributes<HTMLTextAreaElement>,
+  | "onKeyDown"
+  | "onSelect"
+  | "onInput"
+  | "onBlur"
+  | "onFocus"
+  | "autoComplete"
+  | "spellCheck"
+  | "readOnly"
+  | "role"
+  | "aria-describedby"
+  | "aria-controls"
+  | "aria-activedescendant"
+  | "aria-expanded"
+  | "aria-autocomplete"
+> {
+  value: string;
+  onChange: (value: string) => void;
+  label: string;
+  placeholder?: string;
+  rows?: number;
+  autoGrow?: boolean;
+  maxRows?: number;
+  mono?: boolean;
+  invalid?: boolean;
+  disabled?: boolean;
+  /** Submit the surrounding form on plain Enter; Shift+Enter inserts a line. */
+  onSubmit?: boolean;
+  variant?: "outline" | "ghost";
+  autoFocus?: boolean;
+  className?: string;
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
+}
+
+/** A labeled multiline field with shared appearance and form submission behavior. */
+export function TextArea({
+  value,
+  onChange,
+  label,
+  placeholder,
+  rows = 3,
+  autoGrow = false,
+  maxRows,
+  mono = false,
+  invalid = false,
+  disabled = false,
+  onSubmit = false,
+  variant = "outline",
+  autoFocus = false,
+  className,
+  inputRef,
+  onKeyDown,
+  ...inputProps
+}: TextAreaProps) {
+  const field = useFieldState();
+  const localRef = useRef<HTMLTextAreaElement>(null);
+  const ref = inputRef ?? localRef;
+
+  useLayoutEffect(() => {
+    const field = ref.current;
+    if (!autoGrow || field === null) return;
+    field.style.height = "auto";
+    const lineHeight = Number.parseFloat(getComputedStyle(field).lineHeight);
+    field.style.height = `${String(Math.min(field.scrollHeight, maxRows ? lineHeight * maxRows + 16 : Infinity))}px`;
+  }, [autoGrow, maxRows, value, ref]);
+
+  return (
+    <Textarea
+      {...inputProps}
+      ref={ref}
+      value={value}
+      onChange={(event) => {
+        onChange(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        onKeyDown?.(event);
+        if (onSubmit && !event.defaultPrevented) submitOnEnter(event);
+      }}
+      aria-label={label}
+      invalid={invalid || field.invalid}
+      required={field.required}
+      placeholder={placeholder}
+      rows={rows}
+      disabled={disabled}
+      autoFocus={autoFocus}
+      className={[
+        "w-full min-w-0 rounded-[var(--radius)] px-2.5 py-[7px] text-[var(--text)] leading-normal placeholder:text-[var(--text-faint)] focus-visible:outline-2 disabled:cursor-not-allowed disabled:opacity-50",
+        variant === "outline" ? "bg-[var(--surface)]" : "bg-transparent",
+        invalid || field.invalid
+          ? "border border-solid border-[var(--danger)] focus-visible:outline-[var(--danger)]"
+          : variant === "outline"
+            ? "border border-solid border-[var(--border-strong)] focus-visible:outline-[var(--focus)]"
+            : "border border-transparent focus-visible:outline-[var(--focus)]",
+        mono ? "font-[family-name:var(--font-mono)]" : "",
+        "resize-none overflow-y-auto",
+        className ?? "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      style={{ userSelect: "text" }}
+    />
+  );
+}

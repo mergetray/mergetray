@@ -1,0 +1,86 @@
+/* MergeTray's look on top of Starlight: the warm neutrals, orange accent, and
+   DM Sans / Manrope type of mergetray.com. */
+
+:root {
+  --sl-font: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --mt-font-heading: Manrope, var(--sl-font);
+
+  /* Dark: the home page's palette. */
+  --sl-color-white: #fbf8f3;
+  --sl-color-gray-1: #f1ede6;
+  --sl-color-gray-2: #d6cfc5;
+  --sl-color-gray-3: #9a938a;
+  --sl-color-gray-4: #5f5952;
+  --sl-color-gray-5: #3a3633;
+  --sl-color-gray-6: #1b1917;
+  --sl-color-black: #121110;
+
+  --sl-color-accent-low: #3d210c;
+  --sl-color-accent: #f47a1f;
+  --sl-color-accent-high: #ffc699;
+
+  --sl-color-hairline-light: #3a3633;
+  --sl-color-hairline: #2c2927;
+  --sl-color-bg-nav: #151312;
+  --sl-color-bg-sidebar: #151312;
+  --sl-color-backdrop-overlay: #121110a8;
+}
+
+:root[data-theme="light"] {
+  --sl-color-white: #1a1715;
+  --sl-color-gray-1: #2c2927;
+  --sl-color-gray-2: #3f3a36;
+  --sl-color-gray-3: #6b645c;
+  --sl-color-gray-4: #8f877d;
+  --sl-color-gray-5: #d3ccc2;
+  --sl-color-gray-6: #ece7df;
+  --sl-color-gray-7: #f6f3ee;
+  --sl-color-black: #fdfcfa;
+
+  --sl-color-accent-low: #fde3cf;
+  --sl-color-accent: #b84c06;
+  --sl-color-accent-high: #7a3204;
+
+  --sl-color-hairline-light: #e4ded5;
+  --sl-color-hairline: #ece7df;
+  --sl-color-bg-nav: #f6f3ee;
+  --sl-color-bg-sidebar: #f6f3ee;
+  --sl-color-backdrop-overlay: #1a171566;
+}
+
+h1,
+h2,
+h3,
+h4,
+.site-title {
+  font-family: var(--mt-font-heading);
+  letter-spacing: -0.02em;
+}
+
+.site-title {
+  color: var(--sl-color-white);
+  font-weight: 700;
+}
+.site-title img {
+  border-radius: 22%;
+}
+
+/* The current page in the sidebar: a quiet tint, not a solid block. */
+nav.sidebar a[aria-current="page"],
+nav.sidebar a[aria-current="page"]:hover,
+nav.sidebar a[aria-current="page"]:focus {
+  color: var(--sl-color-accent-high);
+  background-color: var(--sl-color-accent-low);
+}
+
+/* Notes and tips stay in the palette. Caution and danger keep their colors. */
+.starlight-aside--note {
+  --sl-color-asides-text-accent: var(--sl-color-white);
+  --sl-color-asides-border: var(--sl-color-gray-4);
+  background-color: var(--sl-color-gray-6);
+}
+.starlight-aside--tip {
+  --sl-color-asides-text-accent: var(--sl-color-accent-high);
+  --sl-color-asides-border: var(--sl-color-accent);
+  background-color: var(--sl-color-accent-low);
+}

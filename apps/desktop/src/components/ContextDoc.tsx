@@ -1,0 +1,840 @@
+import { TextInput } from "./TextInput";
+import { TextArea } from "./TextArea";
+import { useMutation } from "@tanstack/react-query";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+
+import { apiErrorOf, backend } from "../api";
+import { useDispatch } from "../api/queries";
+import type { ApiError } from "../bindings/ApiError";
+import type { ContextProposal } from "../bindings/ContextProposal";
+import type { ContextThread } from "../bindings/ContextThread";
+import type { SessionId } from "../bindings/SessionId";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import type { StreamId } from "../bindings/StreamId";
+import { createBlockEditor, type BlockEditor, type ImageStore } from "../lib/blockEditor";
+import { clearQuotes, paintQuotes, quoteRanges, threadAt } from "../lib/commentHighlights";
+import { fromMarkdown, isBlank } from "../lib/contextDoc";
+import { createDrafts } from "../lib/contextDrafts";
+import { keepUntouched, mergeContext } from "../lib/contextMerge";
+import { arranged, docShowing, docText, withDoc } from "../lib/issueSections";
+import { sourceFacts, type SourceFacts } from "../lib/sources";
+import { Button } from "./Button";
+import { IconButton } from "./IconButton";
+import { ContextComments, type ActiveThread, type QuoteDraft } from "./ContextComments";
+import { ContextHistory } from "./ContextHistory";
+import { ContextReview } from "./ContextReview";
+import { ErrorNotice } from "./ErrorNotice";
+import { CloseIcon, IssueBarIcon } from "./Icons";
+import { StreamParent } from "./StreamParent";
+import { SubStreams } from "./SubStreams";
+import { windowOf } from "../lib/realms";
+import { fileDropOn } from "../lib/fileDropTarget";
+import { Notice } from "./Notice";
+
+/** How long typing pauses before the doc saves. */
+const SAVE_AFTER_MS = 3000;
+
+/** Context not yet saved, kept here so it outlives the editor. */
+const drafts = createDrafts();
+
+/** What the issue bar drives in the doc. */
+interface DocControls {
+  /** Show an issue's doc, with `body` written in after what it already holds. */
+  openIssue: ((key: string, body: string) => Promise<void>) | null;
+  /** Keep an unlinking issue's doc, in the first remaining issue's or the stream's own. */
+  dropIssue: ((key: string) => void) | null;
+  /** Save what's typed now, without waiting for typing to pause. */
+  flush: (() => void) | null;
+  /** Save what's typed now, and settle once the saves running have, so a comment checks the doc as shown. */
+  saved: (() => Promise<void>) | null;
+}
+
+/** An issue's body as the doc: its markdown, without the template comments issue forms leave. */
+function issueDoc(body: string): string {
+  return body.replace(/<!--[\s\S]*?-->/g, "").trim();
+}
+
+/**
+ * The stream's context doc: the issues it resolves, its title and parent, a
+ * block editor, and its sub-streams. Each linked issue has its own doc; selecting an issue shows its
+ * doc. The docs save together as markdown in the stream's intent, which
+ * agents read. Agents' edits land in the doc, highlighted, for you to accept or reject,
+ * and History shows every saved version.
+ */
+export function ContextDoc({
+  detail,
+  onSelectStream,
+  onOpenSession,
+}: {
+  detail: StreamDetail;
+  onSelectStream: (id: StreamId) => void;
+  onOpenSession: (id: SessionId) => void;
+}) {
+  const { stream } = detail.summary;
+  const [showHistory, setShowHistory] = useState(false);
+  // Text chosen in the doc to comment on, and the thread in focus.
+  const [draft, setDraft] = useState<QuoteDraft | null>(null);
+  const [active, setActive] = useState<ActiveThread | null>(null);
+  const controls = useRef<DocControls>({
+    openIssue: null,
+    dropIssue: null,
+    flush: null,
+    saved: null,
+  });
+  // The editor registers what the issue bar can drive.
+  const register = useCallback((part: Partial<DocControls>) => {
+    Object.assign(controls.current, part);
+  }, []);
+  const doc = useCallback(() => controls.current, []);
+  const keys = detail.links.map((item) => sourceFacts(item.source).reference);
+  const [chosen, setChosen] = useState<string | null>(null);
+  const selected = chosen !== null && keys.includes(chosen) ? chosen : (keys[0] ?? null);
+  const versions = detail.context.revision;
+  return (
+    <div className="ctx-doc" id="section-intent">
+      <DocTitle streamId={stream.id} title={stream.title} />
+      <div className="ctx-head">
+        <StreamParent detail={detail} onSelectStream={onSelectStream} />
+        {versions > 0 && (
+          <div className="ctx-toolbar">
+            <Button
+              variant="ghost"
+              size="compact"
+              onClick={() => {
+                doc().flush?.();
+                setShowHistory(!showHistory);
+              }}
+            >
+              {showHistory ? "Back to the doc" : `History · v${String(versions)}`}
+            </Button>
+          </div>
+        )}
+      </div>
+      {showHistory ? (
+        <ContextHistory detail={detail} onOpenSession={onOpenSession} />
+      ) : (
+        <>
+          <IssueBar detail={detail} doc={doc} selected={selected} onSelect={setChosen} />
+          <DocEditor
+            streamId={stream.id}
+            intent={stream.intent}
+            revision={detail.context.revision}
+            proposals={detail.context.proposals}
+            keys={keys}
+            selected={selected}
+            register={register}
+            threads={detail.contextThreads}
+            active={active}
+            onActivate={setActive}
+            onComment={setDraft}
+          />
+          <ContextReview detail={detail} beforeDecide={() => doc().flush?.()} />
+          <ContextComments
+            detail={detail}
+            beforeComment={async () => {
+              await doc().saved?.();
+            }}
+            draft={draft}
+            onClearDraft={() => {
+              setDraft(null);
+            }}
+            active={active}
+            onActivate={setActive}
+            onOpenSession={onOpenSession}
+          />
+          <SubStreams detail={detail} onSelectStream={onSelectStream} />
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The core's name for a stream nobody has named; the title field shows it as its placeholder. */
+const UNTITLED = "Untitled stream";
+
+/** The stream's title at the top of its doc, edited in place like the header's. */
+function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
+  const dispatch = useDispatch();
+  const shown = title === UNTITLED ? "" : title;
+  const [draft, setDraft] = useState(shown);
+  const editing = useRef(false);
+  const input = useRef<HTMLTextAreaElement>(null);
+  // The title wraps: the field grows to fit its lines, at any width.
+  useLayoutEffect(() => {
+    const field = input.current;
+    if (!field) return;
+    const fit = () => {
+      field.style.height = "auto";
+      field.style.height = `${String(field.scrollHeight)}px`;
+    };
+    fit();
+    const observer = new (windowOf(field).ResizeObserver)(fit);
+    observer.observe(field);
+    return () => {
+      observer.disconnect();
+    };
+  }, [draft]);
+  useEffect(() => {
+    if (!editing.current) setDraft(shown);
+  }, [shown]);
+  // Escape discards the edit; the blur it causes mustn't save it.
+  const discarding = useRef(false);
+  const save = () => {
+    editing.current = false;
+    if (discarding.current) {
+      discarding.current = false;
+      setDraft(shown);
+      return;
+    }
+    const next = draft.trim();
+    if (next === "" || next === title) {
+      setDraft(shown);
+      return;
+    }
+    dispatch.mutate({ type: "edit_stream", streamId, title: next, intent: null });
+  };
+  return (
+    <>
+      <TextArea
+        inputRef={input}
+        className="doc-title"
+        variant="ghost"
+        label="Title"
+        placeholder={UNTITLED}
+        autoComplete="off"
+        rows={1}
+        value={draft}
+        onFocus={() => {
+          editing.current = true;
+        }}
+        onChange={(value) => {
+          // A title is one line of text, even when it wraps; pasted line breaks become spaces.
+          setDraft(value.replace(/\s*\n\s*/g, " "));
+        }}
+        onBlur={save}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
+          if (event.key === "Escape") {
+            discarding.current = true;
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+    </>
+  );
+}
+
+/**
+ * The issues this stream resolves, and a field to link another. Each linked
+ * issue has its own doc; selecting its bar shows it. Linking an issue writes
+ * its body in after its doc (the first issue's holds the stream's own);
+ * unlinking keeps what its doc holds. The stream's first issue also names the stream.
+ */
+function IssueBar({
+  detail,
+  doc,
+  selected,
+  onSelect,
+}: {
+  detail: StreamDetail;
+  doc: () => DocControls;
+  selected: string | null;
+  onSelect: (key: string) => void;
+}) {
+  const { stream } = detail.summary;
+  const [reference, setReference] = useState("");
+  const [adding, setAdding] = useState(false);
+  // While linking: what the bar is reading, then the link that just landed.
+  const [reading, setReading] = useState<{ reference: string; facts: SourceFacts | null } | null>(
+    null,
+  );
+  const [landed, setLanded] = useState<string | null>(null);
+  const dispatch = useDispatch();
+  const link = useMutation({
+    mutationFn: async ({ input, first }: { input: string; first: boolean }) => {
+      setReading({ reference: input, facts: null });
+      const resolution = await backend.resolveSource(input, stream.repositoryId);
+      if (resolution.linkedStreams.some((s) => s.stream.id === stream.id))
+        throw new Error("This stream already links that issue.");
+      const facts = sourceFacts(resolution.source);
+      setReading({ reference: facts.reference, facts });
+      const outcome = await dispatch.mutateAsync({
+        type: "link_source",
+        streamId: stream.id,
+        source: resolution.input,
+      });
+      setReading(null);
+      if (outcome.type === "source_linked") {
+        setLanded(outcome.link.id);
+        window.setTimeout(() => {
+          setLanded(null);
+        }, 1400);
+      }
+      onSelect(facts.reference);
+      if (first && facts.title.trim() !== "") {
+        dispatch.mutate({
+          type: "edit_stream",
+          streamId: stream.id,
+          title: facts.title.trim(),
+          intent: null,
+        });
+      }
+      await doc().openIssue?.(facts.reference, issueDoc(facts.body));
+    },
+    onSuccess: () => {
+      setReference("");
+      setAdding(false);
+    },
+    onError: () => {
+      setReading(null);
+    },
+  });
+  const showField = detail.links.length === 0 || adding;
+  const several = detail.links.length > 1;
+  return (
+    <div className="issue-bars" role={several ? "tablist" : undefined} aria-label="Linked issues">
+      {detail.links.map((item) => {
+        const facts = sourceFacts(item.source);
+        const isSelected = facts.reference === selected;
+        const select = () => {
+          onSelect(facts.reference);
+        };
+        return (
+          <div
+            key={item.id}
+            className={[
+              "issue-bar issue-bar-linked",
+              several && !isSelected ? "issue-bar-other" : "",
+              landed === item.id ? "ib-landed" : "",
+            ].join(" ")}
+            {...(several
+              ? {
+                  role: "tab",
+                  tabIndex: 0,
+                  "aria-selected": isSelected,
+                  title: isSelected ? undefined : `Show ${facts.reference}'s doc`,
+                  onClick: (event: React.MouseEvent) => {
+                    if (!(event.target instanceof Element && event.target.closest("button")))
+                      select();
+                  },
+                  onKeyDown: (event: React.KeyboardEvent) => {
+                    if (event.target !== event.currentTarget) return;
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      select();
+                    }
+                  },
+                }
+              : {})}
+          >
+            <IssueBarIcon />
+            <span className="issue-bar-text">
+              {isSelected || !several ? "Linked " : ""}
+              <span className="issue-bar-name">
+                {facts.reference} {facts.title}
+              </span>
+            </span>
+            {facts.state !== "open" && <span className="issue-bar-state">{facts.state}</span>}
+            <button
+              type="button"
+              className="issue-bar-button issue-bar-ghost"
+              title={`Open on ${facts.tracker}`}
+              onClick={() => {
+                void backend.openUrl(facts.url);
+              }}
+            >
+              Open
+            </button>
+            <button
+              type="button"
+              className="issue-bar-button issue-bar-ghost"
+              disabled={dispatch.isPending}
+              onClick={() => {
+                doc().dropIssue?.(facts.reference);
+                dispatch.mutate({ type: "unlink_source", streamId: stream.id, linkId: item.id });
+              }}
+            >
+              Unlink
+            </button>
+          </div>
+        );
+      })}
+      {reading ? (
+        <div className="issue-bar ib-reading" aria-busy="true" role="status">
+          <span className="ib-orb" aria-hidden="true" />
+          <span className="ib-read">
+            <span className="ib-read-t">
+              Reading <b>{reading.reference}</b>
+            </span>
+            {reading.facts && <span className="ib-read-sub">{reading.facts.title}</span>}
+          </span>
+          <span className="ib-scan" aria-hidden="true" />
+        </div>
+      ) : showField ? (
+        <form
+          className="issue-bar"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (reference.trim() !== "")
+              link.mutate({ input: reference.trim(), first: detail.links.length === 0 });
+          }}
+        >
+          <IssueBarIcon />
+          <TextInput
+            className="issue-bar-input"
+            variant="ghost"
+            fill={false}
+            label="Link a GitHub issue"
+            placeholder={
+              stream.repositoryId === null
+                ? "Link a GitHub issue — paste a URL or owner/repo#123"
+                : "Link a GitHub issue — paste a URL or type #"
+            }
+            autoComplete="off"
+            value={reference}
+            autoFocus={adding}
+            onChange={(value) => {
+              setReference(value);
+              link.reset();
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && detail.links.length > 0) setAdding(false);
+            }}
+          />
+          <Button
+            type="submit"
+            variant="outline"
+            size="large"
+            loading={link.isPending}
+            disabled={link.isPending || reference.trim() === ""}
+          >
+            {link.isPending ? "Linking…" : "Link"}
+          </Button>
+          {detail.links.length > 0 && (
+            <IconButton
+              variant="ghost"
+              size="large"
+              label="Cancel"
+              title="Cancel"
+              onClick={() => {
+                setAdding(false);
+                setReference("");
+                link.reset();
+              }}
+            >
+              <CloseIcon />
+            </IconButton>
+          )}
+        </form>
+      ) : (
+        <button
+          type="button"
+          className="issue-bar-more"
+          onClick={() => {
+            setAdding(true);
+          }}
+        >
+          + Link another issue
+        </button>
+      )}
+      {link.isError && <ErrorNotice error={apiErrorOf(link.error)} />}
+      {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+    </div>
+  );
+}
+
+/**
+ * The block editor on the selected issue's doc, saving the context a moment after typing stops.
+ * Agents' edits type themselves in as they land, and stay highlighted until accepted or undone.
+ */
+function DocEditor({
+  streamId,
+  intent,
+  revision,
+  proposals,
+  keys,
+  selected,
+  register,
+  threads,
+  active,
+  onActivate,
+  onComment,
+}: {
+  streamId: StreamId;
+  intent: string;
+  /** The version `intent` is. */
+  revision: number;
+  /** Agents' edits not reviewed yet. */
+  proposals: readonly ContextProposal[];
+  keys: readonly string[];
+  selected: string | null;
+  register: (part: Partial<DocControls>) => void;
+  /** Comment threads; open inline ones are highlighted where their quote is. */
+  threads: readonly ContextThread[];
+  active: ActiveThread | null;
+  onActivate: (thread: ActiveThread | null) => void;
+  /** Start an inline comment on text selected in the doc. */
+  onComment: (draft: QuoteDraft) => void;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  // The editor is made once per stream; these reach the latest handlers and focus.
+  const handlers = useRef({ onActivate, onComment, active });
+  useEffect(() => {
+    handlers.current = { onActivate, onComment, active };
+  });
+  const editor = useRef<BlockEditor | null>(null);
+  // What the stream holds, as far as this editor knows: the text and version it loaded or last saved.
+  // Saves name that version, so one that started from an older version can't overwrite a newer one.
+  const saved = useRef({ text: intent, revision });
+  // A newer version changed the same section as the draft: the draft waits for you.
+  const [stale, setStale] = useState<{ text: string; revision: number } | null>(null);
+  // The doc in the editor (an issue's reference, or null for the stream's own), and the linked issues.
+  const editing = useRef(selected);
+  const linked = useRef(keys);
+  const flushNow = useRef<() => void>(() => undefined);
+  const dispatch = useDispatch();
+  const { mutateAsync } = dispatch;
+  useEffect(() => {
+    linked.current = keys;
+  });
+  // The newest context: an unacknowledged draft, or else what the stream holds.
+  const latest = useCallback(() => drafts.held(streamId) ?? saved.current.text, [streamId]);
+  const show = useCallback((text: string) => {
+    editor.current?.load(docText(text, editing.current, linked.current));
+  }, []);
+  const send = useCallback(
+    async (typed: string) => {
+      // The editor writes the whole doc in its own Markdown; keep the sections you didn't change
+      // as they were written, so an agent's edit you didn't touch can still be undone.
+      const next = keepUntouched(saved.current.text, typed);
+      const save = async (markdown: string, baseRevision: number) => {
+        const outcome = await mutateAsync({
+          type: "edit_context",
+          streamId,
+          baseRevision,
+          markdown,
+          reason: "",
+        });
+        if (outcome.type === "context_changed")
+          saved.current = { text: outcome.stream.intent, revision: outcome.revision };
+      };
+      try {
+        await save(next, saved.current.revision);
+      } catch (error) {
+        if (apiErrorOf(error).kind !== "conflict") throw error;
+        // Someone saved since this editor loaded: keep both when you changed different sections.
+        const current = await backend.streamDetail(streamId);
+        const theirs = { text: current.summary.stream.intent, revision: current.context.revision };
+        const merged = mergeContext(saved.current.text, next, theirs.text);
+        if (merged === null) {
+          setStale(theirs);
+          throw error;
+        }
+        await save(merged, theirs.revision);
+        // The editor shows the other sections that changed, so your next save keeps them.
+        if (merged !== next) show(merged);
+      }
+    },
+    [mutateAsync, streamId, show],
+  );
+  // A failure shows through `dispatch`, and the draft stays held.
+  const settle = useCallback((attempt: Promise<string | null>) => {
+    void attempt.then(
+      () => undefined,
+      () => undefined,
+    );
+  }, []);
+  const retry = () => {
+    settle(drafts.retry(streamId, send));
+  };
+  // Save the draft over the newer version; that version stays in History.
+  const keepMine = () => {
+    if (stale === null) return;
+    saved.current = stale;
+    setStale(null);
+    retry();
+  };
+  // Uploads and drops copy each file into the core, in order; the doc links to the copies.
+  // A failure stops there and shows its error; images copied before it stay.
+  const [imageError, setImageError] = useState<ApiError | null>(null);
+  const keepImages = useCallback(
+    async (paths: Promise<readonly string[]>) => {
+      setImageError(null);
+      const kept: string[] = [];
+      try {
+        for (const path of await paths) {
+          const outcome = await mutateAsync({ type: "add_context_image", streamId, path });
+          if (outcome.type === "context_image_added") kept.push(outcome.path);
+        }
+      } catch (error) {
+        setImageError(apiErrorOf(error));
+      }
+      return kept;
+    },
+    [mutateAsync, streamId],
+  );
+  const images = useMemo<ImageStore>(
+    () => ({
+      upload: () => keepImages(backend.pickImages()),
+      show: async (path) => {
+        try {
+          return await backend.contextImage(streamId, path);
+        } catch (error) {
+          throw new Error(apiErrorOf(error).message, { cause: error });
+        }
+      },
+    }),
+    [keepImages, streamId],
+  );
+
+  // Files dropped on the doc from Finder are added as images where they were dropped.
+  // If another doc opened while they were copied, they aren't added; it says so.
+  const [dropMissed, setDropMissed] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | null = null;
+    const over = (x: number, y: number) => host.current !== null && fileDropOn(host.current, x, y);
+    void backend
+      .onFileDrag((event) => {
+        const instance = editor.current;
+        if (!instance) return;
+        if (event.type === "leave" || !over(event.x, event.y)) {
+          instance.fileDragLeave();
+          return;
+        }
+        if (event.type === "over") {
+          instance.fileDragOver(event.y);
+          return;
+        }
+        if (event.paths.length === 0) return;
+        const add = instance.fileDrop(event.y);
+        const doc = editing.current;
+        setDropMissed(false);
+        void keepImages(Promise.resolve(event.paths)).then((kept) => {
+          // Another stream's doc may have replaced this one while they were copied.
+          if (editor.current !== instance) return;
+          // Or another linked issue's doc: the place they were dropped is gone.
+          if (editing.current !== doc) setDropMissed(kept.length > 0);
+          else add(kept);
+        });
+      })
+      .then((unsubscribe) => {
+        if (disposed) unsubscribe();
+        else stop = unsubscribe;
+      });
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [keepImages]);
+
+  useEffect(() => {
+    const element = host.current;
+    if (!element) return;
+    let timer: number | undefined;
+    let pending: { key: string | null; doc: string } | null = null;
+    // The saves started here, settled or not; a running save picks up newer text before it settles.
+    let saving: Promise<unknown> = Promise.resolve();
+    const track = (attempt: Promise<string | null>) => {
+      saving = Promise.allSettled([saving, attempt]);
+      settle(attempt);
+    };
+    const save = (next: string) => {
+      if (next === latest()) return;
+      track(drafts.save(streamId, next, send));
+    };
+    const flush = () => {
+      editor.current?.flush();
+      window.clearTimeout(timer);
+      if (pending === null) return;
+      const { key, doc } = pending;
+      pending = null;
+      save(withDoc(latest(), key, doc, linked.current));
+    };
+    flushNow.current = flush;
+    const asDoc = (markdown: string) => (isBlank(fromMarkdown(markdown)) ? "" : markdown);
+    const instance = createBlockEditor(
+      element,
+      docText(latest(), editing.current, linked.current),
+      {
+        label: "Stream context",
+        scrollArea: element.closest<HTMLElement>(".stream-tab-scroll"),
+        images,
+        onComment: (quote, section) => {
+          // Start saving now: the comment's quote is checked against the saved doc.
+          flush();
+          handlers.current.onComment({ quote, section });
+        },
+        onChange: (markdown) => {
+          pending = { key: editing.current, doc: asDoc(markdown) };
+          window.clearTimeout(timer);
+          timer = window.setTimeout(flush, SAVE_AFTER_MS);
+        },
+      },
+    );
+    editor.current = instance;
+    // A draft left by an earlier failed save tries again now the stream is open.
+    track(drafts.retry(streamId, send));
+    register({
+      flush,
+      saved: async () => {
+        flush();
+        await saving;
+      },
+      openIssue: async (key, body) => {
+        flush();
+        editing.current = key;
+        instance.load(docText(latest(), key, linked.current));
+        if (body !== "") await instance.append(body, false);
+      },
+      dropIssue: (key) => {
+        flush();
+        const remaining = linked.current.filter((k) => k !== key);
+        save(arranged(latest(), remaining));
+        // The dropped doc moved into the first issue's; the editor must not save over it.
+        if (editing.current === remaining[0])
+          instance.load(docText(latest(), editing.current, remaining));
+      },
+    });
+    const onFocusOut = () => {
+      flush();
+    };
+    element.addEventListener("focusout", onFocusOut);
+    return () => {
+      element.removeEventListener("focusout", onFocusOut);
+      // Flush the editor's own debounce before replacing or destroying its contents.
+      flush();
+      instance.destroy();
+      editor.current = null;
+      register({ openIssue: null, dropIssue: null, flush: null, saved: null });
+    };
+  }, [streamId, latest, send, settle, register, images]);
+
+  // Selecting another issue shows its doc, after saving the one you were in. Only a change of
+  // selection counts: while a new issue's doc writes in, the selection catches up to it.
+  const shown = useRef(selected);
+  useEffect(() => {
+    const instance = editor.current;
+    if (!instance || shown.current === selected) return;
+    shown.current = selected;
+    if (editing.current === selected) return;
+    flushNow.current();
+    editing.current = selected;
+    instance.load(docText(latest(), selected, linked.current));
+  }, [selected, latest]);
+
+  // Someone else changed the context (another window, an accepted AI edit, a restore): show it,
+  // unless you're in the doc or a draft is waiting; your next save merges with it then. A save
+  // that fails rolls `intent` back; the draft must survive that.
+  useEffect(() => {
+    const instance = editor.current;
+    if (!instance || revision <= saved.current.revision) return;
+    if (drafts.held(streamId) !== null) return;
+    if (intent !== saved.current.text && instance.hasFocus()) return;
+    const changed = intent !== saved.current.text;
+    const byAgent = proposals.some((proposal) => proposal.revision > saved.current.revision);
+    saved.current = { text: intent, revision };
+    if (changed) void instance.update(docText(intent, editing.current, linked.current), byAgent);
+  }, [intent, revision, streamId, proposals]);
+
+  // Highlight the sections in the shown doc that agents' edits are in.
+  useEffect(() => {
+    editor.current?.mark(
+      proposals
+        .filter((proposal) => docShowing(proposal.doc, keys) === selected)
+        .map((proposal) => proposal.section),
+    );
+  }, [proposals, keys, selected, streamId]);
+
+  // Paint open inline threads' quotes wherever the shown doc has them, again as the doc
+  // changes. Clicking a highlight brings its thread into focus.
+  const ranges = useRef(new Map<string, Range>());
+  const anchors = useMemo(
+    () =>
+      threads.flatMap((thread) =>
+        thread.resolvedAt === null && thread.quote !== null
+          ? [{ id: thread.id, quote: thread.quote, section: thread.section }]
+          : [],
+      ),
+    [threads],
+  );
+  useEffect(() => {
+    const element = host.current;
+    if (!element) return;
+    let frame = 0;
+    const view = windowOf(element);
+    const repaint = () => {
+      view.cancelAnimationFrame(frame);
+      frame = view.requestAnimationFrame(() => {
+        const root = element.querySelector(".blk")?.parentElement ?? element;
+        ranges.current = quoteRanges(root, anchors);
+        paintQuotes(ranges.current, handlers.current.active?.id ?? null);
+      });
+    };
+    repaint();
+    const observer = new MutationObserver(repaint);
+    observer.observe(element, { subtree: true, childList: true, characterData: true });
+    const onClick = () => {
+      const caret = window.getSelection();
+      if (!caret?.isCollapsed || caret.anchorNode === null) return;
+      const id = threadAt(ranges.current, caret.anchorNode, caret.anchorOffset);
+      if (id !== null) handlers.current.onActivate({ id, from: "doc" });
+      else if (handlers.current.active !== null) handlers.current.onActivate(null);
+    };
+    element.addEventListener("click", onClick);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      element.removeEventListener("click", onClick);
+      clearQuotes();
+    };
+  }, [anchors, streamId]);
+  // A quote chosen in the comments shows its text in the doc.
+  useEffect(() => {
+    paintQuotes(ranges.current, active?.id ?? null);
+    if (active?.from !== "list") return;
+    ranges.current
+      .get(active.id)
+      ?.startContainer.parentElement?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [active]);
+
+  return (
+    <>
+      <div ref={host} className="ctx-editor" />
+      {imageError && <ErrorNotice error={imageError} />}
+      {dropMissed && (
+        <Notice
+          onDismiss={() => {
+            setDropMissed(false);
+          }}
+        >
+          <p>Another doc opened before the dropped images were added. Drop them again.</p>
+        </Notice>
+      )}
+      {stale !== null ? (
+        <div className="ctx-stale" role="alert">
+          <span>
+            Context changed. Someone else edited the same section while you were typing. Your text
+            is kept here and isn't saved.
+          </span>
+          <Button size="compact" onClick={keepMine}>
+            Save mine
+          </Button>
+        </div>
+      ) : (
+        dispatch.isError &&
+        imageError === null && (
+          <ErrorNotice
+            error={apiErrorOf(dispatch.error)}
+            action={{ label: "Save again", onClick: retry }}
+          />
+        )
+      )}
+    </>
+  );
+}

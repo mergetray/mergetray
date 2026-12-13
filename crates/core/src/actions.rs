@@ -1,0 +1,1625 @@
+//! The action interface for requested changes. Every invocation is logged with
+//! its actor, arguments, and outcome. Runtime observations persist through their
+//! own core paths. See `Core::dispatch`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::domain::{
+    Environment, IssueRef, Repository, Stream, StreamLink, TerminalSession, text_enum,
+};
+use crate::ids::{
+    ActionId, ApprovalId, EnvironmentId, EventId, LinkId, PullRequestId, RepositoryId, SessionId,
+    StreamId, TerminalId, TriggerId, TriggerSourceId, WorkflowId,
+};
+use crate::prompts::AgentTask;
+use crate::pulls::{PullRequest, PullRequestChange};
+use crate::sessions::{ApprovalDecision, Session, SessionProvider};
+use crate::settings::{AgentPreference, Settings};
+use crate::time::Timestamp;
+use crate::triggers::sources::{TriggerSource, TriggerSourceInput};
+use crate::triggers::{DeliveryStatus, Trigger, TriggerDefinition};
+use crate::workflows::{Workflow, WorkflowDefinition};
+
+text_enum!(
+    /// Who invoked an action.
+    ActorKind {
+        Human => "human",
+        Hook => "hook",
+        Sync => "sync",
+        /// MergeTray's automation runner, doing what an enabled automation says.
+        Automation => "automation",
+        /// A coding session asking MergeTray to act on its stream tree.
+        Agent => "agent",
+        /// A delivery to a trigger from outside, through a source that
+        /// presents a secret (HTTP, a link or command).
+        External => "external",
+        /// A source MergeTray polls (GitHub), delivering a new item to its
+        /// trigger.
+        Source => "source",
+    }
+);
+
+/// The caller's provenance. Coding sessions must carry their existing
+/// MergeTray identity when requesting an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum Actor {
+    Human,
+    Hook,
+    Sync,
+    Automation,
+    Agent {
+        session_id: SessionId,
+    },
+    /// A delivery through this source of this trigger, proven by the
+    /// source's secret. May only record its own event.
+    External {
+        trigger_id: TriggerId,
+        source_id: TriggerSourceId,
+    },
+    /// MergeTray polling this source of this trigger. May only record its
+    /// own trigger's event, with the item's identity.
+    Source {
+        trigger_id: TriggerId,
+        source_id: TriggerSourceId,
+    },
+}
+
+impl Actor {
+    pub const fn kind(self) -> ActorKind {
+        match self {
+            Self::Human => ActorKind::Human,
+            Self::Hook => ActorKind::Hook,
+            Self::Sync => ActorKind::Sync,
+            Self::Automation => ActorKind::Automation,
+            Self::Agent { .. } => ActorKind::Agent,
+            Self::External { .. } => ActorKind::External,
+            Self::Source { .. } => ActorKind::Source,
+        }
+    }
+
+    pub const fn trigger_id(self) -> Option<TriggerId> {
+        match self {
+            Self::External { trigger_id, .. } | Self::Source { trigger_id, .. } => Some(trigger_id),
+            Self::Human | Self::Hook | Self::Sync | Self::Automation | Self::Agent { .. } => None,
+        }
+    }
+
+    pub const fn source_id(self) -> Option<TriggerSourceId> {
+        match self {
+            Self::External { source_id, .. } | Self::Source { source_id, .. } => Some(source_id),
+            Self::Human | Self::Hook | Self::Sync | Self::Automation | Self::Agent { .. } => None,
+        }
+    }
+
+    pub const fn session_id(self) -> Option<SessionId> {
+        match self {
+            Self::Agent { session_id } => Some(session_id),
+            Self::Human
+            | Self::Hook
+            | Self::Sync
+            | Self::Automation
+            | Self::External { .. }
+            | Self::Source { .. } => None,
+        }
+    }
+}
+
+text_enum!(
+    /// Which saved repository command to run in a stream's environment.
+    RepositoryCommand {
+        Launch => "launch",
+        Checks => "checks",
+        Preview => "preview",
+    }
+);
+
+text_enum!(
+    /// Lifecycle of a logged action.
+    ActionStatus {
+        Running => "running",
+        Succeeded => "succeeded",
+        Failed => "failed",
+    }
+);
+
+/// An external source to create a stream from. Facts are fetched by the core
+/// at creation time, so an actor cannot supply invented source details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum SourceInput {
+    GithubIssue {
+        issue: IssueRef,
+    },
+    /// `id` is Linear's id for the issue, or its identifier, such as `ENG-123`.
+    LinearIssue {
+        id: String,
+    },
+}
+
+/// A requested change to a stream's attention state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum AttentionChange {
+    Active,
+    /// Hidden until `until`, or until new activity when `until` is `None`.
+    /// A branch snooze also defers the streams under it, which keep their own
+    /// snoozes. Without a scope, a stream with a PR snoozes alone (its stack
+    /// stays in view) and any other stream snoozes its branch.
+    Snoozed {
+        until: Option<Timestamp>,
+        #[serde(default)]
+        scope: Option<crate::domain::SnoozeScope>,
+    },
+    /// Closed because its intended work is resolved.
+    Done,
+    /// Closed because the work was dropped, not delivered.
+    Cancelled,
+}
+
+/// A requested change to what the person has done about an issue comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum CommentChange {
+    /// The person read it.
+    Viewed,
+    /// Hidden until `until`, or until a newer comment when `until` is `None`.
+    Snoozed { until: Option<Timestamp> },
+    /// Back in view: wakes a snooze and reopens a done comment.
+    Active,
+    /// Handled; nothing more to do about it.
+    Done,
+}
+
+/// Every state-changing operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum Action {
+    SaveTaskDefinition {
+        #[serde(default)]
+        execution_policy: crate::sessions::ExecutionPolicy,
+        id: Option<crate::ids::TaskDefinitionId>,
+        expected_revision: Option<u32>,
+        name: String,
+        template: String,
+        parameters: Vec<crate::tasks::TaskParameter>,
+        #[serde(default)]
+        result_schema: Option<serde_json::Value>,
+    },
+    DeleteTaskDefinition {
+        definition_id: crate::ids::TaskDefinitionId,
+    },
+    SetTaskMapping {
+        rule: crate::readiness::RuleId,
+        definition_id: Option<crate::ids::TaskDefinitionId>,
+    },
+    CheckForUpdates,
+    UpdateAndRestart {
+        version: String,
+    },
+    /// Saves every setting except the default agent and model shortlists,
+    /// which `SetAgentPreference` owns. The outcome carries the saved record.
+    SetSettings {
+        settings: Settings,
+    },
+    SetAgentPreference {
+        preference: AgentPreference,
+    },
+    /// Register the user's existing local clone as a repository.
+    RegisterRepository {
+        path: String,
+    },
+    SetRepositoryCommands {
+        repository_id: RepositoryId,
+        launch_command: String,
+        checks_command: String,
+        /// Actions logged before previews existed had none.
+        #[serde(default)]
+        preview_command: String,
+        #[serde(default)]
+        preview_teardown_command: String,
+        #[serde(default)]
+        preview_url: String,
+    },
+    SetRepositoryAgentConfigTrust {
+        repository_id: RepositoryId,
+        trusted: bool,
+    },
+    SetRepositoryExcludedFiles {
+        repository_id: RepositoryId,
+        patterns: Vec<String>,
+    },
+    /// Create a stream: freeform, from an issue, and/or as a child.
+    CreateStream {
+        title: String,
+        intent: String,
+        repository_id: Option<RepositoryId>,
+        parent_id: Option<StreamId>,
+        source: Option<SourceInput>,
+        /// Work in the repository's local checkout instead of a worktree of its own.
+        local_checkout: bool,
+    },
+    /// Change a stream's title or intent. `None` leaves a field unchanged.
+    EditStream {
+        stream_id: StreamId,
+        title: Option<String>,
+        intent: Option<String>,
+    },
+    /// Copy a local image file into the stream's context images, so its
+    /// context can show it and agents can open it by path.
+    AddContextImage {
+        stream_id: StreamId,
+        path: String,
+    },
+    /// Replace the title MergeTray gave an unnamed stream with a generated
+    /// one. Skipped if the title is no longer `replacing`, so a person's edit
+    /// wins. Only MergeTray's own naming takes this action.
+    NameStream {
+        stream_id: StreamId,
+        title: String,
+        replacing: String,
+    },
+    /// Move a stream to another repository, or to none. Refused once the stream
+    /// has a worktree or a pull request, which belong to its repository.
+    MoveStream {
+        stream_id: StreamId,
+        repository_id: Option<RepositoryId>,
+    },
+    /// Make streams sub-streams of `parent_id`, or top-level streams when it's
+    /// `None`. Refused if a stream would end up inside itself.
+    SetParent {
+        stream_ids: Vec<StreamId>,
+        parent_id: Option<StreamId>,
+    },
+    SetStreamWorkflow {
+        stream_id: StreamId,
+        template: crate::stream_workflow::StreamWorkflowTemplate,
+        stage: crate::stream_workflow::StreamWorkflowStage,
+        expected_stage: Option<crate::stream_workflow::StreamWorkflowStage>,
+        expected_head: Option<String>,
+    },
+    SetInvolvement {
+        stream_id: StreamId,
+        involvement: Option<crate::status::Involvement>,
+    },
+    SetAttention {
+        stream_id: StreamId,
+        change: AttentionChange,
+    },
+    /// Commit some of the stream's uncommitted files in its worktree, with the
+    /// message given. Other changes, staged or not, stay uncommitted. Refused
+    /// while a session is working there.
+    ///
+    /// With `staged`, it commits the index as it stands instead (the Staged
+    /// lens): `paths` is what was staged when the person chose to commit, and
+    /// it's refused if that has changed. Unstaged edits stay unstaged.
+    CommitChanges {
+        stream_id: StreamId,
+        paths: Vec<String>,
+        title: String,
+        body: String,
+        staged: bool,
+    },
+    /// Comment on a line of the stream's diff. `line_text` is that line, so
+    /// the comment can find it again as the code moves.
+    AddReviewComment {
+        stream_id: StreamId,
+        path: String,
+        side: crate::review_comments::CommentSide,
+        line: u32,
+        line_text: String,
+        body: String,
+    },
+    /// A finding from the agent's active review turn.
+    AddReviewFinding {
+        stream_id: StreamId,
+        path: String,
+        side: crate::review_comments::CommentSide,
+        line: u32,
+        line_text: String,
+        body: String,
+        severity: crate::review_comments::CommentSeverity,
+    },
+    /// Report inspected files and, optionally, completion of this review turn.
+    ReportReviewCoverage {
+        session_id: SessionId,
+        paths: Vec<String>,
+        complete: bool,
+    },
+    /// Reply to a review comment's thread.
+    ReplyToReviewComment {
+        comment_id: crate::ids::ReviewCommentId,
+        body: String,
+    },
+    /// Rewrite your own comment, or your reply when `reply_id` is given.
+    EditReviewComment {
+        comment_id: crate::ids::ReviewCommentId,
+        reply_id: Option<crate::ids::ReviewReplyId>,
+        body: String,
+    },
+    /// Clear local threads for a fresh review, retaining round history.
+    ClearReviewComments {
+        stream_id: StreamId,
+    },
+    /// Delete your own comment and its replies, or just your reply.
+    DeleteReviewComment {
+        comment_id: crate::ids::ReviewCommentId,
+        reply_id: Option<crate::ids::ReviewReplyId>,
+    },
+    /// Resolve, won't-fix, or reopen any comment's thread.
+    SetReviewCommentStatus {
+        comment_id: crate::ids::ReviewCommentId,
+        status: crate::review_comments::CommentStatus,
+    },
+    /// Stage some of the stream's unstaged files, new ones included.
+    StageFiles {
+        stream_id: StreamId,
+        paths: Vec<String>,
+    },
+    /// Unstage files while keeping their worktree contents.
+    UnstageFiles {
+        stream_id: StreamId,
+        paths: Vec<String>,
+    },
+    /// A person's edit to the stream's context doc: its whole Markdown.
+    /// Refused when the doc moved past `base_revision`, so no one's edit is
+    /// lost. Writes a version when the text changes.
+    EditContext {
+        stream_id: StreamId,
+        base_revision: u32,
+        markdown: String,
+        /// Why, in a line; may be empty.
+        reason: String,
+    },
+    /// An agent's edit to one section of the context doc. It lands at once,
+    /// as its own version, marked as not reviewed until a person accepts or
+    /// undoes it. `doc` names an issue's doc (`owner/repo#12`); `None` finds
+    /// the section in any doc. Refused when the doc moved past `base_revision`.
+    AgentEditContext {
+        stream_id: StreamId,
+        doc: Option<String>,
+        section: Option<String>,
+        edit: crate::context::ContextEdit,
+        reason: String,
+        base_revision: u32,
+    },
+    /// Mark agents' edits as reviewed; the text stays as it is.
+    AcceptContextEdits {
+        stream_id: StreamId,
+        proposal_ids: Vec<crate::ids::ContextProposalId>,
+    },
+    /// Put back what agents' edits replaced, newest first, as one version.
+    UndoContextEdits {
+        stream_id: StreamId,
+        proposal_ids: Vec<crate::ids::ContextProposalId>,
+    },
+    /// Write an earlier version's text as a new version. History is kept.
+    RestoreContextVersion {
+        stream_id: StreamId,
+        revision: u32,
+        base_revision: u32,
+    },
+    /// Comment on the context doc: start a thread, optionally about one
+    /// section or quote, or answer the comment `reply_to`, at any depth.
+    AddContextComment {
+        stream_id: StreamId,
+        reply_to: Option<crate::ids::ContextCommentId>,
+        /// A heading in the doc, for a new thread.
+        section: Option<String>,
+        /// For an inline thread: the text it's about, as the doc shows it.
+        quote: Option<String>,
+        body: String,
+    },
+    /// Change the text of your own comment. With `base`, the text the edit
+    /// was made from, it's refused if the comment has changed since.
+    EditContextComment {
+        stream_id: StreamId,
+        comment_id: crate::ids::ContextCommentId,
+        base: Option<String>,
+        body: String,
+    },
+    /// Tick or untick task boxes in any comment. `body` is `base`, the text
+    /// the person saw, with only the marks inside its `[ ]` and `[x]` boxes
+    /// changed; it's refused if the comment has changed since.
+    CheckContextCommentTasks {
+        stream_id: StreamId,
+        comment_id: crate::ids::ContextCommentId,
+        base: String,
+        body: String,
+    },
+    /// Delete a comment. With replies after it, it keeps its place without its text.
+    DeleteContextComment {
+        stream_id: StreamId,
+        comment_id: crate::ids::ContextCommentId,
+    },
+    /// Add or take back a reaction from `context_comments::REACTIONS`.
+    ReactToContextComment {
+        stream_id: StreamId,
+        comment_id: crate::ids::ContextCommentId,
+        emoji: String,
+        add: bool,
+    },
+    /// Resolve or reopen the thread `thread_id` is in.
+    ResolveContextThread {
+        stream_id: StreamId,
+        thread_id: crate::ids::ContextCommentId,
+        resolved: bool,
+    },
+    /// Delete a stream nobody has put anything in: no context, issue, note,
+    /// worktree, session, terminal, pull request, or sub-stream. A stream with
+    /// any of those is archived instead.
+    DiscardStream {
+        stream_id: StreamId,
+    },
+    /// Write the stream's note, replacing any earlier one. Blank clears it.
+    SetNote {
+        stream_id: StreamId,
+        text: String,
+    },
+    /// Label what kind of work the stream is, such as Epic or Issue,
+    /// replacing any earlier label. Blank clears it. The label changes no
+    /// behavior, so a stream can be reclassified as its scope changes.
+    SetWorkType {
+        stream_id: StreamId,
+        work_type: String,
+    },
+    /// Link another external source to an existing stream, such as a second
+    /// issue that will be solved in the same pull request.
+    LinkSource {
+        stream_id: StreamId,
+        source: SourceInput,
+    },
+    /// Remove an issue linked to a stream.
+    UnlinkSource {
+        stream_id: StreamId,
+        link_id: LinkId,
+    },
+    /// Fetch a linked source's facts again, such as an issue's new comments.
+    RefreshSource {
+        stream_id: StreamId,
+        link_id: LinkId,
+    },
+    /// Record what the person did about a comment on a linked GitHub issue.
+    SetCommentState {
+        stream_id: StreamId,
+        link_id: LinkId,
+        comment_id: String,
+        change: CommentChange,
+    },
+    /// Create the stream's worktree if it doesn't have one yet.
+    EnsureEnvironment {
+        stream_id: StreamId,
+    },
+    /// Fast-forward the stream's checked-out branch from its upstream.
+    PullLatest {
+        stream_id: StreamId,
+    },
+    /// Work in the repository's local checkout instead of a worktree. Only
+    /// before the stream has a worktree, and while no other stream uses the
+    /// checkout.
+    UseLocalCheckout {
+        stream_id: StreamId,
+    },
+    /// Remove the stream's worktree, keeping its branch. Refused while it has
+    /// uncommitted changes or running terminals unless `force` is set (which
+    /// closes running terminals and discards uncommitted changes). For a local
+    /// checkout or a worktree made outside MergeTray, stop using it; nothing is
+    /// removed.
+    RetireEnvironment {
+        stream_id: StreamId,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Stop using this exact local checkout or external worktree without deleting it.
+    ReleaseEnvironment {
+        stream_id: StreamId,
+        environment_id: EnvironmentId,
+    },
+    /// Rebuild a retired or missing worktree from the recorded branch, or use
+    /// the local checkout (or a worktree made outside MergeTray) again.
+    RecreateEnvironment {
+        stream_id: StreamId,
+    },
+    /// Start a shell in the stream's worktree, creating the worktree if needed.
+    OpenTerminal {
+        stream_id: StreamId,
+        rows: u16,
+        cols: u16,
+    },
+    RunRepositoryCommand {
+        stream_id: StreamId,
+        command: RepositoryCommand,
+        rows: u16,
+        cols: u16,
+    },
+    CloseTerminal {
+        terminal_id: TerminalId,
+    },
+    /// Stop this stream's preview and tear down resources it owns.
+    StopPreview {
+        stream_id: StreamId,
+        /// A person's correction to this preview's saved cleanup command.
+        #[serde(default)]
+        teardown_command: Option<String>,
+    },
+    /// Start an agent session that works out how to serve the stream's
+    /// repository as a web page for the Design tab, and saves it.
+    SetUpPreview {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+    },
+    /// Save what preview setup found for the stream's repository: the
+    /// command that serves it, or why it can't be served.
+    SavePreviewSetup {
+        stream_id: StreamId,
+        setup: crate::previews::PreviewSetup,
+    },
+    /// Start a shell in the home folder, outside any stream, with the agent's
+    /// install command typed in for the person to run.
+    OpenSetupTerminal {
+        agent: SessionProvider,
+        rows: u16,
+        cols: u16,
+    },
+    CloseSetupTerminal {
+        terminal_id: TerminalId,
+    },
+    /// Start a session in the stream's worktree (created if needed), with the
+    /// stream's brief and `prompt` as the first message. Both agents run
+    /// inside MergeTray this way.
+    StartSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        #[serde(default)]
+        execution_policy: crate::sessions::ExecutionPolicy,
+        /// The agent; actions logged before Claude Code could start here meant Codex.
+        #[serde(default = "crate::sessions::codex_provider")]
+        provider: SessionProvider,
+        stream_id: StreamId,
+        prompt: String,
+        /// Existing local files to include with the first message.
+        #[serde(default)]
+        files: Vec<String>,
+        /// A model id from `list_models`; `None` uses the agent's own setting.
+        model: Option<String>,
+        /// A reasoning effort the model supports; `None` uses its default.
+        effort: Option<String>,
+    },
+    /// Send another message to an idle session, resuming it if needed.
+    SendFollowUp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        session_id: SessionId,
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
+        /// Switch model from this turn on; `None` keeps the current one.
+        model: Option<String>,
+        /// Switch effort from this turn on; `None` keeps the current one.
+        effort: Option<String>,
+    },
+    /// Continue a session after a failed turn.
+    RetrySession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        session_id: SessionId,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// Generate an optional next message without changing the conversation.
+    SuggestSessionFollowUp {
+        session_id: SessionId,
+        turn_id: String,
+    },
+    /// Cancel the pending automatic resume after a quota reset.
+    CancelRefillResume {
+        session_id: SessionId,
+    },
+    /// Retry a quota-stopped turn after its provider reset. Runner only.
+    ResumeAfterRefill {
+        session_id: SessionId,
+    },
+    /// Add a message to the current agent turn while it is working.
+    SteerSession {
+        session_id: SessionId,
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// Queue a message to run as the next follow-up turn once the current turn finishes.
+    QueueSessionMessage {
+        session_id: SessionId,
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// Remove a queued message before it runs.
+    CancelQueuedMessage {
+        session_id: SessionId,
+        message_id: String,
+    },
+    /// Send the next queued message once the session is idle. Runner only.
+    SendQueuedMessage {
+        session_id: SessionId,
+    },
+    InterruptSession {
+        session_id: SessionId,
+    },
+    /// Answer an agent's request to run a command, change files, or get permissions.
+    ResolveApproval {
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+    },
+    /// Answer an agent's questions during a turn (Codex, or Claude Code's `AskUserQuestion`).
+    AnswerSessionQuestion {
+        approval_id: ApprovalId,
+        answers: BTreeMap<String, Vec<String>>,
+    },
+    /// Start a session with `provider` that does a recurring job (an agent
+    /// task) in the stream, with the task's standing instructions as the
+    /// first message. `rows` and `cols` are unused now that every agent
+    /// starts inside MergeTray; they stay so existing callers still read.
+    StartAgentTask {
+        stream_id: StreamId,
+        task: AgentTask,
+        provider: SessionProvider,
+        rows: u16,
+        cols: u16,
+    },
+    /// Review committed and uncommitted local work before opening a pull request.
+    StartLocalReview {
+        stream_id: StreamId,
+        provider: SessionProvider,
+    },
+    /// Have an agent help plan from the stream's intent, without building.
+    StartPlanning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        stream_id: StreamId,
+        provider: SessionProvider,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// Build from the stream's intent, leaving the changes for review. Ends
+    /// Planning once the agent starts.
+    StartStreamWork {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        stream_id: StreamId,
+        provider: SessionProvider,
+        rows: u16,
+        cols: u16,
+        /// A model id; None uses the provider's configured default.
+        model: Option<String>,
+        /// A reasoning effort; None uses the provider's default.
+        effort: Option<String>,
+    },
+    /// Start work on the stream's origin issue, leaving the changes for review.
+    StartIssueWork {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        effort: Option<String>,
+        stream_id: StreamId,
+        provider: SessionProvider,
+        rows: u16,
+        cols: u16,
+    },
+    /// Start a session to respond to a comment on a linked GitHub issue.
+    RespondToIssueComment {
+        stream_id: StreamId,
+        link_id: LinkId,
+        comment_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+    },
+    /// Change read marks for exactly the captured output and PR-update sources.
+    SetSourcesRead {
+        stream_id: StreamId,
+        sources: Vec<crate::reading::ReadSource>,
+        read: bool,
+    },
+    /// Legacy latest-turn review cursor, retained for existing workflows.
+    MarkSessionReviewed {
+        session_id: SessionId,
+    },
+    /// "Nothing more to do in this session." The stream stays open.
+    EndSession {
+        session_id: SessionId,
+    },
+    /// Attach a pull request to the stream: by number, or (`None`) the one
+    /// opened from the stream's branch.
+    AttachPullRequest {
+        stream_id: StreamId,
+        number: Option<u32>,
+    },
+    /// Manually link a pull request, moving it from another stream if needed.
+    LinkPullRequest {
+        stream_id: StreamId,
+        number: u32,
+    },
+    /// Push the stream's branch, create a pull request, and attach it. With
+    /// `commit_remaining`, uncommitted files are committed first, with the
+    /// title as the message.
+    CreatePullRequest {
+        stream_id: StreamId,
+        title: String,
+        body: String,
+        draft: bool,
+        #[serde(default)]
+        commit_remaining: bool,
+    },
+    /// Give a pull request in a repository's repository a stream: the stream
+    /// whose branch it was opened from, or else a new top-level one (origin
+    /// `pull_request_sync`).
+    TrackPullRequest {
+        repository_id: RepositoryId,
+        number: u32,
+    },
+    /// Fetch a pull request's latest facts and record what changed.
+    RefreshPullRequest {
+        pull_request_id: PullRequestId,
+    },
+    /// Update a reviewed pull request's worktree and continue its review session.
+    ReReviewPullRequest {
+        session_id: SessionId,
+    },
+    /// Post a comment on the stream's open pull request.
+    CommentOnPullRequest {
+        stream_id: StreamId,
+        body: String,
+    },
+    /// Ask people to review the stream's pull request on GitHub.
+    RequestReview {
+        stream_id: StreamId,
+        number: u32,
+        reviewers: Vec<String>,
+    },
+    /// Replace the stream's pull request title and description on GitHub.
+    /// `from_title` and `from_body` are what GitHub had when editing began;
+    /// the edit is refused if GitHub has changed since, so nobody's edit is
+    /// silently overwritten.
+    EditPullRequest {
+        stream_id: StreamId,
+        number: u32,
+        title: String,
+        body: String,
+        from_title: String,
+        from_body: String,
+    },
+    /// Take the stream's draft pull request out of draft, so reviewers are asked.
+    MarkPullRequestReady {
+        stream_id: StreamId,
+    },
+    /// Close the stream's pull request without merging it.
+    ClosePullRequest {
+        stream_id: StreamId,
+    },
+    ReopenPullRequest {
+        stream_id: StreamId,
+    },
+    /// Push the stream's branch to its open pull request. Fast-forward only.
+    PushPullRequest {
+        stream_id: StreamId,
+    },
+    /// Bring the stream's open pull request up to date with its worktree:
+    /// commit every uncommitted file with this message, then push. With
+    /// nothing uncommitted, it only pushes.
+    UpdatePullRequest {
+        stream_id: StreamId,
+        title: String,
+        body: String,
+    },
+    /// Merge the stream's pull request on GitHub. Without a method, it uses
+    /// the repository's preferred one; a method given becomes the preference.
+    /// It's refused while the worktree has work the pull request doesn't,
+    /// unless `leave_local_work` says to merge without it. With `when_ready`,
+    /// a pull request still waiting on checks gets GitHub's auto-merge
+    /// instead, and one that's ready merges now.
+    MergePullRequest {
+        stream_id: StreamId,
+        #[serde(default)]
+        method: Option<crate::pulls::MergeMethod>,
+        #[serde(default)]
+        leave_local_work: bool,
+        #[serde(default)]
+        when_ready: bool,
+    },
+    /// Resolve every open review thread on the stream's pull request on
+    /// GitHub, without changing the code.
+    DismissReviewThreads {
+        stream_id: StreamId,
+    },
+    /// Post the agent's finished review of the pull request's head to GitHub
+    /// as a real review, with its open comments inline. Threads it posted
+    /// before and has since verified as fixed are resolved.
+    PostAgentReview {
+        stream_id: StreamId,
+    },
+    /// Resolve these review threads on the stream's pull request on GitHub,
+    /// and leave the others open.
+    ResolveReviewThreads {
+        stream_id: StreamId,
+        thread_ids: Vec<String>,
+    },
+    /// Start or continue a coding session on these review threads, and only
+    /// these: the ones a person kept.
+    AddressPullRequestComments {
+        stream_id: StreamId,
+        thread_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+    },
+    /// Remove a worktree no stream uses, from MergeTray's worktrees folder,
+    /// when it has no uncommitted changes (or discarding them when `force` is
+    /// set). Its branch stays.
+    RemoveWorktree {
+        repository_id: RepositoryId,
+        path: String,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Forget git's records of a repository's worktrees whose folders are gone.
+    PruneWorktrees {
+        repository_id: RepositoryId,
+    },
+    /// Clean up every finished, orphaned, or missing worktree that is safe to
+    /// remove. When `force` is set, also closes running terminals and discards
+    /// uncommitted changes on finished and orphaned worktrees.
+    CleanUpWorktrees {
+        #[serde(default)]
+        force: bool,
+    },
+    /// Add a trigger with its first source, in one step.
+    CreateTrigger {
+        definition: TriggerDefinition,
+        source: TriggerSourceInput,
+    },
+    /// Change a trigger's name, match rule, or bindings.
+    EditTrigger {
+        trigger_id: TriggerId,
+        definition: TriggerDefinition,
+    },
+    /// Remove a trigger no automation uses, with its sources. Its
+    /// deliveries stay recorded.
+    DeleteTrigger {
+        trigger_id: TriggerId,
+    },
+    /// Verify, deduplicate, and record a delivery to a trigger through one
+    /// of its sources: by the External actor for that source (proven by its
+    /// secret), or the Source actor when MergeTray polled it.
+    ReceiveExternalEvent {
+        trigger_id: TriggerId,
+        source_id: TriggerSourceId,
+        /// Header names in lowercase.
+        headers: BTreeMap<String, String>,
+        body: String,
+        /// A polled item's identity. Other sources name it themselves.
+        #[serde(default)]
+        external_id: Option<String>,
+    },
+    /// Add a source to a trigger (`source_id` is `None`), enabled, or
+    /// change one. A polled source starts from now unless
+    /// `include_existing`; an edit restarts it only when what it watches
+    /// changes.
+    SaveTriggerSource {
+        trigger_id: TriggerId,
+        source_id: Option<TriggerSourceId>,
+        source: TriggerSourceInput,
+    },
+    /// Resume a paused source; a polled one starts from now.
+    EnableTriggerSource {
+        source_id: TriggerSourceId,
+    },
+    PauseTriggerSource {
+        source_id: TriggerSourceId,
+    },
+    /// Remove a source. Its deliveries stay recorded.
+    DeleteTriggerSource {
+        source_id: TriggerSourceId,
+    },
+    /// A new draft workflow: a trigger and an end, for a person to draw between.
+    CreateWorkflow {
+        repository_id: Option<RepositoryId>,
+        time_zone: String,
+    },
+    /// A new draft that streams can use once it is turned on.
+    CreateAttachedWorkflow,
+    /// A draft copy of a workflow you attach to a stream.
+    CopyWorkflow {
+        workflow_id: WorkflowId,
+    },
+    /// Save a new revision of a workflow, named by the definition's id. A
+    /// draft or paused one may be incomplete; an enabled one must stay runnable.
+    /// The expected revision prevents an old editor from overwriting a newer save.
+    EditWorkflow {
+        expected_revision: u32,
+        definition: WorkflowDefinition,
+    },
+    /// Enable a workflow that could run, or resume a paused one.
+    EnableWorkflow {
+        workflow_id: WorkflowId,
+    },
+    PauseWorkflow {
+        workflow_id: WorkflowId,
+    },
+    /// Stop for good, keeping the definition.
+    ArchiveWorkflow {
+        workflow_id: WorkflowId,
+    },
+    /// Queue a valid enabled or draft workflow through the runner.
+    RunWorkflowNow {
+        workflow_id: WorkflowId,
+        request_id: String,
+    },
+    /// An addressing agent reports progress, with an explanation on completion.
+    UpdateReviewComment {
+        comment_id: crate::ids::ReviewCommentId,
+        status: crate::review_comments::CommentProgress,
+        reply: Option<String>,
+    },
+    /// A person starts a workflow while its readiness rule holds in this stream.
+    StartWorkflowInStream {
+        stream_id: StreamId,
+        workflow_id: WorkflowId,
+        #[serde(default = "crate::sessions::codex_provider")]
+        provider: SessionProvider,
+        /// Omitted or empty means all currently open local comments.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        comment_ids: Option<Vec<crate::ids::ReviewCommentId>>,
+    },
+    /// Retry the admitted graph and tasks in the same stream.
+    RetryWorkflowRun {
+        run_id: crate::ids::WorkflowRunId,
+        request_id: String,
+    },
+    /// Admit a workflow occurrence. Automation actor only.
+    AdmitWorkflowRun {
+        workflow_id: WorkflowId,
+    },
+    /// Dismiss a finished run's result after review.
+    ReviewWorkflowRun {
+        run_id: crate::ids::WorkflowRunId,
+    },
+    /// Answer this exact visit to a human review step.
+    AnswerWorkflowReview {
+        run_id: crate::ids::WorkflowRunId,
+        step_index: u32,
+        choice_id: String,
+    },
+    /// End bounded work after its overall duration. Automation actor only.
+    ExpireWorkflow {
+        workflow_id: WorkflowId,
+    },
+    /// Delete a note from future workflow memory.
+    DeleteWorkflowMemory {
+        run_id: crate::ids::WorkflowRunId,
+    },
+    /// An agent task leaves a note for later runs of this workflow.
+    SaveWorkflowMemory {
+        session_id: SessionId,
+        did: String,
+        takeaway: String,
+        learned: String,
+        next_step: Option<String>,
+    },
+    CancelWorkflowRun {
+        run_id: crate::ids::WorkflowRunId,
+    },
+    /// Stop a workflow past its two-hour deadline. Automation actor only.
+    ExpireWorkflowRun {
+        run_id: crate::ids::WorkflowRunId,
+    },
+    AdvanceWorkflowRun {
+        run_id: crate::ids::WorkflowRunId,
+    },
+    /// Turn on this exact version of an attached workflow. A person only.
+    ApproveWorkflow {
+        workflow_id: WorkflowId,
+        revision: u32,
+    },
+    /// Attach a workflow to a stream, or switch the stream to it. A person only.
+    AttachWorkflow {
+        stream_id: StreamId,
+        workflow_id: WorkflowId,
+    },
+    /// Choose the workflow new streams in a repository get. A person only.
+    SetRepositoryWorkflow {
+        repository_id: RepositoryId,
+        workflow_id: WorkflowId,
+        #[serde(default)]
+        kind: crate::workflows::RepositoryWorkflowKind,
+    },
+    /// Choose what happens next at this exact visit to a step. A person only.
+    ContinueStreamRun {
+        run_id: crate::ids::StreamRunId,
+        visit: u32,
+        choice: crate::workflows::attached::StreamRunChoice,
+    },
+    /// Stop the current step, and start nothing until a person continues.
+    StopStreamRun {
+        run_id: crate::ids::StreamRunId,
+    },
+    /// Follow the stream's tracked stage, or start its next step. Automation only.
+    AdvanceStreamRun {
+        run_id: crate::ids::StreamRunId,
+    },
+    /// Create a shared node, or change it everywhere it's used. A person only.
+    SaveSharedNode {
+        node_id: Option<crate::ids::SharedNodeId>,
+        expected_revision: Option<u32>,
+        settings: crate::workflows::SharedNodeSettings,
+    },
+}
+
+/// A source input as the action log records it: the secret redacted.
+fn redacted_source(source: &TriggerSourceInput) -> serde_json::Value {
+    serde_json::json!({
+        "definition": source.definition,
+        "secret": source.secret.as_ref().filter(|secret| !secret.trim().is_empty()).map(|_| "[redacted]"),
+        "includeExisting": source.include_existing,
+    })
+}
+
+impl Action {
+    /// The arguments as the action log records them. Secrets, answers, and
+    /// delivery contents stay out; a delivery's event keeps its body.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "List every action explicitly so new variants must choose how their arguments are logged."
+    )]
+    pub fn logged_arguments(&self) -> Result<String, serde_json::Error> {
+        Ok(match self {
+            Self::AnswerSessionQuestion { approval_id, .. } => serde_json::json!({
+                "type": "answer_session_question", "approvalId": approval_id, "answers": "[redacted]"
+            })
+            .to_string(),
+            Self::CreateTrigger { definition, source } => serde_json::json!({
+                "type": "create_trigger",
+                "definition": definition,
+                "source": redacted_source(source),
+            })
+            .to_string(),
+            Self::SaveTriggerSource {
+                trigger_id,
+                source_id,
+                source,
+            } => serde_json::json!({
+                "type": "save_trigger_source",
+                "triggerId": trigger_id,
+                "sourceId": source_id,
+                "source": redacted_source(source),
+            })
+            .to_string(),
+            Self::ReceiveExternalEvent {
+                trigger_id,
+                source_id,
+                headers,
+                body,
+                external_id,
+            } => serde_json::json!({
+                "type": "receive_external_event",
+                "triggerId": trigger_id,
+                "sourceId": source_id,
+                "headers": headers.keys().collect::<Vec<_>>(),
+                "bodyBytes": body.len(),
+                "externalId": external_id,
+            })
+            .to_string(),
+            Self::SaveTaskDefinition { .. }
+            | Self::DeleteTaskDefinition { .. }
+            | Self::SetTaskMapping { .. }
+            | Self::CheckForUpdates
+            | Self::UpdateAndRestart { .. }
+            | Self::SetSettings { .. }
+            | Self::SetAgentPreference { .. }
+            | Self::RegisterRepository { .. }
+            | Self::SetRepositoryCommands { .. }
+            | Self::SetRepositoryAgentConfigTrust { .. }
+            | Self::SetRepositoryExcludedFiles { .. }
+            | Self::CreateStream { .. }
+            | Self::EditStream { .. }
+            | Self::AddContextImage { .. }
+            | Self::NameStream { .. }
+            | Self::MoveStream { .. }
+            | Self::SetParent { .. }
+            | Self::SetStreamWorkflow { .. }
+            | Self::SetInvolvement { .. }
+            | Self::SetAttention { .. }
+            | Self::CommitChanges { .. }
+            | Self::AddReviewComment { .. }
+            | Self::AddReviewFinding { .. }
+            | Self::ReportReviewCoverage { .. }
+            | Self::ReplyToReviewComment { .. }
+            | Self::EditReviewComment { .. }
+            | Self::ClearReviewComments { .. }
+            | Self::DeleteReviewComment { .. }
+            | Self::SetReviewCommentStatus { .. }
+            | Self::StageFiles { .. }
+            | Self::UnstageFiles { .. }
+            | Self::EditContext { .. }
+            | Self::AgentEditContext { .. }
+            | Self::AcceptContextEdits { .. }
+            | Self::UndoContextEdits { .. }
+            | Self::RestoreContextVersion { .. }
+            | Self::AddContextComment { .. }
+            | Self::EditContextComment { .. }
+            | Self::CheckContextCommentTasks { .. }
+            | Self::DeleteContextComment { .. }
+            | Self::ReactToContextComment { .. }
+            | Self::ResolveContextThread { .. }
+            | Self::DiscardStream { .. }
+            | Self::SetNote { .. }
+            | Self::SetWorkType { .. }
+            | Self::LinkSource { .. }
+            | Self::UnlinkSource { .. }
+            | Self::RefreshSource { .. }
+            | Self::SetCommentState { .. }
+            | Self::EnsureEnvironment { .. }
+            | Self::PullLatest { .. }
+            | Self::UseLocalCheckout { .. }
+            | Self::RetireEnvironment { .. }
+            | Self::ReleaseEnvironment { .. }
+            | Self::RecreateEnvironment { .. }
+            | Self::OpenTerminal { .. }
+            | Self::RunRepositoryCommand { .. }
+            | Self::CloseTerminal { .. }
+            | Self::StopPreview { .. }
+            | Self::SetUpPreview { .. }
+            | Self::SavePreviewSetup { .. }
+            | Self::OpenSetupTerminal { .. }
+            | Self::CloseSetupTerminal { .. }
+            | Self::StartSession { .. }
+            | Self::SendFollowUp { .. }
+            | Self::RetrySession { .. }
+            | Self::SuggestSessionFollowUp { .. }
+            | Self::CancelRefillResume { .. }
+            | Self::ResumeAfterRefill { .. }
+            | Self::SteerSession { .. }
+            | Self::QueueSessionMessage { .. }
+            | Self::CancelQueuedMessage { .. }
+            | Self::SendQueuedMessage { .. }
+            | Self::InterruptSession { .. }
+            | Self::ResolveApproval { .. }
+            | Self::StartAgentTask { .. }
+            | Self::StartLocalReview { .. }
+            | Self::StartPlanning { .. }
+            | Self::StartStreamWork { .. }
+            | Self::StartIssueWork { .. }
+            | Self::RespondToIssueComment { .. }
+            | Self::SetSourcesRead { .. }
+            | Self::MarkSessionReviewed { .. }
+            | Self::EndSession { .. }
+            | Self::AttachPullRequest { .. }
+            | Self::LinkPullRequest { .. }
+            | Self::CreatePullRequest { .. }
+            | Self::TrackPullRequest { .. }
+            | Self::RefreshPullRequest { .. }
+            | Self::ReReviewPullRequest { .. }
+            | Self::CommentOnPullRequest { .. }
+            | Self::RequestReview { .. }
+            | Self::EditPullRequest { .. }
+            | Self::MarkPullRequestReady { .. }
+            | Self::ClosePullRequest { .. }
+            | Self::ReopenPullRequest { .. }
+            | Self::PushPullRequest { .. }
+            | Self::UpdatePullRequest { .. }
+            | Self::MergePullRequest { .. }
+            | Self::DismissReviewThreads { .. }
+            | Self::PostAgentReview { .. }
+            | Self::ResolveReviewThreads { .. }
+            | Self::AddressPullRequestComments { .. }
+            | Self::RemoveWorktree { .. }
+            | Self::PruneWorktrees { .. }
+            | Self::CleanUpWorktrees { .. }
+            | Self::EditTrigger { .. }
+            | Self::DeleteTrigger { .. }
+            | Self::EnableTriggerSource { .. }
+            | Self::PauseTriggerSource { .. }
+            | Self::DeleteTriggerSource { .. }
+            | Self::CreateWorkflow { .. }
+            | Self::CreateAttachedWorkflow
+            | Self::CopyWorkflow { .. }
+            | Self::EditWorkflow { .. }
+            | Self::EnableWorkflow { .. }
+            | Self::PauseWorkflow { .. }
+            | Self::ArchiveWorkflow { .. }
+            | Self::RunWorkflowNow { .. }
+            | Self::UpdateReviewComment { .. }
+            | Self::StartWorkflowInStream { .. }
+            | Self::RetryWorkflowRun { .. }
+            | Self::AdmitWorkflowRun { .. }
+            | Self::ReviewWorkflowRun { .. }
+            | Self::AnswerWorkflowReview { .. }
+            | Self::ExpireWorkflow { .. }
+            | Self::DeleteWorkflowMemory { .. }
+            | Self::SaveWorkflowMemory { .. }
+            | Self::CancelWorkflowRun { .. }
+            | Self::ExpireWorkflowRun { .. }
+            | Self::AdvanceWorkflowRun { .. }
+            | Self::ApproveWorkflow { .. }
+            | Self::AttachWorkflow { .. }
+            | Self::SetRepositoryWorkflow { .. }
+            | Self::ContinueStreamRun { .. }
+            | Self::StopStreamRun { .. }
+            | Self::AdvanceStreamRun { .. }
+            | Self::SaveSharedNode { .. } => serde_json::to_string(self)?,
+        })
+    }
+
+    pub fn kind(&self) -> &'static str {
+        self.into()
+    }
+}
+
+/// The result of a successful action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ActionOutcome {
+    ReviewHistoryChanged {
+        stream: Stream,
+    },
+    ReviewCommentsChanged {
+        stream: Stream,
+        comment_id: crate::ids::ReviewCommentId,
+    },
+    SourcesReadChanged {
+        stream: Stream,
+    },
+    UpdateStatusChanged {
+        status: crate::updates::UpdateStatus,
+    },
+    TaskDefinitionSaved {
+        definition: crate::tasks::TaskDefinition,
+    },
+    TaskMappingSaved {
+        mapping: crate::tasks::TaskMapping,
+    },
+    SettingsSaved {
+        settings: Settings,
+    },
+    RepositoryRegistered {
+        repository: Repository,
+    },
+    RepositoryCommandsSaved {
+        repository: Repository,
+    },
+    RepositoryAgentConfigTrustSaved {
+        repository: Repository,
+    },
+    RepositoryExcludedFilesSaved {
+        repository: Repository,
+    },
+    StreamCreated {
+        stream: Stream,
+    },
+    StreamEdited {
+        stream: Stream,
+    },
+    /// Where the copy is kept: an absolute path the context links to.
+    ContextImageAdded {
+        stream: Stream,
+        path: String,
+    },
+    StreamMoved {
+        stream: Stream,
+    },
+    /// Streams given a new parent, in the order asked.
+    ParentSet {
+        streams: Vec<Stream>,
+    },
+    StreamWorkflowSet {
+        stream: Stream,
+    },
+    InvolvementSet {
+        stream: Stream,
+        involvement: Option<crate::status::Involvement>,
+    },
+    AttentionSet {
+        stream: Stream,
+    },
+    NoteSet {
+        stream: Stream,
+    },
+    WorkTypeSet {
+        stream: Stream,
+    },
+    /// The context doc's text or its waiting proposals changed.
+    ContextChanged {
+        stream: Stream,
+        revision: u32,
+    },
+    AgentContextEdited {
+        stream: Stream,
+        proposal: Box<crate::context::ContextProposal>,
+        revision: u32,
+    },
+    /// A context comment, its thread or its reactions changed. `comment_id`
+    /// is the comment written or changed, or the thread resolved.
+    ContextCommentsChanged {
+        stream: Stream,
+        comment_id: crate::ids::ContextCommentId,
+    },
+    ChangesCommitted {
+        stream: Stream,
+        sha: String,
+    },
+    StagingChanged {
+        stream_id: StreamId,
+    },
+    StreamDiscarded {
+        stream_id: StreamId,
+    },
+    SourceLinked {
+        stream: Stream,
+        link: Box<StreamLink>,
+    },
+    SourceUnlinked {
+        stream: Stream,
+        link: Box<StreamLink>,
+    },
+    SourceRefreshed {
+        stream: Stream,
+        link: Box<StreamLink>,
+    },
+    CommentStateSet {
+        stream: Stream,
+        state: crate::domain::CommentState,
+    },
+    EnvironmentReady {
+        stream: Stream,
+        environment: Box<Environment>,
+        /// False when the environment already existed and nothing was done.
+        created: bool,
+    },
+    EnvironmentRetired {
+        stream: Stream,
+        environment: Box<Environment>,
+    },
+    EnvironmentPulled {
+        stream: Stream,
+    },
+    TerminalOpened {
+        stream: Stream,
+        terminal: Box<TerminalSession>,
+        environment_created: bool,
+    },
+    TerminalClosed {
+        stream: Stream,
+        terminal: Box<TerminalSession>,
+    },
+    PreviewStopped {
+        stream: Stream,
+    },
+    /// The setup terminal is running with `command` typed in.
+    SetupTerminalOpened {
+        terminal_id: TerminalId,
+        agent: SessionProvider,
+        command: String,
+    },
+    SetupTerminalClosed {
+        terminal_id: TerminalId,
+    },
+    SessionStarted {
+        stream: Stream,
+        session: Box<Session>,
+        environment_created: bool,
+    },
+    SessionUpdated {
+        stream: Stream,
+        session: Box<Session>,
+    },
+    SessionSuggestion {
+        session_id: SessionId,
+        turn_id: String,
+        text: Option<String>,
+    },
+    PullRequestRecorded {
+        stream: Stream,
+        pull_request: Box<PullRequest>,
+        /// What changed since the previous snapshot; empty when newly attached.
+        changes: Vec<PullRequestChange>,
+    },
+    WorktreeRemoved {
+        repository: Repository,
+        path: String,
+    },
+    WorktreesPruned {
+        repository: Repository,
+        /// How many records git forgot.
+        pruned: u32,
+    },
+    WorktreesCleanedUp {
+        cleaned: u32,
+    },
+    TriggerSaved {
+        trigger: Box<Trigger>,
+    },
+    TriggerDeleted {
+        trigger: Box<Trigger>,
+    },
+    TriggerSourceSaved {
+        source: Box<TriggerSource>,
+    },
+    TriggerSourceDeleted {
+        source: Box<TriggerSource>,
+    },
+    WorkflowRunUpdated {
+        run: Box<crate::workflows::WorkflowRun>,
+    },
+    RepositoryWorkflowSet {
+        repository: Repository,
+    },
+    StreamRunUpdated {
+        run: Box<crate::workflows::attached::StreamRun>,
+    },
+    SharedNodeSaved {
+        node: Box<crate::workflows::SharedNode>,
+        updated_workflows: Vec<Workflow>,
+    },
+    TaskDefinitionDeleted {
+        definition_id: crate::ids::TaskDefinitionId,
+    },
+    WorkflowSaved {
+        workflow: Box<Workflow>,
+    },
+    /// What a delivery did. `event_id` is the recorded event, or for a
+    /// duplicate, the earlier one.
+    ExternalEventReceived {
+        trigger_id: TriggerId,
+        status: DeliveryStatus,
+        external_id: Option<String>,
+        event_id: Option<EventId>,
+        detail: Option<String>,
+    },
+}
+
+impl ActionOutcome {
+    fn scope(&self) -> (Option<&Stream>, Option<RepositoryId>) {
+        match self {
+            Self::ReviewHistoryChanged { stream }
+            | Self::ReviewCommentsChanged { stream, .. }
+            | Self::SourcesReadChanged { stream }
+            | Self::StreamCreated { stream }
+            | Self::StreamEdited { stream }
+            | Self::ContextImageAdded { stream, .. }
+            | Self::StreamMoved { stream }
+            | Self::StreamWorkflowSet { stream }
+            | Self::InvolvementSet { stream, .. }
+            | Self::AttentionSet { stream }
+            | Self::ChangesCommitted { stream, .. }
+            | Self::NoteSet { stream }
+            | Self::WorkTypeSet { stream }
+            | Self::ContextChanged { stream, .. }
+            | Self::AgentContextEdited { stream, .. }
+            | Self::ContextCommentsChanged { stream, .. }
+            | Self::SourceLinked { stream, .. }
+            | Self::SourceUnlinked { stream, .. }
+            | Self::SourceRefreshed { stream, .. }
+            | Self::CommentStateSet { stream, .. }
+            | Self::EnvironmentReady { stream, .. }
+            | Self::EnvironmentRetired { stream, .. }
+            | Self::EnvironmentPulled { stream }
+            | Self::TerminalOpened { stream, .. }
+            | Self::TerminalClosed { stream, .. }
+            | Self::PreviewStopped { stream }
+            | Self::SessionStarted { stream, .. }
+            | Self::SessionUpdated { stream, .. }
+            | Self::PullRequestRecorded { stream, .. } => (Some(stream), None),
+            Self::ParentSet { streams } => (streams.first(), None),
+            Self::RepositoryRegistered { repository }
+            | Self::RepositoryCommandsSaved { repository }
+            | Self::RepositoryAgentConfigTrustSaved { repository }
+            | Self::RepositoryExcludedFilesSaved { repository }
+            | Self::RepositoryWorkflowSet { repository }
+            | Self::WorktreeRemoved { repository, .. }
+            | Self::WorktreesPruned { repository, .. } => (None, Some(repository.id)),
+            Self::SessionSuggestion { .. }
+            | Self::UpdateStatusChanged { .. }
+            | Self::SetupTerminalOpened { .. }
+            | Self::SetupTerminalClosed { .. }
+            | Self::SettingsSaved { .. }
+            | Self::TaskDefinitionSaved { .. }
+            | Self::TaskMappingSaved { .. }
+            | Self::StagingChanged { .. }
+            | Self::StreamDiscarded { .. }
+            | Self::WorktreesCleanedUp { .. }
+            | Self::TriggerSaved { .. }
+            | Self::TriggerDeleted { .. }
+            | Self::TriggerSourceSaved { .. }
+            | Self::TriggerSourceDeleted { .. }
+            | Self::WorkflowRunUpdated { .. }
+            | Self::StreamRunUpdated { .. }
+            | Self::SharedNodeSaved { .. }
+            | Self::TaskDefinitionDeleted { .. }
+            | Self::WorkflowSaved { .. }
+            | Self::ExternalEventReceived { .. } => (None, None),
+        }
+    }
+
+    pub fn stream(&self) -> Option<&Stream> {
+        self.scope().0
+    }
+
+    pub fn repository_id(&self) -> Option<RepositoryId> {
+        let (stream, repository_id) = self.scope();
+        repository_id.or_else(|| stream.and_then(|stream| stream.repository_id))
+    }
+}
+
+/// One entry in the action log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ActionRecord {
+    pub id: ActionId,
+    /// Historical label, including records predating identity-bearing actors.
+    pub actor: ActorKind,
+    pub actor_session_id: Option<SessionId>,
+    /// The trigger an External or Source actor delivered to.
+    #[serde(default)]
+    pub actor_trigger_id: Option<TriggerId>,
+    /// The source it delivered through.
+    #[serde(default)]
+    pub actor_source_id: Option<TriggerSourceId>,
+    pub kind: String,
+    pub arguments: serde_json::Value,
+    pub status: ActionStatus,
+    pub outcome: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub stream_id: Option<StreamId>,
+    pub repository_id: Option<RepositoryId>,
+    pub started_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
+}

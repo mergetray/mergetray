@@ -1,0 +1,89 @@
+//! Which streams newly need you, for system notifications.
+
+use mergetray_core::notifications::{NeedsYou, NeedsYouWatch, needs_you_count};
+use mergetray_core::sessions::SessionState;
+
+use super::*;
+
+fn look(h: &Harness, watch: &mut NeedsYouWatch) -> Vec<NeedsYou> {
+    watch.observe(&h.core.list_streams().unwrap())
+}
+
+fn request_review(h: &Harness, stream: StreamId) -> u32 {
+    let environment = h.environment(stream);
+    let _sha = commit(Path::new(&environment.path), "work");
+    let number = h.open_pr(stream, "Please review").unwrap().snapshot.number;
+    h.github.update_pull_request(number, |pr| {
+        pr.viewer_is_author = false;
+        pr.review_requested_from_viewer = true;
+    });
+    let _report = h.core.sync_pull_requests();
+    number
+}
+
+#[test]
+fn a_closed_pr_update_notifies_until_read() {
+    let h = harness();
+    let fixture = h.register_clone("closed-pr");
+    let stream = h.create("PR", Some(fixture.repository), None);
+    let pr = h.open_pr(stream, "PR").unwrap();
+    let mut watch = NeedsYouWatch::default();
+    assert!(look(&h, &mut watch).is_empty());
+    h.github
+        .update_pull_request(pr.snapshot.number, |pr| pr.state = PullRequestState::Closed);
+    let _report = h.core.sync_pull_requests();
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 1);
+    assert_eq!(
+        look(&h, &mut watch)
+            .iter()
+            .map(|a| a.stream_id)
+            .collect::<Vec<_>>(),
+        vec![stream]
+    );
+    let _read = h
+        .dispatch(Action::SetSourcesRead {
+            stream_id: stream,
+            sources: h.detail(stream).summary.unread_sources,
+            read: true,
+        })
+        .unwrap();
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 0);
+    assert!(look(&h, &mut watch).is_empty());
+}
+
+#[test]
+fn dock_count_excludes_working_and_idle_merged_streams() {
+    use mergetray_core::status::InboxGroup;
+
+    let h = harness();
+    let fixture = h.register_clone("dock");
+    let stream = h.create("PR", Some(fixture.repository), None);
+    let _number = request_review(&h, stream);
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 1);
+
+    let (session, _) = h.start_session(stream, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    assert_eq!(
+        h.detail(stream).summary.status.group,
+        Some(InboxGroup::Working)
+    );
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 0);
+
+    let stream = h.create("Merged PR", Some(fixture.repository), None);
+    let number = request_review(&h, stream);
+    h.github
+        .update_pull_request(number, |pr| pr.state = PullRequestState::Merged);
+    let _report = h.core.sync_pull_requests();
+    let _read = h
+        .dispatch(Action::SetSourcesRead {
+            stream_id: stream,
+            sources: h.detail(stream).summary.unread_sources,
+            read: true,
+        })
+        .unwrap();
+    assert_eq!(
+        h.detail(stream).summary.status.group,
+        Some(InboxGroup::Idle)
+    );
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 0);
+}

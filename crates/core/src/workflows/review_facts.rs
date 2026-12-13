@@ -1,0 +1,301 @@
+//! What an attached workflow knows about the review of a stream's code, and
+//! when a loop stops.
+//!
+//! A review is clean when it finished, covers the code as it is now, and came
+//! from a session that didn't change code, with nothing left open but nits.
+//! These rules are the core's, so editing a workflow can't loosen them.
+
+use std::path::Path;
+
+use rusqlite::{Connection, params};
+
+use super::attached::{StreamRun, StreamStep};
+use super::{NodeBody, WorkflowEdge, WorkflowFact};
+use crate::code_reviews::{self, ReviewKind};
+use crate::error::CoreError;
+use crate::ids::{ReviewCommentId, SessionId, StreamId};
+use crate::pulls::{ChecksState, PullRequestSnapshot, PullRequestState};
+use crate::readiness::{LocalReviewState, RuleId, pull_request_rule_holds};
+use crate::review_comments::{self, CommentAuthor, CommentSeverity, CommentStatus};
+use crate::service::Core;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReviewFacts {
+    /// What still needs addressing: everything open but nits.
+    pub open: Vec<ReviewCommentId>,
+    /// An agent decided against fixing a blocking finding, and no person has
+    /// agreed.
+    pub refused: bool,
+    /// A finished review by a session that changed no code covers the code
+    /// as it is now.
+    covered: bool,
+    /// The pull request, if there is one.
+    pull: Option<PullRequestSnapshot>,
+    /// The branch has no commits past its base and no uncommitted changes,
+    /// so there's nothing to open a pull request for.
+    pub no_changes: bool,
+}
+
+impl WorkflowFact {
+    /// The button's rule, for a fact about the pull request.
+    const fn rule(self) -> Option<RuleId> {
+        match self {
+            Self::ReviewClean | Self::FindingsOpen => None,
+            Self::CommentsOpen => Some(RuleId::PrReviewCommentsOpen),
+            Self::ChangesRequested => Some(RuleId::PrChangesRequested),
+            Self::ChecksFailing => Some(RuleId::PrChecksFailing),
+            Self::Conflicts => Some(RuleId::PrConflicts),
+        }
+    }
+
+    /// When several hold, the lowest is followed, as it is for the buttons.
+    /// A clean review never hides a problem.
+    fn priority(self) -> u8 {
+        match self {
+            Self::ReviewClean => u8::MAX,
+            Self::FindingsOpen => RuleId::LocalCommentsOpen.priority(),
+            Self::CommentsOpen | Self::ChangesRequested | Self::ChecksFailing | Self::Conflicts => {
+                self.rule().map_or(u8::MAX, RuleId::priority)
+            }
+        }
+    }
+}
+
+impl ReviewFacts {
+    pub(super) fn holds(&self, fact: WorkflowFact) -> bool {
+        match fact {
+            WorkflowFact::ReviewClean => self.covered && self.open.is_empty() && !self.refused,
+            WorkflowFact::FindingsOpen => !self.open.is_empty(),
+            WorkflowFact::CommentsOpen
+            | WorkflowFact::ChangesRequested
+            | WorkflowFact::ChecksFailing
+            | WorkflowFact::Conflicts => self.pull.as_ref().is_some_and(|pull| {
+                fact.rule()
+                    .is_some_and(|rule| pull_request_rule_holds(pull, rule))
+            }),
+        }
+    }
+}
+
+fn changed_code(conn: &Connection, session_id: SessionId) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_items WHERE session_id = ?1
+            AND json_extract(item_json, '$.type') = 'file_change')",
+        params![session_id],
+        |row| row.get(0),
+    )?)
+}
+
+impl Core {
+    /// Reads the snapshot a check can use and why it still needs to wait, if it does.
+    pub(super) fn check_pull(
+        &self,
+        stream_id: StreamId,
+        body: &NodeBody,
+    ) -> Result<(Option<PullRequestSnapshot>, Option<&'static str>), CoreError> {
+        self.check_pull_with_head(stream_id, body, None, None, true)
+    }
+
+    pub(super) fn check_pull_with_head(
+        &self,
+        stream_id: StreamId,
+        body: &NodeBody,
+        checkout: Option<&crate::domain::Environment>,
+        head: Option<&str>,
+        allow_git: bool,
+    ) -> Result<(Option<PullRequestSnapshot>, Option<&'static str>), CoreError> {
+        let NodeBody::Check { checks } = body else {
+            return Ok((None, None));
+        };
+        if !checks.iter().any(|check| check.fact.rule().is_some()) {
+            return Ok((None, None));
+        }
+        let pull =
+            crate::pulls::store::for_stream(&*self.lock()?, stream_id)?.map(|pull| pull.snapshot);
+        let Some(open) = pull
+            .as_ref()
+            .filter(|pull| pull.state == PullRequestState::Open)
+        else {
+            return Ok((pull, None));
+        };
+        let owned;
+        let environment = if let Some(environment) = checkout {
+            Some(environment)
+        } else if allow_git {
+            owned = self.code_checkout(stream_id)?;
+            owned.as_ref()
+        } else {
+            None
+        };
+        if let Some(environment) = environment
+            && environment.branch == open.head_branch
+        {
+            let resolved_owned;
+            let resolved = if let Some(sha) = head {
+                Some(sha)
+            } else if allow_git {
+                resolved_owned = self
+                    .git()?
+                    .resolve_commit(Path::new(&environment.path), "HEAD")?;
+                resolved_owned.as_deref()
+            } else {
+                None
+            };
+            if let Some(resolved) = resolved
+                && resolved != open.head_sha.as_str()
+            {
+                return Ok((
+                    pull,
+                    Some("Waiting for GitHub to report on the current commit."),
+                ));
+            }
+            if allow_git && resolved.is_none() {
+                return Ok((
+                    pull,
+                    Some("Waiting for GitHub to report on the current commit."),
+                ));
+            }
+        }
+        let pending = open.checks.state == ChecksState::Pending
+            && checks
+                .iter()
+                .any(|check| check.fact == WorkflowFact::ChecksFailing);
+        Ok((
+            pull,
+            pending.then_some("Waiting for the pull request's checks to finish."),
+        ))
+    }
+
+    pub(super) fn review_facts(
+        &self,
+        stream_id: StreamId,
+        pull: Option<PullRequestSnapshot>,
+    ) -> Result<ReviewFacts, CoreError> {
+        let (code, _active) = self.local_change_facts_raw(stream_id)?;
+        let current = code.is_some_and(|code| code.review == LocalReviewState::Current);
+        let no_changes = code.is_some_and(|code| !code.has_commits && !code.dirty);
+        let conn = self.lock()?;
+        let reviewer = code_reviews::list(&conn, stream_id)?
+            .into_iter()
+            .rev()
+            .find(|review| {
+                review.kind == ReviewKind::Review && review.comments_cleared_at.is_none()
+            })
+            .map(|review| review.session_id);
+        let independent = match reviewer {
+            Some(session_id) => !changed_code(&conn, session_id)?,
+            None => false,
+        };
+        let comments = review_comments::stream_comments(&conn, stream_id)?;
+        Ok(ReviewFacts {
+            refused: comments.iter().any(|comment| {
+                comment.severity == Some(CommentSeverity::Blocking)
+                    && comment.status == CommentStatus::WontFix
+                    && comment.resolved_by != Some(CommentAuthor::Person)
+            }),
+            open: comments
+                .into_iter()
+                .filter(|comment| {
+                    comment.status == CommentStatus::Open
+                        && comment.severity != Some(CommentSeverity::Nit)
+                })
+                .map(|comment| comment.id)
+                .collect(),
+            covered: current && independent,
+            pull,
+            no_changes,
+        })
+    }
+}
+
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// The last step a person started, skipped, or chose, and every step since.
+/// Doing that gives a loop a fresh count. The round it starts is the first.
+fn since_person(steps: &[StreamStep]) -> &[StreamStep] {
+    let start = steps
+        .iter()
+        .rposition(|step| !step.automatic)
+        .unwrap_or_default();
+    steps.get(start..).unwrap_or_default()
+}
+
+/// Why following `edge` again would go past its loop's limit, if it would.
+/// `earlier` is every step before the check that's choosing it, which found
+/// `open`.
+pub(super) fn loop_stop(
+    run: &StreamRun,
+    earlier: &[StreamStep],
+    edge: &WorkflowEdge,
+    open: &[ReviewCommentId],
+) -> Option<String> {
+    let limit = run
+        .definition
+        .attached
+        .as_ref()
+        .and_then(|attached| attached.loops.get(&edge.id))?;
+    let checks: Vec<&StreamStep> = since_person(earlier)
+        .iter()
+        .filter(|step| step.node_id == edge.from && step.port.is_some())
+        .collect();
+    let about_pull = run.definition.nodes.iter().any(|node| {
+        node.id == edge.from
+            && matches!(&node.body, NodeBody::Check { checks } if checks.iter().any(
+                |check| check.id == edge.port && check.fact.rule().is_some()))
+    });
+    let remaining = if about_pull {
+        "The pull request still needs work.".to_owned()
+    } else if open.is_empty() {
+        "The review still isn't clean.".to_owned()
+    } else {
+        format!(
+            "{} {}.",
+            counted(open.len(), "finding", "findings"),
+            if open.len() == 1 { "remains" } else { "remain" }
+        )
+    };
+    if limit.stop_without_progress
+        && !about_pull
+        && let Some((last, before)) = checks.split_last()
+    {
+        if !last.findings.is_empty() && last.findings.iter().all(|id| open.contains(id)) {
+            return Some(format!(
+                "Stopped: the last round made no progress. {remaining}"
+            ));
+        }
+        let came_back = open.iter().any(|id| {
+            !last.findings.contains(id) && before.iter().any(|check| check.findings.contains(id))
+        });
+        if came_back {
+            return Some(format!("Stopped: a fixed finding came back. {remaining}"));
+        }
+    }
+    let rounds = checks
+        .iter()
+        .filter(|step| step.port.as_deref() == Some(&edge.port))
+        .count();
+    let most = usize::try_from(limit.max_rounds).unwrap_or(usize::MAX);
+    (rounds >= most).then(|| {
+        format!(
+            "Stopped after {}. {remaining}",
+            counted(rounds, "round", "rounds")
+        )
+    })
+}
+
+/// The connection a check follows: the most urgent fact that holds, and the
+/// first listed of any that tie.
+pub(super) fn chosen_port<'a>(body: &'a NodeBody, facts: &ReviewFacts) -> Option<&'a str> {
+    let NodeBody::Check { checks } = body else {
+        return None;
+    };
+    Some(
+        checks
+            .iter()
+            .filter(|check| facts.holds(check.fact))
+            .min_by_key(|check| check.fact.priority())
+            .map_or("otherwise", |check| check.id.as_str()),
+    )
+}

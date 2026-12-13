@@ -1,0 +1,2191 @@
+//! Pull request actions and the background sync that feeds them.
+
+use std::collections::HashMap;
+
+use rusqlite::params;
+
+use super::{
+    ListedPullRequest, MergeMethod, MergeMethods, PullRequest, PullRequestSnapshot,
+    PullRequestState, PullRequestText, Viewer, diff, parse, schedule, store,
+};
+use crate::actions::{Action, ActionOutcome, Actor, AttentionChange};
+use crate::db;
+use crate::domain::{Attention, ParentRelation, RepoRef, Repository, Stream, StreamOrigin};
+use crate::error::CoreError;
+use crate::events::EventPayload;
+use crate::ids::{ActionId, PullRequestId, RepositoryId, StreamId};
+use crate::readiness;
+use crate::service::{Core, CoreObservation, MAX_TITLE_CHARS, validate_title};
+use crate::time::Timestamp;
+use crate::tools::github::OPEN_PULL_REQUEST_LIMIT;
+
+/// What a sync pass will check.
+struct SyncPlan {
+    /// Repositories whose open pull requests to list.
+    repositories: Vec<Repository>,
+    pull_requests: Vec<PullRequest>,
+    branches: Vec<(StreamId, RepoRef, String)>,
+}
+
+impl SyncPlan {
+    /// Adds a pull request to fetch in full this pass, once.
+    fn fetch(&mut self, pull_request: &PullRequest) {
+        if !self
+            .pull_requests
+            .iter()
+            .any(|planned| planned.id == pull_request.id)
+        {
+            self.pull_requests.push(pull_request.clone());
+        }
+    }
+}
+
+/// Polling bookkeeping kept in memory for this app run.
+#[derive(Debug, Default)]
+pub(crate) struct SyncSchedule {
+    pub mentioned: HashMap<String, Vec<u32>>,
+    pub mention_checked: HashMap<String, Timestamp>,
+    pub last_mention_search: Option<Timestamp>,
+    pub focused: Option<StreamId>,
+    /// A stream just brought into view: check it on the next pass.
+    pub focus_pending: Option<StreamId>,
+    pub pull_request_checked: HashMap<PullRequestId, Timestamp>,
+    pub discovery_checked: HashMap<StreamId, Timestamp>,
+    pub repository_listed: HashMap<RepositoryId, Timestamp>,
+    /// When each linked issue was last checked, changed or not.
+    pub issue_checked: HashMap<crate::ids::LinkId, Timestamp>,
+    /// Last issue probe verified against a full fetch, so an issue whose
+    /// comment `updatedAt` permanently sits 1s after `issue.updatedAt` still
+    /// skips steady-state full fetches after its first verification.
+    pub issue_probes: HashMap<crate::ids::LinkId, crate::tools::github::IssueProbe>,
+}
+
+/// When each pull request last changed, from recorded events.
+fn last_pull_request_changes(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<PullRequestId, Timestamp>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT json_extract(payload_json, '$.pullRequestId'), MAX(occurred_at) FROM events
+         WHERE kind IN ('pull_request_attached', 'pull_request_changed') GROUP BY 1",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, PullRequestId>(0)?, row.get::<_, Timestamp>(1)?))
+    })?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+}
+
+/// When each stream's sessions last did something (an agent may open a PR).
+fn last_session_activity(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<StreamId, Timestamp>, CoreError> {
+    let mut statement =
+        conn.prepare("SELECT stream_id, MAX(updated_at) FROM sessions GROUP BY stream_id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, StreamId>(0)?, row.get::<_, Timestamp>(1)?))
+    })?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+}
+
+/// When each discoverable stream's sessions last finished a turn, since
+/// `since`. Only streams branch discovery would check, and only recent turns,
+/// so ordinary sync passes don't aggregate all session history.
+fn last_turn_completions(
+    conn: &rusqlite::Connection,
+    since: Timestamp,
+) -> Result<HashMap<StreamId, Timestamp>, CoreError> {
+    // CROSS JOIN walks discoverable streams, their sessions, then each
+    // session's turns by index, rather than every turn ever recorded.
+    let mut statement = conn.prepare(
+        "SELECT st.id, MAX(t.completed_at)
+         FROM streams st
+         CROSS JOIN sessions s
+         CROSS JOIN session_turns t
+         WHERE s.stream_id = st.id AND t.session_id = s.id
+           AND st.attention != 'done'
+           AND EXISTS (
+               SELECT 1 FROM environments e
+               JOIN repositories p ON p.id = e.repository_id
+               WHERE e.stream_id = st.id AND p.github_owner IS NOT NULL
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM pull_requests pr WHERE pr.stream_id = st.id AND pr.state != 'closed'
+           )
+           AND s.updated_at >= ?1
+           AND t.completed_at >= ?1
+         GROUP BY st.id",
+    )?;
+    let rows = statement.query_map([since], |row| {
+        Ok((row.get::<_, StreamId>(0)?, row.get::<_, Timestamp>(1)?))
+    })?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+}
+
+/// What a sync pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    pub checked: u32,
+    pub updated: u32,
+    pub discovered: u32,
+    /// Streams marked done, or woken, because of what their pull request did.
+    pub attention_changed: u32,
+    pub errors: Vec<String>,
+}
+
+impl Core {
+    fn record_initial_mention(
+        &self,
+        tx: &rusqlite::Connection,
+        id: ActionId,
+        stream: &Stream,
+        pull_request: &PullRequest,
+    ) -> Result<(), CoreError> {
+        if pull_request.snapshot.viewer_mentioned {
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream.id),
+                    stream.repository_id,
+                    EventPayload::PullRequestChanged {
+                        pull_request_id: pull_request.id,
+                        number: pull_request.snapshot.number,
+                        changes: vec![super::PullRequestChange::ViewerMentioned],
+                    },
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The signed-in GitHub user, fetched once and remembered. `None` if it
+    /// can't be determined right now (then "yours" and "requested from you"
+    /// facts are simply false).
+    fn viewer(&self) -> Option<Viewer> {
+        let mut cached = self.viewer.lock().ok()?;
+        if cached.is_none() {
+            match self.deps.github.viewer_login() {
+                Ok(login) => {
+                    *cached = Some(Viewer { login });
+                }
+                Err(error) => tracing::warn!(%error, "couldn't determine the GitHub user"),
+            }
+        }
+        cached.clone()
+    }
+
+    pub(super) fn fetch_snapshot(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+    ) -> Result<PullRequestSnapshot, CoreError> {
+        let viewer = self.viewer();
+        if self.is_stopping() {
+            return Err(CoreError::invalid("The engine is stopping."));
+        }
+        let mut snapshot = self
+            .deps
+            .github
+            .fetch_pull_request(repo, number, viewer.as_ref())?;
+        let repository = {
+            let conn = self.lock()?;
+            db::find_repository_by_repo(&conn, repo)?.ok_or_else(|| {
+                CoreError::invalid(format!("Repository {repo} is not registered."))
+            })?
+        };
+        let mentioned = self.sync_schedule.lock().is_ok_and(|schedule| {
+            schedule
+                .mentioned
+                .get(&repo.key())
+                .is_some_and(|numbers| numbers.contains(&number))
+        });
+        let previously_mentioned = store::by_number(&*self.lock()?, repo, number)?
+            .is_some_and(|pull| pull.snapshot.viewer_mentioned);
+        snapshot.viewer_mentioned |= mentioned || previously_mentioned;
+        if !repository.excluded_files.is_empty() {
+            snapshot.apply_file_exclusions(&repository.excluded_files)?;
+        }
+        Ok(snapshot)
+    }
+
+    /// Records a newly attached pull request with its first snapshot, in place
+    /// of the stream's pull request if that one was closed without merging.
+    fn record_attached(
+        &self,
+        id: ActionId,
+        stream: &Stream,
+        repo: &RepoRef,
+        snapshot: PullRequestSnapshot,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.record_attached_then(id, stream, repo, snapshot, |_tx| Ok(()))
+    }
+
+    fn record_attached_then(
+        &self,
+        id: ActionId,
+        stream: &Stream,
+        repo: &RepoRef,
+        snapshot: PullRequestSnapshot,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), CoreError>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let now = self.now();
+        let pull_request = PullRequest {
+            id: PullRequestId::generate(),
+            stream_id: stream.id,
+            repo: repo.clone(),
+            snapshot,
+            fetched_at: now,
+            created_at: now,
+        };
+        self.commit(id, |tx| {
+            if let Some(existing) = store::by_number(tx, repo, pull_request.snapshot.number)? {
+                return Err(already_attached(&existing));
+            }
+            if let Some(own) = store::for_stream(tx, stream.id)? {
+                if !replaces(&own, &pull_request.snapshot) {
+                    return Err(has_pull_request(stream, &own));
+                }
+                store::delete(tx, own.id)?;
+            }
+            also(tx)?;
+            store::insert(tx, &pull_request)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream.id),
+                    stream.repository_id,
+                    EventPayload::PullRequestAttached {
+                        pull_request_id: pull_request.id,
+                        number: pull_request.snapshot.number,
+                        url: pull_request.snapshot.url.clone(),
+                    },
+                ),
+            )?;
+            self.record_initial_mention(tx, id, stream, &pull_request)?;
+            crate::workflows::attached::attach_for_pull_request(
+                tx,
+                Some(id),
+                stream,
+                &pull_request.snapshot,
+                now,
+            )?;
+            Ok(ActionOutcome::PullRequestRecorded {
+                stream: db::require_stream(tx, stream.id)?,
+                pull_request: Box::new(pull_request),
+                changes: Vec::new(),
+            })
+        })
+    }
+
+    pub(crate) fn link_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        number: u32,
+    ) -> Result<ActionOutcome, CoreError> {
+        let (stream, repository) = self.stream_and_repository(
+            stream_id,
+            "This stream has no repository, so it has no pull requests.",
+        )?;
+        let repo = repository.github_repo()?;
+        let existing = store::by_number(&*self.lock()?, repo, number)?;
+        let Some(mut pull) = existing else {
+            let snapshot = self.fetch_snapshot(repo, number)?;
+            return self.record_attached(id, &stream, repo, snapshot);
+        };
+        self.commit(id, |tx| {
+            let current = store::by_number(tx, repo, number)?
+                .ok_or_else(|| CoreError::invalid("Pull request is no longer tracked."))?;
+            if current.id != pull.id || current.stream_id != pull.stream_id {
+                return Err(CoreError::invalid(
+                    "Pull request changed while linking. Try again.",
+                ));
+            }
+            if pull.stream_id != stream_id {
+                if let Some(own) = store::for_stream(tx, stream_id)? {
+                    if !replaces(&own, &pull.snapshot) {
+                        return Err(has_pull_request(&stream, &own));
+                    }
+                    store::delete(tx, own.id)?;
+                }
+                store::move_to_stream(tx, pull.id, stream_id)?;
+                pull.stream_id = stream_id;
+                db::insert_event(
+                    tx,
+                    &self.event(
+                        id,
+                        Some(stream_id),
+                        stream.repository_id,
+                        EventPayload::PullRequestAttached {
+                            pull_request_id: pull.id,
+                            number,
+                            url: pull.snapshot.url.clone(),
+                        },
+                    ),
+                )?;
+                crate::workflows::attached::attach_for_pull_request(
+                    tx,
+                    Some(id),
+                    &stream,
+                    &pull.snapshot,
+                    self.now(),
+                )?;
+            }
+            Ok(ActionOutcome::PullRequestRecorded {
+                stream: db::require_stream(tx, stream_id)?,
+                pull_request: Box::new(pull),
+                changes: Vec::new(),
+            })
+        })
+    }
+
+    /// Pushes the stream's branch, opens a pull request from it into the
+    /// worktree's base branch, and attaches it.
+    pub(crate) fn create_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        title: &str,
+        body: &str,
+        draft: bool,
+        commit_remaining: bool,
+    ) -> Result<ActionOutcome, CoreError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(CoreError::invalid("Give the pull request a title."));
+        }
+        let (_stream, repository) = self.stream_and_repository(
+            stream_id,
+            "This stream has no repository to open a pull request in.",
+        )?;
+        let repo = repository.github_repo()?;
+        let _preparing = self.begin_preparing(stream_id)?;
+        let existing = {
+            let conn = self.lock()?;
+            store::for_stream(&conn, stream_id)?
+        };
+        if let Some(existing) =
+            existing.filter(|pull| pull.snapshot.state != PullRequestState::Closed)
+        {
+            return Err(CoreError::invalid(format!(
+                "This stream already has pull request #{}.",
+                existing.snapshot.number
+            )));
+        }
+        let environment = self.code_checkout(stream_id)?.ok_or_else(|| {
+            CoreError::invalid("This stream has no worktree branch to open a pull request from.")
+        })?;
+        let _claim = self.claim_environment(&environment, None)?;
+        let path = std::path::Path::new(&environment.path);
+        let git = self.git()?;
+        if git.current_branch(path)?.as_deref() != Some(environment.branch.as_str()) {
+            return Err(CoreError::invalid(
+                "The worktree is on a different branch. Restore the stream's branch first.",
+            ));
+        }
+        let has_commits = self.local_commit_exists(&environment)?;
+        for found in self
+            .deps
+            .github
+            .find_pull_requests_with_state(repo, &environment.branch)?
+        {
+            if found.state != PullRequestState::Closed {
+                return Err(CoreError::invalid(format!(
+                    "This branch already has pull request #{}. Link it to the stream.",
+                    found.number
+                )));
+            }
+        }
+        let committed = if commit_remaining {
+            self.commit_remaining(&environment, title, "")?
+        } else {
+            None
+        };
+        if !has_commits && !self.local_commit_exists(&environment)? {
+            return Err(CoreError::invalid(
+                "Commit something first: a pull request needs a commit.",
+            ));
+        }
+        git.push(path, &environment.branch, true)?;
+        let base = environment
+            .base_ref
+            .strip_prefix("origin/")
+            .unwrap_or(&environment.base_ref);
+        let number = self.deps.github.create_pull_request(
+            repo,
+            &crate::tools::github::NewPullRequest {
+                head: &environment.branch,
+                base,
+                title,
+                body: body.trim(),
+                draft,
+            },
+        )?;
+        self.attach_pull_request_then(id, stream_id, Some(number), None, |tx| {
+            if let Some(committed) = &committed {
+                let _stream = self.record_commit(
+                    tx,
+                    id,
+                    stream_id,
+                    &committed.sha,
+                    &committed.title,
+                    committed.files,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn attach_pull_request_with(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        number: Option<u32>,
+        observation: Option<CoreObservation>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let observed = match observation {
+            Some(CoreObservation::PullRequest(snapshot)) => Some(*snapshot),
+            _ => None,
+        };
+        self.attach_pull_request_then(id, stream_id, number, observed, |_tx| Ok(()))
+    }
+
+    fn attach_pull_request_then(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        number: Option<u32>,
+        observed: Option<PullRequestSnapshot>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), CoreError>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let (stream, repository) = self.stream_and_repository(
+            stream_id,
+            "This stream has no repository, so it has no pull requests.",
+        )?;
+        let repo = repository.github_repo()?;
+        let number = if let Some(number) = number {
+            number
+        } else {
+            let environment =
+                db::environment_for_stream(&*self.lock()?, stream_id)?.ok_or_else(|| {
+                    CoreError::invalid(
+                        "This stream has no worktree branch to look for a pull request on.",
+                    )
+                })?;
+            let numbers = self
+                .deps
+                .github
+                .find_pull_requests(repo, &environment.branch)?;
+            *numbers.first().ok_or_else(|| {
+                CoreError::invalid(format!(
+                    "No pull request has {} as its branch yet.",
+                    environment.branch
+                ))
+            })?
+        };
+        let existing = store::by_number(&*self.lock()?, repo, number)?;
+        if let Some(existing) = existing {
+            if existing.stream_id == stream_id {
+                return self.commit(id, |tx| {
+                    also(tx)?;
+                    Ok(ActionOutcome::PullRequestRecorded {
+                        stream: db::require_stream(tx, stream_id)?,
+                        pull_request: Box::new(existing),
+                        changes: Vec::new(),
+                    })
+                });
+            }
+            return Err(already_attached(&existing));
+        }
+        let snapshot = match observed {
+            Some(snapshot) if snapshot.number == number => snapshot,
+            _ => self.fetch_snapshot(repo, number)?,
+        };
+        self.record_attached_then(id, &stream, repo, snapshot, also)
+    }
+
+    pub(crate) fn track_pull_request(
+        &self,
+        id: ActionId,
+        repository_id: RepositoryId,
+        number: u32,
+    ) -> Result<ActionOutcome, CoreError> {
+        let repository = self.repository(repository_id)?;
+        let repo = repository.github_repo()?;
+        let existing = store::by_number(&*self.lock()?, repo, number)?;
+        if let Some(existing) = existing {
+            return Err(already_attached(&existing));
+        }
+        let snapshot = self.fetch_snapshot(repo, number)?;
+        // Opened from a stream's branch, or by one of its sessions: it's that
+        // stream's pull request, unless that stream has one it can't replace.
+        // Otherwise it gets a stream of its own. Stacks are nested by the sync
+        // afterwards (`nest_stacks`).
+        {
+            let conn = self.lock()?;
+            let owner = match stream_on_branch(&conn, repository_id, &snapshot.head_branch)? {
+                Some(stream_id) => Some(stream_id),
+                None => opened_by_sessions(&conn, None)?
+                    .into_iter()
+                    .find(|opened| opened.number == number && opened.repo.key() == repo.key())
+                    .map(|opened| opened.stream_id),
+            };
+            if let Some(stream_id) = owner
+                && store::for_stream(&conn, stream_id)?.is_none_or(|own| replaces(&own, &snapshot))
+            {
+                let stream = db::require_stream(&conn, stream_id)?;
+                drop(conn);
+                return self.record_attached(id, &stream, repo, snapshot);
+            }
+        }
+
+        let now = self.now();
+        let title = pull_request_title(&snapshot);
+        let pull_request = PullRequest {
+            id: PullRequestId::generate(),
+            stream_id: StreamId::generate(),
+            repo: repo.clone(),
+            snapshot,
+            fetched_at: now,
+            created_at: now,
+        };
+        self.commit(id, |tx| {
+            if let Some(existing) = store::by_number(tx, repo, number)? {
+                return Err(already_attached(&existing));
+            }
+            let stream = Stream {
+                id: pull_request.stream_id,
+                repository_id: Some(repository_id),
+                parent_id: None,
+                title: title.clone(),
+                intent: String::new(),
+                origin: StreamOrigin::PullRequestSync,
+                attention: Attention::Active,
+                parent_relation: ParentRelation::Work,
+                closure: None,
+                snoozed_until: None,
+                snoozed_at: None,
+                snooze_scope: None,
+                woken_at: None,
+                note: None,
+                work_type: None,
+                created_at: now,
+                updated_at: now,
+            };
+            db::insert_stream(tx, &stream)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream.id),
+                    stream.repository_id,
+                    EventPayload::StreamCreated {
+                        origin: stream.origin,
+                        parent_id: stream.parent_id,
+                        repository_id: stream.repository_id,
+                    },
+                ),
+            )?;
+            store::insert(tx, &pull_request)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream.id),
+                    stream.repository_id,
+                    EventPayload::PullRequestAttached {
+                        pull_request_id: pull_request.id,
+                        number: pull_request.snapshot.number,
+                        url: pull_request.snapshot.url.clone(),
+                    },
+                ),
+            )?;
+            self.record_initial_mention(tx, id, &stream, &pull_request)?;
+            crate::workflows::attached::attach_for_pull_request(
+                tx,
+                Some(id),
+                &stream,
+                &pull_request.snapshot,
+                now,
+            )?;
+            Ok(ActionOutcome::PullRequestRecorded {
+                stream,
+                pull_request: Box::new(pull_request),
+                changes: Vec::new(),
+            })
+        })
+    }
+
+    /// The stream's open pull request, or a plain error saying there isn't one.
+    pub(crate) fn open_pull_request(&self, stream_id: StreamId) -> Result<PullRequest, CoreError> {
+        let pull_request = store::for_stream(&*self.lock()?, stream_id)?
+            .ok_or_else(|| CoreError::invalid("This stream has no pull request."))?;
+        if pull_request.snapshot.state != PullRequestState::Open {
+            return Err(CoreError::invalid(format!(
+                "#{} isn't open.",
+                pull_request.snapshot.number
+            )));
+        }
+        Ok(pull_request)
+    }
+
+    pub(crate) fn comment_on_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        body: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        if body.trim().is_empty() {
+            return Err(CoreError::invalid("Write a comment."));
+        }
+        let pull = self.open_pull_request(stream_id)?;
+        self.deps
+            .github
+            .comment_on_pull_request(&pull.repo, pull.snapshot.number, body)?;
+        self.refresh_pull_request(id, pull.id)
+    }
+
+    /// The stream's pull request in any state, or a plain error saying there isn't one.
+    fn stream_pull_request(&self, stream_id: StreamId) -> Result<PullRequest, CoreError> {
+        store::for_stream(&*self.lock()?, stream_id)?
+            .ok_or_else(|| CoreError::invalid("This stream has no pull request."))
+    }
+
+    /// Replaces the title and description, unless GitHub's changed since
+    /// `from` was read: then someone else's edit would be lost.
+    pub(crate) fn edit_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        number: u32,
+        edit: &PullRequestText<'_>,
+        from: &PullRequestText<'_>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let title = edit.title.trim();
+        if title.is_empty() {
+            return Err(CoreError::invalid("Give the pull request a title."));
+        }
+        let pull = self.stream_pull_request(stream_id)?;
+        if pull.snapshot.number != number {
+            return Err(CoreError::invalid(format!(
+                "This stream's pull request is #{}, not #{number}. Refresh before editing.",
+                pull.snapshot.number
+            )));
+        }
+        if self.is_stopping() {
+            return Err(CoreError::invalid("The engine is stopping."));
+        }
+        let fresh = self
+            .deps
+            .github
+            .fetch_pull_request_text(&pull.repo, number)?;
+        let changed = match (fresh.title != from.title, fresh.body != from.body) {
+            (true, true) => Some("title and description"),
+            (true, false) => Some("title"),
+            (false, true) => Some("description"),
+            (false, false) => None,
+        };
+        if let Some(changed) = changed {
+            return Err(CoreError::invalid(format!(
+                "The {changed} changed on GitHub since you started editing, so your edit wasn't saved. Refresh to see GitHub's version, then edit again."
+            )));
+        }
+        if fresh.title != title || fresh.body != edit.body {
+            self.deps
+                .github
+                .edit_pull_request(&pull.repo, number, title, edit.body)?;
+        }
+        self.refresh_pull_request(id, pull.id)
+    }
+
+    pub(crate) fn mark_pull_request_ready(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull = self.open_pull_request(stream_id)?;
+        if !pull.snapshot.is_draft {
+            return Err(CoreError::invalid(format!(
+                "#{} isn't a draft.",
+                pull.snapshot.number
+            )));
+        }
+        self.deps
+            .github
+            .mark_pull_request_ready(&pull.repo, pull.snapshot.number)?;
+        self.refresh_pull_request(id, pull.id)
+    }
+
+    pub(crate) fn close_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull = self.open_pull_request(stream_id)?;
+        self.deps
+            .github
+            .close_pull_request(&pull.repo, pull.snapshot.number)?;
+        self.refresh_pull_request(id, pull.id)
+    }
+
+    pub(crate) fn reopen_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull = self.stream_pull_request(stream_id)?;
+        if pull.snapshot.state != PullRequestState::Closed {
+            return Err(CoreError::invalid(format!(
+                "#{} isn't closed.",
+                pull.snapshot.number
+            )));
+        }
+        self.deps
+            .github
+            .reopen_pull_request(&pull.repo, pull.snapshot.number)?;
+        self.refresh_pull_request(id, pull.id)
+    }
+
+    /// Pushes the stream's worktree branch to its open pull request. Git
+    /// refuses anything but a fast-forward, and its error is shown as it is.
+    pub(crate) fn push_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.push_pull_request_then(id, stream_id, |_tx| Ok(()))
+    }
+
+    fn push_pull_request_then(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), CoreError>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull = self.open_pull_request(stream_id)?;
+        let number = pull.snapshot.number;
+        let environment = self
+            .code_checkout(stream_id)?
+            .ok_or_else(|| CoreError::invalid("This stream has no worktree to push from."))?;
+        if environment.branch != pull.snapshot.head_branch {
+            return Err(CoreError::invalid(format!(
+                "The worktree is on {}, but #{number} is from {}.",
+                environment.branch, pull.snapshot.head_branch
+            )));
+        }
+        let _claim = self.claim_environment(&environment, None)?;
+        let path = std::path::Path::new(&environment.path);
+        let git = self.git()?;
+        if git.current_branch(path)?.as_deref() != Some(environment.branch.as_str()) {
+            return Err(CoreError::invalid(
+                "The worktree is on a different branch. Restore the stream's branch first.",
+            ));
+        }
+        if git.resolve_commit(path, "HEAD")?.as_deref() == Some(pull.snapshot.head_sha.as_str()) {
+            return Err(CoreError::invalid(format!(
+                "Nothing to push: #{number} already has your latest commit."
+            )));
+        }
+        git.push(path, &environment.branch, false)?;
+        self.refresh_pull_request_then(id, pull.id, also)
+    }
+
+    /// Commits what's uncommitted in the stream's worktree, then pushes it to
+    /// the open pull request. A message is needed only when there's
+    /// something to commit; with nothing to push either, it's refused.
+    pub(crate) fn update_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        title: &str,
+        body: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull = self.open_pull_request(stream_id)?;
+        let dirty = self
+            .local_change_facts(stream_id)?
+            .is_some_and(|code| code.dirty);
+        let committed = if dirty {
+            if title.trim().is_empty() {
+                return Err(CoreError::invalid("Give the commit a message."));
+            }
+            let _preparing = self.begin_preparing(stream_id)?;
+            let environment = self
+                .code_checkout(stream_id)?
+                .ok_or_else(|| CoreError::invalid("This stream has no worktree to push from."))?;
+            if environment.branch != pull.snapshot.head_branch {
+                return Err(CoreError::invalid(format!(
+                    "The worktree is on {}, but #{} is from {}.",
+                    environment.branch, pull.snapshot.number, pull.snapshot.head_branch
+                )));
+            }
+            let _claim = self.claim_environment(&environment, None)?;
+            self.commit_remaining(&environment, title, body)?
+        } else {
+            None
+        };
+        self.push_pull_request_then(id, stream_id, |tx| {
+            if let Some(committed) = &committed {
+                let _stream = self.record_commit(
+                    tx,
+                    id,
+                    stream_id,
+                    &committed.sha,
+                    &committed.title,
+                    committed.files,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn request_review(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        number: u32,
+        reviewers: &[String],
+    ) -> Result<ActionOutcome, CoreError> {
+        let reviewers: Vec<String> = reviewers
+            .iter()
+            .map(|login| login.trim().trim_start_matches('@').to_owned())
+            .filter(|login| !login.is_empty())
+            .collect();
+        if reviewers.is_empty() {
+            return Err(CoreError::invalid("Choose someone to review."));
+        }
+        let pull_request = self.open_pull_request(stream_id)?;
+        if pull_request.snapshot.number != number {
+            return Err(CoreError::invalid(format!(
+                "This stream's open pull request is #{}, not #{number}. Refresh before requesting a review.",
+                pull_request.snapshot.number
+            )));
+        }
+        self.deps.github.request_reviewers(
+            &pull_request.repo,
+            pull_request.snapshot.number,
+            &reviewers,
+        )?;
+        self.refresh_pull_request(id, pull_request.id)
+    }
+
+    /// The merge methods the stream's repository allows, and the one Merge
+    /// uses unless you pick another.
+    pub fn merge_methods(&self, stream_id: StreamId) -> Result<MergeMethods, CoreError> {
+        let (_stream, repository) =
+            self.stream_and_repository(stream_id, "This stream has no repository.")?;
+        let settings = self.deps.github.merge_settings(repository.github_repo()?)?;
+        Ok(MergeMethods::new(settings, repository.merge_method))
+    }
+
+    pub(crate) fn merge_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        method: Option<MergeMethod>,
+        leave_local_work: bool,
+        when_ready: bool,
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull_request = self.open_pull_request(stream_id)?;
+        // Merging lands GitHub's head; work only here would be left behind.
+        if !leave_local_work
+            && let Some(code) = self.local_change_facts(stream_id)?
+            && let Some(left) = readiness::local_work_left_behind(code)
+        {
+            return Err(CoreError::invalid(format!(
+                "#{} doesn't have your {left}. Update the pull request first, or merge without them.",
+                pull_request.snapshot.number
+            )));
+        }
+        let (_stream, repository) =
+            self.stream_and_repository(stream_id, "This stream has no repository.")?;
+        let methods = self.merge_methods(stream_id)?;
+        let method = match method {
+            Some(method) if methods.allowed.contains(&method) => method,
+            Some(method) => {
+                return Err(CoreError::invalid(format!(
+                    "{} doesn't allow {} merges.",
+                    pull_request.repo,
+                    method.name()
+                )));
+            }
+            None => methods.preferred.ok_or_else(|| {
+                CoreError::invalid(format!(
+                    "No merge method is enabled for {}.",
+                    pull_request.repo
+                ))
+            })?,
+        };
+        if pull_request.snapshot.head_sha.is_empty() {
+            return Err(CoreError::invalid(format!(
+                "Refresh #{} before merging: its head commit is unknown.",
+                pull_request.snapshot.number
+            )));
+        }
+        let fresh = self.fetch_snapshot(&pull_request.repo, pull_request.snapshot.number)?;
+        let pulls = store::all(&*self.lock()?)?;
+        if fresh.head_sha != pull_request.snapshot.head_sha {
+            return Err(CoreError::invalid(
+                "The pull request head changed. Refresh before merging.",
+            ));
+        }
+        let current = PullRequest {
+            snapshot: fresh,
+            ..pull_request
+        };
+        let base = crate::status::base_pull_request(&current, pulls.iter());
+        if let Some(base) = base.filter(|base| base.snapshot.state != PullRequestState::Merged) {
+            return Err(CoreError::invalid(format!(
+                "Base PR #{} has not merged.",
+                base.snapshot.number
+            )));
+        }
+        let github = &self.deps.github;
+        let (repo, number, head) = (
+            &current.repo,
+            current.snapshot.number,
+            current.snapshot.head_sha.as_str(),
+        );
+        if readiness::can_merge(&current.snapshot) {
+            github.merge_pull_request(repo, number, head, method)?;
+        } else if when_ready && readiness::can_merge_when_ready(&current.snapshot) {
+            if !methods.auto_merge {
+                return Err(CoreError::invalid(format!(
+                    "{repo} doesn't allow auto-merge. Turn it on in the repository's settings, or merge once checks pass."
+                )));
+            }
+            github.enable_auto_merge(repo, number, head, method)?;
+        } else {
+            return Err(CoreError::invalid(format!(
+                "GitHub says #{number} can't be merged right now."
+            )));
+        }
+        self.refresh_pull_request_then(id, pull_request.id, |tx| {
+            if repository.merge_method == Some(method) {
+                return Ok(());
+            }
+            db::update_repository_merge_method(tx, repository.id, method)
+        })
+    }
+
+    /// Who can be asked to review the stream's pull request, without the person.
+    pub fn reviewers(&self, stream_id: StreamId) -> Result<Vec<String>, CoreError> {
+        let pull_request = self.open_pull_request(stream_id)?;
+        let viewer = self.viewer().map(|viewer| viewer.login.to_lowercase());
+        let mut logins = self.deps.github.assignable_users(&pull_request.repo)?;
+        logins.retain(|login| Some(login.to_lowercase()) != viewer);
+        logins.sort_by_key(|login| login.to_lowercase());
+        Ok(logins)
+    }
+
+    /// The open threads picked on the stream's pull request, or a plain
+    /// error naming one that isn't there or isn't open.
+    pub(crate) fn picked_threads(
+        pull_request: &PullRequest,
+        thread_ids: &[String],
+    ) -> Result<Vec<super::ReviewThread>, CoreError> {
+        if thread_ids.is_empty() {
+            return Err(CoreError::invalid("Pick at least one review thread."));
+        }
+        let number = pull_request.snapshot.number;
+        thread_ids
+            .iter()
+            .map(|id| {
+                let thread = pull_request
+                    .snapshot
+                    .review_threads
+                    .iter()
+                    .find(|thread| thread.id.as_deref() == Some(id.as_str()))
+                    .ok_or_else(|| {
+                        CoreError::invalid(format!(
+                            "#{number} has no review thread {id}. Refresh and try again."
+                        ))
+                    })?;
+                if thread.resolved {
+                    return Err(CoreError::invalid(format!(
+                        "That review thread on #{number} is already resolved."
+                    )));
+                }
+                Ok(thread.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn resolve_review_threads(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        thread_ids: &[String],
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull_request = self.open_pull_request(stream_id)?;
+        for thread in Self::picked_threads(&pull_request, thread_ids)? {
+            if let Some(thread_id) = thread.id {
+                self.deps
+                    .github
+                    .resolve_review_thread(&pull_request.repo, &thread_id)?;
+            }
+        }
+        self.refresh_pull_request(id, pull_request.id)
+    }
+
+    pub(crate) fn dismiss_review_threads(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull_request = self.open_pull_request(stream_id)?;
+        let open: Vec<&str> = pull_request
+            .snapshot
+            .review_threads
+            .iter()
+            .filter(|thread| !thread.resolved)
+            .filter_map(|thread| thread.id.as_deref())
+            .collect();
+        if open.is_empty() {
+            return Err(CoreError::invalid(format!(
+                "#{} has no open review comments.",
+                pull_request.snapshot.number
+            )));
+        }
+        for thread in open {
+            self.deps
+                .github
+                .resolve_review_thread(&pull_request.repo, thread)?;
+        }
+        self.refresh_pull_request(id, pull_request.id)
+    }
+
+    pub(crate) fn refresh_pull_request(
+        &self,
+        id: ActionId,
+        pull_request_id: PullRequestId,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.refresh_pull_request_then_with(id, pull_request_id, None, |_tx| Ok(()))
+    }
+
+    pub(crate) fn refresh_pull_request_with(
+        &self,
+        id: ActionId,
+        pull_request_id: PullRequestId,
+        observation: Option<CoreObservation>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let observed = match observation {
+            Some(CoreObservation::PullRequest(snapshot)) => Some(*snapshot),
+            _ => None,
+        };
+        self.refresh_pull_request_then_with(id, pull_request_id, observed, |_tx| Ok(()))
+    }
+
+    /// Fetches the pull request again and records it, writing `also` in the
+    /// same transaction: what an action changed besides the pull request.
+    pub(super) fn refresh_pull_request_then(
+        &self,
+        id: ActionId,
+        pull_request_id: PullRequestId,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), CoreError>,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.refresh_pull_request_then_with(id, pull_request_id, None, also)
+    }
+
+    fn refresh_pull_request_then_with(
+        &self,
+        id: ActionId,
+        pull_request_id: PullRequestId,
+        observed: Option<PullRequestSnapshot>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), CoreError>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let current = store::load(&*self.lock()?, pull_request_id)?
+            .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
+        let snapshot = match observed {
+            Some(snapshot) if snapshot.number == current.snapshot.number => snapshot,
+            _ => self.fetch_snapshot(&current.repo, current.snapshot.number)?,
+        };
+        let changes = diff(&current.snapshot, &snapshot);
+        let outcome = self.commit(id, |tx| {
+            let mut pull_request = store::load(tx, pull_request_id)?
+                .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
+            let mut snapshot = snapshot;
+            snapshot.viewer_mentioned |= pull_request.snapshot.viewer_mentioned;
+            let changes = if pull_request.snapshot == current.snapshot {
+                changes
+            } else {
+                // Something else recorded a newer snapshot meanwhile; diff against that.
+                diff(&pull_request.snapshot, &snapshot)
+            };
+            pull_request.snapshot = snapshot;
+            pull_request.fetched_at = self.now();
+            store::save_snapshot(tx, &pull_request)?;
+            also(tx)?;
+            let stream = db::require_stream(tx, pull_request.stream_id)?;
+            if !changes.is_empty() {
+                db::insert_event(
+                    tx,
+                    &self.event(
+                        id,
+                        Some(stream.id),
+                        stream.repository_id,
+                        EventPayload::PullRequestChanged {
+                            pull_request_id,
+                            number: pull_request.snapshot.number,
+                            changes: changes.clone(),
+                        },
+                    ),
+                )?;
+            }
+            crate::workflows::attached::attach_for_pull_request(
+                tx,
+                Some(id),
+                &stream,
+                &pull_request.snapshot,
+                pull_request.fetched_at,
+            )?;
+            Ok(ActionOutcome::PullRequestRecorded {
+                stream,
+                pull_request: Box::new(pull_request),
+                changes,
+            })
+        })?;
+        let mut report = SyncReport::default();
+        self.finish_team_transition(&current.snapshot, &outcome, &mut report);
+        for error in report.errors {
+            tracing::warn!(%error, "couldn't follow pull request transition");
+        }
+        Ok(outcome)
+    }
+
+    /// Checks every open pull request and every stream branch now.
+    pub fn sync_pull_requests(&self) -> SyncReport {
+        self.sync(false)
+    }
+
+    /// Checks only what's due by the polling schedule: often for the stream
+    /// being looked at, running checks, and recent changes; rarely for idle
+    /// pull requests. Call it every few seconds.
+    pub fn sync_due(&self) -> SyncReport {
+        let mut report = self.sync(true);
+        if !self.is_stopping() {
+            self.sync_linked_issues(&mut report);
+            self.nest_stacks(&mut report);
+        }
+        report
+    }
+
+    /// Waits for a stream focus or session change, or `timeout`, whichever comes first.
+    pub fn wait_for_sync_work(&self, timeout: std::time::Duration) {
+        self.sync_signal.wait(timeout);
+    }
+
+    /// Nests stacked pull requests: a stream whose pull request is based on
+    /// another stream's pull request branch becomes that stream's sub-stream,
+    /// so a stack reads as one chain. Only a stream at the top level, or
+    /// beside the stream it builds on, is moved, so nesting a person chose is
+    /// kept. When its predecessor merges or closes and its base moves on,
+    /// it moves up beside that stream. Each move goes through
+    /// `set_parent` as actor `sync`.
+    fn nest_stacks(&self, report: &mut SyncReport) {
+        if self.is_stopping() {
+            return;
+        }
+        let moves = match self.lock().and_then(|conn| {
+            let pulls = store::all(&conn)?;
+            let mut moves = Vec::new();
+            for pr in pulls
+                .iter()
+                .filter(|pr| pr.snapshot.state == PullRequestState::Open)
+            {
+                let stream = db::require_stream(&conn, pr.stream_id)?;
+                // Its predecessor merged or closed and this PR was retargeted:
+                // move it up beside that stream.
+                if let Some(parent_id) = stream.parent_id
+                    && let Some(predecessor) = pulls.iter().find(|other| {
+                        other.stream_id == parent_id
+                            && other.snapshot.state != PullRequestState::Open
+                            && other.snapshot.head_branch != pr.snapshot.base_branch
+                    })
+                {
+                    let parent = db::require_stream(&conn, predecessor.stream_id)?;
+                    moves.push((stream.id, parent.parent_id));
+                    continue;
+                }
+                let Some(base) = pulls.iter().find(|other| {
+                    other.stream_id != pr.stream_id
+                        && other.repo == pr.repo
+                        && other.snapshot.state != PullRequestState::Closed
+                        && other.snapshot.head_branch == pr.snapshot.base_branch
+                }) else {
+                    continue;
+                };
+                let below = db::require_stream(&conn, base.stream_id)?;
+                let beside = stream.parent_id.is_none() || stream.parent_id == below.parent_id;
+                // Already under it, perhaps by hand: record that it's stacked.
+                let unclassified = stream.parent_id == Some(below.id)
+                    && stream.parent_relation != ParentRelation::Stack;
+                if (stream.parent_id != Some(below.id) && beside) || unclassified {
+                    moves.push((stream.id, Some(below.id)));
+                }
+            }
+            Ok::<_, CoreError>(moves)
+        }) {
+            Ok(moves) => moves,
+            Err(error) => {
+                report.errors.push(error.to_string());
+                return;
+            }
+        };
+        for (stream_id, parent_id) in moves {
+            match self.dispatch(
+                Actor::Sync,
+                Action::SetParent {
+                    stream_ids: vec![stream_id],
+                    parent_id,
+                },
+            ) {
+                Ok(_) => report.updated += 1,
+                Err(error) => report.errors.push(error.to_string()),
+            }
+        }
+    }
+
+    /// Fetches the GitHub issues linked to active streams again when they're
+    /// due (often for the stream in view, rarely otherwise), so new comments
+    /// and replies reach the stream without anyone opening it. Only changes
+    /// are recorded, through `refresh_source` as actor `sync`.
+    fn sync_linked_issues(&self, report: &mut SyncReport) {
+        let now = self.now();
+        let (focused, checked) = match self.sync_schedule.lock() {
+            Ok(schedule) => (schedule.focused, schedule.issue_checked.clone()),
+            Err(_poisoned) => return,
+        };
+        let due = match self.lock().and_then(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT l.id, l.stream_id, l.source_json, l.fetched_at FROM stream_links l
+                 JOIN streams s ON s.id = l.stream_id
+                 WHERE s.attention = 'active' AND l.kind = 'github_issue'",
+            )?;
+            let rows = statement.query_map([], |row| {
+                let link_id: crate::ids::LinkId = row.get(0)?;
+                let stream_id: StreamId = row.get(1)?;
+                let json: String = row.get(2)?;
+                let fetched_at: Timestamp = row.get(3)?;
+                let interval = if focused == Some(stream_id) {
+                    schedule::WARM
+                } else {
+                    schedule::ISSUE
+                };
+                let last = checked
+                    .get(&link_id)
+                    .copied()
+                    .unwrap_or(fetched_at)
+                    .max(fetched_at);
+                if now.as_millis() - last.as_millis() < interval {
+                    return Ok(None);
+                }
+                match db::parse_json(2, &json) {
+                    Ok(crate::domain::LinkedSource::GithubIssue { issue, snapshot }) => {
+                        Ok(Some((link_id, stream_id, issue, snapshot)))
+                    }
+                    Ok(crate::domain::LinkedSource::LinearIssue { .. }) | Err(_) => Ok(None),
+                }
+            })?;
+            Ok::<_, CoreError>(rows.collect::<Result<Vec<_>, _>>()?)
+        }) {
+            Ok(due) => due,
+            Err(error) => {
+                report.errors.push(error.to_string());
+                return;
+            }
+        };
+        let mut repo_order: Vec<String> = Vec::new();
+        let mut by_repo: HashMap<
+            String,
+            Vec<(
+                crate::ids::LinkId,
+                StreamId,
+                crate::domain::IssueRef,
+                crate::domain::IssueSnapshot,
+            )>,
+        > = HashMap::new();
+        for item in due.into_iter().flatten() {
+            let key = item.2.repo.key();
+            if !by_repo.contains_key(&key) {
+                repo_order.push(key.clone());
+            }
+            by_repo.entry(key).or_default().push(item);
+        }
+        for repo_key in repo_order {
+            if self.is_stopping() {
+                break;
+            }
+            let Some(group) = by_repo.remove(&repo_key) else {
+                continue;
+            };
+            self.sync_linked_issue_group(group, now, report);
+        }
+    }
+
+    fn sync_linked_issue_group(
+        &self,
+        group: Vec<(
+            crate::ids::LinkId,
+            StreamId,
+            crate::domain::IssueRef,
+            crate::domain::IssueSnapshot,
+        )>,
+        now: Timestamp,
+        report: &mut SyncReport,
+    ) {
+        let Some(first) = group.first() else {
+            return;
+        };
+        let repo = first.2.repo.clone();
+        let numbers: Vec<u32> = group.iter().map(|item| item.2.number).collect();
+        let probes = match self.deps.github.probe_issues(&repo, &numbers) {
+            Ok(probes) => probes,
+            Err(error) => {
+                for (link_id, _stream_id, issue, _snapshot) in group {
+                    if self.is_stopping() {
+                        break;
+                    }
+                    report.checked += 1;
+                    if let Ok(mut schedule) = self.sync_schedule.lock() {
+                        let _previous = schedule.issue_checked.insert(link_id, now);
+                    }
+                    report.errors.push(format!("{issue}: {error}"));
+                }
+                return;
+            }
+        };
+        for (link_id, stream_id, issue, snapshot) in group {
+            if self.is_stopping() {
+                break;
+            }
+            report.checked += 1;
+            if let Ok(mut schedule) = self.sync_schedule.lock() {
+                let _previous = schedule.issue_checked.insert(link_id, now);
+            }
+            let probe = probes.as_ref().and_then(|map| map.get(&issue.number));
+            let last_probe = self
+                .sync_schedule
+                .lock()
+                .ok()
+                .and_then(|schedule| schedule.issue_probes.get(&link_id).cloned());
+            if let Some(probe) = probe
+                && probe.comments_total_count <= 100
+                && (probe.matches(&snapshot) || last_probe.as_ref() == Some(probe))
+            {
+                continue;
+            }
+            let fresh = match self.deps.github.fetch_issue(&issue, now) {
+                Ok(fresh) => fresh,
+                Err(error) => {
+                    report.errors.push(format!("{issue}: {error}"));
+                    continue;
+                }
+            };
+            let unchanged = fresh.title == snapshot.title
+                && fresh.body == snapshot.body
+                && fresh.state == snapshot.state
+                && fresh.comments == snapshot.comments
+                && fresh.reactions == snapshot.reactions;
+            let cache_probe = |fresh: &crate::domain::IssueSnapshot| {
+                if let Some(probe) = probe
+                    && probe.comments_total_count <= 100
+                    && probe.state == fresh.state
+                    && probe.updated_at == fresh.updated_at
+                    && let Ok(mut schedule) = self.sync_schedule.lock()
+                {
+                    let _previous = schedule.issue_probes.insert(link_id, probe.clone());
+                }
+            };
+            if unchanged {
+                cache_probe(&fresh);
+                continue;
+            }
+            let fresh_for_cache = fresh.clone();
+            match self.dispatch_with_observation(
+                Actor::Sync,
+                Action::RefreshSource { stream_id, link_id },
+                Some(CoreObservation::Issue(Box::new(fresh))),
+            ) {
+                Ok(_) => {
+                    cache_probe(&fresh_for_cache);
+                    report.updated += 1;
+                }
+                Err(error) => report.errors.push(error.to_string()),
+            }
+        }
+    }
+
+    /// Records which stream the person is looking at, so its pull requests are
+    /// polled most often, and checks it on the next pass.
+    pub fn focus_stream(&self, stream_id: Option<StreamId>) {
+        let Ok(mut schedule) = self.sync_schedule.lock() else {
+            return;
+        };
+        schedule.focused = stream_id;
+        if let Some(stream_id) = stream_id {
+            let _forgotten = schedule.discovery_checked.remove(&stream_id);
+            schedule.focus_pending = Some(stream_id);
+        }
+        drop(schedule);
+        if let Some(stream_id) = stream_id {
+            self.sync_signal.notify();
+            if let Err(error) = self.queue_planning_activity(stream_id) {
+                tracing::warn!(%error, %stream_id, "Could not queue Workflow session activity");
+            }
+        }
+    }
+
+    /// One sync pass: list each repository's open pull requests and give new
+    /// ones a stream, refresh known ones that changed, and attach pull requests
+    /// found for streams' branches. Each change goes through the action
+    /// interface as actor `sync`; passes with nothing new record nothing.
+    fn sync(&self, only_due: bool) -> SyncReport {
+        let mut report = SyncReport::default();
+        if self.is_stopping() {
+            return report;
+        }
+        let now = self.now();
+        let mut plan = match self.sync_plan(only_due, now) {
+            Ok(plan) => plan,
+            Err(error) => {
+                report.errors.push(error.to_string());
+                return report;
+            }
+        };
+        // Give repositories never searched, then the oldest searches, first
+        // access to the global mention-search slot. Alphabetical order can
+        // otherwise starve later repositories as earlier caches expire.
+        if let Ok(schedule) = self.sync_schedule.lock() {
+            plan.repositories.sort_by_key(|repository| {
+                repository
+                    .repo
+                    .as_ref()
+                    .and_then(|repo| schedule.mention_checked.get(&repo.key()).copied())
+            });
+        }
+        // Before listing, so a pull request a session opened joins its stream
+        // rather than getting a stream of its own.
+        self.attach_opened_by_sessions(now, &mut report);
+        for repository in std::mem::take(&mut plan.repositories) {
+            if self.is_stopping() {
+                break;
+            }
+            self.sync_repository(&repository, &mut plan, &mut report, now);
+        }
+        let mut pr_repo_order: Vec<String> = Vec::new();
+        let mut prs_by_repo: HashMap<String, Vec<PullRequest>> = HashMap::new();
+        for pull_request in plan.pull_requests {
+            let key = pull_request.repo.key();
+            if !prs_by_repo.contains_key(&key) {
+                pr_repo_order.push(key.clone());
+            }
+            prs_by_repo.entry(key).or_default().push(pull_request);
+        }
+        for repo_key in pr_repo_order {
+            if self.is_stopping() {
+                break;
+            }
+            let Some(prs) = prs_by_repo.remove(&repo_key) else {
+                continue;
+            };
+            self.sync_pull_request_group(&repo_key, prs, now, &mut report);
+        }
+        for (stream_id, repo, branch) in plan.branches {
+            if self.is_stopping() {
+                break;
+            }
+            self.mark_checked(None, Some(stream_id), now);
+            let candidates = match self
+                .deps
+                .github
+                .find_pull_requests_with_state(&repo, &branch)
+            {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    report.errors.push(format!("{branch}: {error}"));
+                    continue;
+                }
+            };
+            let own_closed = self.stream_has_closed_pull_request(stream_id);
+            for found in candidates {
+                if self.is_stopping() {
+                    break;
+                }
+                let known = self
+                    .lock()
+                    .and_then(|conn| store::by_number(&conn, &repo, found.number));
+                if matches!(known, Ok(None))
+                    && !(own_closed && found.state == PullRequestState::Closed)
+                {
+                    match self.dispatch(
+                        Actor::Sync,
+                        Action::AttachPullRequest {
+                            stream_id,
+                            number: Some(found.number),
+                        },
+                    ) {
+                        Ok(_) => report.discovered += 1,
+                        Err(error) => report.errors.push(error.to_string()),
+                    }
+                }
+            }
+        }
+        if !self.is_stopping() {
+            self.post_agent_reviews(&mut report);
+        }
+        report
+    }
+
+    fn sync_pull_request_group(
+        &self,
+        repo_key: &str,
+        prs: Vec<PullRequest>,
+        now: Timestamp,
+        report: &mut SyncReport,
+    ) {
+        let Some(first) = prs.first() else {
+            return;
+        };
+        let repo = first.repo.clone();
+        let numbers: Vec<u32> = prs.iter().map(|pr| pr.snapshot.number).collect();
+        let viewer = self.viewer();
+        let probes = match self
+            .deps
+            .github
+            .probe_pull_requests(&repo, &numbers, viewer.as_ref())
+        {
+            Ok(probes) => probes,
+            Err(error) => {
+                for pull_request in prs {
+                    if self.is_stopping() {
+                        break;
+                    }
+                    report.checked += 1;
+                    self.mark_checked(Some(pull_request.id), None, now);
+                    report
+                        .errors
+                        .push(format!("#{}: {error}", pull_request.snapshot.number));
+                }
+                return;
+            }
+        };
+        for pull_request in prs {
+            if self.is_stopping() {
+                break;
+            }
+            report.checked += 1;
+            self.mark_checked(Some(pull_request.id), None, now);
+            let change = if let Some(probe) = probes
+                .as_ref()
+                .and_then(|map| map.get(&pull_request.snapshot.number))
+            {
+                let mentioned = self.sync_schedule.lock().is_ok_and(|schedule| {
+                    schedule
+                        .mentioned
+                        .get(repo_key)
+                        .is_some_and(|nums| nums.contains(&pull_request.snapshot.number))
+                });
+                match parse::classify_probe(&pull_request.snapshot, probe, mentioned) {
+                    parse::ProbeOutcome::Unchanged => Ok(None),
+                    parse::ProbeOutcome::Patchable(patched) => Ok(Some(*patched)),
+                    parse::ProbeOutcome::NeedsFullFetch => {
+                        self.fetch_changed_snapshot(&pull_request)
+                    }
+                }
+            } else {
+                self.fetch_changed_snapshot(&pull_request)
+            };
+            match change {
+                Ok(None) => {}
+                Ok(Some(snapshot)) => match self.dispatch_with_observation(
+                    Actor::Sync,
+                    Action::RefreshPullRequest {
+                        pull_request_id: pull_request.id,
+                    },
+                    Some(CoreObservation::PullRequest(Box::new(snapshot))),
+                ) {
+                    Ok(outcome) => {
+                        report.updated += 1;
+                        self.follow_pull_request(&pull_request.snapshot, &outcome, report);
+                    }
+                    Err(error) => report.errors.push(error.to_string()),
+                },
+                Err(error) => report
+                    .errors
+                    .push(format!("#{}: {error}", pull_request.snapshot.number)),
+            }
+        }
+    }
+
+    fn fetch_changed_snapshot(
+        &self,
+        pull_request: &PullRequest,
+    ) -> Result<Option<PullRequestSnapshot>, CoreError> {
+        let snapshot = self.fetch_snapshot(&pull_request.repo, pull_request.snapshot.number)?;
+        Ok((snapshot != pull_request.snapshot).then_some(snapshot))
+    }
+
+    /// Whether `stream_id`'s currently attached pull request is closed without merging.
+    fn stream_has_closed_pull_request(&self, stream_id: StreamId) -> bool {
+        self.lock()
+            .and_then(|conn| store::for_stream(&conn, stream_id))
+            .is_ok_and(|own| own.is_some_and(|own| own.snapshot.state == PullRequestState::Closed))
+    }
+
+    /// Attaches pull requests that recently active sessions opened to their
+    /// streams. Older ones are found by the repositories' listings.
+    fn attach_opened_by_sessions(&self, now: Timestamp, report: &mut SyncReport) {
+        let since = Timestamp::from_millis(now.as_millis() - schedule::SESSION_EVIDENCE);
+        let opened = match self
+            .lock()
+            .and_then(|conn| opened_by_sessions(&conn, Some(since)))
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                report.errors.push(error.to_string());
+                return;
+            }
+        };
+        let mut attached = std::collections::HashSet::new();
+        for opened in opened {
+            if self.is_stopping() {
+                break;
+            }
+            if attached.contains(&opened.stream_id) {
+                continue;
+            }
+            let known = self
+                .lock()
+                .and_then(|conn| store::by_number(&conn, &opened.repo, opened.number));
+            if !matches!(known, Ok(None)) {
+                continue;
+            }
+            let observation = if self.stream_has_closed_pull_request(opened.stream_id) {
+                match self.fetch_snapshot(&opened.repo, opened.number) {
+                    Ok(snapshot) if snapshot.state == PullRequestState::Closed => continue,
+                    Ok(snapshot) => Some(CoreObservation::PullRequest(Box::new(snapshot))),
+                    Err(error) => {
+                        report.errors.push(error.to_string());
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            match self.dispatch_with_observation(
+                Actor::Sync,
+                Action::AttachPullRequest {
+                    stream_id: opened.stream_id,
+                    number: Some(opened.number),
+                },
+                observation,
+            ) {
+                Ok(_) => {
+                    report.discovered += 1;
+                    let _new = attached.insert(opened.stream_id);
+                }
+                Err(error) => report.errors.push(error.to_string()),
+            }
+        }
+    }
+
+    /// Bound searches globally and cache each repository for five minutes.
+    fn sync_mentions(&self, repo: &RepoRef, report: &mut SyncReport) {
+        if self.is_stopping() {
+            return;
+        }
+        let now = self.now();
+        if let Ok(mut schedule) = self.sync_schedule.lock() {
+            if schedule
+                .last_mention_search
+                .is_some_and(|last| now < last.plus_millis(3_000))
+                || schedule
+                    .mention_checked
+                    .get(&repo.key())
+                    .is_some_and(|last| now < last.plus_millis(300_000))
+            {
+                return;
+            }
+            schedule.last_mention_search = Some(now);
+            let _previous = schedule.mention_checked.insert(repo.key(), now);
+        }
+        match self.deps.github.mentioned_pull_requests(repo) {
+            Ok(numbers) => {
+                if let Ok(mut schedule) = self.sync_schedule.lock() {
+                    let _previous = schedule.mentioned.insert(repo.key(), numbers);
+                }
+            }
+            Err(error) => report.errors.push(format!("{repo} mentions: {error}")),
+        }
+    }
+
+    /// Lists open PRs and fetches changed or newly discovered ones.
+    fn sync_repository(
+        &self,
+        repository: &Repository,
+        plan: &mut SyncPlan,
+        report: &mut SyncReport,
+        now: Timestamp,
+    ) {
+        let Some(repo) = &repository.repo else {
+            return;
+        };
+        if let Ok(mut schedule) = self.sync_schedule.lock() {
+            let _previous = schedule.repository_listed.insert(repository.id, now);
+        }
+        let listed = match self.deps.github.list_open_pull_requests(repo) {
+            Ok(listed) => listed,
+            Err(error) => {
+                report.errors.push(format!("{repo}: {error}"));
+                return;
+            }
+        };
+        self.sync_mentions(repo, report);
+        let known = match self.lock().and_then(|conn| store::open(&conn)) {
+            Ok(open) => open
+                .into_iter()
+                .filter(|pull_request| pull_request.repo.key() == repo.key())
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                report.errors.push(error.to_string());
+                return;
+            }
+        };
+        let complete =
+            listed.len() < usize::try_from(OPEN_PULL_REQUEST_LIMIT).unwrap_or(usize::MAX);
+        for pull_request in &known {
+            let listing = listed
+                .iter()
+                .find(|listing| listing.number == pull_request.snapshot.number);
+            match listing {
+                Some(listing)
+                    if listing.matches(&pull_request.snapshot)
+                        && !self.sync_schedule.lock().is_ok_and(|schedule| {
+                            !pull_request.snapshot.viewer_mentioned
+                                && schedule.mentioned.get(&repo.key()).is_some_and(|numbers| {
+                                    numbers.contains(&pull_request.snapshot.number)
+                                })
+                        }) =>
+                {
+                    if !pull_request.snapshot.is_yours()
+                        && !pull_request.snapshot.review_requested_from_viewer
+                    {
+                        plan.pull_requests
+                            .retain(|planned| planned.id != pull_request.id);
+                        report.checked += 1;
+                        self.mark_checked(Some(pull_request.id), None, now);
+                    }
+                }
+                Some(_) => plan.fetch(pull_request),
+                // Gone from a complete list of open ones: merged or closed.
+                None if complete => plan.fetch(pull_request),
+                None => {}
+            }
+        }
+        let mut new: Vec<ListedPullRequest> = listed
+            .into_iter()
+            .filter(|listing| {
+                !known
+                    .iter()
+                    .any(|pull_request| pull_request.snapshot.number == listing.number)
+            })
+            .collect();
+        new.sort_by_key(|listing| listing.number);
+        for listing in new.into_iter().take_while(|_| !self.is_stopping()) {
+            // Known but not open (for example a reopened one): refresh finds it.
+            let recorded = self
+                .lock()
+                .and_then(|conn| store::by_number(&conn, repo, listing.number));
+            match recorded {
+                Ok(Some(pull_request)) => {
+                    plan.fetch(&pull_request);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    report.errors.push(error.to_string());
+                    continue;
+                }
+            }
+            match self.dispatch(
+                Actor::Sync,
+                Action::TrackPullRequest {
+                    repository_id: repository.id,
+                    number: listing.number,
+                },
+            ) {
+                Ok(outcome) => {
+                    report.discovered += 1;
+                    // In place of a closed one, it wakes the stream like a reopened one.
+                    if let ActionOutcome::PullRequestRecorded { pull_request, .. } = &outcome {
+                        let closed = PullRequestSnapshot {
+                            state: PullRequestState::Closed,
+                            ..pull_request.snapshot.clone()
+                        };
+                        self.follow_pull_request(&closed, &outcome, report);
+                    }
+                }
+                Err(error) => report.errors.push(error.to_string()),
+            }
+        }
+    }
+
+    /// What a pull request's change means for its stream when sync made the
+    /// stream: merged or closed marks it done, reopening makes it active, and a
+    /// done stream wakes when the change makes it need you. Streams people
+    /// made are left alone; they decide when those are done.
+    fn finish_team_transition(
+        &self,
+        before: &PullRequestSnapshot,
+        outcome: &ActionOutcome,
+        report: &mut SyncReport,
+    ) {
+        let ActionOutcome::PullRequestRecorded {
+            stream,
+            pull_request,
+            ..
+        } = outcome
+        else {
+            return;
+        };
+        if before.state == PullRequestState::Open
+            && pull_request.snapshot.state != PullRequestState::Open
+            && stream.attention != Attention::Done
+            && self
+                .lock()
+                .and_then(|conn| {
+                    crate::status::involvement(&conn, stream, Some(&pull_request.snapshot))
+                })
+                .is_ok_and(|(involvement, _)| involvement == crate::status::Involvement::Team)
+        {
+            match self.dispatch(
+                Actor::Sync,
+                Action::SetAttention {
+                    stream_id: stream.id,
+                    change: AttentionChange::Done,
+                },
+            ) {
+                Ok(_) => report.attention_changed += 1,
+                Err(error) => report.errors.push(error.to_string()),
+            }
+        }
+    }
+
+    fn follow_pull_request(
+        &self,
+        before: &PullRequestSnapshot,
+        outcome: &ActionOutcome,
+        report: &mut SyncReport,
+    ) {
+        let ActionOutcome::PullRequestRecorded {
+            stream,
+            pull_request,
+            ..
+        } = outcome
+        else {
+            return;
+        };
+        if stream.origin != StreamOrigin::PullRequestSync {
+            return;
+        }
+        // A merged or closed PR doesn't finish the stream's work, so sync never
+        // closes it. New qualifying activity reopens one marked done.
+        let after = &pull_request.snapshot;
+        let reopened = before.state != PullRequestState::Open;
+        let newly_needed =
+            readiness::pull_request_needs_you(after) && !readiness::pull_request_needs_you(before);
+        if after.state == PullRequestState::Open
+            && stream.attention == Attention::Done
+            && (reopened || newly_needed)
+        {
+            match self.dispatch(
+                Actor::Sync,
+                Action::SetAttention {
+                    stream_id: stream.id,
+                    change: AttentionChange::Active,
+                },
+            ) {
+                Ok(_) => report.attention_changed += 1,
+                Err(error) => report.errors.push(error.to_string()),
+            }
+        }
+    }
+
+    fn mark_checked(
+        &self,
+        pull_request: Option<PullRequestId>,
+        stream: Option<StreamId>,
+        now: Timestamp,
+    ) {
+        if let Ok(mut schedule) = self.sync_schedule.lock() {
+            if let Some(id) = pull_request {
+                let _previous = schedule.pull_request_checked.insert(id, now);
+            }
+            if let Some(id) = stream {
+                let _previous = schedule.discovery_checked.insert(id, now);
+            }
+        }
+    }
+
+    /// What to check this pass: everything, or only what the schedule says is due.
+    fn sync_plan(&self, only_due: bool, now: Timestamp) -> Result<SyncPlan, CoreError> {
+        let (repositories, open, branches, pr_changes, session_activity, turn_completions) = {
+            let conn = self.lock()?;
+            (
+                db::all_repositories(&conn)?,
+                store::open(&conn)?,
+                discoverable_branches(&conn)?,
+                last_pull_request_changes(&conn)?,
+                last_session_activity(&conn)?,
+                last_turn_completions(
+                    &conn,
+                    Timestamp::from_millis(now.as_millis() - schedule::SESSION_EVIDENCE),
+                )?,
+            )
+        };
+        if !only_due {
+            return Ok(SyncPlan {
+                repositories,
+                pull_requests: open,
+                branches,
+            });
+        }
+        let (focused, focus_pending, pr_checked, discovery_checked, repository_listed) = {
+            let mut schedule = self
+                .sync_schedule
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)?;
+            let focus_pending = schedule.focus_pending.take();
+            (
+                schedule.focused,
+                focus_pending,
+                schedule.pull_request_checked.clone(),
+                schedule.discovery_checked.clone(),
+                schedule.repository_listed.clone(),
+            )
+        };
+        let is_due = |last: Option<&Timestamp>, interval: i64| {
+            last.is_none_or(|last| now.as_millis() - last.as_millis() >= interval)
+        };
+        // Only ask for the budget when something might be due; it's a subprocess.
+        let mut budget: Option<Option<(u64, u64)>> = None;
+        let mut budget_for = |interval: i64| {
+            let remaining =
+                *budget.get_or_insert_with(|| self.deps.github.rate_limit().ok().flatten());
+            schedule::with_budget(interval, remaining)
+        };
+        let mut due_repositories = Vec::new();
+        for repository in repositories {
+            if is_due(repository_listed.get(&repository.id), schedule::LISTING) {
+                let interval = budget_for(schedule::LISTING);
+                if is_due(repository_listed.get(&repository.id), interval) {
+                    due_repositories.push(repository);
+                }
+            }
+        }
+        let mut pull_requests = Vec::new();
+        for pull_request in open {
+            let heat = schedule::Heat {
+                focused: focused == Some(pull_request.stream_id),
+                last_change: pr_changes.get(&pull_request.id).copied(),
+            };
+            let interval = schedule::pull_request_interval(&pull_request.snapshot, heat, now);
+            let just_focused = focus_pending == Some(pull_request.stream_id);
+            if just_focused || is_due(pr_checked.get(&pull_request.id), interval) {
+                let interval = budget_for(interval);
+                if just_focused || is_due(pr_checked.get(&pull_request.id), interval) {
+                    pull_requests.push(pull_request);
+                }
+            }
+        }
+        let mut due_branches = Vec::new();
+        for (stream_id, repo, branch) in branches {
+            let last_session = session_activity.get(&stream_id).copied();
+            let last_checked = discovery_checked.get(&stream_id);
+            let turn_completed_since = turn_completions
+                .get(&stream_id)
+                .is_some_and(|completed| last_checked.is_some_and(|checked| completed > checked));
+            let heat = schedule::Heat {
+                focused: focused == Some(stream_id),
+                last_change: last_session,
+            };
+            let base = schedule::discovery_interval(heat, now);
+            let interval = if turn_completed_since { 0 } else { base };
+            if is_due(last_checked, interval) {
+                let budgeted = if turn_completed_since {
+                    budget_for(base).saturating_sub(base)
+                } else {
+                    budget_for(base)
+                };
+                if is_due(last_checked, budgeted) {
+                    due_branches.push((stream_id, repo, branch));
+                }
+            }
+        }
+        Ok(SyncPlan {
+            repositories: due_repositories,
+            pull_requests,
+            branches: due_branches,
+        })
+    }
+}
+
+/// Branches of streams that aren't done and have no pull request yet, where
+/// one may appear. A later one from the same branch is found by the listing.
+fn discoverable_branches(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(StreamId, RepoRef, String)>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT e.stream_id, p.github_owner, p.github_name, e.branch
+         FROM environments e
+         JOIN streams s ON s.id = e.stream_id
+         JOIN repositories p ON p.id = e.repository_id
+         WHERE s.attention != 'done' AND p.github_owner IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM pull_requests pr WHERE pr.stream_id = s.id AND pr.state != 'closed'
+           )",
+    )?;
+    let rows = statement
+        .query_map(params![], |row| {
+            Ok((
+                row.get::<_, StreamId>(0)?,
+                RepoRef {
+                    owner: row.get(1)?,
+                    name: row.get(2)?,
+                },
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// A pull request a stream's session opened: `gh pr create` printed its address.
+struct OpenedBySession {
+    stream_id: StreamId,
+    repo: RepoRef,
+    number: u32,
+}
+
+/// Pull requests that sessions said they opened, oldest first, for streams
+/// that aren't done and have no pull request yet. Agents may open one from a
+/// branch of their own, which branch discovery can't see. `active_since`
+/// limits the search to sessions active since then.
+fn opened_by_sessions(
+    conn: &rusqlite::Connection,
+    active_since: Option<Timestamp>,
+) -> Result<Vec<OpenedBySession>, CoreError> {
+    // CROSS JOIN keeps SQLite from scanning every transcript item: it walks
+    // streams, their sessions, then each session's commands by type index.
+    let mut statement = conn.prepare(
+        "SELECT st.id, p.github_owner, p.github_name, json_extract(i.item_json, '$.output')
+         FROM streams st
+         CROSS JOIN sessions s
+         CROSS JOIN session_items i
+         JOIN repositories p ON p.id = st.repository_id
+         WHERE s.stream_id = st.id AND i.session_id = s.id
+           AND st.attention != 'done' AND p.github_owner IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM pull_requests pr WHERE pr.stream_id = st.id AND pr.state != 'closed'
+           )
+           AND (?1 IS NULL OR s.updated_at >= ?1 OR i.completed_at >= ?1)
+           AND json_extract(i.item_json, '$.type') = 'command'
+           AND json_extract(i.item_json, '$.command') LIKE '%pr create%'
+         ORDER BY i.completed_at, i.seq",
+    )?;
+    let rows = statement.query_map(params![active_since], |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            RepoRef {
+                owner: row.get(1)?,
+                name: row.get(2)?,
+            },
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut opened = Vec::new();
+    for row in rows {
+        let (stream_id, repo, output) = row?;
+        for number in pull_request_numbers(output.as_deref().unwrap_or_default(), &repo) {
+            opened.push(OpenedBySession {
+                stream_id,
+                repo: repo.clone(),
+                number,
+            });
+        }
+    }
+    Ok(opened)
+}
+
+/// Numbers of `repo`'s pull requests whose addresses appear in `text`.
+fn pull_request_numbers(text: &str, repo: &RepoRef) -> Vec<u32> {
+    let prefix = format!("{}/pull/", repo.key());
+    text.split("github.com/")
+        .skip(1)
+        .filter_map(|rest| {
+            let head = rest.get(..prefix.len())?;
+            if !head.eq_ignore_ascii_case(&prefix) {
+                return None;
+            }
+            let digits: String = rest
+                .get(prefix.len()..)?
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// The stream in `repository_id` whose worktree is on `branch`, if any. A live
+/// worktree wins over a retired one.
+fn stream_on_branch(
+    conn: &rusqlite::Connection,
+    repository_id: RepositoryId,
+    branch: &str,
+) -> Result<Option<StreamId>, CoreError> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT stream_id FROM environments WHERE repository_id = ?1 AND branch = ?2
+             ORDER BY state = 'active' DESC, created_at DESC LIMIT 1",
+            params![repository_id, branch],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// A stream title from a pull request's title, within the title limit.
+fn pull_request_title(snapshot: &PullRequestSnapshot) -> String {
+    let title: String = snapshot.title.chars().take(MAX_TITLE_CHARS).collect();
+    validate_title(&title).unwrap_or_else(|_empty| format!("#{}", snapshot.number))
+}
+
+/// Whether `new` may take `own`'s place as its stream's pull request: only
+/// when `own` was closed without merging, and not by another closed one (a
+/// branch's closed pull requests would otherwise take turns).
+fn replaces(own: &PullRequest, new: &PullRequestSnapshot) -> bool {
+    own.snapshot.state == PullRequestState::Closed && new.state != PullRequestState::Closed
+}
+
+fn has_pull_request(stream: &Stream, own: &PullRequest) -> CoreError {
+    CoreError::Conflict {
+        message: format!(
+            "This stream already has #{}; a stream has one pull request. Add a sub-stream for another.",
+            own.snapshot.number
+        ),
+        stream_id: Some(stream.id),
+        repository_id: stream.repository_id,
+    }
+}
+
+fn already_attached(existing: &PullRequest) -> CoreError {
+    CoreError::Conflict {
+        message: format!(
+            "#{} already belongs to another stream; a pull request belongs to exactly one stream.",
+            existing.snapshot.number
+        ),
+        stream_id: Some(existing.stream_id),
+        repository_id: None,
+    }
+}

@@ -1,0 +1,508 @@
+[
+  {
+    "definition": {
+      "id": "0192f000-0000-7000-8000-000000000001",
+      "name": "Dependency audit",
+      "repositoryIds": ["0192f000-0000-7000-8000-00000000000a"],
+      "failurePolicy": "pause_after_failures",
+      "requiresReview": false,
+      "memoryEnabled": true,
+      "target": {
+        "kind": "new_stream"
+      },
+      "nodes": [
+        {
+          "id": "audit-trigger",
+          "label": "Weekday mornings",
+          "body": {
+            "kind": "trigger",
+            "source": {
+              "kind": "schedule",
+              "schedule": {
+                "kind": "weekly",
+                "days": [
+                  "monday",
+                  "tuesday",
+                  "wednesday",
+                  "thursday",
+                  "friday"
+                ],
+                "time": "07:00"
+              },
+              "timeZone": "America/Los_Angeles"
+            },
+            "bindings": []
+          }
+        },
+        {
+          "id": "audit-agent",
+          "label": "Audit dependencies",
+          "body": {
+            "kind": "agent_task",
+            "taskDefinitionId": null,
+            "instructions": "Check the repository's dependencies for new advisories and outdated majors. Open a pull request with safe upgrades and list anything that needs a person.",
+            "executionPolicy": {
+              "kind": "ordinary"
+            },
+            "model": null,
+            "effort": null,
+            "resultSchema": null,
+            "outputs": []
+          }
+        },
+        {
+          "id": "audit-review",
+          "label": "Review the result",
+          "body": {
+            "kind": "human_review",
+            "question": "Does the upgrade PR look right?",
+            "choices": [
+              {
+                "id": "choice-0",
+                "label": "Looks good"
+              },
+              {
+                "id": "choice-1",
+                "label": "Needs changes"
+              }
+            ],
+            "answerVariable": "verdict"
+          }
+        },
+        {
+          "id": "audit-fix",
+          "label": "Address the review",
+          "body": {
+            "kind": "agent_task",
+            "taskDefinitionId": null,
+            "instructions": "The reviewer answered “{{verdict}}”. Work through their comments on the pull request.",
+            "executionPolicy": {
+              "kind": "ordinary"
+            },
+            "model": null,
+            "effort": null,
+            "resultSchema": null,
+            "outputs": []
+          }
+        },
+        {
+          "id": "audit-end",
+          "label": "Done",
+          "body": {
+            "kind": "end",
+            "outcome": "succeeded",
+            "resolveStream": false
+          }
+        },
+        {
+          "id": "audit-failed",
+          "label": "Failed",
+          "body": {
+            "kind": "end",
+            "outcome": "failed",
+            "resolveStream": false
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "audit-trigger:next->audit-agent",
+          "from": "audit-trigger",
+          "port": "next",
+          "to": "audit-agent"
+        },
+        {
+          "id": "audit-agent:next->audit-review",
+          "from": "audit-agent",
+          "port": "next",
+          "to": "audit-review"
+        },
+        {
+          "id": "audit-agent:failed->audit-failed",
+          "from": "audit-agent",
+          "port": "failed",
+          "to": "audit-failed"
+        },
+        {
+          "id": "audit-review:choice-0->audit-end",
+          "from": "audit-review",
+          "port": "choice-0",
+          "to": "audit-end"
+        },
+        {
+          "id": "audit-review:choice-1->audit-fix",
+          "from": "audit-review",
+          "port": "choice-1",
+          "to": "audit-fix"
+        },
+        {
+          "id": "audit-fix:next->audit-review",
+          "from": "audit-fix",
+          "port": "next",
+          "to": "audit-review"
+        }
+      ]
+    },
+    "problems": []
+  },
+  {
+    "definition": {
+      "id": "0192f000-0000-7000-8000-000000000002",
+      "name": "Deployment monitor",
+      "repositoryIds": ["0192f000-0000-7000-8000-00000000000a"],
+      "failurePolicy": "pause_after_failures",
+      "requiresReview": false,
+      "memoryEnabled": true,
+      "target": {
+        "kind": "new_stream"
+      },
+      "nodes": [
+        {
+          "id": "mon-trigger",
+          "label": "PR merged",
+          "body": {
+            "kind": "trigger",
+            "source": {
+              "kind": "pull_request_merged"
+            },
+            "bindings": [
+              "pull_request_url",
+              "merge_sha"
+            ]
+          }
+        },
+        {
+          "id": "mon-check",
+          "label": "Check the deployment",
+          "body": {
+            "kind": "agent_task",
+            "taskDefinitionId": null,
+            "instructions": "Use the deployment-monitor skill to check whether {{merge_sha}} from {{pull_request_url}} is healthy in production. Report disposition continue, complete, or attention with your evidence.",
+            "executionPolicy": {
+              "kind": "observation",
+              "tools": []
+            },
+            "model": null,
+            "effort": null,
+            "resultSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"disposition\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"continue\",\n        \"complete\",\n        \"attention\"\n      ]\n    },\n    \"summary\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"disposition\",\n    \"summary\"\n  ],\n  \"additionalProperties\": false\n}",
+            "outputs": [
+              "disposition",
+              "summary"
+            ]
+          }
+        },
+        {
+          "id": "mon-branch",
+          "label": "What did it find?",
+          "body": {
+            "kind": "branch",
+            "conditions": [
+              {
+                "id": "mon-continue",
+                "label": "Keep watching",
+                "variable": "disposition",
+                "operator": "equals",
+                "value": "continue"
+              },
+              {
+                "id": "mon-attention",
+                "label": "Problem",
+                "variable": "disposition",
+                "operator": "equals",
+                "value": "attention"
+              }
+            ]
+          }
+        },
+        {
+          "id": "mon-wait",
+          "label": "Wait five minutes",
+          "body": {
+            "kind": "wait",
+            "until": {
+              "kind": "duration",
+              "minutes": 5
+            }
+          }
+        },
+        {
+          "id": "mon-attention-end",
+          "label": "Needs a person",
+          "body": {
+            "kind": "end",
+            "outcome": "attention",
+            "resolveStream": false
+          }
+        },
+        {
+          "id": "mon-healthy",
+          "label": "Healthy",
+          "body": {
+            "kind": "end",
+            "outcome": "succeeded",
+            "resolveStream": true
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "mon-trigger:next->mon-check",
+          "from": "mon-trigger",
+          "port": "next",
+          "to": "mon-check"
+        },
+        {
+          "id": "mon-check:next->mon-branch",
+          "from": "mon-check",
+          "port": "next",
+          "to": "mon-branch"
+        },
+        {
+          "id": "mon-branch:mon-continue->mon-wait",
+          "from": "mon-branch",
+          "port": "mon-continue",
+          "to": "mon-wait"
+        },
+        {
+          "id": "mon-branch:mon-attention->mon-attention-end",
+          "from": "mon-branch",
+          "port": "mon-attention",
+          "to": "mon-attention-end"
+        },
+        {
+          "id": "mon-branch:otherwise->mon-healthy",
+          "from": "mon-branch",
+          "port": "otherwise",
+          "to": "mon-healthy"
+        },
+        {
+          "id": "mon-wait:next->mon-check",
+          "from": "mon-wait",
+          "port": "next",
+          "to": "mon-check"
+        }
+      ]
+    },
+    "problems": []
+  },
+  {
+    "definition": {
+      "id": "0192f000-0000-7000-8000-000000000003",
+      "name": "Triggered AI ready",
+      "repositoryIds": ["0192f000-0000-7000-8000-00000000000a"],
+      "failurePolicy": "pause_after_failures",
+      "requiresReview": false,
+      "memoryEnabled": true,
+      "target": {
+        "kind": "new_stream"
+      },
+      "nodes": [
+        {
+          "id": "issue-trigger",
+          "label": "Issue labelled AI ready",
+          "body": {
+            "kind": "trigger",
+            "source": {
+              "kind": "webhook",
+              "triggerId": null
+            },
+            "bindings": [
+              "issue_id",
+              "issue_url"
+            ]
+          }
+        },
+        {
+          "id": "issue-implement",
+          "label": "Implement the issue",
+          "body": {
+            "kind": "agent_task",
+            "taskDefinitionId": null,
+            "instructions": "Read Linear issue {{issue_id}} at {{issue_url}}, including comments and attachments. Carry out its requested work, run the repository checks, and open a pull request when done. Say whether you opened one.",
+            "executionPolicy": {
+              "kind": "ordinary"
+            },
+            "model": null,
+            "effort": null,
+            "resultSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"opened_pull_request\": {\n      \"type\": \"boolean\"\n    },\n    \"blocker\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"opened_pull_request\",\n    \"blocker\"\n  ],\n  \"additionalProperties\": false\n}",
+            "outputs": [
+              "opened_pull_request",
+              "blocker"
+            ]
+          }
+        },
+        {
+          "id": "issue-branch",
+          "label": "Did it open a PR?",
+          "body": {
+            "kind": "branch",
+            "conditions": [
+              {
+                "id": "issue-opened",
+                "label": "Yes",
+                "variable": "opened_pull_request",
+                "operator": "equals",
+                "value": "true"
+              }
+            ]
+          }
+        },
+        {
+          "id": "issue-wait-review",
+          "label": "Wait for review",
+          "body": {
+            "kind": "wait",
+            "until": {
+              "kind": "pr_condition",
+              "rule": "pr_changes_requested"
+            }
+          }
+        },
+        {
+          "id": "issue-address",
+          "label": "Address the review",
+          "body": {
+            "kind": "agent_task",
+            "taskDefinitionId": null,
+            "instructions": "Work through the review on your pull request.",
+            "executionPolicy": {
+              "kind": "ordinary"
+            },
+            "model": null,
+            "effort": null,
+            "resultSchema": null,
+            "outputs": []
+          }
+        },
+        {
+          "id": "issue-blocked",
+          "label": "Blocked",
+          "body": {
+            "kind": "end",
+            "outcome": "attention",
+            "resolveStream": false
+          }
+        },
+        {
+          "id": "issue-done",
+          "label": "Done",
+          "body": {
+            "kind": "end",
+            "outcome": "succeeded",
+            "resolveStream": false
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "issue-trigger:next->issue-implement",
+          "from": "issue-trigger",
+          "port": "next",
+          "to": "issue-implement"
+        },
+        {
+          "id": "issue-implement:next->issue-branch",
+          "from": "issue-implement",
+          "port": "next",
+          "to": "issue-branch"
+        },
+        {
+          "id": "issue-implement:failed->issue-blocked",
+          "from": "issue-implement",
+          "port": "failed",
+          "to": "issue-blocked"
+        },
+        {
+          "id": "issue-branch:issue-opened->issue-wait-review",
+          "from": "issue-branch",
+          "port": "issue-opened",
+          "to": "issue-wait-review"
+        },
+        {
+          "id": "issue-branch:otherwise->issue-blocked",
+          "from": "issue-branch",
+          "port": "otherwise",
+          "to": "issue-blocked"
+        },
+        {
+          "id": "issue-wait-review:next->issue-address",
+          "from": "issue-wait-review",
+          "port": "next",
+          "to": "issue-address"
+        },
+        {
+          "id": "issue-address:next->issue-done",
+          "from": "issue-address",
+          "port": "next",
+          "to": "issue-done"
+        }
+      ]
+    },
+    "problems": [
+      {
+        "nodeId": "issue-trigger",
+        "message": "Choose a webhook trigger."
+      }
+    ]
+  },
+  {
+    "definition": {
+      "id": "0192f000-0000-7000-8000-000000000004",
+      "name": "Close merged streams",
+      "repositoryIds": ["0192f000-0000-7000-8000-00000000000a"],
+      "failurePolicy": "pause_after_failures",
+      "requiresReview": false,
+      "memoryEnabled": true,
+      "target": {
+        "kind": "trigger_stream"
+      },
+      "nodes": [
+        {
+          "id": "close-trigger",
+          "label": "PR merged",
+          "body": {
+            "kind": "trigger",
+            "source": {
+              "kind": "pull_request_merged"
+            },
+            "bindings": [
+              "pull_request_url"
+            ]
+          }
+        },
+        {
+          "id": "close-done",
+          "label": "Mark stream done",
+          "body": {
+            "kind": "direct_action",
+            "action": "mark_stream_done"
+          }
+        },
+        {
+          "id": "close-end",
+          "label": "Done",
+          "body": {
+            "kind": "end",
+            "outcome": "succeeded",
+            "resolveStream": false
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "close-trigger:next->close-done",
+          "from": "close-trigger",
+          "port": "next",
+          "to": "close-done"
+        },
+        {
+          "id": "close-done:next->close-end",
+          "from": "close-done",
+          "port": "next",
+          "to": "close-end"
+        }
+      ]
+    },
+    "problems": []
+  }
+]

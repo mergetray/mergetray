@@ -1,0 +1,22 @@
+---
+title: Repositories and worktrees
+description: Choose a local repository and decide where a stream edits its files.
+sidebar:
+  order: 1
+---
+
+Open **Settings → Repositories → Add repository**. Use **Choose…** to select an existing Git repository, or enter its folder path and select **Check**. Confirm the folder and default branch, then choose **Add repository**. A local repository works without a remote. Linking and opening pull requests needs a GitHub repository.
+
+Each repository card has a **Default workflow** menu for new streams and an **Agent project config** setting controlling whether Codex, Claude Code, Pi, and Antigravity can load repository settings, hooks, extensions, and MCP servers across its worktrees (repositories already trusted in `~/.codex/config.toml` are trusted automatically for Codex until overridden here). See [Run a workflow in a stream](/docs/workflows/run-a-workflow-in-a-stream/#switch-workflows-or-change-the-repository-default) and [Choose agents, models, and permissions](/docs/agents/choose-agents-models-and-permissions/).
+
+## Choose where to work
+
+In a new stream, select **Repository** under the title before starting work. The footer shows **New worktree**. Leave that selected to give the stream its own folder and branch based on the repository’s default branch. Opening a terminal or starting a coding session creates the folder when you need it.
+
+Choose **Local checkout** in the footer if you want the stream to edit the files in the folder you registered. Your editor, terminal, and agent then share the same files, including uncommitted edits. For a stream created by pull request sync, **Check out** opens the pull request’s branch, using its existing worktree when available.
+
+## Return to a worktree
+
+**Clean up worktree** removes a MergeTray-created folder and keeps its branch. Commit work you want to keep and close running terminals before cleanup. Choose **Recreate worktree** to return to the branch and its commits. If the registered repository itself is missing, restore it at the path MergeTray shows first.
+
+For a local checkout or an existing worktree that the stream stopped using, choose **Use local checkout again** or **Use worktree again** to reconnect to its folder.

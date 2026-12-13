@@ -1,0 +1,201 @@
+//! Workflow and trigger configuration without source credentials.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::actions::{Action, Actor};
+use crate::error::CoreError;
+use crate::ids::{RepositoryId, TriggerId, TriggerSourceId, WorkflowId};
+use crate::service::Core;
+use crate::triggers::TriggerDefinition;
+use crate::triggers::sources::{SourceDefinition, TriggerSourceInput};
+use crate::workflows::WorkflowDefinition;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceInput {
+    definition: SourceDefinition,
+    #[serde(default)]
+    include_existing: bool,
+}
+
+impl From<SourceInput> for TriggerSourceInput {
+    fn from(input: SourceInput) -> Self {
+        Self {
+            definition: input.definition,
+            secret: None,
+            include_existing: input.include_existing,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "tool",
+    content = "arguments",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Request {
+    ListWorkflowTargets {},
+    ListStreamWorkflows {},
+    ListWorkflows {},
+    GetWorkflow {
+        workflow_id: WorkflowId,
+    },
+    CreateWorkflow {
+        repository_id: Option<RepositoryId>,
+        time_zone: String,
+    },
+    EditWorkflow {
+        expected_revision: u32,
+        definition: WorkflowDefinition,
+    },
+    EnableWorkflow {
+        workflow_id: WorkflowId,
+    },
+    PauseWorkflow {
+        workflow_id: WorkflowId,
+    },
+    ArchiveWorkflow {
+        workflow_id: WorkflowId,
+    },
+    ListTriggers {},
+    GetTrigger {
+        trigger_id: TriggerId,
+    },
+    ListTriggerDeliveries {
+        trigger_id: TriggerId,
+        #[serde(default = "default_limit")]
+        limit: u32,
+    },
+    CreateTrigger {
+        definition: TriggerDefinition,
+        source: SourceInput,
+    },
+    EditTrigger {
+        trigger_id: TriggerId,
+        definition: TriggerDefinition,
+    },
+    DeleteTrigger {
+        trigger_id: TriggerId,
+    },
+    SaveTriggerSource {
+        trigger_id: TriggerId,
+        source_id: Option<TriggerSourceId>,
+        source: SourceInput,
+    },
+    EnableTriggerSource {
+        source_id: TriggerSourceId,
+    },
+    PauseTriggerSource {
+        source_id: TriggerSourceId,
+    },
+    DeleteTriggerSource {
+        source_id: TriggerSourceId,
+    },
+}
+
+const fn default_limit() -> u32 {
+    20
+}
+
+pub(crate) fn call(
+    core: &Core,
+    actor: Actor,
+    name: &str,
+    args: &Value,
+) -> Result<Value, CoreError> {
+    let request: Request = super::parse_request(name, args)?;
+    let action = match request {
+        Request::ListWorkflowTargets {} => {
+            return Ok(
+                json!({"repositories": core.list_repositories()?, "streams": core.list_streams()?}),
+            );
+        }
+        Request::ListStreamWorkflows {} => {
+            return Ok(serde_json::to_value(core.attached_workflows()?)?);
+        }
+        Request::ListWorkflows {} => {
+            let mut workflows = core.list_workflows()?;
+            // History stays behind get_workflow, one workflow at a time.
+            for workflow in &mut workflows {
+                workflow.runs.clear();
+            }
+            return Ok(serde_json::to_value(workflows)?);
+        }
+        Request::GetWorkflow { workflow_id } => {
+            return Ok(serde_json::to_value(core.workflow(workflow_id)?)?);
+        }
+        Request::CreateWorkflow {
+            repository_id,
+            time_zone,
+        } => Action::CreateWorkflow {
+            repository_id,
+            time_zone,
+        },
+        Request::EditWorkflow {
+            expected_revision,
+            definition,
+        } => Action::EditWorkflow {
+            expected_revision,
+            definition,
+        },
+        Request::EnableWorkflow { workflow_id } => Action::EnableWorkflow { workflow_id },
+        Request::PauseWorkflow { workflow_id } => Action::PauseWorkflow { workflow_id },
+        Request::ArchiveWorkflow { workflow_id } => Action::ArchiveWorkflow { workflow_id },
+        Request::ListTriggers {} => return Ok(serde_json::to_value(core.list_triggers()?)?),
+        Request::GetTrigger { trigger_id } => {
+            let trigger = core
+                .list_triggers()?
+                .into_iter()
+                .find(|summary| summary.trigger.id == trigger_id)
+                .ok_or_else(|| CoreError::not_found("Trigger", &trigger_id))?;
+            return Ok(serde_json::to_value(trigger)?);
+        }
+        Request::ListTriggerDeliveries { trigger_id, limit } => {
+            return Ok(serde_json::to_value(
+                core.trigger_deliveries(trigger_id, limit)?,
+            )?);
+        }
+        Request::CreateTrigger { definition, source } => Action::CreateTrigger {
+            definition,
+            source: source.into(),
+        },
+        Request::EditTrigger {
+            trigger_id,
+            definition,
+        } => Action::EditTrigger {
+            trigger_id,
+            definition,
+        },
+        Request::DeleteTrigger { trigger_id } => Action::DeleteTrigger { trigger_id },
+        Request::SaveTriggerSource {
+            trigger_id,
+            source_id,
+            source,
+        } => Action::SaveTriggerSource {
+            trigger_id,
+            source_id,
+            source: source.into(),
+        },
+        Request::EnableTriggerSource { source_id } => Action::EnableTriggerSource { source_id },
+        Request::PauseTriggerSource { source_id } => Action::PauseTriggerSource { source_id },
+        Request::DeleteTriggerSource { source_id } => Action::DeleteTriggerSource { source_id },
+    };
+    dispatch_action(core, actor, action)
+}
+
+fn dispatch_action(core: &Core, actor: Actor, action: Action) -> Result<Value, CoreError> {
+    if let Actor::Agent { session_id } = actor {
+        match core.dispatch(actor, action.clone()) {
+            Err(CoreError::WorkflowApprovalRequired(_)) => {
+                let approval_id = core.request_workflow_change(session_id, &action)?;
+                return Ok(json!({"status": "approval_required", "approvalId": approval_id}));
+            }
+            result => return Ok(serde_json::to_value(result?)?),
+        }
+    }
+    Ok(serde_json::to_value(core.dispatch(actor, action)?)?)
+}

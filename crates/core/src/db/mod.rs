@@ -1,0 +1,1151 @@
+//! SQLite persistence: connection setup, migrations, and row mapping.
+
+pub(crate) mod legacy;
+
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use rusqlite::backup::Backup;
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::de::DeserializeOwned;
+
+use crate::actions::{ActionOutcome, ActionRecord, ActionStatus};
+use crate::domain::{
+    Attention, CommentState, Environment, LinkedSource, RepoRef, Repository, SnoozeScope, Stream,
+    StreamClosure, StreamLink, StreamNote, TerminalEndReason, TerminalSession,
+};
+use crate::error::CoreError;
+use crate::events::Event;
+use crate::ids::{ActionId, LinkId, RepositoryId, SessionId, StreamId, TerminalId};
+use crate::time::Timestamp;
+
+/// Ordered migrations. Never edit one that has shipped; append a new one.
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_initial.sql"),
+    include_str!("migrations/0002_agent_access_on_by_default.sql"),
+    include_str!("migrations/0003_remove_runs_in_terminal.sql"),
+];
+
+/// Takes the lock that makes this process the database's only owner, in a
+/// file next to it. The OS releases it when the process ends, however it ends.
+///
+/// Keeps trying for `wait` before giving up: a previous owner that just quit,
+/// or a child process between fork and exec, can hold it briefly.
+pub(crate) fn claim_ownership(path: &Path, wait: Duration) -> Result<File, CoreError> {
+    let file =
+        crate::fs_security::open_or_create_private_file_nofollow(&path.with_extension("lock"))?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                let left = wait.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(OWNERSHIP_RETRY));
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    Err(CoreError::invalid(format!(
+        "Another copy of MergeTray is already using {}. Quit it first.",
+        path.display()
+    )))
+}
+
+/// How long [`claim_ownership`] keeps trying by default.
+pub(crate) const OWNERSHIP_WAIT: Duration = Duration::from_secs(2);
+const OWNERSHIP_RETRY: Duration = Duration::from_millis(50);
+
+pub(crate) fn open(path: Option<&Path>) -> Result<Connection, CoreError> {
+    let Some(path) = path else {
+        return open_in_memory();
+    };
+    prepare_sqlite_file(path)?;
+    let mut conn = Connection::open(path)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    let _mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
+    migrate(&mut conn)?;
+    tighten_sqlite_files(path)?;
+    Ok(conn)
+}
+
+fn prepare_sqlite_file(path: &Path) -> Result<(), CoreError> {
+    match crate::fs_security::create_private_file_nofollow(path) {
+        Ok(_file) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            crate::fs_security::tighten_existing_file(path)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn tighten_sqlite_files(path: &Path) -> Result<(), CoreError> {
+    crate::fs_security::tighten_existing_file(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        crate::fs_security::tighten_existing_file(&PathBuf::from(sidecar))?;
+    }
+    Ok(())
+}
+
+/// Migrated once per process, then copied: replaying every migration for each
+/// in-memory database is most of what a test costs.
+static IN_MEMORY_TEMPLATE: Mutex<Option<Connection>> = Mutex::new(None);
+
+fn open_in_memory() -> Result<Connection, CoreError> {
+    let mut template = IN_MEMORY_TEMPLATE
+        .lock()
+        .map_err(|_poisoned| CoreError::LockPoisoned)?;
+    if template.is_none() {
+        let mut conn = Connection::open_in_memory()?;
+        migrate(&mut conn)?;
+        *template = Some(conn);
+    }
+    let mut conn = Connection::open_in_memory()?;
+    if let Some(template) = template.as_ref() {
+        Backup::new(template, &mut conn)?.run_to_completion(i32::MAX, Duration::ZERO, None)?;
+    }
+    drop(template);
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    Ok(conn)
+}
+
+pub(super) fn latest_schema_version() -> Result<i64, CoreError> {
+    i64::try_from(MIGRATIONS.len()).map_err(|_overflow| CoreError::invalid("too many migrations"))
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
+    let mut current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if legacy::is_pre_squash_schema(conn, current)? {
+        conn.pragma_update(None, "foreign_keys", false)?;
+        let upgraded = legacy::upgrade_to_squashed(conn, current);
+        conn.pragma_update(None, "foreign_keys", true)?;
+        upgraded?;
+        current = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    }
+    let latest = latest_schema_version()?;
+    if current > latest {
+        return Err(CoreError::invalid(format!(
+            "The database is at schema version {current}, but this build only knows version {latest}. \
+             It was probably written by a newer MergeTray."
+        )));
+    }
+    if current == latest {
+        return Ok(());
+    }
+    // SQLite's procedure for schema changes that rebuild a table: foreign keys
+    // off while migrating (it can't change inside a transaction), then check
+    // every reference before turning them back on.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let migrated = apply_migrations(conn, current);
+    conn.pragma_update(None, "foreign_keys", true)?;
+    migrated
+}
+
+fn apply_migrations(conn: &mut Connection, current: i64) -> Result<(), CoreError> {
+    for (version, sql) in (1_i64..).zip(MIGRATIONS.iter()) {
+        if version <= current {
+            continue;
+        }
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        let broken: Option<String> = tx
+            .query_row(
+                "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(table) = broken {
+            return Err(CoreError::invalid(format!(
+                "Migration {version} left broken references in {table}."
+            )));
+        }
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+        tracing::info!(version, "applied database migration");
+    }
+    Ok(())
+}
+
+pub(crate) const SESSION_WORKING_STATES: &str =
+    "('starting', 'working', 'waiting_for_approval', 'waiting_for_input')";
+pub(crate) const WORKFLOW_EXECUTING_STATUSES: &str = "('preparing', 'running')";
+pub(crate) const WORKFLOW_UNFINISHED_STATUSES: &str =
+    "('queued', 'preparing', 'running', 'waiting', 'review')";
+pub(crate) const WORKFLOW_WAITING_STATUSES: &str = "('queued', 'waiting', 'review')";
+
+/// Reads a JSON text column into a typed value.
+pub(crate) fn json_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    parse_json(index, &row.get::<_, String>(index)?)
+}
+
+pub(crate) fn optional_json_column<T: DeserializeOwned>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(index)?
+        .map(|text| parse_json(index, &text))
+        .transpose()
+}
+
+pub(crate) fn parse_json<T: DeserializeOwned>(index: usize, text: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
+    })
+}
+
+// ---- repositories ----------------------------------------------------------------
+
+pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_command, preview_unavailable, preview_teardown_command, preview_url, agent_config_trusted";
+
+pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
+    Ok(Repository {
+        id: row.get(0)?,
+        repo: match row.get::<_, Option<String>>(1)? {
+            Some(owner) => Some(RepoRef {
+                owner,
+                name: row.get(2)?,
+            }),
+            None => None,
+        },
+        clone_path: row.get(3)?,
+        default_branch: row.get(4)?,
+        created_at: row.get(5)?,
+        launch_command: row.get(6)?,
+        checks_command: row.get(7)?,
+        excluded_files: json_column(row, 8)?,
+        merge_method: row
+            .get::<_, Option<String>>(9)?
+            .as_deref()
+            .and_then(crate::pulls::MergeMethod::from_name),
+        preview_command: row.get(10)?,
+        preview_unavailable: row.get(11)?,
+        preview_teardown_command: row.get(12)?,
+        preview_url: row.get(13)?,
+        agent_config_trusted: row.get(14)?,
+    })
+}
+
+pub(crate) fn insert_repository(
+    conn: &Connection,
+    repository: &Repository,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT INTO repositories (id, github_owner, github_name, clone_path, default_branch, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            repository.id,
+            repository.repo.as_ref().map(|repo| &repo.owner),
+            repository.repo.as_ref().map(|repo| &repo.name),
+            repository.clone_path,
+            repository.default_branch,
+            repository.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn update_repository_commands(
+    conn: &Connection,
+    repository: &Repository,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE repositories SET launch_command = ?2, checks_command = ?3, preview_command = ?4, preview_unavailable = ?5, preview_teardown_command = ?6, preview_url = ?7 WHERE id = ?1",
+        params![
+            repository.id,
+            repository.launch_command,
+            repository.checks_command,
+            repository.preview_command,
+            repository.preview_unavailable,
+            repository.preview_teardown_command,
+            repository.preview_url
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn update_repository_merge_method(
+    conn: &Connection,
+    repository: RepositoryId,
+    method: crate::pulls::MergeMethod,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE repositories SET merge_method = ?2 WHERE id = ?1",
+        params![repository, method.name()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn update_repository_excluded_files(
+    conn: &Connection,
+    repository: &Repository,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE repositories SET excluded_files = ?2 WHERE id = ?1",
+        params![
+            repository.id,
+            serde_json::to_string(&repository.excluded_files)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Every repository, by repository name.
+pub(crate) fn all_repositories(conn: &Connection) -> Result<Vec<Repository>, CoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {REPOSITORY_COLUMNS} FROM repositories ORDER BY lower(github_owner), lower(github_name)"
+    ))?;
+    Ok(statement
+        .query_map([], repository_from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn load_repository(
+    conn: &Connection,
+    id: RepositoryId,
+) -> Result<Option<Repository>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {REPOSITORY_COLUMNS} FROM repositories WHERE id = ?1"),
+            params![id],
+            repository_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn require_repository(
+    conn: &Connection,
+    id: RepositoryId,
+) -> Result<Repository, CoreError> {
+    load_repository(conn, id)?.ok_or_else(|| CoreError::not_found("Repository", &id))
+}
+
+pub(crate) fn find_repository_by_repo(
+    conn: &Connection,
+    repo: &RepoRef,
+) -> Result<Option<Repository>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {REPOSITORY_COLUMNS} FROM repositories
+                 WHERE lower(github_owner) = lower(?1) AND lower(github_name) = lower(?2)"
+            ),
+            params![repo.owner, repo.name],
+            repository_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn find_repository_by_path(
+    conn: &Connection,
+    path: &str,
+) -> Result<Option<Repository>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {REPOSITORY_COLUMNS} FROM repositories WHERE clone_path = ?1"),
+            params![path],
+            repository_from_row,
+        )
+        .optional()?)
+}
+
+// ---- streams -----------------------------------------------------------------
+
+pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type";
+
+pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
+    let attention: Attention = row.get(6)?;
+    Ok(Stream {
+        id: row.get(0)?,
+        repository_id: row.get(1)?,
+        parent_id: row.get(2)?,
+        title: row.get(3)?,
+        intent: row.get(4)?,
+        origin: row.get(5)?,
+        attention,
+        snoozed_until: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+        snoozed_at: row.get(10)?,
+        note: match (row.get::<_, Option<String>>(11)?, row.get(12)?) {
+            (Some(text), Some(written_at)) => Some(StreamNote { text, written_at }),
+            _ => None,
+        },
+        parent_relation: row.get(13)?,
+        // Closure columns can outlive a reopen that didn't clear them.
+        closure: row
+            .get::<_, Option<Timestamp>>(15)?
+            .filter(|_| attention == Attention::Done)
+            .map(|closed_at| -> rusqlite::Result<_> {
+                Ok(StreamClosure {
+                    reason: row.get(14)?,
+                    closed_at,
+                    closed_by: row.get(16)?,
+                })
+            })
+            .transpose()?,
+        snooze_scope: row
+            .get::<_, Option<SnoozeScope>>(17)?
+            .filter(|_| attention == Attention::Snoozed),
+        woken_at: row.get(18)?,
+        work_type: row.get(19)?,
+    })
+}
+
+pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT INTO streams (id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at,
+             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        params![
+            stream.id,
+            stream.repository_id,
+            stream.parent_id,
+            stream.title,
+            stream.intent,
+            stream.origin,
+            stream.attention,
+            stream.snoozed_until,
+            stream.created_at,
+            stream.updated_at,
+            stream.parent_relation,
+            stream.closure.as_ref().and_then(|c| c.reason),
+            stream.closure.as_ref().map(|c| c.closed_at),
+            stream.closure.as_ref().and_then(|c| c.closed_by),
+            stream.snoozed_at,
+            stream.snooze_scope,
+            stream.woken_at,
+            stream.work_type
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE streams SET title = ?2, intent = ?3, attention = ?4, snoozed_until = ?5, updated_at = ?6,
+             snoozed_at = ?7, note = ?8, noted_at = ?9, repository_id = ?10, parent_id = ?11,
+             parent_relation = ?12, closure_reason = ?13, closed_at = ?14, closed_by = ?15,
+             snooze_scope = ?16, woken_at = ?17, work_type = ?18
+         WHERE id = ?1",
+        params![
+            stream.id,
+            stream.title,
+            stream.intent,
+            stream.attention,
+            stream.snoozed_until,
+            stream.updated_at,
+            stream.snoozed_at,
+            stream.note.as_ref().map(|note| note.text.as_str()),
+            stream.note.as_ref().map(|note| note.written_at),
+            stream.repository_id,
+            stream.parent_id,
+            stream.parent_relation,
+            stream.closure.as_ref().and_then(|c| c.reason),
+            stream.closure.as_ref().map(|c| c.closed_at),
+            stream.closure.as_ref().and_then(|c| c.closed_by),
+            stream.snooze_scope,
+            stream.woken_at,
+            stream.work_type
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_stream(conn: &Connection, id: StreamId) -> Result<Option<Stream>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {STREAM_COLUMNS} FROM streams WHERE id = ?1"),
+            params![id],
+            stream_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn require_stream(conn: &Connection, id: StreamId) -> Result<Stream, CoreError> {
+    load_stream(conn, id)?.ok_or_else(|| CoreError::not_found("Stream", &id))
+}
+
+/// Whether anything besides its events and read marks belongs to the stream.
+pub(crate) fn stream_has_records(conn: &Connection, id: StreamId) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stream_workflows WHERE stream_id = ?1 AND stage != 'planning')
+             OR EXISTS(SELECT 1 FROM streams WHERE parent_id = ?1)
+             OR EXISTS(SELECT 1 FROM stream_links WHERE stream_id = ?1)
+             OR EXISTS(SELECT 1 FROM environments WHERE stream_id = ?1)
+             OR EXISTS(SELECT 1 FROM sessions WHERE stream_id = ?1)
+             OR EXISTS(SELECT 1 FROM terminals WHERE stream_id = ?1)
+             OR EXISTS(SELECT 1 FROM pull_requests WHERE stream_id = ?1)
+             OR EXISTS(SELECT 1 FROM workflow_runs WHERE stream_id = ?1)
+             OR EXISTS(SELECT 1 FROM workflow_conditions WHERE stream_id = ?1)
+             OR EXISTS(SELECT 1 FROM workflows WHERE state != 'archived'
+                 AND json_extract(definition_json, '$.target.streamId') = ?1)",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Delete a stream with nothing else belonging to it, and its events and read marks.
+pub(crate) fn delete_stream(conn: &Connection, id: StreamId) -> Result<(), CoreError> {
+    let _events = conn.execute("DELETE FROM events WHERE stream_id = ?1", params![id])?;
+    let _marks = conn.execute("DELETE FROM read_marks WHERE stream_id = ?1", params![id])?;
+    let _stream = conn.execute("DELETE FROM streams WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+pub(crate) fn stream_descendants(
+    conn: &Connection,
+    id: StreamId,
+) -> Result<Vec<Stream>, CoreError> {
+    let mut statement = conn.prepare(&format!(
+        "WITH RECURSIVE descendants(id) AS (
+            SELECT id FROM streams WHERE parent_id = ?1
+            UNION ALL
+            SELECT streams.id FROM streams JOIN descendants ON streams.parent_id = descendants.id
+        ) SELECT {STREAM_COLUMNS} FROM streams JOIN descendants USING (id)"
+    ))?;
+    Ok(statement
+        .query_map(params![id], stream_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Whether any stream under `id` is still open, below done ones included.
+pub(crate) fn stream_has_open_descendants(
+    conn: &Connection,
+    id: StreamId,
+) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "WITH RECURSIVE below(id) AS (
+            SELECT id FROM streams WHERE parent_id = ?1
+            UNION SELECT s.id FROM streams s JOIN below ON s.parent_id = below.id
+        ) SELECT EXISTS(SELECT 1 FROM streams JOIN below USING (id) WHERE attention != 'done')",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn stream_has_pull_request(conn: &Connection, id: StreamId) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pull_requests WHERE stream_id = ?1)",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
+// ---- links -------------------------------------------------------------------
+
+pub(crate) const LINK_COLUMNS: &str = "id, stream_id, role, source_json, created_at";
+
+pub(crate) fn link_from_row(row: &Row<'_>) -> rusqlite::Result<StreamLink> {
+    Ok(StreamLink {
+        id: row.get(0)?,
+        stream_id: row.get(1)?,
+        role: row.get(2)?,
+        source: json_column(row, 3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+pub(crate) fn insert_link(conn: &Connection, link: &StreamLink) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT INTO stream_links (id, stream_id, role, kind, external_id, url, source_json, fetched_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            link.id,
+            link.stream_id,
+            link.role,
+            link.source.kind(),
+            link.source.external_id(),
+            link.source.url(),
+            serde_json::to_string(&link.source)?,
+            link.source.fetched_at(),
+            link.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_link(conn: &Connection, id: LinkId) -> Result<Option<StreamLink>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {LINK_COLUMNS} FROM stream_links WHERE id = ?1"),
+            params![id],
+            link_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn delete_link(conn: &Connection, id: LinkId) -> Result<(), CoreError> {
+    let _states = conn.execute("DELETE FROM comment_states WHERE link_id = ?1", params![id])?;
+    let _rows = conn.execute("DELETE FROM stream_links WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// Replaces a link's fetched facts, keeping its identity and role.
+pub(crate) fn update_link_source(conn: &Connection, link: &StreamLink) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE stream_links SET source_json = ?2, url = ?3, fetched_at = ?4 WHERE id = ?1",
+        params![
+            link.id,
+            serde_json::to_string(&link.source)?,
+            link.source.url(),
+            link.source.fetched_at()
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn comment_states_for_stream(
+    conn: &Connection,
+    stream_id: StreamId,
+) -> Result<Vec<CommentState>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT c.link_id, c.comment_id, c.viewed_at, c.snoozed, c.snoozed_until, c.done_at, c.snoozed_at
+         FROM comment_states c JOIN stream_links l ON l.id = c.link_id
+         WHERE l.stream_id = ?1 ORDER BY c.comment_id",
+    )?;
+    Ok(statement
+        .query_map(params![stream_id], comment_state_from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn load_comment_state(
+    conn: &Connection,
+    link_id: LinkId,
+    comment_id: &str,
+) -> Result<Option<CommentState>, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT link_id, comment_id, viewed_at, snoozed, snoozed_until, done_at, snoozed_at
+             FROM comment_states WHERE link_id = ?1 AND comment_id = ?2",
+            params![link_id, comment_id],
+            comment_state_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn save_comment_state(
+    conn: &Connection,
+    state: &CommentState,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT INTO comment_states (link_id, comment_id, viewed_at, snoozed, snoozed_until, done_at, updated_at, snoozed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (link_id, comment_id) DO UPDATE SET viewed_at = ?3, snoozed = ?4,
+             snoozed_until = ?5, done_at = ?6, updated_at = ?7, snoozed_at = ?8",
+        params![
+            state.link_id,
+            state.comment_id,
+            state.viewed_at,
+            state.snoozed,
+            state.snoozed_until,
+            state.done_at,
+            now,
+            state.snoozed_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn comment_state_from_row(row: &Row<'_>) -> rusqlite::Result<CommentState> {
+    Ok(CommentState {
+        link_id: row.get(0)?,
+        comment_id: row.get(1)?,
+        viewed_at: row.get(2)?,
+        snoozed: row.get(3)?,
+        snoozed_until: row.get(4)?,
+        done_at: row.get(5)?,
+        snoozed_at: row.get(6)?,
+    })
+}
+
+/// Ids of every stream linked to an external item, oldest link first.
+pub(crate) fn streams_linked_to(
+    conn: &Connection,
+    kind: &str,
+    external_id: &str,
+) -> Result<Vec<StreamId>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT stream_id FROM stream_links WHERE kind = ?1 AND external_id = ?2 ORDER BY created_at, id",
+    )?;
+    Ok(statement
+        .query_map(params![kind, external_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Whether `stream_id` already links the external item.
+pub(crate) fn stream_links_source(
+    conn: &Connection,
+    stream_id: StreamId,
+    source: &LinkedSource,
+) -> Result<bool, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM stream_links WHERE stream_id = ?1 AND kind = ?2 AND external_id = ?3",
+            params![stream_id, source.kind(), source.external_id()],
+            |_row| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+// ---- events ------------------------------------------------------------------
+
+pub(crate) fn insert_event(conn: &Connection, event: &Event) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT INTO events (id, stream_id, repository_id, action_id, kind, payload_json, occurred_at, recorded_sequence)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT coalesce(max(recorded_sequence), 0) + 1 FROM events))",
+        params![
+            event.id,
+            event.stream_id,
+            event.repository_id,
+            event.action_id,
+            event.payload.kind(),
+            serde_json::to_string(&event.payload)?,
+            event.occurred_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) const EVENT_COLUMNS: &str =
+    "id, stream_id, repository_id, action_id, payload_json, occurred_at";
+
+pub(crate) fn event_from_row(row: &Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        id: row.get(0)?,
+        stream_id: row.get(1)?,
+        repository_id: row.get(2)?,
+        action_id: row.get(3)?,
+        payload: json_column(row, 4)?,
+        occurred_at: row.get(5)?,
+    })
+}
+
+// ---- action log --------------------------------------------------------------
+
+pub(crate) struct ActionStart<'a> {
+    pub id: ActionId,
+    pub actor: crate::actions::Actor,
+    pub kind: &'a str,
+    pub arguments_json: &'a str,
+    pub stream_id: Option<StreamId>,
+    pub started_at: Timestamp,
+}
+
+pub(crate) fn log_action_started(
+    conn: &Connection,
+    start: &ActionStart<'_>,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT INTO actions (id, actor, kind, arguments_json, status, stream_id, started_at, actor_session_id, actor_trigger_id, actor_source_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            start.id,
+            start.actor.kind(),
+            start.kind,
+            start.arguments_json,
+            ActionStatus::Running,
+            start.stream_id,
+            start.started_at,
+            start.actor.session_id(),
+            start.actor.trigger_id(),
+            start.actor.source_id()
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn log_action_succeeded(
+    conn: &Connection,
+    id: ActionId,
+    outcome: &ActionOutcome,
+    finished_at: Timestamp,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE actions SET status = ?2, outcome_json = ?3, finished_at = ?4,
+             stream_id = COALESCE(?5, stream_id), repository_id = COALESCE(?6, repository_id)
+         WHERE id = ?1",
+        params![
+            id,
+            ActionStatus::Succeeded,
+            serde_json::to_string(outcome)?,
+            finished_at,
+            outcome.stream().map(|stream| stream.id),
+            outcome.repository_id()
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn log_action_failed(
+    conn: &Connection,
+    id: ActionId,
+    error: &str,
+    finished_at: Timestamp,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE actions SET status = ?2, error_message = ?3, finished_at = ?4 WHERE id = ?1",
+        params![id, ActionStatus::Failed, error, finished_at],
+    )?;
+    Ok(())
+}
+
+/// Marks actions left running by a previous app process as failed.
+pub(crate) fn fail_interrupted_actions(
+    conn: &Connection,
+    now: Timestamp,
+) -> Result<usize, CoreError> {
+    Ok(conn.execute(
+        "UPDATE actions SET status = ?1, error_message = ?2, finished_at = ?3 WHERE status = ?4",
+        params![
+            ActionStatus::Failed,
+            "Interrupted: the app exited before this action finished.",
+            now,
+            ActionStatus::Running
+        ],
+    )?)
+}
+
+pub(crate) const ACTION_COLUMNS: &str = "id, actor, kind, arguments_json, status, outcome_json, error_message, \
+     stream_id, repository_id, started_at, finished_at, actor_session_id, actor_trigger_id, actor_source_id";
+
+pub(crate) fn action_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRecord> {
+    Ok(ActionRecord {
+        id: row.get(0)?,
+        actor: row.get(1)?,
+        kind: row.get(2)?,
+        arguments: json_column(row, 3)?,
+        status: row.get(4)?,
+        outcome: optional_json_column(row, 5)?,
+        error: row.get(6)?,
+        stream_id: row.get(7)?,
+        repository_id: row.get(8)?,
+        started_at: row.get(9)?,
+        finished_at: row.get(10)?,
+        actor_session_id: row.get(11)?,
+        actor_trigger_id: row.get(12)?,
+        actor_source_id: row.get(13)?,
+    })
+}
+
+// ---- environments ------------------------------------------------------------
+
+pub(crate) const ENVIRONMENT_COLUMNS: &str = "id, stream_id, repository_id, path, branch, base_ref, base_commit, state, created_at, retired_at, kind";
+
+pub(crate) fn environment_from_row(row: &Row<'_>) -> rusqlite::Result<Environment> {
+    Ok(Environment {
+        id: row.get(0)?,
+        stream_id: row.get(1)?,
+        repository_id: row.get(2)?,
+        path: row.get(3)?,
+        branch: row.get(4)?,
+        base_ref: row.get(5)?,
+        base_commit: row.get(6)?,
+        state: row.get(7)?,
+        created_at: row.get(8)?,
+        retired_at: row.get(9)?,
+        kind: row.get(10)?,
+    })
+}
+
+/// Every environment with a worktree meant to exist (not retired).
+pub(crate) fn active_environments(conn: &Connection) -> Result<Vec<Environment>, CoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {ENVIRONMENT_COLUMNS} FROM environments WHERE state = 'active'"
+    ))?;
+    Ok(statement
+        .query_map([], environment_from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn environment_for_stream(
+    conn: &Connection,
+    stream_id: StreamId,
+) -> Result<Option<Environment>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ENVIRONMENT_COLUMNS} FROM environments WHERE stream_id = ?1"),
+            params![stream_id],
+            environment_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn insert_environment(
+    conn: &Connection,
+    environment: &Environment,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT INTO environments (id, stream_id, repository_id, path, branch, base_ref, base_commit, state, created_at, retired_at, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            environment.id,
+            environment.stream_id,
+            environment.repository_id,
+            environment.path,
+            environment.branch,
+            environment.base_ref,
+            environment.base_commit,
+            environment.state,
+            environment.created_at,
+            environment.retired_at,
+            environment.kind
+        ],
+    )?;
+    Ok(())
+}
+
+/// The active environment at `path`, if some stream is using it.
+pub(crate) fn active_environment_at(
+    conn: &Connection,
+    path: &str,
+) -> Result<Option<Environment>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {ENVIRONMENT_COLUMNS} FROM environments WHERE path = ?1 AND state = 'active'"
+            ),
+            params![path],
+            environment_from_row,
+        )
+        .optional()?)
+}
+
+/// Records the branch a local checkout is on now.
+pub(crate) fn update_environment_branch(
+    conn: &Connection,
+    environment: &Environment,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE environments SET branch = ?2 WHERE id = ?1",
+        params![environment.id, environment.branch],
+    )?;
+    Ok(())
+}
+
+/// Records where an environment lives now and what kind it is, after it
+/// moved (a worktree made elsewhere, recreated in MergeTray's folder).
+pub(crate) fn update_environment_location(
+    conn: &Connection,
+    environment: &Environment,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE environments SET kind = ?2, path = ?3 WHERE id = ?1",
+        params![environment.id, environment.kind, environment.path],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn update_environment_state(
+    conn: &Connection,
+    environment: &Environment,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE environments SET state = ?2, retired_at = ?3 WHERE id = ?1",
+        params![environment.id, environment.state, environment.retired_at],
+    )?;
+    Ok(())
+}
+
+// ---- terminals ---------------------------------------------------------------
+
+pub(crate) const TERMINAL_COLUMNS: &str = "id, stream_id, environment_id, cwd, shell, started_at, ended_at, exit_code, end_reason, session_id";
+
+pub(crate) fn terminal_from_row(row: &Row<'_>) -> rusqlite::Result<TerminalSession> {
+    Ok(TerminalSession {
+        id: row.get(0)?,
+        stream_id: row.get(1)?,
+        environment_id: row.get(2)?,
+        cwd: row.get(3)?,
+        shell: row.get(4)?,
+        started_at: row.get(5)?,
+        ended_at: row.get(6)?,
+        exit_code: row.get(7)?,
+        end_reason: row.get(8)?,
+        session_id: row.get(9)?,
+    })
+}
+
+pub(crate) fn insert_terminal(
+    conn: &Connection,
+    terminal: &TerminalSession,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT INTO terminals (id, stream_id, environment_id, cwd, shell, started_at, session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            terminal.id,
+            terminal.stream_id,
+            terminal.environment_id,
+            terminal.cwd,
+            terminal.shell,
+            terminal.started_at,
+            terminal.session_id
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_terminal(conn: &Connection, id: TerminalId) -> Result<(), CoreError> {
+    let _rows = conn.execute("DELETE FROM terminals WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+pub(crate) fn load_terminal(
+    conn: &Connection,
+    id: TerminalId,
+) -> Result<Option<TerminalSession>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {TERMINAL_COLUMNS} FROM terminals WHERE id = ?1"),
+            params![id],
+            terminal_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn terminal_scrollback(conn: &Connection, id: TerminalId) -> Result<Vec<u8>, CoreError> {
+    Ok(conn.query_row(
+        "SELECT scrollback FROM terminals WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn save_terminal_scrollback(
+    conn: &Connection,
+    id: TerminalId,
+    scrollback: &[u8],
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE terminals SET scrollback = ?2 WHERE id = ?1 AND ended_at IS NULL",
+        params![id, scrollback],
+    )?;
+    Ok(())
+}
+
+/// Records a terminal's end. Returns `false` if it was already recorded.
+pub(crate) fn end_terminal(
+    conn: &Connection,
+    id: TerminalId,
+    end: &TerminalEnd<'_>,
+) -> Result<bool, CoreError> {
+    let rows = conn.execute(
+        "UPDATE terminals SET ended_at = ?2, exit_code = ?3, end_reason = ?4, scrollback = ?5
+         WHERE id = ?1 AND ended_at IS NULL",
+        params![id, end.at, end.code, end.reason, end.scrollback],
+    )?;
+    Ok(rows > 0)
+}
+
+pub(crate) struct TerminalEnd<'a> {
+    pub at: Timestamp,
+    pub code: Option<i32>,
+    pub reason: TerminalEndReason,
+    pub scrollback: &'a [u8],
+}
+
+/// Marks terminals left open by a previous run (for example after a crash) as ended.
+pub(crate) fn end_orphaned_terminals(
+    conn: &Connection,
+    now: Timestamp,
+) -> Result<usize, CoreError> {
+    Ok(conn.execute(
+        "UPDATE terminals SET ended_at = ?1, end_reason = ?2 WHERE ended_at IS NULL",
+        params![now, TerminalEndReason::AppQuit],
+    )?)
+}
+
+/// A stream's recent shell terminals. Agent terminals show with their session.
+pub(crate) fn recent_terminals(
+    conn: &Connection,
+    stream_id: StreamId,
+    limit: u32,
+) -> Result<Vec<TerminalSession>, CoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {TERMINAL_COLUMNS} FROM terminals WHERE stream_id = ?1 AND session_id IS NULL
+         ORDER BY started_at DESC, id DESC LIMIT ?2"
+    ))?;
+    Ok(statement
+        .query_map(params![stream_id, limit], terminal_from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The latest terminal an agent session ran in.
+pub(crate) fn latest_session_terminal(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<Option<TerminalSession>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {TERMINAL_COLUMNS} FROM terminals WHERE session_id = ?1
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1"
+            ),
+            params![session_id],
+            terminal_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn links_for_stream(
+    conn: &Connection,
+    stream_id: StreamId,
+) -> Result<Vec<StreamLink>, CoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {LINK_COLUMNS} FROM stream_links WHERE stream_id = ?1 ORDER BY created_at"
+    ))?;
+    Ok(statement
+        .query_map(params![stream_id], link_from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_databases_start_migrated_and_share_nothing() {
+        let first = open(None).unwrap();
+        first.execute_batch("CREATE TABLE scratch (id)").unwrap();
+        let second = open(None).unwrap();
+
+        let version: i64 = second
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, i64::try_from(MIGRATIONS.len()).unwrap());
+        let foreign_keys: bool = second
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(foreign_keys);
+        let streams: i64 = second
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'streams'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(streams, 1);
+        let scratch: i64 = second
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'scratch'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scratch, 0);
+    }
+}

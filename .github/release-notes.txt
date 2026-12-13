@@ -1,0 +1,9 @@
+MergeTray development updates
+
+- Signed app updates from mergetray.com, with a separate confirmation to install and restart.
+- macOS builds now use Developer ID signing and Apple notarization.
+- Background update checks preserve the last known update when the network is unavailable.
+- Before updating, MergeTray shows running terminals and streams; confirming interrupts active agents and terminals and restarts.
+- Release builds with app launch counting enabled send the app version to Plausible once per launch. See Settings → General → Privacy for details and to turn it off.
+
+These development builds require an Apple Silicon Mac running macOS 14 or later.

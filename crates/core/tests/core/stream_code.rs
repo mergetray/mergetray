@@ -1,0 +1,331 @@
+//! Stream diff queries use the merge base and never change the index or worktree.
+use super::*;
+use mergetray_core::sessions::SessionState;
+use mergetray_core::stream_code::{CodeScope, CodeStaging, DiffLineKind};
+
+#[test]
+fn stream_code_scopes_include_commits_staged_unstaged_and_untracked_files() {
+    let h = harness();
+    let fixture = h.register_clone("code");
+    let stream = h.create("Code", Some(fixture.repository), None);
+    let ActionOutcome::EnvironmentReady {
+        environment: env, ..
+    } = h
+        .dispatch(Action::EnsureEnvironment { stream_id: stream })
+        .unwrap()
+    else {
+        panic!("expected environment");
+    };
+    let path = Path::new(&env.path);
+    std::fs::write(path.join("hello.ts"), "const answer = 1;\n").unwrap();
+    git(path, &["add", "."]);
+    let sha = commit(path, "Add answer");
+    // The base branch moves independently. Its change is not part of this stream.
+    std::fs::write(fixture.clone.join("upstream.txt"), "upstream\n").unwrap();
+    git(&fixture.clone, &["add", "."]);
+    let _upstream = commit(&fixture.clone, "Upstream work");
+    git(path, &["fetch", "-q", "origin"]);
+    git(
+        path,
+        &[
+            "update-ref",
+            "refs/remotes/origin/main",
+            &git_output(&fixture.clone, &["rev-parse", "HEAD"]),
+        ],
+    );
+    std::fs::write(path.join("hello.ts"), "const answer = 2;\n").unwrap();
+    git(path, &["add", "hello.ts"]);
+    std::fs::write(path.join("hello.ts"), "const answer = 42;\n").unwrap();
+    std::fs::write(path.join("new\tfile.ts"), "export const value = 1;\n").unwrap();
+    std::fs::write(path.join("binary.bin"), [0, 1, 0, 2]).unwrap();
+    let before = git_output(path, &["status", "--porcelain=v1"]);
+    let all = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(all.commits.len(), 1);
+    assert_eq!(all.commits.first().unwrap().sha, sha);
+    assert_eq!(all.uncommitted_files, 3);
+    assert_eq!(all.files.len(), 3);
+    let file = all.files.iter().find(|f| f.path == "hello.ts").unwrap();
+    assert!(file.is_new && file.staging.is_some());
+    assert_eq!((file.additions, file.deletions), (1, 0));
+    assert!(
+        file.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|line| line.kind == DiffLineKind::Addition
+                && line.text == "const answer = 42;"
+                && line.new_line == Some(1))
+    );
+    assert!(
+        all.files
+            .iter()
+            .find(|f| f.path == "binary.bin")
+            .unwrap()
+            .binary
+    );
+    assert!(all.files.iter().any(|f| f.path == "new\tfile.ts"));
+    let dirty = h
+        .core
+        .stream_code(stream, CodeScope::Uncommitted)
+        .unwrap()
+        .unwrap();
+    let file = dirty.files.iter().find(|f| f.path == "hello.ts").unwrap();
+    assert!(!file.is_new);
+    assert_eq!((file.additions, file.deletions), (1, 1));
+    let committed = h
+        .core
+        .stream_code(stream, CodeScope::Commit { sha })
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.files.len(), 1);
+    assert!(
+        committed
+            .files
+            .first()
+            .unwrap()
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|line| line.text == "const answer = 1;")
+    );
+    assert_eq!(git_output(path, &["status", "--porcelain=v1"]), before);
+    assert!(
+        h.core
+            .stream_code(
+                stream,
+                CodeScope::Commit {
+                    sha: env.base_commit
+                }
+            )
+            .is_err()
+    );
+}
+
+/// A stream with a worktree, and the clone fixture that keeps it alive.
+fn code_stream(h: &Harness, name: &str) -> (StreamId, PathBuf, CloneFixture) {
+    let fixture = h.register_clone(name);
+    let stream = h.create("Lenses", Some(fixture.repository), None);
+    let ActionOutcome::EnvironmentReady { environment, .. } = h
+        .dispatch(Action::EnsureEnvironment { stream_id: stream })
+        .unwrap()
+    else {
+        panic!("expected environment");
+    };
+    (stream, PathBuf::from(&environment.path), fixture)
+}
+
+fn paths(h: &Harness, stream: StreamId, scope: CodeScope) -> Vec<String> {
+    let code = h.core.stream_code(stream, scope).unwrap().unwrap();
+    let mut paths: Vec<String> = code.files.into_iter().map(|file| file.path).collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn git_lenses_split_staged_unstaged_committed_and_branch() {
+    let h = harness();
+    let (stream, path, _fixture) = code_stream(&h, "lenses");
+    std::fs::write(path.join("committed.ts"), "one\n").unwrap();
+    git(&path, &["add", "."]);
+    let _sha = commit(&path, "Add committed");
+    std::fs::write(path.join("staged.ts"), "staged\n").unwrap();
+    git(&path, &["add", "staged.ts"]);
+    std::fs::write(path.join("both.ts"), "staged\n").unwrap();
+    git(&path, &["add", "both.ts"]);
+    std::fs::write(path.join("both.ts"), "staged then edited\n").unwrap();
+    std::fs::write(path.join("untracked.ts"), "new\n").unwrap();
+
+    assert_eq!(
+        paths(&h, stream, CodeScope::Staged),
+        ["both.ts", "staged.ts"]
+    );
+    assert_eq!(
+        paths(&h, stream, CodeScope::Unstaged),
+        ["both.ts", "untracked.ts"]
+    );
+    assert_eq!(
+        paths(&h, stream, CodeScope::Uncommitted),
+        ["both.ts", "staged.ts", "untracked.ts"]
+    );
+    assert_eq!(paths(&h, stream, CodeScope::Committed), ["committed.ts"]);
+    assert_eq!(
+        paths(&h, stream, CodeScope::Branch),
+        ["both.ts", "committed.ts", "staged.ts", "untracked.ts"]
+    );
+    // Each lens knows the working tree's shape: staged, unstaged, and how many are new.
+    let branch = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            branch.staged_files,
+            branch.unstaged_files,
+            branch.untracked_files
+        ),
+        (2, 2, 1)
+    );
+    let commit = branch.commits.first().unwrap();
+    assert_eq!(commit.title, "Add committed");
+    assert!(!commit.author.is_empty());
+    assert!(commit.committed_at.as_millis() > 0);
+    // Each uncommitted file says whether it's staged, unstaged, or partly staged.
+    let staging = |path: &str| {
+        branch
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap()
+            .staging
+    };
+    assert_eq!(staging("committed.ts"), None);
+    assert_eq!(staging("staged.ts"), Some(CodeStaging::Staged));
+    assert_eq!(staging("both.ts"), Some(CodeStaging::Partly));
+    assert_eq!(staging("untracked.ts"), Some(CodeStaging::Unstaged));
+    // The staged half of both.ts is in Staged; its edit since is in Unstaged.
+    let staged = h
+        .core
+        .stream_code(stream, CodeScope::Staged)
+        .unwrap()
+        .unwrap();
+    let both = staged
+        .files
+        .iter()
+        .find(|file| file.path == "both.ts")
+        .unwrap();
+    assert!(
+        both.hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.text == "staged")
+    );
+    // Opposing index and worktree changes can cancel against HEAD, but still count as dirty.
+    std::fs::write(path.join("committed.ts"), "staged edit\n").unwrap();
+    git(&path, &["add", "committed.ts"]);
+    std::fs::write(path.join("committed.ts"), "one\n").unwrap();
+    let staged = h
+        .core
+        .stream_code(stream, CodeScope::Staged)
+        .unwrap()
+        .unwrap();
+    let restored = staged
+        .files
+        .iter()
+        .find(|file| file.path == "committed.ts")
+        .unwrap();
+    assert_eq!(restored.staging, Some(CodeStaging::Partly));
+    assert_eq!(staged.uncommitted_files, 4);
+}
+
+#[test]
+fn last_turn_shows_what_the_model_changed_most_recently() {
+    let h = harness();
+    let (stream, path, _fixture) = code_stream(&h, "last-turn");
+    assert!(paths(&h, stream, CodeScope::LastTurn).is_empty());
+
+    let (session, _) = h.start_session(stream, "reply ready").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let _sent = h.follow_up(session.id, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    std::fs::write(path.join("turn.ts"), "export const made = true;\n").unwrap();
+    let _interrupted = h
+        .dispatch(Action::InterruptSession {
+            session_id: session.id,
+        })
+        .unwrap();
+    let _done = h.wait_for_state(session.id, SessionState::Interrupted);
+    // Your own edit after the turn isn't the model's.
+    std::fs::write(path.join("mine.ts"), "by hand\n").unwrap();
+
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::LastTurn)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        code.files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["turn.ts"]
+    );
+    let file = code.files.first().unwrap();
+    assert!(file.is_new);
+    assert!(
+        file.hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.text == "export const made = true;")
+    );
+    let turn = code.last_turn.unwrap();
+    assert_eq!(turn.session_id, session.id);
+    assert_eq!(turn.prompt, "hang");
+
+    // A later turn that changed nothing doesn't hide the last one that did.
+    let _sent = h.follow_up(session.id, "reply nothing to change").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(paths(&h, stream, CodeScope::LastTurn), ["turn.ts"]);
+}
+
+#[test]
+fn conflicts_have_readable_worktree_diffs_and_are_identified_in_each_git_lens() {
+    let h = harness();
+    let (stream, path, _fixture) = code_stream(&h, "conflicts");
+    std::fs::write(path.join("conflict.ts"), "base\n").unwrap();
+    std::fs::write(path.join("normal.ts"), "normal\n").unwrap();
+    git(&path, &["add", "."]);
+    let _base = commit(&path, "Base");
+    git(&path, &["checkout", "-qb", "side"]);
+    std::fs::write(path.join("conflict.ts"), "theirs\n").unwrap();
+    git(&path, &["add", "conflict.ts"]);
+    let _side = commit(&path, "Side");
+    git(&path, &["checkout", "-q", "-"]);
+    std::fs::write(path.join("conflict.ts"), "ours\n").unwrap();
+    git(&path, &["add", "conflict.ts"]);
+    let _ours = commit(&path, "Ours");
+    let merge = git_command(&path, &["merge", "side"]);
+    assert!(!merge.status.success());
+    std::fs::write(path.join("normal.ts"), "normal edited\n").unwrap();
+    for scope in [
+        CodeScope::Unstaged,
+        CodeScope::Branch,
+        CodeScope::Uncommitted,
+        CodeScope::Staged,
+    ] {
+        let staged = matches!(scope, CodeScope::Staged);
+        let code = h.core.stream_code(stream, scope).unwrap().unwrap();
+        let file = code
+            .files
+            .iter()
+            .find(|file| file.path == "conflict.ts")
+            .unwrap();
+        if !staged {
+            assert!(
+                file.hunks
+                    .iter()
+                    .flat_map(|hunk| &hunk.lines)
+                    .any(|line| line.text == "=======",)
+            );
+            let normal = code
+                .files
+                .iter()
+                .find(|file| file.path == "normal.ts")
+                .unwrap();
+            assert!(
+                normal
+                    .hunks
+                    .iter()
+                    .flat_map(|hunk| &hunk.lines)
+                    .any(|line| line.text == "normal edited")
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(file).unwrap().get("conflicted"),
+            Some(&serde_json::json!(true))
+        );
+    }
+}

@@ -1,0 +1,9 @@
+[env]
+# ts-rs writes generated TypeScript bindings here when `cargo test` runs.
+# `force` so a run under the dev app, whose environment already has this set
+# to the main checkout, writes into its own checkout (agent worktrees do).
+TS_RS_EXPORT_DIR = { value = "apps/desktop/src/bindings", relative = true, force = true }
+# SQLite's memory statistics take a process-wide lock on every allocation.
+# MergeTray never reads them, and with one database per test that lock is where
+# parallel `cargo test` runs spent their time.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

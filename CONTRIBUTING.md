@@ -1,0 +1,82 @@
+# Contributing to MergeTray
+
+Thanks for your interest in contributing to MergeTray!
+
+## Prerequisites
+
+MergeTray currently supports **macOS 14 (Sonoma) or later only**.
+
+- Xcode Command Line Tools (`xcode-select --install`)
+- [Rust via rustup](https://rustup.rs/) (version pinned in
+  [`rust-toolchain.toml`](rust-toolchain.toml))
+- **Node.js 24+**
+- **pnpm 11** — on Node.js 24, `corepack enable` activates the version in
+  `package.json`; on Node.js 25+ (where Corepack is no longer bundled), install
+  pnpm directly (`npm install -g pnpm` or `brew install pnpm`), or install
+  Corepack first (`npm install -g corepack && corepack enable`)
+
+## Development workflow
+
+1. Install dependencies:
+
+   ```sh
+   pnpm install
+   ```
+
+2. Run the app locally:
+
+   ```sh
+   pnpm dev
+   ```
+
+   - Use `pnpm dev:web` to iterate on the React interface in a browser against
+     mock data without compiling Rust.
+   - Use `pnpm dev:docs` to preview the public documentation site (`apps/docs`).
+   - Set `MERGETRAY_DATA_DIR` to point the app at a throwaway data directory.
+   - Use `pnpm build:app` to build an unsigned local `.app`, or `pnpm install:app`
+     to install it into `/Applications/MergeTray.app` (`pnpm install:app`
+     refuses to replace a different installed version, such as a signed release
+     build).
+
+3. Regenerate TypeScript bindings if you change Rust types that cross the Tauri
+   boundary:
+
+   ```sh
+   pnpm bindings
+   ```
+
+   Commit `apps/desktop/src/bindings` exactly as generated (do not run Prettier
+   on generated bindings).
+
+4. Update guides in `apps/docs` if your change affects user-facing behavior.
+
+5. Run the full quality gate before committing or opening a pull request:
+
+   ```sh
+   ./scripts/check.sh
+   ```
+
+   This runs `rustfmt`, `clippy` (with `-D warnings`), Rust tests (including
+   binding drift checks), docs build, script tests, desktop Vite build
+   (`pnpm --filter desktop build`), TypeScript typecheck, ESLint
+   (`--max-warnings 0`), Prettier, and Vitest.
+
+   Locally, `./scripts/check.sh` budgets 50% of CPU cores by default and
+   serializes concurrent runs across worktrees. Set `CHECK_CPU_PERCENT=100` to
+   use all cores (or any integer `1`–`100`), or `CHECK_NO_LOCK=1` to skip the
+   cross-worktree lock.
+
+## Architecture and conventions
+
+See [AGENTS.md](AGENTS.md) for architecture rules, Rust and TypeScript
+strictness policies, and testing conventions:
+
+- State ownership and execution boundaries:
+  [docs/STATE-AND-EVENTS.md](docs/STATE-AND-EVENTS.md)
+- Extending readiness rules and action buttons:
+  [docs/EXTENDING-READINESS.md](docs/EXTENDING-READINESS.md)
+
+## Security issues
+
+Please do not open public issues for security vulnerabilities. Follow
+[SECURITY.md](SECURITY.md) to report them privately.

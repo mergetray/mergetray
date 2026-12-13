@@ -1,0 +1,29 @@
+---
+title: Create and organize streams
+description: Start a piece of work, choose its repository, and find it again.
+sidebar:
+  order: 1
+---
+
+Press **⌘N** to create a stream. Give it a title you’ll recognize in the sidebar, then use **Context** to describe the outcome you want. You can come back to it later or start an agent session when you’re ready.
+
+## Capture an idea
+
+1. Choose **New stream** or press **⌘N**. The new stream opens on its Context tab with the title ready to edit.
+2. Name the work. “Keep people signed in after an update” gives you something to look for when you have several streams open.
+3. Check **Repository** under the title. Choose the repo that owns the work, or **No repository** for a standalone stream. You can change this choice before work starts. Once the repository is locked, its name appears as plain text.
+4. Write down what you know. A reproduction step, a link to an issue, or a sentence about what success looks like is enough to pick up the thread later. If you leave a newly created stream completely empty, MergeTray discards it.
+
+## Start with an agent
+
+Use **Quick stream** (**⌘⇧N**) when you already know what to ask. Enter the request, choose a repository, and select **Start**. MergeTray creates a stream and sends your request as its first session prompt. If the session fails to start after the stream was created, choose **Retry start** or **Open stream** to keep working in it.
+
+## Find the work again
+
+Group the sidebar by **Repository** to browse related work or by **Attention** to see what needs a response. Press **/** outside a text field to search stream titles and intents. Press **Return** to open the first match. Inside a stream, **⌘F** finds visible text in that view.
+
+To split sidebar streams into **Planning** and **Delivery** sections, turn on **Split attention by phase** under **Settings → General → Alpha**. With it on, a new stream starts in Planning and moves to Delivery when you choose **Build it** or attach a pull request. Hover a section's icon to see a chevron, and click the section to expand or collapse it. Both sections are always highlighted, and **New stream** (+) sits on the Planning row. A sub-stream whose parent is in the other section shows at the top level of its own section.
+
+A new session in the same stream can continue toward the same outcome. If part of the work needs its own goal and progress, give it a [sub-stream](/docs/streams/sub-streams/).
+
+New repository streams use that repository’s default workflow. The initial default is **Manual**. Open **Workflow** to see the current step and where it next needs you. [Run a workflow in a stream](/docs/workflows/run-a-workflow-in-a-stream/)

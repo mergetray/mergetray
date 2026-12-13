@@ -1,0 +1,359 @@
+//! Context doc tools, scoped to the authenticated session's stream. Agents
+//! read the doc and edit it; their edits wait for a person to accept or undo.
+//! They add images the doc can show, which the core copies into the stream's
+//! context images, so a sandboxed agent needs no write access outside its
+//! worktree.
+//! They also comment on it in threads, edit their own comments, react, and
+//! resolve threads.
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::Core;
+use crate::actions::{Action, ActionOutcome, Actor, ActorKind};
+use crate::context::ContextEdit;
+use crate::context_comments::ContextThread;
+use crate::error::CoreError;
+use crate::ids::{ContextCommentId, SessionId, StreamId};
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "tool",
+    content = "arguments",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Request {
+    ReadContext {},
+    EditContext {
+        doc: Option<String>,
+        section: Option<String>,
+        replace: Option<String>,
+        old_text: Option<String>,
+        new_text: Option<String>,
+        reason: String,
+        base_revision: u32,
+    },
+    AddContextImage {
+        path: String,
+    },
+    ContextHistory {
+        #[serde(default = "default_versions")]
+        limit: usize,
+    },
+    ListContextComments {
+        #[serde(default)]
+        include_resolved: bool,
+    },
+    AddContextComment {
+        body: String,
+        section: Option<String>,
+        quote: Option<String>,
+        reply_to: Option<ContextCommentId>,
+    },
+    EditContextComment {
+        comment_id: ContextCommentId,
+        base: String,
+        body: String,
+    },
+    ReactToContextComment {
+        comment_id: ContextCommentId,
+        emoji: String,
+        #[serde(default)]
+        remove: bool,
+    },
+    ResolveContextThread {
+        thread_id: ContextCommentId,
+        #[serde(default)]
+        reopen: bool,
+    },
+}
+
+/// A thread as an agent reads it: who wrote each comment relative to the
+/// agent ("you", "person", or another "agent").
+fn thread_json(thread: &ContextThread, session_id: SessionId) -> Value {
+    let author = |actor: ActorKind, session: Option<SessionId>| match (actor, session) {
+        (ActorKind::Agent, Some(id)) if id == session_id => "you",
+        (ActorKind::Human, _) => "person",
+        _ => "agent",
+    };
+    let comments: Vec<Value> = thread
+        .comments
+        .iter()
+        .map(|comment| {
+            json!({
+                "id": comment.id,
+                "parentId": comment.parent_id,
+                "author": author(comment.actor, comment.session_id),
+                "body": comment.body,
+                "edited": comment.edited_at.is_some(),
+                "deleted": comment.deleted_at.is_some(),
+                "revision": comment.revision,
+                "createdAt": comment.created_at,
+                "reactions": comment.reactions.iter().map(|r| json!({
+                    "emoji": r.emoji,
+                    "author": author(r.actor, r.session_id),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "id": thread.id,
+        "section": thread.section,
+        "quote": thread.quote,
+        "resolved": thread.resolved_at.is_some(),
+        "comments": comments,
+    })
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "This adapter expects a context comment outcome."
+)]
+fn comment_result(
+    outcome: Result<ActionOutcome, CoreError>,
+) -> Result<ContextCommentId, CoreError> {
+    match outcome? {
+        ActionOutcome::ContextCommentsChanged { comment_id, .. } => Ok(comment_id),
+        _ => Err(CoreError::invalid("Unexpected comment result.")),
+    }
+}
+
+const fn default_versions() -> usize {
+    10
+}
+
+fn add_context_image_tool(
+    core: &Core,
+    session_id: SessionId,
+    stream_id: StreamId,
+    path: &str,
+) -> Result<Value, CoreError> {
+    if !std::path::Path::new(path).is_absolute() {
+        return Err(CoreError::invalid("Pass the image's absolute path."));
+    }
+    if let Some(copied) = core.claim_approved_context_image(session_id, stream_id, path)? {
+        return Ok(json!({
+            "markdown": format!("![]({copied})"),
+            "path": copied,
+            "message": "Paste the Markdown into the doc with edit_context to show the image.",
+        }));
+    }
+    match core.dispatch(
+        Actor::Agent { session_id },
+        Action::AddContextImage {
+            stream_id,
+            path: path.to_owned(),
+        },
+    ) {
+        Ok(ActionOutcome::ContextImageAdded { path, .. }) => Ok(json!({
+            "markdown": format!("![]({path})"),
+            "path": path,
+            "message": "Paste the Markdown into the doc with edit_context to show the image.",
+        })),
+        Ok(_) => Err(CoreError::invalid("Unexpected context image result.")),
+        Err(CoreError::ContextImageApprovalRequired) => {
+            let approval_id = core.request_context_image_approval(session_id, stream_id, path)?;
+            Ok(json!({
+                "status": "approval_required",
+                "approvalId": approval_id,
+                "path": path,
+                "message": "Waiting for a person to approve copying this image from outside the worktree. Once approved, call add_context_image with the same path again to get the copied Markdown link.",
+            }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn call(
+    core: &Core,
+    session_id: SessionId,
+    stream_id: StreamId,
+    name: &str,
+    args: &Value,
+) -> Result<Value, CoreError> {
+    let request: Request = super::parse_request(name, args)?;
+    match request {
+        Request::ReadContext {} => core.read_context(stream_id),
+        Request::EditContext {
+            doc,
+            section,
+            replace,
+            old_text,
+            new_text,
+            reason,
+            base_revision,
+        } => {
+            let edit = match (replace, old_text, new_text) {
+                (Some(body), None, None) => ContextEdit::Replace { body },
+                (None, Some(old_text), Some(new_text)) => {
+                    ContextEdit::ReplaceText { old_text, new_text }
+                }
+                _ => {
+                    return Err(CoreError::invalid(
+                        "Pass either replace, or oldText and newText.",
+                    ));
+                }
+            };
+            let outcome = core.dispatch(
+                Actor::Agent { session_id },
+                Action::AgentEditContext {
+                    stream_id,
+                    doc,
+                    section,
+                    edit,
+                    reason,
+                    base_revision,
+                },
+            );
+            match outcome {
+                Ok(ActionOutcome::AgentContextEdited {
+                    proposal, revision, ..
+                }) => Ok(json!({
+                    "status": "applied",
+                    "editId": proposal.id,
+                    "revision": revision,
+                    "doc": proposal.doc,
+                    "section": proposal.section,
+                    "message": "In the doc now, marked as yours until a person accepts or undoes it. Use this revision as baseRevision for your next edit.",
+                })),
+                Ok(_) => Err(CoreError::invalid("Unexpected context edit result.")),
+                // The doc moved on: hand back what it says now, to edit again.
+                Err(CoreError::Conflict { message, .. }) => {
+                    let mut current = core.read_context(stream_id)?;
+                    if let Value::Object(fields) = &mut current {
+                        let _previous = fields.insert("status".to_owned(), json!("conflict"));
+                        let _previous = fields.insert("message".to_owned(), json!(message));
+                    }
+                    Ok(current)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Request::AddContextImage { path } => {
+            add_context_image_tool(core, session_id, stream_id, &path)
+        }
+        Request::ContextHistory { limit } => {
+            let versions: Vec<Value> = core
+                .context_history(stream_id)?
+                .into_iter()
+                .take(limit)
+                .map(|version| {
+                    json!({
+                        "revision": version.revision,
+                        "actor": version.actor,
+                        "sessionId": version.session_id,
+                        "review": version.review,
+                        "sections": version.sections,
+                        "reason": version.reason,
+                        "restoredFrom": version.restored_from,
+                        "createdAt": version.created_at,
+                    })
+                })
+                .collect();
+            Ok(json!({ "versions": versions }))
+        }
+        request @ (Request::ListContextComments { .. }
+        | Request::AddContextComment { .. }
+        | Request::EditContextComment { .. }
+        | Request::ReactToContextComment { .. }
+        | Request::ResolveContextThread { .. }) => comments(core, session_id, stream_id, request),
+    }
+}
+
+/// The comment tools.
+fn comments(
+    core: &Core,
+    session_id: SessionId,
+    stream_id: StreamId,
+    request: Request,
+) -> Result<Value, CoreError> {
+    let actor = Actor::Agent { session_id };
+    match request {
+        Request::ListContextComments { include_resolved } => {
+            let threads = core.context_threads(stream_id)?;
+            let resolved = threads.iter().filter(|t| t.resolved_at.is_some()).count();
+            let shown: Vec<Value> = threads
+                .iter()
+                .filter(|t| include_resolved || t.resolved_at.is_none())
+                .map(|t| thread_json(t, session_id))
+                .collect();
+            let revision = core.read_context(stream_id)?.get("revision").cloned();
+            Ok(json!({
+                "revision": revision,
+                "threads": shown,
+                "resolvedThreads": if include_resolved { 0 } else { resolved },
+            }))
+        }
+        Request::AddContextComment {
+            body,
+            section,
+            quote,
+            reply_to,
+        } => {
+            let comment_id = comment_result(core.dispatch(
+                actor,
+                Action::AddContextComment {
+                    stream_id,
+                    reply_to,
+                    section,
+                    quote,
+                    body,
+                },
+            ))?;
+            let thread = core
+                .context_threads(stream_id)?
+                .into_iter()
+                .find(|t| t.comments.iter().any(|c| c.id == comment_id))
+                .map_or(comment_id, |t| t.id);
+            Ok(json!({ "commentId": comment_id, "threadId": thread }))
+        }
+        Request::EditContextComment {
+            comment_id,
+            base,
+            body,
+        } => {
+            let comment_id = comment_result(core.dispatch(
+                actor,
+                Action::EditContextComment {
+                    stream_id,
+                    comment_id,
+                    base: Some(base),
+                    body,
+                },
+            ))?;
+            Ok(json!({ "commentId": comment_id }))
+        }
+        Request::ReactToContextComment {
+            comment_id,
+            emoji,
+            remove,
+        } => {
+            let _comment = comment_result(core.dispatch(
+                actor,
+                Action::ReactToContextComment {
+                    stream_id,
+                    comment_id,
+                    emoji,
+                    add: !remove,
+                },
+            ))?;
+            Ok(json!({ "reacted": !remove }))
+        }
+        Request::ResolveContextThread { thread_id, reopen } => {
+            let thread = comment_result(core.dispatch(
+                actor,
+                Action::ResolveContextThread {
+                    stream_id,
+                    thread_id,
+                    resolved: !reopen,
+                },
+            ))?;
+            Ok(json!({ "threadId": thread, "resolved": !reopen }))
+        }
+        Request::ReadContext {}
+        | Request::EditContext { .. }
+        | Request::AddContextImage { .. }
+        | Request::ContextHistory { .. } => Err(CoreError::invalid("Not a comment tool.")),
+    }
+}

@@ -1,0 +1,1848 @@
+import { SESSION_PROVIDERS } from "../lib/sessionProviders";
+import { closestDialog } from "../lib/keyboardTargets";
+import { TextInput } from "./TextInput";
+import { TextArea } from "./TextArea";
+import type { StreamCode } from "../bindings/StreamCode";
+import { ReviewCard, showsReviewCard } from "./ReviewCard";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  memo,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+} from "react";
+import { arrived, isArriving } from "../lib/sessionLaunch";
+
+import { apiErrorOf, backend } from "../api";
+import {
+  useSessionSuggestion,
+  queryKeys,
+  requestStateRefresh,
+  useDispatch,
+  useSessionDetail,
+} from "../api/queries";
+import type { Approval } from "../bindings/Approval";
+import type { AgentTask } from "../bindings/AgentTask";
+import type { ApprovalDecision } from "../bindings/ApprovalDecision";
+import type { ItemStatus } from "../bindings/ItemStatus";
+import type { StreamId } from "../bindings/StreamId";
+import type { Session } from "../bindings/Session";
+import type { SessionId } from "../bindings/SessionId";
+import type { SessionItem } from "../bindings/SessionItem";
+import type { SessionItemRecord } from "../bindings/SessionItemRecord";
+import type { SessionTurn } from "../bindings/SessionTurn";
+import type { SessionProvider } from "../bindings/SessionProvider";
+import type { SessionState } from "../bindings/SessionState";
+import { plainText } from "../lib/markdown";
+import { absoluteDate, relativeTime } from "../lib/format";
+import { readStored, writeStored } from "../lib/storage";
+import {
+  anyFailed,
+  changeTotals,
+  describeActivity,
+  filesLabel,
+  formatDuration,
+  splitPath,
+  toolVerb,
+  type ChangeTotals,
+} from "../lib/transcript";
+import { Button } from "./Button";
+import { Checkbox } from "./Checkbox";
+import { Disclosure } from "./Disclosure";
+import { ErrorNotice } from "./ErrorNotice";
+import { Field } from "./Field";
+import type { SessionChoice } from "./useSessionDraft";
+import { defaultApproval, rememberApproval } from "../lib/approvalPreference";
+import { Modal } from "./Modal";
+import { Notice } from "./Notice";
+import { ImageSession, Prose } from "./Prose";
+import { Select, type SelectOption } from "./Select";
+import { SessionFailureNotice } from "./SessionFailureNotice";
+import { SessionComposer } from "./SessionComposer";
+import { SessionFiles } from "./SessionFiles";
+import { useCopy } from "./useCopy";
+import { useSessionDraft } from "./useSessionDraft";
+import { ChevronIcon, CopyIcon } from "./Icons";
+import { windowOf } from "../lib/realms";
+
+const SESSION_STATE_LABEL: Record<SessionState, string> = {
+  starting: "Starting",
+  working: "Working",
+  waiting_for_approval: "Needs approval",
+  waiting_for_input: "Needs input",
+  idle: "Turn finished",
+  interrupted: "Interrupted",
+  failed: "Failed",
+};
+
+const ACTIVE: readonly SessionState[] = [
+  "starting",
+  "working",
+  "waiting_for_approval",
+  "waiting_for_input",
+];
+export const isActive = (state: SessionState) => ACTIVE.includes(state);
+
+interface Live {
+  /** Agent text being written, by item id. */
+  streaming: ReadonlyMap<string, string>;
+  /** Items started but not finished (a running command), by item id. */
+  running: ReadonlyMap<string, SessionItem>;
+}
+
+const EMPTY_LIVE: Live = { streaming: new Map(), running: new Map() };
+const EMPTY_RECORDS: SessionItemRecord[] = [];
+const EMPTY_QUESTIONS: Approval[] = [];
+
+function readPosition(key: string) {
+  const stored = readStored(key);
+  if (!stored) return null;
+  try {
+    const position: unknown = JSON.parse(stored);
+    if (
+      Array.isArray(position) &&
+      typeof position[0] === "string" &&
+      typeof position[1] === "number" &&
+      Number.isFinite(position[1])
+    ) {
+      return { turnId: position[0], offset: position[1] };
+    }
+  } catch {
+    // An invalid position starts at the latest output.
+  }
+  return null;
+}
+
+/**
+ * Subscribes to a session's live updates from the core: text being
+ * written, running items, and finished items added to its cached view.
+ */
+export function useLiveTranscript(sessionId: string): Live {
+  const client = useQueryClient();
+  const [streaming, setStreaming] = useState<ReadonlyMap<string, string>>(new Map());
+  const [running, setRunning] = useState<ReadonlyMap<string, SessionItem>>(new Map());
+
+  useEffect(() => {
+    let disposed = false;
+    let token: number | null = null;
+    let frame: number | null = null;
+    const pendingDeltas = new Map<string, string>();
+    const cancelFlush = () => {
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+        frame = null;
+      }
+    };
+    const flushDeltas = () => {
+      cancelFlush();
+      if (pendingDeltas.size === 0) return;
+      const batch = [...pendingDeltas.entries()];
+      pendingDeltas.clear();
+      setStreaming((current) => {
+        const next = new Map(current);
+        for (const [itemId, delta] of batch) next.set(itemId, (next.get(itemId) ?? "") + delta);
+        return next;
+      });
+    };
+    const scheduleFlush = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        flushDeltas();
+      });
+    };
+    const without = <T,>(map: ReadonlyMap<string, T>, key: string) => {
+      if (!map.has(key)) return map;
+      const next = new Map(map);
+      next.delete(key);
+      return next;
+    };
+    const key = queryKeys.session(sessionId);
+    void backend
+      .attachSession(sessionId, (event) => {
+        if (disposed) return;
+        switch (event.type) {
+          case "snapshot":
+            cancelFlush();
+            pendingDeltas.clear();
+            setStreaming(new Map(event.streaming.map((entry) => [entry.itemId, entry.text])));
+            break;
+          case "item_started":
+            if (event.item.type === "agent_message") {
+              setStreaming((current) =>
+                current.has(event.itemId) ? current : new Map(current).set(event.itemId, ""),
+              );
+            } else {
+              setRunning((current) => new Map(current).set(event.itemId, event.item));
+            }
+            break;
+          case "agent_delta":
+            pendingDeltas.set(event.itemId, (pendingDeltas.get(event.itemId) ?? "") + event.delta);
+            scheduleFlush();
+            break;
+          case "item_completed":
+            pendingDeltas.delete(event.record.itemId);
+            if (pendingDeltas.size === 0) cancelFlush();
+            setStreaming((current) => without(current, event.record.itemId));
+            setRunning((current) => without(current, event.record.itemId));
+            client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
+              old && !old.items.some((record) => record.itemId === event.record.itemId)
+                ? { ...old, items: [...old.items, event.record] }
+                : old,
+            );
+            break;
+          case "changed":
+            // Session state also drives the sidebar and the stream's next step.
+            requestStateRefresh(client);
+            break;
+        }
+      })
+      .then((attached) => {
+        token = attached;
+        if (disposed) void backend.detachSession(sessionId, attached);
+      });
+    return () => {
+      disposed = true;
+      cancelFlush();
+      pendingDeltas.clear();
+      if (token !== null) void backend.detachSession(sessionId, token);
+    };
+  }, [sessionId, client]);
+
+  return useMemo(() => ({ streaming, running }), [streaming, running]);
+}
+
+/**
+ * Sizes an element to fill the rest of the main pane, so a session reads like a
+ * window: its transcript scrolls inside and its composer stays on screen.
+ */
+export function useFillRemainingHeight(ref: RefObject<HTMLElement | null>, ready: boolean) {
+  useLayoutEffect(() => {
+    const element = ref.current;
+    const main = element?.closest(".main");
+    if (!element || !(main instanceof HTMLElement) || element.closest(".stream-sessions")) return;
+    // Leave exactly the content area's bottom padding, so the pane itself never scrolls.
+    const content = element.closest(".main-content");
+    const bottomGap = content ? parseFloat(getComputedStyle(content).paddingBottom) : 0;
+    const update = () => {
+      const top =
+        element.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop;
+      element.style.height = `${Math.max(420, main.clientHeight - top - bottomGap)}px`;
+    };
+    update();
+    const observer = new (windowOf(main).ResizeObserver)(update);
+    observer.observe(main);
+    return () => {
+      observer.disconnect();
+    };
+  }, [ref, ready]);
+}
+
+/** One session: what the agent was told, what happened, what it needs, and a way to continue. */
+export function SessionView({
+  sessionId,
+  sessions,
+  targetTurn,
+  reviewCode,
+  onShowComment,
+  onShowInCode,
+}: {
+  sessionId: SessionId;
+  sessions: readonly Session[];
+  reviewCode: StreamCode | null | undefined;
+  onShowComment: (id: string) => void;
+  targetTurn?: { turnId?: string } | undefined;
+  /** Opens the stream's Code tab, at a file when given. */
+  onShowInCode?: ((path?: string) => void) | undefined;
+}) {
+  return (
+    <ImageSession value={sessionId}>
+      <SessionContent
+        sessionId={sessionId}
+        sessions={sessions}
+        targetTurn={targetTurn}
+        reviewCode={reviewCode}
+        onShowComment={onShowComment}
+        onShowInCode={onShowInCode}
+      />
+    </ImageSession>
+  );
+}
+
+function SessionContent({
+  sessionId,
+  sessions,
+  targetTurn,
+  reviewCode,
+  onShowComment,
+  onShowInCode,
+}: {
+  sessionId: SessionId;
+  sessions: readonly Session[];
+  reviewCode: StreamCode | null | undefined;
+  onShowComment: (id: string) => void;
+  targetTurn: { turnId?: string } | undefined;
+  onShowInCode: ((path?: string) => void) | undefined;
+}) {
+  const detail = useSessionDetail(sessionId);
+  const [replyToSend, setReplyToSend] = useState<string | null>(null);
+  const recipients = useMemo(
+    () =>
+      sessions
+        .filter((session) => session.id !== sessionId && !isActive(session.state))
+        .map((session) => ({
+          value: session.id,
+          label: `${plainText(session.title)} · ${SESSION_PROVIDERS[session.provider].name}${session.endedAt === null ? "" : " · Ended"}`,
+        })),
+    [sessions, sessionId],
+  );
+  const sendReply = recipients.length > 0 ? setReplyToSend : undefined;
+  const reviewComments = useMemo(
+    () =>
+      reviewCode
+        ? [...reviewCode.files.flatMap((file) => file.comments), ...reviewCode.unlistedComments]
+        : [],
+    [reviewCode],
+  );
+  const cardsByTurn = useMemo(() => {
+    const cards = new Map<string, { attached: ReactNode[]; outcome: ReactNode[] }>();
+    for (const review of reviewCode?.reviews ?? []) {
+      if (
+        review.sessionId !== sessionId ||
+        review.turnId === null ||
+        !showsReviewCard(review, reviewComments)
+      )
+        continue;
+      const turn = cards.get(review.turnId) ?? { attached: [], outcome: [] };
+      turn[review.kind === "address" ? "attached" : "outcome"].push(
+        <ReviewCard
+          key={review.id}
+          review={review}
+          comments={reviewComments}
+          onShowComment={onShowComment}
+        />,
+      );
+      cards.set(review.turnId, turn);
+    }
+    return cards;
+  }, [reviewCode, reviewComments, sessionId, onShowComment]);
+  const live = useLiveTranscript(sessionId);
+  // A session just started from the middle of the panel fades its first output in.
+  const [arriving] = useState(() => isArriving(sessionId));
+  useEffect(() => {
+    arrived(sessionId);
+  }, [sessionId]);
+  const dispatch = useDispatch();
+  const [{ draft, files, choice }, setComposer] = useSessionDraft(sessionId);
+  const lastTurn = detail.data?.turns.at(-1);
+  const readyForSuggestion =
+    !dispatch.isPending &&
+    detail.data?.summary.session.state === "idle" &&
+    detail.data.summary.session.endedAt === null &&
+    lastTurn?.status === "completed" &&
+    detail.data.approvals.every((a) => a.status !== "pending") &&
+    draft === "" &&
+    files.length === 0;
+  const canSuggest = readyForSuggestion && detail.data?.summary.session.provider === "codex";
+  const suggestion = useSessionSuggestion(sessionId, lastTurn?.turnId, canSuggest);
+  const observedSuggestion = detail.data?.suggestion ?? null;
+  const composerSuggestion =
+    readyForSuggestion &&
+    observedSuggestion !== null &&
+    observedSuggestion.turnId === lastTurn.turnId
+      ? observedSuggestion
+      : canSuggest &&
+          suggestion.data?.type === "session_suggestion" &&
+          suggestion.data.text !== null
+        ? { turnId: suggestion.data.turnId, text: suggestion.data.text }
+        : undefined;
+  const setDraft = (draft: string) => {
+    setComposer((value) => ({ ...value, draft }));
+  };
+  const setFiles = (files: SetStateAction<string[]>) => {
+    setComposer((value) => ({
+      ...value,
+      files: typeof files === "function" ? files(value.files) : files,
+    }));
+  };
+  const setChoice = (choice: SessionChoice | null) => {
+    setComposer((value) => ({ ...value, choice }));
+  };
+  const scroller = useRef<HTMLDivElement>(null);
+  const lastTop = useRef(0);
+  const windowRef = useRef<HTMLDivElement>(null);
+  useFillRemainingHeight(windowRef, detail.isSuccess);
+  const positionKey = `mergetray.sessionPosition.${sessionId}`;
+  const [savedPosition] = useState(() => readPosition(positionKey));
+  const restored = useRef(false);
+  const positionTimer = useRef<number | undefined>(undefined);
+  const [previousTarget, setPreviousTarget] = useState(targetTurn);
+  // Follow new output only while the reader is at the bottom; scrolling up to
+  // read stops following until they come back down.
+  const [followOverride, setFollowing] = useState<boolean | null>(() =>
+    targetTurn?.turnId === undefined ? null : false,
+  );
+  if (previousTarget !== targetTurn) {
+    setPreviousTarget(targetTurn);
+    if (targetTurn?.turnId !== undefined) setFollowing(false);
+  }
+  const following =
+    followOverride ??
+    (savedPosition === null ||
+      !detail.data?.turns.some((turn) => turn.turnId === savedPosition.turnId));
+  const visibleTurn = detail.data?.turns.at(-1)?.turnId;
+  const visibleSession = detail.data?.summary;
+  // Review cards change the transcript's layout when they first arrive.
+  const transcriptReady = detail.isSuccess && reviewCode !== undefined;
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || !transcriptReady) return;
+    if (targetTurn?.turnId) {
+      document.getElementById(`output-${targetTurn.turnId}`)?.scrollIntoView({ block: "end" });
+    } else if (!restored.current && savedPosition !== null) {
+      const turn = document.getElementById(`turn-${savedPosition.turnId}`);
+      if (turn) {
+        element.scrollTop +=
+          turn.getBoundingClientRect().top -
+          element.getBoundingClientRect().top +
+          savedPosition.offset;
+        lastTop.current = element.scrollTop;
+      }
+    }
+    restored.current = true;
+  }, [targetTurn, transcriptReady, savedPosition]);
+
+  const savePosition = useCallback(
+    (element: HTMLDivElement) => {
+      if (positionTimer.current === undefined) return;
+      window.clearTimeout(positionTimer.current);
+      positionTimer.current = undefined;
+      const top = element.getBoundingClientRect().top;
+      let anchor;
+      for (const turn of element.querySelectorAll(".conversation > li[id]")) {
+        const rect = turn.getBoundingClientRect();
+        anchor = [turn.id.slice("turn-".length), top - rect.top];
+        if (rect.bottom > top) break;
+      }
+      if (anchor) writeStored(positionKey, JSON.stringify(anchor));
+    },
+    [positionKey],
+  );
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element) return;
+    const flush = () => {
+      savePosition(element);
+    };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [detail.isSuccess, savePosition]);
+
+  const itemsByTurn = useMemo(() => {
+    const turns = new Map<string, SessionItemRecord[]>();
+    for (const record of detail.data?.items ?? []) {
+      const records = turns.get(record.turnId);
+      if (records) records.push(record);
+      else turns.set(record.turnId, [record]);
+    }
+    return turns;
+  }, [detail.data?.items]);
+  const questionsByTurn = useMemo(() => {
+    const turns = new Map<string, Approval[]>();
+    for (const approval of detail.data?.approvals ?? []) {
+      if (approval.kind !== "question") continue;
+      const questions = turns.get(approval.turnId);
+      if (questions) questions.push(approval);
+      else turns.set(approval.turnId, [approval]);
+    }
+    return turns;
+  }, [detail.data?.approvals]);
+
+  const contentSize =
+    (detail.data?.items.length ?? 0) +
+    (detail.data?.approvals.length ?? 0) +
+    live.running.size +
+    [...live.streaming.values()].reduce((total, text) => total + text.length, 0);
+  useEffect(() => {
+    const element = scroller.current;
+    if (element && following) {
+      element.scrollTop = element.scrollHeight;
+      lastTop.current = element.scrollTop;
+    }
+  }, [contentSize, following, detail.isPending, visibleTurn, visibleSession?.session.state]);
+
+  // Watch new transcript children too, including cards that grow after loading.
+  useEffect(() => {
+    const element = scroller.current;
+    if (!element || !following) return;
+    const pin = () => {
+      element.scrollTop = element.scrollHeight;
+      lastTop.current = element.scrollTop;
+    };
+    const resizes = new (windowOf(element).ResizeObserver)(pin);
+    const watch = () => {
+      resizes.disconnect();
+      resizes.observe(element);
+      for (const child of element.children) resizes.observe(child);
+    };
+    const mutations = new MutationObserver(() => {
+      watch();
+      pin();
+    });
+    watch();
+    mutations.observe(element, { childList: true });
+    pin();
+    return () => {
+      resizes.disconnect();
+      mutations.disconnect();
+    };
+  }, [following, detail.isSuccess]);
+
+  const followLatest = () => {
+    restored.current = true;
+    window.clearTimeout(positionTimer.current);
+    positionTimer.current = undefined;
+    writeStored(positionKey, "");
+    setFollowing(true);
+  };
+
+  const onScroll = () => {
+    const element = scroller.current;
+    if (!element) return;
+    const top = element.scrollTop;
+    // A scroll event from restoring the saved position isn't a request to follow.
+    if (top === lastTop.current) return;
+    // Content growing below the viewport must not cancel following.
+    if (element.scrollHeight - top - element.clientHeight <= 2) {
+      if (!following) followLatest();
+    } else if (!following || top < lastTop.current - 1) {
+      restored.current = true;
+      if (following) setFollowing(false);
+      // Write once scrolling settles. Leaving the transcript flushes a pending write.
+      window.clearTimeout(positionTimer.current);
+      positionTimer.current = window.setTimeout(() => {
+        savePosition(element);
+      }, 150);
+    }
+    lastTop.current = top;
+  };
+
+  if (detail.isPending) return <p className="text-[var(--text-muted)]">Loading…</p>;
+  if (detail.isError) return <ErrorNotice error={apiErrorOf(detail.error)} />;
+
+  const { session } = detail.data.summary;
+  const agent = SESSION_PROVIDERS[session.provider].name;
+  const codex = session.provider === "codex";
+  const current: SessionChoice = {
+    model: session.model,
+    effort: session.reasoningEffort,
+    approvalLevel: session.approvalLevel ?? defaultApproval[session.provider],
+  };
+  const picked = choice ?? current;
+  const approvalLevel =
+    picked.approvalLevel !== current.approvalLevel ? picked.approvalLevel : undefined;
+  const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
+  const observation = session.executionPolicy.kind === "observation";
+  const active = isActive(session.state);
+  const steerable = session.provider !== "antigravity";
+  const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
+
+  const queue = () => {
+    if (dispatch.isPending || !active || (draft.trim() === "" && files.length === 0)) return;
+    followLatest();
+    dispatch.mutate(
+      { type: "queue_session_message", sessionId, text: draft, files },
+      {
+        onError: () => {
+          setComposer((value) => ({
+            draft: value.draft || draft,
+            files: value.files.length ? value.files : files,
+            choice: value.choice ?? choice,
+          }));
+        },
+      },
+    );
+    setComposer(() => ({ draft: "", files: [], choice: null }));
+  };
+
+  const send = () => {
+    if (dispatch.isPending || (draft.trim() === "" && files.length === 0)) return;
+    if (active && !steerable) {
+      queue();
+      return;
+    }
+    followLatest();
+    dispatch.mutate(
+      active
+        ? { type: "steer_session", sessionId, text: draft, files }
+        : {
+            type: "send_follow_up",
+            ...approvalChange,
+            sessionId,
+            text: draft,
+            files,
+            model: picked.model !== current.model ? picked.model : null,
+            effort: picked.effort !== current.effort ? picked.effort : null,
+          },
+      {
+        onSuccess: () => {
+          if (!active) rememberApproval(session.provider, approvalLevel);
+        },
+        onError: () => {
+          setComposer((value) => ({
+            draft: value.draft || draft,
+            files: value.files.length ? value.files : files,
+            choice: value.choice ?? choice,
+          }));
+        },
+      },
+    );
+    setComposer(() => ({ draft: "", files: [], choice: null }));
+  };
+
+  return (
+    <div
+      className={
+        arriving ? "session session-conversation session-arriving" : "session session-conversation"
+      }
+      ref={windowRef}
+    >
+      <div className="session-body">
+        <div
+          className={
+            pending.length > 0 ? "session-scroll session-scroll-waiting" : "session-scroll"
+          }
+          ref={scroller}
+          onScroll={onScroll}
+        >
+          {session.endedAt !== null && (
+            <Notice>
+              <p>Ended {relativeTime(session.endedAt)}. Sending a follow-up reopens it.</p>
+            </Notice>
+          )}
+
+          <TaskProvenance task={session.task} />
+          {session.executionPolicy.kind === "observation" && (
+            <Disclosure title="Observation permissions">
+              <p>
+                Read-only files. No escalation, shell, browser or MergeTray writes. Selected HTTP
+                MCP readers depend on server behavior and existing authentication.
+              </p>
+              <pre>{JSON.stringify(session.executionPolicy, null, 2)}</pre>
+            </Disclosure>
+          )}
+          {detail.data.taskResult && (
+            <Disclosure title={`Task result · ${detail.data.taskResult.status}`} variant="boxed">
+              <p>Turn: {detail.data.taskResult.turnId ?? "Not started"}</p>
+              {detail.data.taskResult.error && <p role="alert">{detail.data.taskResult.error}</p>}
+              <pre>
+                {detail.data.taskResult.value === null
+                  ? detail.data.taskResult.output
+                  : JSON.stringify(detail.data.taskResult.value, null, 2)}
+              </pre>
+            </Disclosure>
+          )}
+          <Disclosure title="Session context" className="session-context" variant="plain">
+            <pre>{session.brief}</pre>
+          </Disclosure>
+
+          {replyToSend !== null && (
+            <SendReplyDialog
+              reply={replyToSend}
+              recipients={recipients}
+              onClose={() => {
+                setReplyToSend(null);
+              }}
+            />
+          )}
+          <ol className="conversation">
+            {detail.data.turns.map((turn) => {
+              return (
+                <li key={turn.turnId} id={`turn-${turn.turnId}`}>
+                  <ConversationTurn
+                    attached={cardsByTurn.get(turn.turnId)?.attached}
+                    outcome={cardsByTurn.get(turn.turnId)?.outcome}
+                    onSendReply={sendReply}
+                    turn={turn}
+                    sessionId={sessionId}
+                    streamId={session.streamId}
+                    readable={detail.data.readSources.some(
+                      (source) => source.type === "session_output" && source.turnId === turn.turnId,
+                    )}
+                    unread={detail.data.unreadSources.some(
+                      (source) => source.type === "session_output" && source.turnId === turn.turnId,
+                    )}
+                    scroller={scroller}
+                    records={itemsByTurn.get(turn.turnId) ?? EMPTY_RECORDS}
+                    questions={questionsByTurn.get(turn.turnId) ?? EMPTY_QUESTIONS}
+                    live={turn.turnId === session.currentTurnId ? live : EMPTY_LIVE}
+                    active={active && turn.turnId === session.currentTurnId}
+                    state={turn.turnId === session.currentTurnId ? session.state : "idle"}
+                    agent={agent}
+                    provider={session.provider}
+                    hideError={
+                      turn === detail.data.turns.at(-1) &&
+                      turn.error === session.stateDetail &&
+                      (session.state === "failed" || session.state === "interrupted")
+                    }
+                  />
+                </li>
+              );
+            })}
+          </ol>
+          {detail.data.refillResumeAt !== null && (
+            <div role="status">
+              <p>We'll auto-resume at {absoluteDate(detail.data.refillResumeAt)}.</p>
+              <Button
+                variant="outline"
+                size="compact"
+                disabled={dispatch.isPending}
+                onClick={() => {
+                  dispatch.mutate({ type: "cancel_refill_resume", sessionId });
+                }}
+              >
+                Cancel automatic resume
+              </Button>
+            </div>
+          )}
+          {session.stateDetail !== null &&
+            (session.state === "failed" || session.state === "interrupted") && (
+              <SessionFailureNotice
+                provider={session.provider}
+                error={session.stateDetail}
+                tone={session.state === "failed" ? "danger" : "warning"}
+                action={
+                  session.state === "failed"
+                    ? {
+                        label: "Retry",
+                        variant: "outline",
+                        size: "compact",
+                        disabled: dispatch.isPending,
+                        onClick: () => {
+                          dispatch.mutate({
+                            type: "retry_session",
+                            ...approvalChange,
+                            sessionId,
+                            model: picked.model !== current.model ? picked.model : null,
+                            effort: picked.effort !== current.effort ? picked.effort : null,
+                          });
+                        },
+                      }
+                    : undefined
+                }
+              />
+            )}
+        </div>
+        {!following && (
+          <Button variant="outline" size="compact" className="jump-latest" onClick={followLatest}>
+            Latest ↓
+          </Button>
+        )}
+      </div>
+
+      <div className="session-footer">
+        {pending.length > 0 && (
+          <div className="session-pending">
+            {pending.map((approval) =>
+              approval.kind === "question" ? (
+                <QuestionCard key={approval.id} approval={approval} agent={agent} />
+              ) : (
+                <ApprovalCard
+                  key={approval.id}
+                  approval={approval}
+                  agent={agent}
+                  canApproveForSession={codex || session.provider === "antigravity"}
+                />
+              ),
+            )}
+          </div>
+        )}
+
+        {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+
+        {onShowInCode && (
+          <SessionFiles
+            streamId={session.streamId}
+            onShowInCode={onShowInCode}
+            onShowComment={onShowComment}
+          />
+        )}
+
+        {canSuggest && suggestion.isError && <ErrorNotice error={apiErrorOf(suggestion.error)} />}
+        {detail.data.queuedMessages.length > 0 && (
+          <div className="queued-messages" aria-label="Queued messages">
+            {detail.data.queuedMessages.map((queued) => (
+              <div className="queued-message" key={queued.id}>
+                <span className="queued-message-badge">
+                  {active || (session.state === "idle" && session.endedAt === null)
+                    ? "Queued"
+                    : "Queued · paused"}
+                </span>
+                <span className="queued-message-text">
+                  {queued.text ||
+                    `${String(queued.files.length)} attached file${queued.files.length === 1 ? "" : "s"}`}
+                </span>
+                <button
+                  type="button"
+                  className="queued-message-remove"
+                  aria-label="Remove queued message"
+                  disabled={dispatch.isPending}
+                  onClick={() => {
+                    dispatch.mutate({
+                      type: "cancel_queued_message",
+                      sessionId,
+                      messageId: queued.id,
+                    });
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <SessionComposer
+          streamId={session.streamId}
+          provider={session.provider}
+          suggestion={composerSuggestion}
+          text={draft}
+          onTextChange={setDraft}
+          files={files}
+          setFiles={setFiles}
+          choice={picked}
+          observation={observation || session.executionPolicy.kind === "worktree_only"}
+          approvalHint={
+            approvalLevel === undefined
+              ? undefined
+              : codex
+                ? "Applies on the next turn."
+                : `${agent} restarts for the next turn.`
+          }
+          onChoiceChange={setChoice}
+          onSubmit={send}
+          onQueue={active && steerable ? queue : undefined}
+          placeholder={
+            active
+              ? steerable
+                ? `Steer ${agent} while it works…`
+                : `Queue a message for ${agent}…`
+              : `Send a follow-up to ${agent}…`
+          }
+          label="Follow-up"
+          action={active ? (steerable ? `Steer ${agent}` : `Queue for ${agent}`) : "Send follow-up"}
+          disabled={dispatch.isPending}
+          submitting={dispatch.isPending && dispatch.variables.type !== "interrupt_session"}
+          interrupting={dispatch.isPending && dispatch.variables.type === "interrupt_session"}
+          allowDefault={false}
+          modelDisabled={active}
+          onInterrupt={
+            active && session.state !== "starting" && session.endedAt === null
+              ? () => {
+                  dispatch.mutate({ type: "interrupt_session", sessionId });
+                }
+              : undefined
+          }
+          interruptDisabled={dispatch.isPending}
+          toolbar={
+            session.executionPolicy.kind === "worktree_only" ? (
+              <span className="composer-permissions">
+                {session.approvalLevel === "antigravity_full_access"
+                  ? "Automatic · Full access"
+                  : "Automatic · Worktree only"}
+              </span>
+            ) : observation ? (
+              <span className="composer-permissions">Observation only</span>
+            ) : null
+          }
+        />
+      </div>
+    </div>
+  );
+}
+
+/** Keep the answer in view and the work that led to it one click away. */
+const ConversationTurn = memo(function ConversationTurn({
+  turn,
+  sessionId,
+  streamId,
+  readable,
+  unread,
+  scroller,
+  records,
+  questions,
+  live,
+  active,
+  state,
+  agent,
+  hideError,
+  provider,
+  attached,
+  outcome,
+  onSendReply,
+}: {
+  /** Shown under the prompt: the comments an addressing run was given. */
+  attached?: ReactNode;
+  /** Shown after the reply: what a review round found. */
+  outcome?: ReactNode;
+  onSendReply: ((text: string) => void) | undefined;
+  turn: SessionTurn;
+  sessionId: SessionId;
+  streamId: StreamId;
+  readable: boolean;
+  unread: boolean;
+  scroller: RefObject<HTMLDivElement | null>;
+  records: SessionItemRecord[];
+  questions: Approval[];
+  live: Live;
+  active: boolean;
+  state: SessionState;
+  agent: string;
+  hideError: boolean;
+  provider: SessionProvider;
+}) {
+  const read = useDispatch(undefined, { quiet: true });
+  const outputEnd = useRef<HTMLDivElement>(null);
+  // One automatic acknowledgment per mount. An explicit Mark unread stays unread.
+  const acknowledged = useRef(false);
+  const hasOutput = records.some(
+    (record) => record.item.type === "agent_message" && record.item.finalAnswer,
+  );
+  useEffect(() => {
+    if (readable && !unread) acknowledged.current = true;
+    const end = outputEnd.current;
+    if (!end || !readable || !unread || !hasOutput) return;
+    const root = scroller.current;
+    if (!root) return;
+    const view = windowOf(root);
+    const doc = view.document;
+    const acknowledge = () => {
+      const output = end.getBoundingClientRect();
+      const viewport = root.getBoundingClientRect();
+      if (
+        output.bottom <= Math.max(viewport.top, 0) ||
+        output.top >= Math.min(viewport.bottom, view.innerHeight) ||
+        !doc.hasFocus() ||
+        doc.visibilityState !== "visible" ||
+        closestDialog(doc.activeElement) ||
+        acknowledged.current
+      )
+        return;
+      acknowledged.current = true;
+      read.mutate({
+        type: "set_sources_read",
+        streamId,
+        sources: [{ type: "session_output", sessionId, turnId: turn.turnId }],
+        read: true,
+      });
+    };
+    const observer = new view.IntersectionObserver(acknowledge, {
+      root,
+      threshold: 0,
+    });
+    observer.observe(end);
+    root.addEventListener("scroll", acknowledge);
+    view.addEventListener("focus", acknowledge);
+    doc.addEventListener("visibilitychange", acknowledge);
+    doc.addEventListener("focusin", acknowledge);
+    return () => {
+      observer.disconnect();
+      root.removeEventListener("scroll", acknowledge);
+      view.removeEventListener("focus", acknowledge);
+      doc.removeEventListener("visibilitychange", acknowledge);
+      doc.removeEventListener("focusin", acknowledge);
+    };
+  }, [readable, unread, hasOutput, scroller, streamId, sessionId, turn.turnId, read]);
+  const prompts: SessionItemRecord[] = [];
+  const answers: SessionItemRecord[] = [];
+  const warnings: SessionItemRecord[] = [];
+  const changes: SessionItemRecord[] = [];
+  const activity: SessionItemRecord[] = [];
+  const questionItems = new Set(questions.map((question) => question.request.itemId));
+  for (const record of records) {
+    if (questionItems.has(record.itemId)) continue;
+    const { item } = record;
+    if (item.type === "user_message") {
+      if (prompts.length === 0) prompts.push(record);
+      else activity.push(record);
+    } else if (item.type === "warning") warnings.push(record);
+    else if (item.type === "agent_message" && item.finalAnswer) answers.push(record);
+    else if (item.type === "file_change" || item.type === "turn_diff") changes.push(record);
+    else activity.push(record);
+  }
+  const running = active
+    ? [...live.running.entries()].filter(([id]) => !questionItems.has(id))
+    : [];
+  const entries = [
+    ...activity.map((record) => ({
+      id: record.itemId,
+      item: record.item,
+      live: false,
+      time: record.completedAt,
+    })),
+    // An open question is answered in the form below the transcript; it joins
+    // the transcript once it's answered or no longer waiting.
+    ...questions
+      .filter((question) => question.status !== "pending")
+      .map((question) => ({ id: question.id, question, time: question.createdAt })),
+    ...running.map(([id, item]) => ({ id, item, live: true, time: Number.MAX_SAFE_INTEGER })),
+    ...(active
+      ? [...live.streaming.entries()]
+          .filter(([id, text]) => text !== "" && !questionItems.has(id))
+          .map(([id, text]) => ({
+            id,
+            item: { type: "agent_message", text, finalAnswer: false } as const,
+            live: true,
+            time: Number.MAX_SAFE_INTEGER,
+          }))
+      : []),
+  ].sort((a, b) => a.time - b.time);
+  // Waiting on a person before any activity: an open list would be empty
+  // space, since the question or approval shows below the transcript.
+  const nothingYet = entries.length === 0 && state === "waiting_for_input";
+  const groups: (typeof entries)[] = [];
+  for (const entry of entries) {
+    const last = groups.at(-1);
+    if (isToolEntry(entry) && last?.[0] && isToolEntry(last[0])) last.push(entry);
+    else groups.push([entry]);
+  }
+  const totals = changeTotals([
+    ...changes.map((record) => record.item),
+    ...running.map(([, item]) => item),
+  ]);
+  const steps =
+    activity.length + changes.filter((record) => record.item.type === "file_change").length;
+  const observed = changes.some((record) => record.item.type === "turn_diff");
+  const duration = formatDuration((turn.completedAt ?? turn.startedAt) - turn.startedAt);
+  const writing = active && [...live.streaming.values()].some((text) => text !== "");
+  const latest = running.at(-1)?.[1];
+  const label = active
+    ? SESSION_STATE_LABEL[state]
+    : turn.status === "completed"
+      ? `Worked for ${duration}`
+      : turn.status === "failed"
+        ? "Turn failed"
+        : "Interrupted";
+  const hint =
+    active && state === "working"
+      ? latest
+        ? activityHint(latest)
+        : writing
+          ? "Writing"
+          : "Thinking"
+      : null;
+  const meta = [
+    !active && steps > 0 ? `${String(steps)} ${steps === 1 ? "step" : "steps"}` : null,
+    totals.files > 0 ? (observed ? filesLabel(totals.files) : "Reported edits") : null,
+  ].filter((part): part is string => part !== null);
+  const hasCounts = totals.additions > 0 || totals.deletions > 0;
+  const disclosureKey = `mergetray.sessionDisclosure.${sessionId}.${turn.turnId}`;
+  return (
+    <section
+      className="conversation-turn"
+      aria-label={`Turn started ${absoluteDate(turn.startedAt)}`}
+    >
+      <time className="turn-date" dateTime={new Date(turn.startedAt).toISOString()}>
+        {absoluteDate(turn.startedAt)}
+      </time>
+      {prompts.map((record) => (
+        <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
+      ))}
+      {attached}
+      {warnings.map((record) => (
+        <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
+      ))}
+      <Disclosure
+        // Remount when activity first arrives, so it opens then.
+        key={`${turn.status}-${String(nothingYet)}`}
+        openStorageKey={`${disclosureKey}.work`}
+        title={
+          <span className="work-label">
+            {active && <span className="working-dot" />}
+            <span className="work-title">{label}</span>
+            {hint !== null && <span className="work-hint">{hint}</span>}
+          </span>
+        }
+        trailing={
+          meta.length > 0 || hasCounts ? (
+            <span className="work-meta">
+              {meta.map((part) => (
+                <span key={part}>{part}</span>
+              ))}
+              <DiffCounts totals={totals} />
+            </span>
+          ) : undefined
+        }
+        className={active ? "turn-work turn-work-active" : "turn-work"}
+        defaultOpen={
+          !nothingYet &&
+          (active ||
+            answers.length === 0 ||
+            questions.some((question) => question.status === "pending"))
+        }
+      >
+        <ol className="transcript">
+          {groups.map((group) => {
+            const first = group[0];
+            if (first && isToolEntry(first)) {
+              const items = group.flatMap((entry) => ("item" in entry ? [entry.item] : []));
+              const anyLive = group.some((entry) => "item" in entry && entry.live);
+              return (
+                <li key={first.id}>
+                  <Disclosure
+                    title={
+                      <span
+                        className={anyFailed(items) ? "activity-title failed" : "activity-title"}
+                      >
+                        {describeActivity(items)}
+                      </span>
+                    }
+                    defaultOpen={anyLive || anyFailed(items)}
+                    openStorageKey={`${disclosureKey}.group.${first.id}`}
+                    className="activity-group"
+                  >
+                    <ol className="transcript transcript-tool-calls">
+                      {group.map(
+                        (entry) =>
+                          "item" in entry && (
+                            <li
+                              key={entry.id}
+                              className={entry.live ? "transcript-live" : undefined}
+                            >
+                              <TranscriptItem
+                                item={entry.item}
+                                agent={agent}
+                                openStorageKey={`${disclosureKey}.item.${entry.id}`}
+                              />
+                            </li>
+                          ),
+                      )}
+                    </ol>
+                  </Disclosure>
+                </li>
+              );
+            }
+            return group.map((entry) => (
+              <li
+                key={entry.id}
+                className={"item" in entry && entry.live ? "transcript-live" : undefined}
+              >
+                {"question" in entry ? (
+                  <div className="approval">
+                    <strong>{agent} asked</strong>
+                    <p>
+                      {entry.question.request.questions
+                        .map((question) => question.question)
+                        .join(" · ")}
+                    </p>
+                    <span>
+                      {entry.question.status === "accepted"
+                        ? "Answered"
+                        : "No longer waiting for an answer"}
+                    </span>
+                  </div>
+                ) : (
+                  <TranscriptItem
+                    item={entry.item}
+                    agent={agent}
+                    live={entry.live}
+                    openStorageKey={`${disclosureKey}.item.${entry.id}`}
+                  />
+                )}
+              </li>
+            ));
+          })}
+          {active && entries.length === 0 && (
+            <li className="transcript-pending" aria-live="polite">
+              {state === "starting" ? `Starting ${agent}…` : "Thinking…"}
+            </li>
+          )}
+        </ol>
+      </Disclosure>
+      {answers.map((record) => (
+        <TranscriptItem
+          key={record.itemId}
+          item={record.item}
+          agent={agent}
+          onSendReply={onSendReply}
+        />
+      ))}
+      {outcome}
+      <div id={`output-${turn.turnId}`} ref={outputEnd} style={{ height: 1 }} />
+
+      {turn.error && !hideError && (
+        <SessionFailureNotice tone="danger" provider={provider} error={turn.error} />
+      )}
+      {turn.completedAt !== null && (
+        <time className="turn-date" dateTime={new Date(turn.completedAt).toISOString()}>
+          Finished {absoluteDate(turn.completedAt)}
+        </time>
+      )}
+    </section>
+  );
+});
+
+function isToolEntry(entry: { item?: SessionItem; question?: Approval }): boolean {
+  return (
+    entry.item !== undefined && ["command", "tool_call", "web_search"].includes(entry.item.type)
+  );
+}
+
+/** What the agent is doing right now, from its latest step. */
+function activityHint(item: SessionItem): string | null {
+  switch (item.type) {
+    case "command":
+      return `Running ${item.command}`;
+    case "tool_call":
+      return item.detail === null ? `Using ${item.name}` : `${toolVerb(item.name)} ${item.detail}`;
+    case "web_search":
+      return `Searching for ${item.query}`;
+    case "file_change":
+      return `Editing ${item.changes.map((change) => splitPath(change.path).name).join(", ")}`;
+    case "reasoning":
+      return "Thinking";
+    case "agent_message":
+      return "Writing";
+    case "plan":
+    case "warning":
+    case "user_message":
+    case "turn_diff":
+      return null;
+  }
+}
+
+function DiffCounts({ totals }: { totals: Pick<ChangeTotals, "additions" | "deletions"> }) {
+  if (totals.additions === 0 && totals.deletions === 0) return null;
+  return (
+    <span
+      className="diff-counts"
+      aria-label={`${String(totals.additions)} added, ${String(totals.deletions)} removed`}
+    >
+      {(totals.additions > 0 || totals.deletions === 0) && (
+        <span className="diff-add">+{totals.additions}</span>
+      )}
+      {totals.deletions > 0 && <span className="diff-delete">−{totals.deletions}</span>}
+    </span>
+  );
+}
+
+function ApprovalCard({
+  approval,
+  agent,
+  canApproveForSession,
+  onSubmitted,
+}: {
+  approval: Approval;
+  agent: string;
+  canApproveForSession: boolean;
+  onSubmitted?: (() => void) | undefined;
+}) {
+  const dispatch = useDispatch();
+  const decide = (decision: ApprovalDecision) => {
+    onSubmitted?.();
+    dispatch.mutate({ type: "resolve_approval", approvalId: approval.id, decision });
+  };
+  const { request } = approval;
+  const workflowChange = approval.kind === "workflow_change";
+  const contextImage = approval.kind === "context_image";
+  const singleApproval = workflowChange || contextImage;
+  const what = workflowChange
+    ? (request.reason ?? "Approve workflow change?")
+    : contextImage
+      ? (request.reason ?? "Copy an image outside the worktree into this stream’s context?")
+      : approval.kind === "command"
+        ? `${agent} wants to run a command`
+        : approval.kind === "file_change"
+          ? `${agent} wants to change files`
+          : `${agent} wants more permissions`;
+  return (
+    <section className="approval" aria-label="Approval needed">
+      <strong>{what}</strong>
+      <div className="approval-body">
+        {request.command !== null && <pre className="approval-command">{request.command}</pre>}
+        {request.path !== null && <pre className="approval-command">{request.path}</pre>}
+        {!singleApproval && request.reason !== null && (
+          <p className="text-[var(--text-muted)]">{request.reason}</p>
+        )}
+        {request.cwd !== null && (
+          <p className="approval-cwd text-[var(--text-muted)] mono">in {request.cwd}</p>
+        )}
+        {request.permissions !== null && (
+          <pre className="approval-command">{JSON.stringify(request.permissions, null, 2)}</pre>
+        )}
+        {request.configuration !== null && (
+          <details>
+            <summary>Review change</summary>
+            <pre className="approval-command">{JSON.stringify(request.configuration, null, 2)}</pre>
+          </details>
+        )}
+      </div>
+      <div className="row approval-actions">
+        <Button
+          loading={
+            dispatch.isPending &&
+            dispatch.variables.type === "resolve_approval" &&
+            dispatch.variables.decision === "accept"
+          }
+          variant="solid"
+          size="compact"
+          disabled={dispatch.isPending}
+          onClick={() => {
+            decide("accept");
+          }}
+        >
+          {canApproveForSession && !singleApproval ? "Approve once" : "Approve"}
+        </Button>
+        {canApproveForSession && !singleApproval && (
+          <Button
+            loading={
+              dispatch.isPending &&
+              dispatch.variables.type === "resolve_approval" &&
+              dispatch.variables.decision === "accept_for_session"
+            }
+            variant="outline"
+            size="compact"
+            disabled={dispatch.isPending}
+            onClick={() => {
+              decide("accept_for_session");
+            }}
+            title="Approve, and don't ask again for similar requests in this session"
+          >
+            Approve for session
+          </Button>
+        )}
+        <Button
+          loading={
+            dispatch.isPending &&
+            dispatch.variables.type === "resolve_approval" &&
+            dispatch.variables.decision === "decline"
+          }
+          variant="outline"
+          size="compact"
+          disabled={dispatch.isPending}
+          onClick={() => {
+            decide("decline");
+          }}
+        >
+          Decline
+        </Button>
+      </div>
+      {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+    </section>
+  );
+}
+
+interface QuestionDraft {
+  chosen: Record<string, string[]>;
+  other: Record<string, boolean>;
+  typed: Record<string, string>;
+}
+
+// Tool switches remount the form. Keep unsent answers in memory by approval.
+const questionDrafts = new Map<Approval["id"], QuestionDraft>();
+
+function QuestionCard({
+  approval,
+  agent,
+  onSubmitted,
+}: {
+  approval: Approval;
+  agent: string;
+  onSubmitted?: (() => void) | undefined;
+}) {
+  const dispatch = useDispatch();
+  // Chosen option labels per question, and typed "Other" text when it's on.
+  const [draft, setDraft] = useState(
+    () => questionDrafts.get(approval.id) ?? { chosen: {}, other: {}, typed: {} },
+  );
+  const { chosen, other, typed } = draft;
+  const saveDraft = (change: Partial<QuestionDraft>) => {
+    const next = { ...draft, ...change };
+    questionDrafts.set(approval.id, next);
+    setDraft(next);
+  };
+  const questions = approval.request.questions;
+  const answerTo = (id: string, hasOptions: boolean) => {
+    const text = typed[id]?.trim() ?? "";
+    const writeIn = !hasOptions || other[id] ? (text ? [text] : []) : [];
+    return [...(chosen[id] ?? []), ...writeIn];
+  };
+  const ready =
+    questions.length > 0 &&
+    questions.every((question) => answerTo(question.id, question.options !== null).length > 0);
+  return (
+    <form
+      className="approval"
+      aria-label={`${agent} question`}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!ready) return;
+        onSubmitted?.();
+        void dispatch
+          .mutateAsync({
+            type: "answer_session_question",
+            approvalId: approval.id,
+            answers: Object.fromEntries(
+              questions.map((question) => [
+                question.id,
+                answerTo(question.id, question.options !== null),
+              ]),
+            ),
+          })
+          .then(
+            () => {
+              questionDrafts.delete(approval.id);
+            },
+            () => undefined,
+          );
+      }}
+    >
+      <strong>{agent} has a question</strong>
+      <div className="approval-body">
+        {questions.map((question) => (
+          <Field key={question.id} label={question.header} required>
+            <Prose text={question.question} />
+            {question.options && question.multiSelect && (
+              <div className="flex flex-col gap-2">
+                {question.options.map((option) => (
+                  <Checkbox
+                    key={option.label}
+                    label={option.label}
+                    description={option.description}
+                    checked={chosen[question.id]?.includes(option.label) ?? false}
+                    onChange={(checked) => {
+                      const rest = (chosen[question.id] ?? []).filter(
+                        (label) => label !== option.label,
+                      );
+                      saveDraft({
+                        chosen: {
+                          ...chosen,
+                          [question.id]: checked ? [...rest, option.label] : rest,
+                        },
+                      });
+                    }}
+                  />
+                ))}
+                {question.isOther && (
+                  <Checkbox
+                    label="Other"
+                    checked={other[question.id] ?? false}
+                    onChange={(checked) => {
+                      saveDraft({ other: { ...other, [question.id]: checked } });
+                    }}
+                  />
+                )}
+              </div>
+            )}
+            {question.options && !question.multiSelect && (
+              <Select
+                label={question.header}
+                fill
+                value={other[question.id] ? "other" : (chosen[question.id]?.[0] ?? "")}
+                options={[
+                  { value: "", label: "Choose an answer" },
+                  ...question.options.map((option) => ({
+                    value: option.label,
+                    label: option.description
+                      ? `${option.label} — ${option.description}`
+                      : option.label,
+                  })),
+                  ...(question.isOther ? [{ value: "other", label: "Other" }] : []),
+                ]}
+                onChange={(value) => {
+                  const writeIn = question.isOther && value === "other";
+                  saveDraft({
+                    other: { ...other, [question.id]: writeIn },
+                    chosen: { ...chosen, [question.id]: writeIn || value === "" ? [] : [value] },
+                  });
+                }}
+              />
+            )}
+            {(question.options === null || other[question.id]) && (
+              <TextInput
+                label={question.header}
+                type={question.isSecret ? "password" : "text"}
+                value={typed[question.id] ?? ""}
+                onChange={(value) => {
+                  saveDraft({ typed: { ...typed, [question.id]: value } });
+                }}
+              />
+            )}
+          </Field>
+        ))}
+      </div>
+      <div className="row approval-actions">
+        <Button
+          loading={dispatch.isPending}
+          variant="solid"
+          size="compact"
+          type="submit"
+          disabled={!ready || dispatch.isPending}
+        >
+          Send answer
+        </Button>
+      </div>
+      {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+    </form>
+  );
+}
+
+const CHANGE_MARK = { add: "A", update: "M", delete: "D" } as const;
+
+function StatusMark({ status }: { status: ItemStatus }) {
+  switch (status) {
+    case "in_progress":
+      return <span className="item-status item-status-running">running…</span>;
+    case "failed":
+      return <span className="item-status item-status-failed">failed</span>;
+    case "declined":
+      return <span className="item-status item-status-failed">declined</span>;
+    case "completed":
+      return null;
+  }
+}
+
+function TranscriptItem({
+  item,
+  agent,
+  live = false,
+  openStorageKey,
+  onSendReply,
+}: {
+  item: SessionItem;
+  onSendReply?: ((text: string) => void) | undefined;
+  agent: string;
+  live?: boolean;
+  openStorageKey?: string;
+}) {
+  const [open, setOpen] = useState(
+    () => openStorageKey !== undefined && readStored(openStorageKey) === "true",
+  );
+  const toggle = () => {
+    if (openStorageKey !== undefined) writeStored(openStorageKey, String(!open));
+    setOpen(!open);
+  };
+  switch (item.type) {
+    case "warning":
+      return <Notice tone="warning">{item.text}</Notice>;
+    case "user_message":
+      return (
+        <div className="message message-user">
+          <span className="message-author">You</span>
+          <div className="prompt-content">
+            <Prose text={item.text} />
+            <CopyMessage text={item.text} prompt />
+          </div>
+        </div>
+      );
+    case "agent_message":
+      return (
+        <div
+          className={[
+            "message",
+            item.finalAnswer ? "" : "message-commentary",
+            live ? "message-streaming" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+        >
+          <span className="message-author">{agent}</span>
+          <Prose text={item.text} muted={!item.finalAnswer} />
+          {item.finalAnswer && (
+            <CopyMessage text={item.text}>
+              {onSendReply && (
+                <Button
+                  variant="ghost"
+                  size="compact"
+                  onClick={() => {
+                    onSendReply(item.text);
+                  }}
+                >
+                  Send to session
+                </Button>
+              )}
+            </CopyMessage>
+          )}
+        </div>
+      );
+    case "reasoning":
+      return <Reasoning summary={item.summary} open={open} onToggle={toggle} />;
+    case "command":
+      return (
+        <div className={`command command-${item.status}`}>
+          <button
+            type="button"
+            className="command-line"
+            onClick={toggle}
+            aria-expanded={open}
+            title={item.cwd === "" ? undefined : `in ${item.cwd}`}
+          >
+            <ChevronIcon className={open ? "command-chevron open" : "command-chevron"} />
+            <span className="mono truncate" title={item.command}>
+              <span className="command-prompt">$</span> {item.command}
+            </span>
+            {item.exitCode !== null &&
+            item.exitCode !== 0 &&
+            (item.status === "completed" || item.status === "failed") ? (
+              <span className="item-status item-status-failed">exit {item.exitCode}</span>
+            ) : (
+              <StatusMark status={item.status} />
+            )}
+          </button>
+          {open && (
+            <div className="command-detail">
+              {item.output === "" ? (
+                <p className="command-empty">No output</p>
+              ) : (
+                <pre className="command-output">
+                  {item.outputTruncated ? "…\n" : ""}
+                  {item.output}
+                </pre>
+              )}
+              <div className="command-actions">
+                <CopyMessage text={item.command} label="Copy command" />
+                {item.output !== "" && <CopyMessage text={item.output} label="Copy output" />}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    case "file_change":
+      return (
+        <div className={`file-change file-change-${item.status}`}>
+          <span className="file-change-heading">
+            {item.status === "completed"
+              ? "Changed"
+              : item.status === "declined"
+                ? "Declined changes to"
+                : "Changing"}{" "}
+            {item.changes.length === 1 ? "1 file" : `${String(item.changes.length)} files`}
+          </span>
+          <ul>
+            {(open ? item.changes : item.changes.slice(0, 3)).map((change) => (
+              <li key={change.path} className="mono">
+                <span className={`change-mark change-${change.kind}`}>
+                  {CHANGE_MARK[change.kind]}
+                </span>{" "}
+                <span className="file-change-path" title={change.path}>
+                  {splitPath(change.path).name}
+                </span>
+                <DiffCounts totals={change} />
+              </li>
+            ))}
+          </ul>
+          {item.changes.length > 3 && (
+            <button
+              type="button"
+              className="file-change-more"
+              aria-expanded={open}
+              onClick={toggle}
+            >
+              {open ? "Less" : `+${String(item.changes.length - 3)} more`}
+            </button>
+          )}
+        </div>
+      );
+    case "turn_diff":
+      return null;
+    case "plan":
+      return (
+        <div className="message message-commentary plan">
+          <span className="message-author">Plan</span>
+          <p className="prose plan-text">{item.text}</p>
+        </div>
+      );
+    case "tool_call":
+      return (
+        <div className={`tool-call tool-call-${item.status}`}>
+          <span className="tool-verb">{toolVerb(item.name)}</span>
+          {item.detail !== null ? (
+            <span className="tool-detail mono truncate" title={item.detail}>
+              {item.detail}
+            </span>
+          ) : (
+            <span className="tool-detail truncate">{item.name}</span>
+          )}
+          {item.detail !== null && toolVerb(item.name) === "Used" && (
+            <span className="tool-name">{item.name}</span>
+          )}
+          <StatusMark status={item.status} />
+        </div>
+      );
+    case "web_search":
+      return (
+        <div className="tool-call">
+          <span className="tool-verb">Searched the web</span>
+          <span className="tool-detail truncate" title={item.query}>
+            “{item.query}”
+          </span>
+        </div>
+      );
+  }
+}
+
+/** Reasoning: a few lines by default, the rest on request. */
+function Reasoning({
+  summary,
+  open,
+  onToggle,
+}: {
+  summary: string;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const long = summary.length > 280 || summary.split("\n").length > 4;
+  return (
+    <div className={long && !open ? "reasoning reasoning-clamped" : "reasoning"}>
+      <Prose text={summary} muted />
+      {long && (
+        <button type="button" className="file-change-more" aria-expanded={open} onClick={onToggle}>
+          {open ? "Less" : "More"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function CopyMessage({
+  text,
+  prompt = false,
+  label,
+  children,
+}: {
+  text: string;
+  children?: ReactNode;
+  prompt?: boolean;
+  label?: string;
+}) {
+  const { copy, copied, copying, error } = useCopy(text);
+  const title = label ?? (prompt ? "Copy prompt" : "Copy reply");
+  return (
+    <div className="reply-actions">
+      <Button
+        variant="ghost"
+        size="compact"
+        loading={copying}
+        title={copied ? "Copied" : title}
+        aria-label={copied ? "Copied" : title}
+        onClick={() => {
+          void copy();
+        }}
+      >
+        <CopyIcon />
+        {!prompt && (copied ? "Copied" : (label ?? "Copy"))}
+      </Button>
+      {children}
+      {error && <ErrorNotice error={error} />}
+    </div>
+  );
+}
+
+function SendReplyDialog({
+  reply,
+  recipients,
+  onClose,
+}: {
+  reply: string;
+  recipients: readonly SelectOption[];
+  onClose: () => void;
+}) {
+  const dispatch = useDispatch();
+  const [sessionId, setSessionId] = useState(
+    recipients.length === 1 ? (recipients[0]?.value ?? "") : "",
+  );
+  const [instruction, setInstruction] = useState("");
+  const canSend =
+    !dispatch.isPending &&
+    instruction.trim() !== "" &&
+    recipients.some((recipient) => recipient.value === sessionId);
+  return (
+    <Modal
+      open
+      title="Send to session"
+      description="Send this reply with an instruction as a follow-up."
+      busy={dispatch.isPending}
+      onClose={onClose}
+      footer={
+        <>
+          <Button size="large" disabled={dispatch.isPending} onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            size="large"
+            variant="solid"
+            className="button-primary"
+            disabled={!canSend}
+            loading={dispatch.isPending}
+            onClick={() => {
+              dispatch.mutate(
+                {
+                  type: "send_follow_up",
+                  sessionId,
+                  text: `${instruction.trim()}\n\nReply from another session:\n\n${reply}`,
+                  files: [],
+                  model: null,
+                  effort: null,
+                },
+                { onSuccess: onClose },
+              );
+            }}
+          >
+            Send
+          </Button>
+        </>
+      }
+    >
+      <Field label="Session">
+        <Select
+          label="Session"
+          options={recipients}
+          value={sessionId}
+          valueLabel="Choose a session"
+          onChange={setSessionId}
+          disabled={dispatch.isPending}
+          fill
+        />
+      </Field>
+      {recipients.length === 0 && <p>No other session is ready for a follow-up.</p>}
+      <label className="flex flex-col gap-1 font-medium">
+        Instruction
+        <TextArea
+          label="Instruction"
+          className="font-normal"
+          rows={3}
+          value={instruction}
+          disabled={dispatch.isPending}
+          onChange={setInstruction}
+        />
+      </label>
+      {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+    </Modal>
+  );
+}
+
+/** The immutable definition selected for this session, for both providers. */
+function TaskProvenance({ task }: { task: AgentTask | null }) {
+  if ((task?.kind !== "definition" && task?.kind !== "automation_task") || task.snapshot === null)
+    return null;
+  const { definition, prompt } = task.snapshot;
+  return (
+    <Disclosure
+      title={`${definition.name} · revision ${String(definition.revision)}`}
+      variant="boxed"
+    >
+      <pre>{prompt}</pre>
+      {definition.resultSchema !== null && (
+        <pre>{JSON.stringify(definition.resultSchema, null, 2)}</pre>
+      )}
+    </Disclosure>
+  );
+}

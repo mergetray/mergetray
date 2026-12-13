@@ -1,0 +1,64 @@
+diff --git a/dist/cjs/dockview/options.d.ts b/dist/cjs/dockview/options.d.ts
+index e9ecf28cc6f359fd08b224598844964b45a7766c..beb892f6aa8fa3370a58f047c81b9109057b6a66 100644
+--- a/dist/cjs/dockview/options.d.ts
++++ b/dist/cjs/dockview/options.d.ts
+@@ -828,6 +828,13 @@ type AddGroupOptionsWithPanel = {
+ type AddGroupOptionsWithGroup = {
+     referenceGroup: string | DockviewGroupPanel;
+     direction?: Omit<Direction, 'within'>;
++    /**
++     * Add the group beside the outermost branch holding the reference group
++     * that runs in `direction`'s orientation, not beside the group itself:
++     * a column the full height of that branch (or a row its full width).
++     * (MergeTray patch.)
++     */
++    span?: boolean;
+ };
+ export type AddGroupOptions = (AddGroupOptionsWithGroup | AddGroupOptionsWithPanel | AbsolutePosition) & GroupOptions;
+ /**
+diff --git a/dist/package/main.cjs.js b/dist/package/main.cjs.js
+index aec3d9a2bff3c0835908b1381281aba3f5f398ba..7a20417207aee0c76af97c9de5c21b24b1069b7d 100644
+--- a/dist/package/main.cjs.js
++++ b/dist/package/main.cjs.js
+@@ -19475,7 +19475,17 @@ var DockviewComponent = class extends BaseGrid {
+ 			const target = toTarget(options.direction || "within");
+ 			if (referenceGroup.api.location.type === "edge") throw new Error(`dockview: cannot add a group relative to edge group ${referenceGroup.id}; edge groups cannot be split`);
+ 			const referenceGridview = this.getGridviewForGroup(referenceGroup);
+-			const location = getGridLocation(referenceGroup.element);
++			let location = getGridLocation(referenceGroup.element);
++			if (options.span) {
++				const orientation = getDirectionOrientation(target);
++				for (let depth = 1; depth <= location.length; depth++) {
++					const prefix = location.slice(0, depth);
++					if (getLocationOrientation(referenceGridview.orientation, prefix) === orientation) {
++						location = prefix;
++						break;
++					}
++				}
++			}
+ 			const relativeLocation = getRelativeLocation(referenceGridview.orientation, location, target);
+ 			const size = this.orientationAtLocation(relativeLocation, referenceGridview) === "VERTICAL" ? options.initialHeight : options.initialWidth;
+ 			const group = this.createGroupAtLocation(relativeLocation, size, options, referenceGridview);
+diff --git a/dist/package/main.esm.mjs b/dist/package/main.esm.mjs
+index 25e482ba83cc4db478f8311346a5d9ecf084186d..5e03ac32c124b897f8068f4f9d44f681ca150bf8 100644
+--- a/dist/package/main.esm.mjs
++++ b/dist/package/main.esm.mjs
+@@ -19473,7 +19473,17 @@ var DockviewComponent = class extends BaseGrid {
+ 			const target = toTarget(options.direction || "within");
+ 			if (referenceGroup.api.location.type === "edge") throw new Error(`dockview: cannot add a group relative to edge group ${referenceGroup.id}; edge groups cannot be split`);
+ 			const referenceGridview = this.getGridviewForGroup(referenceGroup);
+-			const location = getGridLocation(referenceGroup.element);
++			let location = getGridLocation(referenceGroup.element);
++			if (options.span) {
++				const orientation = getDirectionOrientation(target);
++				for (let depth = 1; depth <= location.length; depth++) {
++					const prefix = location.slice(0, depth);
++					if (getLocationOrientation(referenceGridview.orientation, prefix) === orientation) {
++						location = prefix;
++						break;
++					}
++				}
++			}
+ 			const relativeLocation = getRelativeLocation(referenceGridview.orientation, location, target);
+ 			const size = this.orientationAtLocation(relativeLocation, referenceGridview) === "VERTICAL" ? options.initialHeight : options.initialWidth;
+ 			const group = this.createGroupAtLocation(relativeLocation, size, options, referenceGridview);

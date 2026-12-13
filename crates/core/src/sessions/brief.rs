@@ -1,0 +1,148 @@
+//! The brief: stream context MergeTray gives an agent when a session starts.
+
+use crate::domain::{
+    Environment, EnvironmentKind, LinkedSource, Stream, StreamLink, UNTITLED_STREAM,
+};
+
+const MAX_ISSUE_BODY_CHARS: usize = 3_000;
+
+const MAX_ANCESTOR_INTENT_CHARS: usize = 500;
+
+const PULL_REQUEST_FROM_BRANCH: &str = "If you open a pull request, open it from this branch.";
+
+const CONTEXT_DOC: &str = "This stream has a context doc (not a repo file) managed with MergeTray's context tools. Read it with read_context before editing with edit_context.";
+
+/// The first `max` characters of `text`, with `marker` after them if it was longer.
+pub(crate) fn clip_with(text: &str, max: usize, marker: &str) -> String {
+    let mut chars = text.chars();
+    let mut clipped: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        clipped.push_str(marker);
+    }
+    clipped
+}
+
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    clip_with(text, max, " […]")
+}
+
+/// Builds the brief. Every fact comes from the stream's records; nothing is inferred.
+pub(crate) fn build(
+    stream: &Stream,
+    ancestors: &[Stream],
+    children: &[Stream],
+    links: &[StreamLink],
+    environment: &Environment,
+) -> String {
+    let mut out = vec![
+        format!(
+            "You are working on a MergeTray stream: \"{}\".",
+            stream.title
+        ),
+        String::new(),
+    ];
+    let intent = stream.intent.trim();
+    if stream.title == UNTITLED_STREAM {
+        out.push(
+            "Once the user describes the work, choose a short title and set it with rename_stream."
+                .to_owned(),
+        );
+    }
+    out.push("MergeTray docs: https://mergetray.com/docs/guides.txt".to_owned());
+    out.push(String::new());
+    out.push(CONTEXT_DOC.to_owned());
+    if !intent.is_empty() {
+        out.push(String::new());
+        out.push("Context doc at session start:".to_owned());
+        out.push(intent.to_owned());
+    }
+
+    if !ancestors.is_empty() {
+        out.push(String::new());
+        out.push("This stream is part of (outermost first):".to_owned());
+        for ancestor in ancestors {
+            let intent = ancestor.intent.trim();
+            out.push(if intent.is_empty() {
+                format!("- \"{}\"", ancestor.title)
+            } else {
+                format!(
+                    "- \"{}\": {}",
+                    ancestor.title,
+                    clip(intent, MAX_ANCESTOR_INTENT_CHARS)
+                )
+            });
+        }
+    }
+
+    if !children.is_empty() {
+        out.push(String::new());
+        out.push("Direct sub-streams at session start:".to_owned());
+        for child in children {
+            out.push(format!("- \"{}\" ({:?})", child.title, child.attention));
+        }
+        out.push("Use list_child_streams for the current list.".to_owned());
+    }
+
+    linked_issues(&mut out, links);
+
+    let short_base: String = environment.base_commit.chars().take(7).collect();
+    out.push(String::new());
+    out.push(match environment.kind {
+        EnvironmentKind::Standalone => format!(
+            "Workspace: {} (persistent working folder, no git repository).",
+            environment.path
+        ),
+        EnvironmentKind::Worktree => format!(
+            "Workspace: {} (git worktree on branch {}, from {} {short_base}). {PULL_REQUEST_FROM_BRANCH}",
+            environment.path, environment.branch, environment.base_ref
+        ),
+        EnvironmentKind::LocalCheckout => format!(
+            "Workspace: {} (repository checkout on branch {}; don't switch branches unless asked).",
+            environment.path, environment.branch
+        ),
+        EnvironmentKind::ExistingWorktree => format!(
+            "Workspace: {} (existing git worktree on branch {}). {PULL_REQUEST_FROM_BRANCH}",
+            environment.path, environment.branch
+        ),
+    });
+    out.join("\n")
+}
+
+fn linked_issues(out: &mut Vec<String>, links: &[StreamLink]) {
+    if links.is_empty() {
+        return;
+    }
+    out.push(String::new());
+    out.push("Linked issues:".to_owned());
+    for link in links {
+        let source = &link.source;
+        let state = match source {
+            LinkedSource::GithubIssue { snapshot, .. } => snapshot.state.to_lowercase(),
+            LinkedSource::LinearIssue { snapshot, .. } => {
+                format!("Linear, {}", snapshot.state.to_lowercase())
+            }
+        };
+        out.push(format!(
+            "- {}: {} ({state}, {})",
+            source.reference(),
+            source.title(),
+            source.url()
+        ));
+        let body = source.body().trim();
+        if !body.is_empty() {
+            out.extend(
+                clip(body, MAX_ISSUE_BODY_CHARS)
+                    .lines()
+                    .map(|line| format!("  > {line}")),
+            );
+        }
+    }
+    let closes: Vec<String> = links
+        .iter()
+        .map(|link| format!("Closes {}", link.source.reference()))
+        .collect();
+    let closes = closes.join(", ");
+    out.push(format!(
+        "If you open a pull request, include \"{closes}\" in its description."
+    ));
+}

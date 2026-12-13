@@ -1,0 +1,29 @@
+name: Notify website on docs updates
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/docs/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: github.repository == 'mergetray/mergetray'
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Dispatch website rebuild
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "WEBSITE_DISPATCH_TOKEN is not configured; skipping website rebuild dispatch."
+            exit 0
+          fi
+          gh api repos/mergetray/website/dispatches \
+            -f event_type=mergetray-docs \
+            -f "client_payload[commit]=${COMMIT_SHA}"

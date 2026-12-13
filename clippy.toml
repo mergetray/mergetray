@@ -1,0 +1,13 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+doc-valid-idents = ["MergeTray", "UUIDv7", "GitHub", "SQLite", "..", "TypeScript"]
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "Use Invocation or the supervised JSONL transport" },
+    { path = "std::process::Command::output", reason = "Use Invocation for captured subprocess output" },
+    { path = "std::process::Command::status", reason = "Use Invocation for subprocess exit status" },
+    { path = "std::process::Child::kill", reason = "Use process-group or supervised tree shutdown" },
+    { path = "std::time::SystemTime::now", reason = "Use the Clock abstraction" },
+    { path = "rusqlite::Connection::unchecked_transaction", reason = "Use transaction() with a mutable connection to prevent nested transactions." },
+]

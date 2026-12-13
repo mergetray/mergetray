@@ -1,0 +1,4 @@
+src/bindings
+dist
+src-tauri
+src/lib/fixtures

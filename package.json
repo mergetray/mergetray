@@ -1,0 +1,24 @@
+{
+  "name": "mergetray",
+  "license": "Apache-2.0",
+  "private": true,
+  "homepage": "https://mergetray.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mergetray/mergetray.git"
+  },
+  "packageManager": "pnpm@11.29.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "pnpm --filter desktop tauri dev",
+    "dev:web": "pnpm --filter desktop dev",
+    "build:app": "pnpm --filter desktop tauri build",
+    "install:app": "./scripts/install-app.sh",
+    "bindings": "rm -rf apps/desktop/src/bindings && cargo test -p mergetray-core export_bindings --quiet",
+    "licenses:generate": "node scripts/generate-third-party-licenses.mjs",
+    "dev:docs": "pnpm --filter docs dev",
+    "check": "./scripts/check.sh"
+  }
+}

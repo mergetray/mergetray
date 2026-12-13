@@ -1,0 +1,493 @@
+//! MergeTray desktop entry point.
+//!
+//! This crate is only the Tauri shell. Command handlers stay thin: they
+//! translate between Tauri and [`mergetray_core::Core`] and nothing else, so
+//! the same operations can later be exposed through another transport.
+
+#[cfg(not(target_os = "macos"))]
+compile_error!("MergeTray currently supports macOS only.");
+
+mod clipboard;
+mod commands;
+mod linear_handoff;
+mod links;
+mod notifications;
+mod panel_window;
+mod preview_view;
+mod quit;
+mod telemetry;
+mod updater;
+#[cfg(feature = "local-updater-test")]
+mod updater_smoke;
+mod view_menu;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use mergetray_core::queries::{BuildInfo, BuildKind};
+use mergetray_core::runtime::Runtime;
+use mergetray_core::settings::LaunchTelemetry;
+use mergetray_core::signals::AgentSignals;
+use mergetray_core::tools::env::ToolPaths;
+use mergetray_core::{ChangeNotifier, CoreDeps};
+use tauri::menu::{Menu, MenuItem, MenuItemKind};
+use tauri::{Emitter, Manager, RunEvent};
+use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+
+/// Debug builds keep their own database and worktrees so development never
+/// touches real data.
+const DATABASE_FILE: &str = if cfg!(debug_assertions) {
+    "mergetray-dev.sqlite"
+} else {
+    "mergetray.sqlite"
+};
+const WORKTREES_DIR: &str = if cfg!(debug_assertions) {
+    ".mergetray/dev/worktrees"
+} else {
+    ".mergetray/worktrees"
+};
+
+const OPEN_SETTINGS: &str = "open-settings";
+
+fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<(Menu<tauri::Wry>, view_menu::ToolsMenu)> {
+    let menu = Menu::default(handle)?;
+    if let Some(MenuItemKind::Submenu(app)) = menu.items()?.into_iter().next() {
+        app.insert(
+            &MenuItem::with_id(handle, OPEN_SETTINGS, "Settings…", true, Some("Cmd+,"))?,
+            2,
+        )?;
+    }
+    quit::replace_menu_item(handle, &menu)?;
+    let tools = view_menu::attach_to_view(handle, &menu)?;
+    Ok((menu, tools))
+}
+
+fn on_menu_event(handle: &tauri::AppHandle, event: &tauri::menu::MenuEvent) {
+    if event.id() == OPEN_SETTINGS {
+        links::open(
+            handle,
+            mergetray_core::links::OpenTarget::Settings { section: None },
+        );
+    } else if event.id() == quit::MENU_ID {
+        quit::request(handle);
+    } else if let Some(id) = view_menu::tool_item_id(event.id().as_ref())
+        && let Err(error) = handle.emit(view_menu::EVENT, id)
+    {
+        tracing::warn!(%error, "could not notify the interface of a tool menu choice");
+    }
+}
+
+/// How agent sessions reach the local MCP bridge.
+fn agent_signals(database: &std::path::Path) -> Option<AgentSignals> {
+    let executable = match std::env::current_exe() {
+        Ok(path) => path.display().to_string(),
+        Err(error) => {
+            tracing::error!(%error, "can't find MergeTray's executable for agent tools");
+            return None;
+        }
+    };
+    Some(AgentSignals {
+        socket: database.with_extension("control.sock"),
+        hook: vec![executable.clone()],
+        forwarder: executable,
+    })
+}
+
+/// Normal builds have separate fixed ports; throwaway instances coexist.
+const fn webhook_port(debug: bool, isolated: bool) -> u16 {
+    if isolated {
+        0
+    } else if debug {
+        47322
+    } else {
+        47321
+    }
+}
+
+const LEGACY_APP_IDENTIFIER: &str = "com.harvitronix.mergetray";
+const CURRENT_APP_IDENTIFIER: &str = "com.mergetray.app";
+
+/// Resolves the previous `com.harvitronix.mergetray` data directory next to
+/// `target_dir` when running a normal (non-isolated) `com.mergetray.app` build.
+fn legacy_data_dir_for(
+    identifier: &str,
+    target_dir: &std::path::Path,
+    isolated: bool,
+) -> Option<PathBuf> {
+    if isolated || identifier != CURRENT_APP_IDENTIFIER {
+        return None;
+    }
+    target_dir
+        .parent()
+        .map(|parent| parent.join(LEGACY_APP_IDENTIFIER))
+}
+
+/// The database and the worktrees root. `MERGETRAY_DATA_DIR` puts both in one
+/// throwaway directory.
+fn data_paths(app: &tauri::App) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    if cfg!(feature = "local-updater-test") {
+        let dir = updater::local_data_dir()?;
+        return Ok((dir.join(DATABASE_FILE), dir.join("worktrees")));
+    }
+    Ok(match std::env::var_os("MERGETRAY_DATA_DIR") {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            (dir.join(DATABASE_FILE), dir.join("worktrees"))
+        }
+        None => (
+            app.path().app_data_dir()?.join(DATABASE_FILE),
+            app.path().home_dir()?.join(WORKTREES_DIR),
+        ),
+    })
+}
+
+/// Which build this is, for the footer: dev or release, and the commit
+/// `pnpm install:app` built it from.
+fn build_info() -> BuildInfo {
+    BuildInfo {
+        kind: if cfg!(debug_assertions) {
+            BuildKind::Dev
+        } else {
+            BuildKind::Release
+        },
+        // Set by `pnpm install:app`; see build.rs.
+        commit: option_env!("MERGETRAY_BUILD_COMMIT").map(ToOwned::to_owned),
+    }
+}
+
+fn forwarder_command(identifier: &str) -> bool {
+    use std::io::Write;
+    let verb = std::env::args_os().nth(1);
+    let result = match verb.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("linear-handoff") => linear_handoff::forward_from_env(identifier).map(|()| None),
+        Some("open" | "hook") => {
+            let args: Result<Vec<String>, _> = std::env::args_os()
+                .skip(1)
+                .map(std::ffi::OsString::into_string)
+                .collect();
+            args.map_err(|_not_utf8| "Arguments must be UTF-8 text.".to_owned())
+                .and_then(|args| links::run_command(&args, identifier, DATABASE_FILE))
+                .map(Some)
+        }
+        Some("mcp") => mergetray_core::external_actions::forward_mcp_from_env()
+            .map(|()| None)
+            .map_err(|error| error.to_string()),
+        _ => return false,
+    };
+    match result {
+        Ok(Some(message)) => {
+            let _written = writeln!(std::io::stdout(), "{message}");
+        }
+        Ok(None) => {}
+        Err(error) => {
+            let _written = writeln!(std::io::stderr(), "{error}");
+            std::process::exit(1);
+        }
+    }
+    true
+}
+
+/// Release builds log at `info` by default; debug builds keep `mergetray_core=debug`.
+const fn default_log_filter(debug: bool) -> &'static str {
+    if debug {
+        "info,mergetray_core=debug"
+    } else {
+        "info"
+    }
+}
+
+/// Resolves the tracing filter from `RUST_LOG` when set and valid, else the build default.
+fn log_filter(rust_log: Option<&str>, debug: bool) -> tracing_subscriber::EnvFilter {
+    rust_log
+        .and_then(|value| tracing_subscriber::EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new(default_log_filter(debug)))
+}
+
+/// Process-wide setup: logging, then limits every tool inherits.
+fn init_process() {
+    let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter(rust_log.as_deref(), cfg!(debug_assertions)))
+        .init();
+    // Before any tool starts, so Codex and the rest inherit it.
+    mergetray_core::tools::limits::raise_open_file_limit();
+}
+
+/// The window-state plugin saves on quit, but a dev rebuild kills the process
+/// without one, so also save whenever the window loses focus.
+fn save_window_on_blur(window: &tauri::Window, event: &tauri::WindowEvent) {
+    if matches!(event, tauri::WindowEvent::Focused(false))
+        && let Err(error) = window.app_handle().save_window_state(StateFlags::all())
+    {
+        tracing::warn!(%error, "could not save the window position");
+    }
+}
+
+/// The main window comes from `tauri.conf.json` but is built here, so it can
+/// answer the dock's request to undock a panel into a window of its own.
+fn open_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .ok_or("tauri.conf.json has no main window")?;
+    let handle = app.handle().clone();
+    let _window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
+        .on_new_window(move |url, features| panel_window::open(&handle, url, features))
+        .build()?;
+    Ok(())
+}
+
+/// Opens the core and starts everything beside the interface.
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let (database, worktrees_root) = data_paths(app)?;
+    let isolated =
+        std::env::var_os("MERGETRAY_DATA_DIR").is_some() || cfg!(feature = "local-updater-test");
+    if let Some(target_dir) = database.parent()
+        && let Some(legacy_dir) =
+            legacy_data_dir_for(&app.config().identifier, target_dir, isolated)
+    {
+        let _outcome =
+            mergetray_core::migrate_legacy_data_dir(&legacy_dir, target_dir, DATABASE_FILE)?;
+    }
+    // Reopens the window where and at the size it was left. Registered after
+    // legacy migration so it loads any copied `.window-state.json` before the
+    // main window opens. Rust-side only; the interface gets no permissions.
+    app.handle().plugin(
+        tauri_plugin_window_state::Builder::default()
+            .with_filter(|label| !panel_window::is_panel_window(label))
+            .build(),
+    )?;
+    open_main_window(app)?;
+    let (menu, tools_menu) = app_menu(app.handle())?;
+    let _previous = app.set_menu(menu)?;
+    let _previous = app.manage(tools_menu);
+    let _previous = app.manage(quit::QuitPrompt::default());
+    let tools = ToolPaths::resolve();
+    tracing::info!(
+        database = %database.display(),
+        worktrees = %worktrees_root.display(),
+        git = ?tools.git().ok(),
+        gh = ?tools.gh,
+        claude = ?tools.claude,
+        pi = ?tools.pi,
+        "starting MergeTray"
+    );
+    let handle = app.handle().clone();
+    let mailbox = Arc::new(links::Mailbox::default());
+    let _previous = app.manage(Arc::clone(&mailbox));
+    let mut deps = CoreDeps::system(tools, worktrees_root);
+    deps.on_open = Some(links::open_handler(mailbox, handle.clone()));
+    deps.signals = agent_signals(&database);
+    deps.build = build_info();
+    deps.updater = updater::configure(app)?;
+    deps.on_change = Some(ChangeNotifier(Arc::new(move || {
+        if let Err(error) = handle.emit(commands::STATE_CHANGED, ()) {
+            tracing::warn!(%error, "could not notify the interface of a state change");
+        }
+    })));
+    if !isolated && let Ok(home) = app.path().home_dir() {
+        let _tightened = mergetray_core::fs_security::ensure_private_dir(&home.join(".mergetray"));
+        if cfg!(debug_assertions) {
+            let _tightened =
+                mergetray_core::fs_security::ensure_private_dir(&home.join(".mergetray/dev"));
+        }
+    }
+    let port = webhook_port(cfg!(debug_assertions), isolated);
+    let runtime = if isolated {
+        Runtime::start_in_data_dir(&database, deps, port)?
+    } else {
+        Runtime::start(&database, deps, port)?
+    };
+    if let Some(error) = runtime.webhook_error() {
+        tracing::error!(%error, port, "could not open the HTTP trigger port");
+        let recovery = if error.kind() == std::io::ErrorKind::AddrInUse {
+            "Quit the other MergeTray instance or free this port, then restart MergeTray."
+        } else {
+            "Resolve this error, then restart MergeTray."
+        };
+        links::report_error(
+            app.handle(),
+            format!("Could not open the webhook port at 127.0.0.1:{port}: {error}. {recovery}"),
+        );
+    }
+    let inbox =
+        linear_handoff::Inbox::start(database.with_extension("linear.sock"), app.handle().clone())?;
+    let _previous = app.manage(inbox);
+    let core = Arc::clone(runtime.core());
+    let setting_enabled = core
+        .settings()
+        .is_ok_and(|settings| settings.launch_telemetry == LaunchTelemetry::Enabled);
+    let version = app.package_info().version.to_string();
+    let telemetry_status = telemetry::status(&version, isolated);
+    let _previous = app.manage(telemetry_status.clone());
+    notifications::start(Arc::clone(&core), app.handle().clone());
+    #[cfg(feature = "local-updater-test")]
+    updater_smoke::start(Arc::clone(&core), app.handle().clone());
+    let _previous = app.manage(core);
+    let _previous = app.manage(Mutex::new(runtime));
+    // Registered last, so a link that launched the app finds the core. On
+    // macOS a launch link arrives as an open-URL event after setup returns,
+    // through this listener like any other (the plugin's `get_current` is
+    // still empty here), so it isn't read separately.
+    let links_handle = app.handle().clone();
+    let _listener = app.deep_link().on_open_url(move |event| {
+        links::follow(
+            &links_handle,
+            event.urls().iter().map(ToString::to_string).collect(),
+        );
+    });
+    telemetry::record_launch(&telemetry_status, setting_enabled);
+    Ok(())
+}
+
+fn main() {
+    let context = tauri::generate_context!();
+    if forwarder_command(&context.config().identifier) {
+        return;
+    }
+    init_process();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        // Registers `mergetray://` (CFBundleURLTypes, from tauri.conf.json).
+        // macOS hands a link to the running app, or launches it with one.
+        .plugin(tauri_plugin_deep_link::init())
+        .on_window_event(save_window_on_blur)
+        .setup(setup)
+        .on_menu_event(|handle, event| on_menu_event(handle, &event))
+        .invoke_handler(tauri::generate_handler![
+            commands::dispatch,
+            commands::list_repositories,
+            commands::list_merge_methods,
+            commands::draft_pull_request,
+            commands::list_reviewers,
+            commands::settings,
+            commands::launch_telemetry_status,
+            commands::update_status,
+            commands::list_streams,
+            commands::stream_detail,
+            commands::stream_code,
+            commands::context_history,
+            commands::list_pull_requests,
+            commands::list_triggers,
+            commands::trigger_deliveries,
+            commands::attached_workflows,
+            commands::shared_nodes,
+            commands::list_workflows,
+            commands::stream_workflow_runs,
+            commands::validate_workflow,
+            commands::workflow,
+            commands::metrics,
+            commands::action_log,
+            commands::worktrees,
+            commands::running_terminals,
+            commands::inspect_repository,
+            commands::resolve_source,
+            commands::inspect_environment,
+            commands::stream_preview,
+            commands::attach_terminal,
+            commands::detach_terminal,
+            commands::write_terminal,
+            commands::resize_terminal,
+            commands::session_detail,
+            commands::session_image,
+            commands::session_file_path,
+            commands::reveal_path,
+            commands::context_image,
+            commands::attach_session,
+            commands::detach_session,
+            commands::list_models,
+            commands::prompt_commands,
+            commands::search_prompt_files,
+            commands::observation_tools,
+            commands::focus_stream,
+            commands::diagnostics,
+            commands::agent_tools,
+            commands::running_setup_terminals,
+            commands::clipboard_file_paths,
+            panel_window::window_under_pointer,
+            panel_window::close_panel_window,
+            panel_window::panel_window_place,
+            preview_view::preview_view_open,
+            preview_view::preview_view_place,
+            preview_view::preview_view_go,
+            preview_view::preview_view_url,
+            preview_view::preview_view_close,
+            linear_handoff::take_linear_handoff,
+            links::take_links,
+            view_menu::set_tools_menu,
+        ])
+        .build(context);
+
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(%error, "MergeTray could not start");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| {
+        // The shell owns the runtime for as long as the app runs.
+        if let RunEvent::Exit = event
+            && let Some(runtime) = handle.try_state::<Mutex<Runtime>>()
+            && let Ok(mut runtime) = runtime.lock()
+        {
+            runtime.shutdown();
+        }
+    });
+}
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{legacy_data_dir_for, log_filter};
+
+    #[test]
+    fn legacy_data_dir_resolves_only_for_non_isolated_current_identifier() {
+        let target = Path::new("/Users/tester/Library/Application Support/com.mergetray.app");
+        assert_eq!(
+            legacy_data_dir_for("com.mergetray.app", target, false),
+            Some(
+                Path::new("/Users/tester/Library/Application Support/com.harvitronix.mergetray")
+                    .to_path_buf()
+            )
+        );
+        assert_eq!(legacy_data_dir_for("com.mergetray.app", target, true), None);
+        assert_eq!(
+            legacy_data_dir_for("com.mergetray.app.updater-test", target, false),
+            None
+        );
+    }
+
+    #[test]
+    fn release_builds_default_to_info_while_keeping_rust_log_overrides() {
+        use tracing::level_filters::LevelFilter;
+
+        let release = log_filter(None, false);
+        assert_eq!(release.to_string(), "info");
+        assert_eq!(release.max_level_hint(), Some(LevelFilter::INFO));
+
+        let debug = log_filter(None, true);
+        assert_eq!(debug.to_string(), "mergetray_core=debug,info");
+        assert_eq!(debug.max_level_hint(), Some(LevelFilter::DEBUG));
+
+        let override_in_release = log_filter(Some("mergetray_core=debug"), false);
+        assert_eq!(override_in_release.to_string(), "mergetray_core=debug");
+        assert_eq!(
+            override_in_release.max_level_hint(),
+            Some(LevelFilter::DEBUG)
+        );
+
+        assert_eq!(log_filter(Some("warn"), true).to_string(), "warn");
+        // An invalid RUST_LOG falls back to the build default.
+        assert_eq!(
+            log_filter(Some("mergetray_core=notalevel"), false).to_string(),
+            "info"
+        );
+    }
+}
