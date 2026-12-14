@@ -5,7 +5,6 @@
 
 // Each ending, and how long it stays before the cursor moves on.
 const ENDINGS = [
-  [" more code.", 1600],
   [" better code.", 1600],
   [" better design.", 1800],
   [" with confidence.", 1800],
