@@ -758,13 +758,12 @@ function DocEditor({
     if (!changed) return;
     const turn = ++writes.current;
     writing.current = true;
-    void instance
-      .update(docText(intent, editing.current, linked.current), byAgent)
-      .finally(() => {
-        if (writes.current !== turn) return;
-        writing.current = false;
-        setTyped((count) => count + 1);
-      });
+    const typing = instance.update(docText(intent, editing.current, linked.current), byAgent);
+    void typing.finally(() => {
+      if (writes.current !== turn) return;
+      writing.current = false;
+      setTyped((count) => count + 1);
+    });
   }, [intent, revision, streamId, proposals]);
 
   // Highlight the sections in the shown doc that agents' edits are in.
@@ -796,8 +795,10 @@ function DocEditor({
   );
   const seen = useRef<SeenEdits<ContextProposalId> | null>(null);
   useEffect(() => {
-    seenNow.current = () =>
-      writing.current ? [] : showing(editsInView(proposals, keys, selected, saved.current.revision));
+    seenNow.current = () => {
+      if (writing.current) return [];
+      return showing(editsInView(proposals, keys, selected, saved.current.revision));
+    };
     sendSeen.current = async (ids) => {
       try {
         await clearEdits({ type: "accept_context_edits", streamId, proposalIds: [...ids] });
@@ -980,7 +981,7 @@ function useEditsOnScreen(
       : null;
     // The blocks each edit's section shows in, observed as the editor draws them.
     const collect = () => {
-      const next = new Map(
+      const next = new Map<ContextProposalId, readonly Element[]>(
         watched.current.map((edit) => {
           const blocks = editor.current?.sectionElements(edit.section) ?? [];
           return [edit.id, blocks.length > 0 ? blocks : [element]] as const;

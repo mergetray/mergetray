@@ -298,6 +298,42 @@ it("doesn't clear edits while the doc is off screen or its window is hidden", as
   }
 });
 
+it("waits for an agent's edit to finish typing itself in before its second on screen starts", async () => {
+  const base = await baseDetail();
+  vi.useFakeTimers();
+  // Each word takes its shortest pause: 100 words type in over 1.8 seconds.
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const words = Array.from({ length: 100 }, (_, i) => `step${String(i)}`).join(" ");
+  const doc = mount(
+    withDoc(base, {
+      intent: "## Goal\n\nOld goal\n\n## Plan\n\nSteps",
+      revision: 3,
+      proposals: [],
+    }),
+  );
+  try {
+    // Goal is in view as the agent's edit lands.
+    scroll(blocksAbout("goal"));
+    doc.render(
+      withDoc(base, {
+        intent: `## Goal\n\n${words}\n\n## Plan\n\nSteps`,
+        revision: 4,
+        proposals: [edit(base, "goal", "Goal", 4)],
+      }),
+    );
+    // Past a second on screen, but still typing in.
+    await wait(1500);
+    expect(cleared()).toEqual([]);
+    // Typing ends at 1.8s; the second on screen starts over then.
+    await wait(1000);
+    expect(cleared()).toEqual([]);
+    await wait(400);
+    expect(cleared()).toEqual([["goal"]]);
+  } finally {
+    doc.close();
+  }
+});
+
 it("clears the edits on screen as soon as you type", async () => {
   const base = await baseDetail();
   vi.useFakeTimers();
@@ -311,6 +347,8 @@ it("clears the edits on screen as soon as you type", async () => {
   try {
     scroll(blocksAbout("goal"));
     doc.type();
+    // No time passes: only the send's own promise steps run, well before the one-second wait.
+    await wait(0);
     expect(cleared()).toEqual([["goal"]]);
   } finally {
     doc.close();
@@ -360,6 +398,7 @@ it("doesn't clear an edit that landed while you were typing until the editor sho
     await wait(1000);
     scroll(blocksAbout("goal"));
     doc.type();
+    await wait(0);
     expect(cleared()).toEqual([["goal"]]);
   } finally {
     doc.close();
