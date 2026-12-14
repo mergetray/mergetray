@@ -93,6 +93,7 @@ impl Action {
             | Action::SaveTaskDefinition { .. }
             | Action::SetTaskMapping { .. }
             | Action::RegisterRepository { .. }
+            | Action::RemoveRepository { .. }
             | Action::SetRepositoryCommands { .. }
             | Action::SetRepositoryAgentConfigTrust { .. }
             | Action::SetRepositoryExcludedFiles { .. }

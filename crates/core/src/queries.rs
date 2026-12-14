@@ -818,19 +818,19 @@ impl Core {
             unpushed_commits: None,
             running_terminals,
         };
-        if inspection.environment.kind == EnvironmentKind::Standalone {
+        let standalone = inspection.environment.kind == EnvironmentKind::Standalone;
+        let Some(repository) = (!standalone).then_some(repository).flatten() else {
+            let health = (!standalone).then_some(&inspection.health);
             let changed = self.update_git_observation_from_inspection(
                 stream_id,
                 Some(&inspection.environment),
                 None,
-                None,
+                health,
                 None,
                 None,
             )?;
             return Ok((Some(inspection), changed));
-        }
-        let repository =
-            repository.ok_or_else(|| CoreError::invalid("A worktree requires a repository."))?;
+        };
         let git = self.git()?;
         inspection.health = environments::inspect_health(
             git,

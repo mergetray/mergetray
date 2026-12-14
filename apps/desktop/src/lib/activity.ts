@@ -136,6 +136,8 @@ export function eventLabel(payload: EventPayload): string {
       return `Terminal exited${payload.exitCode === null ? "" : ` with code ${String(payload.exitCode)}`}`;
     case "repository_registered":
       return "Repository registered";
+    case "repository_removed":
+      return "Repository removed";
     case "trigger_saved":
       return `Trigger saved: ${payload.name}`;
     case "trigger_deleted":

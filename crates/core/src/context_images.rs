@@ -532,6 +532,42 @@ impl Core {
         data_url(&image, mime)
     }
 
+    /// Remove a stream's context-images folder without following symlinks,
+    /// returning an error if the entry exists and cannot be removed.
+    pub(crate) fn try_remove_context_images_dir(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(), CoreError> {
+        let images_root = self.context_images_root();
+        let root_meta = match std::fs::symlink_metadata(&images_root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if !root_meta.file_type().is_dir() {
+            return Err(CoreError::invalid(
+                "Context image storage cannot be a symbolic link.",
+            ));
+        }
+        let dir = self.context_images_dir(stream_id);
+        match std::fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                std::fs::remove_file(&dir)?;
+                Ok(())
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                std::fs::remove_dir_all(&dir)?;
+                Ok(())
+            }
+            Ok(_) => Err(CoreError::invalid(format!(
+                "Could not remove unexpected non-directory at {}.",
+                dir.display()
+            ))),
+        }
+    }
+
     /// Remove a discarded stream's context-images folder without following symlinks.
     pub(crate) fn remove_context_images_dir(&self, stream_id: StreamId) {
         let images_root = self.context_images_root();

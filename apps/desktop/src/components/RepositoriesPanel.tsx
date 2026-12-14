@@ -14,6 +14,7 @@ import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
 import { FieldRow } from "./FieldRow";
 import { ArrowLeftIcon, ChevronIcon, FolderIcon, PlusIcon } from "./Icons";
+import { RemoveRepositoryDialog } from "./RemoveRepositoryDialog";
 import { RepositoryAgentConfigDialog } from "./RepositoryAgentConfigDialog";
 import { Select } from "./Select";
 import { Spinner } from "./Spinner";
@@ -155,6 +156,7 @@ function RepositoryDetail({
   const saveCommands = useDispatch();
   const saveFilters = useDispatch();
   const [editTrust, setEditTrust] = useState(false);
+  const [removing, setRemoving] = useState(false);
   const [launch, setLaunch] = useState(view.repository.launchCommand);
   const [checks, setChecks] = useState(view.repository.checksCommand);
   const [preview, setPreview] = useState(view.repository.previewCommand);
@@ -419,6 +421,39 @@ function RepositoryDetail({
           </div>
           {saveFilters.isError && <ErrorNotice error={apiErrorOf(saveFilters.error)} />}
         </form>
+      </SettingsGroup>
+
+      <SettingsGroup
+        id="repo-remove-heading"
+        title="Remove repository"
+        description="Stop tracking this repository in MergeTray. Your local clone stays on disk."
+      >
+        <div className="repository-setting-row">
+          <p className="text-[var(--text-muted)]">
+            Open streams and routines using this repository must be closed or archived first.
+          </p>
+          <Button
+            variant="outline"
+            size="standard"
+            onClick={() => {
+              setRemoving(true);
+            }}
+          >
+            Remove repository…
+          </Button>
+        </div>
+        {removing && (
+          <RemoveRepositoryDialog
+            repository={view.repository}
+            onClose={() => {
+              setRemoving(false);
+            }}
+            onRemoved={() => {
+              setRemoving(false);
+              onBack();
+            }}
+          />
+        )}
       </SettingsGroup>
     </div>
   );

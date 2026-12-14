@@ -50,15 +50,23 @@ export function EnvironmentCard({ detail, onOpenTerminal }: EnvironmentCardProps
 
   if (!repository) {
     const health = inspection.data?.health ?? view?.health;
+    const detachedWorktree = view !== null && view.environment.kind !== "standalone";
     return (
-      <StreamSection title="Working folder" id="section-worktree">
+      <StreamSection title={detachedWorktree ? "Worktree" : "Working folder"} id="section-worktree">
         {view ? (
           <>
             <PathBlock path={view.environment.path} available={health?.state === "ready"} />
-            {health && health.state !== "ready" && (
-              <Notice tone="danger">
-                <p>Restore this working folder before continuing.</p>
-              </Notice>
+            {detachedWorktree ? (
+              <p className="text-[var(--text-muted)]">
+                This stream’s repository was removed from MergeTray.
+              </p>
+            ) : (
+              health &&
+              health.state !== "ready" && (
+                <Notice tone="danger">
+                  <p>Restore this working folder before continuing.</p>
+                </Notice>
+              )
             )}
             {inspection.isError && <ErrorNotice error={apiErrorOf(inspection.error)} />}
           </>

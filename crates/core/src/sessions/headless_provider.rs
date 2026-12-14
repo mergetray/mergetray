@@ -272,6 +272,7 @@ impl Core {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
             let mut session = store::require_session(&tx, session_id)?;
+            let _environment = super::actions::usable_environment_on(&tx, &session)?;
             if store::record_turn_started(&tx, session_id, &turn_id, now)? {
                 self.sessions.wake_for_turn(&tx, &session, None)?;
                 db::insert_event(

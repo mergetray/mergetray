@@ -2,6 +2,7 @@
 //! action interface (input, resize, and attaching a viewer are high-volume and
 //! not logged).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::actions::{ActionOutcome, RepositoryCommand};
@@ -13,10 +14,17 @@ use crate::domain::{
 use crate::environments::{self, EnvironmentHealth};
 use crate::error::CoreError;
 use crate::events::EventPayload;
-use crate::ids::{ActionId, EnvironmentId, StreamId, TerminalId};
+use crate::ids::{ActionId, EnvironmentId, RepositoryId, StreamId, TerminalId};
 use crate::service::Core;
 use crate::terminals::{SpawnRequest, TerminalEvent, TerminalSink};
 use crate::tools::git::{Git, GitWorktree};
+
+/// Coordinates in-flight environment preparation with repository removal.
+#[derive(Debug, Default)]
+pub(crate) struct PreparingState {
+    streams: HashMap<StreamId, Option<RepositoryId>>,
+    removing_repositories: HashSet<RepositoryId>,
+}
 
 /// Removes a stream from the "being prepared" set when dropped.
 pub(crate) struct PreparingGuard<'a> {
@@ -27,7 +35,21 @@ pub(crate) struct PreparingGuard<'a> {
 impl Drop for PreparingGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut preparing) = self.core.preparing.lock() {
-            let _removed = preparing.remove(&self.stream_id);
+            let _removed = preparing.streams.remove(&self.stream_id);
+        }
+    }
+}
+
+/// Removes a repository from the "being removed" set when dropped.
+pub(crate) struct RemovingRepositoryGuard<'a> {
+    core: &'a Core,
+    repository_id: RepositoryId,
+}
+
+impl Drop for RemovingRepositoryGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut preparing) = self.core.preparing.lock() {
+            let _removed = preparing.removing_repositories.remove(&self.repository_id);
         }
     }
 }
@@ -126,20 +148,71 @@ impl Core {
         &self,
         stream_id: StreamId,
     ) -> Result<PreparingGuard<'_>, CoreError> {
+        self.begin_preparing_in_repository(stream_id, None)
+    }
+
+    pub(crate) fn begin_preparing_in_repository(
+        &self,
+        stream_id: StreamId,
+        repository_id: Option<RepositoryId>,
+    ) -> Result<PreparingGuard<'_>, CoreError> {
         let mut preparing = self
             .preparing
             .lock()
             .map_err(|_poisoned| CoreError::LockPoisoned)?;
-        if !preparing.insert(stream_id) {
+        if let Some(repo_id) = repository_id
+            && preparing.removing_repositories.contains(&repo_id)
+        {
+            return Err(CoreError::Conflict {
+                message: "This repository is being removed.".to_owned(),
+                stream_id: Some(stream_id),
+                repository_id: Some(repo_id),
+            });
+        }
+        if preparing.streams.contains_key(&stream_id) {
             return Err(CoreError::Conflict {
                 message: "This stream's working environment is already being prepared.".to_owned(),
                 stream_id: Some(stream_id),
                 repository_id: None,
             });
         }
+        let _previous = preparing.streams.insert(stream_id, repository_id);
         Ok(PreparingGuard {
             core: self,
             stream_id,
+        })
+    }
+
+    pub(crate) fn begin_removing_repository(
+        &self,
+        repository_id: RepositoryId,
+    ) -> Result<RemovingRepositoryGuard<'_>, CoreError> {
+        let mut preparing = self
+            .preparing
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+        if preparing.removing_repositories.contains(&repository_id) {
+            return Err(CoreError::Conflict {
+                message: "This repository is already being removed.".to_owned(),
+                stream_id: None,
+                repository_id: Some(repository_id),
+            });
+        }
+        if preparing
+            .streams
+            .values()
+            .any(|&repo| repo == Some(repository_id))
+        {
+            return Err(CoreError::Conflict {
+                message: "A worktree is currently being prepared for this repository. Wait for it to finish before removing the repository.".to_owned(),
+                stream_id: None,
+                repository_id: Some(repository_id),
+            });
+        }
+        let _inserted = preparing.removing_repositories.insert(repository_id);
+        Ok(RemovingRepositoryGuard {
+            core: self,
+            repository_id,
         })
     }
 
@@ -436,6 +509,11 @@ impl Core {
         let Some(repository_id) = stream.repository_id else {
             return self.ensure_standalone_environment(action_id, stream_id);
         };
+        let _guard = self.begin_preparing_in_repository(stream_id, Some(repository_id))?;
+        let stream = db::require_stream(&*self.lock()?, stream_id)?;
+        if stream.repository_id != Some(repository_id) {
+            return Err(CoreError::invalid("This stream's repository was removed."));
+        }
         let repository = self.repository(repository_id)?;
         require_clone(&repository)?;
         let existing = db::environment_for_stream(&*self.lock()?, stream_id)?;
@@ -445,7 +523,6 @@ impl Core {
             return Ok((existing, false));
         }
 
-        let _guard = self.begin_preparing(stream_id)?;
         let git = self.git()?;
         let clone = PathBuf::from(&repository.clone_path);
 
@@ -512,6 +589,9 @@ impl Core {
     ) -> Result<(Environment, bool), CoreError> {
         let _guard = self.begin_preparing(stream_id)?;
         if let Some(environment) = db::environment_for_stream(&*self.lock()?, stream_id)? {
+            if environment.kind != EnvironmentKind::Standalone {
+                return Err(CoreError::invalid("This stream's repository was removed."));
+            }
             match environments::standalone_health(&environment) {
                 EnvironmentHealth::Ready => return Ok((environment, false)),
                 EnvironmentHealth::Retired
@@ -654,7 +734,7 @@ impl Core {
         &self,
         actor: crate::actions::Actor,
         stream_id: StreamId,
-        repository_id: crate::ids::RepositoryId,
+        repository_id: RepositoryId,
         force: bool,
     ) -> Result<(), CoreError> {
         let running_terminals = self.terminals.running_for_stream(stream_id)?;
@@ -853,7 +933,11 @@ impl Core {
                 repository_id: Some(repository.id),
             });
         }
-        let _guard = self.begin_preparing(stream_id)?;
+        let _guard = self.begin_preparing_in_repository(stream_id, Some(repository.id))?;
+        let stream = db::require_stream(&*self.lock()?, stream_id)?;
+        if stream.repository_id != Some(repository.id) {
+            return Err(CoreError::invalid("This stream's repository was removed."));
+        }
         let _claim = self.claim_environment(&environment, None)?;
         self.stop_headless_agents(&environment)?;
         let git = self.git()?;
@@ -1036,6 +1120,9 @@ impl Core {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
             let _stream = db::require_stream(&tx, stream_id)?;
+            let _active = db::environment_for_stream(&tx, stream_id)?
+                .filter(|env| env.id == environment.id && env.state == EnvironmentState::Active)
+                .ok_or_else(|| CoreError::invalid("This stream's worktree is no longer active."))?;
             db::insert_terminal(&tx, &terminal)?;
             tx.commit()?;
         }
@@ -1170,5 +1257,119 @@ impl Core {
         cols: u16,
     ) -> Result<(), CoreError> {
         self.terminals.resize(terminal_id, rows, cols)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::actions::{Action, ActionOutcome, Actor, AttentionChange};
+    use crate::error::CoreError;
+    use crate::service::{Core, CoreDeps};
+    use crate::tools::env::ToolPaths;
+    use crate::tools::process::Invocation;
+
+    fn git(tools: &ToolPaths, dir: &std::path::Path, args: &[&str]) {
+        let output = Invocation::new(std::path::Path::new("git"), &tools.path_env)
+            .cwd(dir)
+            .args(args.iter().copied())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .run()
+            .unwrap();
+        assert!(output.success, "git {args:?} failed: {}", output.stderr);
+    }
+
+    #[test]
+    fn recreate_environment_refuses_while_repository_is_being_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut tools = ToolPaths::resolve();
+        tools.isolate_git_config();
+        let clone = temp.path().join("repo");
+        std::fs::create_dir_all(&clone).unwrap();
+        git(&tools, &clone, &["init", "-b", "main"]);
+        git(
+            &tools,
+            &clone,
+            &["config", "user.email", "test@example.com"],
+        );
+        git(&tools, &clone, &["config", "user.name", "Test"]);
+        std::fs::write(clone.join("README.md"), b"hello\n").unwrap();
+        git(&tools, &clone, &["add", "README.md"]);
+        git(&tools, &clone, &["commit", "-m", "initial"]);
+
+        let deps = CoreDeps::system(tools, temp.path().join("worktrees"));
+        let core = Core::open_in_memory(deps).unwrap();
+
+        let ActionOutcome::RepositoryRegistered { repository } = core
+            .dispatch(
+                Actor::Human,
+                Action::RegisterRepository {
+                    path: clone.to_str().unwrap().to_owned(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected RepositoryRegistered");
+        };
+        let ActionOutcome::StreamCreated { stream } = core
+            .dispatch(
+                Actor::Human,
+                Action::CreateStream {
+                    title: "Work".to_owned(),
+                    intent: String::new(),
+                    repository_id: Some(repository.id),
+                    parent_id: None,
+                    source: None,
+                    local_checkout: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected StreamCreated");
+        };
+        let ActionOutcome::EnvironmentReady { environment, .. } = core
+            .dispatch(
+                Actor::Human,
+                Action::EnsureEnvironment {
+                    stream_id: stream.id,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected EnvironmentReady");
+        };
+        let worktree_path = std::path::PathBuf::from(&environment.path);
+        assert!(worktree_path.exists());
+
+        // Archiving retires and removes the clean worktree on disk.
+        let _done = core
+            .dispatch(
+                Actor::Human,
+                Action::SetAttention {
+                    stream_id: stream.id,
+                    change: AttentionChange::Done,
+                },
+            )
+            .unwrap();
+        assert!(!worktree_path.exists());
+
+        // Hold the repository removal guard to simulate an in-flight repository removal.
+        let _removing = core.begin_removing_repository(repository.id).unwrap();
+        let error = core
+            .dispatch(
+                Actor::Human,
+                Action::RecreateEnvironment {
+                    stream_id: stream.id,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, CoreError::Conflict { .. }),
+            "expected Conflict while repository is being removed, got: {error:?}"
+        );
+        assert!(
+            !worktree_path.exists(),
+            "recreate_environment must not create a worktree while repository removal is in progress"
+        );
     }
 }
