@@ -934,8 +934,9 @@ function DocEditor({
 
 /**
  * The agents' edits on screen: a block of the section each is in is in view of its window, and that
- * window isn't hidden. An edit to a section the doc doesn't show counts the whole editor. Follows
- * the editor as it redraws; `streamId` names the editor, which is made again for another stream.
+ * window isn't hidden. An edit to a section the doc doesn't have counts the whole editor; one inside
+ * a closed collapsible section waits for it to open. Follows the editor as it redraws; `streamId`
+ * names the editor, which is made again for another stream.
  */
 function useEditsOnScreen(
   host: RefObject<HTMLElement | null>,
@@ -983,8 +984,8 @@ function useEditsOnScreen(
     const collect = () => {
       const next = new Map<ContextProposalId, readonly Element[]>(
         watched.current.map((edit) => {
-          const blocks = editor.current?.sectionElements(edit.section) ?? [];
-          return [edit.id, blocks.length > 0 ? blocks : [element]] as const;
+          const blocks = editor.current?.sectionElements(edit.section) ?? null;
+          return [edit.id, blocks ?? [element]] as const;
         }),
       );
       const before = new Set([...targets.values()].flat());

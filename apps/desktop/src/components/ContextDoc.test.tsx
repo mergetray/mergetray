@@ -265,6 +265,37 @@ it("clears an agent's edit once its own section has been on screen for a second"
   }
 });
 
+it("waits to clear an edit to a section inside a collapsed toggle until the toggle is open", async () => {
+  const base = await baseDetail();
+  vi.useFakeTimers();
+  const doc = mount(
+    withDoc(base, {
+      intent: "Intro\n\n<details><summary>More</summary>\n\n## Goal\n\nNew goal\n</details>",
+      revision: 3,
+      proposals: [edit(base, "goal", "Goal", 3)],
+    }),
+  );
+  try {
+    scroll(() => true);
+    await wait(5000);
+    expect(cleared()).toEqual([]);
+
+    const opener = doc.editor().querySelector<HTMLElement>('[data-ed="toggle"]');
+    if (opener === null) throw new Error("No toggle");
+    act(() => {
+      opener.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    });
+    await wait(0);
+    expect(doc.editor().querySelector(".tg-body .blk")).not.toBeNull();
+    // The edit inside is highlighted while you see it.
+    expect(doc.editor().querySelector(".tg-body .blk.ai-mark")).not.toBeNull();
+    await wait(1000);
+    expect(cleared()).toEqual([["goal"]]);
+  } finally {
+    doc.close();
+  }
+});
+
 it("doesn't clear edits while the doc is off screen or its window is hidden", async () => {
   const base = await baseDetail();
   vi.useFakeTimers();
@@ -324,10 +355,12 @@ it("waits for an agent's edit to finish typing itself in before its second on sc
     // Past a second on screen, but still typing in.
     await wait(1500);
     expect(cleared()).toEqual([]);
-    // Typing ends at 1.8s; the second on screen starts over then.
-    await wait(1000);
+    // Typing ends at 1.8s; the second on screen starts over then. (`act` renders what changed
+    // when it ends, so stop there.)
+    await wait(300);
+    await wait(900);
     expect(cleared()).toEqual([]);
-    await wait(400);
+    await wait(200);
     expect(cleared()).toEqual([["goal"]]);
   } finally {
     doc.close();
