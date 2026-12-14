@@ -44,6 +44,7 @@ const ACTION_LABELS: Record<string, string> = {
   set_settings: "Updated settings",
   set_agent_preference: "Saved agent preferences",
   register_repository: "Added repository",
+  remove_repository: "Removed repository",
   set_repository_commands: "Updated repository commands",
   set_repository_agent_config_trust: "Updated repository agent config trust",
   set_repository_excluded_files: "Updated repository file filters",

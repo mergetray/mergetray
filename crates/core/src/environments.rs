@@ -105,12 +105,13 @@ pub(crate) fn quick_health(
     if environment.kind == EnvironmentKind::Standalone {
         return standalone_health(environment);
     }
+    if environment.state == EnvironmentState::Retired {
+        return EnvironmentHealth::Retired;
+    }
     let Some(repository) = repository else {
         return EnvironmentHealth::CloneMissing;
     };
-    if environment.state == EnvironmentState::Retired {
-        EnvironmentHealth::Retired
-    } else if !Path::new(&repository.clone_path).exists() {
+    if !Path::new(&repository.clone_path).exists() {
         EnvironmentHealth::CloneMissing
     } else if !Path::new(&environment.path).exists() {
         EnvironmentHealth::Missing

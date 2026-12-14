@@ -36,6 +36,7 @@ mod previews;
 mod pull_request_page;
 mod pulls;
 mod reading;
+mod repositories;
 mod review_comments;
 mod review_threads;
 mod runtime;

@@ -237,6 +237,15 @@ pub enum Action {
     RegisterRepository {
         path: String,
     },
+    /// Remove a registered repository from MergeTray. Leaves its local clone on
+    /// disk. Refused while the repository has open streams or unarchived
+    /// routines or workflows. Keeps archived streams by default unless
+    /// `remove_archived_streams` is set.
+    RemoveRepository {
+        repository_id: RepositoryId,
+        #[serde(default)]
+        remove_archived_streams: bool,
+    },
     SetRepositoryCommands {
         repository_id: RepositoryId,
         launch_command: String,
@@ -1160,6 +1169,7 @@ impl Action {
             | Self::SetSettings { .. }
             | Self::SetAgentPreference { .. }
             | Self::RegisterRepository { .. }
+            | Self::RemoveRepository { .. }
             | Self::SetRepositoryCommands { .. }
             | Self::SetRepositoryAgentConfigTrust { .. }
             | Self::SetRepositoryExcludedFiles { .. }
@@ -1331,6 +1341,10 @@ pub enum ActionOutcome {
     },
     RepositoryRegistered {
         repository: Repository,
+    },
+    RepositoryRemoved {
+        repository: Repository,
+        archived_streams_removed: u32,
     },
     RepositoryCommandsSaved {
         repository: Repository,
@@ -1559,6 +1573,7 @@ impl ActionOutcome {
             | Self::PullRequestRecorded { stream, .. } => (Some(stream), None),
             Self::ParentSet { streams } => (streams.first(), None),
             Self::RepositoryRegistered { repository }
+            | Self::RepositoryRemoved { repository, .. }
             | Self::RepositoryCommandsSaved { repository }
             | Self::RepositoryAgentConfigTrustSaved { repository }
             | Self::RepositoryExcludedFilesSaved { repository }

@@ -27,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_agent_access_on_by_default.sql"),
     include_str!("migrations/0003_remove_runs_in_terminal.sql"),
+    include_str!("migrations/0004_allow_detached_environment_repository.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -358,6 +359,277 @@ pub(crate) fn find_repository_by_path(
             repository_from_row,
         )
         .optional()?)
+}
+
+pub(crate) fn open_streams_in_repository(
+    conn: &Connection,
+    repository_id: RepositoryId,
+) -> Result<Vec<(StreamId, String)>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT id, title FROM streams
+         WHERE repository_id = ?1 AND attention != 'done'
+         ORDER BY created_at, id",
+    )?;
+    Ok(statement
+        .query_map(params![repository_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn archived_stream_ids_in_repository(
+    conn: &Connection,
+    repository_id: RepositoryId,
+) -> Result<Vec<StreamId>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM streams
+         WHERE repository_id = ?1 AND attention = 'done'
+         ORDER BY created_at, id",
+    )?;
+    Ok(statement
+        .query_map(params![repository_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Whether any stream in `stream_ids` still has a live working session.
+pub(crate) fn has_working_session_in_streams(
+    conn: &Connection,
+    stream_ids: &[StreamId],
+) -> Result<bool, CoreError> {
+    if stream_ids.is_empty() {
+        return Ok(false);
+    }
+    let stream_ids_json = serde_json::to_string(stream_ids)?;
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sessions
+                 WHERE stream_id IN (SELECT value FROM json_each(?1))
+                   AND ended_at IS NULL
+                   AND state IN {SESSION_WORKING_STATES}
+             )"
+        ),
+        params![&stream_ids_json],
+        |row| row.get(0),
+    )?)
+}
+
+/// All session ids belonging to `stream_ids`.
+pub(crate) fn session_ids_for_streams(
+    conn: &Connection,
+    stream_ids: &[StreamId],
+) -> Result<Vec<SessionId>, CoreError> {
+    if stream_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stream_ids_json = serde_json::to_string(stream_ids)?;
+    stream_session_ids(conn, &stream_ids_json)
+}
+
+/// Detaches any remaining streams, environments, and events from `repository_id`
+/// so the repository row can be deleted without dropping archived history.
+pub(crate) fn detach_repository_records(
+    conn: &Connection,
+    repository_id: RepositoryId,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    let _retired = conn.execute(
+        "UPDATE environments
+         SET state = 'retired', retired_at = ?2, repository_id = NULL
+         WHERE repository_id = ?1 AND state = 'active'",
+        params![repository_id, now],
+    )?;
+    let _detached_envs = conn.execute(
+        "UPDATE environments SET repository_id = NULL WHERE repository_id = ?1",
+        params![repository_id],
+    )?;
+    let _detached_streams = conn.execute(
+        "UPDATE streams SET repository_id = NULL WHERE repository_id = ?1",
+        params![repository_id],
+    )?;
+    let _detached_events = conn.execute(
+        "UPDATE events SET repository_id = NULL WHERE repository_id = ?1",
+        params![repository_id],
+    )?;
+    Ok(())
+}
+
+/// Permanently deletes a set of archived streams and all of their child records,
+/// preserving action log and workflow run history while reparenting any surviving
+/// children outside the set.
+pub(crate) fn purge_archived_streams(
+    conn: &Connection,
+    stream_ids: &[StreamId],
+) -> Result<(), CoreError> {
+    if stream_ids.is_empty() {
+        return Ok(());
+    }
+    let stream_ids_json = serde_json::to_string(stream_ids)?;
+    reparent_surviving_children(conn, stream_ids, &stream_ids_json)?;
+    let _cleared_parents = conn.execute(
+        "UPDATE streams SET parent_id = NULL WHERE id IN (SELECT value FROM json_each(?1))",
+        params![&stream_ids_json],
+    )?;
+
+    let session_ids = stream_session_ids(conn, &stream_ids_json)?;
+    let session_ids_json = serde_json::to_string(&session_ids)?;
+    detach_session_references(conn, &session_ids, &session_ids_json)?;
+
+    let _wf_runs = conn.execute(
+        "UPDATE workflow_runs SET stream_id = NULL
+         WHERE stream_id IN (SELECT value FROM json_each(?1))",
+        params![&stream_ids_json],
+    )?;
+    for table in [
+        "stream_runs",
+        "workflow_conditions",
+        "stream_previews",
+        "review_comments",
+    ] {
+        let _deleted = conn.execute(
+            &format!("DELETE FROM {table} WHERE stream_id IN (SELECT value FROM json_each(?1))"),
+            params![&stream_ids_json],
+        )?;
+    }
+    let _clear_prev_reviews = conn.execute(
+        "UPDATE code_reviews SET previous_review_id = NULL
+         WHERE stream_id IN (SELECT value FROM json_each(?1))",
+        params![&stream_ids_json],
+    )?;
+    let _comment_states = conn.execute(
+        "DELETE FROM comment_states
+         WHERE link_id IN (
+             SELECT id FROM stream_links WHERE stream_id IN (SELECT value FROM json_each(?1))
+         )",
+        params![&stream_ids_json],
+    )?;
+    for table in ["code_reviews", "stream_links", "pull_requests", "terminals"] {
+        let _deleted = conn.execute(
+            &format!("DELETE FROM {table} WHERE stream_id IN (SELECT value FROM json_each(?1))"),
+            params![&stream_ids_json],
+        )?;
+    }
+    delete_session_rows(conn, &session_ids, &session_ids_json)?;
+    for table in ["sessions", "environments", "events", "read_marks"] {
+        let _deleted = conn.execute(
+            &format!("DELETE FROM {table} WHERE stream_id IN (SELECT value FROM json_each(?1))"),
+            params![&stream_ids_json],
+        )?;
+    }
+    let _streams = conn.execute(
+        "DELETE FROM streams WHERE id IN (SELECT value FROM json_each(?1))",
+        params![&stream_ids_json],
+    )?;
+    Ok(())
+}
+
+fn reparent_surviving_children(
+    conn: &Connection,
+    stream_ids: &[StreamId],
+    stream_ids_json: &str,
+) -> Result<(), CoreError> {
+    let deleting: std::collections::HashSet<StreamId> = stream_ids.iter().copied().collect();
+    let mut surviving_children = conn.prepare(
+        "SELECT id, parent_id FROM streams
+         WHERE parent_id IN (SELECT value FROM json_each(?1))
+           AND id NOT IN (SELECT value FROM json_each(?1))",
+    )?;
+    let to_reparent: Vec<(StreamId, Option<StreamId>)> = surviving_children
+        .query_map(params![stream_ids_json], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(surviving_children);
+    for (child_id, mut ancestor) in to_reparent {
+        let mut seen = vec![child_id];
+        while let Some(parent_id) = ancestor {
+            if !deleting.contains(&parent_id) {
+                break;
+            }
+            if seen.contains(&parent_id) {
+                ancestor = None;
+                break;
+            }
+            seen.push(parent_id);
+            ancestor = load_stream(conn, parent_id)?.and_then(|stream| stream.parent_id);
+        }
+        let _updated = conn.execute(
+            "UPDATE streams SET parent_id = ?2 WHERE id = ?1",
+            params![child_id, ancestor],
+        )?;
+    }
+    Ok(())
+}
+
+fn stream_session_ids(
+    conn: &Connection,
+    stream_ids_json: &str,
+) -> Result<Vec<SessionId>, CoreError> {
+    let mut statement = conn
+        .prepare("SELECT id FROM sessions WHERE stream_id IN (SELECT value FROM json_each(?1))")?;
+    Ok(statement
+        .query_map(params![stream_ids_json], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+fn detach_session_references(
+    conn: &Connection,
+    session_ids: &[SessionId],
+    session_ids_json: &str,
+) -> Result<(), CoreError> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    for (table, column) in [
+        ("actions", "actor_session_id"),
+        ("workflow_runs", "session_id"),
+        ("stream_runs", "session_id"),
+        ("terminals", "session_id"),
+    ] {
+        let _updated = conn.execute(
+            &format!(
+                "UPDATE {table} SET {column} = NULL
+                 WHERE {column} IN (SELECT value FROM json_each(?1))"
+            ),
+            params![session_ids_json],
+        )?;
+    }
+    Ok(())
+}
+
+fn delete_session_rows(
+    conn: &Connection,
+    session_ids: &[SessionId],
+    session_ids_json: &str,
+) -> Result<(), CoreError> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    for table in [
+        "session_turns",
+        "session_items",
+        "session_usage",
+        "session_usage_totals",
+        "session_refill_resumes",
+        "session_queued_messages",
+        "task_results",
+        "approvals",
+    ] {
+        let _deleted = conn.execute(
+            &format!("DELETE FROM {table} WHERE session_id IN (SELECT value FROM json_each(?1))"),
+            params![session_ids_json],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_repository(
+    conn: &Connection,
+    repository_id: RepositoryId,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "DELETE FROM repositories WHERE id = ?1",
+        params![repository_id],
+    )?;
+    Ok(())
 }
 
 // ---- streams -----------------------------------------------------------------

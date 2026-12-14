@@ -20,3 +20,7 @@ Choose **Local checkout** in the footer if you want the stream to edit the files
 **Clean up worktree** removes a MergeTray-created folder and keeps its branch. Commit work you want to keep and close running terminals before cleanup. Choose **Recreate worktree** to return to the branch and its commits. If the registered repository itself is missing, restore it at the path MergeTray shows first.
 
 For a local checkout or an existing worktree that the stream stopped using, choose **Use local checkout again** or **Use worktree again** to reconnect to its folder.
+
+## Remove a repository
+
+Open **Settings → Repositories**, select the repository, and choose **Remove repository…**. MergeTray checks that no open streams, routines, or repository-scoped workflows still use it. Removing a repository stops tracking it in MergeTray and leaves your local Git clone on disk. Archived streams stay in MergeTray without a repository by default; check **Also remove all archived streams** to delete them and their history too.

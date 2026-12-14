@@ -544,6 +544,10 @@ impl Core {
                 definition_id,
             } => self.set_task_mapping(id, rule, definition_id),
             Action::RegisterRepository { path } => self.register_repository(id, &path),
+            Action::RemoveRepository {
+                repository_id,
+                remove_archived_streams,
+            } => self.remove_repository(id, repository_id, remove_archived_streams),
             Action::SetRepositoryCommands {
                 repository_id,
                 launch_command,
@@ -1390,6 +1394,83 @@ impl Core {
             )?;
             Ok(ActionOutcome::RepositoryRegistered { repository })
         })
+    }
+
+    fn remove_repository(
+        &self,
+        id: ActionId,
+        repository_id: RepositoryId,
+        remove_archived_streams: bool,
+    ) -> Result<ActionOutcome, CoreError> {
+        let mut archived_stream_ids = Vec::new();
+        let mut archived_session_ids = Vec::new();
+        let outcome = self.commit(id, |tx| {
+            let repository = db::require_repository(tx, repository_id)?;
+            let open_streams = db::open_streams_in_repository(tx, repository_id)?;
+            let (routines, workflows) =
+                crate::workflows::store::using_repository(tx, repository_id)?;
+            if !open_streams.is_empty() || !routines.is_empty() || !workflows.is_empty() {
+                return Err(CoreError::invalid(repository_removal_blocker_message(
+                    open_streams.len(),
+                    &routines,
+                    &workflows,
+                )));
+            }
+            if crate::workflows::store::has_executing_runs_for_repository(tx, repository_id)? {
+                return Err(CoreError::invalid(
+                    "A routine run is still in progress for this repository. Wait for it to finish before removing the repository.",
+                ));
+            }
+            archived_stream_ids = db::archived_stream_ids_in_repository(tx, repository_id)?;
+            if db::has_working_session_in_streams(tx, &archived_stream_ids)? {
+                return Err(CoreError::invalid(
+                    "An agent session is still running on an archived stream in this repository. Wait for it to finish or stop it before removing the repository.",
+                ));
+            }
+            archived_session_ids = db::session_ids_for_streams(tx, &archived_stream_ids)?;
+            let archived_streams_removed = if remove_archived_streams {
+                db::purge_archived_streams(tx, &archived_stream_ids)?;
+                u32::try_from(archived_stream_ids.len()).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+            db::detach_repository_records(tx, repository_id, self.now())?;
+            db::delete_repository(tx, repository_id)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    None,
+                    None,
+                    EventPayload::RepositoryRemoved {
+                        repository_id: repository.id,
+                        repo: repository.repo.clone(),
+                        clone_path: repository.clone_path.clone(),
+                        archived_streams_removed,
+                    },
+                ),
+            )?;
+            Ok(ActionOutcome::RepositoryRemoved {
+                repository,
+                archived_streams_removed,
+            })
+        })?;
+        for session_id in archived_session_ids {
+            self.sessions.remove_headless(session_id);
+            self.revoke_control_session(session_id);
+        }
+        for stream_id in archived_stream_ids {
+            self.evict_git_observation(stream_id);
+            if remove_archived_streams {
+                if let Ok(terminals) = self.terminals.running_for_stream(stream_id) {
+                    for terminal_id in terminals {
+                        let _ended = self.terminals.end(terminal_id, TerminalEndReason::Closed);
+                    }
+                }
+                self.remove_context_images_dir(stream_id);
+            }
+        }
+        Ok(outcome)
     }
 
     fn set_repository_commands(
@@ -2442,4 +2523,56 @@ impl Persister {
         }
         Ok(())
     }
+}
+
+fn repository_removal_blocker_message(
+    open_streams: usize,
+    routines: &[String],
+    workflows: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    if open_streams > 0 {
+        parts.push(if open_streams == 1 {
+            "1 open stream".to_owned()
+        } else {
+            format!("{open_streams} open streams")
+        });
+    }
+    match routines {
+        [] => {}
+        [only] => parts.push(format!("1 routine ({only})")),
+        many => parts.push(format!("{} routines ({})", many.len(), many.join(", "))),
+    }
+    match workflows {
+        [] => {}
+        [only] => parts.push(format!("1 workflow ({only})")),
+        many => parts.push(format!("{} workflows ({})", many.len(), many.join(", "))),
+    }
+    let summary = match parts.as_slice() {
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, third] => format!("{first}, {second}, and {third}"),
+        _ => String::new(),
+    };
+    let mut actions = Vec::new();
+    if open_streams > 0 {
+        actions.push("archive or move open streams");
+    }
+    if !routines.is_empty() {
+        actions.push("archive or edit routines");
+    }
+    if !workflows.is_empty() {
+        actions.push("archive or edit workflows");
+    }
+    let guidance = match actions.as_slice() {
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, third] => format!("{first}, {second}, and {third}"),
+        _ => String::new(),
+    };
+    let mut guidance_chars = guidance.chars();
+    let guidance_cap = guidance_chars.next().map_or_else(String::new, |first| {
+        format!("{}{}", first.to_uppercase(), guidance_chars.as_str())
+    });
+    format!("This repository still has {summary}. {guidance_cap} before removing the repository.")
 }

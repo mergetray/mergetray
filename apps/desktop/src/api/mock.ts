@@ -3103,6 +3103,93 @@ function execute(action: Action, notify = true): ActionOutcome {
         repositories.push({ repository, health: "ok", codexConfigTrusted: false });
         return { type: "repository_registered", repository };
       }
+      case "remove_repository": {
+        const index = repositories.findIndex((view) => view.repository.id === action.repositoryId);
+        const view = index >= 0 ? repositories[index] : undefined;
+        if (!view) fail({ kind: "not_found", message: "Repository not found." });
+        const openStreams = streams.filter(
+          (stream) => stream.repositoryId === action.repositoryId && stream.attention !== "done",
+        );
+        const blockingRoutines = workflowsMock
+          .list()
+          .filter(
+            ({ workflow }) =>
+              workflow.state !== "archived" &&
+              workflow.definition.repositoryIds.includes(action.repositoryId),
+          )
+          .map(({ workflow }) => workflow.definition.name);
+        const blockingWorkflows = attachedMock
+          .list(
+            repositories.map((entry) => entry.repository.id),
+            handoffFrom,
+          )
+          .filter(({ definition }) => definition.repositoryIds.includes(action.repositoryId))
+          .map(({ definition }) => definition.name);
+        if (openStreams.length > 0 || blockingRoutines.length > 0 || blockingWorkflows.length > 0) {
+          const parts: string[] = [];
+          if (openStreams.length > 0) {
+            parts.push(
+              openStreams.length === 1
+                ? "1 open stream"
+                : `${String(openStreams.length)} open streams`,
+            );
+          }
+          if (blockingRoutines.length > 0) {
+            parts.push(
+              blockingRoutines.length === 1
+                ? `1 routine (${blockingRoutines[0] ?? ""})`
+                : `${String(blockingRoutines.length)} routines (${blockingRoutines.join(", ")})`,
+            );
+          }
+          if (blockingWorkflows.length > 0) {
+            parts.push(
+              blockingWorkflows.length === 1
+                ? `1 workflow (${blockingWorkflows[0] ?? ""})`
+                : `${String(blockingWorkflows.length)} workflows (${blockingWorkflows.join(", ")})`,
+            );
+          }
+          fail({
+            kind: "invalid",
+            message: `This repository still has ${parts.join(" and ")}. Resolve them before removing the repository.`,
+          });
+        }
+        const archived = streams.filter(
+          (stream) => stream.repositoryId === action.repositoryId && stream.attention === "done",
+        );
+        let archivedStreamsRemoved = 0;
+        if (action.removeArchivedStreams) {
+          const removedIds = new Set(archived.map((stream) => stream.id));
+          for (const stream of streams) {
+            if (stream.parentId !== null && removedIds.has(stream.parentId)) {
+              stream.parentId = null;
+            }
+          }
+          for (const stream of archived) {
+            const streamIndex = streams.indexOf(stream);
+            if (streamIndex >= 0) streams.splice(streamIndex, 1);
+            environments.delete(stream.id);
+          }
+          archivedStreamsRemoved = archived.length;
+        } else {
+          for (const stream of archived) {
+            stream.repositoryId = null;
+            const environment = environments.get(stream.id);
+            if (environment !== undefined) {
+              environment.repositoryId = null;
+              if (environment.state === "active") {
+                environment.state = "retired";
+                environment.retiredAt = now;
+              }
+            }
+          }
+        }
+        repositories.splice(index, 1);
+        return {
+          type: "repository_removed",
+          repository: { ...view.repository },
+          archivedStreamsRemoved,
+        };
+      }
       case "set_repository_agent_config_trust": {
         const repository = repositories.find(
           (view) => view.repository.id === action.repositoryId,

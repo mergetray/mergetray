@@ -579,7 +579,7 @@ impl Core {
                 .repository_id
                 .map(|id| db::require_repository(&conn, id))
                 .transpose()?
-                .ok_or_else(|| CoreError::invalid("A worktree requires a repository."))?;
+                .ok_or_else(|| CoreError::invalid("This stream's repository was removed."))?;
             (environment, repository)
         };
         let git = self.git()?;
@@ -1022,7 +1022,18 @@ impl Core {
         if inputs.merged {
             return Ok(self.record_empty_git_observation(stream, Some(environment.clone())));
         }
-        if let (Some(health), Some(repository)) = (health, repository)
+        let Some(repository) = repository else {
+            return Ok(self.record_git_observation(
+                stream,
+                CachedGitObservation {
+                    environment: Some(environment.clone()),
+                    outcome: ProbedOutcome::Error(
+                        "This stream's repository was removed.".to_owned(),
+                    ),
+                },
+            ));
+        };
+        if let Some(health) = health
             && let Some(error) = checkout_health_error(health, environment, repository)
         {
             return Ok(self.record_git_observation(
@@ -1206,9 +1217,9 @@ impl Core {
     ) -> Result<Vec<String>, CoreError> {
         let patterns = {
             let conn = self.lock()?;
-            let repository_id = environment
-                .repository_id
-                .ok_or_else(|| CoreError::invalid("A worktree requires a repository."))?;
+            let Some(repository_id) = environment.repository_id else {
+                return Ok(Vec::new());
+            };
             db::require_repository(&conn, repository_id)?.excluded_files
         };
         let globs = patterns
@@ -1854,6 +1865,46 @@ mod tests {
         assert!(
             core.cached_git_observation(active_stream).is_some(),
             "active stream cache entry must remain untouched"
+        );
+    }
+
+    #[test]
+    fn detached_environment_inspection_caches_repository_removed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(dir.path());
+        let stream_id = create_stream(&core, "Detached stream");
+        let environment = Environment {
+            id: crate::ids::EnvironmentId::generate(),
+            stream_id,
+            repository_id: None,
+            kind: EnvironmentKind::Worktree,
+            branch: "mergetray/detached-stream".to_owned(),
+            path: dir.path().join("worktree").to_string_lossy().into_owned(),
+            base_ref: "origin/main".to_owned(),
+            base_commit: "0000000000000000000000000000000000000000".to_owned(),
+            state: crate::domain::EnvironmentState::Retired,
+            created_at: Timestamp::from_millis(1),
+            retired_at: Some(Timestamp::from_millis(2)),
+        };
+
+        let changed = core
+            .update_git_observation_from_inspection(
+                stream_id,
+                Some(&environment),
+                None,
+                Some(&EnvironmentHealth::Retired),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(changed);
+
+        let cached = core
+            .cached_git_observation(stream_id)
+            .expect("cached git observation");
+        assert_eq!(
+            cached.outcome,
+            ProbedOutcome::Error("This stream's repository was removed.".to_owned())
         );
     }
 }

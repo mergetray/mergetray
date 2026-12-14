@@ -83,7 +83,7 @@ fn saved(outcome: Result<ActionOutcome, CoreError>) -> Workflow {
     }
 }
 
-fn edge(from: &str, port: &str, to: &str) -> WorkflowEdge {
+pub(super) fn edge(from: &str, port: &str, to: &str) -> WorkflowEdge {
     WorkflowEdge {
         id: format!("{from}:{port}->{to}"),
         from: from.to_owned(),
