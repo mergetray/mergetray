@@ -1,6 +1,6 @@
 //! Strongly typed identifiers. All ids are UUIDv7 so they sort by creation time.
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
@@ -35,8 +35,9 @@ macro_rules! id_type {
         }
 
         impl ToSql for $name {
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                Ok(ToSqlOutput::from(self.0.to_string()))
+            fn to_sql(&self, assign: Assign<'_>) -> rusqlite::Result<()> {
+                let mut buf = Uuid::encode_buffer();
+                assign.assign_transient_text(self.0.hyphenated().encode_lower(&mut buf))
             }
         }
 

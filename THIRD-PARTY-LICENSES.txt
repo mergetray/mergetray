@@ -459,7 +459,7 @@ Rust Dependencies (352)
 - libproc 0.15.0 (MIT)
   Source: https://github.com/andrewdavidmackenzie/libproc-rs
   License text: [L105]
-- libsqlite3-sys 0.40.0 (MIT)
+- libsqlite3-sys 0.41.0 (MIT)
   Source: https://github.com/rusqlite/rusqlite
   License text: [L106]
 - litemap 0.8.3 (Unicode-3.0)
@@ -657,7 +657,7 @@ Rust Dependencies (352)
 - rlimit 0.12.0 (MIT)
   Source: https://github.com/Nugine/rlimit/
   License text: [L142]
-- rusqlite 0.43.0 (MIT)
+- rusqlite 0.44.0 (MIT)
   Source: https://github.com/rusqlite/rusqlite
   License text: [L106]
 - rustc-hash 2.1.3 (Apache-2.0 OR MIT)
@@ -8013,7 +8013,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L106] Used by: libsqlite3-sys 0.40.0, rusqlite 0.43.0 ---
+--- [L106] Used by: libsqlite3-sys 0.41.0, rusqlite 0.44.0 ---
 
 Copyright (c) 2014 The rusqlite developers
 
