@@ -13,9 +13,9 @@ working in Streams, you'll never want to go back.
 [GitHub](https://github.com/mergetray/mergetray) ·
 [Contributing](CONTRIBUTING.md)
 
-![MergeTray’s Overview showing streams, next actions, and pull request status](docs/screenshots/mergetray-overview.png)
+![A MergeTray stream with Claude Code addressing review findings, code changes with review comments, the workflow graph, and the context doc](docs/screenshots/mergetray-action-shot.png)
 
-*MergeTray’s Overview with sample data.*
+*Building with MergeTray.*
 
 ## Platform support
 
