@@ -174,9 +174,10 @@ folder).
 - `pnpm dev:web` — run the UI in a browser against mock data (no Rust backend)
 - `pnpm dev:docs` — run the public docs site (`apps/docs`) locally
 - `./scripts/check.sh` — run the full Rust + TypeScript + desktop Vite build +
-  website/docs quality gate (budgets 50% of CPU cores locally and serializes
-  concurrent runs across worktrees; override with `CHECK_CPU_PERCENT=100` or
-  `CHECK_NO_LOCK=1`)
+  website/docs quality gate (budgets 75% of CPU cores locally across a
+  multi-slot lock pool—2 slots on 16+ cores, 3 on 24+ cores—scaling Rust test
+  threads down when concurrent; override with `CHECK_CPU_PERCENT=100`,
+  `CHECK_MAX_CONCURRENT=<N>`, or `CHECK_NO_LOCK=1`)
 
 ### Build an unsigned local `.app`
 

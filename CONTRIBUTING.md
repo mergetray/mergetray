@@ -61,10 +61,12 @@ MergeTray currently supports **macOS 14 (Sonoma) or later only**.
    (`pnpm --filter desktop build`), TypeScript typecheck, ESLint
    (`--max-warnings 0`), Prettier, and Vitest.
 
-   Locally, `./scripts/check.sh` budgets 50% of CPU cores by default and
-   serializes concurrent runs across worktrees. Set `CHECK_CPU_PERCENT=100` to
-   use all cores (or any integer `1`–`100`), or `CHECK_NO_LOCK=1` to skip the
-   cross-worktree lock.
+   Locally, `./scripts/check.sh` targets 75% of CPU cores across a multi-slot
+   lock pool (1 slot below 16 cores, 2 on 16+ cores, 3 on 24+ cores), scaling
+   each run's budget at startup and Rust test threads before running tests as
+   concurrent slots fill so macOS stays responsive. Set `CHECK_CPU_PERCENT=100`
+   to use all cores (or any integer `1`–`100`), `CHECK_MAX_CONCURRENT=<N>` to
+   adjust the slot count, or `CHECK_NO_LOCK=1` to skip the cross-worktree lock.
 
 ## Architecture and conventions
 

@@ -16,33 +16,41 @@ fi
 
 TIMEFORMAT='Completed in %3R seconds'
 
-# Locally, cap total CPU usage to ~50% of cores and serialize concurrent runs
-# across worktrees so multiple streams don't peg the machine. CI uses all cores.
-# Override with CHECK_CPU_PERCENT=<1-100> or CHECK_NO_LOCK=1.
-if [ -z "${CI:-}" ]; then
-  if [ -z "${CHECK_NO_LOCK:-}" ] && [ -z "${_MERGETRAY_CHECK_LOCKED:-}" ] \
-    && command -v perl >/dev/null 2>&1; then
-    lock_file="${CHECK_LOCK_FILE:-/tmp/mergetray-check-$(id -u).lock}"
-    export _MERGETRAY_CHECK_LOCKED=1
-    exec perl -e '
-      use Fcntl qw(:flock F_GETFD F_SETFD FD_CLOEXEC);
-      my $lock = shift @ARGV;
-      open(my $fh, "+>>", $lock) or exec @ARGV;
-      if (!flock($fh, LOCK_EX | LOCK_NB)) {
-        print STDERR "Waiting for another check.sh run to finish...\n";
-        flock($fh, LOCK_EX) or exec @ARGV;
-      }
-      my $flags = fcntl($fh, F_GETFD, 0);
-      fcntl($fh, F_SETFD, $flags & ~FD_CLOEXEC) if defined $flags;
-      $ENV{_MERGETRAY_LOCK_FD} = fileno($fh);
-      exec @ARGV;
-    ' "$lock_file" "./scripts/check.sh" "$@"
-  fi
-  renice -n 10 $$ >/dev/null 2>&1 || true
-fi
+print_plan=0
+for arg in "$@"; do
+  case "$arg" in
+    --print-plan) print_plan=1 ;;
+    *)
+      echo "Usage: ./scripts/check.sh [--print-plan]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 cores=$(sysctl -n hw.ncpu)
-default_cpu_percent=50
+
+default_max_concurrent=1
+if [ -z "${CI:-}" ] && [ -z "${CHECK_NO_LOCK:-}" ]; then
+  if [ "$cores" -ge 24 ]; then
+    default_max_concurrent=3
+  elif [ "$cores" -ge 16 ]; then
+    default_max_concurrent=2
+  fi
+fi
+max_concurrent="${CHECK_MAX_CONCURRENT:-$default_max_concurrent}"
+case "$max_concurrent" in
+  ''|*[!0-9]*)
+    echo "CHECK_MAX_CONCURRENT must be a positive integer (got: $max_concurrent)" >&2
+    exit 2
+    ;;
+esac
+max_concurrent=$(( 10#$max_concurrent ))
+if [ "$max_concurrent" -lt 1 ]; then
+  echo "CHECK_MAX_CONCURRENT must be a positive integer (got: $max_concurrent)" >&2
+  exit 2
+fi
+
+default_cpu_percent=75
 if [ -n "${CI:-}" ]; then
   default_cpu_percent=100
 fi
@@ -53,15 +61,110 @@ case "$cpu_percent" in
     exit 2
     ;;
 esac
+cpu_percent=$(( 10#$cpu_percent ))
 if [ "$cpu_percent" -lt 1 ] || [ "$cpu_percent" -gt 100 ]; then
   echo "CHECK_CPU_PERCENT must be an integer between 1 and 100 (got: $cpu_percent)" >&2
   exit 2
 fi
-budget=$(( (cores * 10#$cpu_percent + 50) / 100 ))
+
+# Locally, target ~75% of cores across a multi-slot lock pool (2 slots on 16+
+# cores, 3 on 24+ cores) so multiple worktrees make progress without pegging the
+# machine. Each run sizes its budget from the slots active when it starts (and
+# re-checks active slots before starting Rust tests), so runs starting together
+# stay within the cap while an already-running solo check keeps its in-flight
+# jobs/threads if others join later. CI uses all cores.
+# Override with CHECK_CPU_PERCENT=<1-100>, CHECK_MAX_CONCURRENT=<N>, or CHECK_NO_LOCK=1.
+if [ -z "${CI:-}" ]; then
+  if [ -z "${CHECK_NO_LOCK:-}" ] && [ -z "${_MERGETRAY_CHECK_LOCKED:-}" ] \
+    && command -v perl >/dev/null 2>&1; then
+    lock_file="${CHECK_LOCK_FILE:-/tmp/mergetray-check-$(id -u).lock}"
+    export _MERGETRAY_CHECK_LOCKED=1
+    exec perl -e '
+      use Fcntl qw(:flock F_GETFD F_SETFD FD_CLOEXEC SEEK_SET);
+      my $base = shift @ARGV;
+      my $max = shift @ARGV;
+      sub slot_path {
+        my ($slot) = @_;
+        return $slot == 1 ? $base : "$base.$slot";
+      }
+      my ($my_slot, $my_fh);
+      my $waited = 0;
+      while (!defined $my_slot) {
+        my $opened = 0;
+        for my $slot (1 .. $max) {
+          open(my $fh, "+>>", slot_path($slot)) or next;
+          $opened++;
+          if (flock($fh, LOCK_EX | LOCK_NB)) {
+            $my_slot = $slot;
+            $my_fh = $fh;
+            last;
+          }
+          close($fh);
+        }
+        last if defined $my_slot || $opened == 0;
+        if (!$waited) {
+          if ($max == 1) {
+            print STDERR "Waiting for another check.sh run to finish...\n";
+          } else {
+            print STDERR "Waiting for a check.sh slot (all $max busy)...\n";
+          }
+          $waited = 1;
+        }
+        select(undef, undef, undef, 0.2);
+      }
+      if (defined $my_slot) {
+        # Record our PID (preserved across exec) so other runs can count active
+        # slots without taking transient locks on free slots.
+        truncate($my_fh, 0);
+        seek($my_fh, 0, SEEK_SET);
+        syswrite($my_fh, "$$\n");
+        my $active = 1;
+        for my $slot (1 .. $max) {
+          next if $slot == $my_slot;
+          open(my $fh, "<", slot_path($slot)) or next;
+          my $line = <$fh>;
+          close($fh);
+          if (defined $line && $line =~ /^(\d+)$/ && $1 > 0 && kill(0, $1)) {
+            $active++;
+          }
+        }
+        my $flags = fcntl($my_fh, F_GETFD, 0);
+        fcntl($my_fh, F_SETFD, $flags & ~FD_CLOEXEC) if defined $flags;
+        $ENV{_MERGETRAY_LOCK_FD} = fileno($my_fh);
+        $ENV{_MERGETRAY_LOCK_SLOT} = $my_slot;
+        $ENV{_MERGETRAY_ACTIVE_SLOTS} = $active;
+        $ENV{_MERGETRAY_LOCK_FILE} = $base;
+        $ENV{_MERGETRAY_MAX_CONCURRENT} = $max;
+      }
+      exec @ARGV;
+    ' "$lock_file" "$max_concurrent" "./scripts/check.sh" "$@"
+  fi
+  renice -n 10 $$ >/dev/null 2>&1 || true
+fi
+
+total_budget=$(( (cores * cpu_percent + 50) / 100 ))
+if [ "$total_budget" -lt 1 ]; then
+  total_budget=1
+elif [ "$total_budget" -gt "$cores" ]; then
+  total_budget=$cores
+fi
+
+active_slots="${_MERGETRAY_ACTIVE_SLOTS:-1}"
+if [ -n "${CI:-}" ] || [ -n "${CHECK_NO_LOCK:-}" ] || [ "$max_concurrent" -le 1 ]; then
+  budget=$total_budget
+else
+  budget=$(( total_budget / active_slots ))
+  # When running solo in a multi-slot pool with the default CPU percentage, keep
+  # the single run near ~50% of cores so incoming sessions still have headroom.
+  if [ "$active_slots" -eq 1 ] && [ -z "${CHECK_CPU_PERCENT:-}" ]; then
+    solo_cap=$(( (total_budget * 2 + 1) / 3 ))
+    if [ "$budget" -gt "$solo_cap" ]; then
+      budget=$solo_cap
+    fi
+  fi
+fi
 if [ "$budget" -lt 1 ]; then
   budget=1
-elif [ "$budget" -gt "$cores" ]; then
-  budget=$cores
 fi
 
 if [ -n "${CI:-}" ] && [ -z "${CHECK_CPU_PERCENT:-}" ]; then
@@ -70,7 +173,13 @@ if [ -n "${CI:-}" ] && [ -z "${CHECK_CPU_PERCENT:-}" ]; then
 else
   # Reserve a small slice for the short JS lane so both parallel lanes stay
   # within the overall budget while keeping Rust multi-core on 8–10 core Macs.
-  js_jobs=$(( budget >= 5 ? 2 : 1 ))
+  if [ "$budget" -ge 12 ]; then
+    js_jobs=3
+  elif [ "$budget" -ge 5 ]; then
+    js_jobs=2
+  else
+    js_jobs=1
+  fi
   rust_jobs=$(( budget > js_jobs ? budget - js_jobs : 1 ))
 fi
 
@@ -80,9 +189,78 @@ if [ "$js_jobs" -le 1 ]; then
 fi
 
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$rust_jobs}"
-# Past about ten at once, macOS spends more time in the kernel on the tests' git
-# and agent processes than the tests spend working: 28 threads took 85s, 10 took 37s.
-export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$(( rust_jobs < 10 ? rust_jobs : 10 ))}"
+
+# Past about ten at once machine-wide, macOS spends more time in the kernel on
+# the tests' git and agent processes than the tests spend working: 28 threads
+# took 85s, 10 took 37s. Scale threads down to 12 / active_slots when multiple
+# slots are active (re-checked before starting cargo test, so runs starting
+# tests together stay <= 12 threads; an already-running test process isn't
+# resized if another run joins later).
+test_threads_for_active() {
+  local active=$1 cap
+  if [ "$active" -le 1 ]; then
+    cap=10
+  else
+    cap=$(( 12 / active ))
+    if [ "$cap" -lt 1 ]; then
+      cap=1
+    fi
+  fi
+  if [ "$rust_jobs" -lt "$cap" ]; then
+    echo "$rust_jobs"
+  else
+    echo "$cap"
+  fi
+}
+
+clear_lock_slot() {
+  if [ -n "${_MERGETRAY_LOCK_SLOT:-}" ] && [ -n "${_MERGETRAY_LOCK_FILE:-}" ]; then
+    local slot_file="$_MERGETRAY_LOCK_FILE"
+    if [ "$_MERGETRAY_LOCK_SLOT" -gt 1 ]; then
+      slot_file="${_MERGETRAY_LOCK_FILE}.${_MERGETRAY_LOCK_SLOT}"
+    fi
+    : > "$slot_file" 2>/dev/null || true
+  fi
+}
+
+count_active_slots() {
+  if [ -z "${_MERGETRAY_LOCK_SLOT:-}" ] || [ -z "${_MERGETRAY_LOCK_FILE:-}" ] \
+    || [ "${_MERGETRAY_MAX_CONCURRENT:-1}" -le 1 ] \
+    || ! command -v perl >/dev/null 2>&1; then
+    echo "${_MERGETRAY_ACTIVE_SLOTS:-1}"
+    return
+  fi
+  perl -e '
+    my ($base, $max, $mine) = @ARGV;
+    my $active = 1;
+    for my $slot (1 .. $max) {
+      next if $slot == $mine;
+      my $path = $slot == 1 ? $base : "$base.$slot";
+      open(my $fh, "<", $path) or next;
+      my $line = <$fh>;
+      close($fh);
+      if (defined $line && $line =~ /^(\d+)$/ && $1 > 0 && kill(0, $1)) {
+        $active++;
+      }
+    }
+    print "$active\n";
+  ' "$_MERGETRAY_LOCK_FILE" "$_MERGETRAY_MAX_CONCURRENT" "$_MERGETRAY_LOCK_SLOT"
+}
+
+user_rust_test_threads="${RUST_TEST_THREADS:-}"
+if [ -n "$user_rust_test_threads" ]; then
+  export RUST_TEST_THREADS="$user_rust_test_threads"
+else
+  export RUST_TEST_THREADS="$(test_threads_for_active "$active_slots")"
+fi
+
+if [ "$print_plan" -eq 1 ]; then
+  printf 'CORES=%s\nMAX_CONCURRENT=%s\nLOCK_SLOT=%s\nACTIVE_SLOTS=%s\nTOTAL_BUDGET=%s\nBUDGET=%s\nCARGO_BUILD_JOBS=%s\nJS_JOBS=%s\nRUST_TEST_THREADS=%s\n' \
+    "$cores" "$max_concurrent" "${_MERGETRAY_LOCK_SLOT:-none}" "$active_slots" \
+    "$total_budget" "$budget" "$CARGO_BUILD_JOBS" "$js_jobs" "$RUST_TEST_THREADS"
+  clear_lock_slot
+  exit 0
+fi
 
 # Lane output goes to files; keep the colors a terminal would get.
 if [ -t 1 ]; then
@@ -96,7 +274,7 @@ stop_lanes() {
     kill -TERM -- "-$pid" 2>/dev/null || true
   done
 }
-trap 'stop_lanes; rm -rf "$work"' EXIT
+trap 'stop_lanes; clear_lock_slot; rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -137,7 +315,12 @@ rust_lane() {
   check "rustfmt" cargo fmt --all --check || return
   check "clippy (warnings are errors)" \
     cargo clippy --workspace --all-targets --locked -- -D warnings || return
-  check "rust tests (also regenerates TypeScript bindings)" \
+  local test_threads="$RUST_TEST_THREADS"
+  if [ -z "$user_rust_test_threads" ]; then
+    test_threads=$(test_threads_for_active "$(count_active_slots)")
+  fi
+  check "rust tests (also regenerates TypeScript bindings, $test_threads threads)" \
+    env RUST_TEST_THREADS="$test_threads" \
     cargo test --workspace --locked --quiet \
     --config "env.TS_RS_EXPORT_DIR.value=\"$bindings\"" \
     --config 'env.TS_RS_EXPORT_DIR.force=true'
@@ -209,8 +392,13 @@ start_lane() {
   set +m
 }
 
-printf '\033[1mRunning the Rust and JavaScript checks in parallel (Rust: %s jobs, JS: %s workers)…\033[0m\n' \
-  "$CARGO_BUILD_JOBS" "$js_jobs"
+if [ -n "${_MERGETRAY_LOCK_SLOT:-}" ] && [ "$max_concurrent" -gt 1 ]; then
+  printf '\033[1mRunning the Rust and JavaScript checks in parallel (slot %s/%s, %s active; Rust: %s jobs, JS: %s workers)…\033[0m\n' \
+    "$_MERGETRAY_LOCK_SLOT" "$max_concurrent" "$active_slots" "$CARGO_BUILD_JOBS" "$js_jobs"
+else
+  printf '\033[1mRunning the Rust and JavaScript checks in parallel (Rust: %s jobs, JS: %s workers)…\033[0m\n' \
+    "$CARGO_BUILD_JOBS" "$js_jobs"
+fi
 start_lane rust
 start_lane js
 
