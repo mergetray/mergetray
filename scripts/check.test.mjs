@@ -1,0 +1,444 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+
+const execFileAsync = promisify(execFile);
+const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+const checkScript = join(repoRoot, "scripts/check.sh");
+
+function cleanEnv(overrides = {}) {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (
+      key === "CI" ||
+      key === "CARGO_BUILD_JOBS" ||
+      key === "RUST_TEST_THREADS" ||
+      key.startsWith("CHECK_") ||
+      key.startsWith("_MERGETRAY_")
+    ) {
+      continue;
+    }
+    env[key] = value;
+  }
+  return { ...env, ...overrides };
+}
+
+async function withFakeSysctl(cores, fn) {
+  const dir = await mkdtemp(join(tmpdir(), "mt-check-test-"));
+  const sysctlPath = join(dir, "sysctl");
+  await writeFile(
+    sysctlPath,
+    `#!/bin/sh
+if [ "$1" = "-n" ] && [ "$2" = "hw.ncpu" ]; then
+  echo ${cores}
+  exit 0
+fi
+exec /usr/sbin/sysctl "$@"
+`,
+    "utf8",
+  );
+  await chmod(sysctlPath, 0o755);
+  const lockFile = join(dir, "check.lock");
+  const path = `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+  try {
+    return await fn({ dir, lockFile, path });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function parsePlan(stdout) {
+  const plan = {};
+  for (const line of stdout.trim().split(/\r?\n/)) {
+    const idx = line.indexOf("=");
+    if (idx === -1) continue;
+    plan[line.slice(0, idx)] = line.slice(idx + 1);
+  }
+  return plan;
+}
+
+async function runPlan({ path, lockFile, extraEnv = {} }) {
+  const { stdout, stderr } = await execFileAsync(
+    checkScript,
+    ["--print-plan"],
+    {
+      cwd: repoRoot,
+      timeout: 10_000,
+      env: cleanEnv({
+        PATH: path,
+        CHECK_LOCK_FILE: lockFile,
+        ...extraEnv,
+      }),
+    },
+  );
+  return { plan: parsePlan(stdout), stderr };
+}
+
+function slotPath(lockFile, slot) {
+  return slot === 1 ? lockFile : `${lockFile}.${slot}`;
+}
+
+function holdLock(filePath) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      "perl",
+      [
+        "-e",
+        'use Fcntl qw(:flock SEEK_SET); open(my $fh, "+>>", $ARGV[0]) or die $!; flock($fh, LOCK_EX) or die $!; truncate($fh, 0); seek($fh, 0, SEEK_SET); syswrite($fh, "$$\\n"); $|=1; print "LOCKED\\n"; scalar <STDIN>;',
+        filePath,
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (chunk) => {
+      out += chunk.toString();
+      if (out.includes("LOCKED")) {
+        resolve({
+          release: () =>
+            new Promise((done) => {
+              child.once("exit", () => done());
+              child.stdin.end();
+            }),
+        });
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      err += chunk.toString();
+    });
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      if (!out.includes("LOCKED")) {
+        reject(new Error(`lock holder exited early (${code}): ${err}`));
+      }
+    });
+  });
+}
+
+test("defaults max_concurrent by core count and sizes solo budgets cleanly", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const { plan } = await runPlan(ctx);
+    assert.equal(plan.MAX_CONCURRENT, "1");
+    assert.equal(plan.ACTIVE_SLOTS, "1");
+    assert.equal(plan.BUDGET, "6");
+    assert.equal(plan.CARGO_BUILD_JOBS, "4");
+    assert.equal(plan.JS_JOBS, "2");
+    assert.equal(plan.RUST_TEST_THREADS, "4");
+  });
+
+  await withFakeSysctl(16, async (ctx) => {
+    const { plan } = await runPlan(ctx);
+    assert.equal(plan.MAX_CONCURRENT, "2");
+    assert.equal(plan.ACTIVE_SLOTS, "1");
+    assert.equal(plan.BUDGET, "8");
+    assert.equal(plan.CARGO_BUILD_JOBS, "6");
+    assert.equal(plan.JS_JOBS, "2");
+    assert.equal(plan.RUST_TEST_THREADS, "6");
+  });
+
+  await withFakeSysctl(28, async (ctx) => {
+    const { plan } = await runPlan(ctx);
+    assert.equal(plan.MAX_CONCURRENT, "3");
+    assert.equal(plan.ACTIVE_SLOTS, "1");
+    assert.equal(plan.LOCK_SLOT, "1");
+    assert.equal(plan.BUDGET, "14");
+    assert.equal(plan.CARGO_BUILD_JOBS, "11");
+    assert.equal(plan.JS_JOBS, "3");
+    assert.equal(plan.RUST_TEST_THREADS, "10");
+  });
+});
+
+test("scales concurrent runs on 28 cores so total test threads stay <= 12", async () => {
+  await withFakeSysctl(28, async (ctx) => {
+    const holder1 = await holdLock(slotPath(ctx.lockFile, 1));
+    try {
+      const twoActive = await runPlan(ctx);
+      assert.equal(twoActive.plan.LOCK_SLOT, "2");
+      assert.equal(twoActive.plan.ACTIVE_SLOTS, "2");
+      assert.equal(twoActive.plan.BUDGET, "10");
+      assert.equal(twoActive.plan.CARGO_BUILD_JOBS, "8");
+      assert.equal(twoActive.plan.JS_JOBS, "2");
+      assert.equal(twoActive.plan.RUST_TEST_THREADS, "6");
+
+      const holder2 = await holdLock(slotPath(ctx.lockFile, 2));
+      try {
+        const threeActive = await runPlan(ctx);
+        assert.equal(threeActive.plan.LOCK_SLOT, "3");
+        assert.equal(threeActive.plan.ACTIVE_SLOTS, "3");
+        assert.equal(threeActive.plan.BUDGET, "7");
+        assert.equal(threeActive.plan.CARGO_BUILD_JOBS, "5");
+        assert.equal(threeActive.plan.JS_JOBS, "2");
+        assert.equal(threeActive.plan.RUST_TEST_THREADS, "4");
+      } finally {
+        await holder2.release();
+      }
+    } finally {
+      await holder1.release();
+    }
+  });
+});
+
+test("waits when all slots are busy and wakes up as soon as any slot frees", async () => {
+  await withFakeSysctl(28, async (ctx) => {
+    const holder1 = await holdLock(slotPath(ctx.lockFile, 1));
+    const holder2 = await holdLock(slotPath(ctx.lockFile, 2));
+    const holder3 = await holdLock(slotPath(ctx.lockFile, 3));
+    try {
+      const child = spawn(checkScript, ["--print-plan"], {
+        cwd: repoRoot,
+        env: cleanEnv({
+          PATH: ctx.path,
+          CHECK_LOCK_FILE: ctx.lockFile,
+        }),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk.toString();
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk.toString();
+      });
+
+      // Wait until the script reports it is waiting on the busy pool.
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`Timed out waiting for lock message; stderr=${stderr}`)),
+          5000,
+        );
+        child.stderr.on("data", () => {
+          if (stderr.includes("Waiting for a check.sh slot")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      // Release slot 2 (not slot 1) to verify there is no head-of-line blocking on slot 1.
+      await holder2.release();
+
+      const exitCode = await new Promise((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", resolve);
+      });
+      assert.equal(exitCode, 0, `stderr: ${stderr}`);
+      const plan = parsePlan(stdout);
+      assert.equal(plan.LOCK_SLOT, "2");
+      assert.equal(plan.ACTIVE_SLOTS, "3");
+      assert.equal(plan.RUST_TEST_THREADS, "4");
+    } finally {
+      await holder1.release();
+      await holder3.release();
+    }
+  });
+});
+
+test("CHECK_NO_LOCK=1 bypasses busy slots and CI=1 uses full cores without locking", async () => {
+  await withFakeSysctl(28, async (ctx) => {
+    const holder1 = await holdLock(slotPath(ctx.lockFile, 1));
+    try {
+      const noLock = await runPlan({
+        ...ctx,
+        extraEnv: { CHECK_MAX_CONCURRENT: "1", CHECK_NO_LOCK: "1" },
+      });
+      assert.equal(noLock.plan.LOCK_SLOT, "none");
+      assert.equal(noLock.plan.BUDGET, "21");
+
+      const ci = await runPlan({
+        ...ctx,
+        extraEnv: { CI: "1" },
+      });
+      assert.equal(ci.plan.LOCK_SLOT, "none");
+      assert.equal(ci.plan.BUDGET, "28");
+      assert.equal(ci.plan.CARGO_BUILD_JOBS, "28");
+      assert.equal(ci.plan.JS_JOBS, "14");
+      assert.equal(ci.plan.RUST_TEST_THREADS, "10");
+    } finally {
+      await holder1.release();
+    }
+  });
+});
+
+test("honors explicit CHECK_MAX_CONCURRENT, CARGO_BUILD_JOBS, RUST_TEST_THREADS, and validates inputs", async () => {
+  await withFakeSysctl(28, async (ctx) => {
+    const overridden = await runPlan({
+      ...ctx,
+      extraEnv: {
+        CHECK_MAX_CONCURRENT: "2",
+        CHECK_CPU_PERCENT: "100",
+        CARGO_BUILD_JOBS: "9",
+        RUST_TEST_THREADS: "7",
+      },
+    });
+    assert.equal(overridden.plan.MAX_CONCURRENT, "2");
+    assert.equal(overridden.plan.BUDGET, "28");
+    assert.equal(overridden.plan.CARGO_BUILD_JOBS, "9");
+    assert.equal(overridden.plan.RUST_TEST_THREADS, "7");
+
+    await assert.rejects(
+      runPlan({ ...ctx, extraEnv: { CHECK_MAX_CONCURRENT: "0" } }),
+      (error) => error.code === 2 && /CHECK_MAX_CONCURRENT/.test(error.stderr),
+    );
+    await assert.rejects(
+      runPlan({ ...ctx, extraEnv: { CHECK_MAX_CONCURRENT: "nope" } }),
+      (error) => error.code === 2 && /CHECK_MAX_CONCURRENT/.test(error.stderr),
+    );
+    await assert.rejects(
+      runPlan({ ...ctx, extraEnv: { CHECK_CPU_PERCENT: "0" } }),
+      (error) => error.code === 2 && /CHECK_CPU_PERCENT/.test(error.stderr),
+    );
+  });
+});
+
+async function waitForFile(filePath, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      return await readFile(filePath, "utf8");
+    } catch {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  throw new Error(`Timed out waiting for ${filePath}`);
+}
+
+test("staggered runs: solo starter keeps initial build jobs while scaling test threads when others join", async () => {
+  await withFakeSysctl(28, async (ctx) => {
+    const clippyStarted = join(ctx.dir, "clippy-started");
+    const continueClippy = join(ctx.dir, "continue-clippy");
+    const cargoTestEnv = join(ctx.dir, "cargo-test-env");
+
+    const fakeCargo = join(ctx.dir, "cargo");
+    await writeFile(
+      fakeCargo,
+      `#!/bin/sh
+case "$1" in
+  fmt) exit 0 ;;
+  clippy)
+    : > "${clippyStarted}"
+    i=0
+    while [ ! -f "${continueClippy}" ] && [ "$i" -lt 200 ]; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+    exit 0
+    ;;
+  test)
+    printf 'CARGO_BUILD_JOBS=%s\\nRUST_TEST_THREADS=%s\\n' "$CARGO_BUILD_JOBS" "$RUST_TEST_THREADS" > "${cargoTestEnv}"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+`,
+      "utf8",
+    );
+    await chmod(fakeCargo, 0o755);
+
+    for (const tool of ["pnpm", "node", "git"]) {
+      const toolPath = join(ctx.dir, tool);
+      await writeFile(toolPath, "#!/bin/sh\nexit 0\n", "utf8");
+      await chmod(toolPath, 0o755);
+    }
+
+    // Run A starts solo on 28 cores and pauses in clippy.
+    const runA = spawn(checkScript, [], {
+      cwd: repoRoot,
+      env: cleanEnv({
+        PATH: ctx.path,
+        CHECK_LOCK_FILE: ctx.lockFile,
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let aStdout = "";
+    let aStderr = "";
+    runA.stdout.on("data", (chunk) => {
+      aStdout += chunk.toString();
+    });
+    runA.stderr.on("data", (chunk) => {
+      aStderr += chunk.toString();
+    });
+
+    let holderB;
+    let holderC;
+    try {
+      await waitForFile(clippyStarted);
+
+      // Run A wrote its PID into slot 1 so others can count it without locking slot 1.
+      const slot1Pid = (await readFile(slotPath(ctx.lockFile, 1), "utf8")).trim();
+      assert.match(slot1Pid, /^\d+$/);
+
+      // Run B joins while A is running: sees 2 active slots.
+      const runB = await runPlan(ctx);
+      assert.equal(runB.plan.LOCK_SLOT, "2");
+      assert.equal(runB.plan.ACTIVE_SLOTS, "2");
+      assert.equal(runB.plan.BUDGET, "10");
+      assert.equal(runB.plan.CARGO_BUILD_JOBS, "8");
+      assert.equal(runB.plan.JS_JOBS, "2");
+      assert.equal(runB.plan.RUST_TEST_THREADS, "6");
+
+      // Hold slot 2, then run C joins: sees 3 active slots.
+      holderB = await holdLock(slotPath(ctx.lockFile, 2));
+      const runC = await runPlan(ctx);
+      assert.equal(runC.plan.LOCK_SLOT, "3");
+      assert.equal(runC.plan.ACTIVE_SLOTS, "3");
+      assert.equal(runC.plan.BUDGET, "7");
+      assert.equal(runC.plan.CARGO_BUILD_JOBS, "5");
+      assert.equal(runC.plan.JS_JOBS, "2");
+      assert.equal(runC.plan.RUST_TEST_THREADS, "4");
+
+      // Keep slots 2 and 3 busy while A finishes clippy and enters cargo test.
+      holderC = await holdLock(slotPath(ctx.lockFile, 3));
+      await writeFile(continueClippy, "go\n", "utf8");
+
+      const exitCode = await new Promise((resolve, reject) => {
+        runA.once("error", reject);
+        runA.once("exit", resolve);
+      });
+      assert.equal(exitCode, 0, `runA failed:\nstdout:\n${aStdout}\nstderr:\n${aStderr}`);
+
+      // Run A started solo (11 cargo jobs, 3 JS workers), kept CARGO_BUILD_JOBS=11,
+      // and scaled RUST_TEST_THREADS down from 10 to 4 when it reached cargo test.
+      assert.match(aStdout, /slot 1\/3, 1 active; Rust: 11 jobs, JS: 3 workers/);
+      const observed = parsePlan(await readFile(cargoTestEnv, "utf8"));
+      assert.equal(observed.CARGO_BUILD_JOBS, "11");
+      assert.equal(observed.RUST_TEST_THREADS, "4");
+    } finally {
+      await writeFile(continueClippy, "go\n", "utf8").catch(() => {});
+      if (holderC) await holderC.release();
+      if (holderB) await holderB.release();
+      if (runA.exitCode === null) {
+        runA.kill("SIGTERM");
+        await new Promise((resolve) => runA.once("exit", resolve));
+      }
+    }
+  });
+});
+
+test("ignores stale dead PIDs in unlocked slot files and clears slot file on exit", async () => {
+  await withFakeSysctl(28, async (ctx) => {
+    // Spawn a short-lived process to get a guaranteed-dead PID.
+    const deadPid = await new Promise((resolve, reject) => {
+      const child = spawn("sh", ["-c", "exit 0"]);
+      const pid = child.pid;
+      child.once("error", reject);
+      child.once("exit", () => resolve(pid));
+    });
+    await writeFile(slotPath(ctx.lockFile, 2), `${deadPid}\n`, "utf8");
+
+    const { plan } = await runPlan(ctx);
+    assert.equal(plan.LOCK_SLOT, "1");
+    assert.equal(plan.ACTIVE_SLOTS, "1");
+    assert.equal(plan.BUDGET, "14");
+
+    // Slot 1 file should be cleared after check.sh exits cleanly.
+    const slot1After = await readFile(slotPath(ctx.lockFile, 1), "utf8");
+    assert.equal(slot1After, "");
+  });
+});
