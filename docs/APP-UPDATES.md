@@ -24,13 +24,29 @@ and publishing are guarded to `mergetray/mergetray` on `refs/heads/main`, so
 forks and manual dispatches of other branches are skipped and never signed or
 published.
 
-`.github/release-notes.txt` is embedded in each release's `release.json` as
-initial/fallback release notes. When `WEBSITE_DISPATCH_TOKEN` is configured,
-both `Build macOS app` and docs merges on `main` (`.github/workflows/notify-website.yml`)
-dispatch a rebuild in `mergetray/mergetray-website`, which pulls `apps/docs/` and the
-latest signed GitHub Release from `mergetray/mergetray` to publish
-`mergetray.com/docs/` and `mergetray.com/updates/` together. Neither the
-signing key nor any Apple credentials live in the website repository.
+`apps/website/updates/notes.txt` is embedded in each build artifact's
+`release.json` as initial/fallback release notes. When
+`scripts/build-website.mjs` publishes a newer version than the currently live
+`https://mergetray.com/updates/latest.json`, it collects the commit subjects
+between the previous published commit and the new build commit via GitHub's
+compare API and prepends them to the previous release notes in `latest.json`
+(see `scripts/publish-update.mjs`). If the previous commit does not exist in
+the current repository (HTTP 404, such as the first release from a fresh public
+repository), it falls back to `release.json`'s `notes` while preserving prior
+release notes history. Keep `notes.txt` accurate as the baseline summary when
+no prior manifest or shared git history exists.
+
+The website workflow (`.github/workflows/website.yml`) selects the newest
+successful manual `main` build, downloads its signed artifact using its
+short-lived GitHub token, checks its commit and version, and copies only the
+archive and generated manifest into GitHub Pages. Neither the signing key nor a
+GitHub token is published. Publishing a partial/expired release fails the
+workflow and leaves the deployed site in place. The website and update package
+deploy together, after the app build succeeds. This coupling avoids publishing
+a feed ahead of its package. To deploy the current site independently, manually
+dispatch **Publish website**; it reuses the latest successful `main` package.
+If that artifact has expired, first build `main` again. See
+[website and build feed](WEBSITE.md).
 
 - Feed: `https://mergetray.com/updates/latest.json`
 - Package: `https://mergetray.com/updates/<full commit>/MergeTray.app.tar.gz`

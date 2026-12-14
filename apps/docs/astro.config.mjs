@@ -2,8 +2,8 @@ import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 import starlightLlmsTxt from "starlight-llms-txt";
 
-// The docs are one part of mergetray.com. The website repository builds and
-// deploys this output at /docs, beside the home page and /updates.
+// The docs are one part of mergetray.com. `scripts/build-website.mjs` copies
+// this build into the Pages site at /docs, beside the home page and /updates.
 export default defineConfig({
   site: "https://mergetray.com",
   base: "/docs",

@@ -58,7 +58,24 @@ copyright notice and this permission notice appear in all copies.
 
 ------------------------------------------------------------------------
 
-Third-Party Trademarks
+Simple Icons, Brand Marks & Third-Party Trademarks
+https://simpleicons.org
+https://pi.dev/press-kit
+
+The website (`apps/website/index.html`) includes inline SVG marks to
+identify supported agent harnesses:
+
+- OpenAI and Claude inline SVG paths are sourced from Simple Icons
+  (distributed under CC0 1.0 Universal); the underlying brand logos
+  remain trademarks of their respective owners.
+- The Pi inline SVG mark is sourced from the official Pi brand assets at
+  https://pi.dev (https://pi.dev/press-kit). The Pi project (Earendil Inc.
+  & Contributors / Mario Zechner) is distributed under the MIT License and
+  provides its brand assets in the Pi press kit for editorial and
+  identification reference. The Pi mark is included solely for nominative
+  identification of compatibility with Pi, remains a trademark and brand
+  asset of its owner, and is excluded from MergeTray's Apache License 2.0
+  grant (Apache-2.0 Section 6).
 
 OpenAI, Codex, Anthropic, Claude, Google, Antigravity, Pi, GitHub, Linear,
 and macOS are trademarks or registered trademarks of their respective

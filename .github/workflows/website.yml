@@ -1,0 +1,78 @@
+name: Publish website
+
+on:
+  pull_request:
+    paths:
+      - apps/docs/**
+      - apps/website/**
+      - scripts/build-website.mjs
+      - scripts/build-website.test.mjs
+      - scripts/publish-update.mjs
+      - scripts/publish-update.test.mjs
+      - scripts/update-build.mjs
+      - scripts/update-build.test.mjs
+      - package.json
+      - pnpm-lock.yaml
+      - .github/workflows/website.yml
+  # Docs changes go live when they merge. The deploy republishes the app update
+  # that is already live, exactly as a manual run does.
+  push:
+    branches: [main]
+    paths:
+      - apps/docs/**
+  workflow_run:
+    workflows: [Build macOS app]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-${{ github.event_name == 'pull_request' && github.ref || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A build completion publishes the current site, never code from an artifact.
+          ref: ${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Install website build dependencies
+        run: pnpm install --frozen-lockfile --filter mergetray --filter docs... --filter desktop...
+      - name: Build static site and successful-build metadata
+        run: node scripts/build-website.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_UPDATES: ${{ github.repository == 'mergetray/mergetray' && github.event_name != 'pull_request' }}
+          REQUIRE_UPDATE_BUILD: ${{ github.repository == 'mergetray/mergetray' && github.event_name == 'workflow_run' }}
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.repository == 'mergetray/mergetray' && github.event_name != 'pull_request'
+        with:
+          path: dist/website
+
+  deploy:
+    if: github.repository == 'mergetray/mergetray' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deployment

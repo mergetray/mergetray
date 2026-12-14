@@ -123,7 +123,7 @@ jobs:
           trap 'rm -rf "$extracted"' EXIT
           tar -xzf "$RUNNER_TEMP/update/MergeTray.app.tar.gz" -C "$extracted"
           ./scripts/verify-macos-app.sh "$extracted/MergeTray.app"
-          node -e 'const fs = require("node:fs"); fs.writeFileSync(`${process.env.RUNNER_TEMP}/update/release.json`, JSON.stringify({version: `0.3.${process.env.GITHUB_RUN_NUMBER}`, commit: process.env.BUILD_COMMIT, notes: fs.readFileSync(".github/release-notes.txt", "utf8")}))'
+          node -e 'const fs = require("node:fs"); fs.writeFileSync(`${process.env.RUNNER_TEMP}/update/release.json`, JSON.stringify({version: `0.3.${process.env.GITHUB_RUN_NUMBER}`, commit: process.env.BUILD_COMMIT, notes: fs.readFileSync("apps/website/updates/notes.txt", "utf8")}))'
 
       - name: Upload signed update artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -154,20 +154,5 @@ jobs:
               "$RUNNER_TEMP/update/release.json" \
               --target "$BUILD_COMMIT" \
               --title "MergeTray ${version}" \
-              --notes-file ".github/release-notes.txt"
+              --notes-file "apps/website/updates/notes.txt"
           fi
-
-      - name: Notify website repository
-        env:
-          GH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
-          BUILD_COMMIT: ${{ github.sha }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "WEBSITE_DISPATCH_TOKEN is not configured; skipping website rebuild dispatch."
-            exit 0
-          fi
-          version="0.3.${GITHUB_RUN_NUMBER}"
-          gh api repos/mergetray/mergetray-website/dispatches \
-            -f event_type=mergetray-release \
-            -f "client_payload[version]=${version}" \
-            -f "client_payload[commit]=${BUILD_COMMIT}"

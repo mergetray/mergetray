@@ -144,8 +144,7 @@ rust_lane() {
 }
 
 js_lane() {
-  check "docs build" \
-    env ASTRO_TELEMETRY_DISABLED=1 pnpm --filter docs build || return
+  check "website build" node scripts/build-website.mjs || return
   check "script tests" \
     node --test "--test-concurrency=$js_jobs" scripts/*.test.mjs || return
   cd apps/desktop
