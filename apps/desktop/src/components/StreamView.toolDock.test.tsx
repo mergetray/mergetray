@@ -1268,6 +1268,53 @@ it("demotes right-pane primary actions when a visible approval card already owns
   }
 });
 
+it("puts a dot on the Context tab while AI edits haven't been seen, whichever tab is showing", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const realDetail = await mockBackend.streamDetail(id);
+  const withEdits = (count: number) => ({
+    ...realDetail,
+    context: {
+      ...realDetail.context,
+      proposals: Array.from({ length: count }, (_, index) => ({
+        id: `edit-${String(index)}`,
+        streamId: id,
+        sessionId: "session",
+        doc: null,
+        section: "Goal",
+        before: null,
+        after: "New goal",
+        reason: "",
+        baseRevision: realDetail.context.revision,
+        revision: realDetail.context.revision,
+        batch: "session:turn",
+        status: "pending" as const,
+        createdAt: 0,
+      })),
+    },
+  });
+  const dot = (host: HTMLElement) => tabNamed(host, "Context").querySelector(".tab-new-dot");
+
+  const detail = vi.spyOn(backend, "streamDetail").mockResolvedValue(withEdits(0));
+  const clean = await open(id);
+  try {
+    expect(dot(clean.host)).toBeNull();
+  } finally {
+    clean.close();
+  }
+
+  detail.mockResolvedValue(withEdits(1));
+  const edited = await open(id);
+  try {
+    expect(dot(edited.host)?.getAttribute("aria-label")).toBe("New AI edits");
+    pressTab(edited.host, "Code");
+    await settle();
+    expect(dot(edited.host)).not.toBeNull();
+  } finally {
+    edited.close();
+  }
+});
+
 it("resyncs clipped dock tabs on scroll events from an undocked window's realm", () => {
   const other = new Window();
   const root = other.document.createElement("div");

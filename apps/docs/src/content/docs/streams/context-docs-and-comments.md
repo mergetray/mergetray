@@ -27,6 +27,6 @@ If someone edits the quoted passage, a thread can show **Quoted text changed**. 
 
 ## Review or recover an edit
 
-Agent edits are saved as soon as they appear, highlighted so you can see what changed. **Undo** puts back the text they replaced. The **×** beside it dismisses the bar, keeping the edits and clearing their highlight.
+Agent edits are saved as soon as they appear, highlighted so you can see what changed. The highlight clears on its own once the doc has been on screen for a few seconds, or as soon as you type in it. Edits that land while you're elsewhere put a dot on the **Context** tab. To put back what an edit replaced, restore an earlier version from **History**.
 
 Open **History** to see who changed the doc, when, and how that version differs from the preceding one. Select an older version and choose **Restore** if you want its contents back. If two editors change the same section while you’re typing, MergeTray keeps your draft on screen and warns that it hasn’t been saved. **Save mine** writes your draft over the newer version. That version remains available in History.

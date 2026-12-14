@@ -4524,6 +4524,13 @@ button.action-summary:hover .action-chevron {
   color: var(--accent);
 }
 
+.tab-new-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--active);
+}
+
 .stream-footer-dot {
   width: 6px;
   height: 6px;
@@ -12641,131 +12648,6 @@ button.overview-context:hover {
 
 .ctx-link:hover {
   text-decoration: underline;
-}
-
-.rv-dock {
-  position: sticky;
-  bottom: 18px;
-  z-index: 20;
-  display: flex;
-  justify-content: center;
-  margin-top: 8px;
-  pointer-events: none;
-}
-
-.rv-pill {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-  padding: 5px 5px 5px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--surface-muted) 92%, transparent);
-  box-shadow:
-    0 12px 32px rgb(0 0 0 / 0.18),
-    0 2px 6px rgb(0 0 0 / 0.12);
-  backdrop-filter: blur(14px) saturate(1.3);
-  color: var(--text-muted);
-  font-size: 13px;
-  pointer-events: auto;
-}
-
-.rv-ic {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  background: var(--active-bg);
-  color: var(--active);
-  font-size: 11px;
-}
-
-.rv-t {
-  display: flex;
-  flex: 0 1 auto;
-  align-items: baseline;
-  gap: 7px;
-  min-width: 0;
-  margin-right: 4px;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.rv-t b {
-  flex: none;
-  color: var(--text);
-  font-weight: 600;
-}
-
-.rv-secs {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.rv-b {
-  flex: none;
-  height: 28px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.rv-b:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.rv-b:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.rv-b.rv-undo {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.rv-x {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-}
-
-.rv-x:hover:not(:disabled) {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.rv-x:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-@container stream-sidebar (max-width: 560px) {
-  .rv-secs {
-    display: none;
-  }
 }
 
 .ctx-stale {

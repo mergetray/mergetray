@@ -13,7 +13,7 @@ import { REACTIONS, quoteInDoc } from "../lib/contextComments";
 import { setTask } from "../lib/markdownTasks";
 import { absoluteDate, relativeTime } from "../lib/format";
 import { Button } from "./Button";
-import { agentTag, sessionTitle } from "./ContextReview";
+import { agentTag, sessionTitle } from "../lib/contextAuthor";
 import { ErrorNotice } from "./ErrorNotice";
 import { MoreIcon } from "./Icons";
 import { Menu } from "./Menu";

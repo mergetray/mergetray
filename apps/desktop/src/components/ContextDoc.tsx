@@ -1,12 +1,21 @@
 import { TextInput } from "./TextInput";
 import { TextArea } from "./TextArea";
 import { useMutation } from "@tanstack/react-query";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { apiErrorOf, backend } from "../api";
 import { useDispatch } from "../api/queries";
 import type { ApiError } from "../bindings/ApiError";
 import type { ContextProposal } from "../bindings/ContextProposal";
+import type { ContextProposalId } from "../bindings/ContextProposalId";
 import type { ContextThread } from "../bindings/ContextThread";
 import type { SessionId } from "../bindings/SessionId";
 import type { StreamDetail } from "../bindings/StreamDetail";
@@ -16,13 +25,13 @@ import { clearQuotes, paintQuotes, quoteRanges, threadAt } from "../lib/commentH
 import { fromMarkdown, isBlank } from "../lib/contextDoc";
 import { createDrafts } from "../lib/contextDrafts";
 import { keepUntouched, mergeContext } from "../lib/contextMerge";
+import { editsInView, seenEdits, type SeenEdits } from "../lib/contextSeen";
 import { arranged, docShowing, docText, withDoc } from "../lib/issueSections";
 import { sourceFacts, type SourceFacts } from "../lib/sources";
 import { Button } from "./Button";
 import { IconButton } from "./IconButton";
 import { ContextComments, type ActiveThread, type QuoteDraft } from "./ContextComments";
 import { ContextHistory } from "./ContextHistory";
-import { ContextReview } from "./ContextReview";
 import { ErrorNotice } from "./ErrorNotice";
 import { CloseIcon, IssueBarIcon } from "./Icons";
 import { StreamParent } from "./StreamParent";
@@ -33,6 +42,8 @@ import { Notice } from "./Notice";
 
 /** How long typing pauses before the doc saves. */
 const SAVE_AFTER_MS = 3000;
+/** How long an agent's edit stays highlighted on screen before it counts as seen. */
+const SEEN_AFTER_MS = 5000;
 
 /** Context not yet saved, kept here so it outlives the editor. */
 const drafts = createDrafts();
@@ -58,8 +69,8 @@ function issueDoc(body: string): string {
  * The stream's context doc: the issues it resolves, its title and parent, a
  * block editor, and its sub-streams. Each linked issue has its own doc; selecting an issue shows its
  * doc. The docs save together as markdown in the stream's intent, which
- * agents read. Agents' edits land in the doc, highlighted, for you to accept or reject,
- * and History shows every saved version.
+ * agents read. Agents' edits land in the doc, highlighted until you've seen them, and History
+ * shows every saved version.
  */
 export function ContextDoc({
   detail,
@@ -128,7 +139,6 @@ export function ContextDoc({
             onActivate={setActive}
             onComment={setDraft}
           />
-          <ContextReview detail={detail} beforeDecide={() => doc().flush?.()} />
           <ContextComments
             detail={detail}
             beforeComment={async () => {
@@ -450,7 +460,8 @@ function IssueBar({
 
 /**
  * The block editor on the selected issue's doc, saving the context a moment after typing stops.
- * Agents' edits type themselves in as they land, and stay highlighted until accepted or undone.
+ * Agents' edits type themselves in as they land, and stay highlighted until you've seen them:
+ * the doc has been on screen a moment, or you typed in it.
  */
 function DocEditor({
   streamId,
@@ -469,7 +480,7 @@ function DocEditor({
   intent: string;
   /** The version `intent` is. */
   revision: number;
-  /** Agents' edits not reviewed yet. */
+  /** Agents' edits not seen yet. */
   proposals: readonly ContextProposal[];
   keys: readonly string[];
   selected: string | null;
@@ -751,6 +762,65 @@ function DocEditor({
     );
   }, [proposals, keys, selected, streamId]);
 
+  // Seeing an agent's edit clears its highlight. It's already saved; History can restore what it
+  // replaced. Only edits the editor has loaded count: one that lands while you type waits until
+  // your save merges it in.
+  const { mutateAsync: clearEdits, error: clearError } = useDispatch();
+  // The edits in the last send that failed. One already cleared elsewhere (another window, or this
+  // editor before it remounted) failing the batch isn't worth an error; one still pending is.
+  const [failed, setFailed] = useState<readonly string[]>([]);
+  const seenNow = useRef<() => readonly ContextProposalId[]>(() => []);
+  const sendSeen = useRef<(ids: readonly ContextProposalId[]) => Promise<unknown>>(() =>
+    Promise.resolve(),
+  );
+  const seen = useRef<SeenEdits<ContextProposalId> | null>(null);
+  useEffect(() => {
+    seenNow.current = () => editsInView(proposals, keys, selected, saved.current.revision);
+    sendSeen.current = async (ids) => {
+      try {
+        await clearEdits({ type: "accept_context_edits", streamId, proposalIds: [...ids] });
+        setFailed([]);
+      } catch (error) {
+        setFailed(ids);
+        throw error;
+      }
+    };
+    seen.current ??= seenEdits({
+      inView: () => seenNow.current(),
+      send: (ids) => sendSeen.current(ids),
+      after: SEEN_AFTER_MS,
+      timers: {
+        setTimeout: (run, ms) => windowOf(host.current ?? document).setTimeout(run, ms),
+        clearTimeout: (id) => {
+          windowOf(host.current ?? document).clearTimeout(id);
+        },
+      },
+    });
+  });
+  const onScreen = useOnScreen(host);
+  // What's in view, loaded or not. The wait starts over as the doc's version changes, which is
+  // also when a waiting edit gets loaded.
+  const inView = editsInView(proposals, keys, selected, Infinity).join(" ");
+  const waitFor = onScreen && inView !== "" ? `${String(revision)} ${inView}` : null;
+  useEffect(() => {
+    seen.current?.wait(waitFor);
+  }, [waitFor]);
+  useEffect(() => {
+    const element = host.current;
+    const controller = seen.current;
+    if (element === null || controller === null) return;
+    const onType = () => {
+      controller.clear();
+    };
+    element.addEventListener("beforeinput", onType);
+    return () => {
+      element.removeEventListener("beforeinput", onType);
+      controller.stop();
+    };
+  }, []);
+  const clearFailed =
+    clearError !== null && failed.some((id) => proposals.some((proposal) => proposal.id === id));
+
   // Paint open inline threads' quotes wherever the shown doc has them, again as the doc
   // changes. Clicking a highlight brings its thread into focus.
   const ranges = useRef(new Map<string, Range>());
@@ -807,6 +877,7 @@ function DocEditor({
     <>
       <div ref={host} className="ctx-editor" />
       {imageError && <ErrorNotice error={imageError} />}
+      {clearFailed && <ErrorNotice error={apiErrorOf(clearError)} />}
       {dropMissed && (
         <Notice
           onDismiss={() => {
@@ -837,4 +908,36 @@ function DocEditor({
       )}
     </>
   );
+}
+
+/** Whether an element is on screen: in view of its window, and that window isn't hidden. */
+function useOnScreen(ref: RefObject<HTMLElement | null>) {
+  const [onScreen, setOnScreen] = useState(false);
+  useEffect(() => {
+    const element = ref.current;
+    if (element === null) return;
+    // An undocked panel's window has its own observer and visibility.
+    const view = windowOf(element);
+    let inView = typeof view.IntersectionObserver === "undefined";
+    const update = () => {
+      setOnScreen(inView && view.document.visibilityState === "visible");
+    };
+    const observer =
+      typeof view.IntersectionObserver === "undefined"
+        ? null
+        : new view.IntersectionObserver((entries) => {
+            const entry = entries.at(-1);
+            if (entry === undefined) return;
+            inView = entry.isIntersecting;
+            update();
+          });
+    observer?.observe(element);
+    view.document.addEventListener("visibilitychange", update);
+    update();
+    return () => {
+      observer?.disconnect();
+      view.document.removeEventListener("visibilitychange", update);
+    };
+  }, [ref]);
+  return onScreen;
 }
