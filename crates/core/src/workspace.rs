@@ -933,7 +933,11 @@ impl Core {
                 repository_id: Some(repository.id),
             });
         }
-        let _guard = self.begin_preparing(stream_id)?;
+        let _guard = self.begin_preparing_in_repository(stream_id, Some(repository.id))?;
+        let stream = db::require_stream(&*self.lock()?, stream_id)?;
+        if stream.repository_id != Some(repository.id) {
+            return Err(CoreError::invalid("This stream's repository was removed."));
+        }
         let _claim = self.claim_environment(&environment, None)?;
         self.stop_headless_agents(&environment)?;
         let git = self.git()?;
@@ -1253,5 +1257,119 @@ impl Core {
         cols: u16,
     ) -> Result<(), CoreError> {
         self.terminals.resize(terminal_id, rows, cols)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::actions::{Action, ActionOutcome, Actor, AttentionChange};
+    use crate::error::CoreError;
+    use crate::service::{Core, CoreDeps};
+    use crate::tools::env::ToolPaths;
+    use crate::tools::process::Invocation;
+
+    fn git(tools: &ToolPaths, dir: &std::path::Path, args: &[&str]) {
+        let output = Invocation::new(std::path::Path::new("git"), &tools.path_env)
+            .cwd(dir)
+            .args(args.iter().copied())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .run()
+            .unwrap();
+        assert!(output.success, "git {args:?} failed: {}", output.stderr);
+    }
+
+    #[test]
+    fn recreate_environment_refuses_while_repository_is_being_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut tools = ToolPaths::resolve();
+        tools.isolate_git_config();
+        let clone = temp.path().join("repo");
+        std::fs::create_dir_all(&clone).unwrap();
+        git(&tools, &clone, &["init", "-b", "main"]);
+        git(
+            &tools,
+            &clone,
+            &["config", "user.email", "test@example.com"],
+        );
+        git(&tools, &clone, &["config", "user.name", "Test"]);
+        std::fs::write(clone.join("README.md"), b"hello\n").unwrap();
+        git(&tools, &clone, &["add", "README.md"]);
+        git(&tools, &clone, &["commit", "-m", "initial"]);
+
+        let deps = CoreDeps::system(tools, temp.path().join("worktrees"));
+        let core = Core::open_in_memory(deps).unwrap();
+
+        let ActionOutcome::RepositoryRegistered { repository } = core
+            .dispatch(
+                Actor::Human,
+                Action::RegisterRepository {
+                    path: clone.to_str().unwrap().to_owned(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected RepositoryRegistered");
+        };
+        let ActionOutcome::StreamCreated { stream } = core
+            .dispatch(
+                Actor::Human,
+                Action::CreateStream {
+                    title: "Work".to_owned(),
+                    intent: String::new(),
+                    repository_id: Some(repository.id),
+                    parent_id: None,
+                    source: None,
+                    local_checkout: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected StreamCreated");
+        };
+        let ActionOutcome::EnvironmentReady { environment, .. } = core
+            .dispatch(
+                Actor::Human,
+                Action::EnsureEnvironment {
+                    stream_id: stream.id,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected EnvironmentReady");
+        };
+        let worktree_path = std::path::PathBuf::from(&environment.path);
+        assert!(worktree_path.exists());
+
+        // Archiving retires and removes the clean worktree on disk.
+        let _done = core
+            .dispatch(
+                Actor::Human,
+                Action::SetAttention {
+                    stream_id: stream.id,
+                    change: AttentionChange::Done,
+                },
+            )
+            .unwrap();
+        assert!(!worktree_path.exists());
+
+        // Hold the repository removal guard to simulate an in-flight repository removal.
+        let _removing = core.begin_removing_repository(repository.id).unwrap();
+        let error = core
+            .dispatch(
+                Actor::Human,
+                Action::RecreateEnvironment {
+                    stream_id: stream.id,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, CoreError::Conflict { .. }),
+            "expected Conflict while repository is being removed, got: {error:?}"
+        );
+        assert!(
+            !worktree_path.exists(),
+            "recreate_environment must not create a worktree while repository removal is in progress"
+        );
     }
 }

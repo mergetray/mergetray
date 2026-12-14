@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_agent_access_on_by_default.sql"),
     include_str!("migrations/0003_remove_runs_in_terminal.sql"),
     include_str!("migrations/0004_allow_detached_environment_repository.sql"),
+    include_str!("migrations/0005_event_sequence.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -617,18 +618,23 @@ fn reparent_surviving_children(
 ) -> Result<(), CoreError> {
     let deleting: std::collections::HashSet<StreamId> = stream_ids.iter().copied().collect();
     let mut surviving_children = conn.prepare(
-        "SELECT id, parent_id, repository_id FROM streams
+        "SELECT id, parent_id, repository_id, parent_relation FROM streams
          WHERE parent_id IN (SELECT value FROM json_each(?1))
            AND id NOT IN (SELECT value FROM json_each(?1))
          ORDER BY id",
     )?;
-    let to_reparent: Vec<(StreamId, Option<StreamId>, Option<RepositoryId>)> = surviving_children
+    let to_reparent: Vec<(
+        StreamId,
+        Option<StreamId>,
+        Option<RepositoryId>,
+        crate::domain::ParentRelation,
+    )> = surviving_children
         .query_map(params![stream_ids_json], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(surviving_children);
-    for (child_id, old_parent, child_repository_id) in to_reparent {
+    for (child_id, old_parent, child_repository_id, from_relation) in to_reparent {
         let mut ancestor = old_parent;
         let mut seen = vec![child_id];
         while let Some(parent_id) = ancestor {
@@ -642,9 +648,10 @@ fn reparent_surviving_children(
             seen.push(parent_id);
             ancestor = load_stream(conn, parent_id)?.and_then(|stream| stream.parent_id);
         }
+        let relation = crate::lifecycle::parent_relation(conn, child_id, ancestor)?;
         let _updated = conn.execute(
-            "UPDATE streams SET parent_id = ?2 WHERE id = ?1",
-            params![child_id, ancestor],
+            "UPDATE streams SET parent_id = ?2, parent_relation = ?3 WHERE id = ?1",
+            params![child_id, ancestor, relation],
         )?;
         if old_parent != ancestor {
             insert_event(
@@ -657,6 +664,22 @@ fn reparent_surviving_children(
                     payload: crate::events::EventPayload::ParentChanged {
                         from: old_parent,
                         to: ancestor,
+                    },
+                    occurred_at: now,
+                },
+            )?;
+        }
+        if from_relation != relation {
+            insert_event(
+                conn,
+                &Event {
+                    id: EventId::generate(),
+                    stream_id: Some(child_id),
+                    repository_id: child_repository_id,
+                    action_id: Some(action_id),
+                    payload: crate::events::EventPayload::ParentRelationChanged {
+                        from: from_relation,
+                        to: relation,
                     },
                     occurred_at: now,
                 },
@@ -1083,9 +1106,17 @@ pub(crate) fn stream_links_source(
 // ---- events ------------------------------------------------------------------
 
 pub(crate) fn insert_event(conn: &Connection, event: &Event) -> Result<(), CoreError> {
+    let sequence: i64 = conn.query_row(
+        "UPDATE event_sequence
+         SET last_sequence = max(last_sequence, (SELECT coalesce(max(recorded_sequence), 0) FROM events)) + 1
+         WHERE id = 1
+         RETURNING last_sequence",
+        [],
+        |row| row.get(0),
+    )?;
     let _rows = conn.execute(
         "INSERT INTO events (id, stream_id, repository_id, action_id, kind, payload_json, occurred_at, recorded_sequence)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT coalesce(max(recorded_sequence), 0) + 1 FROM events))",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             event.id,
             event.stream_id,
@@ -1093,7 +1124,8 @@ pub(crate) fn insert_event(conn: &Connection, event: &Event) -> Result<(), CoreE
             event.action_id,
             event.payload.kind(),
             serde_json::to_string(&event.payload)?,
-            event.occurred_at
+            event.occurred_at,
+            sequence
         ],
     )?;
     Ok(())

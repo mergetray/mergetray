@@ -995,3 +995,140 @@ fn removing_a_repository_aborts_purge_when_context_images_cleanup_fails() {
     let _removed = remove_repository(&h, fixture.repository, true).unwrap();
     assert!(h.core.list_repositories().unwrap().is_empty());
 }
+
+#[test]
+fn purging_archived_streams_keeps_event_sequences_monotonic_for_workflows() {
+    use mergetray_core::workflows::{NodeBody, WorkflowRunStatus, WorkflowTriggerSource};
+
+    let h = harness();
+    let repo_a = h.register_clone("widgets");
+    let repo_b = h.register_clone("gadgets");
+
+    // Set up an enabled webhook workflow targeting repo B.
+    let trigger = h
+        .create_trigger(triggers::grafana(), triggers::grafana_http())
+        .unwrap();
+    let source = h.first_source(trigger.id);
+    let workflow = h.create_workflow(Some(repo_b.repository));
+    let mut definition = workflow.definition.clone();
+    definition.nodes[0].body = NodeBody::Trigger {
+        source: WorkflowTriggerSource::Webhook {
+            trigger_id: Some(trigger.id),
+        },
+        bindings: vec!["alert_name".to_owned()],
+    };
+    definition.nodes.push(workflows::task_node(
+        "task",
+        "reply {{ alert_name }}".to_owned(),
+    ));
+    definition.edges = vec![
+        workflows::edge("trigger", "next", "task"),
+        workflows::edge("task", "next", "end"),
+    ];
+    let workflow_id = definition.id;
+    h.edit_current(definition);
+    let _enabled = h.dispatch(Action::EnableWorkflow { workflow_id }).unwrap();
+
+    // Create and archive a stream in repo A so its events are the newest in the log,
+    // then advance workflow event cursors past those events.
+    let doomed = h.create("Doomed work", Some(repo_a.repository), None);
+    let _edited = h
+        .dispatch(Action::EditStream {
+            stream_id: doomed,
+            title: Some("Doomed renamed".to_owned()),
+            intent: None,
+        })
+        .unwrap();
+    archive(&h, doomed);
+    let _pass = h.core.run_workflows();
+
+    // Remove repo A and purge its archived streams (deleting the newest events).
+    let _removed = remove_repository(&h, repo_a.repository, true).unwrap();
+
+    // Deliver a matching webhook for repo B's workflow. It must receive a sequence
+    // strictly greater than the workflow's cursor so the workflow admits a run.
+    let headers = std::collections::BTreeMap::from([(
+        "Authorization".to_owned(),
+        format!("Bearer {}", triggers::SECRET),
+    )]);
+    let body = r#"{"status":"firing","groupKey":"after-purge-1","alerts":[{"labels":{"alertname":"post-purge"}}]}"#;
+    let _delivered = h.deliver(&source, headers, body);
+
+    wait_until("webhook workflow admits run after purge", || {
+        let _pass = h.core.run_workflows();
+        h.core
+            .workflow(workflow_id)
+            .unwrap()
+            .runs
+            .first()
+            .is_some_and(|run| run.status == WorkflowRunStatus::Succeeded)
+    });
+}
+
+#[test]
+fn purging_archived_parent_recomputes_surviving_child_parent_relation() {
+    use mergetray_core::domain::ParentRelation;
+    use mergetray_core::events::EventPayload;
+
+    let h = harness();
+    let repo_a = h.register_clone("widgets");
+    let repo_b = h.register_clone("gadgets");
+
+    // Grandparent and survivor live in repo B with stacked PRs, separated by an
+    // intermediate parent in repo A. While parented under the repo-A stream,
+    // survivor's relation is Work; purging repo A reparents survivor directly
+    // under grandparent, which must update its relation to Stack.
+    let grandparent = h.create("Base PR", Some(repo_b.repository), None);
+    let base_number = h
+        .github
+        .add_pull_request("feat/base", "main", "Base PR", false);
+    let _attached = h
+        .dispatch(Action::AttachPullRequest {
+            stream_id: grandparent,
+            number: Some(base_number),
+        })
+        .unwrap();
+
+    let parent = h.create("Intermediate", Some(repo_a.repository), Some(grandparent));
+    let survivor = h.create("Stacked PR", Some(repo_b.repository), Some(parent));
+    let stacked_number =
+        h.github
+            .add_pull_request("feat/stacked", "feat/base", "Stacked PR", false);
+    let _attached = h
+        .dispatch(Action::AttachPullRequest {
+            stream_id: survivor,
+            number: Some(stacked_number),
+        })
+        .unwrap();
+    assert_eq!(
+        h.detail(survivor).summary.stream.parent_relation,
+        ParentRelation::Work
+    );
+
+    archive(&h, survivor);
+    archive(&h, parent);
+    let _removed = remove_repository(&h, repo_a.repository, true).unwrap();
+    let purge_action_id = h.log("remove_repository")[0].id;
+
+    let detail = h.detail(survivor);
+    assert_eq!(detail.summary.stream.parent_id, Some(grandparent));
+    assert_eq!(
+        detail.summary.stream.parent_relation,
+        ParentRelation::Stack,
+        "reparenting onto stacked grandparent must update parent_relation to Stack"
+    );
+    assert!(
+        detail.events.iter().any(|event| {
+            event.action_id == Some(purge_action_id)
+                && matches!(
+                    event.payload,
+                    EventPayload::ParentRelationChanged {
+                        from: ParentRelation::Work,
+                        to: ParentRelation::Stack,
+                    }
+                )
+        }),
+        "expected ParentRelationChanged in surviving child activity: {:?}",
+        detail.events
+    );
+}
