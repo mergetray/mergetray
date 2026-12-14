@@ -312,6 +312,11 @@ interface BlockEditorOptions {
    * Comment button; `section` is the heading the text is under.
    */
   onComment?: (quote: string, section: string | null) => void;
+  /**
+   * The editor is in a dialog: ⌘↩ is left to the dialog's main action, and
+   * Escape closes the dialog unless a menu or block selection of the editor's own is open.
+   */
+  inDialog?: boolean;
 }
 
 /** Where uploaded images are kept: the doc links to each by its local path. */
@@ -2783,6 +2788,15 @@ export function createBlockEditor(
   }
   function onKeyDown(e: KeyboardEvent) {
     if (foreign(e.target)) return;
+    if (
+      options.inDialog === true &&
+      ((e.key === "Enter" && isMod(e)) ||
+        (e.key === "Escape" &&
+          slash === null &&
+          selected.size === 0 &&
+          fmt?.dataset["mode"] !== "link"))
+    )
+      return;
     hideAll();
     const cell = closestIn(e.target, ".cell");
     if (cell) {

@@ -10468,15 +10468,58 @@ button.overview-context:hover {
 
 /* While an agent drafts, the fields wait behind a skeleton in a card that
    spins like an issue being read; the draft then types out and settles. */
-.create-pr-compose {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-height: 290px;
+/* The dialog fills the large modal; the description takes the height that's left. */
+.create-pr-dialog {
+  flex: 1;
+  min-height: 0;
 }
 
-.create-pr-body {
-  height: 242px;
+.create-pr-compose {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 340px;
+}
+
+/* A Markdown description: Preview and Markdown tabs over one scrolling frame. */
+.description-editor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.description-frame {
+  flex: 1;
+  min-height: 200px;
+  padding: 10px 16px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.description-frame:focus-within {
+  outline: 2px solid var(--focus);
+}
+
+/* The editor reads at the dialog's size, not the context doc's. */
+.description-frame .ed {
+  --doc-h1: 600 22px/30px var(--font-sans);
+  --doc-h2: 600 18px/26px var(--font-sans);
+  --doc-h3: 600 15px/22px var(--font-sans);
+  --doc-body: 400 14px/22px var(--font-sans);
+
+  min-height: 100%;
+  padding-bottom: 16px;
+}
+
+.description-source {
+  flex: 1;
+  min-height: 200px;
+  font-size: 13px;
 }
 
 .create-pr-compose.drafting {
@@ -10598,20 +10641,8 @@ button.overview-context:hover {
   white-space: nowrap;
 }
 
-.create-pr-typed .commit-body {
-  width: 100%;
-  padding: 8px 12px;
-  overflow-y: auto;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 .create-pr-typed .commit-title,
-.create-pr-typed .commit-body {
+.description-typed {
   border-color: color-mix(in srgb, var(--active) 45%, var(--border-strong));
   background: linear-gradient(
     90deg,
@@ -10620,13 +10651,14 @@ button.overview-context:hover {
   );
 }
 
-.create-pr-typed .ai-caret {
+.create-pr-typed .ai-caret,
+.description-typed .ai-caret {
   width: 7px;
   height: 1em;
 }
 
 .create-pr-compose.landed .commit-title,
-.create-pr-compose.landed .commit-body {
+.create-pr-compose.landed .description-frame {
   animation: create-pr-settle 0.9s ease-out;
 }
 
@@ -10641,7 +10673,7 @@ button.overview-context:hover {
   .create-pr-compose.drafting,
   .create-pr-bone,
   .create-pr-compose.landed .commit-title,
-  .create-pr-compose.landed .commit-body {
+  .create-pr-compose.landed .description-frame {
     animation: none;
   }
 }
