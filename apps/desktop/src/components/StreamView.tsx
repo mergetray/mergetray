@@ -489,13 +489,7 @@ export function StreamView({
   const uncommittedFiles = inspection?.changedPaths ?? 0;
   const tabItems: TabsItem<Tab>[] = [
     SESSIONS_TOOL,
-    {
-      value: "context",
-      label: "Context",
-      ...(data.context.proposals.length > 0
-        ? { badge: <span className="tab-new-dot" role="img" aria-label="New AI edits" /> }
-        : {}),
-    },
+    { value: "context", label: "Context" },
     { value: "design", label: "Build & Preview" },
     {
       value: "code",

@@ -343,6 +343,8 @@ export interface BlockEditor {
   update: (markdown: string, typeIn: boolean) => Promise<void>;
   /** Highlight these sections (by heading; null for the whole doc) as agents' edits. */
   mark: (sections: readonly (string | null)[]) => void;
+  /** The elements showing a section's blocks (by heading; null for the whole doc), as drawn now. */
+  sectionElements: (section: string | null) => HTMLElement[];
   /** Whether the caret or a block selection is in the doc. */
   hasFocus: () => boolean;
   focusStart: () => void;
@@ -3981,6 +3983,13 @@ export function createBlockEditor(
       remark();
       blocks.forEach((b) => {
         blkEl(b.id)?.classList.toggle("ai-mark", markedIds.has(b.id));
+      });
+    },
+    sectionElements(section: string | null) {
+      const found = sectionBlocks(blocks, [section]);
+      return blocks.flatMap((b, i) => {
+        const el = found.has(i) ? blkEl(b.id) : null;
+        return el ? [el] : [];
       });
     },
     replace: async (next: string, animate: boolean) => {

@@ -4524,13 +4524,6 @@ button.action-summary:hover .action-chevron {
   color: var(--accent);
 }
 
-.tab-new-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--active);
-}
-
 .stream-footer-dot {
   width: 6px;
   height: 6px;
@@ -8453,21 +8446,46 @@ button.overview-context:hover {
   }
 }
 
-/* Agents' edits waiting for review: a line down their sections' left edge. */
-.ed .blk.ai-mark {
-  background: color-mix(in srgb, var(--active) 6%, transparent);
+/* Agents' edits you haven't seen yet: a tint and a line down their sections' left edge, which
+   fade out once seen. Only the tint's strength animates, so other block states (a selection)
+   still change at once; the line is always there, clear, so it has something to fade from. */
+@property --ai-tint {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
 }
 
-.ed .blk.ai-mark::after {
+.ed .blk {
+  background: color-mix(in srgb, var(--active) var(--ai-tint), transparent);
+  transition: --ai-tint 0.8s ease;
+}
+
+.ed .blk::after {
   position: absolute;
   top: -1.5px;
   bottom: -1.5px;
   left: -12px;
   width: 2px;
   border-radius: 1px;
-  background: color-mix(in srgb, var(--active) 60%, transparent);
+  background: transparent;
   content: "";
   pointer-events: none;
+  transition: background-color 0.8s ease;
+}
+
+.ed .blk.ai-mark {
+  --ai-tint: 6%;
+}
+
+.ed .blk.ai-mark::after {
+  background: color-mix(in srgb, var(--active) 60%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ed .blk,
+  .ed .blk::after {
+    transition: none;
+  }
 }
 
 .ed .blk.ai-writing > .row-in {
