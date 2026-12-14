@@ -4,8 +4,8 @@ MergeTray is a macOS harness orchestrator for running coding agents. It helps
 you parallelize large quantities of work by keeping your attention on what
 needs it, while enabling you to automate everything (or nothing, if you prefer).
 
-You work in **stream** rather than just a coding session - each stream owns
-its own sessions, artifacts, context, PR, automations, etc. Once you start
+You work in **streams** rather than isolated coding sessions - each stream owns
+its own worktree, agent sessions, artifacts, context, PR, automations, etc. Once you start
 working in Streams, you'll never want to go back.
 
 [Download for macOS](https://mergetray.com/updates/) ·
