@@ -15,7 +15,7 @@ publicly available at each component's listed Source URL (and via
 https://crates.io or https://www.npmjs.com).
 
 ========================================================================
-Rust Dependencies (351)
+Rust Dependencies (352)
 ========================================================================
 
 - adler2 2.0.1 (0BSD OR MIT OR Apache-2.0)
@@ -511,6 +511,9 @@ Rust Dependencies (351)
   Source: https://github.com/mbrubeck/rust-debug-unreachable
   License text: [L119]
 - nix 0.28.0 (MIT)
+  Source: https://github.com/nix-rust/nix
+  License text: [L120]
+- nix 0.32.0 (MIT)
   Source: https://github.com/nix-rust/nix
   License text: [L120]
 - nu-ansi-term 0.50.3 (MIT)
@@ -8378,7 +8381,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L120] Used by: nix 0.28.0 ---
+--- [L120] Used by: nix 0.28.0, nix 0.32.0 ---
 
 The MIT License (MIT)
 
