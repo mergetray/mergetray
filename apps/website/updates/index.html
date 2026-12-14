@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Updates · MergeTray</title>
+    <meta
+      name="description"
+      content="Release notes and build updates for MergeTray."
+    />
+    <link rel="canonical" href="https://mergetray.com/updates/" />
+    <link rel="icon" href="/icon.png" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header>
+        <a class="brand" href="/"
+          ><img src="/icon.png" alt="" width="36" height="36" />MergeTray</a
+        ><nav><a href="/">Home</a><a href="/docs/">Docs</a></nav>
+      </header>
+      <main class="update-content">
+        <p class="availability">
+          <span></span> Apple Silicon · macOS 14 or later
+        </p>
+        <h1>App updates.</h1>
+        <p id="release-status">Looking for the latest build…</p>
+        <p>
+          <a id="release-download" hidden>Download MergeTray for Apple Silicon</a>
+        </p>
+        <pre id="release-notes"></pre>
+        <p>
+          Already installed? Use “Update available” in the app to update and
+          restart.
+        </p>
+        <p>
+          New builds use Developer ID signing and Apple notarization. These are
+          development builds for Apple Silicon Macs running macOS 14 or later.
+          If macOS blocks the app, report the message to the maintainer.
+        </p>
+        <p><a href="/updates/latest.json">Signed update manifest</a></p>
+      </main>
+      <footer>
+        <span>Built for the way you work now.</span
+        ><span>Independent. Open source, soon.</span>
+      </footer>
+    </div>
+    <script type="module" src="/updates/release.js"></script>
+  </body>
+</html>

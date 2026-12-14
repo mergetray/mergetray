@@ -55,15 +55,22 @@ test("build-macos.yml guards signing to mergetray/mergetray main and uses the 0.
   );
 });
 
-test("notify-website.yml guards website dispatch to mergetray/mergetray", async () => {
-  const content = await readFile(
-    new URL("notify-website.yml", workflowsDir),
-    "utf8",
+test("website.yml guards Pages deployment and update publication to mergetray/mergetray", async () => {
+  const content = await readFile(new URL("website.yml", workflowsDir), "utf8");
+  assert.match(
+    content,
+    /\n  deploy:\n    if: github\.repository == 'mergetray\/mergetray' && github\.event_name != 'pull_request'\n/,
+    "Expected website.yml deploy job to guard GitHub Pages deployment to mergetray/mergetray",
   );
   assert.match(
     content,
-    /\n  notify:\n    if: github\.repository == 'mergetray\/mergetray'\n/,
-    "Expected notify-website.yml notify job to guard execution to mergetray/mergetray",
+    /PUBLISH_UPDATES: \$\{\{ github\.repository == 'mergetray\/mergetray' && github\.event_name != 'pull_request' \}\}/,
+    "Expected website.yml to guard PUBLISH_UPDATES to mergetray/mergetray",
+  );
+  assert.match(
+    content,
+    /REQUIRE_UPDATE_BUILD: \$\{\{ github\.repository == 'mergetray\/mergetray' && github\.event_name == 'workflow_run' \}\}/,
+    "Expected website.yml to guard REQUIRE_UPDATE_BUILD to mergetray/mergetray",
   );
 });
 

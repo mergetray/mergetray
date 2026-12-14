@@ -18,7 +18,11 @@
     "install:app": "./scripts/install-app.sh",
     "bindings": "rm -rf apps/desktop/src/bindings && cargo test -p mergetray-core export_bindings --quiet",
     "licenses:generate": "node scripts/generate-third-party-licenses.mjs",
+    "build:website": "node scripts/build-website.mjs",
     "dev:docs": "pnpm --filter docs dev",
     "check": "./scripts/check.sh"
+  },
+  "dependencies": {
+    "@plausible-analytics/tracker": "0.4.7"
   }
 }

@@ -57,7 +57,7 @@ MergeTray currently supports **macOS 14 (Sonoma) or later only**.
    ```
 
    This runs `rustfmt`, `clippy` (with `-D warnings`), Rust tests (including
-   binding drift checks), docs build, script tests, desktop Vite build
+   binding drift checks), website/docs build, script tests, desktop Vite build
    (`pnpm --filter desktop build`), TypeScript typecheck, ESLint
    (`--max-warnings 0`), Prettier, and Vitest.
 
