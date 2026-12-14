@@ -208,7 +208,7 @@ signed builds in-app.
 
 ## Contributing
 
-Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and
 [AGENTS.md](AGENTS.md) before opening a pull request.
 
 ## License
