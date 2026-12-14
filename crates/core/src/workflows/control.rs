@@ -282,7 +282,7 @@ impl Core {
                 &self.event(
                     id,
                     run.stream_id,
-                    run.repository(),
+                    crate::db::existing_repository_id(tx, run.repository())?,
                     crate::events::EventPayload::WorkflowRunChanged {
                         workflow_id,
                         run_id: run.id,

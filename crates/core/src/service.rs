@@ -129,8 +129,8 @@ pub struct Core {
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) codex: CodexServer,
     pub(crate) sessions: Arc<SessionRuntime>,
-    /// Streams whose environment is being prepared right now.
-    pub(crate) preparing: Mutex<HashSet<StreamId>>,
+    /// Streams whose environment is being prepared, and repositories being removed.
+    pub(crate) preparing: Mutex<crate::workspace::PreparingState>,
     /// Done streams whose worktree stayed because the agent that resolved
     /// them was still working in it, keyed to that session. The runner
     /// retries each once, after the session ends.
@@ -298,7 +298,7 @@ impl Core {
             terminals,
             codex,
             sessions,
-            preparing: Mutex::new(HashSet::new()),
+            preparing: Mutex::new(crate::workspace::PreparingState::default()),
             deferred_retirements: Mutex::new(HashMap::new()),
             previews: crate::previews::Previews::default(),
             starting: Mutex::new(HashSet::new()),
@@ -1402,6 +1402,7 @@ impl Core {
         repository_id: RepositoryId,
         remove_archived_streams: bool,
     ) -> Result<ActionOutcome, CoreError> {
+        let _removing = self.begin_removing_repository(repository_id)?;
         let mut archived_stream_ids = Vec::new();
         let mut archived_session_ids = Vec::new();
         let outcome = self.commit(id, |tx| {
@@ -1416,10 +1417,18 @@ impl Core {
                     &workflows,
                 )));
             }
-            if crate::workflows::store::has_executing_runs_for_repository(tx, repository_id)? {
-                return Err(CoreError::invalid(
-                    "A routine run is still in progress for this repository. Wait for it to finish before removing the repository.",
-                ));
+            if let Some(unfinished) =
+                crate::workflows::store::unfinished_run_for_repository(tx, repository_id)?
+            {
+                let message = match unfinished {
+                    crate::workflows::store::UnfinishedRepositoryRun::Executing => {
+                        "A routine run is still in progress for this repository. Wait for it to finish before removing the repository."
+                    }
+                    crate::workflows::store::UnfinishedRepositoryRun::QueuedOrWaiting => {
+                        "A routine run is still queued or waiting for this repository. Cancel it or let it finish before removing the repository."
+                    }
+                };
+                return Err(CoreError::invalid(message));
             }
             archived_stream_ids = db::archived_stream_ids_in_repository(tx, repository_id)?;
             if db::has_working_session_in_streams(tx, &archived_stream_ids)? {
@@ -1427,14 +1436,30 @@ impl Core {
                     "An agent session is still running on an archived stream in this repository. Wait for it to finish or stop it before removing the repository.",
                 ));
             }
+            let has_running_terminal = db::has_open_terminal_in_streams(tx, &archived_stream_ids)?
+                || archived_stream_ids.iter().try_fold(
+                    false,
+                    |found, &stream_id| -> Result<bool, CoreError> {
+                        Ok(found || !self.terminals.running_for_stream(stream_id)?.is_empty())
+                    },
+                )?;
+            if has_running_terminal {
+                return Err(CoreError::invalid(
+                    "A terminal is still running on an archived stream in this repository. Close it before removing the repository.",
+                ));
+            }
             archived_session_ids = db::session_ids_for_streams(tx, &archived_stream_ids)?;
+            let now = self.now();
             let archived_streams_removed = if remove_archived_streams {
-                db::purge_archived_streams(tx, &archived_stream_ids)?;
+                for &stream_id in &archived_stream_ids {
+                    self.try_remove_context_images_dir(stream_id)?;
+                }
+                db::purge_archived_streams(tx, &archived_stream_ids, id, now)?;
                 u32::try_from(archived_stream_ids.len()).unwrap_or(u32::MAX)
             } else {
                 0
             };
-            db::detach_repository_records(tx, repository_id, self.now())?;
+            db::detach_repository_records(tx, repository_id, id, now)?;
             db::delete_repository(tx, repository_id)?;
             db::insert_event(
                 tx,
@@ -1461,14 +1486,6 @@ impl Core {
         }
         for stream_id in archived_stream_ids {
             self.evict_git_observation(stream_id);
-            if remove_archived_streams {
-                if let Ok(terminals) = self.terminals.running_for_stream(stream_id) {
-                    for terminal_id in terminals {
-                        let _ended = self.terminals.end(terminal_id, TerminalEndReason::Closed);
-                    }
-                }
-                self.remove_context_images_dir(stream_id);
-            }
         }
         Ok(outcome)
     }

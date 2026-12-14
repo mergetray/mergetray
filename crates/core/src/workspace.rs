@@ -2,6 +2,7 @@
 //! action interface (input, resize, and attaching a viewer are high-volume and
 //! not logged).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::actions::{ActionOutcome, RepositoryCommand};
@@ -13,10 +14,17 @@ use crate::domain::{
 use crate::environments::{self, EnvironmentHealth};
 use crate::error::CoreError;
 use crate::events::EventPayload;
-use crate::ids::{ActionId, EnvironmentId, StreamId, TerminalId};
+use crate::ids::{ActionId, EnvironmentId, RepositoryId, StreamId, TerminalId};
 use crate::service::Core;
 use crate::terminals::{SpawnRequest, TerminalEvent, TerminalSink};
 use crate::tools::git::{Git, GitWorktree};
+
+/// Coordinates in-flight environment preparation with repository removal.
+#[derive(Debug, Default)]
+pub(crate) struct PreparingState {
+    streams: HashMap<StreamId, Option<RepositoryId>>,
+    removing_repositories: HashSet<RepositoryId>,
+}
 
 /// Removes a stream from the "being prepared" set when dropped.
 pub(crate) struct PreparingGuard<'a> {
@@ -27,7 +35,21 @@ pub(crate) struct PreparingGuard<'a> {
 impl Drop for PreparingGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut preparing) = self.core.preparing.lock() {
-            let _removed = preparing.remove(&self.stream_id);
+            let _removed = preparing.streams.remove(&self.stream_id);
+        }
+    }
+}
+
+/// Removes a repository from the "being removed" set when dropped.
+pub(crate) struct RemovingRepositoryGuard<'a> {
+    core: &'a Core,
+    repository_id: RepositoryId,
+}
+
+impl Drop for RemovingRepositoryGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut preparing) = self.core.preparing.lock() {
+            let _removed = preparing.removing_repositories.remove(&self.repository_id);
         }
     }
 }
@@ -126,20 +148,71 @@ impl Core {
         &self,
         stream_id: StreamId,
     ) -> Result<PreparingGuard<'_>, CoreError> {
+        self.begin_preparing_in_repository(stream_id, None)
+    }
+
+    pub(crate) fn begin_preparing_in_repository(
+        &self,
+        stream_id: StreamId,
+        repository_id: Option<RepositoryId>,
+    ) -> Result<PreparingGuard<'_>, CoreError> {
         let mut preparing = self
             .preparing
             .lock()
             .map_err(|_poisoned| CoreError::LockPoisoned)?;
-        if !preparing.insert(stream_id) {
+        if let Some(repo_id) = repository_id
+            && preparing.removing_repositories.contains(&repo_id)
+        {
+            return Err(CoreError::Conflict {
+                message: "This repository is being removed.".to_owned(),
+                stream_id: Some(stream_id),
+                repository_id: Some(repo_id),
+            });
+        }
+        if preparing.streams.contains_key(&stream_id) {
             return Err(CoreError::Conflict {
                 message: "This stream's working environment is already being prepared.".to_owned(),
                 stream_id: Some(stream_id),
                 repository_id: None,
             });
         }
+        let _previous = preparing.streams.insert(stream_id, repository_id);
         Ok(PreparingGuard {
             core: self,
             stream_id,
+        })
+    }
+
+    pub(crate) fn begin_removing_repository(
+        &self,
+        repository_id: RepositoryId,
+    ) -> Result<RemovingRepositoryGuard<'_>, CoreError> {
+        let mut preparing = self
+            .preparing
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+        if preparing.removing_repositories.contains(&repository_id) {
+            return Err(CoreError::Conflict {
+                message: "This repository is already being removed.".to_owned(),
+                stream_id: None,
+                repository_id: Some(repository_id),
+            });
+        }
+        if preparing
+            .streams
+            .values()
+            .any(|&repo| repo == Some(repository_id))
+        {
+            return Err(CoreError::Conflict {
+                message: "A worktree is currently being prepared for this repository. Wait for it to finish before removing the repository.".to_owned(),
+                stream_id: None,
+                repository_id: Some(repository_id),
+            });
+        }
+        let _inserted = preparing.removing_repositories.insert(repository_id);
+        Ok(RemovingRepositoryGuard {
+            core: self,
+            repository_id,
         })
     }
 
@@ -436,6 +509,11 @@ impl Core {
         let Some(repository_id) = stream.repository_id else {
             return self.ensure_standalone_environment(action_id, stream_id);
         };
+        let _guard = self.begin_preparing_in_repository(stream_id, Some(repository_id))?;
+        let stream = db::require_stream(&*self.lock()?, stream_id)?;
+        if stream.repository_id != Some(repository_id) {
+            return Err(CoreError::invalid("This stream's repository was removed."));
+        }
         let repository = self.repository(repository_id)?;
         require_clone(&repository)?;
         let existing = db::environment_for_stream(&*self.lock()?, stream_id)?;
@@ -445,7 +523,6 @@ impl Core {
             return Ok((existing, false));
         }
 
-        let _guard = self.begin_preparing(stream_id)?;
         let git = self.git()?;
         let clone = PathBuf::from(&repository.clone_path);
 
@@ -657,7 +734,7 @@ impl Core {
         &self,
         actor: crate::actions::Actor,
         stream_id: StreamId,
-        repository_id: crate::ids::RepositoryId,
+        repository_id: RepositoryId,
         force: bool,
     ) -> Result<(), CoreError> {
         let running_terminals = self.terminals.running_for_stream(stream_id)?;
@@ -1039,6 +1116,9 @@ impl Core {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
             let _stream = db::require_stream(&tx, stream_id)?;
+            let _active = db::environment_for_stream(&tx, stream_id)?
+                .filter(|env| env.id == environment.id && env.state == EnvironmentState::Active)
+                .ok_or_else(|| CoreError::invalid("This stream's worktree is no longer active."))?;
             db::insert_terminal(&tx, &terminal)?;
             tx.commit()?;
         }

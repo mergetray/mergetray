@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 use super::{Workflow, WorkflowState, shared_nodes};
-use crate::db::{WORKFLOW_EXECUTING_STATUSES, json_column};
+use crate::db::{WORKFLOW_EXECUTING_STATUSES, WORKFLOW_UNFINISHED_STATUSES, json_column};
 use crate::error::CoreError;
 use crate::ids::{RepositoryId, TriggerId, WorkflowId};
 
@@ -118,24 +118,46 @@ pub(crate) fn using_repository(
     Ok((routines, workflows))
 }
 
-/// Whether any routine run targeting `id` is currently executing.
-pub(crate) fn has_executing_runs_for_repository(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnfinishedRepositoryRun {
+    Executing,
+    QueuedOrWaiting,
+}
+
+/// Whether any unfinished routine run still targets `id`.
+pub(crate) fn unfinished_run_for_repository(
     conn: &Connection,
     id: RepositoryId,
-) -> Result<bool, CoreError> {
-    Ok(conn.query_row(
+) -> Result<Option<UnfinishedRepositoryRun>, CoreError> {
+    let target_matches = "coalesce(
+        json_extract(run_json, '$.repositoryId'),
+        json_extract(run_json, '$.definition.repositoryIds[0]'),
+        json_extract(run_json, '$.definition.repositoryId')
+    ) = ?1";
+    let executing: bool = conn.query_row(
         &format!(
             "SELECT EXISTS(
                  SELECT 1 FROM workflow_runs
                  WHERE status IN {WORKFLOW_EXECUTING_STATUSES}
-                   AND coalesce(
-                       json_extract(run_json, '$.repositoryId'),
-                       json_extract(run_json, '$.definition.repositoryIds[0]'),
-                       json_extract(run_json, '$.definition.repositoryId')
-                   ) = ?1
+                   AND {target_matches}
              )"
         ),
         params![id],
         |row| row.get(0),
-    )?)
+    )?;
+    if executing {
+        return Ok(Some(UnfinishedRepositoryRun::Executing));
+    }
+    let unfinished: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM workflow_runs
+                 WHERE status IN {WORKFLOW_UNFINISHED_STATUSES}
+                   AND {target_matches}
+             )"
+        ),
+        params![id],
+        |row| row.get(0),
+    )?;
+    Ok(unfinished.then_some(UnfinishedRepositoryRun::QueuedOrWaiting))
 }

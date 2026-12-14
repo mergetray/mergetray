@@ -19,7 +19,9 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::events::Event;
-use crate::ids::{ActionId, LinkId, RepositoryId, SessionId, StreamId, TerminalId};
+use crate::ids::{
+    ActionId, EnvironmentId, EventId, LinkId, RepositoryId, SessionId, StreamId, TerminalId,
+};
 use crate::time::Timestamp;
 
 /// Ordered migrations. Never edit one that has shipped; append a new one.
@@ -412,6 +414,37 @@ pub(crate) fn has_working_session_in_streams(
     )?)
 }
 
+/// Returns `id` if that repository still exists, or `None` if it was removed.
+pub(crate) fn existing_repository_id(
+    conn: &Connection,
+    id: Option<RepositoryId>,
+) -> Result<Option<RepositoryId>, CoreError> {
+    match id {
+        Some(id) if load_repository(conn, id)?.is_some() => Ok(Some(id)),
+        _ => Ok(None),
+    }
+}
+
+/// Whether any stream in `stream_ids` still has an un-ended terminal row.
+pub(crate) fn has_open_terminal_in_streams(
+    conn: &Connection,
+    stream_ids: &[StreamId],
+) -> Result<bool, CoreError> {
+    if stream_ids.is_empty() {
+        return Ok(false);
+    }
+    let stream_ids_json = serde_json::to_string(stream_ids)?;
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM terminals
+             WHERE stream_id IN (SELECT value FROM json_each(?1))
+               AND ended_at IS NULL
+         )",
+        params![&stream_ids_json],
+        |row| row.get(0),
+    )?)
+}
+
 /// All session ids belonging to `stream_ids`.
 pub(crate) fn session_ids_for_streams(
     conn: &Connection,
@@ -425,12 +458,32 @@ pub(crate) fn session_ids_for_streams(
 }
 
 /// Detaches any remaining streams, environments, and events from `repository_id`
-/// so the repository row can be deleted without dropping archived history.
+/// so the repository row can be deleted without dropping archived history, and
+/// records stream-scoped events for each surviving stream changed by removal.
 pub(crate) fn detach_repository_records(
     conn: &Connection,
     repository_id: RepositoryId,
+    action_id: ActionId,
     now: Timestamp,
 ) -> Result<(), CoreError> {
+    let retired_environments: Vec<(EnvironmentId, StreamId)> = {
+        let mut statement = conn.prepare(
+            "SELECT id, stream_id FROM environments
+             WHERE repository_id = ?1 AND state = 'active'
+             ORDER BY id",
+        )?;
+        statement
+            .query_map(params![repository_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let detached_streams: Vec<StreamId> = {
+        let mut statement =
+            conn.prepare("SELECT id FROM streams WHERE repository_id = ?1 ORDER BY id")?;
+        statement
+            .query_map(params![repository_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
     let _retired = conn.execute(
         "UPDATE environments
          SET state = 'retired', retired_at = ?2, repository_id = NULL
@@ -449,6 +502,36 @@ pub(crate) fn detach_repository_records(
         "UPDATE events SET repository_id = NULL WHERE repository_id = ?1",
         params![repository_id],
     )?;
+
+    for (environment_id, stream_id) in retired_environments {
+        insert_event(
+            conn,
+            &Event {
+                id: EventId::generate(),
+                stream_id: Some(stream_id),
+                repository_id: None,
+                action_id: Some(action_id),
+                payload: crate::events::EventPayload::EnvironmentRetired { environment_id },
+                occurred_at: now,
+            },
+        )?;
+    }
+    for stream_id in detached_streams {
+        insert_event(
+            conn,
+            &Event {
+                id: EventId::generate(),
+                stream_id: Some(stream_id),
+                repository_id: None,
+                action_id: Some(action_id),
+                payload: crate::events::EventPayload::StreamMoved {
+                    from: Some(repository_id),
+                    to: None,
+                },
+                occurred_at: now,
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -458,12 +541,14 @@ pub(crate) fn detach_repository_records(
 pub(crate) fn purge_archived_streams(
     conn: &Connection,
     stream_ids: &[StreamId],
+    action_id: ActionId,
+    now: Timestamp,
 ) -> Result<(), CoreError> {
     if stream_ids.is_empty() {
         return Ok(());
     }
     let stream_ids_json = serde_json::to_string(stream_ids)?;
-    reparent_surviving_children(conn, stream_ids, &stream_ids_json)?;
+    reparent_surviving_children(conn, stream_ids, &stream_ids_json, action_id, now)?;
     let _cleared_parents = conn.execute(
         "UPDATE streams SET parent_id = NULL WHERE id IN (SELECT value FROM json_each(?1))",
         params![&stream_ids_json],
@@ -474,7 +559,9 @@ pub(crate) fn purge_archived_streams(
     detach_session_references(conn, &session_ids, &session_ids_json)?;
 
     let _wf_runs = conn.execute(
-        "UPDATE workflow_runs SET stream_id = NULL
+        "UPDATE workflow_runs
+         SET stream_id = NULL,
+             run_json = json_set(run_json, '$.streamId', NULL)
          WHERE stream_id IN (SELECT value FROM json_each(?1))",
         params![&stream_ids_json],
     )?;
@@ -525,20 +612,24 @@ fn reparent_surviving_children(
     conn: &Connection,
     stream_ids: &[StreamId],
     stream_ids_json: &str,
+    action_id: ActionId,
+    now: Timestamp,
 ) -> Result<(), CoreError> {
     let deleting: std::collections::HashSet<StreamId> = stream_ids.iter().copied().collect();
     let mut surviving_children = conn.prepare(
-        "SELECT id, parent_id FROM streams
+        "SELECT id, parent_id, repository_id FROM streams
          WHERE parent_id IN (SELECT value FROM json_each(?1))
-           AND id NOT IN (SELECT value FROM json_each(?1))",
+           AND id NOT IN (SELECT value FROM json_each(?1))
+         ORDER BY id",
     )?;
-    let to_reparent: Vec<(StreamId, Option<StreamId>)> = surviving_children
+    let to_reparent: Vec<(StreamId, Option<StreamId>, Option<RepositoryId>)> = surviving_children
         .query_map(params![stream_ids_json], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(surviving_children);
-    for (child_id, mut ancestor) in to_reparent {
+    for (child_id, old_parent, child_repository_id) in to_reparent {
+        let mut ancestor = old_parent;
         let mut seen = vec![child_id];
         while let Some(parent_id) = ancestor {
             if !deleting.contains(&parent_id) {
@@ -555,6 +646,22 @@ fn reparent_surviving_children(
             "UPDATE streams SET parent_id = ?2 WHERE id = ?1",
             params![child_id, ancestor],
         )?;
+        if old_parent != ancestor {
+            insert_event(
+                conn,
+                &Event {
+                    id: EventId::generate(),
+                    stream_id: Some(child_id),
+                    repository_id: child_repository_id,
+                    action_id: Some(action_id),
+                    payload: crate::events::EventPayload::ParentChanged {
+                        from: old_parent,
+                        to: ancestor,
+                    },
+                    occurred_at: now,
+                },
+            )?;
+        }
     }
     Ok(())
 }

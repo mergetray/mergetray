@@ -29,6 +29,31 @@ use crate::pi::process::PiProcess;
 use crate::prompts::AgentTask;
 use crate::service::{Core, MAX_TITLE_CHARS};
 
+pub(super) fn usable_environment_on(
+    conn: &rusqlite::Connection,
+    session: &Session,
+) -> Result<Environment, CoreError> {
+    let environment = db::environment_for_stream(conn, session.stream_id)?
+        .filter(|environment| environment.id == session.environment_id)
+        .ok_or_else(|| CoreError::invalid("This session's worktree no longer exists."))?;
+    let repository = environment
+        .repository_id
+        .map(|id| db::load_repository(conn, id))
+        .transpose()?
+        .flatten();
+    match environments::quick_health(&environment, repository.as_ref()) {
+        EnvironmentHealth::Ready => Ok(environment),
+        EnvironmentHealth::Retired => Err(CoreError::invalid(
+            "This session's worktree is retired. Recreate it to continue the session.",
+        )),
+        EnvironmentHealth::Missing
+        | EnvironmentHealth::CloneMissing
+        | EnvironmentHealth::Unrecognized { .. } => Err(CoreError::invalid(
+            "This session's working folder is missing or unusable. Restore it before continuing.",
+        )),
+    }
+}
+
 pub(super) fn prompt_with_files(
     prompt: &str,
     files: &[String],
@@ -391,25 +416,7 @@ impl Core {
     /// The environment a session runs in, which must be usable right now.
     pub(super) fn usable_environment(&self, session: &Session) -> Result<Environment, CoreError> {
         let conn = self.lock()?;
-        let environment = db::environment_for_stream(&conn, session.stream_id)?
-            .filter(|environment| environment.id == session.environment_id)
-            .ok_or_else(|| CoreError::invalid("This session's worktree no longer exists."))?;
-        let repository = environment
-            .repository_id
-            .map(|id| db::load_repository(&conn, id))
-            .transpose()?
-            .flatten();
-        match environments::quick_health(&environment, repository.as_ref()) {
-            EnvironmentHealth::Ready => Ok(environment),
-            EnvironmentHealth::Retired => Err(CoreError::invalid(
-                "This session's worktree is retired. Recreate it to continue the session.",
-            )),
-            EnvironmentHealth::Missing
-            | EnvironmentHealth::CloneMissing
-            | EnvironmentHealth::Unrecognized { .. } => Err(CoreError::invalid(
-                "This session's working folder is missing or unusable. Restore it before continuing.",
-            )),
-        }
+        usable_environment_on(&conn, session)
     }
 
     pub(super) fn trusts_agent_config(
@@ -736,6 +743,7 @@ impl Core {
     fn mark_starting(&self, session_id: SessionId) -> Result<(), CoreError> {
         let conn = self.lock()?;
         let mut starting = store::require_session(&conn, session_id)?;
+        let _environment = usable_environment_on(&conn, &starting)?;
         starting.state = SessionState::Starting;
         starting.state_detail = None;
         starting.current_turn_id = None;

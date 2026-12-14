@@ -697,3 +697,301 @@ fn removing_a_repository_refuses_while_archived_routine_has_executing_run() {
         }
     ));
 }
+
+#[test]
+fn removing_a_repository_records_stream_activity_events_for_kept_and_reparented_streams() {
+    use mergetray_core::events::EventPayload;
+
+    let h = harness();
+    let kept_repo = h.register_clone("widgets");
+    let purged_repo = h.register_clone("gadgets");
+    let other_repo = h.register_clone("sprockets");
+
+    // A worktree with uncommitted changes stays active when archived, so repository
+    // removal retires it and detaches the stream.
+    let kept_stream = h.create("Dirty worktree", Some(kept_repo.repository), None);
+    let _ready = h
+        .dispatch(Action::EnsureEnvironment {
+            stream_id: kept_stream,
+        })
+        .unwrap();
+    let env = h.detail(kept_stream).environment.unwrap().environment;
+    std::fs::write(Path::new(&env.path).join("dirty.txt"), b"uncommitted").unwrap();
+    archive(&h, kept_stream);
+    assert_eq!(
+        h.detail(kept_stream).environment.unwrap().environment.state,
+        mergetray_core::domain::EnvironmentState::Active
+    );
+
+    let _removed = remove_repository(&h, kept_repo.repository, false).unwrap();
+    let remove_action_id = h.log("remove_repository")[0].id;
+    let detail = h.detail(kept_stream);
+    assert!(
+        detail.events.iter().any(|event| {
+            event.action_id == Some(remove_action_id)
+                && matches!(
+                    event.payload,
+                    EventPayload::EnvironmentRetired { environment_id } if environment_id == env.id
+                )
+        }),
+        "expected EnvironmentRetired in kept stream activity: {:?}",
+        detail.events
+    );
+    assert!(
+        detail.events.iter().any(|event| {
+            event.action_id == Some(remove_action_id)
+                && matches!(
+                    event.payload,
+                    EventPayload::StreamMoved { from, to }
+                        if from == Some(kept_repo.repository) && to.is_none()
+                )
+        }),
+        "expected StreamMoved in kept stream activity: {:?}",
+        detail.events
+    );
+
+    // Purging an archived parent records ParentChanged on its surviving child.
+    let parent = h.create("Purged parent", Some(purged_repo.repository), None);
+    let survivor = h.create("Surviving child", Some(other_repo.repository), Some(parent));
+    archive(&h, survivor);
+    archive(&h, parent);
+
+    let _removed = remove_repository(&h, purged_repo.repository, true).unwrap();
+    let purge_action_id = h.log("remove_repository")[0].id;
+    let survivor_detail = h.detail(survivor);
+    assert_eq!(survivor_detail.summary.stream.parent_id, None);
+    assert!(
+        survivor_detail.events.iter().any(|event| {
+            event.action_id == Some(purge_action_id)
+                && matches!(
+                    event.payload,
+                    EventPayload::ParentChanged { from, to }
+                        if from == Some(parent) && to.is_none()
+                )
+        }),
+        "expected ParentChanged in surviving child activity: {:?}",
+        survivor_detail.events
+    );
+}
+
+#[test]
+fn retained_workflow_runs_remain_reviewable_after_repository_removal() {
+    use mergetray_core::workflows::{NodeBody, WorkflowRunStatus, WorkflowTriggerSource};
+
+    for remove_archived_streams in [false, true] {
+        let h = harness();
+        let fixture = h.register_clone("widgets");
+        let workflow = h.create_workflow(Some(fixture.repository));
+        let workflow_id = workflow.definition.id;
+
+        let mut definition = workflow.definition.clone();
+        definition.nodes[0].body = NodeBody::Trigger {
+            source: WorkflowTriggerSource::Manual,
+            bindings: Vec::new(),
+        };
+        definition
+            .nodes
+            .push(workflows::task_node("task", "reply finished".to_owned()));
+        definition.edges = vec![
+            workflows::edge("trigger", "next", "task"),
+            workflows::edge("task", "next", "end"),
+        ];
+        h.edit_current(definition);
+
+        let ActionOutcome::WorkflowRunUpdated { run } = h
+            .dispatch(Action::RunWorkflowNow {
+                workflow_id,
+                request_id: format!("review-after-remove-{remove_archived_streams}"),
+            })
+            .unwrap()
+        else {
+            panic!("expected WorkflowRunUpdated");
+        };
+        let run_id = run.id;
+
+        wait_until("routine run completed", || {
+            let _pass = h.core.run_workflows();
+            h.core
+                .workflow(workflow_id)
+                .unwrap()
+                .runs
+                .iter()
+                .any(|r| r.id == run_id && r.status == WorkflowRunStatus::Succeeded)
+        });
+
+        let completed = h
+            .core
+            .workflow(workflow_id)
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        assert!(completed.reviewed_at.is_none());
+        if let Some(stream_id) = completed.stream_id {
+            archive(&h, stream_id);
+        }
+        let _archived = h.dispatch(Action::ArchiveWorkflow { workflow_id }).unwrap();
+
+        let _removed = remove_repository(&h, fixture.repository, remove_archived_streams).unwrap();
+
+        let ActionOutcome::WorkflowRunUpdated { run: reviewed } = h
+            .dispatch(Action::ReviewWorkflowRun { run_id })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "expected ReviewWorkflowRun to succeed with remove_archived_streams={remove_archived_streams}, got: {error}"
+                )
+            })
+        else {
+            panic!("expected WorkflowRunUpdated");
+        };
+        assert!(reviewed.reviewed_at.is_some());
+        assert!(!reviewed.needs_attention);
+        if remove_archived_streams {
+            assert_eq!(reviewed.stream_id, None);
+        }
+    }
+}
+
+#[test]
+fn removing_a_repository_refuses_while_queued_routine_run_targets_it() {
+    use mergetray_core::workflows::{NodeBody, WorkflowTriggerSource};
+
+    let h = harness();
+    let repo_a = h.register_clone("widgets");
+    let repo_b = h.register_clone("gadgets");
+    let workflow = h.create_workflow(Some(repo_a.repository));
+    let workflow_id = workflow.definition.id;
+
+    let mut definition = workflow.definition.clone();
+    definition.nodes[0].body = NodeBody::Trigger {
+        source: WorkflowTriggerSource::Manual,
+        bindings: Vec::new(),
+    };
+    definition
+        .nodes
+        .push(workflows::task_node("task", "reply done".to_owned()));
+    definition.edges = vec![
+        workflows::edge("trigger", "next", "task"),
+        workflows::edge("task", "next", "end"),
+    ];
+    h.edit_current(definition);
+
+    // Queue a run targeting repo A without running the runner yet.
+    let ActionOutcome::WorkflowRunUpdated { run } = h
+        .dispatch(Action::RunWorkflowNow {
+            workflow_id,
+            request_id: "queued-target-a".to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("expected WorkflowRunUpdated");
+    };
+    let run_id = run.id;
+
+    // Retarget the routine to repo B so the routine definition no longer references repo A.
+    let current = h.core.workflow(workflow_id).unwrap().workflow;
+    let mut retargeted = current.definition.clone();
+    retargeted.repository_ids = vec![repo_b.repository];
+    let _saved = h
+        .dispatch(Action::EditWorkflow {
+            expected_revision: current.revision,
+            definition: retargeted,
+        })
+        .unwrap();
+
+    // Removing repo A must still refuse because the queued run targets repo A.
+    let error = ApiError::from(remove_repository(&h, repo_a.repository, false).unwrap_err());
+    assert_eq!(error.kind, ApiErrorKind::Invalid);
+    assert!(
+        error.message.contains("queued"),
+        "expected queued run message, got: {}",
+        error.message
+    );
+
+    // Cancelling the queued run unblocks removal.
+    let _cancelled = h.dispatch(Action::CancelWorkflowRun { run_id }).unwrap();
+    let _removed = remove_repository(&h, repo_a.repository, false).unwrap();
+}
+
+#[test]
+fn removing_a_repository_refuses_while_archived_stream_has_running_terminal() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Terminal work", Some(fixture.repository), None);
+
+    let ActionOutcome::TerminalOpened { terminal, .. } = h
+        .dispatch(Action::OpenTerminal {
+            stream_id: stream,
+            rows: 24,
+            cols: 80,
+        })
+        .unwrap()
+    else {
+        panic!("expected TerminalOpened");
+    };
+    archive(&h, stream);
+
+    // Both keeping and purging archived streams must refuse while a terminal is still running.
+    for remove_archived_streams in [false, true] {
+        let error = ApiError::from(
+            remove_repository(&h, fixture.repository, remove_archived_streams).unwrap_err(),
+        );
+        assert_eq!(error.kind, ApiErrorKind::Invalid);
+        assert!(
+            error.message.contains("terminal"),
+            "expected terminal blocker message for remove_archived_streams={remove_archived_streams}, got: {}",
+            error.message
+        );
+    }
+
+    // Closing the terminal unblocks removal once the shell exits.
+    let _closed = h
+        .dispatch(Action::CloseTerminal {
+            terminal_id: terminal.id,
+        })
+        .unwrap();
+    wait_until("terminal ended", || {
+        h.detail(stream)
+            .terminals
+            .iter()
+            .all(|t| t.session.ended_at.is_some())
+    });
+    let _removed = remove_repository(&h, fixture.repository, true).unwrap();
+}
+
+#[test]
+fn removing_a_repository_aborts_purge_when_context_images_cleanup_fails() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Image work", Some(fixture.repository), None);
+    archive(&h, stream);
+
+    // Add a context image to discover the stream's context-images path, then replace the
+    // directory with an unexpected regular file so cleanup fails instead of silently succeeding.
+    let picked = tempfile::tempdir().unwrap();
+    let shot = picked.path().join("shot.png");
+    std::fs::write(&shot, b"png").unwrap();
+    let ActionOutcome::ContextImageAdded { path: stored, .. } = h
+        .dispatch(Action::AddContextImage {
+            stream_id: stream,
+            path: shot.to_str().unwrap().to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("expected ContextImageAdded");
+    };
+    let bad_entry = Path::new(&stored).parent().unwrap().to_path_buf();
+    std::fs::remove_dir_all(&bad_entry).unwrap();
+    std::fs::write(&bad_entry, b"not a directory").unwrap();
+
+    let error = ApiError::from(remove_repository(&h, fixture.repository, true).unwrap_err());
+    assert_eq!(error.kind, ApiErrorKind::Invalid);
+    // Repository and archived stream remain intact so the user can retry after fixing disk state.
+    assert_eq!(h.core.list_repositories().unwrap().len(), 1);
+    assert_eq!(h.core.list_streams().unwrap().len(), 1);
+
+    std::fs::remove_file(&bad_entry).unwrap();
+    let _removed = remove_repository(&h, fixture.repository, true).unwrap();
+    assert!(h.core.list_repositories().unwrap().is_empty());
+}

@@ -59,7 +59,7 @@ fn record(
         &Event {
             id: crate::ids::EventId::generate(),
             stream_id: run.stream_id,
-            repository_id: run.repository(),
+            repository_id: db::existing_repository_id(conn, run.repository())?,
             action_id,
             payload: EventPayload::WorkflowRunChanged {
                 workflow_id: run.workflow_id,
@@ -2059,7 +2059,7 @@ impl Core {
                     &self.event(
                         id,
                         run.stream_id,
-                        run.repository(),
+                        db::existing_repository_id(tx, run.repository())?,
                         EventPayload::WorkflowRunReviewed {
                             workflow_id: run.workflow_id,
                             run_id,
