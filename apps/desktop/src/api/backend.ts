@@ -185,6 +185,8 @@ export interface Backend {
   sessionFilePath(sessionId: SessionId, path: string): Promise<string>;
   /** One of the stream's context images (from `add_context_image`) as a data URL. */
   contextImage(streamId: StreamId, path: string): Promise<string>;
+  /** A GitHub avatar (from a pull request snapshot's `avatars`) as a data URL. */
+  avatar(url: string): Promise<string>;
   sessionDetail(sessionId: SessionId): Promise<SessionDetail>;
   /**
    * Streams a session's live updates to `onEvent`: text being written now,

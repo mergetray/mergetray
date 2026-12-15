@@ -625,6 +625,13 @@ const queuedMessages = new Map<
 
 const contextMock = mockContext(fail);
 const threadsMock = mockContextComments(fail);
+/** GitHub avatar addresses for the demo's people and apps; Vercel has none, so it shows initials. */
+const MOCK_AVATARS: Record<string, string> = {
+  demo: "https://avatars.githubusercontent.com/u/1?s=64",
+  ana: "https://avatars.githubusercontent.com/u/2?s=64",
+  coderabbitai: "https://avatars.githubusercontent.com/in/347564?s=64",
+};
+
 const PERSON = { actor: "human", sessionId: null } as const;
 
 const triggersMock = mockTriggers({
@@ -2218,6 +2225,7 @@ function seedTheirPullRequest(
         }),
       ],
       deployments: [],
+      avatars: {},
     },
   });
   attachedMock.attachForPullRequest(stream.id, repositoryId, true);
@@ -5534,6 +5542,7 @@ function seedActivity(
         closedAt: null,
         timeline: [],
         deployments: [],
+        avatars: MOCK_AVATARS,
         ...snapshot,
       },
     });
@@ -6264,6 +6273,14 @@ export const mockBackend: Backend = {
       if (!path.startsWith("/Users/demo/.mergetray/context-images/"))
         fail({ kind: "invalid", message: "That image isn't in this stream's context." });
       return `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300"><rect width="600" height="300" fill="#d8dee9"/><text x="300" y="158" font-family="sans-serif" font-size="22" text-anchor="middle" fill="#4c566a">Uploaded image</text></svg>')}`;
+    }),
+  avatar: (url) =>
+    delay(() => {
+      if (!url.startsWith("https://avatars.githubusercontent.com/"))
+        fail({ kind: "invalid", message: `${url} isn't a GitHub avatar.` });
+      let hue = 0;
+      for (let at = 0; at < url.length; at += 1) hue = (hue + url.charCodeAt(at)) % 360;
+      return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="hsl(${String(hue)} 55% 55%)"/><circle cx="32" cy="26" r="12" fill="#fff" opacity=".85"/><rect x="14" y="42" width="36" height="22" rx="11" fill="#fff" opacity=".85"/></svg>`)}`;
     }),
   sessionImage: () =>
     Promise.resolve(

@@ -67,6 +67,11 @@ export interface Block {
   body: string;
   /** Whether a collapsible section shows its contents. */
   open: boolean;
+  /**
+   * HTML comments written on their own lines just before this block, kept as
+   * written. Like GitHub, the editor doesn't show them, but saving keeps them.
+   */
+  hidden: string;
 }
 
 export const HEADING_TYPES: ReadonlySet<BlockType> = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
@@ -199,6 +204,7 @@ export function makeBlock(
     fn: "",
     body: "",
     open: false,
+    hidden: "",
     ...extra,
   };
 }
@@ -570,9 +576,11 @@ function tableMarkdown(b: Block): string {
   return [line(head ?? []), `| ${sep.join(" | ")} |`, ...body.map(line)].join("\n");
 }
 
+const isEmptyParagraph = (b: Block) => b.type === "p" && plainText(b.html).trim() === "";
+
 export function toMarkdown(blocks: readonly Block[]): string {
-  // Empty paragraphs are only spacing in the editor; they don't save.
-  const written = blocks.filter((b) => !(b.type === "p" && plainText(b.html).trim() === ""));
+  // Empty paragraphs are only spacing in the editor; they don't save, unless they hold comments.
+  const written = blocks.filter((b) => !isEmptyParagraph(b) || b.hidden !== "");
   let out = "";
   let prev: Block | null = null;
   // Open lists: the width of each level's marker (children indent under it), and its count.
@@ -650,16 +658,17 @@ export function toMarkdown(blocks: readonly Block[]): string {
         line = `![${plainText(b.cap)}](${b.src.startsWith("data:") ? "" : imageDestination(b.src)})`;
         break;
       case "p":
-        line = "  ".repeat(b.lvl) + escapeLineStart(text);
+        line = isEmptyParagraph(b) ? "" : "  ".repeat(b.lvl) + escapeLineStart(text);
         break;
     }
+    const hidden = b.hidden === "" ? "" : `${b.hidden}${line === "" ? "" : "\n\n"}`;
     const tight =
       prev !== null &&
       ((isList &&
         LIST_TYPES.has(prev.type) &&
         (b.lvl > 0 || (b.type === "numbered") === (prev.type === "numbered"))) ||
         (b.type === "footnote" && prev.type === "footnote"));
-    out += (prev === null ? "" : tight ? "\n" : "\n\n") + line;
+    out += (prev === null ? "" : tight && hidden === "" ? "\n" : "\n\n") + hidden + line;
     prev = b;
   }
   return out;
@@ -680,6 +689,7 @@ const IMAGE = /^!\[([^\]]*)\]\((?:<([^<>\n]*)>|(\S*?))(?:\s+"[^"]*")?\)\s*$/;
 const FOOTNOTE = /^\[\^([^\]\s]+)\]:\s?(.*)$/;
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const DETAILS = /^\s*<details(\s+open)?\s*>(.*)$/i;
+const COMMENT_START = /^ {0,3}<!--/;
 const SUMMARY = /<summary>(.*?)<\/summary>/i;
 
 /** A table row's cells, split on pipes that aren't escaped. */
@@ -697,10 +707,37 @@ function alignOf(cell: string): Align {
   return left && right ? "center" : right ? "right" : left ? "left" : null;
 }
 
+/**
+ * How many lines from `start` are only HTML comments, or 0. A run continues
+ * across comment lines without a blank line between them. A comment sharing
+ * its line with text, or never closed, stays text.
+ */
+function commentLines(lines: readonly string[], start: number): number {
+  let end = start;
+  while (COMMENT_START.test(lines[end] ?? "")) {
+    let closed = false;
+    for (let j = end; j < lines.length; j += 1) {
+      const rest = lines
+        .slice(end, j + 1)
+        .join("\n")
+        .replace(/<!--[\s\S]*?-->/g, "");
+      if (rest.includes("<!--")) continue;
+      if (rest.trim() !== "") return end - start;
+      end = j + 1;
+      closed = true;
+      break;
+    }
+    if (!closed) break;
+  }
+  return end - start;
+}
+
 export function fromMarkdown(markdown: string): Block[] {
   if (markdown.trim() === "") return [makeBlock("p")];
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   const out: Block[] = [];
+  // Comments, each with the index in `out` of the block they come before.
+  const comments: { at: number; text: string }[] = [];
   let para: { lines: string[]; lvl: number } | null = null;
   // The indents of the list items open around the current line.
   let listIndents: number[] = [];
@@ -729,6 +766,14 @@ export function fromMarkdown(markdown: string): Block[] {
     const line = raw.trimStart();
     const listItem = /^([-*+•]|\d{1,9}[.)])\s+/.test(line) && !HR.test(raw);
     if (!listItem) listIndents = [];
+
+    const commented = commentLines(lines, i);
+    if (commented > 0) {
+      flush();
+      comments.push({ at: out.length, text: lines.slice(i, i + commented).join("\n") });
+      i += commented - 1;
+      continue;
+    }
 
     // Two or more indented lines are code. One alone is the editor's indented paragraph, and
     // after a list, indented lines belong to its item.
@@ -945,6 +990,11 @@ export function fromMarkdown(markdown: string): Block[] {
     }
   }
   flush();
+  for (const { at, text } of comments) {
+    // Comments after the last block wait in an empty paragraph at the end.
+    const block = out[at] ?? out[out.push(makeBlock("p")) - 1];
+    if (block) block.hidden = block.hidden === "" ? text : `${block.hidden}\n\n${text}`;
+  }
   return out.length > 0 ? out : [makeBlock("p")];
 }
 

@@ -8,6 +8,8 @@ pub(crate) mod parse;
 mod schedule;
 pub(crate) mod store;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -428,6 +430,10 @@ pub struct PullRequestSnapshot {
     /// Deployments of the latest commits, newest commit first.
     #[serde(default)]
     pub deployments: Vec<Deployment>,
+    /// Each person's and app's avatar address, by login, as GitHub reports
+    /// it. The interface shows them through `Core::avatar`.
+    #[serde(default)]
+    pub avatars: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

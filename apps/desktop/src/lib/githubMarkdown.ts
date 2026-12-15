@@ -140,12 +140,32 @@ function inlineHtml(text: string): string {
     .replace(/<\/h[1-6]>/gi, "\n\n")
     .replace(/<\/(?:dt|dd)>/gi, "\n\n")
     .replace(/<\/?(?:dl|dt|dd)\b[^>]*>/gi, "")
-    .replace(/<img\b[^>]*>/gi, "")
+    .replace(/<\/?(?:img|picture|source)\b[^>]*>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/?(?:b|strong)>/gi, "**")
-    .replace(/<\/?(?:i|em)>/gi, "*")
+    .replace(/<(b|strong|i|em)\b[^>]*>\s*<\/\1>/gi, "")
+    .replace(/<(?:b|strong)\b[^>]*>([ \t]*)/gi, opening("**"))
+    .replace(/([ \t]*)<\/(?:b|strong)>/gi, closing("**"))
+    .replace(/<(?:i|em)\b[^>]*>([ \t]*)/gi, opening("*"))
+    .replace(/([ \t]*)<\/(?:i|em)>/gi, closing("*"))
     .replace(/<relative-time\b[^>]*>([\s\S]*?)<\/relative-time>/gi, "$1")
-    .replace(/<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\b[^>]*>/gi, "");
+    .replace(/<\/?(?:sup|sub|span|p|div|kbd|small|center)\b[^>]*>/gi, "");
+}
+
+/*
+ * Emphasis markers go outside the tag's spaces, as `** Minimal**` isn't bold.
+ * A moved space next to another space or a line's edge is dropped, since
+ * GitHub wouldn't show it.
+ */
+const isEdge = (ch: string | undefined) => ch === undefined || /\s/.test(ch);
+
+function opening(marker: string) {
+  return (_match: string, space: string, offset: number, text: string) =>
+    `${isEdge(text[offset - 1]) ? "" : space}${marker}`;
+}
+
+function closing(marker: string) {
+  return (match: string, space: string, offset: number, text: string) =>
+    `${marker}${isEdge(text[offset + match.length]) ? "" : space}`;
 }
 
 function codeSpan(_match: string, content: string): string {

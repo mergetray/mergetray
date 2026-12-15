@@ -102,6 +102,25 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
+/// A finished process's output as the bytes it wrote.
+struct BytesOutput {
+    success: bool,
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl BytesOutput {
+    fn into_text(self) -> CommandOutput {
+        CommandOutput {
+            success: self.success,
+            code: self.code,
+            stdout: String::from_utf8_lossy(&self.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&self.stderr).into_owned(),
+        }
+    }
+}
+
 /// Describes one invocation of an external program.
 #[derive(Debug, Clone)]
 pub struct Invocation {
@@ -220,6 +239,21 @@ impl Invocation {
 
     /// Runs the program and returns its output, whether or not it succeeded.
     pub fn output(&self) -> Result<CommandOutput, ToolError> {
+        self.output_bytes().map(BytesOutput::into_text)
+    }
+
+    /// Runs the program, fails unless it exits successfully, and returns its
+    /// standard output's bytes as written, for output that isn't text.
+    pub fn run_bytes(&self) -> Result<Vec<u8>, ToolError> {
+        let output = self.output_bytes()?;
+        if output.success {
+            Ok(output.stdout)
+        } else {
+            Err(self.failure(&output.into_text()))
+        }
+    }
+
+    fn output_bytes(&self) -> Result<BytesOutput, ToolError> {
         let started_at = SystemClock.now().as_millis();
         let start = Instant::now();
         let result = self.output_inner();
@@ -274,7 +308,7 @@ impl Invocation {
         command
     }
 
-    fn output_inner(&self) -> Result<CommandOutput, ToolError> {
+    fn output_inner(&self) -> Result<BytesOutput, ToolError> {
         let start = Instant::now();
         let program = self.display();
         self.check_cancelled(&program)?;
@@ -360,7 +394,7 @@ impl Invocation {
         }
         let stdout = join_reader(stdout_reader, &program)?;
         let stderr = join_reader(stderr_reader, &program)?;
-        Ok(CommandOutput {
+        Ok(BytesOutput {
             success: status.success(),
             code: status.code(),
             stdout,
@@ -412,9 +446,9 @@ fn spawn_reader(mut pipe: impl Read + Send + 'static) -> Reader {
     })
 }
 
-fn join_reader(reader: Option<Reader>, program: &str) -> Result<String, ToolError> {
+fn join_reader(reader: Option<Reader>, program: &str) -> Result<Vec<u8>, ToolError> {
     let Some(reader) = reader else {
-        return Ok(String::new());
+        return Ok(Vec::new());
     };
     let bytes = reader
         .join()
@@ -426,7 +460,7 @@ fn join_reader(reader: Option<Reader>, program: &str) -> Result<String, ToolErro
             program: program.to_owned(),
             detail: error.to_string(),
         })?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
 #[cfg(test)]

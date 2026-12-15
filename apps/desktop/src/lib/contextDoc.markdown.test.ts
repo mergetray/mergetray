@@ -51,3 +51,43 @@ describe("saving markdown", () => {
     });
   });
 });
+
+describe("HTML comments", () => {
+  const md = [
+    "Minor change to readme",
+    "<!-- This is an auto-generated comment: release notes by coderabbit.ai -->",
+    "<!-- coderabbit-ai-generated:v1 -->",
+    "## Summary by CodeRabbit",
+    "- **Documentation**",
+    "<!--\nspans\nlines\n-->",
+    "Last",
+    "<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+  ].join("\n\n");
+
+  it("aren't shown in any block", () => {
+    const blocks = fromMarkdown(md);
+    expect(blocks.map((block) => [block.type, plainText(block.html)])).toEqual([
+      ["p", "Minor change to readme"],
+      ["h2", "Summary by CodeRabbit"],
+      ["bullet", "Documentation"],
+      ["p", "Last"],
+      ["p", ""],
+    ]);
+  });
+
+  it("are saved where they were", () => {
+    expect(toMarkdown(fromMarkdown(md))).toBe(md);
+  });
+
+  it("are kept in a doc that is only comments", () => {
+    const only = "<!-- Describe your change -->";
+    const blocks = fromMarkdown(only);
+    expect(blocks.map((block) => plainText(block.html))).toEqual([""]);
+    expect(toMarkdown(blocks)).toBe(only);
+  });
+
+  it("stay text when other text shares their line", () => {
+    const [block] = fromMarkdown("<!-- a --> b");
+    expect(plainText(block?.html ?? "")).toBe("<!-- a --> b");
+  });
+});

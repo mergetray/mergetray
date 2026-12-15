@@ -71,6 +71,7 @@ export const tauriBackend: Backend = {
   sessionImage: (sessionId, path) => call("session_image", { sessionId, path }),
   sessionFilePath: (sessionId, path) => call("session_file_path", { sessionId, path }),
   contextImage: (streamId, path) => call("context_image", { streamId, path }),
+  avatar: (url) => call("avatar", { url }),
   sessionDetail: (sessionId) => call("session_detail", { sessionId }),
   async attachSession(sessionId, onEvent) {
     const channel = new Channel<SessionEvent>();

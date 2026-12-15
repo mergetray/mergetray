@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch } from "../api/queries";
+import { useAvatar, useDispatch } from "../api/queries";
 import type { ChecksState } from "../bindings/ChecksState";
 import type { Deployment } from "../bindings/Deployment";
 import type { PullRequest } from "../bindings/PullRequest";
@@ -154,16 +154,46 @@ function OpenLink({ url, label }: { url: string; label: string }) {
   );
 }
 
-/** A person's or bot's mark on the timeline's rail. */
-export function Avatar({ login, bot = false }: { login: string | null; bot?: boolean }) {
+/**
+ * A person's or bot's mark on the timeline's rail: their GitHub avatar
+ * (`url`, from the snapshot's `avatars`), or their initials when there's none
+ * or it doesn't load.
+ */
+export function Avatar({
+  login,
+  bot = false,
+  url,
+}: {
+  login: string | null;
+  bot?: boolean;
+  url?: string | undefined;
+}) {
+  const image = useAvatar(url ?? null).data ?? null;
+  const [broken, setBroken] = useState<string | null>(null);
   return (
     <span className="prp-av" data-bot={bot ? "true" : undefined} aria-hidden="true">
-      {(login ?? "?")
-        .replace(/\[bot\]$/, "")
-        .slice(0, 2)
-        .toUpperCase()}
+      {image !== null && image !== broken ? (
+        <img
+          src={image}
+          alt=""
+          draggable={false}
+          onError={() => {
+            setBroken(image);
+          }}
+        />
+      ) : (
+        (login ?? "?")
+          .replace(/\[bot\]$/, "")
+          .slice(0, 2)
+          .toUpperCase()
+      )}
     </span>
   );
+}
+
+/** The avatar address GitHub gave for `login`, if any. */
+function avatarOf(avatars: PullRequestSnapshot["avatars"], login: string | null) {
+  return login === null ? undefined : avatars[login];
 }
 
 function Who({ item }: { item: PullRequestTimelineItem }) {
@@ -236,12 +266,14 @@ function Thread({ thread }: { thread: ReviewThread }) {
 
 function Card({
   item,
+  avatars,
   verb,
   badge,
   tone,
   children,
 }: {
   item: PullRequestTimelineItem;
+  avatars: PullRequestSnapshot["avatars"];
   verb: string;
   badge?: ReactNode;
   tone?: "approved" | "changes";
@@ -249,7 +281,7 @@ function Card({
 }) {
   return (
     <li className="prp-item">
-      <Avatar login={item.actor} bot={item.actorIsBot} />
+      <Avatar login={item.actor} bot={item.actorIsBot} url={avatarOf(avatars, item.actor)} />
       <div className="prp-card" data-tone={tone}>
         <div className="prp-card-h">
           <Who item={item} />
@@ -308,17 +340,19 @@ function entries(timeline: PullRequestTimelineItem[]): Entry[] {
 
 function TimelineEntry({
   item,
+  avatars,
   threads,
   base,
 }: {
   item: PullRequestTimelineItem;
+  avatars: PullRequestSnapshot["avatars"];
   threads: ReviewThread[];
   base: string;
 }) {
   switch (item.kind) {
     case "comment":
       return (
-        <Card item={item} verb="commented">
+        <Card item={item} avatars={avatars} verb="commented">
           {item.body !== "" && (
             <div className="prp-card-b">
               <Prose text={githubMarkdown(item.body)} />
@@ -332,6 +366,7 @@ function TimelineEntry({
       return (
         <Card
           item={item}
+          avatars={avatars}
           verb={approved ? "approved these changes" : changes ? "requested changes" : "reviewed"}
           {...(approved || changes
             ? {
@@ -473,6 +508,7 @@ export function PullRequestTimeline({ pr }: { pr: PullRequest }) {
           <TimelineEntry
             key={`${entry.item.occurredAt}-${String(index)}`}
             item={entry.item}
+            avatars={s.avatars}
             threads={threadsOf(entry.item.id)}
             base={s.baseBranch}
           />
@@ -810,7 +846,7 @@ export function MergeBox({
               <div className="prp-rqs">
                 {s.reviewRequestedFrom.map((login) => (
                   <span key={login} className="prp-rq">
-                    <Avatar login={login} />@{login}{" "}
+                    <Avatar login={login} url={avatarOf(s.avatars, login)} />@{login}{" "}
                     <span className="prp-time">· review requested</span>
                   </span>
                 ))}

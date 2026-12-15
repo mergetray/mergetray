@@ -448,6 +448,12 @@ pub(crate) async fn focus_stream(
     .await
 }
 
+/// A GitHub avatar, fetched by the core, as a data URL.
+#[tauri::command]
+pub(crate) async fn avatar(core: State<'_, SharedCore>, url: String) -> Result<String, ApiError> {
+    blocking(&core, move |core| core.avatar(&url)).await
+}
+
 #[tauri::command]
 pub(crate) async fn session_image(
     core: State<'_, SharedCore>,

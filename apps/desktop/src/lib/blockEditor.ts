@@ -1405,6 +1405,7 @@ export function createBlockEditor(
     let focus: { id: string; offset: number };
     if (!first || !last) {
       const n = makeBlock("p");
+      keepHidden(n, ...blocks);
       blocks = [n];
       focus = { id: n.id, offset: 0 };
     } else if (si === ei) {
@@ -1413,6 +1414,7 @@ export function createBlockEditor(
         focus = { id: first.id, offset: so };
       } else {
         const n = makeBlock("p");
+        keepHidden(n, first);
         blocks.splice(si, 1, n);
         focus = { id: n.id, offset: 0 };
       }
@@ -1425,14 +1427,17 @@ export function createBlockEditor(
           sliceHtml(first, 0, so) +
             (isLiteral(first) && !isLiteral(last) ? escapeHtml(plainText(tail)) : tail),
         );
+        keepHidden(first, ...blocks.slice(si + 1, ei + 1));
         blocks.splice(si + 1, ei - si);
         focus = { id: first.id, offset: so };
       } else if (lastText) {
         last.html = tail;
+        prependHidden(last, ...blocks.slice(si, ei));
         blocks.splice(si, ei - si);
         focus = { id: last.id, offset: 0 };
       } else {
         const n = makeBlock("p");
+        keepHidden(n, ...blocks.slice(si, ei + 1));
         blocks.splice(si, ei - si + 1, n);
         focus = { id: n.id, offset: 0 };
       }
@@ -1654,6 +1659,7 @@ export function createBlockEditor(
       }
       if (type === "table") {
         const t = makeBlock("table");
+        keepHidden(t, b);
         blocks.splice(idx(b.id), 1, t);
         return "none";
       }
@@ -1672,9 +1678,26 @@ export function createBlockEditor(
   function removeBlocks(ids: Set<string>) {
     edit(() => {
       const first = Math.min(...[...ids].map(idx));
-      blocks = blocks.filter((b) => !ids.has(b.id));
+      const kept: Block[] = [];
+      let carry: Block[] = [];
+      for (const b of blocks) {
+        if (ids.has(b.id)) {
+          if (b.hidden !== "") carry.push(b);
+        } else {
+          if (carry.length) {
+            prependHidden(b, ...carry);
+            carry = [];
+          }
+          kept.push(b);
+        }
+      }
+      if (!kept.length) kept.push(makeBlock("p"));
+      if (carry.length) {
+        const last = kept[kept.length - 1];
+        if (last) keepHidden(last, ...carry);
+      }
+      blocks = kept;
       selected.clear();
-      if (!blocks.length) blocks.push(makeBlock("p"));
       const t = at(Math.max(0, first - 1));
       return t && TEXT_TYPES.has(t.type) ? { id: t.id, offset: "end" } : "none";
     });
@@ -1684,7 +1707,7 @@ export function createBlockEditor(
       const list = blocks.filter((b) => ids.has(b.id));
       const lastBlock = list[list.length - 1];
       if (!lastBlock) return "none";
-      const copies = list.map((b) => ({ ...structuredClone(b), id: newId() }));
+      const copies = list.map((b) => ({ ...structuredClone(b), id: newId(), hidden: "" }));
       blocks.splice(idx(lastBlock.id) + 1, 0, ...copies);
       selected = new Set(copies.map((c) => c.id));
       return "none";
@@ -2597,6 +2620,9 @@ export function createBlockEditor(
     if (!TEXT_TYPES.has(prev.type)) {
       if (isEmpty(b)) {
         edit(() => {
+          const next = at(i + 1);
+          if (next) prependHidden(next, b);
+          else keepHidden(prev, b);
           blocks.splice(i, 1);
           selected = new Set([prev.id]);
           return "none";
@@ -2611,9 +2637,24 @@ export function createBlockEditor(
       prev.html = isLiteral(prev)
         ? prev.html + escapeHtml(plainText(b.html))
         : clean(prev.html + b.html);
+      keepHidden(prev, b);
       blocks.splice(i, 1);
       return { id: prev.id, offset: off };
     });
+  }
+  function joinHidden(list: readonly Block[]): string {
+    return list
+      .map((b) => b.hidden)
+      .filter((h) => h !== "")
+      .join("\n\n");
+  }
+  /** Append hidden comments from merged/removed blocks onto `into`. */
+  function keepHidden(into: Block, ...merged: readonly Block[]) {
+    into.hidden = joinHidden([into, ...merged]);
+  }
+  /** Prepend hidden comments from earlier removed blocks onto `into`. */
+  function prependHidden(into: Block, ...before: readonly Block[]) {
+    into.hidden = joinHidden([...before, into]);
   }
   function deleteAtEnd(b: Block) {
     const i = idx(b.id);
@@ -2627,6 +2668,7 @@ export function createBlockEditor(
     const off = plainText(b.html).length;
     edit(() => {
       b.html = clean(b.html + (isLiteral(b) ? escapeHtml(plainText(next.html)) : next.html));
+      keepHidden(b, next);
       blocks.splice(i + 1, 1);
       return { id: b.id, offset: off };
     });
@@ -3334,7 +3376,9 @@ export function createBlockEditor(
       const lastNew = parsed[parsed.length - 1];
       if (!lastNew) return;
       edit(() => {
+        const removed = blocks.filter((x) => ids.has(x.id));
         blocks = blocks.filter((x) => !ids.has(x.id));
+        if (parsed[0]) prependHidden(parsed[0], ...removed);
         blocks.splice(start, 0, ...parsed);
         if (!TEXT_TYPES.has(lastNew.type) && !at(start + parsed.length))
           blocks.push(makeBlock("p"));
@@ -3389,6 +3433,7 @@ export function createBlockEditor(
       edit(() => {
         if (empty) blocks.splice(idx(b.id), 1);
         const nb = makeBlock("image", "", { src: text.trim() });
+        if (empty) keepHidden(nb, b);
         blocks.splice(target, 0, nb);
         if (!at(target + 1)) blocks.push(makeBlock("p"));
         selected = new Set([nb.id]);
@@ -3432,8 +3477,10 @@ export function createBlockEditor(
     const { before, after } = splitAtCaret(ce);
     b.html = before;
     const i = idx(b.id);
-    if (!before && b.type === "p") blocks.splice(i, 1, ...parsed);
-    else blocks.splice(i + 1, 0, ...parsed);
+    if (!before && b.type === "p") {
+      prependHidden(only, b);
+      blocks.splice(i, 1, ...parsed);
+    } else blocks.splice(i + 1, 0, ...parsed);
     if (after) {
       if (TEXT_TYPES.has(lastNew.type) && !isLiteral(lastNew))
         lastNew.html = clean(lastNew.html + after);
@@ -4029,8 +4076,10 @@ export function createBlockEditor(
         hideFmtForce();
         edit(() => {
           const added = srcs.map((src) => makeBlock("image", "", { src }));
-          if (isBlank(blocks)) blocks = added;
-          else {
+          if (isBlank(blocks)) {
+            if (added[0]) keepHidden(added[0], ...blocks);
+            blocks = added;
+          } else {
             const at = before === null ? -1 : idx(before);
             blocks.splice(at < 0 ? blocks.length : at, 0, ...added);
           }

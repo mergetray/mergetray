@@ -41,6 +41,7 @@ export const queryKeys = {
   promptFiles: (id: StreamId, provider: SessionProvider, search: string | null) =>
     ["prompt-files", id, provider, search] as const,
   sessionImage: (id: SessionId | null, href: string) => ["session-image", id, href] as const,
+  avatar: (url: string | null) => ["avatar", url] as const,
   appUpdateStatus: ["app-update-status"] as const,
   sessionSuggestion: (id: SessionId, turnId: string | undefined) =>
     ["session-suggestion", id, turnId] as const,
@@ -433,6 +434,16 @@ export const useSessionImage = (sessionId: SessionId | null, href: string, enabl
     staleTime: Infinity,
   });
 
+/** A GitHub avatar as a data URL, or null while there's none to show. */
+export const useAvatar = (url: string | null) =>
+  useQuery({
+    queryKey: queryKeys.avatar(url),
+    queryFn: () => (url === null ? Promise.resolve(null) : backend.avatar(url)),
+    enabled: url !== null,
+    retry: false,
+    staleTime: Infinity,
+  });
+
 export const useLaunchTelemetryStatus = () =>
   useQuery({
     queryKey: queryKeys.launchTelemetryStatus,
@@ -752,6 +763,7 @@ const STATE_REFRESH_SKIP = new Set<string>([
   queryKeys.appUpdateStatus[0],
   queryKeys.observationTools[0],
   queryKeys.sessionImage(null, "")[0],
+  queryKeys.avatar(null)[0],
   queryKeys.mergeMethods("")[0],
   queryKeys.reviewers("")[0],
   "workflow-validation",

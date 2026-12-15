@@ -8,6 +8,7 @@
 compile_error!("MergeTray currently supports macOS only.");
 
 pub mod actions;
+mod avatars;
 mod claude;
 pub mod code_reviews;
 mod codex;

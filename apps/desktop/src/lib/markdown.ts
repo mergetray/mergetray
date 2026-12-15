@@ -237,7 +237,7 @@ function parseBlocks(lines: readonly string[]): Block[] {
       blocks.push({
         kind: "details",
         open: details[1] !== undefined,
-        summary: parseInline(summary?.[1] ?? "Details"),
+        summary: parseInline(summary?.[1]?.trim() ?? "Details"),
         blocks: parseMarkdown(summary ? content.slice(summary[0].length) : content),
       });
       continue;

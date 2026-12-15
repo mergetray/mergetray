@@ -355,6 +355,12 @@ pub trait GitHub: Send + Sync + Debug {
             detail: format!("This GitHub adapter cannot read {path}."),
         })
     }
+    /// The image at a GitHub avatar address, as GitHub serves it.
+    fn avatar(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+        Err(SourceError::Parse {
+            detail: format!("This GitHub adapter cannot read {url}."),
+        })
+    }
 }
 
 /// How many open pull requests a repository listing returns at most.
@@ -1673,6 +1679,13 @@ impl GitHub for GhCli {
 
     fn rate_limit(&self) -> Result<Option<(u64, u64)>, SourceError> {
         self.rate_limit_at(Instant::now())
+    }
+
+    fn avatar(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+        self.invocation()?
+            .args(["api", url])
+            .run_bytes()
+            .map_err(|source| classify_failure(url, source))
     }
 
     fn api_get(&self, path: &str) -> Result<serde_json::Value, SourceError> {

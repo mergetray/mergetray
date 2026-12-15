@@ -94,4 +94,9 @@ updatedAt: string, mergedAt: string | null, closedAt: string | null, timeline: A
 /**
  * Deployments of the latest commits, newest commit first.
  */
-deployments: Array<Deployment>, };
+deployments: Array<Deployment>, 
+/**
+ * Each person's and app's avatar address, by login, as GitHub reports
+ * it. The interface shows them through `Core::avatar`.
+ */
+avatars: { [key in string]: string }, };
