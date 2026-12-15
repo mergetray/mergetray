@@ -922,11 +922,15 @@ impl Core {
     pub fn session_image(&self, session_id: SessionId, path: &str) -> Result<String, CoreError> {
         let conn = self.lock()?;
         if path.starts_with("tool-image:") {
-            return Ok(conn.query_row(
-                "SELECT image_data_url FROM session_items WHERE session_id = ?1 AND item_id = ?2",
-                params![session_id, path],
-                |row| row.get(0),
-            )?);
+            return conn
+                .query_row(
+                    "SELECT image_data_url FROM session_items WHERE session_id = ?1 AND item_id = ?2",
+                    params![session_id, path],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .ok_or_else(|| CoreError::not_found("tool image", &path));
         }
         let session = session_store::require_session(&conn, session_id)?;
         let environment = db::environment_for_stream(&conn, session.stream_id)?
@@ -2855,6 +2859,68 @@ mod tests {
                 .unwrap(),
             "data:image/png;base64,dXNlcg=="
         );
+    }
+
+    #[test]
+    fn session_image_returns_not_found_for_missing_or_null_tool_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let stream_id = StreamId::generate();
+        let env_id = crate::ids::EnvironmentId::generate();
+        let session_id = SessionId::generate();
+        let now = Timestamp::from_millis(1);
+        {
+            let conn = core.lock().unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, 'Test', '', 'user', 'active', ?2, ?2)",
+                    rusqlite::params![stream_id, now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                     VALUES (?1, ?2, 'standalone', ?3, '', '', '', 'active', ?4)",
+                    rusqlite::params![env_id, stream_id, worktree.to_str().unwrap(), now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id, title, brief, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'claude_code', 'thread-1', 'Session', '', 'idle', ?4, ?4)",
+                    rusqlite::params![session_id, stream_id, env_id, now],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, image_data_url, completed_at)
+                     VALUES (?1, 'tool-image:null:0', 'turn-1', 1, ?2, NULL, ?3)",
+                    rusqlite::params![
+                        session_id,
+                        serde_json::to_string(&crate::sessions::SessionItem::ToolImage {
+                            source: "tool-image:null:0".to_owned(),
+                            data_url: String::new(),
+                        })
+                        .unwrap(),
+                        now,
+                    ],
+                )
+                .unwrap();
+        }
+
+        for path in ["tool-image:missing:0", "tool-image:null:0"] {
+            let err = core.session_image(session_id, path).unwrap_err();
+            assert_eq!(
+                crate::error::ApiError::from(err).kind,
+                crate::error::ApiErrorKind::NotFound,
+                "expected NotFound for {path}"
+            );
+        }
     }
 
     #[test]

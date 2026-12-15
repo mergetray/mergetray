@@ -898,4 +898,81 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn tool_image_guardrails_reject_unsafe_or_invalid_payloads_and_error_results() {
+        let image_part = |mime: &str, data: &str| {
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": mime, "data": data }
+            })
+        };
+
+        for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+            assert_eq!(
+                tool_image("t1", 0, &image_part(mime, "c2hvdA==")),
+                Some(Observation::Item {
+                    item_id: "tool-image:t1:0".to_owned(),
+                    item: SessionItem::ToolImage {
+                        source: "tool-image:t1:0".to_owned(),
+                        data_url: format!("data:{mime};base64,c2hvdA=="),
+                    },
+                }),
+                "expected {mime} to be accepted"
+            );
+        }
+
+        // Unsupported MIME types (especially SVG) must be rejected.
+        for mime in ["image/svg+xml", "text/html", "application/octet-stream"] {
+            assert_eq!(
+                tool_image("t1", 0, &image_part(mime, "PHN2Zz48L3N2Zz4=")),
+                None,
+                "expected {mime} to be rejected"
+            );
+        }
+
+        // Empty and oversized (> 8 MiB) base64 payloads must be rejected.
+        assert_eq!(tool_image("t1", 0, &image_part("image/png", "")), None);
+        let oversized = "A".repeat(8 * 1024 * 1024 + 1);
+        assert_eq!(
+            tool_image("t1", 0, &image_part("image/png", &oversized)),
+            None
+        );
+
+        // Error tool results must not emit tool images even when the image block is valid.
+        let mut n = Normalizer::new("/w");
+        let _started = n.observe(&assistant(
+            "m1",
+            &json!({
+                "type": "tool_use",
+                "id": "t-err",
+                "name": "mcp__browser__screenshot",
+                "input": {}
+            }),
+        ));
+        let observations = n.observe(&json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t-err",
+                    "is_error": true,
+                    "content": [
+                        { "type": "text", "text": "capture failed" },
+                        image_part("image/png", "c2hvdA==")
+                    ]
+                }]
+            }
+        }));
+        assert!(
+            observations.iter().all(|obs| !matches!(
+                obs,
+                Observation::Item {
+                    item: SessionItem::ToolImage { .. },
+                    ..
+                }
+            )),
+            "errored tool result must not emit ToolImage: {observations:?}"
+        );
+    }
 }
