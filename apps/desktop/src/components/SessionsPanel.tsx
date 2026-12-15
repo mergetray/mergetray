@@ -25,8 +25,8 @@ import { RecreateWorktreeNotice } from "./RecreateWorktreeNotice";
 import { isActive, SessionView, useFillRemainingHeight } from "./SessionView";
 import { plainText } from "../lib/markdown";
 import mergeTrayIcon from "../../src-tauri/icons/icon.png";
-import { FirstSessionRepository } from "./FirstSessionRepository";
-import { canChangeRepository } from "../lib/repository";
+import { FirstSessionRepository, repositoryMoveOf } from "./FirstSessionRepository";
+import { canChangeRepository, waitingOnRepositoryMove } from "../lib/repository";
 import { SessionComposer } from "./SessionComposer";
 import { markArriving, settle, slideToFooter } from "../lib/sessionLaunch";
 import { Select } from "./Select";
@@ -589,9 +589,12 @@ function NewSession({
   onStarted: (id: SessionId) => void;
 }) {
   const dispatch = useDispatch();
+  // Its own mutation, so starting waits until a repository move has landed.
+  const move = useDispatch();
   const trust = useRepositoryAgentConfigPrompt();
   const tools = useDiagnostics().data?.tools;
   const { stream } = detail.summary;
+  const moving = waitingOnRepositoryMove(repositoryMoveOf(move), stream.repositoryId);
   const [draft, updateDraft] = useSessionDraft(`new:${stream.id}`);
   const { draft: prompt, files } = draft;
   const agent = draft.agent ?? rememberedAgent(tools);
@@ -614,7 +617,7 @@ function NewSession({
   const [launching, setLaunching] = useState(false);
   const [launchKeepRepository, setLaunchKeepRepository] = useState(false);
   const start = () => {
-    if (dispatch.isPending || (prompt.trim() === "" && files.length === 0)) return;
+    if (dispatch.isPending || moving || (prompt.trim() === "" && files.length === 0)) return;
     const composer = composerRef.current;
     const panel = windowRef.current;
     takeNew(stream.id);
@@ -661,10 +664,17 @@ function NewSession({
           }
         >
           <img className="session-start-mark" src={mergeTrayIcon} alt="" />
-          <h2 className="session-start-title">
-            {detail.sessions.length === 0 ? "Start a session" : "New session"}
-          </h2>
-          <FirstSessionRepository detail={detail} keepMounted={launching && launchKeepRepository} />
+          {canChangeRepository(detail) || (launching && launchKeepRepository) ? (
+            <FirstSessionRepository
+              detail={detail}
+              dispatch={move}
+              launching={launching && launchKeepRepository}
+            />
+          ) : (
+            <h2 className="session-start-title">
+              {detail.sessions.length === 0 ? "Start a session" : "New session"}
+            </h2>
+          )}
           <div className="session-start-composer" ref={composerRef}>
             {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
             <SessionComposer
@@ -688,7 +698,7 @@ function NewSession({
               placeholder="Describe what to work on…"
               label="Prompt"
               action="Start session"
-              disabled={dispatch.isPending}
+              disabled={dispatch.isPending || moving}
               submitting={dispatch.isPending}
               allowDefault
               autoFocus

@@ -8775,23 +8775,163 @@ button.overview-context:hover {
   text-align: left;
 }
 
-/* The repository, right above the first prompt, until work ties the stream to it. */
-.session-start-repository {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  align-self: flex-start;
-  gap: 6px;
+/* "What should we build in widgets?": the repository is part of the question,
+   so it's settled before the prompt. Its name opens a searchable list. */
+.session-start-question {
   max-width: 100%;
-  margin-bottom: 8px;
-  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.session-start-question-error {
+  width: 100%;
+  margin: -8px 0 16px;
   text-align: left;
 }
 
-.session-start-repository > svg {
-  flex-shrink: 0;
+.repository-chooser-button {
+  display: inline;
+  max-width: 100%;
+  margin: 0 -4px;
+  padding: 0 4px;
+  border-radius: 6px;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline dotted;
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 6px;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease-out,
+    text-decoration-color 0.12s ease-out;
+}
+
+.repository-chooser-button:hover:not(:disabled),
+.repository-chooser-button[data-open] {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  text-decoration-color: var(--accent);
+}
+
+.repository-chooser-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.repository-chooser-button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.repository-chooser-panel {
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font: 400 13px/18px var(--font-sans);
+  text-align: left;
+}
+
+.repository-chooser-search {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* The search is the panel's only field and holds the caret while it's open;
+   a focus ring around it would box in the panel's top. */
+@layer utilities {
+  .repository-chooser-search > span {
+    box-shadow: none !important;
+  }
+}
+
+.repository-chooser-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 264px;
+  padding: 6px 0;
+  overflow-y: auto;
+}
+
+.repository-chooser-option,
+.repository-chooser-action {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  color: var(--text);
+  text-align: left;
+  cursor: default;
+}
+
+.repository-chooser-option[data-active],
+.repository-chooser-action:hover,
+.repository-chooser-action:focus-visible {
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.repository-chooser-icon {
+  flex: none;
   width: 14px;
   height: 14px;
+  color: var(--text-muted);
+}
+
+.repository-chooser-name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repository-chooser-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repository-chooser-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.repository-chooser-empty {
+  padding: 7px 10px;
+  color: var(--text-muted);
+}
+
+.repository-chooser-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.repository-chooser-action {
+  color: var(--text-muted);
+}
+
+.repository-chooser-action:hover {
+  color: var(--text);
 }
 
 .session-start-mark {
@@ -8808,16 +8948,14 @@ button.overview-context:hover {
 }
 
 .session-start-mark,
-.session-start-title,
-.session-start-repository {
+.session-start-title {
   transition:
     opacity 0.22s ease-out,
     transform 0.22s ease-out;
 }
 
 .session-start-launching .session-start-mark,
-.session-start-launching .session-start-title,
-.session-start-launching .session-start-repository {
+.session-start-launching .session-start-title {
   opacity: 0;
   transform: translateY(-6px);
   pointer-events: none;

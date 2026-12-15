@@ -1252,6 +1252,72 @@ fn choosing_a_repository_before_work_starts_uses_that_repositorys_default() {
     );
 }
 
+#[test]
+fn a_move_tells_a_persons_choice_from_an_inherited_default_and_keeps_a_stop() {
+    let h = harness();
+    let first = h.register_clone("first").repository;
+    let second = h.register_clone("second").repository;
+    let probe = h.create("Probe", Some(first), None);
+    let choices = h.detail(probe).attached_workflow.choices;
+    let id_of = |name: &str| choices.iter().find(|c| c.name == name).unwrap().workflow_id;
+    let (manual, semi) = (id_of("Manual"), id_of("Semi-automatic"));
+    let set_default = |repository_id, workflow_id| {
+        let _set = h
+            .dispatch(Action::SetRepositoryWorkflow {
+                repository_id,
+                workflow_id,
+                kind: mergetray_core::workflows::RepositoryWorkflowKind::OwnStreams,
+            })
+            .unwrap();
+    };
+    let move_to = |stream, repository_id| {
+        let _moved = h
+            .dispatch(Action::MoveStream {
+                stream_id: stream,
+                repository_id,
+            })
+            .unwrap();
+    };
+    let active = |stream| {
+        h.core
+            .stream_runs(stream)
+            .unwrap()
+            .into_iter()
+            .find(|run| !matches!(run.state, State::Finished | State::Replaced))
+    };
+    let active_name = |stream| active(stream).map(|run| run.definition.name);
+
+    // A person's choice stays, even after it becomes the repository's default.
+    let chosen = h.create("Chosen", Some(first), None);
+    attach(&h, chosen, semi).unwrap();
+    set_default(first, semi);
+    move_to(chosen, Some(second));
+    assert_eq!(active_name(chosen).as_deref(), Some("Semi-automatic"));
+
+    // An inherited default still follows the move after its repository's
+    // default changes.
+    let inherited = h.create("Inherited", Some(first), None);
+    assert_eq!(active_name(inherited).as_deref(), Some("Semi-automatic"));
+    set_default(first, manual);
+    set_default(second, manual);
+    move_to(inherited, Some(second));
+    assert_eq!(active_name(inherited).as_deref(), Some("Manual"));
+
+    // A stopped run stays stopped through every move.
+    set_default(second, semi);
+    let stopped = h.create("Stopped", Some(first), None);
+    let run = active(stopped).unwrap();
+    let _stopped = h
+        .dispatch(Action::StopStreamRun { run_id: run.id })
+        .unwrap();
+    move_to(stopped, None);
+    assert!(active(stopped).is_some_and(|run| run.held));
+    move_to(stopped, Some(second));
+    let run = active(stopped).unwrap();
+    assert_eq!(run.definition.name, "Semi-automatic");
+    assert!(run.held);
+}
+
 fn pr_check_loop(h: &Harness, repo: RepositoryId) -> WorkflowId {
     // As in the app. It's how a pull request ends Planning without Build it.
     let stage = Stage::PullRequest;

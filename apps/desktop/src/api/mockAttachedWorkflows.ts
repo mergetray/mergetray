@@ -466,6 +466,7 @@ export function createAttachedWorkflowsMock(
       detail: null,
       held: false,
       personStarted: false,
+      origin: "default",
       agent: null,
       askedAboutClose: false,
       switchTo: null,
@@ -495,6 +496,13 @@ export function createAttachedWorkflowsMock(
       null;
     run.state = "replaced";
     create(run.streamId, definition, node);
+    // As in the core: a stop carries over to the new run.
+    const fresh = runs.get(run.streamId);
+    if (fresh !== undefined && run.held) {
+      fresh.held = true;
+      fresh.state = "needs_you";
+      fresh.detail = "Stopped. Nothing else starts until you continue.";
+    }
   }
 
   /** Moves a run to where its pull request is, as the core does. */
@@ -990,7 +998,7 @@ export function createAttachedWorkflowsMock(
       );
     },
     /** As in the core: before any work, the new repository's default replaces the old one's. */
-    moved(streamId: string, from: string | null, to: string | null) {
+    moved(streamId: string, to: string | null) {
       const run = runs.get(streamId);
       if (run === undefined || !isActiveRun(run)) {
         if (to !== null) this.created(streamId, to);
@@ -1001,10 +1009,10 @@ export function createAttachedWorkflowsMock(
         run.steps.length === 0 &&
         (run.planningSessionId ?? null) === null &&
         run.switchTo === null;
-      const fromDefault = from === null ? null : defaultFor(from);
-      const replaceable = run.workflowId === fromDefault || !matchesRepository(run.definition, to);
+      const replaceable = run.origin === "default" || !matchesRepository(run.definition, to);
       if (!untouched || !replaceable) return;
       if (to === null) {
+        if (run.held) return;
         run.state = "replaced";
         run.detail = "Moved out of its repository.";
         run.switchTo = null;
@@ -1053,6 +1061,7 @@ export function createAttachedWorkflowsMock(
       }
       const next = runs.get(streamId);
       if (next === undefined) throw new Error("This workflow can't be attached.");
+      if (next.workflowId === workflowId && next.switchTo === null) next.origin = "person";
       return structuredClone(next);
     },
     /** Build it, as the workflow's build step. False if it isn't planning. */

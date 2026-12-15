@@ -134,6 +134,9 @@ pub struct StreamRun {
     pub held: bool,
     /// A person started the current step.
     pub person_started: bool,
+    /// Whether a person picked this workflow for the stream.
+    #[serde(default)]
+    pub origin: RunOrigin,
     /// The agent the person chose for it.
     #[serde(default)]
     pub agent: Option<StepAgent>,
@@ -157,6 +160,19 @@ pub struct StreamRun {
     pub steps: Vec<StreamStep>,
     pub started_at: Timestamp,
     pub finished_at: Option<Timestamp>,
+}
+
+/// Where a run's workflow came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RunOrigin {
+    /// It came with the stream's repository (or a routine's handoff), and
+    /// follows the stream to another repository before work starts.
+    #[default]
+    Default,
+    /// A person picked it for the stream.
+    Person,
 }
 
 /// What a person chose at a step that's waiting for them.
@@ -344,6 +360,7 @@ impl StreamRun {
             detail: None,
             held: false,
             person_started: false,
+            origin: RunOrigin::Default,
             agent: None,
             planning_session_id: None,
             asked_about_close: false,
@@ -790,16 +807,16 @@ pub(super) fn attach_new(
 }
 
 /// After a stream moves to another repository (or out of any repository) before
-/// any work, puts the new repository's default (`to_default`) in place of the
-/// old one's (`from_default`), or of a workflow that's only for another
-/// repository. When moving to no repository (`to_default` is `None`), ends such
-/// a run instead of leaving it attached. A workflow a person chose that still
-/// fits, or one that has started work, stays.
+/// any work, puts the new repository's default (`to_default`) in place of a
+/// workflow that came with the old repository, or of one that's only for
+/// another repository. When moving to no repository (`to_default` is `None`),
+/// ends such a run instead, unless a person stopped it. A workflow a person
+/// chose that still fits, or one that has started work, stays. A stop carries
+/// over to the new run.
 pub(super) fn follow_repository_default(
     conn: &Connection,
     id: ActionId,
     stream: &Stream,
-    from_default: Option<WorkflowId>,
     to_default: Option<WorkflowId>,
     now: Timestamp,
 ) -> Result<(), CoreError> {
@@ -813,12 +830,15 @@ pub(super) fn follow_repository_default(
         && run.steps.is_empty()
         && run.planning_session_id.is_none()
         && run.switch_to.is_none();
-    let replaceable = from_default == Some(run.workflow_id)
+    let replaceable = run.origin == RunOrigin::Default
         || !run.definition.matches_repository(stream.repository_id);
     if !untouched || !replaceable || to_default == Some(run.workflow_id) {
         return Ok(());
     }
     let Some(to_default) = to_default else {
+        if run.held {
+            return Ok(());
+        }
         run.state = StreamRunState::Replaced;
         run.detail = Some("Moved out of its repository.".to_owned());
         run.switch_to = None;
@@ -1840,8 +1860,17 @@ impl Core {
             start_node: None,
         };
         self.commit(id, |tx| {
-            self.attach_workflow_tx(tx, id, stream_id, target, tracking, now)
-                .map(updated)
+            let mut run = self.attach_workflow_tx(tx, id, stream_id, target, tracking, now)?;
+            // A switch that waits for a running step comes after work started,
+            // when moving the stream no longer changes its workflow.
+            if run.workflow_id == workflow_id
+                && run.switch_to.is_none()
+                && run.origin != RunOrigin::Person
+            {
+                run.origin = RunOrigin::Person;
+                save(tx, &run, Some(id), now)?;
+            }
+            Ok(updated(run))
         })
     }
 

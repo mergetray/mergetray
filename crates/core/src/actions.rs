@@ -297,9 +297,10 @@ pub enum Action {
         replacing: String,
     },
     /// Move a stream to another repository, or to none. Refused once the stream
-    /// has a worktree or a pull request, which belong to its repository. A
-    /// workflow that hasn't started work and was the old repository's default
-    /// gives way to the new repository's default.
+    /// has a worktree or a pull request, which belong to its repository, and
+    /// while its working folder is being prepared. A workflow that hasn't
+    /// started work and came with the old repository gives way to the new
+    /// repository's default; one a person picked stays while it still fits.
     MoveStream {
         stream_id: StreamId,
         repository_id: Option<RepositoryId>,

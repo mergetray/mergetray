@@ -1126,22 +1126,20 @@ impl Core {
         attached::attach_new(conn, id, stream, workflow, self.now())
     }
 
-    /// A stream moved from `from` before any work: it takes its new
-    /// repository's default in place of the old one's, or clears an untouched
-    /// default / repository-scoped run when moved out of any repository.
+    /// A stream moved before any work: a workflow that came with its old
+    /// repository gives way to the new one's default, or ends when it moved
+    /// out of any repository.
     pub(crate) fn follow_repository_default(
         &self,
         conn: &Connection,
         id: ActionId,
         stream: &Stream,
-        from: Option<RepositoryId>,
     ) -> Result<(), CoreError> {
-        let from_default = from.map(|_| default_workflow(conn, from)).transpose()?;
         let to_default = stream
             .repository_id
             .map(|_| default_workflow(conn, stream.repository_id))
             .transpose()?;
-        attached::follow_repository_default(conn, id, stream, from_default, to_default, self.now())
+        attached::follow_repository_default(conn, id, stream, to_default, self.now())
     }
 
     /// Changes what new streams get. Existing streams keep their workflow.

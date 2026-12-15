@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { mockBackend } from "../api/mock";
+import { useDispatch } from "../api/queries";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { repositoryLabel } from "../lib/repository";
 import { FirstSessionRepository } from "./FirstSessionRepository";
@@ -29,7 +30,21 @@ const settle = async (ms = 300) => {
   });
 };
 
-function render(detail: StreamDetail, keepMounted?: boolean) {
+function Picker({ detail, launching }: { detail: StreamDetail; launching?: boolean }) {
+  const dispatch = useDispatch();
+  return (
+    <FirstSessionRepository
+      detail={detail}
+      dispatch={dispatch}
+      {...(launching === undefined ? {} : { launching })}
+    />
+  );
+}
+
+/** The repository's name, as the heading shows it. */
+const nameOf = (label: string) => label.split("/").at(-1) ?? label;
+
+function render(detail: StreamDetail, launching?: boolean) {
   const client = new QueryClient();
   const host = document.createElement("div");
   document.body.append(host);
@@ -37,10 +52,7 @@ function render(detail: StreamDetail, keepMounted?: boolean) {
   act(() => {
     root.render(
       <QueryClientProvider client={client}>
-        <FirstSessionRepository
-          detail={detail}
-          {...(keepMounted === undefined ? {} : { keepMounted })}
-        />
+        <Picker detail={detail} {...(launching === undefined ? {} : { launching })} />
       </QueryClientProvider>,
     );
   });
@@ -75,20 +87,34 @@ it("lets a person pick the repository before the first session, which brings its
   const view = render(await mockBackend.streamDetail(stream.id));
   try {
     await settle();
-    const button = view.host.querySelector<HTMLButtonElement>("button[aria-label='Repository']");
-    if (!button) throw new Error("Expected the repository picker");
-    expect(button.textContent).toContain(repositoryLabel(first.repository));
+    const heading = view.host.querySelector("h2");
+    expect(heading?.textContent).toBe(
+      `What should we build in ${nameOf(repositoryLabel(first.repository))}?`,
+    );
+    const button = view.host.querySelector<HTMLButtonElement>("h2 button");
+    if (!button) throw new Error("Expected the repository picker in the heading");
 
     act(() => {
-      button.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      button.click();
     });
     await settle(50);
-    const option = [...document.querySelectorAll<HTMLElement>("[role='option']")].find(
-      (item) => item.textContent === repositoryLabel(second.repository),
+    const search = document.querySelector<HTMLInputElement>(
+      "input[aria-label='Search repositories']",
     );
-    if (!option) throw new Error("Expected the other repository");
+    if (!search) throw new Error("Expected the search field");
+    const rows = () => [...document.querySelectorAll<HTMLElement>("[role='option']")];
+    expect(rows().length).toBe(2);
+    // Typing narrows the list; Enter picks the highlighted repository.
+    const term = nameOf(repositoryLabel(second.repository));
     act(() => {
-      option.click();
+      // The prototype's setter, past React's own, so React sees a change.
+      Reflect.set(HTMLInputElement.prototype, "value", term, search);
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await settle(50);
+    expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining(term)]);
+    act(() => {
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });
     await settle();
 
@@ -121,7 +147,7 @@ it("lets a person pick the repository before the first session, which brings its
   }
 });
 
-it("stays mounted while keepMounted is true so the launch slide does not jump", async () => {
+it("can be held still while the first session launches", async () => {
   const [summary] = await mockBackend.listStreams();
   if (!summary) throw new Error("Expected a preview stream");
   await mockBackend.dispatch({
@@ -134,10 +160,11 @@ it("stays mounted while keepMounted is true so the launch slide does not jump", 
     model: null,
     effort: null,
   });
-  const view = render(await mockBackend.streamDetail(summary.stream.id), true);
+  const stream = await newStream(summary.stream.repositoryId ?? "");
+  const view = render(await mockBackend.streamDetail(stream.id), true);
   try {
     await settle();
-    const button = view.host.querySelector<HTMLButtonElement>("button[aria-label='Repository']");
+    const button = view.host.querySelector<HTMLButtonElement>("h2 button");
     expect(button).not.toBeNull();
     expect(button?.disabled).toBe(true);
   } finally {
@@ -161,7 +188,32 @@ it("isn't offered once the stream has sessions", async () => {
   const view = render(await mockBackend.streamDetail(summary.stream.id));
   try {
     await settle();
-    expect(view.host.querySelector("button[aria-label='Repository']")).toBeNull();
+    expect(view.host.querySelector("h2")).toBeNull();
+  } finally {
+    view.close();
+  }
+});
+
+it("offers working without a repository", async () => {
+  const [first] = await mockBackend.listRepositories();
+  if (!first) throw new Error("Expected a repository");
+  const stream = await newStream(first.repository.id);
+  const view = render(await mockBackend.streamDetail(stream.id));
+  try {
+    await settle();
+    act(() => {
+      view.host.querySelector<HTMLButtonElement>("h2 button")?.click();
+    });
+    await settle(50);
+    const none = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (item) => item.textContent === "Don’t use a repository",
+    );
+    if (!none) throw new Error("Expected the way out of a repository");
+    act(() => {
+      none.click();
+    });
+    await settle();
+    expect((await mockBackend.streamDetail(stream.id)).summary.stream.repositoryId).toBeNull();
   } finally {
     view.close();
   }

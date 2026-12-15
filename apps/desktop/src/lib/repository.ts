@@ -44,3 +44,25 @@ export function needsAgentConfigPrompt(
 export function canChangeRepository(detail: StreamDetail): boolean {
   return detail.environment === null && detail.pullRequest === null && detail.sessions.length === 0;
 }
+
+/** Where a repository move from the first-session picker stands. */
+export interface RepositoryMove {
+  pending: boolean;
+  failed: boolean;
+  /** The repository last asked for; `undefined` when none was. */
+  requested: RepositoryId | null | undefined;
+}
+
+/**
+ * Whether the first session must wait for a repository move: while it runs,
+ * after it fails (until the person picks again), and until the stream's detail
+ * shows the new repository. Starting sooner could prepare the old one.
+ */
+export function waitingOnRepositoryMove(
+  move: RepositoryMove,
+  current: RepositoryId | null,
+): boolean {
+  return (
+    move.pending || move.failed || (move.requested !== undefined && move.requested !== current)
+  );
+}

@@ -37,6 +37,7 @@ function run(body: NodeBody, change: Partial<StreamRun> = {}): StreamRun {
     detail: null,
     held: false,
     personStarted: false,
+    origin: "default",
     agent: null,
     askedAboutClose: false,
     switchTo: null,

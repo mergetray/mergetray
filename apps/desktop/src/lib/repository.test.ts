@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { RepositoryView } from "../bindings/RepositoryView";
-import { needsAgentConfigPrompt } from "./repository";
+import { needsAgentConfigPrompt, waitingOnRepositoryMove } from "./repository";
 
 function repositoryView(
   agentConfigTrusted: boolean | null,
@@ -45,4 +45,18 @@ test("keeps Claude Code, Pi, and Antigravity trust prompting rules unchanged", (
   expect(needsAgentConfigPrompt(repositoryView(true, false), "antigravity")).toBe(false);
   expect(needsAgentConfigPrompt(null, "codex")).toBe(false);
   expect(needsAgentConfigPrompt(undefined, "codex")).toBe(false);
+});
+
+test("holds the first session until a repository move has landed", () => {
+  const idle = { pending: false, failed: false, requested: undefined };
+  expect(waitingOnRepositoryMove(idle, "a")).toBe(false);
+  // While the move runs.
+  expect(waitingOnRepositoryMove({ ...idle, pending: true, requested: "b" }, "a")).toBe(true);
+  // It succeeded, but the stream detail still shows the old repository.
+  expect(waitingOnRepositoryMove({ ...idle, requested: "b" }, "a")).toBe(true);
+  // Fresh detail arrived.
+  expect(waitingOnRepositoryMove({ ...idle, requested: "b" }, "b")).toBe(false);
+  expect(waitingOnRepositoryMove({ ...idle, requested: null }, null)).toBe(false);
+  // It failed: the person picks again before starting.
+  expect(waitingOnRepositoryMove({ ...idle, failed: true, requested: "b" }, "a")).toBe(true);
 });
