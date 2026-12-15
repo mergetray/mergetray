@@ -166,7 +166,6 @@ const day = (iso) =>
   new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 
 let dialog = null;
-let release = null;
 
 function build() {
   const style = document.createElement("style");
@@ -231,6 +230,7 @@ function show(content) {
       <li>Double-click the archive to extract <strong>MergeTray.app</strong>.</li>
       <li>Drag it into your <strong>Applications</strong> folder.</li>
       <li>Open MergeTray. It walks you through setup and updates itself after that.</li>
+      <li>If macOS blocks the app, don't override it. Report the exact message.</li>
     </ol>`;
   details.querySelector("code").textContent = file;
   if (size) details.querySelector('[data-slot="size"]').textContent = ` · ${megabytes(size)}`;
@@ -249,43 +249,45 @@ function reset() {
   go.removeAttribute("download");
 }
 
+// Archive sizes by URL, once asked for (null if the host didn't say).
+const sizes = new Map();
+
 let loading = null;
 
+// Every opening looks up the current release, so a reopened dialog never
+// offers a build that a newer deploy has retired. One lookup at a time.
 function load() {
-  if (release) return Promise.resolve(release);
-  // One lookup at a time; a failed one can be retried by opening again.
   loading ??= (async () => {
-    const response = await fetch(manifestUrl);
+    const response = await fetch(manifestUrl, { cache: "no-cache" });
     if (!response.ok) throw new Error(`Release lookup failed: HTTP ${response.status}.`);
     const manifest = await response.json();
     const platform = manifest.platforms?.["darwin-aarch64"];
     if (!platform?.url) throw new Error("The release has no Apple Silicon build.");
-    release = {
+    return {
       version: manifest.version,
       date: manifest.pub_date ? day(manifest.pub_date) : null,
       url: platform.url,
-      size: null,
+      size: sizes.get(platform.url) ?? null,
     };
-    return release;
   })().finally(() => {
     loading = null;
   });
   return loading;
 }
 
-let sizeLookup = null;
-
 // The size is a nicety: the file may be on another host that won't say, or
 // be slow to. It fills in once known and never holds up the dialog.
-function lookUpSize() {
-  if (sizeLookup || !release) return;
-  const target = release;
-  sizeLookup = fetch(target.url, { method: "HEAD", signal: AbortSignal.timeout(5000) })
+function lookUpSize(target) {
+  if (sizes.has(target.url)) return;
+  sizes.set(target.url, null);
+  fetch(target.url, { method: "HEAD", signal: AbortSignal.timeout(5000) })
     .then((head) => {
       const length = Number(head.headers.get("content-length"));
       if (!head.ok || !(length > 0)) return;
-      target.size = length;
-      const slot = dialog?.querySelector('[data-slot="size"]');
+      sizes.set(target.url, length);
+      // Only if the dialog still shows this build.
+      if (dialog?.querySelector('[data-slot="go"]').getAttribute("href") !== target.url) return;
+      const slot = dialog.querySelector('[data-slot="size"]');
       if (slot) slot.textContent = ` · ${megabytes(length)}`;
     })
     .catch(() => {
@@ -295,12 +297,12 @@ function lookUpSize() {
 
 async function open() {
   if (!dialog) build();
-  if (release) show(release);
-  else reset();
+  reset();
   dialog.showModal();
   try {
-    show(await load());
-    lookUpSize();
+    const release = await load();
+    show(release);
+    lookUpSize(release);
   } catch (error) {
     show({ error: error instanceof Error ? error.message : String(error) });
   }

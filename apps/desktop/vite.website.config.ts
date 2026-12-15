@@ -35,6 +35,9 @@ export default mergeConfig(
     plugins: [docsInDevelopment()],
     root: site(""),
     server: {
+      // The docs link here, and this redirects to them, by IPv4 address
+      // (SiteLinks.astro); "localhost" may bind ::1 instead.
+      host: "127.0.0.1",
       port: 8080,
       strictPort: true,
       proxy: {

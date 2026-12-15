@@ -9,6 +9,8 @@ export default defineConfig({
   site: "https://mergetray.com",
   base: "/docs",
   trailingSlash: "always",
+  // The website's dev server links and redirects here by this IPv4 address.
+  server: { host: "127.0.0.1" },
   integrations: [
     starlight({
       title: "MergeTray Docs",

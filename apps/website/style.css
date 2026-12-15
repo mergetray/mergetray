@@ -176,11 +176,31 @@ header nav {
 .site-nav a:focus-visible {
   outline-offset: 4px;
 }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  font-family: Manrope, sans-serif;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+}
+.brand img {
+  flex-shrink: 0;
+  border-radius: 9px;
+}
 @media (max-width: 520px) {
   :root {
     --header-h: 60px;
   }
+  .site-header-inner {
+    gap: 12px;
+  }
+  .site-nav {
+    gap: 14px;
+  }
   .brand {
+    gap: 9px;
     font-size: 17px;
   }
   .brand img {
@@ -197,17 +217,11 @@ header nav {
     white-space: nowrap;
   }
 }
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 11px;
-  font-family: Manrope, sans-serif;
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.5px;
-}
-.brand img {
-  border-radius: 9px;
+/* The narrowest phones: the icon alone, named by the link's label. */
+@media (max-width: 374px) {
+  .brand-name {
+    display: none;
+  }
 }
 h1 {
   font-family: Manrope, sans-serif;

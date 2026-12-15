@@ -18,7 +18,7 @@ run both:
 
 ```sh
 pnpm dev:website   # http://127.0.0.1:8080, with hot reload
-pnpm dev:docs      # http://localhost:4321/docs/, with hot reload
+pnpm dev:docs      # http://127.0.0.1:4321/docs/, with hot reload
 ```
 
 The website server redirects `/docs` to the docs server and proxies
