@@ -916,11 +916,18 @@ impl Core {
         })
     }
 
-    /// Read a screenshot from the session's working folder for inline display.
+    /// Read a tool result or a screenshot from the session's working folder.
     /// Symlinks are never followed. Images outside the working folder are read
     /// only for ordinary sessions when explicitly linked in a user message.
     pub fn session_image(&self, session_id: SessionId, path: &str) -> Result<String, CoreError> {
         let conn = self.lock()?;
+        if path.starts_with("tool-image:") {
+            return Ok(conn.query_row(
+                "SELECT image_data_url FROM session_items WHERE session_id = ?1 AND item_id = ?2",
+                params![session_id, path],
+                |row| row.get(0),
+            )?);
+        }
         let session = session_store::require_session(&conn, session_id)?;
         let environment = db::environment_for_stream(&conn, session.stream_id)?
             .ok_or_else(|| CoreError::invalid("Session has no working folder"))?;

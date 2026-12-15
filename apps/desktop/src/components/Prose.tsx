@@ -166,7 +166,7 @@ function renderInline(part: Inline, key: number, inTable = false): ReactNode {
   }
 }
 
-function MarkdownImage({
+export function MarkdownImage({
   image,
   compact = false,
 }: {

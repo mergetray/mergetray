@@ -356,15 +356,21 @@ pub(crate) fn upsert_item(
     record: &SessionItemRecord,
 ) -> Result<(), CoreError> {
     let _rows = conn.execute(
-        "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
-         VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_items WHERE session_id = ?1), ?4, ?5)
-         ON CONFLICT (session_id, item_id) DO UPDATE SET item_json = excluded.item_json, completed_at = excluded.completed_at",
+        "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at, image_data_url)
+         VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_items WHERE session_id = ?1), ?4, ?5, ?6)
+         ON CONFLICT (session_id, item_id) DO UPDATE SET item_json = excluded.item_json,
+             completed_at = excluded.completed_at, image_data_url = excluded.image_data_url",
         params![
             session_id,
             record.item_id,
             record.turn_id,
             serde_json::to_string(&record.item)?,
-            record.completed_at
+            record.completed_at,
+            if let SessionItem::ToolImage { data_url, .. } = &record.item {
+                Some(data_url)
+            } else {
+                None
+            }
         ],
     )?;
     Ok(())

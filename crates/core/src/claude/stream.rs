@@ -427,6 +427,14 @@ impl Normalizer {
                     item,
                 });
             }
+            if !failed && let Some(parts) = block.get("content").and_then(Value::as_array) {
+                observations.extend(
+                    parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, part)| tool_image(id, index, part)),
+                );
+            }
         }
         observations
     }
@@ -592,9 +600,34 @@ fn declined(item: SessionItem) -> SessionItem {
         | SessionItem::AgentMessage { .. }
         | SessionItem::Reasoning { .. }
         | SessionItem::TurnDiff { .. }
+        | SessionItem::ToolImage { .. }
         | SessionItem::Plan { .. }
         | SessionItem::WebSearch { .. }) => other,
     }
+}
+
+fn tool_image(id: &str, index: usize, part: &Value) -> Option<Observation> {
+    if text(part, "/type")? != "image" || text(part, "/source/type")? != "base64" {
+        return None;
+    }
+    let mime = text(part, "/source/media_type")?;
+    let data = text(part, "/source/data")?;
+    if !matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) || data.is_empty()
+        || data.len() > 8 * 1024 * 1024
+    {
+        return None;
+    }
+    let source = format!("tool-image:{id}:{index}");
+    Some(Observation::Item {
+        item_id: source.clone(),
+        item: SessionItem::ToolImage {
+            source,
+            data_url: format!("data:{mime};base64,{data}"),
+        },
+    })
 }
 
 /// A tool result's text: a string, or text blocks.
