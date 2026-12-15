@@ -44,6 +44,20 @@ exec /usr/sbin/sysctl "$@"
     "utf8",
   );
   await chmod(sysctlPath, 0o755);
+  // Report macOS unless a test sets FAKE_UNAME, so these tests also run on Linux.
+  const unamePath = join(dir, "uname");
+  await writeFile(
+    unamePath,
+    `#!/bin/sh
+if [ "$1" = "-s" ]; then
+  echo "\${FAKE_UNAME:-Darwin}"
+  exit 0
+fi
+exec /usr/bin/uname "$@"
+`,
+    "utf8",
+  );
+  await chmod(unamePath, 0o755);
   const lockFile = join(dir, "check.lock");
   const path = `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`;
   try {
@@ -440,5 +454,181 @@ test("ignores stale dead PIDs in unlocked slot files and clears slot file on exi
     // Slot 1 file should be cleared after check.sh exits cleanly.
     const slot1After = await readFile(slotPath(ctx.lockFile, 1), "utf8");
     assert.equal(slot1After, "");
+  });
+});
+
+// Fake cargo, pnpm, node, and git that log each call and succeed.
+async function withFakeTools(ctx) {
+  const log = join(ctx.dir, "calls.log");
+  for (const tool of ["cargo", "pnpm", "node", "git"]) {
+    const toolPath = join(ctx.dir, tool);
+    await writeFile(
+      toolPath,
+      `#!/bin/sh\necho "${tool} $*" >> "${log}"\nexit 0\n`,
+      "utf8",
+    );
+    await chmod(toolPath, 0o755);
+  }
+  return async () => {
+    try {
+      return (await readFile(log, "utf8")).trim().split("\n");
+    } catch {
+      return [];
+    }
+  };
+}
+
+async function runCheck(ctx, args, { os = "Darwin" } = {}) {
+  try {
+    const { stdout, stderr } = await execFileAsync(checkScript, args, {
+      cwd: repoRoot,
+      timeout: 20_000,
+      env: cleanEnv({
+        PATH: ctx.path,
+        CHECK_LOCK_FILE: ctx.lockFile,
+        FAKE_UNAME: os,
+      }),
+    });
+    return { code: 0, stdout, stderr };
+  } catch (error) {
+    if (typeof error.code !== "number") throw error;
+    return { code: error.code, stdout: error.stdout, stderr: error.stderr };
+  }
+}
+
+test("--lane desktop runs only the desktop checks and works off macOS", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withFakeTools(ctx);
+    const result = await runCheck(ctx, ["--lane", "desktop"], { os: "Linux" });
+    assert.equal(result.code, 0, result.stderr);
+    const log = await calls();
+    assert.deepEqual(
+      log.map((line) => line.split(" ").slice(0, 3).join(" ")),
+      [
+        "pnpm exec tsc",
+        "pnpm exec vite",
+        "pnpm exec eslint",
+        "pnpm exec prettier",
+        "pnpm exec vitest",
+      ],
+    );
+    assert.match(result.stdout, /All checks passed/);
+  });
+});
+
+test("--lane website runs the website build and script tests", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withFakeTools(ctx);
+    const result = await runCheck(ctx, ["--lane=website"], { os: "Linux" });
+    assert.equal(result.code, 0, result.stderr);
+    const log = await calls();
+    assert.equal(log.length, 2, log.join("\n"));
+    assert.match(log[0], /^node scripts\/build-website\.mjs$/);
+    assert.match(log[1], /^node --test .*scripts\/check\.test\.mjs/);
+  });
+});
+
+test("--lane licenses runs only the license check", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withFakeTools(ctx);
+    const result = await runCheck(ctx, ["--lane", "licenses"], { os: "Linux" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(await calls(), [
+      "node scripts/generate-third-party-licenses.mjs --check",
+    ]);
+  });
+});
+
+test("--lane rust runs the Rust checks and the bindings check on macOS", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withFakeTools(ctx);
+    const result = await runCheck(ctx, ["--lane", "rust"]);
+    assert.equal(result.code, 0, result.stderr);
+    const log = await calls();
+    assert.deepEqual(
+      log.map((line) => line.split(" ").slice(0, 2).join(" ")),
+      ["cargo fmt", "cargo clippy", "cargo test", "git diff", "git ls-files"],
+    );
+    assert.match(result.stdout, /bindings are committed and current/);
+  });
+});
+
+test("the Rust lane and the full run require macOS; other lanes do not", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    await withFakeTools(ctx);
+    for (const args of [[], ["--lane", "rust"], ["--lane", "desktop", "--lane", "rust"]]) {
+      const result = await runCheck(ctx, args, { os: "Linux" });
+      assert.equal(result.code, 1, args.join(" "));
+      assert.match(result.stderr, /macOS only/);
+    }
+  });
+});
+
+test("rejects unknown lanes", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    for (const args of [["--lane", "nope"], ["--lane"], ["--nope"]]) {
+      const result = await runCheck(ctx, args);
+      assert.equal(result.code, 2, args.join(" "));
+      assert.match(result.stderr, /Usage/);
+    }
+  });
+});
+
+test("a failing lane step fails the run and is named in the summary", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    await withFakeTools(ctx);
+    await writeFile(join(ctx.dir, "pnpm"), "#!/bin/sh\nexit 1\n", "utf8");
+    const result = await runCheck(ctx, ["--lane", "desktop", "--lane", "licenses"], {
+      os: "Linux",
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /Failed:.*\n  typecheck\n/);
+    // Later lanes still run, so one CI job reports every failing lane.
+    assert.match(result.stdout, /third-party licenses are current/);
+  });
+});
+
+test("stopping a --lane run stops its running step and frees the lock", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    await withFakeTools(ctx);
+    const pidFile = join(ctx.dir, "pnpm.pid");
+    await writeFile(
+      join(ctx.dir, "pnpm"),
+      // Rename into place, so the test never reads a half-written file.
+      `#!/bin/sh\necho $$ > "${pidFile}.tmp"\nmv "${pidFile}.tmp" "${pidFile}"\nexec sleep 30\n`,
+      "utf8",
+    );
+    const run = spawn(checkScript, ["--lane", "desktop"], {
+      cwd: repoRoot,
+      env: cleanEnv({
+        PATH: ctx.path,
+        CHECK_LOCK_FILE: ctx.lockFile,
+        FAKE_UNAME: "Linux",
+      }),
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    const exited = new Promise((resolve) => run.once("exit", resolve));
+    try {
+      const stepPid = Number((await waitForFile(pidFile)).trim());
+      assert.ok(Number.isInteger(stepPid) && stepPid > 0, `bad step PID: ${stepPid}`);
+      const stoppedAt = Date.now();
+      run.kill("SIGTERM");
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+      assert.ok(Date.now() - stoppedAt < 5000, "check.sh took too long to stop");
+
+      // The step is gone with it.
+      await new Promise((r) => setTimeout(r, 200));
+      assert.throws(() => process.kill(stepPid, 0), { code: "ESRCH" });
+
+      // The next run gets slot 1 without waiting.
+      const { plan, stderr } = await runPlan(ctx);
+      assert.equal(plan.LOCK_SLOT, "1");
+      assert.doesNotMatch(stderr, /Waiting/);
+    } finally {
+      if (run.exitCode === null && run.signalCode === null) {
+        run.kill("SIGKILL");
+        await exited;
+      }
+    }
   });
 });
