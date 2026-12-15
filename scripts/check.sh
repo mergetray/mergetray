@@ -423,8 +423,10 @@ bindings_current() {
 
 # Each lane runs in its own process group (job control), so stopping the
 # script stops everything a lane started.
+# start_lane LANE [LOG]: runs LANE in the background, with output to LOG, or
+# to this script's output if there's no LOG.
 start_lane() {
-  local lane=$1
+  local lane=$1 log=${2:-}
   set -m
   {
     case "${_MERGETRAY_LOCK_FD:-}" in
@@ -437,7 +439,11 @@ start_lane() {
         ;;
     esac
     status=0
-    "${lane}_lane" < /dev/null > "$work/$lane.log" 2>&1 || status=$?
+    if [ -n "$log" ]; then
+      "${lane}_lane" < /dev/null > "$log" 2>&1 || status=$?
+    else
+      "${lane}_lane" < /dev/null || status=$?
+    fi
     echo "$status" > "$work/$lane.status.tmp"
     mv "$work/$lane.status.tmp" "$work/$lane.status"
   } &
@@ -461,14 +467,19 @@ finish() {
   exit 0
 }
 
-# Selected lanes run in order in this shell, with output as it happens. A
-# failing lane doesn't stop the next, so one run reports every failure.
+# Selected lanes run one at a time, with output as it happens. A failing lane
+# doesn't stop the next, so one run reports every failure. Each still runs in
+# the background through start_lane, so a signal stops it at once and its
+# commands don't hold the lock. (`wait` returns early when a trapped signal
+# arrives; the EXIT trap then stops the lane's process group.)
 if [ -n "$selected_lanes" ]; then
   failed_lanes=""
   for lane in $selected_lanes; do
     printf '\n\033[1;34m━━ %s checks ━━\033[0m\n' "$lane"
-    status=0
-    "${lane}_lane" < /dev/null || status=$?
+    start_lane "$lane"
+    wait $lane_pids || true
+    lane_pids=""
+    status=$(cat "$work/$lane.status")
     if [ "$status" -eq 0 ] && [ "$lane" = rust ]; then
       copy_bindings
       check "bindings are committed and current" bindings_current || status=$?
@@ -487,8 +498,8 @@ else
   printf '\033[1mRunning the Rust and JavaScript checks in parallel (Rust: %s jobs, JS: %s workers)…\033[0m\n' \
     "$CARGO_BUILD_JOBS" "$js_jobs"
 fi
-start_lane rust
-start_lane js
+start_lane rust "$work/rust.log"
+start_lane js "$work/js.log"
 
 title() {
   case $1 in

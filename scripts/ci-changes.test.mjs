@@ -180,3 +180,10 @@ test("the command runs every lane with --all", async () => {
   const { stdout } = await execFileAsync("node", [script, "--all"]);
   assert.equal(stdout, "rust=true\ndesktop=true\nwebsite=true\nlicenses=true\n");
 });
+
+test("the command keeps whitespace in file names, so an odd name isn't mistaken for a known one", async () => {
+  const child = execFileAsync("node", [script]);
+  child.child.stdin.end("README.md \n");
+  const { stdout } = await child;
+  assert.equal(stdout, "rust=true\ndesktop=true\nwebsite=true\nlicenses=true\n");
+});

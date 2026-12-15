@@ -587,3 +587,46 @@ test("a failing lane step fails the run and is named in the summary", async () =
     assert.match(result.stdout, /third-party licenses are current/);
   });
 });
+
+test("stopping a --lane run stops its running step and frees the lock", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    await withFakeTools(ctx);
+    const pidFile = join(ctx.dir, "pnpm.pid");
+    await writeFile(
+      join(ctx.dir, "pnpm"),
+      `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`,
+      "utf8",
+    );
+    const run = spawn(checkScript, ["--lane", "desktop"], {
+      cwd: repoRoot,
+      env: cleanEnv({
+        PATH: ctx.path,
+        CHECK_LOCK_FILE: ctx.lockFile,
+        FAKE_UNAME: "Linux",
+      }),
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    const exited = new Promise((resolve) => run.once("exit", resolve));
+    try {
+      const stepPid = Number((await waitForFile(pidFile)).trim());
+      const stoppedAt = Date.now();
+      run.kill("SIGTERM");
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+      assert.ok(Date.now() - stoppedAt < 5000, "check.sh took too long to stop");
+
+      // The step is gone with it.
+      await new Promise((r) => setTimeout(r, 200));
+      assert.throws(() => process.kill(stepPid, 0), { code: "ESRCH" });
+
+      // The next run gets slot 1 without waiting.
+      const { plan, stderr } = await runPlan(ctx);
+      assert.equal(plan.LOCK_SLOT, "1");
+      assert.doesNotMatch(stderr, /Waiting/);
+    } finally {
+      if (run.exitCode === null && run.signalCode === null) {
+        run.kill("SIGKILL");
+        await exited;
+      }
+    }
+  });
+});

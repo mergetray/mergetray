@@ -68,10 +68,12 @@ function main(args) {
   if (args.length === 1 && args[0] === "--all") {
     lanes = Object.fromEntries(LANES.map((lane) => [lane, true]));
   } else if (args.length === 0) {
+    // Keep spaces: they're part of a file name, and an unrecognized name must
+    // run every lane. Git quotes names with unusual characters, which likewise
+    // match no rule.
     const files = readFileSync(0, "utf8")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
+      .split("\n")
+      .filter((line) => line !== "");
     lanes = classifyChanges(files);
   } else {
     process.stderr.write("Usage: node scripts/ci-changes.mjs [--all] < files\n");
