@@ -163,10 +163,7 @@ function inlineHtml(text: string): string {
       /<h[1-6]\b[^<>]*>\s*(<details\b(?:(?!<h[1-6]\b[^<>]*>\s*<details\b)[\s\S])*?<\/details>)\s*<\/h[1-6]>/gi,
       "$1",
     )
-    .replace(
-      /<h([1-6])\b[^<>]*>/gi,
-      (_match, level: string) => `\n\n${"#".repeat(Number(level))} `,
-    )
+    .replace(/<h([1-6])\b[^<>]*>/gi, (_match, level: string) => `\n\n${"#".repeat(Number(level))} `)
     .replace(/<\/h[1-6]>/gi, "\n\n")
     .replace(/<\/(?:dt|dd)>/gi, "\n\n")
     .replace(/<\/?(?:dl|dt|dd)\b[^<>]*>/gi, "")
