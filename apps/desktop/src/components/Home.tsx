@@ -705,7 +705,9 @@ function OverviewTable({
               const snooze = status.snooze.effective;
               const parent =
                 stream.parentId === null ? undefined : streamsById.get(stream.parentId);
+              const place = `${parent ? `${parent.stream.title} › ` : ""}${repositoryOf(repositories, stream.repositoryId)}`;
               const next = nextMoveOf(summary);
+              const wakes = mode === "snoozed" ? wakesText(status.snooze, stream.id) : "";
               const working = status.execution
                 .filter((s) => s.state === "working" || s.state === "starting")
                 .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
@@ -740,7 +742,7 @@ function OverviewTable({
                           onSelectStream(stream.id);
                         }}
                       >
-                        <span className="truncate">{stream.title}</span>
+                        <span className="overview-line">{stream.title}</span>
                       </button>
                       {stream.note !== null && <NoteIcon />}
                       {status.lifecycle.state === "done" && <Badge>Archived</Badge>}
@@ -748,18 +750,14 @@ function OverviewTable({
                         <Badge>Snoozed</Badge>
                       )}
                     </div>
-                    <div className="overview-context overview-line">
-                      {parent && `${parent.stream.title} › `}
-                      {repositoryOf(repositories, stream.repositoryId)}
+                    <div className="overview-context overview-line" title={place}>
+                      {place}
                     </div>
                   </td>
                   <td>
                     {mode === "snoozed" ? (
-                      <div
-                        className="overview-line overview-next-content"
-                        title={next ?? undefined}
-                      >
-                        {wakesText(status.snooze, stream.id)}
+                      <div className="overview-line overview-next-content" title={wakes}>
+                        {wakes}
                       </div>
                     ) : mode === "done" ? (
                       <Button
@@ -782,7 +780,10 @@ function OverviewTable({
                         <span className="overview-line overview-next-content">{next}</span>
                       </Button>
                     ) : working !== "" ? (
-                      <div className="overview-context overview-line overview-next-content">
+                      <div
+                        className="overview-context overview-line overview-next-content"
+                        title={working}
+                      >
                         {working}
                       </div>
                     ) : null}
@@ -890,14 +891,26 @@ function OverviewTable({
 /** Shared delivery cell for Overview modes. */
 function OverviewDelivery({ summary }: { summary: StreamSummary }) {
   const { pullRequest: pr, delivery, descendants } = summary.status;
-  if (pr === null)
-    return delivery !== null ? (
-      <Badge>{DELIVERY_LABEL[delivery]}</Badge>
-    ) : descendants.work.total > 0 ? (
-      <span>
-        {descendants.work.done}/{descendants.work.total} sub-streams done
-      </span>
-    ) : null;
+  const state =
+    delivery === null ? null : (
+      <Badge
+        tone={pr === null ? "neutral" : deliveryTone(delivery)}
+        title={DELIVERY_LABEL[delivery]}
+        className="overview-delivery-state"
+      >
+        <span className="truncate">{DELIVERY_LABEL[delivery]}</span>
+      </Badge>
+    );
+  if (pr === null) {
+    if (state !== null) return <div className="overview-delivery">{state}</div>;
+    if (descendants.work.total === 0) return null;
+    const progress = `${String(descendants.work.done)}/${String(descendants.work.total)} sub-streams done`;
+    return (
+      <div className="overview-line" title={progress}>
+        {progress}
+      </div>
+    );
+  }
   const facts = [
     pr.checks.failed > 0
       ? `${String(pr.checks.failed)} ${pr.checks.failed === 1 ? "check" : "checks"} failing`
@@ -945,7 +958,7 @@ function OverviewDelivery({ summary }: { summary: StreamSummary }) {
       <Button variant="link" title={title} onClick={() => void backend.openUrl(pr.url)}>
         #{pr.number}
       </Button>
-      {delivery !== null && <Badge tone={deliveryTone(delivery)}>{DELIVERY_LABEL[delivery]}</Badge>}
+      {state}
       <span className="diff-stat">
         {(pr.additions > 0 || pr.deletions === 0) && (
           <span className="diff-add">+{pr.additions}</span>

@@ -18,14 +18,17 @@ export function Badge({
   tone = "neutral",
   children,
   title,
+  className = "",
 }: {
   tone?: BadgeTone;
   children: ReactNode;
   title?: string;
+  /** Extra classes, for a parent layout that needs the badge to shrink. */
+  className?: string;
 }) {
   return (
     <span
-      className={`inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium whitespace-nowrap ${tones[tone]}`}
+      className={`inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium whitespace-nowrap ${tones[tone]} ${className}`}
       title={title}
     >
       {children}

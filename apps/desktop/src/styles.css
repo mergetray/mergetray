@@ -6897,8 +6897,6 @@ button.action-summary:hover .action-chevron {
 }
 .overview-title + .overview-context {
   margin-top: 3px;
-}
-.overview-title + .overview-context {
   padding-left: calc(var(--overview-marker) + var(--overview-gap));
 }
 .overview-marker {
@@ -6927,8 +6925,28 @@ button.action-summary:hover .action-chevron {
 .overview-title button:hover {
   text-decoration: underline;
 }
-.overview-delivery .diff-stat {
+/* At narrow widths the diff stat gives way first, then the state badge; the PR
+   link keeps its width. Both cut off with "…", and the cell clips the rest.
+   The clip box is padded out by 3px (and pulled back with a negative margin,
+   so layout is unchanged) so the PR link's focus ring (2px at a 1px offset)
+   isn't clipped. overflow-clip-margin would do this, but WebKit lacks it. */
+.overview-delivery {
+  overflow: hidden;
+  padding: 3px;
+  margin: -3px;
+}
+.overview-delivery > button {
   flex: none;
+}
+.overview-delivery-state {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.overview-delivery .diff-stat {
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11px;
 }
 .overview-context {

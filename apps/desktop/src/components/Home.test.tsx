@@ -177,6 +177,10 @@ it("keeps every Overview cell to at most two single-line rows", async () => {
 
     // 1. Stream: title, then where it lives. Unread shows as a marker, not a second link.
     expect(row.querySelector("td:first-child .overview-context")?.textContent).toBe("widgets");
+    // Each truncated line shows in full on hover.
+    expect(row.querySelector("td:first-child .overview-context")?.getAttribute("title")).toBe(
+      "widgets",
+    );
     expect(row.querySelector("td:first-child .overview-marker > *")).not.toBeNull();
     // The warning dot takes the marker in Needs you, so unread is also spoken as text.
     expect(row.querySelector("td:first-child .sr-only")?.textContent).toBe("Unread");
@@ -194,6 +198,10 @@ it("keeps every Overview cell to at most two single-line rows", async () => {
     expect(prLink?.textContent).toBe("#97");
     expect(delivery?.querySelector(".overview-delivery > :first-child")).toBe(prLink);
     expect(delivery?.querySelector(".overview-delivery .diff-stat")?.textContent).toContain("+120");
+    // The state badge can truncate in a narrow column, so its label is also on hover.
+    expect(delivery?.querySelector('.overview-delivery [title="In review"]')?.textContent).toBe(
+      "In review",
+    );
     expect(delivery?.querySelectorAll(":scope > *")).toHaveLength(1);
     expect(delivery?.textContent).not.toContain("1 check failing");
     expect(prLink?.getAttribute("title")).toContain("1 check failing");
@@ -333,6 +341,13 @@ it("wakes a snoozed stream, or the ancestor it inherits its snooze from, from th
   const view = mountHome([solo, child], repositories, "snoozed");
   await settle();
   try {
+    // The Wakes cell shows its own text in full on hover, including where an inherited snooze comes from.
+    const wakesCells = [...view.host.querySelectorAll(".overview-table tbody td:nth-child(2) div")];
+    expect(wakesCells.map((cell) => cell.getAttribute("title"))).toEqual(
+      wakesCells.map((cell) => cell.textContent),
+    );
+    expect(wakesCells.some((cell) => cell.textContent.endsWith(", with Parent stream"))).toBe(true);
+
     openRowMenu(view.host, "Solo stream");
     act(() => {
       menuItem("Wake now").click();
@@ -400,6 +415,38 @@ it("leaves the Next move cell empty when there is no move and nothing is working
     if (!cell) throw new Error("Expected a Next move cell");
     // An empty block would be measured at the column's own width and pin it there.
     expect(cell.querySelector(".overview-next-content")).toBeNull();
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("shows the full working line on hover when there is no next move", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const repoId = repositories[0]?.repository.id;
+  if (!repoId) throw new Error("Expected a preview repository");
+
+  const busy = stream("busy", { repository: repoId });
+  busy.stream.title = "Busy stream";
+  busy.readiness.fromStream = { id: "child", title: "Child" };
+  busy.status.execution = [
+    {
+      sessionId: "s-1",
+      provider: "claude_code",
+      state: "working",
+      purpose: null,
+      pullRequest: null,
+    },
+    { sessionId: "s-2", provider: "codex", state: "starting", purpose: null, pullRequest: null },
+  ];
+
+  const view = mountHome([busy], repositories);
+  await settle();
+  try {
+    const line = view.host.querySelector(
+      ".overview-table tbody tr td:nth-child(2) .overview-next-content",
+    );
+    expect(line?.textContent).toContain("is working");
+    expect(line?.getAttribute("title")).toBe(line?.textContent);
   } finally {
     view.cleanup();
   }
