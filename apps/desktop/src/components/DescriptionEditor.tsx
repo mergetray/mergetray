@@ -84,8 +84,9 @@ export function DescriptionEditor({
     loaded.current = latest.current;
     editor.current = instance;
     return () => {
-      // Report a waiting edit before the editor goes, so switching tabs never loses it.
-      instance.flush();
+      // Report a waiting edit before the editor goes, so switching tabs never loses it,
+      // unless a new description from outside replaced what the editor held.
+      if (latest.current === loaded.current) instance.flush();
       instance.destroy();
       editor.current = null;
     };

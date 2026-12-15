@@ -114,7 +114,12 @@ function closingFences(source: readonly Line[]): boolean[] {
  * blank line between list items makes the list loose.
  */
 export function editsLosslessly(markdown: string): boolean {
-  const written = toMarkdown(fromMarkdown(markdown));
+  const blocks = fromMarkdown(markdown);
+  // A collapsible section's contents get an editor of their own, which writes them back too.
+  if (!blocks.every((block) => block.type !== "toggle" || editsLosslessly(block.body))) {
+    return false;
+  }
+  const written = toMarkdown(blocks);
   const before = lines(markdown);
   const after = lines(written);
   if (

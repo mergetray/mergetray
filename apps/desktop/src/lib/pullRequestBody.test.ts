@@ -87,4 +87,16 @@ describe("editsLosslessly", () => {
   it("accepts a rule that stands apart from the paragraph above it", () => {
     expect(editsLosslessly("Some context\n\n---\n\n## Next")).toBe(true);
   });
+
+  it("checks what's inside a collapsible section, which the editor writes back on its own", () => {
+    expect(
+      editsLosslessly("<details open>\n<summary>More</summary>\n\n- One\n\n- Two\n\n</details>"),
+    ).toBe(false);
+    expect(
+      editsLosslessly("<details>\n<summary>More</summary>\n\n- One\n\n- Two\n\n</details>"),
+    ).toBe(false);
+    expect(
+      editsLosslessly("<details open>\n<summary>More</summary>\n\n- One\n- Two\n\n</details>"),
+    ).toBe(true);
+  });
 });

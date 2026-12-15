@@ -186,6 +186,40 @@ it("in a dialog, leaves ⌘↩ to the dialog instead of splitting the paragraph"
   }
 });
 
+it("in a dialog, leaves ⌘↩ to the dialog inside a collapsible section too", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const markdown = "<details open>\n<summary>More</summary>\n\n- [ ] Task\n\n</details>";
+  const editor = createBlockEditor(host, markdown, {
+    label: "Description",
+    onChange: () => undefined,
+    inDialog: true,
+  });
+  const reached = vi.fn((event: KeyboardEvent) => event.defaultPrevented);
+  document.addEventListener("keydown", reached);
+
+  try {
+    const ce = host.querySelector<HTMLElement>(".tg-body .ce");
+    const text = ce?.firstChild;
+    if (!ce || !text) throw new Error("Expected a task inside the section");
+    const range = document.createRange();
+    range.setStart(text, 1);
+    range.collapse(true);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+
+    keydown(ce, { key: "Enter", metaKey: true });
+    expect(reached).toHaveBeenCalledTimes(1);
+    expect(reached).toHaveReturnedWith(false);
+    editor.flush();
+    // The task isn't checked.
+    expect(editor.markdown()).toBe(markdown);
+  } finally {
+    document.removeEventListener("keydown", reached);
+    editor.destroy();
+    host.remove();
+  }
+});
+
 it("in a dialog, lets Escape from a table cell reach the dialog", () => {
   const host = document.body.appendChild(document.createElement("div"));
   const editor = createBlockEditor(host, "| A | B |\n| --- | --- |\n| 1 | 2 |", {

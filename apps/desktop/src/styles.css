@@ -10491,10 +10491,12 @@ button.overview-context:hover {
   min-height: 0;
 }
 
+/* The start padding leaves room for the editor's two 24px block controls, which sit 48px
+   before the text; the formatted views share it so the text doesn't move between them. */
 .description-frame {
   flex: 1;
   min-height: 200px;
-  padding: 10px 16px;
+  padding: 10px 16px 10px 48px;
   overflow-y: auto;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);

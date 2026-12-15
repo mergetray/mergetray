@@ -1089,6 +1089,7 @@ export function createBlockEditor(
       label: `${plainText(b.html) || "Collapsible section"} contents`,
       scrollArea: options.scrollArea ?? null,
       ...(options.images ? { images: options.images } : {}),
+      ...(options.inDialog === true ? { inDialog: true } : {}),
       onChange: (md) => {
         // Undo swaps in copies of the blocks, so find the current one.
         const current = byId(id);
@@ -3965,6 +3966,9 @@ export function createBlockEditor(
   render();
 
   const load = (next: string) => {
+    // A loaded doc replaces any edit still waiting to be reported; it isn't an edit itself.
+    window.clearTimeout(changeTimer);
+    changeTimer = undefined;
     generation += 1;
     writing = false;
     root.contentEditable = "true";

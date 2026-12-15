@@ -11,6 +11,8 @@ import { Modal } from "./Modal";
 // A table: its cells take edits without a caret, which the test DOM can't place in a paragraph.
 const TABLE = "| A | B |\n| --- | --- |\n| 1 | 2 |";
 const EDITED = "| A | B |\n| --- | --- |\n| 10 | 2 |";
+// A loose list: the Preview can't edit it without making it tight, so it's read-only there.
+const LOOSE = "- One\n\n- Two";
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -30,26 +32,56 @@ async function settle() {
   }
 }
 
+async function waitPastDebounce() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+}
+
+/** A description, and a button that replaces it from outside, as "Use the agent’s draft" does. */
 function Description({
   initial,
   handle,
+  replacement,
+  onChange,
 }: {
   initial: string;
   handle: RefObject<DescriptionEditorHandle | null>;
+  replacement: string;
+  onChange: (value: string) => void;
 }) {
   const [value, setValue] = useState(initial);
   return (
-    <DescriptionEditor
-      ref={handle}
-      label="Pull request description"
-      placeholder="Description (optional)"
-      value={value}
-      onChange={setValue}
-    />
+    <>
+      <button
+        type="button"
+        className="replace"
+        onClick={() => {
+          setValue(replacement);
+        }}
+      >
+        Replace
+      </button>
+      <DescriptionEditor
+        ref={handle}
+        label="Pull request description"
+        placeholder="Description (optional)"
+        value={value}
+        onChange={(next) => {
+          onChange(next);
+          setValue(next);
+        }}
+      />
+    </>
   );
 }
 
-async function mount({ onCreate = vi.fn(), onClose = vi.fn() } = {}) {
+async function mount({
+  onCreate = vi.fn(),
+  onClose = vi.fn(),
+  onChange = vi.fn(),
+  replacement = "Replaced",
+} = {}) {
   const handle = createRef<DescriptionEditorHandle>();
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
@@ -67,13 +99,19 @@ async function mount({ onCreate = vi.fn(), onClose = vi.fn() } = {}) {
           </Button>
         }
       >
-        <Description initial={TABLE} handle={handle} />
+        <Description
+          initial={TABLE}
+          handle={handle}
+          replacement={replacement}
+          onChange={onChange}
+        />
       </Modal>,
     );
   });
   await settle();
   return {
     handle,
+    onChange,
     onCreate,
     onClose,
     cleanup: () => {
@@ -96,6 +134,12 @@ function editCell() {
   cell.textContent = "10";
   act(() => {
     cell.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function replace() {
+  act(() => {
+    document.querySelector<HTMLElement>(".replace")?.click();
   });
 }
 
@@ -161,5 +205,27 @@ it("closes the dialog on Escape from a table cell in Preview", async () => {
   });
   await settle();
   expect(onClose).toHaveBeenCalledTimes(1);
+  cleanup();
+});
+
+it("drops an edit the Preview hasn't reported when the description is replaced", async () => {
+  const { handle, onChange, cleanup } = await mount();
+  editCell();
+  replace();
+  await waitPastDebounce();
+  expect(onChange).not.toHaveBeenCalled();
+  expect(handle.current?.current()).toBe("Replaced");
+  cleanup();
+});
+
+it("drops an edit the Preview hasn't reported when the replacement makes it read-only", async () => {
+  const { handle, onChange, cleanup } = await mount({ replacement: LOOSE });
+  editCell();
+  replace();
+  await settle();
+  await waitPastDebounce();
+  expect(document.querySelector(".description-frame .ed")).toBeNull();
+  expect(onChange).not.toHaveBeenCalled();
+  expect(handle.current?.current()).toBe(LOOSE);
   cleanup();
 });
