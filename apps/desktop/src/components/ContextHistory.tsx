@@ -9,16 +9,16 @@ import type { StreamDetail } from "../bindings/StreamDetail";
 import { lineDiff } from "../lib/contextMerge";
 import { absoluteDate, relativeTime } from "../lib/format";
 import { Button } from "./Button";
-import { agentTag, sessionTitle } from "./ContextReview";
+import { agentTag, sessionTitle } from "../lib/contextAuthor";
 import { ErrorNotice } from "./ErrorNotice";
 
-/** Where an agent's edit stands with you, as a suffix. */
+/** Where an agent's edit stands with you, as a suffix. Seeing an edit accepts it, so that's no note. */
 function reviewNote(review: ProposalStatus | null): string {
   switch (review) {
     case "pending":
-      return ", not reviewed";
+      return ", not seen yet";
     case "accepted":
-      return ", kept by you";
+      return "";
     case "rejected":
       return ", undone by you";
     case null:

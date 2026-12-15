@@ -343,6 +343,12 @@ export interface BlockEditor {
   update: (markdown: string, typeIn: boolean) => Promise<void>;
   /** Highlight these sections (by heading; null for the whole doc) as agents' edits. */
   mark: (sections: readonly (string | null)[]) => void;
+  /**
+   * The elements showing a section's blocks (by heading; null for the whole doc), as drawn now:
+   * none while the section is inside a closed collapsible section, and null if the doc has no
+   * such section.
+   */
+  sectionElements: (section: string | null) => HTMLElement[] | null;
   /** Whether the caret or a block selection is in the doc. */
   hasFocus: () => boolean;
   focusStart: () => void;
@@ -687,6 +693,10 @@ export function createBlockEditor(
     const found = sectionBlocks(blocks, marked);
     markedIds = new Set(blocks.flatMap((b, i) => (found.has(i) ? [b.id] : [])));
   };
+  // The marked sections collapsible sections' editors highlight: the whole doc, and those not
+  // found at the top level, as `sectionElements` looks for them.
+  const nestedMarks = () =>
+    marked.filter((section) => section === null || sectionBlocks(blocks, [section]).size === 0);
   // Collapsible sections' contents: an editor each, mounted after every render.
   const nested = new Map<string, BlockEditor>();
   // The table cell last focused, so the table's toolbar knows where to act.
@@ -1092,6 +1102,8 @@ export function createBlockEditor(
       },
     });
     nested.set(id, inner);
+    // A toggle opened after an agent's edit landed highlights the edit inside it too.
+    inner.mark(nestedMarks());
   }
   function unmountNested() {
     nested.forEach((inner, id) => {
@@ -3982,6 +3994,30 @@ export function createBlockEditor(
       blocks.forEach((b) => {
         blkEl(b.id)?.classList.toggle("ai-mark", markedIds.has(b.id));
       });
+      const inside = nestedMarks();
+      nested.forEach((inner) => {
+        inner.mark(inside);
+      });
+    },
+    sectionElements(section: string | null): HTMLElement[] | null {
+      const found = sectionBlocks(blocks, [section]);
+      if (found.size > 0)
+        return blocks.flatMap((b, i) => {
+          const el = found.has(i) ? blkEl(b.id) : null;
+          return el ? [el] : [];
+        });
+      // A collapsible section's contents are drawn by its own editor, and only while it's open.
+      for (const b of blocks) {
+        if (b.type !== "toggle") continue;
+        const inner = nested.get(b.id);
+        const els = inner
+          ? inner.sectionElements(section)
+          : sectionBlocks(parse(b.body), [section]).size > 0
+            ? []
+            : null;
+        if (els !== null) return els;
+      }
+      return null;
     },
     replace: async (next: string, animate: boolean) => {
       closePops();

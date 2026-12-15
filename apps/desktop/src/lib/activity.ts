@@ -181,8 +181,9 @@ export function eventLabel(payload: EventPayload): string {
     }
     case "agent_context_edited":
       return `AI proposed an edit to ${payload.section}${payload.reason === "" ? "" : `: ${payload.reason}`}`;
+    // Seeing an AI edit in the doc marks it accepted; only undoing one is a choice.
     case "context_edits_decided":
-      return `${payload.accepted ? "Accepted" : "Rejected"} ${
+      return `${payload.accepted ? "Saw" : "Undid"} ${
         payload.count === 1 ? "an AI edit" : `${String(payload.count)} AI edits`
       } to ${payload.sections.join(", ")}`;
     case "context_commented":
