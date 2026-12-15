@@ -327,21 +327,43 @@ fn a_blocking_finding_an_agent_wont_fix_needs_a_person() {
 }
 
 #[test]
-fn addressing_findings_includes_open_nits_while_nits_alone_stay_clean() {
+fn open_nits_start_a_fix_round_and_are_addressed_with_other_findings() {
     let h = harness();
     let fixture = h.register_clone("loop-nits");
 
-    // Nits alone do not block a clean review or trigger a fix round.
+    // Open nits aren't a clean review: they start a fix round of their own.
     let nits_only = Loop::start(&h, fixture.repository, 3);
     let reviewer = nits_only.agent("review");
-    let _nit = nits_only.find(reviewer, 1, Severity::Nit);
+    let tidied = nits_only.find(reviewer, 1, Severity::Nit);
+    let declined = nits_only.find(reviewer, 2, Severity::Nit);
     nits_only.finish_review(reviewer);
-    until(&h, nits_only.stream, "open-pr with only nits", |run| {
-        run.cursor.as_deref() == Some("open-pr")
-    });
-    assert_eq!(visits(&run(&h, nits_only.stream), "fix"), 0);
 
-    // Once a fix round runs for non-nit findings, open nits are included too.
+    let fixer = nits_only.agent("fix");
+    let Some(mergetray_core::prompts::AgentTask::AddressComments { comment_ids, .. }) =
+        h.session(fixer).summary.session.task
+    else {
+        panic!("expected an AddressComments task");
+    };
+    assert_eq!(comment_ids, vec![tidied, declined]);
+    nits_only.change("fixed\ntwo\nthree\n");
+    nits_only.update(fixer, tidied, CommentProgress::Resolved);
+    nits_only.update(fixer, declined, CommentProgress::WontFix);
+    nits_only.finish(fixer);
+
+    // An agent may decline a nit; only a declined blocking finding needs a person.
+    let second = nits_only.agent("review");
+    nits_only.update(second, tidied, CommentProgress::Resolved);
+    nits_only.update(second, declined, CommentProgress::WontFix);
+    nits_only.finish_review(second);
+    until(
+        &h,
+        nits_only.stream,
+        "open-pr after addressing nits",
+        |run| run.cursor.as_deref() == Some("open-pr"),
+    );
+    assert_eq!(visits(&run(&h, nits_only.stream), "fix"), 1);
+
+    // A fix round for other findings includes open nits too.
     let mixed = Loop::start(&h, fixture.repository, 3);
     let reviewer = mixed.agent("review");
     let blocking = mixed.find(reviewer, 1, Severity::Blocking);

@@ -2697,8 +2697,7 @@ impl Core {
                 crate::code_reviews::review_context(&*self.lock()?, run.stream_id, &mut prompt)?;
         } else if purpose == Some(AgentTaskKind::AddressComments) {
             let selected = if run.comment_ids.is_empty() {
-                // Review cleanliness ignores nits so they don't start a fix round on their own,
-                // but once a fix round runs, include every open comment so none are left behind.
+                // No selection: address every open comment, nits included, so none are left behind.
                 serde_json::Value::Array(Vec::new())
             } else {
                 serde_json::to_value(&run.comment_ids)?
