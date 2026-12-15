@@ -844,12 +844,15 @@ export function MergeBox({
           <Row state={reviewState} title={reviewTitle} sub={reviewSub}>
             {s.reviewRequestedFrom.length > 0 && (
               <div className="prp-rqs">
-                {s.reviewRequestedFrom.map((login) => (
-                  <span key={login} className="prp-rq">
-                    <Avatar login={login} url={avatarOf(s.avatars, login)} />@{login}{" "}
-                    <span className="prp-time">· review requested</span>
-                  </span>
-                ))}
+                {s.reviewRequestedFrom.map((login, index) => {
+                  const team = s.teamRequestIndices.includes(index);
+                  return (
+                    <span key={team ? `team:${login}` : login} className="prp-rq">
+                      <Avatar login={login} url={team ? undefined : avatarOf(s.avatars, login)} />@
+                      {login} <span className="prp-time">· review requested</span>
+                    </span>
+                  );
+                })}
               </div>
             )}
             {children}

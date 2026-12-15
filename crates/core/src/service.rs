@@ -142,7 +142,7 @@ pub struct Core {
     /// The signed-in GitHub user, once known.
     pub(crate) viewer: Mutex<Option<crate::pulls::Viewer>>,
     /// GitHub avatars fetched this run.
-    pub(crate) avatars: Mutex<crate::avatars::Avatars>,
+    pub(crate) avatars: crate::avatars::Avatars,
     /// Pull request polling bookkeeping for this run.
     pub(crate) sync_schedule: Mutex<crate::pulls::SyncSchedule>,
     /// Cached per-stream local git probe results for fast `stream_detail` refreshes.
@@ -305,7 +305,7 @@ impl Core {
             previews: crate::previews::Previews::default(),
             starting: Mutex::new(HashSet::new()),
             viewer: Mutex::new(None),
-            avatars: Mutex::new(crate::avatars::Avatars::default()),
+            avatars: crate::avatars::Avatars::default(),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
             local_git: Mutex::new(HashMap::new()),
             runner_signal,

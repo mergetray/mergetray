@@ -6,6 +6,12 @@ import { githubMarkdown } from "./githubMarkdown";
 import { parseMarkdown, type Block, type Inline } from "./markdown";
 
 describe("githubMarkdown", () => {
+  it("keeps spaces between emphasis and inline code or links", () => {
+    expect(githubMarkdown('<code>a</code><b> b </b><a href="x">c</a><i> d </i>`e`')).toBe(
+      "`a` **b** [c](x) *d* `e`",
+    );
+  });
+
   it("leaves code alone", () => {
     const code = '```html\n<a href="x">y</a>\n[ref]: #keep\n```\nUse `<br>` here.';
     expect(githubMarkdown(code)).toBe(code);

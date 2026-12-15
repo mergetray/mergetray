@@ -63,6 +63,7 @@ pub(crate) fn probe(value: &Value, viewer: Option<&Viewer>) -> Result<PullReques
         changed_files: required_count(value, "changedFiles")?,
         review_requested_from: requests.from,
         review_requested_from_bots: requests.from_bots,
+        team_request_indices: requests.team_indices,
         review_requested_from_viewer: requests.from_viewer,
         checks: summarize_checks(value.get("headCommit"))?,
         review_threads_total_count,
@@ -166,6 +167,7 @@ pub(crate) fn classify_probe(
         || probe.deployments != current.deployments
         || probe.review_decision != current.review_decision
         || probe.review_requested_from != current.review_requested_from
+        || probe.team_request_indices != current.team_request_indices
         || probe.review_requested_from_bots != current.review_requested_from_bots
         || probe.review_requested_from_viewer != current.review_requested_from_viewer
         || target_viewer_mentioned != current.viewer_mentioned
@@ -191,6 +193,9 @@ pub(crate) fn classify_probe(
     patched
         .review_requested_from_bots
         .clone_from(&probe.review_requested_from_bots);
+    patched
+        .team_request_indices
+        .clone_from(&probe.team_request_indices);
     patched.review_requested_from_viewer = probe.review_requested_from_viewer;
     patched.viewer_mentioned = target_viewer_mentioned;
     for (stored, probed) in patched.review_threads.iter_mut().zip(&probe.review_threads) {
@@ -947,6 +952,7 @@ fn parse_reviews(latest: &[Value], login: Option<&str>) -> Result<Reviews, Strin
 struct Requests {
     from: Vec<String>,
     from_bots: Vec<String>,
+    team_indices: Vec<usize>,
     from_viewer: bool,
 }
 
@@ -955,6 +961,7 @@ fn parse_requests(request_values: &[Value], viewer: Option<&Viewer>) -> Result<R
     let mut requests = Requests {
         from: Vec::new(),
         from_bots: Vec::new(),
+        team_indices: Vec::new(),
         from_viewer: false,
     };
     for node in request_values {
@@ -977,6 +984,9 @@ fn parse_requests(request_values: &[Value], viewer: Option<&Viewer>) -> Result<R
         }
         // Team requests name the team within the repository's organization.
         requests.from_viewer |= !team && same_login(&name, login);
+        if team {
+            requests.team_indices.push(requests.from.len());
+        }
         requests.from.push(name);
     }
     Ok(requests)
@@ -1069,6 +1079,7 @@ pub(crate) fn snapshot(
         changes_requested_at: reviews.changes_requested_at,
         review_requested_from: requests.from,
         review_requested_from_bots: requests.from_bots,
+        team_request_indices: requests.team_indices,
         bot_reviewers: reviews.bot_reviewers,
         unresolved_threads,
         review_threads,
@@ -1315,6 +1326,7 @@ mod tests {
         value["author"]["avatarUrl"] = json!("https://avatars.githubusercontent.com/u/1?s=64");
         value["reviewRequests"]["nodes"][0]["requestedReviewer"]["avatarUrl"] =
             json!("https://avatars.githubusercontent.com/u/3?s=64");
+        value["reviewRequests"]["nodes"][1]["requestedReviewer"]["slug"] = json!("cy");
         // Not an address MergeTray would load: left out.
         value["latestReviews"]["nodes"][0]["author"]["avatarUrl"] = json!("javascript:alert(1)");
         value["timelineItems"]["nodes"] = json!([{
@@ -1330,6 +1342,8 @@ mod tests {
             "url": "https://github.com/acme/widgets/pull/12#issuecomment-1"
         }]);
         let snapshot = snapshot(&value, &repo(), None).unwrap();
+        assert_eq!(snapshot.review_requested_from, ["cy", "cy"]);
+        assert_eq!(snapshot.team_request_indices, [1]);
         assert_eq!(
             snapshot.avatars,
             BTreeMap::from([
@@ -1645,6 +1659,7 @@ mod tests {
         ci_and_thread.merge_queue_enabled = true;
         ci_and_thread.review_decision = Some(ReviewDecision::Approved);
         ci_and_thread.review_requested_from = vec!["bot-reviewer".to_owned()];
+        ci_and_thread.team_request_indices.clear();
         ci_and_thread.review_requested_from_bots = vec!["bot-reviewer".to_owned()];
         ci_and_thread.review_requested_from_viewer = false;
         ci_and_thread.review_threads[0].resolved = true;
@@ -1662,6 +1677,7 @@ mod tests {
         assert!(patched.in_merge_queue);
         assert!(patched.merge_queue_enabled);
         assert_eq!(patched.review_decision, Some(ReviewDecision::Approved));
+        assert!(patched.team_request_indices.is_empty());
         assert_eq!(patched.review_requested_from, ["bot-reviewer"]);
         assert_eq!(patched.review_requested_from_bots, ["bot-reviewer"]);
         assert!(!patched.review_requested_from_viewer);

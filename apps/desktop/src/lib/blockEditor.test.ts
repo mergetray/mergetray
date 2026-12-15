@@ -279,28 +279,33 @@ it("keeps hidden comments when deleting all selected blocks", () => {
   }
 });
 
-it("keeps hidden comments when pasting multiple blocks into an empty paragraph", () => {
-  const host = document.body.appendChild(document.createElement("div"));
-  const editor = createBlockEditor(host, "<!-- marker -->", {
-    label: "Description",
-    onChange: () => undefined,
-  });
+it.each(["First\n\nSecond", "<!-- pasted -->\n\nFirst", "<!-- pasted -->"])(
+  "keeps hidden comments when pasting %s and appending text",
+  async (paste) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const editor = createBlockEditor(host, "<!-- marker -->", {
+      label: "Description",
+      onChange: () => undefined,
+    });
 
-  try {
-    const ce = host.querySelector<HTMLElement>(".ce");
-    if (!ce) throw new Error("No paragraph");
-    const root = host.querySelector<HTMLElement>(".ed");
-    root?.focus();
-    document.getSelection()?.setPosition(ce, 0);
-    const clipboardData = new DataTransfer();
-    clipboardData.setData("text/plain", "First\n\nSecond");
-    ce.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData }));
-    expect(editor.markdown()).toBe("<!-- marker -->\n\nFirst\n\nSecond");
-  } finally {
-    editor.destroy();
-    host.remove();
-  }
-});
+    try {
+      const ce = host.querySelector<HTMLElement>(".ce");
+      if (!ce) throw new Error("No paragraph");
+      const root = host.querySelector<HTMLElement>(".ed");
+      root?.focus();
+      document.getSelection()?.setPosition(ce, 0);
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", paste);
+      ce.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData }));
+      expect(host.textContent).not.toContain("<!--");
+      await editor.append("Body", false);
+      expect(editor.markdown()).toBe(`<!-- marker -->\n\n${paste}\n\nBody`);
+    } finally {
+      editor.destroy();
+      host.remove();
+    }
+  },
+);
 
 it("does not duplicate hidden comments when duplicating a block", () => {
   const host = document.body.appendChild(document.createElement("div"));

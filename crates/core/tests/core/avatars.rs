@@ -16,14 +16,18 @@ fn avatars_are_fetched_once_and_shown_as_data_urls() {
         .unwrap()
         .insert(AVATAR.to_owned(), PNG.to_vec());
 
-    assert_eq!(
-        h.core.avatar(AVATAR).unwrap(),
-        "data:image/png;base64,iVBORw0KGgo="
-    );
-    assert_eq!(
-        h.core.avatar(AVATAR).unwrap(),
-        "data:image/png;base64,iVBORw0KGgo="
-    );
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let _worker = scope.spawn(|| {
+                let _leader = start.wait();
+                assert_eq!(
+                    h.core.avatar(AVATAR).unwrap(),
+                    "data:image/png;base64,iVBORw0KGgo="
+                );
+            });
+        }
+    });
     assert_eq!(*h.github.avatar_reads.lock().unwrap(), [AVATAR]);
 }
 

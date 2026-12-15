@@ -117,7 +117,7 @@ function clean(text: string): string {
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/^ {0,3}\[[^\]\n]+\]:[ \t]*\S[^\n]*(?:\n|$)/gm, "")
     .split(/(<a\b[^>]*>[\s\S]*?<\/a>|<code\b[^>]*>[\s\S]*?<\/code>|`[^`\n]*`)/i)
-    .map((part, index) =>
+    .map((part, index, parts) =>
       index % 2 === 1
         ? part
             .replace(/^<code\b[^>]*>([\s\S]*?)<\/code>$/i, codeSpan)
@@ -128,7 +128,7 @@ function clean(text: string): string {
                 return content.trim() === "" ? "" : `[${content}](${href})`;
               },
             )
-        : inlineHtml(part),
+        : inlineHtml(part, parts[index - 1]?.at(-1), parts[index + 1]?.[0]),
     )
     .join("");
 }
@@ -143,7 +143,7 @@ function stripRepeatedly(text: string, pattern: RegExp): string {
   return current;
 }
 
-function inlineHtml(text: string): string {
+function inlineHtml(text: string, before: string | undefined, after: string | undefined): string {
   const withoutMedia = stripRepeatedly(
     text
       .replace(/<h[1-6]\b[^>]*>\s*(<details\b[\s\S]*?<\/details>)\s*<\/h[1-6]>/gi, "$1")
@@ -160,10 +160,10 @@ function inlineHtml(text: string): string {
     withoutMedia.replace(/<br\s*\/?>/gi, "\n"),
     /<(b|strong|i|em)\b[^>]*>\s*<\/\1>/gi,
   )
-    .replace(/<(?:b|strong)\b[^>]*>([ \t]*)/gi, opening("**"))
-    .replace(/([ \t]*)<\/(?:b|strong)>/gi, closing("**"))
-    .replace(/<(?:i|em)\b[^>]*>([ \t]*)/gi, opening("*"))
-    .replace(/([ \t]*)<\/(?:i|em)>/gi, closing("*"))
+    .replace(/<(?:b|strong)\b[^>]*>([ \t]*)/gi, opening("**", before))
+    .replace(/([ \t]*)<\/(?:b|strong)>/gi, closing("**", after))
+    .replace(/<(?:i|em)\b[^>]*>([ \t]*)/gi, opening("*", before))
+    .replace(/([ \t]*)<\/(?:i|em)>/gi, closing("*", after))
     .replace(/<relative-time\b[^>]*>([\s\S]*?)<\/relative-time>/gi, "$1")
     .replace(/<\/?(?:sup|sub|span|p|div|kbd|small|center)\b[^>]*>/gi, "");
 }
@@ -175,14 +175,14 @@ function inlineHtml(text: string): string {
  */
 const isEdge = (ch: string | undefined) => ch === undefined || /\s/.test(ch);
 
-function opening(marker: string) {
+function opening(marker: string, before: string | undefined) {
   return (_match: string, space: string, offset: number, text: string) =>
-    `${isEdge(text[offset - 1]) ? "" : space}${marker}`;
+    `${isEdge(text[offset - 1] ?? before) ? "" : space}${marker}`;
 }
 
-function closing(marker: string) {
+function closing(marker: string, after: string | undefined) {
   return (match: string, space: string, offset: number, text: string) =>
-    `${marker}${isEdge(text[offset + match.length]) ? "" : space}`;
+    `${marker}${isEdge(text[offset + match.length] ?? after) ? "" : space}`;
 }
 
 function codeSpan(_match: string, content: string): string {

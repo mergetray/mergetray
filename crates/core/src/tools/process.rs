@@ -239,13 +239,13 @@ impl Invocation {
 
     /// Runs the program and returns its output, whether or not it succeeded.
     pub fn output(&self) -> Result<CommandOutput, ToolError> {
-        self.output_bytes().map(BytesOutput::into_text)
+        self.output_bytes(u64::MAX).map(BytesOutput::into_text)
     }
 
     /// Runs the program, fails unless it exits successfully, and returns its
     /// standard output's bytes as written, for output that isn't text.
-    pub fn run_bytes(&self) -> Result<Vec<u8>, ToolError> {
-        let output = self.output_bytes()?;
+    pub fn run_bytes(&self, limit: usize) -> Result<Vec<u8>, ToolError> {
+        let output = self.output_bytes(u64::try_from(limit).unwrap_or(u64::MAX))?;
         if output.success {
             Ok(output.stdout)
         } else {
@@ -253,10 +253,10 @@ impl Invocation {
         }
     }
 
-    fn output_bytes(&self) -> Result<BytesOutput, ToolError> {
+    fn output_bytes(&self, limit: u64) -> Result<BytesOutput, ToolError> {
         let started_at = SystemClock.now().as_millis();
         let start = Instant::now();
-        let result = self.output_inner();
+        let result = self.output_inner(limit);
         let activity = ToolActivity {
             tool: self
                 .program
@@ -308,7 +308,7 @@ impl Invocation {
         command
     }
 
-    fn output_inner(&self) -> Result<BytesOutput, ToolError> {
+    fn output_inner(&self, limit: u64) -> Result<BytesOutput, ToolError> {
         let start = Instant::now();
         let program = self.display();
         self.check_cancelled(&program)?;
@@ -319,8 +319,8 @@ impl Invocation {
 
         // Drain both pipes on their own threads so a large output cannot fill a
         // pipe buffer and deadlock the child while we wait on it.
-        let stdout_reader = child.stdout.take().map(spawn_reader);
-        let stderr_reader = child.stderr.take().map(spawn_reader);
+        let stdout_reader = child.stdout.take().map(|pipe| spawn_reader(pipe, limit));
+        let stderr_reader = child.stderr.take().map(|pipe| spawn_reader(pipe, limit));
         let stdin_writer = child
             .stdin
             .take()
@@ -438,10 +438,17 @@ impl Invocation {
 
 type Reader = thread::JoinHandle<std::io::Result<Vec<u8>>>;
 
-fn spawn_reader(mut pipe: impl Read + Send + 'static) -> Reader {
+fn spawn_reader(pipe: impl Read + Send + 'static, limit: u64) -> Reader {
     thread::spawn(move || {
         let mut buffer = Vec::new();
-        let _bytes = pipe.read_to_end(&mut buffer)?;
+        // One extra byte distinguishes an exact fit from truncated output.
+        let mut reader = pipe.take(limit.saturating_add(1));
+        let _bytes = reader.read_to_end(&mut buffer)?;
+        if reader.limit() == 0 {
+            return Err(std::io::Error::other(format!(
+                "output exceeds {limit} bytes"
+            )));
+        }
         Ok(buffer)
     })
 }
@@ -466,6 +473,18 @@ fn join_reader(reader: Option<Reader>, program: &str) -> Result<Vec<u8>, ToolErr
 #[cfg(test)]
 mod tests {
     use super::Invocation;
+
+    #[test]
+    fn binary_output_rejects_overflow_on_either_pipe() {
+        let run = |script| {
+            Invocation::new(std::path::Path::new("/bin/sh"), "/usr/bin:/bin")
+                .args(["-c", script])
+                .run_bytes(3)
+        };
+        assert_eq!(run("printf abc").unwrap(), b"abc");
+        assert!(run("printf abcd").is_err());
+        assert!(run("printf abcd >&2").is_err());
+    }
 
     #[test]
     fn timeout_includes_pipes_inherited_by_background_children() {

@@ -560,7 +560,8 @@ const HEADING_OF = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
 function escapeLineStart(md: string): string {
   if (/^\d+[.)]\s/.test(md)) return md.replace(/^(\d+)([.)])/, "$1\\$2");
   if (/^([-*_])(\s*\1){2,}\s*$/.test(md)) return `\\${md}`;
-  if (/^(#{1,6}(\s|$)|[-+]\s|>|~~~|\[[ xX]?\]\s|\$\$|<details|!\[|\|)/i.test(md)) return `\\${md}`;
+  if (/^(#{1,6}(\s|$)|[-+]\s|>|~~~|\[[ xX]?\]\s|\$\$|<!--|<details|!\[|\|)/i.test(md))
+    return `\\${md}`;
   return md;
 }
 
@@ -576,7 +577,7 @@ function tableMarkdown(b: Block): string {
   return [line(head ?? []), `| ${sep.join(" | ")} |`, ...body.map(line)].join("\n");
 }
 
-const isEmptyParagraph = (b: Block) => b.type === "p" && plainText(b.html).trim() === "";
+export const isEmptyParagraph = (b: Block) => b.type === "p" && plainText(b.html).trim() === "";
 
 export function toMarkdown(blocks: readonly Block[]): string {
   // Empty paragraphs are only spacing in the editor; they don't save, unless they hold comments.
@@ -1017,7 +1018,7 @@ export function fromMarkdown(markdown: string): Block[] {
   return out.length > 0 ? out : [makeBlock("p")];
 }
 
-/** Whether nothing has been written yet: only empty paragraphs. */
+/** Whether saving would produce no Markdown, including hidden comments. */
 export function isBlank(blocks: readonly Block[]): boolean {
-  return blocks.every((b) => b.type === "p" && plainText(b.html).trim() === "");
+  return blocks.every((b) => isEmptyParagraph(b) && b.hidden === "");
 }

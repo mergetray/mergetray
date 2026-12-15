@@ -1684,7 +1684,8 @@ impl GitHub for GhCli {
     fn avatar(&self, url: &str) -> Result<Vec<u8>, SourceError> {
         self.invocation()?
             .args(["api", url])
-            .run_bytes()
+            .timeout(Duration::from_secs(5))
+            .run_bytes(crate::avatars::MAX_AVATAR_BYTES)
             .map_err(|source| classify_failure(url, source))
     }
 

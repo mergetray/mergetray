@@ -64,6 +64,10 @@ changesRequestedAt: Array<string>, changesRequestedBy: Array<string>, reviewRequ
  */
 reviewRequestedFromBots: Array<string>, 
 /**
+ * Positions in `review_requested_from` that are team slugs, which can match user logins.
+ */
+teamRequestIndices: Array<number>, 
+/**
  * Reviewers that are apps (such as code review bots), not people.
  */
 botReviewers: Array<string>, 

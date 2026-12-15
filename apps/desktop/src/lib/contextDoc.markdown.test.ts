@@ -4,6 +4,7 @@ import sample from "./fixtures/all-markdown.md?raw";
 import {
   fromMarkdown,
   htmlToMarkdownInline,
+  isBlank,
   markdownToHtmlInline,
   plainText,
   toMarkdown,
@@ -83,7 +84,13 @@ describe("HTML comments", () => {
     const only = "<!-- Describe your change -->";
     const blocks = fromMarkdown(only);
     expect(blocks.map((block) => plainText(block.html))).toEqual([""]);
+    expect(isBlank(blocks)).toBe(false);
     expect(toMarkdown(blocks)).toBe(only);
+  });
+
+  it("keeps escaped comment starts visible after saving", () => {
+    const literal = "\\<!-- marker -->";
+    expect(toMarkdown(fromMarkdown(literal))).toBe(literal);
   });
 
   it("stay text when other text shares their line", () => {

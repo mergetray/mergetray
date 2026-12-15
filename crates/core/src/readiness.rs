@@ -2618,6 +2618,7 @@ mod tests {
             changes_requested_at: Vec::new(),
             review_requested_from: Vec::new(),
             review_requested_from_bots: Vec::new(),
+            team_request_indices: Vec::new(),
             bot_reviewers: Vec::new(),
             commented_by: Vec::new(),
             unresolved_threads: 0,

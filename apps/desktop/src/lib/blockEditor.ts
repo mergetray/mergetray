@@ -19,6 +19,7 @@ import {
   escapeHtml,
   fromMarkdown,
   isBlank,
+  isEmptyParagraph,
   makeBlock,
   newId,
   plainText,
@@ -3460,6 +3461,7 @@ export function createBlockEditor(
     if (!only || !lastNew) return;
     if (
       parsed.length === 1 &&
+      only.hidden === "" &&
       TEXT_TYPES.has(only.type) &&
       (only.type === "p" || only.type === b.type)
     ) {
@@ -4076,7 +4078,7 @@ export function createBlockEditor(
         hideFmtForce();
         edit(() => {
           const added = srcs.map((src) => makeBlock("image", "", { src }));
-          if (isBlank(blocks)) {
+          if (blocks.every(isEmptyParagraph)) {
             if (added[0]) keepHidden(added[0], ...blocks);
             blocks = added;
           } else {

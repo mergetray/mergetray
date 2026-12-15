@@ -326,6 +326,7 @@ pub struct PullRequestProbe {
     pub changed_files: u32,
     pub review_requested_from: Vec<String>,
     pub review_requested_from_bots: Vec<String>,
+    pub team_request_indices: Vec<usize>,
     pub review_requested_from_viewer: bool,
     pub checks: ChecksSummary,
     pub review_threads_total_count: u32,
@@ -392,6 +393,9 @@ pub struct PullRequestSnapshot {
     /// agents), not people.
     #[serde(default)]
     pub review_requested_from_bots: Vec<String>,
+    /// Positions in `review_requested_from` that are team slugs, which can match user logins.
+    #[serde(default)]
+    pub team_request_indices: Vec<usize>,
     /// Reviewers that are apps (such as code review bots), not people.
     #[serde(default)]
     pub bot_reviewers: Vec<String>,
