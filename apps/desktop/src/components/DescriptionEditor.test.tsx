@@ -137,7 +137,12 @@ it("runs the dialog's main action on ⌘↩ in Preview, without editing the desc
   cell?.focus();
   act(() => {
     cell?.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }),
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
     );
   });
   expect(onCreate).toHaveBeenCalledTimes(1);

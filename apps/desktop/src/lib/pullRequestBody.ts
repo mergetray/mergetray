@@ -96,7 +96,7 @@ function closingFences(source: readonly Line[]): boolean[] {
       open = { char: fence.charAt(0), length: fence.length };
       return false;
     }
-    if (fence.charAt(0) === open.char && fence.length >= open.length && text.trim() === fence) {
+    if (fence.startsWith(open.char) && fence.length >= open.length && text.trim() === fence) {
       open = null;
       return true;
     }
@@ -136,6 +136,7 @@ export function editsLosslessly(markdown: string): boolean {
     return closes(previous.text, closing[index - 1] ?? false) || interrupts(line.text);
   });
   return (
-    spacingKept && JSON.stringify(parseMarkdown(markdown)) === JSON.stringify(parseMarkdown(written))
+    spacingKept &&
+    JSON.stringify(parseMarkdown(markdown)) === JSON.stringify(parseMarkdown(written))
   );
 }
