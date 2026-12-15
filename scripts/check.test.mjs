@@ -594,7 +594,8 @@ test("stopping a --lane run stops its running step and frees the lock", async ()
     const pidFile = join(ctx.dir, "pnpm.pid");
     await writeFile(
       join(ctx.dir, "pnpm"),
-      `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`,
+      // Rename into place, so the test never reads a half-written file.
+      `#!/bin/sh\necho $$ > "${pidFile}.tmp"\nmv "${pidFile}.tmp" "${pidFile}"\nexec sleep 30\n`,
       "utf8",
     );
     const run = spawn(checkScript, ["--lane", "desktop"], {
@@ -609,6 +610,7 @@ test("stopping a --lane run stops its running step and frees the lock", async ()
     const exited = new Promise((resolve) => run.once("exit", resolve));
     try {
       const stepPid = Number((await waitForFile(pidFile)).trim());
+      assert.ok(Number.isInteger(stepPid) && stepPid > 0, `bad step PID: ${stepPid}`);
       const stoppedAt = Date.now();
       run.kill("SIGTERM");
       await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);

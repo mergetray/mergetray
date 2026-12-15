@@ -104,22 +104,20 @@ test("website, docs, scripts, and other workflows run the website lane", () => {
   }
 });
 
-test("dependency manifests run the licenses lane with the lanes they build", () => {
-  assert.deepEqual(classifyChanges(["Cargo.lock"]), {
-    ...none,
-    rust: true,
-    licenses: true,
-  });
-  assert.deepEqual(classifyChanges(["crates/core/Cargo.toml"]), {
-    ...none,
-    rust: true,
-    licenses: true,
-  });
-  assert.deepEqual(classifyChanges(["apps/desktop/src-tauri/Cargo.toml"]), {
-    ...none,
-    rust: true,
-    licenses: true,
-  });
+test("dependency manifests run the licenses lane and the notice tests with the lanes they build", () => {
+  // The website lane's script tests check the generated notices' content.
+  for (const file of [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/core/Cargo.toml",
+    "apps/desktop/src-tauri/Cargo.toml",
+  ]) {
+    assert.deepEqual(
+      classifyChanges([file]),
+      { ...none, rust: true, website: true, licenses: true },
+      file,
+    );
+  }
   for (const file of [
     "package.json",
     "pnpm-lock.yaml",
@@ -134,14 +132,23 @@ test("dependency manifests run the licenses lane with the lanes they build", () 
       file,
     );
   }
-  for (const file of [
-    "THIRD-PARTY-LICENSES.txt",
-    "scripts/generate-third-party-licenses.mjs",
-  ]) {
-    const expected = { ...none, licenses: true };
-    if (file.startsWith("scripts/")) expected.website = true;
-    assert.deepEqual(classifyChanges([file]), expected, file);
-  }
+  assert.deepEqual(classifyChanges(["scripts/generate-third-party-licenses.mjs"]), {
+    ...none,
+    website: true,
+    licenses: true,
+  });
+});
+
+test("files the app bundles as resources run the Rust lane, which builds the bundle config", () => {
+  assert.deepEqual(classifyChanges(["LICENSE"]), { ...none, rust: true });
+  assert.deepEqual(classifyChanges(["NOTICE"]), { ...none, rust: true });
+  // The notices are also checked by the licenses lane and the notice tests.
+  assert.deepEqual(classifyChanges(["THIRD-PARTY-LICENSES.txt"]), {
+    ...none,
+    rust: true,
+    website: true,
+    licenses: true,
+  });
 });
 
 test("shared CI config runs everything", () => {

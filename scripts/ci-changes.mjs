@@ -19,13 +19,17 @@ const RULES = [
   [/^\.github\/workflows\/ci\.yml$/, EVERYTHING],
   [/^scripts\/(check\.sh|ci-changes\.mjs)$/, EVERYTHING],
 
-  // Dependency manifests change what gets built and the license file.
-  [/(^|\/)Cargo\.(toml|lock)$/, ["rust", "licenses"]],
+  // Dependency manifests change what gets built and the license file, whose
+  // content the website lane's script tests check.
+  [/(^|\/)Cargo\.(toml|lock)$/, ["rust", "website", "licenses"]],
   [
     /^(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|patches\/.*|apps\/[^/]+\/package\.json)$/,
     ["desktop", "website", "licenses"],
   ],
-  [/^THIRD-PARTY-LICENSES\.txt$/, ["licenses"]],
+  // The app bundles these as resources (tauri.conf.json), so the Rust build
+  // needs them.
+  [/^THIRD-PARTY-LICENSES\.txt$/, ["rust", "website", "licenses"]],
+  [/^(LICENSE|NOTICE)$/, ["rust"]],
   [/^scripts\/generate-third-party-licenses\.mjs$/, ["website", "licenses"]],
 
   // Rust, and the bindings the Rust tests regenerate (bindings_current).
@@ -49,7 +53,7 @@ const RULES = [
   [/^docs\//, []],
   [/^\.github\//, []],
   [
-    /^(README|CONTRIBUTING|CHANGELOG|AGENTS|CLAUDE|SECURITY)\.md$|^(LICENSE|NOTICE)$/,
+    /^(README|CONTRIBUTING|CHANGELOG|AGENTS|CLAUDE|SECURITY)\.md$/,
     [],
   ],
 ];
