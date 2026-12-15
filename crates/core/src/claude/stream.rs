@@ -427,6 +427,14 @@ impl Normalizer {
                     item,
                 });
             }
+            if !failed && let Some(parts) = block.get("content").and_then(Value::as_array) {
+                observations.extend(
+                    parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, part)| tool_image(id, index, part)),
+                );
+            }
         }
         observations
     }
@@ -592,9 +600,34 @@ fn declined(item: SessionItem) -> SessionItem {
         | SessionItem::AgentMessage { .. }
         | SessionItem::Reasoning { .. }
         | SessionItem::TurnDiff { .. }
+        | SessionItem::ToolImage { .. }
         | SessionItem::Plan { .. }
         | SessionItem::WebSearch { .. }) => other,
     }
+}
+
+fn tool_image(id: &str, index: usize, part: &Value) -> Option<Observation> {
+    if text(part, "/type")? != "image" || text(part, "/source/type")? != "base64" {
+        return None;
+    }
+    let mime = text(part, "/source/media_type")?;
+    let data = text(part, "/source/data")?;
+    if !matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) || data.is_empty()
+        || data.len() > 8 * 1024 * 1024
+    {
+        return None;
+    }
+    let source = format!("tool-image:{id}:{index}");
+    Some(Observation::Item {
+        item_id: source.clone(),
+        item: SessionItem::ToolImage {
+            source,
+            data_url: format!("data:{mime};base64,{data}"),
+        },
+    })
 }
 
 /// A tool result's text: a string, or text blocks.
@@ -863,6 +896,83 @@ mod tests {
                 error: Some("API Error: 529 overloaded".to_owned()),
                 usage: HashMap::new()
             })
+        );
+    }
+
+    #[test]
+    fn tool_image_guardrails_reject_unsafe_or_invalid_payloads_and_error_results() {
+        let image_part = |mime: &str, data: &str| {
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": mime, "data": data }
+            })
+        };
+
+        for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+            assert_eq!(
+                tool_image("t1", 0, &image_part(mime, "c2hvdA==")),
+                Some(Observation::Item {
+                    item_id: "tool-image:t1:0".to_owned(),
+                    item: SessionItem::ToolImage {
+                        source: "tool-image:t1:0".to_owned(),
+                        data_url: format!("data:{mime};base64,c2hvdA=="),
+                    },
+                }),
+                "expected {mime} to be accepted"
+            );
+        }
+
+        // Unsupported MIME types (especially SVG) must be rejected.
+        for mime in ["image/svg+xml", "text/html", "application/octet-stream"] {
+            assert_eq!(
+                tool_image("t1", 0, &image_part(mime, "PHN2Zz48L3N2Zz4=")),
+                None,
+                "expected {mime} to be rejected"
+            );
+        }
+
+        // Empty and oversized (> 8 MiB) base64 payloads must be rejected.
+        assert_eq!(tool_image("t1", 0, &image_part("image/png", "")), None);
+        let oversized = "A".repeat(8 * 1024 * 1024 + 1);
+        assert_eq!(
+            tool_image("t1", 0, &image_part("image/png", &oversized)),
+            None
+        );
+
+        // Error tool results must not emit tool images even when the image block is valid.
+        let mut n = Normalizer::new("/w");
+        let _started = n.observe(&assistant(
+            "m1",
+            &json!({
+                "type": "tool_use",
+                "id": "t-err",
+                "name": "mcp__browser__screenshot",
+                "input": {}
+            }),
+        ));
+        let observations = n.observe(&json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t-err",
+                    "is_error": true,
+                    "content": [
+                        { "type": "text", "text": "capture failed" },
+                        image_part("image/png", "c2hvdA==")
+                    ]
+                }]
+            }
+        }));
+        assert!(
+            observations.iter().all(|obs| !matches!(
+                obs,
+                Observation::Item {
+                    item: SessionItem::ToolImage { .. },
+                    ..
+                }
+            )),
+            "errored tool result must not emit ToolImage: {observations:?}"
         );
     }
 }

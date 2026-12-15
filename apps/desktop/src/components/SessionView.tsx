@@ -61,7 +61,7 @@ import type { SessionChoice } from "./useSessionDraft";
 import { defaultApproval, rememberApproval } from "../lib/approvalPreference";
 import { Modal } from "./Modal";
 import { Notice } from "./Notice";
-import { ImageSession, Prose } from "./Prose";
+import { ImageSession, MarkdownImage, Prose } from "./Prose";
 import { Select, type SelectOption } from "./Select";
 import { SessionFailureNotice } from "./SessionFailureNotice";
 import { SessionComposer } from "./SessionComposer";
@@ -962,7 +962,7 @@ const ConversationTurn = memo(function ConversationTurn({
     };
   }, [readable, unread, hasOutput, scroller, streamId, sessionId, turn.turnId, read]);
   const prompts: SessionItemRecord[] = [];
-  const answers: SessionItemRecord[] = [];
+  const output: SessionItemRecord[] = [];
   const warnings: SessionItemRecord[] = [];
   const changes: SessionItemRecord[] = [];
   const activity: SessionItemRecord[] = [];
@@ -974,7 +974,8 @@ const ConversationTurn = memo(function ConversationTurn({
       if (prompts.length === 0) prompts.push(record);
       else activity.push(record);
     } else if (item.type === "warning") warnings.push(record);
-    else if (item.type === "agent_message" && item.finalAnswer) answers.push(record);
+    else if (item.type === "tool_image" || (item.type === "agent_message" && item.finalAnswer))
+      output.push(record);
     else if (item.type === "file_change" || item.type === "turn_diff") changes.push(record);
     else activity.push(record);
   }
@@ -1084,9 +1085,7 @@ const ConversationTurn = memo(function ConversationTurn({
         className={active ? "turn-work turn-work-active" : "turn-work"}
         defaultOpen={
           !nothingYet &&
-          (active ||
-            answers.length === 0 ||
-            questions.some((question) => question.status === "pending"))
+          (active || !hasOutput || questions.some((question) => question.status === "pending"))
         }
       >
         <ol className="transcript">
@@ -1167,7 +1166,7 @@ const ConversationTurn = memo(function ConversationTurn({
           )}
         </ol>
       </Disclosure>
-      {answers.map((record) => (
+      {output.map((record) => (
         <TranscriptItem
           key={record.itemId}
           item={record.item}
@@ -1214,6 +1213,7 @@ function activityHint(item: SessionItem): string | null {
     case "plan":
     case "warning":
     case "user_message":
+    case "tool_image":
     case "turn_diff":
       return null;
   }
@@ -1659,6 +1659,12 @@ function TranscriptItem({
           <span className="message-author">Plan</span>
           <p className="prose plan-text">{item.text}</p>
         </div>
+      );
+    case "tool_image":
+      return (
+        <MarkdownImage
+          image={{ kind: "image", href: item.source, text: "Tool image", external: false }}
+        />
       );
     case "tool_call":
       return (

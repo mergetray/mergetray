@@ -3,7 +3,7 @@
 use mergetray_core::actions::ActionStatus;
 use mergetray_core::domain::Environment;
 use mergetray_core::prompts::AgentTask;
-use mergetray_core::pulls::{PullRequest, PullRequestChange};
+use mergetray_core::pulls::{PullRequest, PullRequestChange, PullRequestTimelineItem};
 use mergetray_core::readiness::{CallToAction, ReadinessCategory, RuleId};
 use mergetray_core::sessions::{SessionItem, SessionProvider};
 use mergetray_core::tasks::TaskParameter;
@@ -355,6 +355,223 @@ fn a_stream_snoozed_until_activity_wakes_on_new_activity() {
         Attention::Active,
         "and wakes again on the next activity"
     );
+}
+
+#[test]
+fn a_moving_base_branch_is_not_new_activity() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Waiting on review", Some(fixture.repository), None);
+    let environment = h.environment(stream);
+    let _sha = commit(Path::new(&environment.path), "work");
+    let pr = h.open_pr(stream, "Please review").unwrap();
+
+    h.clock.advance_millis(1_000);
+    let _snoozed = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Snoozed {
+                until: None,
+                scope: None,
+            },
+        })
+        .unwrap();
+    let changes_recorded = |h: &Harness| {
+        h.detail(stream)
+            .events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::PullRequestChanged { .. }))
+            .count()
+    };
+    let before = changes_recorded(&h);
+
+    // Another pull request merges into the base branch: GitHub bumps this
+    // one's update time and recomputes whether it can merge.
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.mergeable = Mergeability::Unknown;
+        pr.merge_state = "unknown".to_owned();
+    });
+    let _report = h.core.sync_pull_requests();
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.mergeable = Mergeability::Mergeable;
+        pr.merge_state = "behind".to_owned();
+    });
+    let _report = h.core.sync_pull_requests();
+    assert_eq!(
+        h.detail(stream).summary.effective_attention,
+        Attention::Snoozed,
+        "the base branch moving isn't activity on the pull request"
+    );
+    assert_eq!(changes_recorded(&h), before, "and records no change");
+
+    // Someone commenting on it is.
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.timeline.push(PullRequestTimelineItem {
+            kind: TimelineKind::Comment,
+            text: "ana commented".to_owned(),
+            occurred_at: "2026-12-14T10:00:00Z".to_owned(),
+            actor: Some("ana".to_owned()),
+            body: "Looks close.".to_owned(),
+            ..PullRequestTimelineItem::default()
+        });
+    });
+    let _report = h.core.sync_pull_requests();
+    assert_eq!(
+        h.detail(stream).summary.effective_attention,
+        Attention::Active,
+        "a new comment wakes it"
+    );
+}
+
+#[test]
+fn a_conflicting_pr_stays_snoozed_when_base_recomputes_mergeability() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Conflicting PR", Some(fixture.repository), None);
+    let environment = h.environment(stream);
+    let _sha = commit(Path::new(&environment.path), "work");
+    let pr = h.open_pr(stream, "Needs rebase").unwrap();
+
+    // The PR already has conflicts before the person snoozes it.
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.mergeable = Mergeability::Conflicting;
+        pr.merge_state = "dirty".to_owned();
+    });
+    let _report = h.core.sync_pull_requests();
+
+    h.clock.advance_millis(1_000);
+    let _snoozed = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Snoozed {
+                until: None,
+                scope: None,
+            },
+        })
+        .unwrap();
+    let changes_recorded = |h: &Harness| {
+        h.detail(stream)
+            .events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::PullRequestChanged { .. }))
+            .count()
+    };
+    let before = changes_recorded(&h);
+
+    // Another PR merges into main: GitHub transiently reports Unknown, then Conflicting again.
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.mergeable = Mergeability::Unknown;
+        pr.merge_state = "unknown".to_owned();
+    });
+    let _report = h.core.sync_pull_requests();
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.mergeable = Mergeability::Conflicting;
+        pr.merge_state = "dirty".to_owned();
+    });
+    let _report = h.core.sync_pull_requests();
+
+    assert_eq!(
+        h.detail(stream).summary.effective_attention,
+        Attention::Snoozed,
+        "recomputing an existing conflict is not new activity"
+    );
+    assert_eq!(changes_recorded(&h), before, "and records no change");
+
+    // Resolving the conflict still wakes the stream.
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.mergeable = Mergeability::Mergeable;
+        pr.merge_state = "clean".to_owned();
+    });
+    let _report = h.core.sync_pull_requests();
+    assert_eq!(
+        h.detail(stream).summary.effective_attention,
+        Attention::Active,
+        "resolving conflicts wakes it"
+    );
+}
+
+#[test]
+fn base_branch_recomputation_side_effects_are_not_new_activity() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Stacked PR", Some(fixture.repository), None);
+    let environment = h.environment(stream);
+    let _sha = commit(Path::new(&environment.path), "work");
+    let pr = h.open_pr(stream, "Stacked work").unwrap();
+
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.base_branch = "parent-pr".to_owned();
+        pr.review_threads = vec![mergetray_core::pulls::ReviewThread {
+            id: Some("thread-1".to_owned()),
+            resolved: false,
+            outdated: false,
+            path: Some("src/lib.rs".to_owned()),
+            line: Some(10),
+            author: Some("ana".to_owned()),
+            body: "nit".to_owned(),
+            url: None,
+            created_at: "2026-12-14T09:00:00Z".to_owned(),
+            comments: 1,
+            review_id: None,
+            diff_hunk: "@@ -1,3 +1,3 @@".to_owned(),
+        }];
+        pr.unresolved_threads = 1;
+    });
+    let _report = h.core.sync_pull_requests();
+
+    h.clock.advance_millis(1_000);
+    let _snoozed = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Snoozed {
+                until: None,
+                scope: None,
+            },
+        })
+        .unwrap();
+    let changes_recorded = |h: &Harness| {
+        h.detail(stream)
+            .events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::PullRequestChanged { .. }))
+            .count()
+    };
+    let before = changes_recorded(&h);
+
+    // Another PR merges: base retargets, diff stats and thread outdatedness recompute,
+    // and a pending check starts without failing or passing.
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.base_branch = "main".to_owned();
+        pr.additions += 3;
+        pr.deletions += 1;
+        pr.changed_files += 1;
+        pr.merge_queue_enabled = true;
+        pr.review_threads[0].outdated = true;
+        pr.review_threads[0].diff_hunk = "@@ -5,3 +5,3 @@".to_owned();
+        pr.checks.state = ChecksState::Pending;
+        pr.checks.runs.push(mergetray_core::pulls::CheckRun {
+            name: "ci".to_owned(),
+            state: ChecksState::Pending,
+            url: None,
+        });
+    });
+    let _report = h.core.sync_pull_requests();
+
+    assert_eq!(
+        h.detail(stream).summary.effective_attention,
+        Attention::Snoozed,
+        "base recomputation side effects are not new activity"
+    );
+    assert_eq!(changes_recorded(&h), before, "and records no change");
 }
 
 #[test]

@@ -1105,6 +1105,16 @@ impl Core {
                 .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
             let mut snapshot = snapshot;
             snapshot.viewer_mentioned |= pull_request.snapshot.viewer_mentioned;
+            // GitHub briefly reports Unknown while recomputing mergeability after
+            // the base branch moves; keep a known conflict so returning to
+            // Conflicting doesn't look like new conflicts appeared.
+            if pull_request.snapshot.mergeable == super::Mergeability::Conflicting
+                && snapshot.mergeable == super::Mergeability::Unknown
+                && snapshot.head_sha == pull_request.snapshot.head_sha
+                && snapshot.base_branch == pull_request.snapshot.base_branch
+            {
+                snapshot.mergeable = super::Mergeability::Conflicting;
+            }
             let changes = if pull_request.snapshot == current.snapshot {
                 changes
             } else {

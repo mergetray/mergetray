@@ -68,7 +68,7 @@ const ACTION_LABELS: Record<string, string> = {
   add_context_image: "Added a context image",
   edit_context: "Edited context",
   agent_edit_context: "Proposed a context edit",
-  accept_context_edits: "Accepted context edits",
+  accept_context_edits: "Marked AI edits seen",
   undo_context_edits: "Undid context edits",
   restore_context_version: "Restored a context version",
   add_context_comment: "Commented on context",

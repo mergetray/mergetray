@@ -47,6 +47,16 @@ const settle = async (ms = 300) => {
   });
 };
 
+/** Waits for what `find` looks for, since slow machines render later. */
+async function eventually<T>(find: () => T | null, what: string, ms = 5000): Promise<T> {
+  for (let waited = 0; waited < ms; waited += 50) {
+    const found = find();
+    if (found) return found;
+    await settle(50);
+  }
+  return find() ?? Promise.reject(new Error(`Expected ${what}`));
+}
+
 async function streamIds() {
   const [first, second] = await mockBackend.listStreams();
   if (!first || !second) throw new Error("Expected two preview streams");
@@ -267,8 +277,7 @@ it("preserves an unsent answer when switching between Sessions and Code", async 
     await chooseTool(stream.host, "Move to group with Context");
     const receipt = () =>
       stream.host.querySelector<HTMLElement>('form[aria-label="Codex question"] [role="checkbox"]');
-    const option = receipt();
-    if (!option) throw new Error("Expected the answer choices");
+    const option = await eventually(receipt, "the answer choices");
     act(() => {
       option.click();
     });

@@ -183,6 +183,15 @@ impl Core {
         })
     }
 
+    /// Whether the stream's working environment is being prepared right now.
+    pub(crate) fn is_preparing(&self, stream_id: StreamId) -> Result<bool, CoreError> {
+        let preparing = self
+            .preparing
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+        Ok(preparing.streams.contains_key(&stream_id))
+    }
+
     pub(crate) fn begin_removing_repository(
         &self,
         repository_id: RepositoryId,
@@ -284,6 +293,12 @@ impl Core {
         environment: &Environment,
     ) -> Result<(), CoreError> {
         refuse_if_in_use(tx, environment)?;
+        // A move can commit while the folder is prepared outside this
+        // transaction. The environment must belong to where the stream is now.
+        let stream = db::require_stream(tx, environment.stream_id)?;
+        if stream.repository_id != environment.repository_id {
+            return Err(moved_while_preparing(environment.stream_id));
+        }
         db::insert_environment(tx, environment)?;
         db::insert_event(
             tx,
@@ -511,6 +526,9 @@ impl Core {
         };
         let _guard = self.begin_preparing_in_repository(stream_id, Some(repository_id))?;
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
+        if stream.repository_id.is_some() && stream.repository_id != Some(repository_id) {
+            return Err(moved_while_preparing(stream_id));
+        }
         if stream.repository_id != Some(repository_id) {
             return Err(CoreError::invalid("This stream's repository was removed."));
         }
@@ -588,6 +606,12 @@ impl Core {
         stream_id: StreamId,
     ) -> Result<(Environment, bool), CoreError> {
         let _guard = self.begin_preparing(stream_id)?;
+        if db::require_stream(&*self.lock()?, stream_id)?
+            .repository_id
+            .is_some()
+        {
+            return Err(moved_while_preparing(stream_id));
+        }
         if let Some(environment) = db::environment_for_stream(&*self.lock()?, stream_id)? {
             if environment.kind != EnvironmentKind::Standalone {
                 return Err(CoreError::invalid("This stream's repository was removed."));
@@ -1257,6 +1281,14 @@ impl Core {
         cols: u16,
     ) -> Result<(), CoreError> {
         self.terminals.resize(terminal_id, rows, cols)
+    }
+}
+
+fn moved_while_preparing(stream_id: StreamId) -> CoreError {
+    CoreError::Conflict {
+        message: "This stream moved to another repository while its working folder was being prepared. Try again.".to_owned(),
+        stream_id: Some(stream_id),
+        repository_id: None,
     }
 }
 

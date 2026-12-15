@@ -13,7 +13,7 @@ finalAnswer: boolean, } | { "type": "reasoning", summary: string, } | { "type": 
 /**
  * Combined output, truncated to the last part when long.
  */
-output: string, outputTruncated: boolean, } | { "type": "file_change", changes: Array<FileChangeSummary>, status: ItemStatus, } | { "type": "turn_diff", changes: Array<FileChangeSummary>, } | { "type": "plan", text: string, } | { "type": "tool_call", name: string, status: ItemStatus, 
+output: string, outputTruncated: boolean, } | { "type": "file_change", changes: Array<FileChangeSummary>, status: ItemStatus, } | { "type": "turn_diff", changes: Array<FileChangeSummary>, } | { "type": "plan", text: string, } | { "type": "tool_image", source: string, } | { "type": "tool_call", name: string, status: ItemStatus, 
 /**
  * What the tool was pointed at: a path, a pattern, a URL, or a short description.
  */

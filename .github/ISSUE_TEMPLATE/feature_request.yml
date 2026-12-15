@@ -1,21 +1,19 @@
 name: Feature request
-description: Suggest an improvement or new capability for MergeTray
+description: Suggest an improvement or new feature
 labels: ["enhancement"]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: What problem are you trying to solve?
-      description: Describe the workflow or friction you ran into.
+      label: What would you like to see?
+      description: Describe the problem, workflow, or idea.
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
       label: Proposed solution
-      description: How would you like MergeTray to behave?
-    validations:
-      required: true
+      description: How you'd like MergeTray to behave.
   - type: textarea
     id: context
     attributes:

@@ -8457,21 +8457,46 @@ button.overview-context:hover {
   }
 }
 
-/* Agents' edits waiting for review: a line down their sections' left edge. */
-.ed .blk.ai-mark {
-  background: color-mix(in srgb, var(--active) 6%, transparent);
+/* Agents' edits you haven't seen yet: a tint and a line down their sections' left edge, which
+   fade out once seen. Only the tint's strength animates, so other block states (a selection)
+   still change at once; the line is always there, clear, so it has something to fade from. */
+@property --ai-tint {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
 }
 
-.ed .blk.ai-mark::after {
+.ed .blk {
+  background: color-mix(in srgb, var(--active) var(--ai-tint), transparent);
+  transition: --ai-tint 0.8s ease;
+}
+
+.ed .blk::after {
   position: absolute;
   top: -1.5px;
   bottom: -1.5px;
   left: -12px;
   width: 2px;
   border-radius: 1px;
-  background: color-mix(in srgb, var(--active) 60%, transparent);
+  background: transparent;
   content: "";
   pointer-events: none;
+  transition: background-color 0.8s ease;
+}
+
+.ed .blk.ai-mark {
+  --ai-tint: 6%;
+}
+
+.ed .blk.ai-mark::after {
+  background: color-mix(in srgb, var(--active) 60%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ed .blk,
+  .ed .blk::after {
+    transition: none;
+  }
 }
 
 .ed .blk.ai-writing > .row-in {
@@ -8786,6 +8811,165 @@ button.overview-context:hover {
   text-align: left;
 }
 
+/* "What should we build in widgets?": the repository is part of the question,
+   so it's settled before the prompt. Its name opens a searchable list. */
+.session-start-question {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.session-start-question-error {
+  width: 100%;
+  margin: -8px 0 16px;
+  text-align: left;
+}
+
+.repository-chooser-button {
+  display: inline;
+  max-width: 100%;
+  margin: 0 -4px;
+  padding: 0 4px;
+  border-radius: 6px;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline dotted;
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 6px;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease-out,
+    text-decoration-color 0.12s ease-out;
+}
+
+.repository-chooser-button:hover:not(:disabled),
+.repository-chooser-button[data-open] {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  text-decoration-color: var(--accent);
+}
+
+.repository-chooser-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.repository-chooser-button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.repository-chooser-panel {
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font: 400 13px/18px var(--font-sans);
+  text-align: left;
+}
+
+.repository-chooser-search {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* The search is the panel's only field and holds the caret while it's open;
+   a focus ring around it would box in the panel's top. */
+@layer utilities {
+  .repository-chooser-search > span {
+    box-shadow: none !important;
+  }
+}
+
+.repository-chooser-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 264px;
+  padding: 6px 0;
+  overflow-y: auto;
+}
+
+.repository-chooser-option,
+.repository-chooser-action {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  color: var(--text);
+  text-align: left;
+  cursor: default;
+}
+
+.repository-chooser-option[data-active],
+.repository-chooser-action:hover,
+.repository-chooser-action:focus-visible {
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.repository-chooser-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text-muted);
+}
+
+.repository-chooser-name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repository-chooser-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repository-chooser-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.repository-chooser-empty {
+  padding: 7px 10px;
+  color: var(--text-muted);
+}
+
+.repository-chooser-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.repository-chooser-action {
+  color: var(--text-muted);
+}
+
+.repository-chooser-action:hover {
+  color: var(--text);
+}
+
 .session-start-mark {
   width: 44px;
   height: 44px;
@@ -8810,6 +8994,7 @@ button.overview-context:hover {
 .session-start-launching .session-start-title {
   opacity: 0;
   transform: translateY(-6px);
+  pointer-events: none;
 }
 
 /* Spaced as in the running session's footer, so the slide lands exactly on it. */
@@ -10479,15 +10664,60 @@ button.overview-context:hover {
 
 /* While an agent drafts, the fields wait behind a skeleton in a card that
    spins like an issue being read; the draft then types out and settles. */
-.create-pr-compose {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-height: 290px;
+/* The dialog fills the large modal; the description takes the height that's left. */
+.create-pr-dialog {
+  flex: 1;
+  min-height: 0;
 }
 
-.create-pr-body {
-  height: 242px;
+.create-pr-compose {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 340px;
+}
+
+/* A Markdown description: Preview and Markdown tabs over one scrolling frame. */
+.description-editor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+/* The start padding leaves room for the editor's two 24px block controls, which sit 48px
+   before the text; the formatted views share it so the text doesn't move between them. */
+.description-frame {
+  flex: 1;
+  min-height: 200px;
+  padding: 10px 16px 10px 48px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.description-frame:focus-within {
+  outline: 2px solid var(--focus);
+}
+
+/* The editor reads at the dialog's size, not the context doc's. */
+.description-frame .ed {
+  --doc-h1: 600 22px/30px var(--font-sans);
+  --doc-h2: 600 18px/26px var(--font-sans);
+  --doc-h3: 600 15px/22px var(--font-sans);
+  --doc-body: 400 14px/22px var(--font-sans);
+
+  min-height: 100%;
+  padding-bottom: 16px;
+}
+
+.description-source {
+  flex: 1;
+  min-height: 200px;
+  font-size: 13px;
 }
 
 .create-pr-compose.drafting {
@@ -10609,20 +10839,8 @@ button.overview-context:hover {
   white-space: nowrap;
 }
 
-.create-pr-typed .commit-body {
-  width: 100%;
-  padding: 8px 12px;
-  overflow-y: auto;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 .create-pr-typed .commit-title,
-.create-pr-typed .commit-body {
+.description-typed {
   border-color: color-mix(in srgb, var(--active) 45%, var(--border-strong));
   background: linear-gradient(
     90deg,
@@ -10631,13 +10849,14 @@ button.overview-context:hover {
   );
 }
 
-.create-pr-typed .ai-caret {
+.create-pr-typed .ai-caret,
+.description-typed .ai-caret {
   width: 7px;
   height: 1em;
 }
 
 .create-pr-compose.landed .commit-title,
-.create-pr-compose.landed .commit-body {
+.create-pr-compose.landed .description-frame {
   animation: create-pr-settle 0.9s ease-out;
 }
 
@@ -10652,7 +10871,7 @@ button.overview-context:hover {
   .create-pr-compose.drafting,
   .create-pr-bone,
   .create-pr-compose.landed .commit-title,
-  .create-pr-compose.landed .commit-body {
+  .create-pr-compose.landed .description-frame {
     animation: none;
   }
 }
@@ -12659,131 +12878,6 @@ button.overview-context:hover {
 
 .ctx-link:hover {
   text-decoration: underline;
-}
-
-.rv-dock {
-  position: sticky;
-  bottom: 18px;
-  z-index: 20;
-  display: flex;
-  justify-content: center;
-  margin-top: 8px;
-  pointer-events: none;
-}
-
-.rv-pill {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-  padding: 5px 5px 5px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--surface-muted) 92%, transparent);
-  box-shadow:
-    0 12px 32px rgb(0 0 0 / 0.18),
-    0 2px 6px rgb(0 0 0 / 0.12);
-  backdrop-filter: blur(14px) saturate(1.3);
-  color: var(--text-muted);
-  font-size: 13px;
-  pointer-events: auto;
-}
-
-.rv-ic {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  background: var(--active-bg);
-  color: var(--active);
-  font-size: 11px;
-}
-
-.rv-t {
-  display: flex;
-  flex: 0 1 auto;
-  align-items: baseline;
-  gap: 7px;
-  min-width: 0;
-  margin-right: 4px;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.rv-t b {
-  flex: none;
-  color: var(--text);
-  font-weight: 600;
-}
-
-.rv-secs {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.rv-b {
-  flex: none;
-  height: 28px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.rv-b:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.rv-b:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.rv-b.rv-undo {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.rv-x {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-}
-
-.rv-x:hover:not(:disabled) {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.rv-x:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-@container stream-sidebar (max-width: 560px) {
-  .rv-secs {
-    display: none;
-  }
 }
 
 .ctx-stale {

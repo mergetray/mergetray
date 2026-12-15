@@ -11,7 +11,7 @@ Press **⌘N** to create a stream. Give it a title you’ll recognize in the sid
 
 1. Choose **New stream** or press **⌘N**. The new stream opens on its Context tab with the title ready to edit.
 2. Name the work. “Keep people signed in after an update” gives you something to look for when you have several streams open.
-3. Check **Repository** under the title. Choose the repo that owns the work, or **No repository** for a standalone stream. You can change this choice before work starts. Once the repository is locked, its name appears as plain text.
+3. Check **Repository** under the title. Choose the repo that owns the work, or **No repository** for a standalone stream. You can change this choice before work starts, here or from the repository name in the first session's heading (“What should we build in …?”), where you can search your repositories, add one, or work without one. Once the repository is locked, its name appears as plain text.
 4. Write down what you know. A reproduction step, a link to an issue, or a sentence about what success looks like is enough to pick up the thread later. If you leave a newly created stream completely empty, MergeTray discards it.
 
 ## Start with an agent
@@ -26,4 +26,4 @@ To split sidebar streams into **Planning** and **Delivery** sections, turn on **
 
 A new session in the same stream can continue toward the same outcome. If part of the work needs its own goal and progress, give it a [sub-stream](/docs/streams/sub-streams/).
 
-New repository streams use that repository’s default workflow. The initial default is **Manual**. Open **Workflow** to see the current step and where it next needs you. [Run a workflow in a stream](/docs/workflows/run-a-workflow-in-a-stream/)
+New repository streams use that repository’s default workflow. The initial default is **Manual**. If you change the repository before work starts, the stream switches to the new repository’s default. If the new workflow lacks the current stage, the stream stays in its original repository. A workflow you picked yourself stays if it also works in the new repository. MergeTray also keeps compatible workflows from older versions that didn’t record who chose them. Moving to **No repository** removes a workflow that came with the old repository. If you stopped the workflow, it stays stopped. Open **Workflow** to see the current step and where it next needs you. [Run a workflow in a stream](/docs/workflows/run-a-workflow-in-a-stream/)

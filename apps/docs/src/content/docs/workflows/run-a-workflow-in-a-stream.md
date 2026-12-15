@@ -24,7 +24,7 @@ If you build in a manual session instead of clicking **Build it**, enable **Work
 
 ## When an automatic review stops
 
-A clean review covers the current changes and comes from a session that recorded no file changes. Only nits may remain open. If an agent marks a blocking finding **Won’t fix**, resolve or reopen it yourself before continuing.
+A clean review covers the current changes and comes from a session that recorded no file changes, with no findings left open. Open nits count too, so they start a fix round like any other finding. The fixing agent can mark a nit or suggestion **Won’t fix**. If it marks a blocking finding **Won’t fix**, resolve or reopen it yourself before continuing.
 
 The preset allows three rounds and stops early if a round fixes nothing or a fixed finding returns. Read the reason in **Workflow**. Continuing starts a fresh count. **Stop** interrupts active work. **Run again** retries a failed or interrupted step when offered. **Take over** switches the stream to Manual.
 

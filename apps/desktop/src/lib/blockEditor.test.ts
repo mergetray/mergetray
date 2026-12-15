@@ -147,6 +147,128 @@ it("stops showing where files would land when the drag leaves", () => {
   }
 });
 
+function keydown(target: Element, init: KeyboardEventInit): KeyboardEvent {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  target.dispatchEvent(event);
+  return event;
+}
+
+it("in a dialog, leaves ⌘↩ to the dialog instead of splitting the paragraph", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const editor = createBlockEditor(host, "One\n\nTwo", {
+    label: "Description",
+    onChange: () => undefined,
+    inDialog: true,
+  });
+  const reached = vi.fn((event: KeyboardEvent) => event.defaultPrevented);
+  document.addEventListener("keydown", reached);
+
+  try {
+    const ce = host.querySelector<HTMLElement>(".ce");
+    const text = ce?.firstChild;
+    if (!ce || !text) throw new Error("Expected a paragraph with text");
+    // The caret mid-word, where Enter would split the paragraph.
+    const range = document.createRange();
+    range.setStart(text, 1);
+    range.collapse(true);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+
+    keydown(ce, { key: "Enter", metaKey: true });
+    expect(reached).toHaveBeenCalledTimes(1);
+    expect(reached).toHaveReturnedWith(false);
+    editor.flush();
+    expect(editor.markdown()).toBe("One\n\nTwo");
+  } finally {
+    document.removeEventListener("keydown", reached);
+    editor.destroy();
+    host.remove();
+  }
+});
+
+it("in a dialog, leaves ⌘↩ to the dialog inside a collapsible section too", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const markdown = "<details open>\n<summary>More</summary>\n\n- [ ] Task\n\n</details>";
+  const editor = createBlockEditor(host, markdown, {
+    label: "Description",
+    onChange: () => undefined,
+    inDialog: true,
+  });
+  const reached = vi.fn((event: KeyboardEvent) => event.defaultPrevented);
+  document.addEventListener("keydown", reached);
+
+  try {
+    const ce = host.querySelector<HTMLElement>(".tg-body .ce");
+    const text = ce?.firstChild;
+    if (!ce || !text) throw new Error("Expected a task inside the section");
+    const range = document.createRange();
+    range.setStart(text, 1);
+    range.collapse(true);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+
+    keydown(ce, { key: "Enter", metaKey: true });
+    expect(reached).toHaveBeenCalledTimes(1);
+    expect(reached).toHaveReturnedWith(false);
+    editor.flush();
+    // The task isn't checked.
+    expect(editor.markdown()).toBe(markdown);
+  } finally {
+    document.removeEventListener("keydown", reached);
+    editor.destroy();
+    host.remove();
+  }
+});
+
+it("in a dialog, lets Escape from a table cell reach the dialog", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const editor = createBlockEditor(host, "| A | B |\n| --- | --- |\n| 1 | 2 |", {
+    label: "Description",
+    onChange: () => undefined,
+    inDialog: true,
+  });
+  const reached = vi.fn((event: KeyboardEvent) => event.defaultPrevented);
+  document.addEventListener("keydown", reached);
+
+  try {
+    const cell = host.querySelector<HTMLElement>(".cell");
+    if (!cell) throw new Error("Expected a table cell");
+    cell.focus();
+    keydown(cell, { key: "Escape" });
+    expect(reached).toHaveBeenCalledTimes(1);
+    expect(reached).toHaveReturnedWith(false);
+    // The table isn't selected as a block: Escape went to the dialog.
+    expect(host.querySelector(".ed")?.classList.contains("blocksel")).toBe(false);
+  } finally {
+    document.removeEventListener("keydown", reached);
+    editor.destroy();
+    host.remove();
+  }
+});
+
+it("in a dialog, keeps Escape while blocks are selected, to clear the selection", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const editor = createBlockEditor(host, "One\n\nTwo", {
+    label: "Description",
+    onChange: () => undefined,
+    inDialog: true,
+  });
+  const root = host.querySelector<HTMLElement>(".ed");
+
+  try {
+    if (!root) throw new Error("Expected the editor");
+    root.focus();
+    keydown(root, { key: "a", metaKey: true });
+    expect(root.classList.contains("blocksel")).toBe(true);
+    const escape = keydown(root, { key: "Escape" });
+    expect(escape.defaultPrevented).toBe(true);
+    expect(root.classList.contains("blocksel")).toBe(false);
+  } finally {
+    editor.destroy();
+    host.remove();
+  }
+});
+
 it("opens Cmd-clicked links through backend.openUrl rather than window.open", () => {
   const host = document.body.appendChild(document.createElement("div"));
   const editor = createBlockEditor(host, "Read [the docs](https://example.test/docs).", {
@@ -266,7 +388,9 @@ it("keeps an HTML comment when text around it in one block is deleted", () => {
     range.collapse(true);
     document.getSelection()?.removeAllRanges();
     document.getSelection()?.addRange(range);
-    ce.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+    ce.dispatchEvent(
+      new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }),
+    );
     const saved = editor.markdown();
     expect(saved).toContain("<!-- m -->");
     expect(saved).toContain("Intrail");
@@ -425,15 +549,16 @@ it("duplicates blocks without the HTML comments inside their text", () => {
 });
 
 it("copies selected blocks without the HTML comments inside their text", () => {
-  const { editor, root, selectAll, done } = editorWith("A <!-- marker --> B");
+  const markdown = "**A<!-- one --><!-- two -->B** `<!-- literal -->`";
+  const { editor, root, selectAll, done } = editorWith(markdown);
   const clipboardData = new DataTransfer();
 
   try {
     selectAll();
     root.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, clipboardData }));
-    expect(clipboardData.getData("text/plain")).toBe("A  B");
+    expect(clipboardData.getData("text/plain")).toBe("**AB** `<!-- literal -->`");
     expect(clipboardData.getData("text/html")).not.toContain("<!--");
-    expect(editor.markdown()).toBe("A <!-- marker --> B");
+    expect(editor.markdown()).toBe(markdown);
   } finally {
     done();
   }

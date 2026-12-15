@@ -240,7 +240,13 @@ mod stream {
             tool_id
         }
 
-        fn tool_result(&self, tool_id: &str, content: &str, error: bool, details: &Value) {
+        fn tool_result(
+            &self,
+            tool_id: &str,
+            content: &(impl serde::Serialize + ?Sized),
+            error: bool,
+            details: &Value,
+        ) {
             emit(&self.base(json!({ "type": "user",
                 "message": { "role": "user", "content": [{ "type": "tool_result",
                     "tool_use_id": tool_id, "content": content, "is_error": error }] },
@@ -558,6 +564,16 @@ mod stream {
             }
         }
 
+        fn screenshot_turn(&self) {
+            let tool = self.tool("mcp__browser__screenshot", &json!({}), 1);
+            self.tool_result(&tool, &json!([
+                {"type":"text", "text":"Captured"},
+                {"type":"image", "source":{"type":"base64","media_type":"image/png","data":"c2hvdA=="}},
+                {"type":"image", "source":{"type":"url","url":"https://example.com/shot.png"}}
+            ]), false, &json!({}));
+            self.say("Done", 2);
+        }
+
         fn turn(&mut self, text: &str, lines: &mut impl Iterator<Item = String>, args: &[String]) {
             self.turns += 1;
             self.usage_turns += 1;
@@ -585,6 +601,7 @@ mod stream {
                     );
                     self.say("Thought it through", 2);
                 }
+                "screenshot" => self.screenshot_turn(),
                 "run" => {
                     let tool = self.tool("Bash", &json!({ "command": rest }), 1);
                     let output = format!("ran {rest}");

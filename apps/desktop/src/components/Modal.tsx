@@ -4,7 +4,8 @@ import type { ReactNode, RefObject } from "react";
 import { IconButton } from "./IconButton";
 import { CloseIcon } from "./Icons";
 
-type ModalSize = "standard" | "wide";
+/** large: most of the window, for long text like a pull request description; its body fills the height. */
+type ModalSize = "standard" | "wide" | "large";
 
 interface ModalProps {
   open: boolean;
@@ -21,6 +22,7 @@ interface ModalProps {
 const widths: Record<ModalSize, string> = {
   standard: "w-[min(520px,calc(100vw-48px))]",
   wide: "w-[min(640px,calc(100vw-48px))]",
+  large: "h-[min(880px,calc(100vh-80px))] w-[min(960px,calc(100vw-48px))]",
 };
 
 /** A focused, scroll-locked dialog with a shared header, body, and footer. */
@@ -64,7 +66,9 @@ export function Modal({
               <CloseIcon />
             </IconButton>
           </header>
-          <div className="flex min-h-0 flex-col gap-3.5 overflow-y-auto px-5 pt-1 pb-[18px]">
+          <div
+            className={`flex min-h-0 flex-col gap-3.5 overflow-y-auto px-5 pt-1 pb-[18px] ${size === "large" ? "flex-1" : ""}`}
+          >
             {children}
           </div>
           {footer !== undefined && (

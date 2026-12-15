@@ -2,7 +2,8 @@
 //! when a loop stops.
 //!
 //! A review is clean when it finished, covers the code as it is now, and came
-//! from a session that didn't change code, with nothing left open but nits.
+//! from a session that didn't change code, with no finding left open, nits
+//! included. Readiness counts open nits too, so the two agree.
 //! These rules are the core's, so editing a workflow can't loosen them.
 
 use std::path::Path;
@@ -21,7 +22,7 @@ use crate::service::Core;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReviewFacts {
-    /// What still needs addressing: everything open but nits.
+    /// What still needs addressing: every open finding, nits included.
     pub open: Vec<ReviewCommentId>,
     /// An agent decided against fixing a blocking finding, and no person has
     /// agreed.
@@ -195,10 +196,7 @@ impl Core {
             }),
             open: comments
                 .into_iter()
-                .filter(|comment| {
-                    comment.status == CommentStatus::Open
-                        && comment.severity != Some(CommentSeverity::Nit)
-                })
+                .filter(|comment| comment.status == CommentStatus::Open)
                 .map(|comment| comment.id)
                 .collect(),
             covered: current && independent,

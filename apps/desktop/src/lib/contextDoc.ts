@@ -274,11 +274,6 @@ export function htmlComments(html: string): string[] {
   return html.match(HTML_COMMENT) ?? [];
 }
 
-/** The editor's inline HTML without its HTML comments. */
-export function withoutHtmlComments(html: string): string {
-  return html.replace(HTML_COMMENT, "");
-}
-
 /** The text of inline HTML, with line breaks as newlines. */
 export function plainText(html: string): string {
   let out = "";

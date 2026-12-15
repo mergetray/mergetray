@@ -24,7 +24,6 @@ import {
   newId,
   plainText,
   toMarkdown,
-  withoutHtmlComments,
   type Block,
   type BlockType,
 } from "./contextDoc";
@@ -316,6 +315,11 @@ interface BlockEditorOptions {
    * Comment button; `section` is the heading the text is under.
    */
   onComment?: (quote: string, section: string | null) => void;
+  /**
+   * The editor is in a dialog: ⌘↩ is left to the dialog's main action, and
+   * Escape closes the dialog unless a menu or block selection of the editor's own is open.
+   */
+  inDialog?: boolean;
 }
 
 /** Where uploaded images are kept: the doc links to each by its local path. */
@@ -371,6 +375,20 @@ function keepLostComments(b: Block, before: readonly string[]) {
   if (lost.length > 0) b.hidden = joinHidden(b.hidden, asHidden(lost));
 }
 
+function withoutHtmlComments(html: string): string {
+  if (!html.includes("<!--")) return html;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_COMMENT);
+  let comment = walker.nextNode();
+  while (comment) {
+    const next = walker.nextNode();
+    comment.parentNode?.removeChild(comment);
+    comment = next;
+  }
+  return template.innerHTML;
+}
+
 /**
  * A copy of a block without its hidden comments, inside its text or before it:
  * those stay with the original rather than travel with copies. Code holds
@@ -408,6 +426,12 @@ export interface BlockEditor {
   update: (markdown: string, typeIn: boolean) => Promise<void>;
   /** Highlight these sections (by heading; null for the whole doc) as agents' edits. */
   mark: (sections: readonly (string | null)[]) => void;
+  /**
+   * The elements showing a section's blocks (by heading; null for the whole doc), as drawn now:
+   * none while the section is inside a closed collapsible section, and null if the doc has no
+   * such section.
+   */
+  sectionElements: (section: string | null) => HTMLElement[] | null;
   /** Whether the caret or a block selection is in the doc. */
   hasFocus: () => boolean;
   focusStart: () => void;
@@ -757,6 +781,10 @@ export function createBlockEditor(
     const found = sectionBlocks(blocks, marked);
     markedIds = new Set(blocks.flatMap((b, i) => (found.has(i) ? [b.id] : [])));
   };
+  // The marked sections collapsible sections' editors highlight: the whole doc, and those not
+  // found at the top level, as `sectionElements` looks for them.
+  const nestedMarks = () =>
+    marked.filter((section) => section === null || sectionBlocks(blocks, [section]).size === 0);
   // Collapsible sections' contents: an editor each, mounted after every render.
   const nested = new Map<string, BlockEditor>();
   // The table cell last focused, so the table's toolbar knows where to act.
@@ -1154,6 +1182,7 @@ export function createBlockEditor(
       label: `${plainText(b.html) || "Collapsible section"} contents`,
       scrollArea: options.scrollArea ?? null,
       ...(options.images ? { images: options.images } : {}),
+      ...(options.inDialog === true ? { inDialog: true } : {}),
       onChange: (md) => {
         // Undo swaps in copies of the blocks, so find the current one.
         const current = byId(id);
@@ -1162,6 +1191,8 @@ export function createBlockEditor(
       },
     });
     nested.set(id, inner);
+    // A toggle opened after an agent's edit landed highlights the edit inside it too.
+    inner.mark(nestedMarks());
   }
   function unmountNested() {
     nested.forEach((inner, id) => {
@@ -2909,6 +2940,15 @@ export function createBlockEditor(
   }
   function onKeyDown(e: KeyboardEvent) {
     if (foreign(e.target)) return;
+    if (
+      options.inDialog === true &&
+      ((e.key === "Enter" && isMod(e)) ||
+        (e.key === "Escape" &&
+          slash === null &&
+          selected.size === 0 &&
+          fmt?.dataset["mode"] !== "link"))
+    )
+      return;
     hideAll();
     const cell = closestIn(e.target, ".cell");
     if (cell) {
@@ -4080,6 +4120,9 @@ export function createBlockEditor(
   render();
 
   const load = (next: string) => {
+    // A loaded doc replaces any edit still waiting to be reported; it isn't an edit itself.
+    window.clearTimeout(changeTimer);
+    changeTimer = undefined;
     generation += 1;
     writing = false;
     root.contentEditable = "true";
@@ -4111,6 +4154,30 @@ export function createBlockEditor(
       blocks.forEach((b) => {
         blkEl(b.id)?.classList.toggle("ai-mark", markedIds.has(b.id));
       });
+      const inside = nestedMarks();
+      nested.forEach((inner) => {
+        inner.mark(inside);
+      });
+    },
+    sectionElements(section: string | null): HTMLElement[] | null {
+      const found = sectionBlocks(blocks, [section]);
+      if (found.size > 0)
+        return blocks.flatMap((b, i) => {
+          const el = found.has(i) ? blkEl(b.id) : null;
+          return el ? [el] : [];
+        });
+      // A collapsible section's contents are drawn by its own editor, and only while it's open.
+      for (const b of blocks) {
+        if (b.type !== "toggle") continue;
+        const inner = nested.get(b.id);
+        const els = inner
+          ? inner.sectionElements(section)
+          : sectionBlocks(parse(b.body), [section]).size > 0
+            ? []
+            : null;
+        if (els !== null) return els;
+      }
+      return null;
     },
     replace: async (next: string, animate: boolean) => {
       closePops();
