@@ -8,7 +8,16 @@ type TextInputVariant = "outline" | "ghost";
 
 interface TextInputProps extends Pick<
   ComponentPropsWithRef<"input">,
-  "ref" | "onKeyDown" | "onFocus" | "onBlur" | "autoComplete"
+  | "ref"
+  | "onKeyDown"
+  | "onFocus"
+  | "onBlur"
+  | "autoComplete"
+  | "role"
+  | "aria-controls"
+  | "aria-activedescendant"
+  | "aria-expanded"
+  | "aria-autocomplete"
 > {
   value: string;
   onChange: (value: string) => void;
@@ -80,6 +89,7 @@ export function TextInput({
   onFocus,
   onBlur,
   autoComplete,
+  ...accessibility
 }: TextInputProps) {
   const field = useFieldState();
   const isInvalid = invalid || field.invalid;
@@ -106,6 +116,7 @@ export function TextInput({
     >
       {iconLeft && <span className="shrink-0 text-[var(--text-muted)]">{iconLeft}</span>}
       <Input
+        {...accessibility}
         ref={ref ?? null}
         type={type}
         value={value}

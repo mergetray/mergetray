@@ -1820,6 +1820,15 @@ impl Core {
             if let Some(repository_id) = repository_id {
                 let _repository = db::require_repository(tx, repository_id)?;
             }
+            // Preparation reads the repository outside this transaction; a move
+            // now would leave the new worktree in the old repository.
+            if self.is_preparing(stream_id)? {
+                return Err(CoreError::Conflict {
+                    message: "This stream's working folder is being prepared, so it can't move to another repository now.".to_owned(),
+                    stream_id: Some(stream_id),
+                    repository_id: from,
+                });
+            }
             // A worktree (even a retired one) and a pull request belong to the
             // repository the stream is in now; moving would strand them.
             let pinned_by = if db::environment_for_stream(tx, stream_id)?.is_some() {
@@ -1849,6 +1858,7 @@ impl Core {
             stream.repository_id = repository_id;
             stream.updated_at = self.now();
             db::update_stream(tx, &stream)?;
+            self.follow_repository_default(tx, id, &stream)?;
             db::insert_event(
                 tx,
                 &self.event(

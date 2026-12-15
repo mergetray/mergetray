@@ -2,7 +2,7 @@ import { apiErrorOf } from "../api";
 import { useDispatch, useRepositories, useStreams } from "../api/queries";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
-import { repositoryLabel } from "../lib/repository";
+import { canChangeRepository, repositoryLabel } from "../lib/repository";
 import { ErrorNotice } from "./ErrorNotice";
 import { Menu, type MenuEntry } from "./Menu";
 import { WorkType } from "./WorkType";
@@ -23,8 +23,7 @@ export function StreamParent({
   const { stream } = detail.summary;
   const streams = useStreams();
   const repositories = useRepositories();
-  const movable =
-    detail.environment === null && detail.pullRequest === null && detail.sessions.length === 0;
+  const movable = canChangeRepository(detail);
   const repoLabel =
     detail.repository === null ? "No repository" : repositoryLabel(detail.repository.repository);
   const dispatch = useDispatch();
