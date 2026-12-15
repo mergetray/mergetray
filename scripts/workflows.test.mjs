@@ -85,3 +85,40 @@ test("release-drafter.yml guards draft release creation to mergetray/mergetray",
     "Expected release-drafter.yml draft job to guard execution to mergetray/mergetray",
   );
 });
+
+test("ci.yml keeps the required `check` status as a gate over lanes chosen by changed files", async () => {
+  const content = await readFile(new URL("ci.yml", workflowsDir), "utf8");
+  const { LANES } = await import("./ci-changes.mjs");
+
+  // A top-level paths filter would leave skipped PRs waiting for `check` forever.
+  const triggers = content.slice(content.indexOf("\non:"), content.indexOf("\npermissions:"));
+  assert.doesNotMatch(triggers, /paths(-ignore)?:/);
+
+  assert.match(content, /\n  changes:\n    runs-on: ubuntu-/);
+  for (const lane of LANES) {
+    assert.match(
+      content,
+      new RegExp(`\\n  ${lane}:\\n    needs: changes\\n    if: needs\\.changes\\.outputs\\.${lane} == 'true'\\n`),
+      `Expected a ${lane} job gated on the changes job`,
+    );
+    assert.match(
+      content,
+      new RegExp(`\\./scripts/check\\.sh --lane ${lane}\\n`),
+      `Expected the ${lane} job to run ./scripts/check.sh --lane ${lane}`,
+    );
+    const job = content.slice(content.indexOf(`\n  ${lane}:\n`));
+    const runner = job.match(/\n    runs-on: (\S+)/)?.[1];
+    assert.ok(
+      lane === "rust" ? runner?.startsWith("macos-") : runner?.startsWith("ubuntu-"),
+      `Unexpected runner for ${lane}: ${runner}`,
+    );
+  }
+
+  assert.match(
+    content,
+    new RegExp(
+      `\\n  check:\\n    if: always\\(\\)\\n    needs: \\[changes, ${LANES.join(", ")}\\]\\n    runs-on: ubuntu-`,
+    ),
+    "Expected a `check` gate job that always runs after every lane",
+  );
+});
