@@ -788,8 +788,47 @@ pub fn diff(before: &PullRequestSnapshot, after: &PullRequestSnapshot) -> Vec<Pu
     {
         changes.push(C::ReviewUpdated);
     }
-    if changes.is_empty() && before.updated_at != after.updated_at {
+    if changes.is_empty()
+        && before.updated_at != after.updated_at
+        && !only_base_moved(before, after)
+    {
         changes.push(C::Updated);
     }
     changes
+}
+
+/// Whether the only differences are ones GitHub makes when the base branch
+/// moves or checks/settings churn without settling: it bumps the update time,
+/// recomputes mergeability, diff stats, and thread outdatedness, or retargets a
+/// stacked PR's base branch. Nobody did anything on the pull request itself, so
+/// it isn't activity.
+fn only_base_moved(before: &PullRequestSnapshot, after: &PullRequestSnapshot) -> bool {
+    let mut after = after.clone();
+    after.updated_at.clone_from(&before.updated_at);
+    after.mergeable = before.mergeable;
+    after.merge_state.clone_from(&before.merge_state);
+    after.base_branch.clone_from(&before.base_branch);
+    after.additions = before.additions;
+    after.deletions = before.deletions;
+    after.changed_files = before.changed_files;
+    after.files.clone_from(&before.files);
+    after.filtered_additions = before.filtered_additions;
+    after.filtered_deletions = before.filtered_deletions;
+    after.merge_queue_enabled = before.merge_queue_enabled;
+    // ChecksFailed, ChecksPassed, and ChecksSettled are handled above;
+    // non-settling check changes (e.g. a check starting pending) aren't activity.
+    after.checks.clone_from(&before.checks);
+    if after.review_threads.len() == before.review_threads.len() {
+        for (after_thread, before_thread) in
+            after.review_threads.iter_mut().zip(&before.review_threads)
+        {
+            if after_thread.id == before_thread.id {
+                after_thread.outdated = before_thread.outdated;
+                after_thread.diff_hunk.clone_from(&before_thread.diff_hunk);
+            }
+        }
+    }
+    // Mentions are found by search, not the fetch; once seen they stay.
+    after.viewer_mentioned |= before.viewer_mentioned;
+    after == *before
 }
