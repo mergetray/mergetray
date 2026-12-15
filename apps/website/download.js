@@ -107,7 +107,6 @@ const STYLE = `
   color: var(--dl-body);
 }
 .mt-download ol strong { color: var(--dl-text); font-weight: 500; }
-.mt-download-note { margin: 12px 0 0; font-size: 13px; color: var(--dl-muted); line-height: 1.5; }
 .mt-download-error { margin: 0 0 4px; font-size: 14px; line-height: 1.55; color: var(--dl-body); }
 .mt-download-foot {
   display: flex;
@@ -232,8 +231,7 @@ function show(content) {
       <li>Double-click the archive to extract <strong>MergeTray.app</strong>.</li>
       <li>Drag it into your <strong>Applications</strong> folder.</li>
       <li>Open MergeTray. It walks you through setup and updates itself after that.</li>
-    </ol>
-    <p class="mt-download-note">If macOS blocks the app, don't override it. Report the exact message.</p>`;
+    </ol>`;
   details.querySelector("code").textContent = file;
   if (size) details.querySelector('[data-slot="size"]').textContent = ` · ${megabytes(size)}`;
   go.href = url;

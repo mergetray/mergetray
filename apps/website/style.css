@@ -18,6 +18,8 @@
   --lane: #3a3633;
   --accent: #f47a1f;
   --accent-soft: #f47a1f33;
+  --link: #ffc699;
+  --link-hover: #fbf8f3;
   --ok: #6ea685;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
 }
@@ -35,6 +37,8 @@
     --lane: #d3cbc0;
     --accent: #b84c06;
     --accent-soft: #b84c0633;
+    --link: var(--accent);
+    --link-hover: #1a1715;
     --ok: #2d7a52;
   }
 }
@@ -963,17 +967,17 @@ footer {
   border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
 }
 
-/* ---------- Coming soon ---------- */
-.coming-soon {
+/* ---------- Release ---------- */
+.release {
   border-top: 1px solid var(--line);
   margin-top: 56px;
   padding-top: 48px;
 }
-.coming-soon .status {
+.release .status {
   display: inline-block;
   margin-bottom: 14px;
 }
-.coming-soon h2 {
+.release h2 {
   font-family: Manrope, sans-serif;
   font-size: clamp(26px, 3.2vw, 36px);
   font-weight: 600;
@@ -982,20 +986,19 @@ footer {
   margin: 0 0 12px;
   max-width: 560px;
 }
-.coming-soon p {
+.release p {
   margin: 0;
   font-size: 16px;
   line-height: 1.6;
   color: var(--body);
   max-width: 560px;
 }
-.coming-soon a {
-  color: var(--text);
+.release a {
+  color: var(--link);
   text-decoration: underline;
-  text-underline-offset: 4px;
 }
-.coming-soon a:hover {
-  color: var(--accent);
+.release a:hover {
+  color: var(--link-hover);
 }
 
 @media (prefers-reduced-motion: reduce) {
