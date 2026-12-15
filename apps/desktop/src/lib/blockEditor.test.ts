@@ -191,6 +191,59 @@ it("hides HTML comments and saves them where they were", () => {
   }
 });
 
+it("keeps an HTML comment that is a block's only content when the doc syncs", () => {
+  const docs = ["- <!-- x -->\n\nText", "## <!-- x -->\n\nText", "> <!-- x -->\n\nText"];
+  for (const markdown of docs) {
+    const host = document.body.appendChild(document.createElement("div"));
+    const editor = createBlockEditor(host, markdown, {
+      label: "Description",
+      onChange: () => undefined,
+    });
+    const text = [...host.querySelectorAll<HTMLElement>(".ce")].at(-1)?.firstChild;
+
+    try {
+      if (!text) throw new Error("the doc's blocks didn't render");
+      // An edit elsewhere syncs every block from the screen, the comment's one too.
+      text.textContent = "Text!";
+      expect(editor.markdown()).toBe(`${markdown}!`);
+    } finally {
+      editor.destroy();
+      host.remove();
+    }
+  }
+});
+
+it("keeps an HTML comment when its block is typed in and emptied again", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const markdown = "- <!-- x -->\n\nText";
+  const editor = createBlockEditor(host, markdown, {
+    label: "Description",
+    onChange: () => undefined,
+  });
+  const root = host.querySelector<HTMLElement>(".ed");
+  const item = host.querySelector<HTMLElement>(".ce");
+
+  try {
+    if (!root || !item) throw new Error("the doc's blocks didn't render");
+    root.focus();
+    const range = document.createRange();
+    range.setStart(item, 0);
+    range.collapse(true);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+    // A character typed and deleted leaves the browser's <br> beside the comment.
+    item.appendChild(document.createElement("br"));
+    item.dispatchEvent(
+      new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }),
+    );
+    expect(item.querySelector("br")).toBeNull();
+    expect(editor.markdown()).toBe(markdown);
+  } finally {
+    editor.destroy();
+    host.remove();
+  }
+});
+
 it("keeps HTML comments when the blocks around them are cut, without copying them", () => {
   const host = document.body.appendChild(document.createElement("div"));
   const editor = createBlockEditor(host, "Intro\n\n<!-- marker -->\nNotes", {

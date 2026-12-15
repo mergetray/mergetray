@@ -140,4 +140,38 @@ describe("HTML comments", () => {
     expect(blocks.map((b) => plainText(b.html))).toEqual(["Text"]);
     expect(toMarkdown(blocks)).toBe(markdown);
   });
+
+  it("are hidden inside a block's text, and kept where they were", () => {
+    const markdown = [
+      "Intro <!-- marker --> tail",
+      "",
+      "## Title <!-- in heading -->",
+      "",
+      "- Item <!-- a --> end",
+      "",
+      "> Quote <!-- q -->",
+      "",
+      "Code `<!-- literal -->` stays",
+    ].join("\n");
+    const blocks = fromMarkdown(markdown);
+    expect(blocks.map((b) => plainText(b.html))).toEqual([
+      "Intro  tail",
+      "Title ",
+      "Item  end",
+      "Quote ",
+      "Code <!-- literal --> stays",
+    ]);
+    expect(toMarkdown(blocks)).toBe(markdown);
+  });
+
+  it("that HTML would close early stay text", () => {
+    const html = markdownToHtmlInline("<!-- a --!><img src=x onerror=alert(1)> -->");
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<!--");
+  });
+
+  it("typed as text stay text", () => {
+    const typed = "x &lt;!-- not hidden --&gt; y";
+    expect(markdownToHtmlInline(htmlToMarkdownInline(typed))).toBe(typed);
+  });
 });

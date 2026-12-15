@@ -465,6 +465,10 @@ function codeText(node: Node): string {
   return out;
 }
 
+function hasComment(node: Node): boolean {
+  return document.createTreeWalker(node, NodeFilter.SHOW_COMMENT).nextNode() !== null;
+}
+
 /** Keep only the editor's inline tags: b, i, u, s, code, mark, a (web links), br. */
 function clean(html: string): string {
   const d = document.createElement("template");
@@ -502,10 +506,11 @@ function clean(html: string): string {
     if (tag === "a" && !/^(https?:|mailto:)/.test(el.getAttribute("href") ?? ""))
       el.replaceWith(...el.childNodes);
   });
+  // Hidden HTML comments have no text but are content: they save with the block.
   d.content.querySelectorAll("b,i,u,s,code,mark,a,sup,var").forEach((el) => {
-    if (!el.textContent && !el.querySelector("br")) el.remove();
+    if (!el.textContent && !el.querySelector("br") && !hasComment(el)) el.remove();
   });
-  if (!d.content.textContent) return "";
+  if (!d.content.textContent && !hasComment(d.content)) return "";
   return d.innerHTML.replace(/\u200b/g, "").replace(/<br>$/, "");
 }
 
@@ -2688,7 +2693,12 @@ export function createBlockEditor(
     const ce = closestIn(e.target, ".cap") ?? curCe();
     const b = ce && blockOf(ce);
     if (!ce || !b) return;
-    if (!ce.textContent && !ce.querySelector("img")) ce.innerHTML = "";
+    // An emptied block loses the browser's stray <br>s, but not the hidden comments it holds.
+    if (!ce.textContent && !ce.querySelector("img")) {
+      [...ce.childNodes].forEach((n) => {
+        if (n.nodeType !== Node.COMMENT_NODE && !hasComment(n)) n.remove();
+      });
+    }
     if (ce.classList.contains("cap")) {
       const cap = clean(ce.innerHTML);
       if (cap !== b.cap) stale(b.id);

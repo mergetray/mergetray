@@ -185,3 +185,55 @@ it("hides the HTML comments in a CodeRabbit pull request description", () => {
   expect(rendered).not.toContain("<!--");
   expect(rendered).toContain("## Summary by CodeRabbit");
 });
+
+it("keeps the space between bold and a link or code next to it", () => {
+  expect(githubMarkdown('See <a href="https://example.com">guide</a><strong> now</strong>.')).toBe(
+    "See [guide](https://example.com) **now**.",
+  );
+  expect(githubMarkdown("<strong>Run </strong>`make`")).toBe("**Run** `make`");
+});
+
+it("keeps line breaks at the edges of bold", () => {
+  const rendered = githubMarkdown("<strong>First<br><br></strong>\nSecond");
+  expect(rendered).toMatch(/^\*\*First\*\*\n\n+Second$/);
+  expect(parseMarkdown(rendered)).toHaveLength(2);
+});
+
+it("converts many unclosed tags in linear time", () => {
+  // 50,000 unclosed tags take a quadratic pattern many seconds and a linear one milliseconds,
+  // so the limit leaves room for a slow runner.
+  const unclosed = [
+    "<strong ",
+    "<b ",
+    "<em ",
+    "<i ",
+    "<img ",
+    "<span ",
+    "<dl ",
+    "<h2 ",
+    "<h2><details>",
+    "<relative-time>",
+    "<a ",
+    "<a>",
+    "<code ",
+    "<code>",
+    "<!--",
+  ];
+  for (const tag of unclosed) {
+    const started = performance.now();
+    githubMarkdown(tag.repeat(50_000));
+    expect(performance.now() - started, tag).toBeLessThan(1_500);
+  }
+});
+
+it("still converts tags whose content holds other tags", () => {
+  expect(githubMarkdown('<a href="https://example.com"><b>Docs</b></a>')).toBe(
+    "[**Docs**](https://example.com)",
+  );
+  const heading = "<h3><details><summary>Walkthrough</summary>\n\nText\n\n</details></h3>";
+  expect(githubMarkdown(heading)).toContain("<details><summary>Walkthrough</summary>");
+  const inner = "<h3><details><summary>X</summary><h4>Y</h4>\n\nText\n\n</details></h3>";
+  expect(githubMarkdown(inner)).toContain("<details><summary>X</summary>");
+  expect(githubMarkdown(inner)).not.toContain("### <details>");
+  expect(githubMarkdown("A <!-- one --> B <!-- two --> C")).toBe("A  B  C");
+});

@@ -13,7 +13,13 @@ export function githubMarkdown(text: string): string {
     .replace(/^\n+/, "");
 }
 
-const CODE_SEGMENT = /(<code\b[^>]*>[\s\S]*?<\/code>|`[^`\n]*`)/i;
+/*
+ * Comment bodies are untrusted, so every pattern here stays linear when tags
+ * don't close: a tag's attributes match `[^<>]*`, which stops at the next tag,
+ * and an element's content can't run past the next tag of its own kind.
+ * Otherwise each of `"<span ".repeat(n)` would scan to the end of the text.
+ */
+const CODE_SEGMENT = /(<code\b[^<>]*>(?:(?!<code\b)[\s\S])*?<\/code>|`[^`\n]*`)/i;
 const IMAGE_DEST = String.raw`(?:<[^<>\n]*>|(?:[^()<>\s]|\([^()\s]*\))+)`;
 const LINKED_IMAGE = new RegExp(
   String.raw`\[!\[([^\]\n]*)\]\(${IMAGE_DEST}(?:\s+"[^"\n]*")?\)\]\((${IMAGE_DEST})(?:\s+"[^"\n]*")?\)`,
@@ -70,7 +76,7 @@ function visibleCellText(cell: string): string {
     chunk
       .replace(MARKDOWN_IMAGE, " ")
       .replace(MARKDOWN_LINK, "$1")
-      .replace(/<[^>]+>/g, " "),
+      .replace(/<[^<>]+>/g, " "),
   );
 }
 
@@ -111,16 +117,31 @@ function cleanTableCell(cell: string): string {
   );
 }
 
+/** Drops `<!-- … -->` comments. An unclosed one stays text, as it did as a regex. */
+function stripComments(text: string): string {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const open = text.indexOf("<!--", from);
+    if (open < 0) break;
+    const close = text.indexOf("-->", open + 4);
+    if (close < 0) break;
+    out += text.slice(from, open);
+    from = close + 3;
+  }
+  return out + text.slice(from);
+}
+
 function clean(text: string): string {
-  return text
-    .replace(/^.*\|.*$/gm, cleanTableRow)
-    .replace(/<!--[\s\S]*?-->/g, "")
+  return stripComments(text.replace(/^.*\|.*$/gm, cleanTableRow))
     .replace(/^ {0,3}\[[^\]\n]+\]:[ \t]*\S[^\n]*(?:\n|$)/gm, "")
-    .split(/(<a\b[^>]*>[\s\S]*?<\/a>|<code\b[^>]*>[\s\S]*?<\/code>|`[^`\n]*`)/i)
+    .split(
+      /(<a\b[^<>]*>(?:(?!<a\b)[\s\S])*?<\/a>|<code\b[^<>]*>(?:(?!<code\b)[\s\S])*?<\/code>|`[^`\n]*`)/i,
+    )
     .map((part, index) =>
       index % 2 === 1
         ? part
-            .replace(/^<code\b[^>]*>([\s\S]*?)<\/code>$/i, codeSpan)
+            .replace(/^<code\b[^<>]*>([\s\S]*?)<\/code>$/i, codeSpan)
             .replace(
               /^<a\b[^>]*?href="([^"]*)"[^>]*>([\s\S]*?)<\/a>$/i,
               (_match, href: string, label: string) => {
@@ -134,19 +155,28 @@ function clean(text: string): string {
 }
 
 function inlineHtml(text: string): string {
+  // See CODE_SEGMENT: every pattern stops at the next tag, so unclosed ones stay linear.
+  // A heading that wraps a collapsible is unwrapped. Its content may hold other headings, and
+  // stops only at the next heading that wraps a collapsible.
   return text
-    .replace(/<h[1-6]\b[^>]*>\s*(<details\b[\s\S]*?<\/details>)\s*<\/h[1-6]>/gi, "$1")
-    .replace(/<h([1-6])\b[^>]*>/gi, (_match, level: string) => `\n\n${"#".repeat(Number(level))} `)
+    .replace(
+      /<h[1-6]\b[^<>]*>\s*(<details\b(?:(?!<h[1-6]\b[^<>]*>\s*<details\b)[\s\S])*?<\/details>)\s*<\/h[1-6]>/gi,
+      "$1",
+    )
+    .replace(
+      /<h([1-6])\b[^<>]*>/gi,
+      (_match, level: string) => `\n\n${"#".repeat(Number(level))} `,
+    )
     .replace(/<\/h[1-6]>/gi, "\n\n")
     .replace(/<\/(?:dt|dd)>/gi, "\n\n")
-    .replace(/<\/?(?:dl|dt|dd)\b[^>]*>/gi, "")
-    .replace(/<img\b[^>]*>/gi, "")
+    .replace(/<\/?(?:dl|dt|dd)\b[^<>]*>/gi, "")
+    .replace(/<img\b[^<>]*>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<relative-time\b[^>]*>([\s\S]*?)<\/relative-time>/gi, "$1")
-    .replace(/<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\b[^>]*>/gi, "")
-    .replace(/<(b|strong|i|em)\b[^>]*>([^<]*?)<\/\1>/gi, emphasis)
-    .replace(/<\/?(?:b|strong)\b[^>]*>/gi, "**")
-    .replace(/<\/?(?:i|em)\b[^>]*>/gi, "*");
+    .replace(/<relative-time\b[^<>]*>([^<]*)<\/relative-time>/gi, "$1")
+    .replace(/<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\b[^<>]*>/gi, "")
+    .replace(/<(b|strong|i|em)\b[^<>]*>([^<]*?)<\/\1>/gi, emphasis)
+    .replace(/<\/?(?:b|strong)\b[^<>]*>/gi, "**")
+    .replace(/<\/?(?:i|em)\b[^<>]*>/gi, "*");
 }
 
 /**
@@ -163,10 +193,13 @@ function emphasis(
   const text = content.trim();
   if (text === "") return content;
   const mark = /^(?:b|strong)$/i.test(tag) ? "**" : "*";
-  // An edge space next to one already outside isn't doubled.
-  const spaced = (char: string | undefined) => char === undefined || /\s/.test(char);
-  const before = spaced(whole[offset - 1]) ? "" : (/^\s*/.exec(content)?.[0] ?? "");
-  const after = spaced(whole[offset + match.length]) ? "" : (/\s*$/.exec(content)?.[0] ?? "");
+  // An edge space next to one already outside isn't doubled, but line breaks are kept. The
+  // text may end where a link or code was split out, so an edge with nothing beside it keeps
+  // its spaces.
+  const edge = (space: string, beside: string | undefined) =>
+    beside !== undefined && /\s/.test(beside) ? space.replace(/[^\n]/g, "") : space;
+  const before = edge(/^\s*/.exec(content)?.[0] ?? "", whole[offset - 1]);
+  const after = edge(/\s*$/.exec(content)?.[0] ?? "", whole[offset + match.length]);
   return `${before}${mark}${text}${mark}${after}`;
 }
 

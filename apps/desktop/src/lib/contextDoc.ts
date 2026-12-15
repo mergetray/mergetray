@@ -249,7 +249,22 @@ export function decodeEntities(text: string): string {
   });
 }
 
-const TOKEN = /<(\/?)([a-zA-Z]+)([^>]*)>|([^<]+)/g;
+// HTML comments come first: they're hidden text, kept as they are.
+const TOKEN = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z]+)([^>]*)>|([^<]+)/g;
+
+/**
+ * An HTML comment at the start of `s` that the HTML parser reads back as the
+ * same one comment. Others, like `<!-- a --!> b -->`, stay text: as HTML they
+ * would end early and the rest would become markup.
+ */
+function inlineComment(s: string): string | null {
+  const m = /^<!--([\s\S]*?)-->/.exec(s);
+  const body = m?.[1];
+  if (m === null || body === undefined) return null;
+  if (/^-?>/.test(body) || body.includes("--!>") || body.includes("<!--") || body.endsWith("<!-"))
+    return null;
+  return m[0];
+}
 
 /** The text of inline HTML, with line breaks as newlines. */
 export function plainText(html: string): string {
@@ -324,6 +339,13 @@ export function markdownToHtmlInline(s: string): string {
         out += escapeHtml(run);
         i += run.length;
       }
+      continue;
+    }
+    const comment = inlineComment(rest);
+    if (comment !== null) {
+      // Hidden in the editor, as GitHub hides it, and saved where it was.
+      out += comment;
+      i += comment.length;
       continue;
     }
     if (rest.startsWith("<br>")) {
@@ -473,7 +495,7 @@ function escapeText(text: string): string {
     .replace(/([*`[])/g, "\\$1")
     .replace(/~~/g, "\\~\\~")
     .replace(/==/g, "\\=\\=")
-    .replace(/<(?=br>|u>|\/u>|https?:|mailto:)/gi, "\\<")
+    .replace(/<(?=br>|u>|\/u>|!--|https?:|mailto:)/gi, "\\<")
     .replace(/:([a-z0-9_+-]+):/g, (whole, name: string) =>
       EMOJI[name] === undefined ? whole : `\\${whole}`,
     );
@@ -499,7 +521,11 @@ export function htmlToMarkdownInline(html: string): string {
   const links: { href: string; start: number }[] = [];
   let literal: { tag: "code" | "sup" | "var"; text: string } | null = null;
   for (const match of html.matchAll(TOKEN)) {
-    const [, closing, rawTag, attrs, text] = match;
+    const [whole, closing, rawTag, attrs, text] = match;
+    if (whole.startsWith("<!--")) {
+      if (!literal) out += whole;
+      continue;
+    }
     if (text !== undefined) {
       const decoded = decodeEntities(text).replace(/\u200b/g, "");
       if (literal) literal.text += decoded;
@@ -593,7 +619,13 @@ function hiddenMarkdown(hidden: string, first: boolean, empty: boolean): string 
 export function toMarkdown(blocks: readonly Block[]): string {
   // Empty paragraphs are only spacing in the editor; they don't save, unless they hold comments.
   const written = blocks.filter(
-    (b) => !(b.type === "p" && plainText(b.html).trim() === "" && b.hidden === ""),
+    (b) =>
+      !(
+        b.type === "p" &&
+        plainText(b.html).trim() === "" &&
+        b.hidden === "" &&
+        !b.html.includes("<!--")
+      ),
   );
   let out = "";
   let prev: Block | null = null;
