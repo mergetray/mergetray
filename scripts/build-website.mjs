@@ -17,7 +17,8 @@ import { publishUpdate } from "./publish-update.mjs";
 async function defaultBuildSite(output) {
   await cp(new URL("../apps/website/", import.meta.url), output, {
     recursive: true,
-    // Vite bundles these into the homepage.
+    // Vite bundles these into the homepage. header.js and download.js are
+    // also loaded as is by /updates and the docs, so they're copied too.
     filter: (path) => !/\/(homepage|module|typing|how-it-works)\.js$/.test(path),
   });
   execFileSync(
@@ -28,7 +29,8 @@ async function defaultBuildSite(output) {
       "exec",
       "vite",
       "build",
-      "../website",
+      "--config",
+      "vite.website.config.ts",
       "--outDir",
       fileURLToPath(output),
     ],

@@ -2,10 +2,30 @@
 
 The public website lives in `apps/website` in the app repository. It is static
 HTML, CSS, SVG, and lightweight ES modules (`homepage.js`, `how-it-works.js`,
-`module.js`, `typing.js`, and `updates/release.js`). `scripts/build-website.mjs`
-bundles `homepage.js` with Vite (sharing the Three.js exploded-module scene from
+`module.js`, `typing.js`, `header.js`, `download.js`, and `updates/release.js`).
+`header.js` gives the sticky site header its edge once the page scrolls, and
+`download.js` turns every `a[data-download]` link into the download dialog; the
+updates page and the docs load both as is. `scripts/build-website.mjs` builds
+the site with Vite through `apps/desktop/vite.website.config.ts` (bundling
+`homepage.js` with the Three.js exploded-module scene from
 `apps/desktop/src/lib/explodedModule`), copies `@plausible-analytics/tracker`
 for privacy-friendly analytics, and builds the docs into `dist/website/docs`.
+
+## Development
+
+The website and the docs are separate dev servers that link to each other, so
+run both:
+
+```sh
+pnpm dev:website   # http://127.0.0.1:8080, with hot reload
+pnpm dev:docs      # http://127.0.0.1:4321/docs/, with hot reload
+```
+
+The website server redirects `/docs` to the docs server and proxies
+`/updates/latest.json` from mergetray.com, so the download dialog shows the live
+release. In development the docs' Home, Updates and Download links, and the
+`download.js` script they load, come from the website server; without it the
+Download button falls back to a dead link.
 
 ## Docs
 
@@ -17,13 +37,9 @@ the MergeTray look in `apps/docs/src/styles/theme.css`. Starlight builds for the
 `dist/website/docs`. The build also writes a search index (Pagefind) and
 `llms.txt`, `llms-full.txt` and `llms-small.txt` for agents.
 
-```sh
-pnpm dev:docs   # http://localhost:4321/docs/, with hot reload
-```
-
 Write links between docs pages with the base, as in `/docs/installation/`.
-Links to the rest of the site, like `/updates/`, only resolve in the full
-preview below. Most sidebar sections in `apps/docs/astro.config.mjs`
+Links to the rest of the site, like `/updates/`, resolve in the full preview
+below (or against the website dev server, for the header links). Most sidebar sections in `apps/docs/astro.config.mjs`
 autogenerate from their content directories; only the top-level **Get started**
 section lists pages manually.
 

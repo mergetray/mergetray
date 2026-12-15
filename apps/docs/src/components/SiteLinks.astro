@@ -1,29 +1,60 @@
 ---
-// Replaces Starlight's social icons with links to the rest of mergetray.com and GitHub.
-// Site links are outside the docs, so they are not prefixed with the /docs base.
-const links = [
-  { label: "Home", href: "/", external: false },
-  { label: "Updates", href: "/updates/", external: false },
-  { label: "GitHub", href: "https://github.com/mergetray/mergetray", external: true },
-];
+// Replaces Starlight's social icons with the same links as the mergetray.com
+// header. Site links are outside the docs, so they are not prefixed with the
+// /docs base. In development the rest of the site is its own server (the
+// website's, on 8080), so they point there.
+const site = import.meta.env.DEV ? "http://127.0.0.1:8080" : "";
 ---
 
-{
-  links.map(({ label, href, external }) => (
-    <a {href} target={external ? "_blank" : undefined} rel={external ? "noopener noreferrer" : undefined}>
-      {label}
-    </a>
-  ))
-}
+<a href={`${site}/`}>Home</a>
+<a class="site-github" href="https://github.com/mergetray/mergetray">
+  <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
+    <path
+      fill="currentColor"
+      d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"
+    ></path>
+  </svg>
+  <span>GitHub</span>
+</a>
+<a href={`${site}/updates/`}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 11-1.6-3.9M13.5 2.5v3h-3" /></svg><span>Updates</span></a>
+<a class="site-download" href={`${site}/updates/`} data-download><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.5 7l3.5 3.5L11.5 7M3 13.5h10" /></svg><span>Download</span></a>
+{/* The site's download dialog: says what you're getting, then downloads it. */}
+<script is:inline type="module" src={`${site}/download.js`}></script>
 
 <style>
   a {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
     color: var(--sl-color-gray-2);
-    font-size: var(--sl-text-sm);
+    font-size: 14px;
     font-weight: 500;
     text-decoration: none;
+    transition: color 150ms ease;
   }
   a:hover {
-    color: var(--sl-color-text-accent);
+    color: var(--sl-color-white);
+  }
+  /* The app's "New stream" button, as on the home page: the brand orange as a
+     1px border around a fill darkened 18%, so white text passes WCAG AA. */
+  a.site-download {
+    --app-accent: #f26c47;
+    gap: 6px;
+    min-height: 32px;
+    padding: 5px 11px 5px 9px;
+    border: 1px solid var(--app-accent);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--app-accent) 82%, #000);
+    color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;
+    font-size: 13px;
+    transition: background-color 150ms ease;
+  }
+  a.site-download:hover {
+    color: #fff;
+    background: color-mix(in srgb, var(--app-accent) 72%, #000);
+  }
+  :global([data-theme="light"]) a.site-download {
+    --app-accent: #c03d19;
   }
 </style>

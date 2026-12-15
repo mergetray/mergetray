@@ -1,6 +1,8 @@
 import { Pen } from "../desktop/src/lib/explodedModule/pen";
 import { mountExplodedModule } from "../desktop/src/lib/explodedModule/scene";
 import { mountHowItWorks } from "./how-it-works";
+import "./header";
+import "./download";
 import { STORY } from "./module";
 import { startTyping } from "./typing";
 
