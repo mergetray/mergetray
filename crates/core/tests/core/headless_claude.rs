@@ -99,6 +99,30 @@ fn headless_stream(h: &Harness, title: &str) -> (CloneFixture, StreamId) {
 }
 
 #[test]
+fn claude_tool_images_are_loaded_separately_from_the_transcript() {
+    let h = harness();
+    let (_fixture, stream) = headless_stream(&h, "Screenshots");
+    let session = h.start_headless(stream, "screenshot").unwrap();
+    let detail = h.wait_for_turns(session.id, 1);
+    let mut images = detail.items.iter().filter_map(|record| {
+        if let SessionItem::ToolImage { source, data_url } = &record.item {
+            assert!(data_url.is_empty());
+            Some(source)
+        } else {
+            None
+        }
+    });
+    let source = images.next().unwrap();
+    assert!(images.next().is_none());
+    assert_eq!(
+        h.core.session_image(session.id, source).unwrap(),
+        "data:image/png;base64,c2hvdA=="
+    );
+    let other = h.start_headless(stream, "reply done").unwrap();
+    assert!(h.core.session_image(other.id, source).is_err());
+}
+
+#[test]
 fn claude_runs_inside_mergetray_and_records_its_turn() {
     let h = harness();
     let (_fixture, stream) = headless_stream(&h, "Headless");

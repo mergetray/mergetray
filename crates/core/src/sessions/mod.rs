@@ -294,6 +294,12 @@ pub enum SessionItem {
     Plan {
         text: String,
     },
+    ToolImage {
+        source: String,
+        // Stored separately so transcript refreshes never carry image bytes.
+        #[serde(skip)]
+        data_url: String,
+    },
     ToolCall {
         name: String,
         status: ItemStatus,
