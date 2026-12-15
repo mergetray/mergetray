@@ -133,16 +133,33 @@ function clean(text: string): string {
     .join("");
 }
 
+function stripRepeatedly(text: string, pattern: RegExp): string {
+  let previous: string;
+  let current = text;
+  do {
+    previous = current;
+    current = current.replace(pattern, "");
+  } while (current !== previous);
+  return current;
+}
+
 function inlineHtml(text: string): string {
-  return text
-    .replace(/<h[1-6]\b[^>]*>\s*(<details\b[\s\S]*?<\/details>)\s*<\/h[1-6]>/gi, "$1")
-    .replace(/<h([1-6])\b[^>]*>/gi, (_match, level: string) => `\n\n${"#".repeat(Number(level))} `)
-    .replace(/<\/h[1-6]>/gi, "\n\n")
-    .replace(/<\/(?:dt|dd)>/gi, "\n\n")
-    .replace(/<\/?(?:dl|dt|dd)\b[^>]*>/gi, "")
-    .replace(/<\/?(?:img|picture|source)\b[^>]*>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<(b|strong|i|em)\b[^>]*>\s*<\/\1>/gi, "")
+  const withoutMedia = stripRepeatedly(
+    text
+      .replace(/<h[1-6]\b[^>]*>\s*(<details\b[\s\S]*?<\/details>)\s*<\/h[1-6]>/gi, "$1")
+      .replace(
+        /<h([1-6])\b[^>]*>/gi,
+        (_match, level: string) => `\n\n${"#".repeat(Number(level))} `,
+      )
+      .replace(/<\/h[1-6]>/gi, "\n\n")
+      .replace(/<\/(?:dt|dd)>/gi, "\n\n")
+      .replace(/<\/?(?:dl|dt|dd)\b[^>]*>/gi, ""),
+    /<\/?(?:img|picture|source)\b[^>]*>/gi,
+  );
+  return stripRepeatedly(
+    withoutMedia.replace(/<br\s*\/?>/gi, "\n"),
+    /<(b|strong|i|em)\b[^>]*>\s*<\/\1>/gi,
+  )
     .replace(/<(?:b|strong)\b[^>]*>([ \t]*)/gi, opening("**"))
     .replace(/([ \t]*)<\/(?:b|strong)>/gi, closing("**"))
     .replace(/<(?:i|em)\b[^>]*>([ \t]*)/gi, opening("*"))

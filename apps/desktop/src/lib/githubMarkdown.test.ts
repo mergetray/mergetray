@@ -150,6 +150,7 @@ describe("CodeRabbit's markup", () => {
     expect(githubMarkdown('<strong><img src="x"></strong>')).toBe("");
     expect(githubMarkdown('Before <b><img src="x"> </b> after')).toBe("Before  after");
     expect(githubMarkdown('<em><picture><source srcset="a"><img src="b"></picture></em>')).toBe("");
+    expect(githubMarkdown('<b><em><img src="x"></em></b>')).toBe("");
     expect(githubMarkdown("<b> </b>")).toBe("");
     const blocks = parseMarkdown(githubMarkdown('<strong><img src="x"></strong>\n\nBody'));
     expect(blocks).toEqual([{ kind: "paragraph", parts: [{ kind: "text", text: "Body" }] }]);

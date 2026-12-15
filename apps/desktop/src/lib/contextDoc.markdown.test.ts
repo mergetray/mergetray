@@ -89,5 +89,7 @@ describe("HTML comments", () => {
   it("stay text when other text shares their line", () => {
     const [block] = fromMarkdown("<!-- a --> b");
     expect(plainText(block?.html ?? "")).toBe("<!-- a --> b");
+    const [interleaved] = fromMarkdown("<!-- a --> <!<!-- x -->-- y -->");
+    expect(plainText(interleaved?.html ?? "")).toBe("<!-- a --> <!<!-- x -->-- y -->");
   });
 });

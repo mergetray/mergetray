@@ -716,16 +716,35 @@ function commentLines(lines: readonly string[], start: number): number {
   let end = start;
   while (COMMENT_START.test(lines[end] ?? "")) {
     let closed = false;
+    let inComment = false;
     for (let j = end; j < lines.length; j += 1) {
-      const rest = lines
-        .slice(end, j + 1)
-        .join("\n")
-        .replace(/<!--[\s\S]*?-->/g, "");
-      if (rest.includes("<!--")) continue;
-      if (rest.trim() !== "") return end - start;
-      end = j + 1;
-      closed = true;
-      break;
+      const line = lines[j] ?? "";
+      let pos = 0;
+      while (pos < line.length) {
+        if (inComment) {
+          const close = line.indexOf("-->", pos);
+          if (close === -1) {
+            pos = line.length;
+          } else {
+            inComment = false;
+            pos = close + 3;
+          }
+        } else {
+          while (pos < line.length && /\s/.test(line[pos] ?? "")) pos += 1;
+          if (pos >= line.length) break;
+          if (line.startsWith("<!--", pos)) {
+            inComment = true;
+            pos += 4;
+          } else {
+            return end - start;
+          }
+        }
+      }
+      if (!inComment) {
+        end = j + 1;
+        closed = true;
+        break;
+      }
     }
     if (!closed) break;
   }
