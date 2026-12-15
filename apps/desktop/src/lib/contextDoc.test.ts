@@ -170,6 +170,15 @@ describe("HTML comments", () => {
     expect(html).not.toContain("<!--");
   });
 
+  it("that don't close are read in linear time", () => {
+    // 20,000 openers take a quadratic scan seconds and a linear one milliseconds.
+    for (const text of ["x " + "<!--".repeat(20_000), "x " + "<!--".repeat(20_000) + "-->"]) {
+      const started = performance.now();
+      markdownToHtmlInline(text);
+      expect(performance.now() - started).toBeLessThan(1_500);
+    }
+  });
+
   it("typed as text stay text", () => {
     const typed = "x &lt;!-- not hidden --&gt; y";
     expect(markdownToHtmlInline(htmlToMarkdownInline(typed))).toBe(typed);

@@ -244,6 +244,39 @@ it("keeps an HTML comment when its block is typed in and emptied again", () => {
   }
 });
 
+it("keeps an HTML comment when text around it in one block is deleted", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const editor = createBlockEditor(host, "Intro <!-- m --> tail\n\nNext", {
+    label: "Description",
+    onChange: () => undefined,
+  });
+  const root = host.querySelector<HTMLElement>(".ed");
+  const ce = host.querySelector<HTMLElement>(".ce");
+
+  try {
+    const start = ce?.firstChild;
+    const end = ce?.lastChild;
+    if (!root || !ce || !start || !end) throw new Error("the doc's blocks didn't render");
+    root.focus();
+    // The browser deletes a selection inside one block itself, comment node and all.
+    const range = document.createRange();
+    range.setStart(start, 4);
+    range.setEnd(end, 2);
+    range.deleteContents();
+    range.collapse(true);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+    ce.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+    const saved = editor.markdown();
+    expect(saved).toContain("<!-- m -->");
+    expect(saved).toContain("Intrail");
+    expect(host.textContent).not.toContain("<!--");
+  } finally {
+    editor.destroy();
+    host.remove();
+  }
+});
+
 it("keeps HTML comments when the blocks around them are cut, without copying them", () => {
   const host = document.body.appendChild(document.createElement("div"));
   const editor = createBlockEditor(host, "Intro\n\n<!-- marker -->\nNotes", {
@@ -315,5 +348,110 @@ it("keeps a trailing HTML comment when text is pasted into its empty paragraph",
   } finally {
     editor.destroy();
     host.remove();
+  }
+});
+
+function editorWith(markdown: string) {
+  const host = document.body.appendChild(document.createElement("div"));
+  const editor = createBlockEditor(host, markdown, {
+    label: "Description",
+    onChange: () => undefined,
+  });
+  const root = host.querySelector<HTMLElement>(".ed");
+  if (!root) throw new Error("the editor didn't render");
+  const selectAll = () => {
+    root.focus();
+    root.dispatchEvent(new KeyboardEvent("keydown", { key: "a", metaKey: true }));
+  };
+  const done = () => {
+    editor.destroy();
+    host.remove();
+  };
+  return { editor, root, selectAll, done };
+}
+
+const count = (text: string, part: string) => text.split(part).length - 1;
+
+it("keeps HTML comments inside the text of blocks that are cut, without copying them", () => {
+  const { editor, root, selectAll, done } = editorWith("Intro\n\nNotes <!-- marker --> end");
+  const clipboardData = new DataTransfer();
+
+  try {
+    selectAll();
+    root.dispatchEvent(new ClipboardEvent("cut", { bubbles: true, clipboardData }));
+    expect(clipboardData.getData("text/plain")).not.toContain("<!--");
+    expect(clipboardData.getData("text/html")).not.toContain("<!--");
+    expect(editor.markdown()).toBe("<!-- marker -->");
+  } finally {
+    done();
+  }
+});
+
+it("keeps HTML comments inside the text a selection across blocks deletes", () => {
+  const { editor, root, done } = editorWith("Intro <!-- a --> more\n\nOutro");
+  const [intro, outro] = [...root.querySelectorAll<HTMLElement>(".ce")].map((ce) => ce.firstChild);
+
+  try {
+    if (!intro || !outro) throw new Error("the doc's blocks didn't render");
+    root.focus();
+    const range = document.createRange();
+    range.setStart(intro, 2);
+    range.setEnd(outro, 1);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+    root.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }));
+    expect(count(editor.markdown(), "<!-- a -->")).toBe(1);
+  } finally {
+    done();
+  }
+});
+
+it("duplicates blocks without the HTML comments inside their text", () => {
+  const { editor, root, selectAll, done } = editorWith(
+    "A <!-- marker --> B\n\n| x <!-- cell --> |\n| --- |\n| y |",
+  );
+
+  try {
+    selectAll();
+    root.dispatchEvent(new KeyboardEvent("keydown", { key: "d", metaKey: true }));
+    const saved = editor.markdown();
+    expect(count(saved, "A <!-- marker --> B")).toBe(1);
+    expect(count(saved, "A  B")).toBe(1);
+    expect(count(saved, "<!-- marker -->")).toBe(1);
+    expect(count(saved, "<!-- cell -->")).toBe(1);
+  } finally {
+    done();
+  }
+});
+
+it("copies selected blocks without the HTML comments inside their text", () => {
+  const { editor, root, selectAll, done } = editorWith("A <!-- marker --> B");
+  const clipboardData = new DataTransfer();
+
+  try {
+    selectAll();
+    root.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, clipboardData }));
+    expect(clipboardData.getData("text/plain")).toBe("A  B");
+    expect(clipboardData.getData("text/html")).not.toContain("<!--");
+    expect(editor.markdown()).toBe("A <!-- marker --> B");
+  } finally {
+    done();
+  }
+});
+
+it("keeps HTML comments inside a block's text when it turns into code", () => {
+  const { editor, root, selectAll, done } = editorWith("A <!-- marker --> B");
+
+  try {
+    selectAll();
+    root.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "8", code: "Digit8", metaKey: true, altKey: true }),
+    );
+    const saved = editor.markdown();
+    expect(saved).toContain("```");
+    expect(count(saved, "<!-- marker -->")).toBe(1);
+    expect(saved.indexOf("<!-- marker -->")).toBeLessThan(saved.indexOf("```"));
+  } finally {
+    done();
   }
 });

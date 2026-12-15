@@ -253,17 +253,30 @@ export function decodeEntities(text: string): string {
 const TOKEN = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z]+)([^>]*)>|([^<]+)/g;
 
 /**
- * An HTML comment at the start of `s` that the HTML parser reads back as the
- * same one comment. Others, like `<!-- a --!> b -->`, stay text: as HTML they
- * would end early and the rest would become markup.
+ * Whether `<!--body-->` is one comment the HTML parser reads back the same.
+ * Others, like `<!-- a --!> b -->`, stay text: as HTML they would end early
+ * and the rest would become markup. A nested `<!--` is checked first: it ends
+ * the scan at the next opener, so the checks stay linear over many openers.
  */
-function inlineComment(s: string): string | null {
-  const m = /^<!--([\s\S]*?)-->/.exec(s);
-  const body = m?.[1];
-  if (m === null || body === undefined) return null;
-  if (/^-?>/.test(body) || body.includes("--!>") || body.includes("<!--") || body.endsWith("<!-"))
-    return null;
-  return m[0];
+function isWholeComment(body: string): boolean {
+  return !(
+    body.includes("<!--") ||
+    /^-?>/.test(body) ||
+    body.endsWith("<!-") ||
+    body.includes("--!>")
+  );
+}
+
+const HTML_COMMENT = /<!--[\s\S]*?-->/g;
+
+/** The HTML comments in the editor's inline HTML. Code holds them as escaped text, not comments. */
+export function htmlComments(html: string): string[] {
+  return html.match(HTML_COMMENT) ?? [];
+}
+
+/** The editor's inline HTML without its HTML comments. */
+export function withoutHtmlComments(html: string): string {
+  return html.replace(HTML_COMMENT, "");
 }
 
 /** The text of inline HTML, with line breaks as newlines. */
@@ -317,6 +330,15 @@ function closingRun(s: string, from: number, mark: string, length: number): numb
 export function markdownToHtmlInline(s: string): string {
   let out = "";
   let i = 0;
+  // Where the next `-->` is (-1: there's none), found once for all the openers before it, so
+  // text with many unclosed `<!--` is read in linear time.
+  let close = -2;
+  const commentAt = (at: number): string | null => {
+    if (!s.startsWith("<!--", at)) return null;
+    if (close !== -1 && close < at + 4) close = s.indexOf("-->", at + 4);
+    if (close < 0 || !isWholeComment(s.slice(at + 4, close))) return null;
+    return s.slice(at, close + 3);
+  };
   while (i < s.length) {
     const c = s.charAt(i);
     const rest = s.slice(i);
@@ -341,7 +363,7 @@ export function markdownToHtmlInline(s: string): string {
       }
       continue;
     }
-    const comment = inlineComment(rest);
+    const comment = commentAt(i);
     if (comment !== null) {
       // Hidden in the editor, as GitHub hides it, and saved where it was.
       out += comment;

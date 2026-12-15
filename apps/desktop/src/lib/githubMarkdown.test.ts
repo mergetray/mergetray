@@ -218,6 +218,12 @@ it("converts many unclosed tags in linear time", () => {
     "<code ",
     "<code>",
     "<!--",
+    '<a "',
+    '<a ""',
+    '<strong "',
+    '<b x="<b "',
+    '<code "',
+    '<img "',
   ];
   for (const tag of unclosed) {
     const started = performance.now();
@@ -236,4 +242,13 @@ it("still converts tags whose content holds other tags", () => {
   expect(githubMarkdown(inner)).toContain("<details><summary>X</summary>");
   expect(githubMarkdown(inner)).not.toContain("### <details>");
   expect(githubMarkdown("A <!-- one --> B <!-- two --> C")).toBe("A  B  C");
+});
+
+it("reads tags whose quoted attributes hold angle brackets", () => {
+  expect(githubMarkdown('<a href="https://example.com" title="a<b">Docs</a>')).toBe(
+    "[Docs](https://example.com)",
+  );
+  expect(githubMarkdown('<strong title="1 < 2">Bold</strong> text')).toBe("**Bold** text");
+  expect(githubMarkdown('<img alt="a<b" src="x.svg">Text')).toBe("Text");
+  expect(githubMarkdown('<code title="a<b">x</code>')).toBe("`x`");
 });

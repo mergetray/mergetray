@@ -15,11 +15,19 @@ export function githubMarkdown(text: string): string {
 
 /*
  * Comment bodies are untrusted, so every pattern here stays linear when tags
- * don't close: a tag's attributes match `[^<>]*`, which stops at the next tag,
- * and an element's content can't run past the next tag of its own kind.
- * Otherwise each of `"<span ".repeat(n)` would scan to the end of the text.
+ * don't close: a tag's attributes (`ATTRS`) stop at the next tag outside
+ * quotes, and an element's content can't run past the next tag of its own
+ * kind. Otherwise each of `"<span ".repeat(n)` would scan to the end of the text.
+ *
+ * A double-quoted value may hold `<`, as in `title="a<b"`, but not `>`. A quote
+ * that doesn't close before the tag's `>` is read as a character.
  */
-const CODE_SEGMENT = /(<code\b[^<>]*>(?:(?!<code\b)[\s\S])*?<\/code>|`[^`\n]*`)/i;
+const ATTRS = String.raw`(?:[^<>"]|"[^">]*"|"(?=[^">]*>))*`;
+const tag = (source: string, flags = "gi") => new RegExp(source.replaceAll("ATTRS", ATTRS), flags);
+const CODE_SEGMENT = tag(
+  String.raw`(<code\bATTRS>(?:(?!<code\b)[\s\S])*?<\/code>|\`[^\`\n]*\`)`,
+  "i",
+);
 const IMAGE_DEST = String.raw`(?:<[^<>\n]*>|(?:[^()<>\s]|\([^()\s]*\))+)`;
 const LINKED_IMAGE = new RegExp(
   String.raw`\[!\[([^\]\n]*)\]\(${IMAGE_DEST}(?:\s+"[^"\n]*")?\)\]\((${IMAGE_DEST})(?:\s+"[^"\n]*")?\)`,
@@ -132,16 +140,33 @@ function stripComments(text: string): string {
   return out + text.slice(from);
 }
 
+const LINK_OR_CODE = tag(
+  String.raw`(<a\bATTRS>(?:(?!<a\b)[\s\S])*?<\/a>|<code\bATTRS>(?:(?!<code\b)[\s\S])*?<\/code>|\`[^\`\n]*\`)`,
+  "i",
+);
+const CODE_ELEMENT = tag(String.raw`^<code\bATTRS>([\s\S]*?)<\/code>$`, "i");
+const HEADING_DETAILS = tag(
+  String.raw`<h[1-6]\bATTRS>\s*(<details\b(?:(?!<h[1-6]\bATTRS>\s*<details\b)[\s\S])*?<\/details>)\s*<\/h[1-6]>`,
+);
+const HEADING_OPEN = tag(String.raw`<h([1-6])\bATTRS>`);
+const LIST_TAG = tag(String.raw`<\/?(?:dl|dt|dd)\bATTRS>`);
+const IMAGE_TAG = tag(String.raw`<img\bATTRS>`);
+const RELATIVE_TIME = tag(String.raw`<relative-time\bATTRS>([^<]*)<\/relative-time>`);
+const DROPPED_TAG = tag(
+  String.raw`<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\bATTRS>`,
+);
+const EMPHASIS = tag(String.raw`<(b|strong|i|em)\bATTRS>([^<]*?)<\/\1>`);
+const BOLD_TAG = tag(String.raw`<\/?(?:b|strong)\bATTRS>`);
+const ITALIC_TAG = tag(String.raw`<\/?(?:i|em)\bATTRS>`);
+
 function clean(text: string): string {
   return stripComments(text.replace(/^.*\|.*$/gm, cleanTableRow))
     .replace(/^ {0,3}\[[^\]\n]+\]:[ \t]*\S[^\n]*(?:\n|$)/gm, "")
-    .split(
-      /(<a\b[^<>]*>(?:(?!<a\b)[\s\S])*?<\/a>|<code\b[^<>]*>(?:(?!<code\b)[\s\S])*?<\/code>|`[^`\n]*`)/i,
-    )
+    .split(LINK_OR_CODE)
     .map((part, index) =>
       index % 2 === 1
         ? part
-            .replace(/^<code\b[^<>]*>([\s\S]*?)<\/code>$/i, codeSpan)
+            .replace(CODE_ELEMENT, codeSpan)
             .replace(
               /^<a\b[^>]*?href="([^"]*)"[^>]*>([\s\S]*?)<\/a>$/i,
               (_match, href: string, label: string) => {
@@ -159,21 +184,18 @@ function inlineHtml(text: string): string {
   // A heading that wraps a collapsible is unwrapped. Its content may hold other headings, and
   // stops only at the next heading that wraps a collapsible.
   return text
-    .replace(
-      /<h[1-6]\b[^<>]*>\s*(<details\b(?:(?!<h[1-6]\b[^<>]*>\s*<details\b)[\s\S])*?<\/details>)\s*<\/h[1-6]>/gi,
-      "$1",
-    )
-    .replace(/<h([1-6])\b[^<>]*>/gi, (_match, level: string) => `\n\n${"#".repeat(Number(level))} `)
+    .replace(HEADING_DETAILS, "$1")
+    .replace(HEADING_OPEN, (_match, level: string) => `\n\n${"#".repeat(Number(level))} `)
     .replace(/<\/h[1-6]>/gi, "\n\n")
     .replace(/<\/(?:dt|dd)>/gi, "\n\n")
-    .replace(/<\/?(?:dl|dt|dd)\b[^<>]*>/gi, "")
-    .replace(/<img\b[^<>]*>/gi, "")
+    .replace(LIST_TAG, "")
+    .replace(IMAGE_TAG, "")
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<relative-time\b[^<>]*>([^<]*)<\/relative-time>/gi, "$1")
-    .replace(/<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\b[^<>]*>/gi, "")
-    .replace(/<(b|strong|i|em)\b[^<>]*>([^<]*?)<\/\1>/gi, emphasis)
-    .replace(/<\/?(?:b|strong)\b[^<>]*>/gi, "**")
-    .replace(/<\/?(?:i|em)\b[^<>]*>/gi, "*");
+    .replace(RELATIVE_TIME, "$1")
+    .replace(DROPPED_TAG, "")
+    .replace(EMPHASIS, emphasis)
+    .replace(BOLD_TAG, "**")
+    .replace(ITALIC_TAG, "*");
 }
 
 /**
