@@ -312,6 +312,11 @@ interface BlockEditorOptions {
    * Comment button; `section` is the heading the text is under.
    */
   onComment?: (quote: string, section: string | null) => void;
+  /**
+   * The editor is in a dialog: ⌘↩ is left to the dialog's main action, and
+   * Escape closes the dialog unless a menu or block selection of the editor's own is open.
+   */
+  inDialog?: boolean;
 }
 
 /** Where uploaded images are kept: the doc links to each by its local path. */
@@ -1094,6 +1099,7 @@ export function createBlockEditor(
       label: `${plainText(b.html) || "Collapsible section"} contents`,
       scrollArea: options.scrollArea ?? null,
       ...(options.images ? { images: options.images } : {}),
+      ...(options.inDialog === true ? { inDialog: true } : {}),
       onChange: (md) => {
         // Undo swaps in copies of the blocks, so find the current one.
         const current = byId(id);
@@ -2795,6 +2801,15 @@ export function createBlockEditor(
   }
   function onKeyDown(e: KeyboardEvent) {
     if (foreign(e.target)) return;
+    if (
+      options.inDialog === true &&
+      ((e.key === "Enter" && isMod(e)) ||
+        (e.key === "Escape" &&
+          slash === null &&
+          selected.size === 0 &&
+          fmt?.dataset["mode"] !== "link"))
+    )
+      return;
     hideAll();
     const cell = closestIn(e.target, ".cell");
     if (cell) {
@@ -3963,6 +3978,9 @@ export function createBlockEditor(
   render();
 
   const load = (next: string) => {
+    // A loaded doc replaces any edit still waiting to be reported; it isn't an edit itself.
+    window.clearTimeout(changeTimer);
+    changeTimer = undefined;
     generation += 1;
     writing = false;
     root.contentEditable = "true";

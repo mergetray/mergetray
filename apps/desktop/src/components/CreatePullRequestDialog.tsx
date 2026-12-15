@@ -1,6 +1,5 @@
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { TextInput } from "./TextInput";
-import { TextArea } from "./TextArea";
 import { useEffect, useRef, useState } from "react";
 
 import { apiErrorOf } from "../api";
@@ -11,6 +10,7 @@ import { sourceFacts } from "../lib/sources";
 import { typeOut } from "../lib/typeOut";
 import { Button } from "./Button";
 import { Checkbox } from "./Checkbox";
+import { DescriptionEditor, type DescriptionEditorHandle } from "./DescriptionEditor";
 import { ErrorNotice } from "./ErrorNotice";
 import { Modal } from "./Modal";
 import { Notice } from "./Notice";
@@ -21,7 +21,8 @@ const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)"
 /**
  * Push the stream's branch and open a pull request from it. An agent drafts
  * the title and description while the dialog waits, then types them out; you
- * can skip the wait and write your own from a template. Uncommitted files are
+ * can skip the wait and write your own from a template. The description is
+ * edited as formatted text, or as Markdown in its own tab. Uncommitted files are
  * committed first unless you say not to.
  */
 export function CreatePullRequestDialog({
@@ -42,7 +43,7 @@ export function CreatePullRequestDialog({
   const [draft, setDraft] = useState(false);
   const [commitRemaining, setCommitRemaining] = useState(true);
   const titleRef = useRef<HTMLInputElement>(null);
-  const typedBodyRef = useRef<HTMLDivElement>(null);
+  const descriptionRef = useRef<DescriptionEditorHandle>(null);
   const commits = code.data?.commits ?? [];
   const uncommitted = code.data?.uncommittedFiles ?? 0;
   const issue = detail.links[0] ? sourceFacts(detail.links[0].source).reference : null;
@@ -81,11 +82,6 @@ export function CreatePullRequestDialog({
     },
     { target: "document", capture: true, enabled: typing },
   );
-  // Keep the newest line in view as a long description types out.
-  useEffect(() => {
-    const body = typedBodyRef.current;
-    if (body) body.scrollTop = body.scrollHeight;
-  }, [typed]);
   const landed = agentDraft !== undefined && following && !typing;
 
   const openPullRequest =
@@ -106,7 +102,9 @@ export function CreatePullRequestDialog({
       {
         type: "create_pull_request",
         streamId: stream.id,
-        ...message,
+        title: message.title,
+        // Includes an edit the Preview is still about to report.
+        body: descriptionRef.current?.current() ?? message.body,
         draft,
         commitRemaining: commitRemaining && uncommitted > 0,
       },
@@ -138,6 +136,7 @@ export function CreatePullRequestDialog({
     <Modal
       open
       title="Create pull request"
+      size="large"
       busy={dispatch.isPending}
       onClose={onClose}
       footer={
@@ -168,7 +167,7 @@ export function CreatePullRequestDialog({
       ) : code.isError ? (
         <ErrorNotice error={apiErrorOf(code.error)} />
       ) : (
-        <div className="commit-dialog">
+        <div className="commit-dialog create-pr-dialog">
           <p className="create-pr-route">
             <span className="font-mono">{code.data?.branch ?? "this branch"}</span> →{" "}
             <span className="font-mono">{base}</span> ·{" "}
@@ -191,6 +190,13 @@ export function CreatePullRequestDialog({
           <div
             className={`create-pr-compose${drafting ? " drafting" : ""}${typing ? " typing" : ""}${landed ? " landed" : ""}`}
             aria-busy={drafting || typing}
+            onClick={
+              typing
+                ? () => {
+                    setSkipped(true);
+                  }
+                : undefined
+            }
           >
             {drafting ? (
               <>
@@ -213,43 +219,37 @@ export function CreatePullRequestDialog({
                   <span className="create-pr-bone" style={{ width: "64%" }} />
                 </div>
               </>
-            ) : typing ? (
-              // Shown while typing out; a click finishes it. Assistive tech hears
-              // one announcement here, then reads the finished fields.
-              <div
-                className="create-pr-typed"
-                onClick={() => {
-                  setSkipped(true);
-                }}
-              >
-                <p className="sr-only" role="status">
-                  The agent’s draft is ready
-                </p>
-                <div className="commit-title" aria-hidden="true">
-                  {shown.title}
-                  {shown.body === "" && <span className="ai-caret" aria-hidden="true" />}
-                </div>
-                <div ref={typedBodyRef} className="commit-body create-pr-body" aria-hidden="true">
-                  {shown.body}
-                  {shown.body !== "" && <span className="ai-caret" aria-hidden="true" />}
-                </div>
-              </div>
             ) : (
               <>
-                <TextInput
-                  ref={titleRef}
-                  className="commit-title"
-                  label="Pull request title"
-                  value={message.title}
-                  onChange={(value) => {
-                    setEdited({ ...message, title: value });
-                  }}
-                />
-                <TextArea
-                  className="commit-body create-pr-body"
+                {typing ? (
+                  // Shown while typing out; a click anywhere here finishes it. Assistive
+                  // tech hears one announcement, then reads the finished fields.
+                  <div className="create-pr-typed">
+                    <p className="sr-only" role="status">
+                      The agent’s draft is ready
+                    </p>
+                    <div className="commit-title" aria-hidden="true">
+                      {shown.title}
+                      {shown.body === "" && <span className="ai-caret" aria-hidden="true" />}
+                    </div>
+                  </div>
+                ) : (
+                  <TextInput
+                    ref={titleRef}
+                    className="commit-title"
+                    label="Pull request title"
+                    value={message.title}
+                    onChange={(value) => {
+                      setEdited({ ...message, title: value });
+                    }}
+                  />
+                )}
+                <DescriptionEditor
+                  ref={descriptionRef}
                   label="Pull request description"
                   placeholder="Description (optional)"
                   value={message.body}
+                  typed={typing ? shown.body : null}
                   onChange={(value) => {
                     setEdited({ ...message, body: value });
                   }}
