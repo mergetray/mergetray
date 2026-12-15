@@ -586,13 +586,7 @@ function tableMarkdown(b: Block): string {
 function hiddenMarkdown(hidden: string, first: boolean, empty: boolean): string {
   const comments = hidden.replace(/^\n+|\n+$/g, "");
   const before = first ? "" : hidden.startsWith("\n\n") ? "\n\n" : "\n";
-  const after = empty
-    ? ""
-    : hidden.endsWith("\n\n")
-      ? "\n\n"
-      : hidden.endsWith("\n")
-        ? "\n"
-        : "";
+  const after = empty ? "" : hidden.endsWith("\n\n") ? "\n\n" : hidden.endsWith("\n") ? "\n" : "";
   return `${before}${comments}${after}`;
 }
 
@@ -1030,9 +1024,7 @@ export function fromMarkdown(markdown: string): Block[] {
   // Comments after the last block stay with an empty paragraph at the end, on their own
   // lines, so text typed there later doesn't join the last comment's line.
   if (hidden.text !== "")
-    blocks.push(
-      makeBlock("p", "", { hidden: hidden.closed ? hidden.text : `${hidden.text}\n` }),
-    );
+    blocks.push(makeBlock("p", "", { hidden: hidden.closed ? hidden.text : `${hidden.text}\n` }));
   return blocks.length > 0 ? blocks : [makeBlock("p")];
 }
 
