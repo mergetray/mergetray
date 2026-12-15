@@ -1764,6 +1764,17 @@
   margin-top: calc((1lh - 15px) / 2);
 }
 
+/* Collapsible sections space like GitHub's: apart from what's around them, and from their summary. */
+.prose * + details,
+.prose details > summary + * {
+  margin-top: 8px;
+}
+
+.prose summary {
+  display: list-item;
+  cursor: pointer;
+}
+
 .prose blockquote {
   padding-left: 12px;
   border-left: 3px solid var(--border-strong);
@@ -11758,6 +11769,13 @@ button.overview-context:hover {
 .prp-av svg {
   width: 14px;
   height: 14px;
+}
+
+.prp-av img {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
 }
 
 .prp-av[data-bot="true"] {

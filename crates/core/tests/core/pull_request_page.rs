@@ -213,3 +213,53 @@ fn updating_commits_what_is_here_and_pushes_it_to_the_pull_request() {
         ("update_pull_request".to_owned(), ActionStatus::Failed)
     );
 }
+
+const AVATAR: &str = "https://avatars.githubusercontent.com/u/4500952?s=64&v=4";
+
+#[test]
+fn avatars_come_from_github_as_data_urls_fetched_once() {
+    let h = harness();
+    let _previous = h
+        .github
+        .avatars
+        .lock()
+        .unwrap()
+        .insert(AVATAR.to_owned(), b"\x89PNG\r\n\x1a\n".to_vec());
+    let first = h.core.pull_request_avatar(AVATAR).unwrap();
+    assert_eq!(first, "data:image/png;base64,iVBORw0KGgo=");
+    assert_eq!(h.core.pull_request_avatar(AVATAR).unwrap(), first);
+    assert_eq!(*h.github.avatar_reads.lock().unwrap(), [AVATAR]);
+}
+
+#[test]
+fn avatars_come_only_from_githubs_avatar_host() {
+    let h = harness();
+    for url in [
+        "https://example.com/u/1.png",
+        "http://avatars.githubusercontent.com/u/1",
+        "https://avatars.githubusercontent.com.example.com/u/1",
+        "https://someone@avatars.githubusercontent.com/u/1",
+        "https://avatars.githubusercontent.com:8443/u/1",
+        "file:///etc/hosts",
+        "not a url",
+    ] {
+        let error = h.core.pull_request_avatar(url).unwrap_err();
+        assert!(error.to_string().contains("avatar"), "{url}: {error}");
+    }
+    assert!(h.github.avatar_reads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn avatars_that_are_not_images_or_fail_are_errors() {
+    let h = harness();
+    let _previous = h
+        .github
+        .avatars
+        .lock()
+        .unwrap()
+        .insert(AVATAR.to_owned(), b"<html>Not found</html>".to_vec());
+    assert!(h.core.pull_request_avatar(AVATAR).is_err());
+    let missing = "https://avatars.githubusercontent.com/u/2?s=64";
+    assert!(h.core.pull_request_avatar(missing).is_err());
+    assert_eq!(*h.github.avatar_reads.lock().unwrap(), [AVATAR, missing]);
+}

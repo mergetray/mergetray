@@ -3,10 +3,15 @@
 
 mod actions;
 pub(crate) mod agent_review;
+mod avatars;
 mod draft;
 pub(crate) mod parse;
 mod schedule;
 pub(crate) mod store;
+
+use std::collections::BTreeMap;
+
+pub(crate) use avatars::AvatarCache;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -428,6 +433,10 @@ pub struct PullRequestSnapshot {
     /// Deployments of the latest commits, newest commit first.
     #[serde(default)]
     pub deployments: Vec<Deployment>,
+    /// Avatar addresses of the people and apps it mentions, by login, as
+    /// GitHub reported them. Fetch one with `Core::pull_request_avatar`.
+    #[serde(default)]
+    pub avatars: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

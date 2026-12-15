@@ -2646,6 +2646,7 @@ mod tests {
             closed_at: None,
             timeline: Vec::new(),
             deployments: Vec::new(),
+            avatars: std::collections::BTreeMap::new(),
         }
     }
 
