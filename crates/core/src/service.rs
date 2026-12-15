@@ -1849,6 +1849,7 @@ impl Core {
             stream.repository_id = repository_id;
             stream.updated_at = self.now();
             db::update_stream(tx, &stream)?;
+            self.follow_repository_default(tx, id, &stream, from)?;
             db::insert_event(
                 tx,
                 &self.event(

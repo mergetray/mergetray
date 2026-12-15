@@ -989,6 +989,32 @@ export function createAttachedWorkflowsMock(
         hasFlow(definition) ? (definition.attached?.start ?? null) : null,
       );
     },
+    /** As in the core: before any work, the new repository's default replaces the old one's. */
+    moved(streamId: string, from: string | null, to: string | null) {
+      const run = runs.get(streamId);
+      if (run === undefined || !isActiveRun(run)) {
+        if (to !== null) this.created(streamId, to);
+        return;
+      }
+      const untouched =
+        run.state !== "running" &&
+        run.steps.length === 0 &&
+        (run.planningSessionId ?? null) === null &&
+        run.switchTo === null;
+      const fromDefault = from === null ? null : defaultFor(from);
+      const replaceable = run.workflowId === fromDefault || !matchesRepository(run.definition, to);
+      if (!untouched || !replaceable) return;
+      if (to === null) {
+        run.state = "replaced";
+        run.detail = "Moved out of its repository.";
+        run.switchTo = null;
+        run.switchToNode = null;
+        run.finishedAt = Date.now();
+        return;
+      }
+      const next = defaultFor(to);
+      if (run.workflowId !== next) replace(run, definitionOf(next));
+    },
     attachForPullRequest(streamId: string, repositoryId: string | null, isTeammate: boolean) {
       if (repositoryId === null) return;
       const existing = runs.get(streamId);

@@ -25,6 +25,8 @@ import { RecreateWorktreeNotice } from "./RecreateWorktreeNotice";
 import { isActive, SessionView, useFillRemainingHeight } from "./SessionView";
 import { plainText } from "../lib/markdown";
 import mergeTrayIcon from "../../src-tauri/icons/icon.png";
+import { FirstSessionRepository } from "./FirstSessionRepository";
+import { canChangeRepository } from "../lib/repository";
 import { SessionComposer } from "./SessionComposer";
 import { markArriving, settle, slideToFooter } from "../lib/sessionLaunch";
 import { Select } from "./Select";
@@ -610,11 +612,13 @@ function NewSession({
   // session's own sits; the session takes over once both are done.
   const composerRef = useRef<HTMLDivElement>(null);
   const [launching, setLaunching] = useState(false);
+  const [launchKeepRepository, setLaunchKeepRepository] = useState(false);
   const start = () => {
     if (dispatch.isPending || (prompt.trim() === "" && files.length === 0)) return;
     const composer = composerRef.current;
     const panel = windowRef.current;
     takeNew(stream.id);
+    setLaunchKeepRepository(canChangeRepository(detail));
     setLaunching(true);
     onLaunch();
     const slid = composer && panel ? slideToFooter(composer, panel) : Promise.resolve();
@@ -643,6 +647,7 @@ function NewSession({
       .catch(() => {
         if (composer) settle(composer);
         setLaunching(false);
+        setLaunchKeepRepository(false);
       });
   };
   // The first message sits in the middle of the panel, under what it starts.
@@ -659,6 +664,7 @@ function NewSession({
           <h2 className="session-start-title">
             {detail.sessions.length === 0 ? "Start a session" : "New session"}
           </h2>
+          <FirstSessionRepository detail={detail} keepMounted={launching && launchKeepRepository} />
           <div className="session-start-composer" ref={composerRef}>
             {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
             <SessionComposer

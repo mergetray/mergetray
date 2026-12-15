@@ -8775,6 +8775,25 @@ button.overview-context:hover {
   text-align: left;
 }
 
+/* The repository, right above the first prompt, until work ties the stream to it. */
+.session-start-repository {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  text-align: left;
+}
+
+.session-start-repository > svg {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+}
+
 .session-start-mark {
   width: 44px;
   height: 44px;
@@ -8789,16 +8808,19 @@ button.overview-context:hover {
 }
 
 .session-start-mark,
-.session-start-title {
+.session-start-title,
+.session-start-repository {
   transition:
     opacity 0.22s ease-out,
     transform 0.22s ease-out;
 }
 
 .session-start-launching .session-start-mark,
-.session-start-launching .session-start-title {
+.session-start-launching .session-start-title,
+.session-start-launching .session-start-repository {
   opacity: 0;
   transform: translateY(-6px);
+  pointer-events: none;
 }
 
 /* Spaced as in the running session's footer, so the slide lands exactly on it. */

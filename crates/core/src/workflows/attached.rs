@@ -789,6 +789,63 @@ pub(super) fn attach_new(
     insert(conn, &run, Some(id), now)
 }
 
+/// After a stream moves to another repository (or out of any repository) before
+/// any work, puts the new repository's default (`to_default`) in place of the
+/// old one's (`from_default`), or of a workflow that's only for another
+/// repository. When moving to no repository (`to_default` is `None`), ends such
+/// a run instead of leaving it attached. A workflow a person chose that still
+/// fits, or one that has started work, stays.
+pub(super) fn follow_repository_default(
+    conn: &Connection,
+    id: ActionId,
+    stream: &Stream,
+    from_default: Option<WorkflowId>,
+    to_default: Option<WorkflowId>,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    let Some(mut run) = active(conn, stream.id)? else {
+        return match to_default {
+            Some(workflow) => attach_new(conn, id, stream, workflow, now),
+            None => Ok(()),
+        };
+    };
+    let untouched = run.state != StreamRunState::Running
+        && run.steps.is_empty()
+        && run.planning_session_id.is_none()
+        && run.switch_to.is_none();
+    let replaceable = from_default == Some(run.workflow_id)
+        || !run.definition.matches_repository(stream.repository_id);
+    if !untouched || !replaceable || to_default == Some(run.workflow_id) {
+        return Ok(());
+    }
+    let Some(to_default) = to_default else {
+        run.state = StreamRunState::Replaced;
+        run.detail = Some("Moved out of its repository.".to_owned());
+        run.switch_to = None;
+        run.switch_to_node = None;
+        run.finished_at = Some(now);
+        return save(conn, &run, Some(id), now);
+    };
+    // A paused or archived workflow can't be attached, even as the default.
+    if store::require(conn, to_default)?.state != WorkflowState::Enabled {
+        return Ok(());
+    }
+    let Some(next) = approved(conn, to_default)? else {
+        return Ok(());
+    };
+    let node = if has_flow(&next.definition) {
+        let stage = run.stage().unwrap_or(WorkflowStage::Planning);
+        let Some(node) = starting_node(&next.definition, stage) else {
+            return Ok(());
+        };
+        Some(node.to_owned())
+    } else {
+        None
+    };
+    let _fresh = replace_at(conn, &mut run, next, node.as_deref(), Some(id), now)?;
+    Ok(())
+}
+
 /// Attaches the repository's default workflow to a pull request stream that
 /// doesn't have an active run yet (own PR → own-stream default at `PullRequest`;
 /// teammate PR → teammate-PR default).

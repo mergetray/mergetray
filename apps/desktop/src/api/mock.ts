@@ -3577,6 +3577,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         }
         stream.repositoryId = action.repositoryId;
         stream.updatedAt = now;
+        attachedMock.moved(stream.id, from, action.repositoryId);
         emit(actionId, stream, { type: "stream_moved", from, to: action.repositoryId }, now);
         return { type: "stream_moved", stream: { ...stream } };
       }
