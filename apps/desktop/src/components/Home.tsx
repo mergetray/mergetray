@@ -9,11 +9,10 @@ import {
   type StreamGroup,
 } from "../lib/tree";
 import { useMutation } from "@tanstack/react-query";
-import { useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { repositoryName } from "../lib/repository";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
-import type { Stream } from "../bindings/Stream";
 import type { StreamId } from "../bindings/StreamId";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import { apiErrorOf, backend } from "../api";
@@ -139,6 +138,8 @@ export function Home({
     };
   const [recentSince] = useState(() => Date.now() - 30 * 86400000);
   const [retained, setRetained] = useState<AttentionPlacement[]>([]);
+  const overviewRef = useRef<HTMLDivElement>(null);
+  useSharedNextMoveWidth(overviewRef);
   const liveRetained = retained.filter((placement) =>
     streams.some(
       (summary) =>
@@ -358,7 +359,7 @@ export function Home({
   const activeSecondary = activePopoverFilters(state, mode);
 
   return (
-    <div className="main-content overview">
+    <div className="main-content overview" ref={overviewRef}>
       {/* The title, then the scope and search filling the row, then New stream
           while the sidebar (which has its own) is hidden. */}
       <div ref={head} className="sticky-head">
@@ -611,6 +612,29 @@ function OverviewTabs({
   );
 }
 
+/**
+ * Sizes the Next move column to its widest entry across every group table, so
+ * the columns line up from table to table. CSS caps it so Stream keeps room.
+ */
+function useSharedNextMoveWidth(ref: RefObject<HTMLElement | null>) {
+  useLayoutEffect(() => {
+    const root = ref.current;
+    if (root === null) return;
+    const measure = () => {
+      let widest = 0;
+      for (const element of root.querySelectorAll(".overview-table .overview-next-content")) {
+        widest = Math.max(widest, element.scrollWidth);
+      }
+      const value = widest > 0 ? `${String(Math.ceil(widest) + 28)}px` : "";
+      if (root.style.getPropertyValue("--overview-next-width") !== value)
+        root.style.setProperty("--overview-next-width", value);
+    };
+    measure();
+    // Re-measure once web fonts load; jsdom has no FontFaceSet.
+    if ("fonts" in document) void document.fonts.ready.then(measure);
+  });
+}
+
 /** Shared row anatomy for attention and delivery phase groups. */
 function OverviewTable({
   mode,
@@ -682,6 +706,10 @@ function OverviewTable({
               const parent =
                 stream.parentId === null ? undefined : streamsById.get(stream.parentId);
               const next = nextMoveOf(summary);
+              const working = status.execution
+                .filter((s) => s.state === "working" || s.state === "starting")
+                .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
+                .join(", ");
               const timestamp =
                 mode === "done"
                   ? status.lifecycle.changedAt
@@ -692,96 +720,72 @@ function OverviewTable({
                 <tr key={stream.id} className={unread ? "overview-unread" : "overview-read"}>
                   <td>
                     <div className="overview-title">
-                      {mode === "inbox" && status.group === "needs_you" && (
-                        <StatusDot tone="warning" pulse={isAwaitingInput(status)} />
-                      )}
+                      <span className="overview-marker">
+                        {mode === "inbox" && status.group === "needs_you" ? (
+                          <StatusDot tone="warning" pulse={isAwaitingInput(status)} />
+                        ) : (
+                          unread && <span className="overview-unread-dot" aria-hidden="true" />
+                        )}
+                        {/* Spoken on every unread row, including Needs you, where the warning dot takes the marker. */}
+                        {unread && <span className="sr-only">Unread</span>}
+                      </span>
                       <button
                         type="button"
+                        title={
+                          stream.note === null
+                            ? stream.title
+                            : `${stream.title}\n${stream.note.text}`
+                        }
                         onClick={() => {
                           onSelectStream(stream.id);
                         }}
                       >
-                        <RowTitle stream={stream} />
+                        <span className="truncate">{stream.title}</span>
                       </button>
+                      {stream.note !== null && <NoteIcon />}
                       {status.lifecycle.state === "done" && <Badge>Archived</Badge>}
                       {mode === "pr" && status.lifecycle.state === "open" && snooze !== null && (
                         <Badge>Snoozed</Badge>
                       )}
                     </div>
-                    <div className="overview-context">
+                    <div className="overview-context overview-line">
                       {parent && `${parent.stream.title} › `}
                       {repositoryOf(repositories, stream.repositoryId)}
-                      {unread && (
-                        <>
-                          {" · "}
-                          <Button
-                            variant="link"
-                            onClick={() => {
-                              onOpenSource(summary, true);
-                            }}
-                          >
-                            {status.unreadSources.length > 1
-                              ? `${String(status.unreadSources.length)} unread`
-                              : "Read output"}
-                          </Button>
-                        </>
-                      )}
                     </div>
                   </td>
                   <td>
                     {mode === "snoozed" ? (
-                      <>
-                        <div>{wakesText(status.snooze, stream.id)}</div>
-                        {snooze && (
-                          <Button
-                            variant="link"
-                            onClick={() => {
-                              changeAttention(snooze.source.id);
-                            }}
-                          >
-                            {snooze.source.id === stream.id
-                              ? "Wake now"
-                              : `Wake ${snooze.source.title}`}
-                          </Button>
-                        )}
-                        <div className="overview-context">{next}</div>
-                      </>
+                      <div
+                        className="overview-line overview-next-content"
+                        title={next ?? undefined}
+                      >
+                        {wakesText(status.snooze, stream.id)}
+                      </div>
                     ) : mode === "done" ? (
-                      <>
-                        <Button
-                          variant="link"
-                          onClick={() => {
-                            changeAttention(stream.id);
-                          }}
-                        >
-                          Reactivate
-                        </Button>
-                      </>
-                    ) : (
-                      <>
-                        {next !== null && (
-                          <Button
-                            variant="link"
-                            onClick={() => {
-                              onOpenSource(summary);
-                            }}
-                          >
-                            {next}
-                          </Button>
-                        )}
-                        {status.group !== "working" &&
-                          status.execution.some(
-                            (s) => s.state === "working" || s.state === "starting",
-                          ) && (
-                            <div className="overview-context">
-                              {status.execution
-                                .filter((s) => s.state === "working" || s.state === "starting")
-                                .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
-                                .join(", ")}
-                            </div>
-                          )}
-                      </>
-                    )}
+                      <Button
+                        variant="link"
+                        className="overview-next-content"
+                        onClick={() => {
+                          changeAttention(stream.id);
+                        }}
+                      >
+                        Reactivate
+                      </Button>
+                    ) : next !== null ? (
+                      <Button
+                        variant="link"
+                        title={next}
+                        onClick={() => {
+                          onOpenSource(summary);
+                        }}
+                      >
+                        <span className="overview-line overview-next-content">{next}</span>
+                      </Button>
+                    ) : working !== "" ? (
+                      <div className="overview-context overview-line overview-next-content">
+                        {working}
+                      </div>
+                    ) : null}
                   </td>
                   <td>
                     <OverviewDelivery summary={summary} />
@@ -801,6 +805,29 @@ function OverviewTable({
                       disabled={dispatch.isPending || markRead.isPending}
                       loading={markRead.isPending && markRead.variables.stream.id === stream.id}
                       items={[
+                        ...(snooze === null
+                          ? []
+                          : [
+                              {
+                                label:
+                                  snooze.source.id === stream.id
+                                    ? "Wake now"
+                                    : `Wake ${snooze.source.title}`,
+                                onSelect: () => {
+                                  changeAttention(snooze.source.id);
+                                },
+                              },
+                            ]),
+                        ...(unread
+                          ? [
+                              {
+                                label: "Open unread output",
+                                onSelect: () => {
+                                  onOpenSource(summary, true);
+                                },
+                              },
+                            ]
+                          : []),
                         {
                           label: unread ? "Mark read" : "Mark unread",
                           onSelect: () => {
@@ -908,65 +935,32 @@ function OverviewDelivery({ summary }: { summary: StreamSummary }) {
           : null,
     pr.autoMerge ? "Auto-merge on" : null,
   ].filter((fact) => fact !== null);
+  const title = [
+    `${pr.repo.owner}/${pr.repo.name} #${String(pr.number)} by ${pr.viewerIsAuthor ? "you" : (pr.author ?? "unknown author")}`,
+    ...facts,
+    `Checked ${relativeTime(pr.fetchedAt)}`,
+  ].join("\n");
   return (
-    <>
-      <div className="overview-delivery">
-        <Button variant="link" onClick={() => void backend.openUrl(pr.url)}>
-          {pr.repo.owner}/{pr.repo.name} #{pr.number}
-        </Button>
-        {delivery !== null && (
-          <Badge tone={deliveryTone(delivery)}>{DELIVERY_LABEL[delivery]}</Badge>
+    <div className="overview-delivery">
+      <Button variant="link" title={title} onClick={() => void backend.openUrl(pr.url)}>
+        #{pr.number}
+      </Button>
+      {delivery !== null && <Badge tone={deliveryTone(delivery)}>{DELIVERY_LABEL[delivery]}</Badge>}
+      <span className="diff-stat">
+        {(pr.additions > 0 || pr.deletions === 0) && (
+          <span className="diff-add">+{pr.additions}</span>
         )}
-      </div>
-      <div className="overview-delivery-meta">
-        <span className="overview-delivery-author overview-context">
-          by {pr.viewerIsAuthor ? "you" : (pr.author ?? "unknown author")}
-        </span>
-        <span className="diff-stat">
-          {(pr.additions > 0 || pr.deletions === 0) && (
-            <span className="diff-add">+{pr.additions}</span>
-          )}
-          {pr.additions > 0 && pr.deletions > 0 && " "}
-          {pr.deletions > 0 && <span className="diff-delete">−{pr.deletions}</span>}
-        </span>
-      </div>
-      {facts.length > 0 && (
-        <details className="overview-context">
-          <summary>
-            {facts[0]}
-            {facts.length > 1 ? ` +${String(facts.length - 1)}` : ""}
-          </summary>
-          <ul>
-            {facts.slice(1).map((fact) => (
-              <li key={fact}>{fact}</li>
-            ))}
-          </ul>
-          <span title={absoluteDate(pr.fetchedAt)}>Checked {relativeTime(pr.fetchedAt)}</span>
-        </details>
-      )}
-    </>
+        {pr.additions > 0 && pr.deletions > 0 && " "}
+        {pr.deletions > 0 && <span className="diff-delete">−{pr.deletions}</span>}
+      </span>
+    </div>
   );
 }
 
-/** A row's title, with the stream's note under it when it has one. */
 /** The name of a stream's repository, or "No repository" when it has none or it's gone. */
 function repositoryOf(repositories: readonly RepositoryView[], id: RepositoryId | null): string {
   const repository = repositories.find((view) => view.repository.id === id)?.repository;
   return repository === undefined ? "No repository" : repositoryName(repository);
-}
-
-function RowTitle({ stream }: { stream: Stream }) {
-  return (
-    <span className="row-title">
-      <span className="truncate">{stream.title}</span>
-      {stream.note !== null && (
-        <span className="row-note" title={stream.note.text}>
-          <NoteIcon />
-          <span className="truncate">{stream.note.text}</span>
-        </span>
-      )}
-    </span>
-  );
 }
 
 interface FilterFacetMeta {

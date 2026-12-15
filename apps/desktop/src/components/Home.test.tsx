@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { backend } from "../api";
 import { mockBackend } from "../api/mock";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { StreamSummary } from "../bindings/StreamSummary";
@@ -38,6 +39,7 @@ function mountHome(
   repositories: RepositoryView[],
   initialMode: Mode = "inbox",
   initialState: OverviewState = DEFAULT_OVERVIEW,
+  onOpenSource: (summary: StreamSummary, unreadOnly?: boolean) => void = () => undefined,
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const host = document.createElement("div");
@@ -58,7 +60,7 @@ function mountHome(
           repositories={repositories}
           streams={streams}
           onSelectStream={() => undefined}
-          onOpenSource={() => undefined}
+          onOpenSource={onOpenSource}
           onNewStream={() => undefined}
           sidebarOpen
           onRegisterRepository={() => undefined}
@@ -154,7 +156,7 @@ function makePullSummary(
   return summary;
 }
 
-it("wraps long Next move links, separates Delivery metadata, and keeps spaces around the unread dot", async () => {
+it("keeps every Overview cell to at most two single-line rows", async () => {
   const repositories = await mockBackend.listRepositories();
   const repoId = repositories[0]?.repository.id;
   if (!repoId) throw new Error("Expected a preview repository");
@@ -164,6 +166,7 @@ it("wraps long Next move links, separates Delivery metadata, and keeps spaces ar
     nextAction: "Re-review #97 to resolve 2 fixed comments on GitHub",
     author: "alexandra-very-long-handle",
     unread: true,
+    checksState: "failing",
   });
 
   const view = mountHome([summary], repositories);
@@ -172,23 +175,31 @@ it("wraps long Next move links, separates Delivery metadata, and keeps spaces ar
     const row = view.host.querySelector(".overview-table tbody tr");
     if (!row) throw new Error("Expected an Overview table row");
 
-    // 1. Space before the middle dot in "widgets · Read output", with the dot outside the link button.
-    const context = row.querySelector("td:first-child .overview-context");
-    const readButton = context?.querySelector("button");
-    expect(context?.textContent).toBe("widgets · Read output");
-    expect(readButton?.textContent).toBe("Read output");
+    // 1. Stream: title, then where it lives. Unread shows as a marker, not a second link.
+    expect(row.querySelector("td:first-child .overview-context")?.textContent).toBe("widgets");
+    expect(row.querySelector("td:first-child .overview-marker > *")).not.toBeNull();
+    // The warning dot takes the marker in Needs you, so unread is also spoken as text.
+    expect(row.querySelector("td:first-child .sr-only")?.textContent).toBe("Unread");
 
-    // 2. Long Next move link must allow wrapping (never carry whitespace-nowrap).
+    // 2. Next move: one truncated line with the full text on hover.
     const nextMoveButton = row.querySelector("td:nth-child(2) button");
     expect(nextMoveButton?.textContent).toBe("Re-review #97 to resolve 2 fixed comments on GitHub");
-    expect(nextMoveButton?.className).not.toContain("whitespace-nowrap");
-    expect(nextMoveButton?.className).toContain("whitespace-normal");
+    expect(nextMoveButton?.getAttribute("title")).toBe(
+      "Re-review #97 to resolve 2 fixed comments on GitHub",
+    );
 
-    // 3. Delivery separates PR link + badge from the metadata row containing author + diff counts.
-    const deliveryMeta = row.querySelector("td:nth-child(3) .overview-delivery-meta");
-    expect(deliveryMeta?.textContent).toContain("by alexandra-very-long-handle");
-    expect(deliveryMeta?.querySelector(".diff-stat")?.textContent).toContain("+120");
-    expect(row.querySelector("td:nth-child(3) .overview-delivery .diff-stat")).toBeNull();
+    // 3. Delivery: state, PR number, and size on one line; PR facts only on hover.
+    const delivery = row.querySelector("td:nth-child(3)");
+    const prLink = delivery?.querySelector(".overview-delivery button");
+    expect(prLink?.textContent).toBe("#97");
+    expect(delivery?.querySelector(".overview-delivery > :first-child")).toBe(prLink);
+    expect(delivery?.querySelector(".overview-delivery .diff-stat")?.textContent).toContain("+120");
+    expect(delivery?.querySelectorAll(":scope > *")).toHaveLength(1);
+    expect(delivery?.textContent).not.toContain("1 check failing");
+    expect(prLink?.getAttribute("title")).toContain("1 check failing");
+    expect(prLink?.getAttribute("title")).toContain("Review not requested");
+    expect(delivery?.textContent).not.toContain("alexandra-very-long-handle");
+    expect(delivery?.querySelector("details")).toBeNull();
   } finally {
     view.cleanup();
   }
@@ -234,9 +245,9 @@ it("simplifies Overview filters into primary controls plus a Filters popover wit
     expect(filtersButton.textContent).toContain("1");
 
     // Only the failing stream is shown while checks=failing is active.
-    const titles = [...view.host.querySelectorAll(".overview-table tbody .row-title")].map(
-      (el) => el.textContent,
-    );
+    const titles = [
+      ...view.host.querySelectorAll(".overview-table tbody .overview-title button"),
+    ].map((el) => el.textContent);
     expect(titles).toEqual(["Failing stream"]);
 
     // Active secondary filter appears as a removable chip; removing it restores both rows.
@@ -250,11 +261,145 @@ it("simplifies Overview filters into primary controls plus a Filters popover wit
     });
     await settle();
 
-    const restoredTitles = [...view.host.querySelectorAll(".overview-table tbody .row-title")].map(
-      (el) => el.textContent,
-    );
+    const restoredTitles = [
+      ...view.host.querySelectorAll(".overview-table tbody .overview-title button"),
+    ].map((el) => el.textContent);
     expect(restoredTitles).toContain("Passing stream");
     expect(restoredTitles).toContain("Failing stream");
+  } finally {
+    view.cleanup();
+  }
+});
+
+/** A real click: mousedown, then click. */
+function press(element: Element) {
+  act(() => {
+    element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  });
+  act(() => {
+    if (element instanceof HTMLElement) element.click();
+  });
+}
+
+function openRowMenu(host: HTMLElement, title: string) {
+  const buttons = host.querySelectorAll(".overview-table tbody td:last-child button");
+  const label = `Actions for ${title}`;
+  const trigger = [...buttons].find((button) => button.textContent.includes(label));
+  if (!trigger) throw new Error(`Expected an actions menu for ${title}`);
+  press(trigger);
+}
+
+function menuItem(label: string): HTMLElement {
+  const item = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find(
+    (element) => element.textContent.trim() === label,
+  );
+  if (!(item instanceof HTMLElement)) throw new Error(`Expected a "${label}" menu item`);
+  return item;
+}
+
+function closeMenu() {
+  act(() => {
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  });
+}
+
+it("wakes a snoozed stream, or the ancestor it inherits its snooze from, from the row menu", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const repoId = repositories[0]?.repository.id;
+  if (!repoId) throw new Error("Expected a preview repository");
+
+  const snoozedAt = Date.now() - 60_000;
+  const wake = { kind: "time" as const, at: Date.now() + 3_600_000 };
+  const solo = stream("solo", { repository: repoId });
+  solo.stream.title = "Solo stream";
+  solo.status.snooze.effective = {
+    source: { id: "solo", title: "Solo stream" },
+    scope: "stream",
+    snoozedAt,
+    wake,
+  };
+  const child = stream("child", { repository: repoId });
+  child.stream.title = "Child stream";
+  child.status.snooze.effective = {
+    source: { id: "parent", title: "Parent stream" },
+    scope: "branch",
+    snoozedAt,
+    wake,
+  };
+  const dispatch = vi
+    .spyOn(backend, "dispatch")
+    .mockResolvedValue({ type: "attention_set", stream: solo.stream });
+
+  const view = mountHome([solo, child], repositories, "snoozed");
+  await settle();
+  try {
+    openRowMenu(view.host, "Solo stream");
+    act(() => {
+      menuItem("Wake now").click();
+    });
+    await settle();
+    closeMenu();
+
+    openRowMenu(view.host, "Child stream");
+    act(() => {
+      menuItem("Wake Parent stream").click();
+    });
+    await settle();
+
+    expect(dispatch.mock.calls.map(([action]) => action)).toEqual([
+      { type: "set_attention", streamId: "solo", change: { state: "active" } },
+      { type: "set_attention", streamId: "parent", change: { state: "active" } },
+    ]);
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("opens a row's unread output from its menu when the next move points elsewhere", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const repoId = repositories[0]?.repository.id;
+  if (!repoId) throw new Error("Expected a preview repository");
+
+  const summary = makePullSummary("polish", repoId, {
+    title: "Polish checkout wording",
+    nextAction: "Re-review #97",
+    author: "ana",
+    unread: true,
+  });
+  const opened: [string, boolean | undefined][] = [];
+  const onOpenSource = (s: StreamSummary, unreadOnly?: boolean) => {
+    opened.push([s.stream.id, unreadOnly]);
+  };
+  const view = mountHome([summary], repositories, "inbox", DEFAULT_OVERVIEW, onOpenSource);
+  await settle();
+  try {
+    openRowMenu(view.host, "Polish checkout wording");
+    act(() => {
+      menuItem("Open unread output").click();
+    });
+    expect(opened).toEqual([["polish", true]]);
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("leaves the Next move cell empty when there is no move and nothing is working", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const repoId = repositories[0]?.repository.id;
+  if (!repoId) throw new Error("Expected a preview repository");
+
+  const quiet = stream("quiet", { repository: repoId });
+  quiet.stream.title = "Quiet stream";
+  // Readiness that comes from a sub-stream gives this row no next move of its own.
+  quiet.readiness.fromStream = { id: "child", title: "Child" };
+
+  const view = mountHome([quiet], repositories);
+  await settle();
+  try {
+    const cell = view.host.querySelector(".overview-table tbody tr td:nth-child(2)");
+    if (!cell) throw new Error("Expected a Next move cell");
+    // An empty block would be measured at the column's own width and pin it there.
+    expect(cell.querySelector(".overview-next-content")).toBeNull();
   } finally {
     view.cleanup();
   }

@@ -6797,6 +6797,10 @@ button.action-summary:hover .action-chevron {
   overflow-x: auto;
 }
 .overview-table {
+  /* The title's start: cell padding, then the marker column and the gap after it. */
+  --overview-cell-start: 12px;
+  --overview-marker: 10px;
+  --overview-gap: 6px;
   width: 100%;
   min-width: 640px;
   border-collapse: collapse;
@@ -6811,28 +6815,43 @@ button.action-summary:hover .action-chevron {
   font-weight: 500;
   border-bottom: 1px solid var(--border);
 }
+/* Lines up with the title. */
 .overview-table th:first-child {
-  width: 26%;
+  padding-left: calc(var(--overview-cell-start) + var(--overview-marker) + var(--overview-gap));
 }
+/* Fits the widest next move across all group tables (set from Home), capped. */
 .overview-table th:nth-child(2) {
-  width: 25%;
+  width: min(var(--overview-next-width, 28%), 40%);
+}
+.overview-table td:nth-child(2),
+.overview-table td:nth-child(2) button {
+  font-weight: 400;
+}
+/* Sized to its text, not the column, so Home measures each entry's own width
+   instead of feeding the column's current width back into itself. */
+.overview-next-content {
+  width: max-content;
+  max-width: 100%;
 }
 .overview-table th:nth-child(3) {
-  width: 31%;
+  width: 22%;
 }
 .overview-table th:nth-child(4) {
-  width: 12%;
+  width: 9%;
   padding-inline: 10px;
 }
 .overview-table th:last-child {
-  width: 6%;
+  width: 48px;
   padding: 0;
 }
 .overview-table td {
-  padding: 14px;
+  height: 56px;
+  padding: 8px 14px;
   vertical-align: middle;
   border-bottom: 1px solid var(--border);
-  overflow-wrap: break-word;
+}
+.overview-table td:first-child {
+  padding-left: var(--overview-cell-start);
 }
 .overview-table tr:last-child td {
   border-bottom: 0;
@@ -6851,31 +6870,53 @@ button.action-summary:hover .action-chevron {
 .overview-table tbody tr:hover {
   background: var(--surface-hover);
 }
+
+/* Every line in a cell is one line: long text truncates and shows in full on hover. */
+.overview-line {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
 .overview-title,
 .overview-delivery {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.overview-delivery-meta {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-top: 4px;
+  gap: var(--overview-gap);
   min-width: 0;
-}
-.overview-delivery-author {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.overview-delivery-meta .diff-stat {
+.overview-title > svg {
   flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted);
+}
+.overview-title + .overview-context {
+  margin-top: 3px;
+}
+.overview-title + .overview-context {
+  padding-left: calc(var(--overview-marker) + var(--overview-gap));
+}
+.overview-marker {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--overview-marker);
+}
+.overview-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
 }
 .overview-title button {
   min-width: 0;
+  overflow: hidden;
   border: 0;
   padding: 0;
   background: transparent;
@@ -6886,6 +6927,10 @@ button.action-summary:hover .action-chevron {
 .overview-title button:hover {
   text-decoration: underline;
 }
+.overview-delivery .diff-stat {
+  flex: none;
+  font-size: 11px;
+}
 .overview-context {
   font-size: 11px;
   color: var(--text-muted);
@@ -6894,29 +6939,12 @@ button.action-summary:hover .action-chevron {
 button.overview-context:hover {
   color: var(--text);
 }
-.overview-delivery + .overview-context,
-.overview-delivery-meta + .overview-context,
-.overview-title + .overview-context {
-  margin-top: 4px;
-}
-
 .overview-table td:last-child {
   padding: 8px 12px 8px 4px;
   text-align: right;
 }
-.overview-title {
-  flex-wrap: nowrap;
-}
-.overview-title .row-title {
-  min-width: 0;
-}
 .overview-table button {
   font-weight: inherit;
-}
-
-.overview-title .row-title {
-  display: flex;
-  flex-direction: column;
 }
 
 /* ---- Context doc: the stream's title, linked issues, and a block editor ---- */
