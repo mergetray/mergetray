@@ -1,7 +1,13 @@
 import { Popover, PopoverButton, PopoverPanel } from "@headlessui/react";
-import { useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
 
-import { apiErrorOf } from "../api";
 import { useRepositories, type useDispatch } from "../api/queries";
 import type { Repository } from "../bindings/Repository";
 import type { RepositoryId } from "../bindings/RepositoryId";
@@ -12,7 +18,6 @@ import {
   repositoryName,
   type RepositoryMove,
 } from "../lib/repository";
-import { ErrorNotice } from "./ErrorNotice";
 import { CheckIcon, CloseIcon, FolderIcon, PlusIcon, SearchIcon } from "./Icons";
 import { RegisterRepositoryDialog } from "./RegisterRepositoryDialog";
 import { TextInput } from "./TextInput";
@@ -51,6 +56,10 @@ export function FirstSessionRepository({
         detail.repository?.repository ??
         null);
   const move = (repositoryId: RepositoryId | null) => {
+    if (repositoryId === stream.repositoryId) {
+      if (dispatch.isError) dispatch.reset();
+      return;
+    }
     dispatch.mutate({ type: "move_stream", streamId: stream.id, repositoryId });
   };
   const chooser = (
@@ -75,11 +84,6 @@ export function FirstSessionRepository({
           <>What should we build in {chooser}?</>
         )}
       </h2>
-      {dispatch.isError && (
-        <div className="session-start-question-error">
-          <ErrorNotice error={apiErrorOf(dispatch.error)} />
-        </div>
-      )}
       {adding && (
         <RegisterRepositoryDialog
           onClose={() => {
@@ -194,9 +198,15 @@ function ChooserList({
   );
   const [active, setActive] = useState(initial);
   const highlighted = Math.min(active, Math.max(matches.length - 1, 0));
+  const listId = useId();
+  const activeRow = useRef<HTMLDivElement>(null);
+  const activeId = matches[highlighted]?.id;
+  useLayoutEffect(() => {
+    activeRow.current?.scrollIntoView({ block: "nearest" });
+  }, [activeId, highlighted]);
   const pick = (repositoryId: RepositoryId | null) => {
     close();
-    if (repositoryId !== currentId) onPick(repositoryId);
+    onPick(repositoryId);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -210,6 +220,11 @@ function ChooserList({
       <div className="repository-chooser-search">
         <TextInput
           label="Search repositories"
+          role="combobox"
+          aria-expanded
+          aria-controls={listId}
+          aria-activedescendant={activeId === undefined ? undefined : `${listId}-${activeId}`}
+          aria-autocomplete="list"
           placeholder="Search repositories"
           variant="ghost"
           value={query}
@@ -227,7 +242,7 @@ function ChooserList({
           }}
         />
       </div>
-      <div className="repository-chooser-list" role="listbox" aria-label="Repositories">
+      <div id={listId} className="repository-chooser-list" role="listbox" aria-label="Repositories">
         {matches.length === 0 ? (
           <p className="repository-chooser-empty">
             {repositories.length === 0 ? "No repositories yet." : "No repositories match."}
@@ -240,6 +255,8 @@ function ChooserList({
             return (
               <div
                 key={repository.id}
+                id={`${listId}-${repository.id}`}
+                ref={index === highlighted ? activeRow : null}
                 role="option"
                 tabIndex={-1}
                 aria-selected={current}

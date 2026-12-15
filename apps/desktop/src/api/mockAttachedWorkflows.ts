@@ -483,11 +483,6 @@ export function createAttachedWorkflowsMock(
   }
 
   function replace(run: StreamRun, definition: WorkflowDefinition) {
-    if (!hasFlow(definition)) {
-      run.state = "replaced";
-      create(run.streamId, definition, null);
-      return;
-    }
     const stage = stageOf(run);
     const node =
       (stage === undefined ? undefined : startOf(definition, stage)) ??
@@ -495,7 +490,7 @@ export function createAttachedWorkflowsMock(
       definition.attached?.start ??
       null;
     run.state = "replaced";
-    create(run.streamId, definition, node);
+    create(run.streamId, definition, hasFlow(definition) ? node : null);
     // As in the core: a stop carries over to the new run.
     const fresh = runs.get(run.streamId);
     if (fresh !== undefined && run.held) {

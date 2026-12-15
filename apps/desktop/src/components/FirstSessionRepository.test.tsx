@@ -104,6 +104,12 @@ it("lets a person pick the repository before the first session, which brings its
     if (!search) throw new Error("Expected the search field");
     const rows = () => [...document.querySelectorAll<HTMLElement>("[role='option']")];
     expect(rows().length).toBe(2);
+    expect(search.getAttribute("aria-controls")).toBe(document.querySelector("[role=listbox]")?.id);
+    act(() => {
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    const highlighted = document.getElementById(search.getAttribute("aria-activedescendant") ?? "");
+    expect(highlighted?.getAttribute("aria-selected")).toBe("false");
     // Typing narrows the list; Enter picks the highlighted repository.
     const term = nameOf(repositoryLabel(second.repository));
     act(() => {

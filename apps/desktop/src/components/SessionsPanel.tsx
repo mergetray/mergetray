@@ -26,7 +26,7 @@ import { isActive, SessionView, useFillRemainingHeight } from "./SessionView";
 import { plainText } from "../lib/markdown";
 import mergeTrayIcon from "../../src-tauri/icons/icon.png";
 import { FirstSessionRepository, repositoryMoveOf } from "./FirstSessionRepository";
-import { canChangeRepository, waitingOnRepositoryMove } from "../lib/repository";
+import { canChangeRepository, repositoryLabel, waitingOnRepositoryMove } from "../lib/repository";
 import { SessionComposer } from "./SessionComposer";
 import { markArriving, settle, slideToFooter } from "../lib/sessionLaunch";
 import { Select } from "./Select";
@@ -595,6 +595,11 @@ function NewSession({
   const tools = useDiagnostics().data?.tools;
   const { stream } = detail.summary;
   const moving = waitingOnRepositoryMove(repositoryMoveOf(move), stream.repositoryId);
+  const { isSuccess, reset } = move;
+  useEffect(() => {
+    // Once detail confirms the move, later changes from Context are independent.
+    if (isSuccess && !moving) reset();
+  }, [isSuccess, moving, reset]);
   const [draft, updateDraft] = useSessionDraft(`new:${stream.id}`);
   const { draft: prompt, files } = draft;
   const agent = draft.agent ?? rememberedAgent(tools);
@@ -674,6 +679,19 @@ function NewSession({
             <h2 className="session-start-title">
               {detail.sessions.length === 0 ? "Start a session" : "New session"}
             </h2>
+          )}
+          {move.isError && (
+            <div className="session-start-question-error">
+              <ErrorNotice
+                error={apiErrorOf(move.error)}
+                action={{
+                  label: detail.repository
+                    ? `Keep ${repositoryLabel(detail.repository.repository)}`
+                    : "Continue without a repository",
+                  onClick: move.reset,
+                }}
+              />
+            </div>
           )}
           <div className="session-start-composer" ref={composerRef}>
             {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}

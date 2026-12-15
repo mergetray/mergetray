@@ -169,8 +169,10 @@ pub struct StreamRun {
 pub enum RunOrigin {
     /// It came with the stream's repository (or a routine's handoff), and
     /// follows the stream to another repository before work starts.
-    #[default]
     Default,
+    /// Older records may contain a personal choice. Keep it when compatible.
+    #[default]
+    Unknown,
     /// A person picked it for the stream.
     Person,
 }
@@ -826,6 +828,11 @@ pub(super) fn follow_repository_default(
             None => Ok(()),
         };
     };
+    if run.person_started && run.state == StreamRunState::Ready {
+        return Err(CoreError::invalid(
+            "A workflow step is waiting to start. Stop it before changing repositories.",
+        ));
+    }
     let untouched = run.state != StreamRunState::Running
         && run.steps.is_empty()
         && run.planning_session_id.is_none()
@@ -855,9 +862,8 @@ pub(super) fn follow_repository_default(
     };
     let node = if has_flow(&next.definition) {
         let stage = run.stage().unwrap_or(WorkflowStage::Planning);
-        let Some(node) = starting_node(&next.definition, stage) else {
-            return Ok(());
-        };
+        let node = starting_node(&next.definition, stage)
+            .ok_or_else(|| CoreError::invalid(missing_stage(&next.definition, stage)))?;
         Some(node.to_owned())
     } else {
         None

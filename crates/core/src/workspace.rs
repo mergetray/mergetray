@@ -606,6 +606,12 @@ impl Core {
         stream_id: StreamId,
     ) -> Result<(Environment, bool), CoreError> {
         let _guard = self.begin_preparing(stream_id)?;
+        if db::require_stream(&*self.lock()?, stream_id)?
+            .repository_id
+            .is_some()
+        {
+            return Err(moved_while_preparing(stream_id));
+        }
         if let Some(environment) = db::environment_for_stream(&*self.lock()?, stream_id)? {
             if environment.kind != EnvironmentKind::Standalone {
                 return Err(CoreError::invalid("This stream's repository was removed."));

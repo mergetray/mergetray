@@ -3,4 +3,4 @@
 /**
  * Where a run's workflow came from.
  */
-export type RunOrigin = "default" | "person";
+export type RunOrigin = "default" | "unknown" | "person";

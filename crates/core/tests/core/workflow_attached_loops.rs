@@ -1290,6 +1290,11 @@ fn a_move_tells_a_persons_choice_from_an_inherited_default_and_keeps_a_stop() {
     // A person's choice stays, even after it becomes the repository's default.
     let chosen = h.create("Chosen", Some(first), None);
     attach(&h, chosen, semi).unwrap();
+    // Older versions didn't save whether a person picked the workflow.
+    let mut legacy = serde_json::to_value(active(chosen).unwrap()).unwrap();
+    let _origin = legacy.as_object_mut().unwrap().remove("origin");
+    let legacy: StreamRun = serde_json::from_value(legacy).unwrap();
+    assert_ne!(legacy.origin, active(probe).unwrap().origin);
     set_default(first, semi);
     move_to(chosen, Some(second));
     assert_eq!(active_name(chosen).as_deref(), Some("Semi-automatic"));
@@ -1316,6 +1321,76 @@ fn a_move_tells_a_persons_choice_from_an_inherited_default_and_keeps_a_stop() {
     let run = active(stopped).unwrap();
     assert_eq!(run.definition.name, "Semi-automatic");
     assert!(run.held);
+}
+
+#[test]
+fn moving_cannot_discard_a_queued_start() {
+    let h = harness();
+    let first = h.register_clone("first").repository;
+    let stream = h.create("Queued", Some(first), None);
+    let pending = run(&h, stream);
+    choose(
+        &h,
+        &pending,
+        Choice::StartStateAction {
+            rule_id: "pr-failing-checks".to_owned(),
+            agent: Some(StepAgent::default()),
+            comment_ids: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        h.dispatch(Action::MoveStream {
+            stream_id: stream,
+            repository_id: None
+        })
+        .is_err()
+    );
+    assert_eq!(run(&h, stream).id, pending.id);
+}
+
+#[test]
+fn moving_requires_a_compatible_starting_step() {
+    let h = harness();
+    let first = h.register_clone("first").repository;
+    let second = h.register_clone("second").repository;
+    let build_only = approved(
+        &h,
+        second,
+        line(vec![agent(
+            "build",
+            "reply built",
+            Stage::Build,
+            true,
+            false,
+        )]),
+    );
+    let _set = h
+        .dispatch(Action::SetRepositoryWorkflow {
+            repository_id: second,
+            workflow_id: build_only,
+            kind: mergetray_core::workflows::RepositoryWorkflowKind::OwnStreams,
+        })
+        .unwrap();
+    let id = h.create("Review", Some(first), None);
+    choose(
+        &h,
+        &run(&h, id),
+        Choice::Move {
+            node_id: "review".to_owned(),
+            agent: None,
+            start: false,
+        },
+    )
+    .unwrap();
+    let error = h
+        .dispatch(Action::MoveStream {
+            stream_id: id,
+            repository_id: Some(second),
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("has no"), "{error}");
+    assert_eq!(h.detail(id).summary.stream.repository_id, Some(first));
 }
 
 fn pr_check_loop(h: &Harness, repo: RepositoryId) -> WorkflowId {
