@@ -180,7 +180,7 @@ export function PullRequestDocument({
       {notices}
       <ol className="prp-tl">
         <li className="prp-item">
-          <Avatar login={s.author} />
+          <Avatar login={s.author} url={s.author === null ? undefined : s.avatars[s.author]} />
           <div className="prp-card">
             <div className="prp-card-h">
               <b>{who}</b>

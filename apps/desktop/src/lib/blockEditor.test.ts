@@ -171,3 +171,96 @@ it("opens Cmd-clicked links through backend.openUrl rather than window.open", ()
     host.remove();
   }
 });
+
+it("hides HTML comments and saves them where they were", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const markdown =
+    "<!-- release notes by coderabbit.ai -->\n\n## Summary by CodeRabbit\n\nNotes\n\n<!-- end of release notes -->";
+  const editor = createBlockEditor(host, markdown, {
+    label: "Description",
+    onChange: () => undefined,
+  });
+
+  try {
+    expect(host.textContent).not.toContain("<!--");
+    expect(host.textContent).toContain("Summary by CodeRabbit");
+    expect(editor.markdown()).toBe(markdown);
+  } finally {
+    editor.destroy();
+    host.remove();
+  }
+});
+
+it("keeps HTML comments when the blocks around them are cut, without copying them", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const editor = createBlockEditor(host, "Intro\n\n<!-- marker -->\nNotes", {
+    label: "Description",
+    onChange: () => undefined,
+  });
+  const clipboardData = new DataTransfer();
+  const root = host.querySelector<HTMLElement>(".ed");
+
+  try {
+    root?.focus();
+    root?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", metaKey: true }));
+    root?.dispatchEvent(new ClipboardEvent("cut", { bubbles: true, clipboardData }));
+    expect(clipboardData.getData("text/plain")).toBe("Intro\n\nNotes");
+    expect(editor.markdown()).toBe("<!-- marker -->");
+  } finally {
+    editor.destroy();
+    host.remove();
+  }
+});
+
+it("keeps HTML comments when a text selection across their block is deleted", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const editor = createBlockEditor(host, "Intro\n\n<!-- marker -->\nNotes\n\nOutro", {
+    label: "Description",
+    onChange: () => undefined,
+  });
+  const root = host.querySelector<HTMLElement>(".ed");
+  const texts = [...host.querySelectorAll<HTMLElement>(".ce")].map((ce) => ce.firstChild);
+
+  try {
+    const [intro, , outro] = texts;
+    if (!root || !intro || !outro) throw new Error("the doc's blocks didn't render");
+    root.focus();
+    const range = document.createRange();
+    range.setStart(intro, 3);
+    range.setEnd(outro, 1);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+    root.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }));
+    expect(editor.markdown()).toBe("Intutro\n\n<!-- marker -->");
+  } finally {
+    editor.destroy();
+    host.remove();
+  }
+});
+
+it("keeps a trailing HTML comment when text is pasted into its empty paragraph", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const editor = createBlockEditor(host, "Notes\n\n<!-- end -->", {
+    label: "Description",
+    onChange: () => undefined,
+  });
+  const root = host.querySelector<HTMLElement>(".ed");
+  const last = [...host.querySelectorAll<HTMLElement>(".ce")].at(-1);
+  const clipboardData = new DataTransfer();
+  clipboardData.setData("text/plain", "One\n\nTwo");
+
+  try {
+    if (!root || !last) throw new Error("the doc's blocks didn't render");
+    root.focus();
+    const range = document.createRange();
+    range.setStart(last, 0);
+    range.collapse(true);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+    root.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData }));
+    expect(editor.markdown()).toBe("Notes\n\n<!-- end -->\nOne\n\nTwo");
+  } finally {
+    editor.destroy();
+    host.remove();
+  }
+});

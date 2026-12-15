@@ -322,6 +322,21 @@ export interface ImageStore {
   show: (path: string) => Promise<string>;
 }
 
+/** Two blocks' hidden comments as one, in order. */
+function joinHidden(first: string, second: string): string {
+  if (first === "") return second;
+  if (second === "") return first;
+  return `${first.replace(/\n+$/, "")}${second}`;
+}
+
+/**
+ * Hidden comments moving to another block, ending on their own line: comments that
+ * ended on their block's line would otherwise join the new block's text.
+ */
+function ownLine(hidden: string): string {
+  return hidden === "" || hidden.endsWith("\n") ? hidden : `${hidden.trimEnd()}\n`;
+}
+
 /** Whether an image's address is a local path, which only the image store can show. */
 const isLocalImage = (src: string) => src.startsWith("/") && !src.startsWith("//");
 const isLinkedImage = (src: string) => /^https?:\/\//i.test(src);
@@ -1178,12 +1193,14 @@ export function createBlockEditor(
     endBurst();
   }
   /** Wrap a structural edit: sync, snapshot, mutate, render. */
-  function edit(fn: () => Focus | undefined, focus?: Focus) {
+  function edit(fn: () => Focus | undefined, focus?: Focus, keepHidden = true) {
     syncAll();
     pushHist();
     endBurst();
     const previous = focusState();
+    const before = [...blocks];
     let f = fn();
+    if (keepHidden) rehome(before);
     if (f === undefined) f = focus ?? null;
     if (
       (f === "none" || f === null) &&
@@ -1195,6 +1212,26 @@ export function createBlockEditor(
       f = previous;
     render(f);
     changed();
+  }
+  /**
+   * Hidden comments of blocks an edit removed move to the next block that's
+   * left, or to an empty paragraph at the end, so deleting or merging text
+   * doesn't drop a bot's markers.
+   */
+  function rehome(before: readonly Block[]) {
+    const left = new Set(blocks.map((b) => b.id));
+    let carried = "";
+    for (const b of before) {
+      if (!left.has(b.id)) {
+        if (b.hidden !== "") carried = joinHidden(carried, ownLine(b.hidden));
+        continue;
+      }
+      if (carried === "") continue;
+      const kept = byId(b.id);
+      if (kept) kept.hidden = joinHidden(carried, kept.hidden);
+      carried = "";
+    }
+    if (carried !== "") blocks.push(makeBlock("p", "", { hidden: carried }));
   }
   function changed() {
     window.clearTimeout(changeTimer);
@@ -1400,6 +1437,7 @@ export function createBlockEditor(
     pushHist();
     endBurst();
     const { si, so, ei, eo } = info;
+    const before = [...blocks];
     const first = at(si);
     const last = at(ei);
     let focus: { id: string; offset: number };
@@ -1412,7 +1450,8 @@ export function createBlockEditor(
         first.html = clean(sliceHtml(first, 0, so) + sliceHtml(first, eo, Infinity));
         focus = { id: first.id, offset: so };
       } else {
-        const n = makeBlock("p");
+        const n = makeBlock("p", "", { hidden: ownLine(first.hidden) });
+        first.hidden = "";
         blocks.splice(si, 1, n);
         focus = { id: n.id, offset: 0 };
       }
@@ -1432,7 +1471,8 @@ export function createBlockEditor(
         blocks.splice(si, ei - si);
         focus = { id: last.id, offset: 0 };
       } else {
-        const n = makeBlock("p");
+        const n = makeBlock("p", "", { hidden: ownLine(first.hidden) });
+        first.hidden = "";
         blocks.splice(si, ei - si + 1, n);
         focus = { id: n.id, offset: 0 };
       }
@@ -1442,6 +1482,7 @@ export function createBlockEditor(
       blocks.push(n);
       focus = { id: n.id, offset: 0 };
     }
+    rehome(before);
     selected.clear();
     render(focus);
     changed();
@@ -1502,14 +1543,16 @@ export function createBlockEditor(
     if (closestIn(active, ".cap, .cell") || foreign(active)) return;
     let list: Block[];
     let info: RangeInfo | null = null;
-    if (selected.size) list = blocks.filter((b) => selected.has(b.id)).map((b) => ({ ...b }));
+    // Hidden comments stay where they are rather than travel with copies.
+    if (selected.size)
+      list = blocks.filter((b) => selected.has(b.id)).map((b) => ({ ...b, hidden: "" }));
     else {
       info = rangeInfo();
       if (!isCross(info)) return;
       const span = info;
       syncAll();
       list = blocks.slice(span.si, span.ei + 1).map((b, k) => {
-        const c = { ...b };
+        const c = { ...b, hidden: "" };
         if (TEXT_TYPES.has(b.type))
           c.html = sliceHtml(
             b,
@@ -1684,7 +1727,7 @@ export function createBlockEditor(
       const list = blocks.filter((b) => ids.has(b.id));
       const lastBlock = list[list.length - 1];
       if (!lastBlock) return "none";
-      const copies = list.map((b) => ({ ...structuredClone(b), id: newId() }));
+      const copies = list.map((b) => ({ ...structuredClone(b), id: newId(), hidden: "" }));
       blocks.splice(idx(lastBlock.id) + 1, 0, ...copies);
       selected = new Set(copies.map((c) => c.id));
       return "none";
@@ -3432,8 +3475,11 @@ export function createBlockEditor(
     const { before, after } = splitAtCaret(ce);
     b.html = before;
     const i = idx(b.id);
-    if (!before && b.type === "p") blocks.splice(i, 1, ...parsed);
-    else blocks.splice(i + 1, 0, ...parsed);
+    if (!before && b.type === "p") {
+      // The pasted blocks take the paragraph's place, and its hidden comments.
+      only.hidden = joinHidden(ownLine(b.hidden), only.hidden);
+      blocks.splice(i, 1, ...parsed);
+    } else blocks.splice(i + 1, 0, ...parsed);
     if (after) {
       if (TEXT_TYPES.has(lastNew.type) && !isLiteral(lastNew))
         lastNew.html = clean(lastNew.html + after);
@@ -3986,11 +4032,15 @@ export function createBlockEditor(
     replace: async (next: string, animate: boolean) => {
       closePops();
       hideFmtForce();
-      edit(() => {
-        blocks = parse(next);
-        selected.clear();
-        return "none";
-      });
+      edit(
+        () => {
+          blocks = parse(next);
+          selected.clear();
+          return "none";
+        },
+        undefined,
+        false,
+      );
       if (!animate || reducedMotion()) return;
       await writeIn();
     },

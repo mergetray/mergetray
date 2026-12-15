@@ -142,10 +142,32 @@ function inlineHtml(text: string): string {
     .replace(/<\/?(?:dl|dt|dd)\b[^>]*>/gi, "")
     .replace(/<img\b[^>]*>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/?(?:b|strong)>/gi, "**")
-    .replace(/<\/?(?:i|em)>/gi, "*")
     .replace(/<relative-time\b[^>]*>([\s\S]*?)<\/relative-time>/gi, "$1")
-    .replace(/<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\b[^>]*>/gi, "");
+    .replace(/<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\b[^>]*>/gi, "")
+    .replace(/<(b|strong|i|em)\b[^>]*>([^<]*?)<\/\1>/gi, emphasis)
+    .replace(/<\/?(?:b|strong)\b[^>]*>/gi, "**")
+    .replace(/<\/?(?:i|em)\b[^>]*>/gi, "*");
+}
+
+/**
+ * Bold or italic HTML as Markdown. Spaces at its edges, as a dropped icon
+ * leaves, go outside the delimiters: `** Low**` isn't bold.
+ */
+function emphasis(
+  match: string,
+  tag: string,
+  content: string,
+  offset: number,
+  whole: string,
+): string {
+  const text = content.trim();
+  if (text === "") return content;
+  const mark = /^(?:b|strong)$/i.test(tag) ? "**" : "*";
+  // An edge space next to one already outside isn't doubled.
+  const spaced = (char: string | undefined) => char === undefined || /\s/.test(char);
+  const before = spaced(whole[offset - 1]) ? "" : (/^\s*/.exec(content)?.[0] ?? "");
+  const after = spaced(whole[offset + match.length]) ? "" : (/\s*$/.exec(content)?.[0] ?? "");
+  return `${before}${mark}${text}${mark}${after}`;
 }
 
 function codeSpan(_match: string, content: string): string {

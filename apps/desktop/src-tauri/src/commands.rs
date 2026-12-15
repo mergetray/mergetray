@@ -449,6 +449,14 @@ pub(crate) async fn focus_stream(
 }
 
 #[tauri::command]
+pub(crate) async fn pull_request_avatar(
+    core: State<'_, SharedCore>,
+    url: String,
+) -> Result<String, ApiError> {
+    blocking(&core, move |core| core.pull_request_avatar(&url)).await
+}
+
+#[tauri::command]
 pub(crate) async fn session_image(
     core: State<'_, SharedCore>,
     session_id: SessionId,

@@ -145,6 +145,8 @@ pub struct Core {
     pub(crate) sync_schedule: Mutex<crate::pulls::SyncSchedule>,
     /// Cached per-stream local git probe results for fast `stream_detail` refreshes.
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
+    /// GitHub avatars fetched this run, for the pull request page.
+    pub(crate) avatars: Mutex<crate::pulls::AvatarCache>,
     stopping: AtomicBool,
     terminal_events: Sender<TerminalMessage>,
     terminal_persister: Mutex<Option<thread::JoinHandle<()>>>,
@@ -305,6 +307,7 @@ impl Core {
             viewer: Mutex::new(None),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
             local_git: Mutex::new(HashMap::new()),
+            avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             runner_signal,
             sync_signal,
             runner_health: Mutex::new(SchedulerHealth::default()),

@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch } from "../api/queries";
+import { useDispatch, usePullRequestAvatar } from "../api/queries";
 import type { ChecksState } from "../bindings/ChecksState";
 import type { Deployment } from "../bindings/Deployment";
 import type { PullRequest } from "../bindings/PullRequest";
@@ -154,14 +154,45 @@ function OpenLink({ url, label }: { url: string; label: string }) {
   );
 }
 
-/** A person's or bot's mark on the timeline's rail. */
-export function Avatar({ login, bot = false }: { login: string | null; bot?: boolean }) {
+/** The timeline's avatar addresses by login, from the snapshot it shows. */
+const AvatarUrls = createContext<PullRequestSnapshot["avatars"]>({});
+
+/**
+ * A person's or bot's mark on the timeline's rail: their GitHub avatar, or
+ * their initials while it loads, when there's none, or when it won't show.
+ */
+export function Avatar({
+  login,
+  bot = false,
+  url,
+}: {
+  login: string | null;
+  bot?: boolean;
+  /** The avatar's address; the timeline's own when not given. */
+  url?: string | undefined;
+}) {
+  const known = useContext(AvatarUrls);
+  const address = url ?? (login === null ? undefined : known[login]);
+  const image = usePullRequestAvatar(address ?? null);
+  const [broken, setBroken] = useState<string | null>(null);
+  const src = image.data ?? null;
   return (
     <span className="prp-av" data-bot={bot ? "true" : undefined} aria-hidden="true">
-      {(login ?? "?")
-        .replace(/\[bot\]$/, "")
-        .slice(0, 2)
-        .toUpperCase()}
+      {src !== null && src !== broken ? (
+        <img
+          src={src}
+          alt=""
+          draggable={false}
+          onError={() => {
+            setBroken(src);
+          }}
+        />
+      ) : (
+        (login ?? "?")
+          .replace(/\[bot\]$/, "")
+          .slice(0, 2)
+          .toUpperCase()
+      )}
     </span>
   );
 }
@@ -451,7 +482,7 @@ export function PullRequestTimeline({ pr }: { pr: PullRequest }) {
     (thread) => thread.reviewId === null || !reviews.has(thread.reviewId),
   );
   return (
-    <>
+    <AvatarUrls.Provider value={s.avatars}>
       {entries(s.timeline).map((entry, index) =>
         entry.kind === "commits" ? (
           <Event key={`commits-${String(index)}`} icon={<CommitIcon />}>
@@ -495,7 +526,7 @@ export function PullRequestTimeline({ pr }: { pr: PullRequest }) {
           </div>
         </li>
       )}
-    </>
+    </AvatarUrls.Provider>
   );
 }
 
@@ -810,7 +841,7 @@ export function MergeBox({
               <div className="prp-rqs">
                 {s.reviewRequestedFrom.map((login) => (
                   <span key={login} className="prp-rq">
-                    <Avatar login={login} />@{login}{" "}
+                    <Avatar login={login} url={s.avatars[login]} />@{login}{" "}
                     <span className="prp-time">· review requested</span>
                   </span>
                 ))}

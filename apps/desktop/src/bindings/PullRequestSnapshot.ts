@@ -94,4 +94,9 @@ updatedAt: string, mergedAt: string | null, closedAt: string | null, timeline: A
 /**
  * Deployments of the latest commits, newest commit first.
  */
-deployments: Array<Deployment>, };
+deployments: Array<Deployment>, 
+/**
+ * Avatar addresses of the people and apps it mentions, by login, as
+ * GitHub reported them. Fetch one with `Core::pull_request_avatar`.
+ */
+avatars: { [key in string]: string }, };

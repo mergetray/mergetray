@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { parseMarkdown } from "./markdown";
 
 import { githubMarkdown } from "./githubMarkdown";
+import description from "./fixtures/coderabbit-description.md?raw";
+import review from "./fixtures/coderabbit-review.md?raw";
 
 describe("githubMarkdown", () => {
   it("leaves code alone", () => {
@@ -122,4 +124,64 @@ it("preserves inline code with pipes and avoids dropping non-duplicate table ima
       ],
     },
   ]);
+});
+
+describe("a CodeRabbit review comment", () => {
+  const rendered = githubMarkdown(review);
+  const blocks = parseMarkdown(rendered);
+  const inlines = (list: ReturnType<typeof parseMarkdown>): unknown[] =>
+    list.flatMap((block) => {
+      switch (block.kind) {
+        case "paragraph":
+        case "heading":
+          return block.parts;
+        case "details":
+          return [...block.summary, ...inlines(block.blocks)];
+        case "quote":
+          return inlines(block.blocks);
+        case "list":
+          return block.items.flatMap((item) => inlines(item.blocks));
+        case "code":
+        case "rule":
+        case "table":
+          return [];
+      }
+    });
+
+  it("hides HTML comments", () => {
+    expect(rendered).not.toContain("<!--");
+    expect(rendered).not.toContain("-->");
+  });
+
+  it("makes bold that starts with an icon bold", () => {
+    const parts = inlines(blocks);
+    for (const text of ["Minimal", "Low", "Recent review info"]) {
+      expect(rendered).not.toContain(`** ${text}**`);
+      expect(parts).toContainEqual({ kind: "strong", parts: [{ kind: "text", text }] });
+    }
+  });
+
+  it("makes bold with attributes bold", () => {
+    expect(rendered).not.toContain("<strong");
+    expect(inlines(blocks)).toContainEqual({
+      kind: "strong",
+      parts: [{ kind: "text", text: "Autofix" }],
+    });
+  });
+});
+
+it("moves the space after a dropped icon outside the bold", () => {
+  expect(githubMarkdown('Risk: <b><img src="x.svg" alt=""> Low</b> · up')).toBe(
+    "Risk: **Low** · up",
+  );
+  expect(githubMarkdown('<strong title="Keep going">Autofix</strong> · Keep')).toBe(
+    "**Autofix** · Keep",
+  );
+  expect(githubMarkdown('a<em class="x"> soft </em>b')).toBe("a *soft* b");
+});
+
+it("hides the HTML comments in a CodeRabbit pull request description", () => {
+  const rendered = githubMarkdown(description);
+  expect(rendered).not.toContain("<!--");
+  expect(rendered).toContain("## Summary by CodeRabbit");
 });
