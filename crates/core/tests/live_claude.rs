@@ -349,6 +349,9 @@ fn claude_code_structured_task_result_is_validated_and_retained() {
             Action::StartLocalReview {
                 stream_id,
                 provider: SessionProvider::ClaudeCode,
+                model: None,
+                effort: None,
+                approval_level: None,
             },
         )
         .unwrap()

@@ -720,6 +720,15 @@ pub enum Action {
     },
     /// Review committed and uncommitted local work before opening a pull request.
     StartLocalReview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        effort: Option<String>,
         stream_id: StreamId,
         provider: SessionProvider,
     },

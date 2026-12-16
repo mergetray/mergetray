@@ -577,6 +577,10 @@ fn failed_turns_and_crashes_are_reported_and_the_next_turn_recovers() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies structured review results across completion, failure, and follow-up turns"
+)]
 fn structured_claude_results_use_only_terminal_output_and_follow_ups_are_unconstrained() {
     use super::tasks::{result_schema, save_typed};
     use mergetray_core::sessions::TaskResultStatus::{Invalid, Unsuccessful, Valid};
@@ -618,6 +622,9 @@ fn structured_claude_results_use_only_terminal_output_and_follow_ups_are_unconst
             .dispatch(Action::StartLocalReview {
                 stream_id: stream,
                 provider: SessionProvider::ClaudeCode,
+                model: None,
+                effort: None,
+                approval_level: None,
             })
             .unwrap()
         else {

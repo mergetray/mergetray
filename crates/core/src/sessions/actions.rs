@@ -759,9 +759,44 @@ impl Core {
         files: &[String],
         options: TurnOptions<'_>,
     ) -> Result<ActionOutcome, CoreError> {
+        self.send_follow_up_with_task(id, session_id, text, files, options, None)
+    }
+
+    pub(crate) fn send_follow_up_with_task(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        text: &str,
+        files: &[String],
+        options: TurnOptions<'_>,
+        updated_task: Option<&AgentTask>,
+    ) -> Result<ActionOutcome, CoreError> {
         let admission = self.sessions.follow_up_admission(session_id)?;
         let _admission = admission.lock()?;
-        self.send_follow_up_admitted(id, session_id, text, files, options)
+        let previous_task = if let Some(task) = updated_task {
+            let conn = self.lock()?;
+            let session = store::require_session(&conn, session_id)?;
+            validate_follow_up(&session)?;
+            let _updated = conn.execute(
+                "UPDATE sessions SET task = ?2 WHERE id = ?1",
+                rusqlite::params![session_id, serde_json::to_string(&Some(task))?],
+            )?;
+            Some(session.task)
+        } else {
+            None
+        };
+        let outcome = self.send_follow_up_admitted(id, session_id, text, files, options);
+        if outcome.is_err()
+            && let Some(previous) = previous_task
+            && let Ok(conn) = self.lock()
+            && let Ok(previous_json) = serde_json::to_string(&previous)
+        {
+            let _restored = conn.execute(
+                "UPDATE sessions SET task = ?2 WHERE id = ?1",
+                rusqlite::params![session_id, previous_json],
+            );
+        }
+        outcome
     }
 
     fn send_follow_up_admitted(

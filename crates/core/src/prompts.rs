@@ -315,12 +315,7 @@ impl Core {
                 "The review session's worktree is not on this pull request's branch.",
             ));
         }
-        let _pulled = self.dispatch(
-            actor,
-            Action::PullLatest {
-                stream_id: session.stream_id,
-            },
-        )?;
+        self.pull_latest_for_action(id, session.stream_id)?;
         let git = self.git()?;
         if git
             .resolve_commit(Path::new(&environment.path), "HEAD")?
@@ -384,11 +379,19 @@ impl Core {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Action::StartLocalReview launch parameters plus actor"
+    )]
     pub(crate) fn start_local_review(
         &self,
         id: ActionId,
+        actor: Actor,
         stream_id: StreamId,
         provider: SessionProvider,
+        model: Option<&str>,
+        effort: Option<&str>,
+        approval_level: Option<crate::sessions::ApprovalLevel>,
     ) -> Result<ActionOutcome, CoreError> {
         let (stream, definition) = {
             let conn = self.lock()?;
@@ -403,6 +406,22 @@ impl Core {
             )?;
             (stream, definition)
         };
+        let approval_level = match (actor, approval_level) {
+            (Actor::Agent { session_id }, None)
+                if definition.execution_policy == crate::sessions::ExecutionPolicy::Ordinary =>
+            {
+                let parent = session_store::require_session(&*self.lock()?, session_id)?;
+                Some(
+                    if parent.provider == provider {
+                        parent.approval_level
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| crate::sessions::ApprovalLevel::default_for(provider)),
+                )
+            }
+            (_, level) => level,
+        };
         let mut prompt = crate::tasks::resolve(&definition, &stream, None)?;
         let previous_review_id = if definition.result_schema.is_none() {
             crate::code_reviews::review_context(&*self.lock()?, stream_id, &mut prompt)?
@@ -413,13 +432,13 @@ impl Core {
             id,
             SessionAction::LocalReview,
             &SessionLaunch {
-                approval_level: None,
+                approval_level,
                 provider,
                 stream_id,
                 prompt: &prompt,
                 files: &[],
-                model: None,
-                effort: None,
+                model,
+                effort,
                 execution_policy: definition.execution_policy.clone(),
                 task: Some(AgentTask::LocalReview {
                     previous_review_id,
@@ -692,7 +711,11 @@ impl Core {
             && let Some(session) = self.reusable_task_session(launch)?
             && same_selection(session.task.as_ref(), launch.task.as_ref())
         {
-            return self.send_follow_up(
+            let updated_task = launch
+                .task
+                .as_ref()
+                .filter(|task| matches!(task, AgentTask::LocalReview { .. }));
+            return self.send_follow_up_with_task(
                 id,
                 session.id,
                 launch.prompt,
@@ -703,6 +726,7 @@ impl Core {
                     effort: launch.effort,
                     purpose: crate::sessions::TurnPurpose::Task,
                 },
+                updated_task,
             );
         }
         self.start_session(id, launch)

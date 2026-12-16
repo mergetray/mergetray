@@ -676,6 +676,52 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
     ) -> Result<ActionOutcome, CoreError> {
+        let (stream, repository, environment) = self.pull_latest_environment(stream_id)?;
+        self.commit(id, |tx| {
+            db::update_environment_branch(tx, &environment)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream_id),
+                    Some(repository.id),
+                    EventPayload::EnvironmentPulled {
+                        environment_id: environment.id,
+                    },
+                ),
+            )?;
+            Ok(ActionOutcome::EnvironmentPulled { stream })
+        })
+    }
+
+    pub(crate) fn pull_latest_for_action(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+    ) -> Result<(), CoreError> {
+        let (_stream, repository, environment) = self.pull_latest_environment(stream_id)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        db::update_environment_branch(&tx, &environment)?;
+        db::insert_event(
+            &tx,
+            &self.event(
+                id,
+                Some(stream_id),
+                Some(repository.id),
+                EventPayload::EnvironmentPulled {
+                    environment_id: environment.id,
+                },
+            ),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn pull_latest_environment(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(Stream, Repository, Environment), CoreError> {
         let _guard = self.begin_preparing(stream_id)?;
         let (stream, repository) = self.stream_with_repository(stream_id)?;
         let _repo = repository.github_repo()?;
@@ -699,21 +745,7 @@ impl Core {
             ));
         }
         git.pull_fast_forward(path)?;
-        self.commit(id, |tx| {
-            db::update_environment_branch(tx, &environment)?;
-            db::insert_event(
-                tx,
-                &self.event(
-                    id,
-                    Some(stream_id),
-                    Some(repository.id),
-                    EventPayload::EnvironmentPulled {
-                        environment_id: environment.id,
-                    },
-                ),
-            )?;
-            Ok(ActionOutcome::EnvironmentPulled { stream })
-        })
+        Ok((stream, repository, environment))
     }
 
     /// Validates hard safety blockers before retirement closes any terminals
