@@ -1,16 +1,17 @@
 //! Stream inspection, Git/worktree status, and tracked GitHub pull request tools.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::actions::{Action, ActionOutcome, Actor};
-use crate::domain::EnvironmentKind;
+use crate::db;
+use crate::domain::{Attention, EnvironmentKind};
 use crate::environments::EnvironmentHealth;
 use crate::error::CoreError;
-use crate::ids::{SessionId, StreamId};
+use crate::ids::{RepositoryId, SessionId, StreamId};
 use crate::pulls::PullRequest;
 use crate::readiness;
 use crate::service::Core;
@@ -27,6 +28,17 @@ use super::SessionToolScope;
     deny_unknown_fields
 )]
 enum ToolCall {
+    ListStreams {
+        repository_id: Option<RepositoryId>,
+        parent_stream_id: Option<StreamId>,
+        #[serde(default)]
+        top_level_only: bool,
+        attention: Option<Attention>,
+        #[serde(default)]
+        include_closed: bool,
+        #[serde(default = "default_stream_limit")]
+        limit: u32,
+    },
     GetStream {
         stream_id: Option<StreamId>,
     },
@@ -49,6 +61,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_stream_limit() -> u32 {
+    50
+}
+
 pub(super) fn call(
     core: &Core,
     session_id: SessionId,
@@ -59,6 +75,24 @@ pub(super) fn call(
 ) -> Result<Value, CoreError> {
     let request: ToolCall = super::parse_request(name, args)?;
     match request {
+        ToolCall::ListStreams {
+            repository_id,
+            parent_stream_id,
+            top_level_only,
+            attention,
+            include_closed,
+            limit,
+        } => list_streams(
+            core,
+            root_id,
+            scope,
+            repository_id,
+            parent_stream_id,
+            top_level_only,
+            attention,
+            include_closed,
+            limit,
+        ),
         ToolCall::GetStream { stream_id } => {
             let target_id = super::resolve_read_stream(core, root_id, scope, stream_id)?;
             get_stream(core, target_id)
@@ -80,6 +114,88 @@ pub(super) fn call(
             refresh_pull_request(core, session_id, target_id)
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the filter parameters of the list_streams MCP tool"
+)]
+fn list_streams(
+    core: &Core,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    repository_id: Option<RepositoryId>,
+    parent_stream_id: Option<StreamId>,
+    top_level_only: bool,
+    attention: Option<Attention>,
+    include_closed: bool,
+    limit: u32,
+) -> Result<Value, CoreError> {
+    if parent_stream_id.is_some() && top_level_only {
+        return Err(CoreError::invalid(
+            "Pass either parentStreamId or topLevelOnly, not both.",
+        ));
+    }
+    if let Some(parent_id) = parent_stream_id {
+        let _parent = super::resolve_read_stream(core, root_id, scope, Some(parent_id))?;
+    }
+    let allowed_tree: Option<HashSet<StreamId>> = if scope.cross_stream_reads {
+        None
+    } else {
+        let conn = core.lock()?;
+        let mut ids = HashSet::new();
+        let _inserted = ids.insert(root_id);
+        for descendant in db::stream_descendants(&conn, root_id)? {
+            let _inserted = ids.insert(descendant.id);
+        }
+        Some(ids)
+    };
+    let filtered: Vec<_> = core
+        .list_streams()?
+        .into_iter()
+        .filter(|summary| {
+            allowed_tree
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&summary.stream.id))
+        })
+        .filter(|summary| repository_id.is_none_or(|id| summary.stream.repository_id == Some(id)))
+        .filter(|summary| parent_stream_id.is_none_or(|id| summary.stream.parent_id == Some(id)))
+        .filter(|summary| !top_level_only || summary.stream.parent_id.is_none())
+        .filter(|summary| match attention {
+            Some(expected) => summary.effective_attention == expected,
+            None => include_closed || summary.effective_attention != Attention::Done,
+        })
+        .collect();
+    let total = filtered.len();
+    let limit = usize::try_from(limit).unwrap_or(50).clamp(1, 200);
+    let truncated = total > limit;
+    let streams: Vec<Value> = filtered
+        .into_iter()
+        .take(limit)
+        .map(|summary| {
+            json!({
+                "id": summary.stream.id,
+                "title": summary.stream.title,
+                "intent": summary.stream.intent,
+                "repositoryId": summary.stream.repository_id,
+                "parentId": summary.stream.parent_id,
+                "workType": summary.stream.work_type,
+                "attention": summary.effective_attention,
+                "closure": summary.stream.closure,
+                "readiness": summary.readiness,
+                "status": summary.status,
+                "workingSessions": summary.working_sessions,
+                "pendingApprovals": summary.pending_approvals,
+                "lastActivityAt": summary.last_activity_at,
+                "originReference": summary.origin_reference,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "streams": streams,
+        "total": total,
+        "truncated": truncated,
+    }))
 }
 
 fn get_stream(core: &Core, target_id: StreamId) -> Result<Value, CoreError> {

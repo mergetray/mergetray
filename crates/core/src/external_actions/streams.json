@@ -2,15 +2,63 @@
   "$defs": {},
   "tools": [
     {
+      "name": "list_streams",
+      "description": "List streams with their metadata, attention state, readiness, status, and session counts. Scoped to this session's stream tree by default (all streams across repositories when cross-stream reads MCP access is enabled in Settings → Agents). Excludes closed (done) streams unless includeClosed is true or attention is specified.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repositoryId": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "Filter to streams in this registered repository (from list_repositories)."
+          },
+          "parentStreamId": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "Filter to direct children of this stream. Cannot be combined with topLevelOnly."
+          },
+          "topLevelOnly": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, return only top-level streams (those without a parent). Cannot be combined with parentStreamId."
+          },
+          "attention": {
+            "type": ["string", "null"],
+            "enum": ["active", "snoozed", "done", null],
+            "description": "Filter by effective attention state. Overrides includeClosed when set."
+          },
+          "includeClosed": {
+            "type": "boolean",
+            "default": false,
+            "description": "Include closed (done/cancelled) streams when attention is not set (defaults to false)."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "Maximum number of streams to return (defaults to 50, max 200)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "get_stream",
-      "description": "Read a stream's full details: brief, metadata, status and readiness, linked sources, workflow progress, recent sessions, environment, ancestors/descendants, and pull request summary. Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents); defaults to this session's stream.",
+      "description": "Read a stream's full details: brief, metadata, status and readiness, linked sources, workflow progress, recent sessions, environment, ancestors/descendants, and pull request summary. Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "streamId": {
             "type": ["string", "null"],
             "format": "uuid",
-            "description": "Defaults to this session's stream. Stream IDs come from list_child_streams or list_workflow_targets."
+            "description": "Defaults to this session's stream. Stream IDs come from list_streams or list_child_streams."
           }
         },
         "required": [],
@@ -24,7 +72,7 @@
     },
     {
       "name": "get_stream_git_status",
-      "description": "Read MergeTray's tracked Git and worktree status for a stream: environment health, checked-out and recorded branch, HEAD SHA, uncommitted staged/unstaged/untracked/conflicted files, commits ahead of base, unpushed commits, merge/rebase state, local review state, and inspection timestamp. Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents); defaults to this session's stream.",
+      "description": "Read MergeTray's tracked Git and worktree status for a stream: environment health, checked-out and recorded branch, HEAD SHA, uncommitted staged/unstaged/untracked/conflicted files, commits ahead of base, unpushed commits, merge/rebase state, local review state, and inspection timestamp. Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -45,7 +93,7 @@
     },
     {
       "name": "get_pull_request",
-      "description": "Read MergeTray's tracked GitHub pull request facts for a stream: metadata, head/base branches and SHA, review decision and reviewers, CI checks and runs, review threads, changed files, deployments, mergeability, and last-refreshed timestamp (fetchedAt). Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents); defaults to this session's stream. Use refresh_pull_request to sync fresh facts from GitHub.",
+      "description": "Read MergeTray's tracked GitHub pull request facts for a stream: metadata, head/base branches and SHA, review decision and reviewers, CI checks and runs, review threads, changed files, deployments, mergeability, and last-refreshed timestamp (fetchedAt). Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream. Use refresh_pull_request to sync fresh facts from GitHub.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -76,7 +124,7 @@
     },
     {
       "name": "refresh_pull_request",
-      "description": "Request a fresh GitHub pull request sync for a stream and return the refreshed pull request facts, detected changes, and updated fetchedAt timestamp. Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents); defaults to this session's stream.",
+      "description": "Request a fresh GitHub pull request sync for a stream and return the refreshed pull request facts, detected changes, and updated fetchedAt timestamp. Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream.",
       "inputSchema": {
         "type": "object",
         "properties": {

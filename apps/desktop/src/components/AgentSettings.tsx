@@ -132,8 +132,8 @@ export function AgentSettings() {
               }}
             />
             <p className="text-[var(--text-muted)]">
-              Create top-level or cross-tree child streams, manage sessions and stream metadata, and
-              start, retry, or stop stream workflows outside the current stream tree.
+              Create top-level or cross-tree child streams, manage sessions, stream metadata, and
+              reviews, and start, retry, or stop stream workflows outside the current stream tree.
             </p>
             <Switch
               checked={settings.allowWorkflowRunsMcp}

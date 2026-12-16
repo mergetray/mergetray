@@ -112,9 +112,17 @@ pub(crate) fn call(
     let request: Request = super::parse_request(name, args)?;
     let action = match request {
         Request::ListWorkflowTargets {} => {
-            return Ok(
-                json!({"repositories": core.list_repositories()?, "streams": core.list_streams()?}),
-            );
+            let mut streams = core.list_streams()?;
+            if !scope.cross_stream_reads {
+                let conn = core.lock()?;
+                let mut allowed = std::collections::HashSet::new();
+                let _inserted = allowed.insert(root_id);
+                for descendant in crate::db::stream_descendants(&conn, root_id)? {
+                    let _inserted = allowed.insert(descendant.id);
+                }
+                streams.retain(|summary| allowed.contains(&summary.stream.id));
+            }
+            return Ok(json!({"repositories": core.list_repositories()?, "streams": streams}));
         }
         Request::ListStreamWorkflows {} => {
             return Ok(serde_json::to_value(core.attached_workflows()?)?);

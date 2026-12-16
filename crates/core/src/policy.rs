@@ -635,7 +635,7 @@ impl Core {
         stream_id: StreamId,
         action: &Action,
     ) -> Result<bool, CoreError> {
-        let _target = self.control_parent(root_stream_id, stream_id)?;
+        self.agent_stream_in_scope(root_stream_id, stream_id)?;
         Ok(!matches!(
             action,
             Action::StartLocalReview {
@@ -652,7 +652,7 @@ impl Core {
     ) -> Result<bool, CoreError> {
         let target_stream =
             session_store::require_session(&*self.lock()?, target_session_id)?.stream_id;
-        let _target = self.control_parent(root_stream_id, target_stream)?;
+        self.agent_stream_in_scope(root_stream_id, target_stream)?;
         Ok(true)
     }
 

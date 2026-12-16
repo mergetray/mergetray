@@ -1035,6 +1035,11 @@ mod tests {
             enum_values(&properties["approvalLevel"]).filter(|value| !value.is_null()),
         );
 
+        let list_streams = input_schema(catalog, SessionToolScope::ALL, "list_streams");
+        check_variants::<crate::domain::Attention>(
+            enum_values(&list_streams["properties"]["attention"]).filter(|value| !value.is_null()),
+        );
+
         let local_review = input_schema(catalog, SessionToolScope::ALL, "start_local_review");
         let review_properties = &local_review["properties"];
         check_variants::<SessionProvider>(

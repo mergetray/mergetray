@@ -31,8 +31,8 @@ An agent can inspect stream details, context docs, review history, Git/worktree 
 
 In **Settings → Agents → Agent MCP access**, four independent toggles control what ordinary sessions can reach:
 
-- **Allow cross-stream reads** (on by default) lets an ordinary session read streams, context docs, review history, Git/PR facts, sessions, child streams, workflow runs, and events across repositories in MergeTray, and refresh tracked pull requests. When off, stream-bound reads and pull request refreshes stay within the current stream and its descendants; standalone routine runs (which create their own streams) remain visible whenever workflow inspection is enabled.
-- **Allow cross-stream orchestration** (on by default) lets an ordinary session create top-level or cross-tree child streams, manage sessions and stream metadata, and start, retry, or stop stream workflows outside the current stream tree (including standalone routine runs started elsewhere once they own an out-of-tree stream). Direct context doc edits and review launches stay scoped to the agent’s own stream or stream tree.
+- **Allow cross-stream reads** (on by default) lets an ordinary session list and read streams, context docs, review history, Git/PR facts, sessions, child streams, workflow runs, and events across repositories in MergeTray, and refresh tracked pull requests. When off, stream-bound lists, reads, and pull request refreshes stay within the current stream and its descendants; standalone routine runs (which create their own streams) remain visible whenever workflow inspection is enabled.
+- **Allow cross-stream orchestration** (on by default) lets an ordinary session create top-level or cross-tree child streams, manage sessions, stream metadata, and reviews, and start, retry, or stop stream workflows outside the current stream tree (including standalone routine runs started elsewhere once they own an out-of-tree stream). Direct context doc edits stay scoped to the agent’s own stream.
 - **Allow running workflows** (on by default) lets an ordinary session start enabled routines and stream workflows on demand, inspect run progress and pending human review gates, and retry or cancel runs. Turning it off disables starting, retrying, and cancelling runs; read-only workflow and run inspection remains available while **Allow workflow and trigger configuration** is on. Human review decisions and **Full access** workflows stay human-only.
 - **Allow workflow and trigger configuration** (on by default) lets an ordinary session inspect workflows, runs, and webhook trigger deliveries, and draft, edit, pause, and archive workflows and triggers. Enabling or editing active workflows still asks you first.
 
@@ -54,7 +54,7 @@ Before opening a pull request, choose **Agent review** when the stream offers it
 
 > Inspect the review rounds on the login sub-stream, start a local re-review after the fix, and check whether earlier findings were resolved.
 
-An agent can inspect past review rounds, pinned snapshots, and local review threads, start a local review or re-review in its stream tree, or trigger a pull request re-review on an existing idle pull request review session in its stream tree. Earlier findings, pinned snapshots, and resolution history are preserved across rounds.
+An agent can inspect past review rounds, pinned snapshots, and local review threads, start a local review or re-review, or trigger a pull request re-review on an existing idle pull request review session (scoped to its stream tree by default, or any stream when **Allow cross-stream orchestration** is on). Earlier findings, pinned snapshots, and resolution history are preserved across rounds.
 
 > Read the local review threads. Check whether the fix now preserves a valid login. Reply with the test evidence and resolve only the findings it addresses.
 

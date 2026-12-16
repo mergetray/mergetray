@@ -51,7 +51,7 @@ also have ordinary tools.
 | Catalog scope | When it applies |
 | --- | --- |
 | Session | Every session with the bridge, including worktree-only sessions. Read-only context and review tools (`read_context`, `context_history`, `list_context_comments`, `list_review_comments`, `list_reviews`) accept an optional `streamId`: worktree-only sessions can read only their own stream, while ordinary sessions can read their stream tree (or any stream when `allow_cross_stream_reads_mcp` is on). |
-| Ordinary | Ordinary execution policy. Covers stream inspection, Git/worktree and pull request facts, pull request sync (`get_stream`, `get_stream_git_status`, `get_pull_request`, `refresh_pull_request`), session history (`list_stream_sessions`, `read_session`), event feed and waits (`list_events`, `wait_for_events`), session/stream orchestration, and initiating local/PR reviews (`start_local_review`, `re_review_pull_request`). Reads and `refresh_pull_request` cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_reads_mcp` is on); session/stream orchestration covers the caller's stream tree by default (expanding to any stream when `allow_cross_stream_orchestration_mcp` is on). |
+| Ordinary | Ordinary execution policy. Covers stream discovery and inspection, Git/worktree and pull request facts, pull request sync (`list_streams`, `get_stream`, `get_stream_git_status`, `get_pull_request`, `refresh_pull_request`), session history (`list_stream_sessions`, `read_session`), event feed and waits (`list_events`, `wait_for_events`), session/stream orchestration, and initiating local/PR reviews (`start_local_review`, `re_review_pull_request`). Reads and `refresh_pull_request` cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_reads_mcp` is on); session/stream orchestration and review initiation cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_orchestration_mcp` is on). |
 | CrossStreamOrchestration | Ordinary policy plus cross-stream orchestration MCP access (`allow_cross_stream_orchestration_mcp`) in Settings → Agents. Gates top-level stream creation (`create_stream`). |
 | WorkflowInspect | Ordinary policy plus either running workflows (`allow_workflow_runs_mcp`) or workflow configuration (`allow_workflow_configuration_mcp`) in Settings → Agents. Covers read-only workflow and run inspection (`list_workflows`, `list_stream_workflows`, `get_workflow`, `list_workflow_runs`, `get_workflow_run`). |
 | WorkflowRuns | Ordinary policy plus running workflows (`allow_workflow_runs_mcp`) in Settings → Agents. Covers starting enabled routines and stream workflows (`run_workflow`, `start_stream_workflow`), retrying runs (`retry_workflow_run`), and cancelling or stopping runs (`cancel_workflow_run`). |
@@ -65,22 +65,23 @@ Read handlers enforce their own target boundaries. For example,
 stream before reading, surfaces pending/recent approvals and queued messages
 so coordinators can report what awaits a person, and leaves read markers alone;
 `resolve_read_stream` gates stream details, Git/PR facts, context reads, and
-review reads; [events](../crates/core/src/external_actions/events.rs)
+review reads; `list_streams` and `list_workflow_targets` filter streams to the
+caller's stream tree unless `allow_cross_stream_reads_mcp` is on; [events](../crates/core/src/external_actions/events.rs)
 enforces stream-tree scoping (honoring explicit `scope: "tree"` even with target
 filters) and hides `external_event_received` payloads unless workflow
 configuration access is on; and `get_workflow` strips webhook `triggeringEvent`
 payloads unless workflow configuration access is on. Cross-stream reads
-(`allow_cross_stream_reads_mcp`) expand history, stream inspection, event
-reads, workflow run details (including mutation responses), and
+(`allow_cross_stream_reads_mcp`) expand history, stream discovery and inspection,
+event reads, workflow run details (including mutation responses), and
 `refresh_pull_request`, without widening write targets; standalone `NewStream`
 routine runs remain visible whenever workflow inspection is enabled (either
 `allow_workflow_runs_mcp` or `allow_workflow_configuration_mcp`).
 Cross-stream orchestration (`allow_cross_stream_orchestration_mcp`) expands
-session orchestration, stream management, top-level stream creation, and
-workflow run control targets outside the caller's stream tree (including
-`NewStream` runs started elsewhere once they own an out-of-tree stream), while
-context edits and review-launch targets (`start_local_review` and
-`re_review_pull_request`) stay within the caller's own stream or stream tree.
+session orchestration, stream management, top-level stream creation, review
+initiation (`start_local_review` and `re_review_pull_request`), and workflow
+run control targets outside the caller's stream tree (including `NewStream`
+runs started elsewhere once they own an out-of-tree stream), while direct
+context edits and review comment writes stay on the caller's own stream.
 
 Writes go through `Core::dispatch` as `Actor::Agent { session_id }`.
 [Action policy](../crates/core/src/policy.rs) checks execution policy, actor
@@ -124,12 +125,14 @@ destructive and open-world hints describe tools to clients and grant no rights.
   (`Action::AnswerWorkflowReview` stays human-only). Targeting an existing
   stream outside the caller's stream tree also requires
   `allow_cross_stream_orchestration_mcp`.
-- `start_local_review` and `re_review_pull_request` are limited to the caller's
-  stream tree and ordinary sessions. `start_local_review` refuses explicit Full
-  access requests and links re-reviews to the previous non-cleared review so
-  pinned snapshots, earlier findings, and resolution history are preserved.
-  `refresh_pull_request` is limited to ordinary sessions and follows the
-  stream-tree or cross-stream read boundary (`allow_cross_stream_reads_mcp`).
+- `start_local_review` and `re_review_pull_request` are limited to ordinary
+  sessions and scoped to the caller's stream tree by default (expanding to any
+  stream when `allow_cross_stream_orchestration_mcp` is enabled).
+  `start_local_review` refuses explicit Full access requests and links
+  re-reviews to the previous non-cleared review so pinned snapshots, earlier
+  findings, and resolution history are preserved. `refresh_pull_request` is
+  limited to ordinary sessions and follows the stream-tree or cross-stream read
+  boundary (`allow_cross_stream_reads_mcp`).
 
 ## Human decisions
 

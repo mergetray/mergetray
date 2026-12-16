@@ -18,7 +18,7 @@
   },
   {
     "name": "list_review_comments",
-    "description": "Read all local comments on a stream, including authors, severity, status, replies, and resolution history. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream MCP access is enabled). Read before reviewing to avoid duplicate findings.",
+    "description": "Read all local comments on a stream, including authors, severity, status, replies, and resolution history. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents). Read before reviewing to avoid duplicate findings.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -28,7 +28,7 @@
             "null"
           ],
           "format": "uuid",
-          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream MCP access is enabled."
+          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream reads MCP access is enabled in Settings → Agents."
         }
       },
       "required": [],
@@ -42,7 +42,7 @@
   },
   {
     "name": "list_reviews",
-    "description": "Inspect review rounds on a stream: local code review rounds (with status, pinned Git tree snapshots, head SHAs, previousReviewId chains, reviewed files, finding counts, and verified comments), posted GitHub agent reviews, pull request review sessions, and open/resolved comment counts. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream MCP access is enabled).",
+    "description": "Inspect review rounds on a stream: local code review rounds (with status, pinned Git tree snapshots, head SHAs, previousReviewId chains, reviewed files, finding counts, and verified comments), posted GitHub agent reviews, pull request review sessions, and open/resolved comment counts. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -52,7 +52,7 @@
             "null"
           ],
           "format": "uuid",
-          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream MCP access is enabled."
+          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream reads MCP access is enabled in Settings → Agents."
         }
       },
       "required": [],
@@ -66,7 +66,7 @@
   },
   {
     "name": "start_local_review",
-    "description": "Start a local code review (or re-review if an earlier non-cleared review exists) on a stream in this session's stream tree. Pins a Git tree snapshot and preserves earlier findings, pinned snapshots, and resolution history; re-reviews automatically link previousReviewId and ask the reviewer to verify earlier findings. Explicit Full access requests are refused.",
+    "description": "Start a local code review (or re-review if an earlier non-cleared review exists) on a stream. Pins a Git tree snapshot and preserves earlier findings, pinned snapshots, and resolution history; re-reviews automatically link previousReviewId and ask the reviewer to verify earlier findings. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents). Explicit Full access requests are refused.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -76,7 +76,7 @@
             "null"
           ],
           "format": "uuid",
-          "description": "Stream to review; must be in this session's stream tree. Defaults to this session's stream."
+          "description": "Stream to review; defaults to this session's stream. Scoped to this session's stream tree by default (any stream when cross-stream orchestration MCP access is enabled in Settings → Agents)."
         },
         "provider": {
           "type": [
@@ -143,7 +143,7 @@
   },
   {
     "name": "re_review_pull_request",
-    "description": "Initiate a pull request re-review on an existing idle pull request review session in this session's stream tree. Refreshes the pull request from GitHub, pulls the latest branch commits into its worktree, verifies HEAD matches the pull request, and sends a re-review turn preserving earlier findings and conversation history.",
+    "description": "Initiate a pull request re-review on an existing idle pull request review session. Refreshes the pull request from GitHub, pulls the latest branch commits into its worktree, verifies HEAD matches the pull request, and sends a re-review turn preserving earlier findings and conversation history. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).",
     "inputSchema": {
       "type": "object",
       "properties": {
