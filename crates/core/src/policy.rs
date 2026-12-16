@@ -2,7 +2,7 @@
 
 use crate::actions::{Action, Actor, AttentionChange};
 use crate::error::CoreError;
-use crate::ids::{ReviewCommentId, SessionId, StreamId};
+use crate::ids::{PullRequestId, ReviewCommentId, SessionId, StreamId};
 use crate::service::Core;
 use crate::sessions::store as session_store;
 
@@ -13,6 +13,9 @@ enum AgentScope {
     OwnStream(StreamId),
     CreateChild(Option<StreamId>),
     StartChild(StreamId),
+    StartLocalReview(StreamId),
+    ReReviewPullRequest(SessionId),
+    RefreshPullRequest(PullRequestId),
     ReviewStream(StreamId),
     ReviewComment(ReviewCommentId),
     ReviewSession(SessionId),
@@ -111,8 +114,11 @@ impl Action {
             | Action::CloseTerminal { .. }
             | Action::CleanUpWorktrees { .. }
             | Action::RetireEnvironment { force: true, .. }
-            | Action::MarkSessionReviewed { .. }
-            | Action::ReReviewPullRequest { .. } => HUMAN,
+            | Action::MarkSessionReviewed { .. } => HUMAN,
+            Action::ReReviewPullRequest { session_id } => Policy {
+                agent: AgentScope::ReReviewPullRequest(*session_id),
+                ..HUMAN
+            },
             Action::CheckForUpdates | Action::UpdateAndRestart { .. } => Policy {
                 denial: "Only a person can update the app.",
                 ..HUMAN
@@ -162,10 +168,14 @@ impl Action {
             | Action::DismissReviewThreads { stream_id, .. }
             | Action::ResolveReviewThreads { stream_id, .. }
             | Action::AddressPullRequestComments { stream_id, .. }
-            | Action::StartLocalReview { stream_id, .. }
             | Action::StartPlanning { stream_id, .. }
             | Action::StartSession { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
+                ..HUMAN
+            },
+            Action::StartLocalReview { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::StartLocalReview(*stream_id),
                 ..HUMAN
             },
             Action::RunWorkflowNow { .. }
@@ -330,7 +340,8 @@ impl Action {
                 human: false,
                 ..HUMAN
             },
-            Action::RefreshPullRequest { .. } => Policy {
+            Action::RefreshPullRequest { pull_request_id } => Policy {
+                agent: AgentScope::RefreshPullRequest(*pull_request_id),
                 automation: true,
                 sync: true,
                 ..HUMAN
@@ -486,6 +497,25 @@ impl Core {
                     } if level.is_full_access()
                 )
             }
+            AgentScope::StartLocalReview(stream_id) => {
+                let _target = self.control_parent(session.stream_id, stream_id)?;
+                !matches!(
+                    action,
+                    Action::StartLocalReview {
+                        approval_level: Some(level),
+                        ..
+                    } if level.is_full_access()
+                )
+            }
+            AgentScope::ReReviewPullRequest(target_session_id) => {
+                let target_stream =
+                    session_store::require_session(&*self.lock()?, target_session_id)?.stream_id;
+                let _target = self.control_parent(session.stream_id, target_stream)?;
+                true
+            }
+            AgentScope::RefreshPullRequest(pull_request_id) => {
+                self.allows_agent_refresh_pull_request(session.stream_id, pull_request_id)?
+            }
             AgentScope::ReviewStream(stream_id) => stream_id == session.stream_id,
             AgentScope::ReviewComment(comment_id) => {
                 let conn = self.lock()?;
@@ -505,26 +535,60 @@ impl Core {
             AgentScope::ReviewSession(target) | AgentScope::WorkflowMemory(target) => {
                 target == session_id
             }
-            AgentScope::Preview => {
-                if matches!(
-                    action,
-                    Action::StopPreview {
-                        teardown_command: Some(_),
-                        ..
+            AgentScope::Preview => self.allows_agent_preview(&session, action)?,
+        })
+    }
+
+    fn allows_agent_refresh_pull_request(
+        &self,
+        root_stream_id: StreamId,
+        pull_request_id: PullRequestId,
+    ) -> Result<bool, CoreError> {
+        let (target_stream, cross_stream) = {
+            let conn = self.lock()?;
+            let pull = crate::pulls::store::load(&conn, pull_request_id)?
+                .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
+            let cross_stream = crate::settings::allow_cross_stream_and_automation_mcp(&conn)?;
+            (pull.stream_id, cross_stream)
+        };
+        if target_stream != root_stream_id && !cross_stream {
+            let _target = self
+                .control_parent(root_stream_id, target_stream)
+                .map_err(|error| {
+                    if matches!(error, CoreError::Invalid(_)) {
+                        CoreError::invalid(
+                            "This session can only refresh pull requests in its own stream tree. Turn on cross-stream and automation MCP access in Settings → Agents to access other streams.",
+                        )
+                    } else {
+                        error
                     }
-                ) {
-                    return Err(CoreError::invalid(
-                        "Only a person can change a preview's teardown command.",
-                    ));
-                }
-                if let Action::SavePreviewSetup { stream_id, .. } = action {
-                    *stream_id == session.stream_id && self.is_preview_setup(session.id)?
-                } else if let Action::StopPreview { stream_id, .. } = action {
-                    *stream_id == session.stream_id
-                } else {
-                    false
-                }
+                })?;
+        }
+        Ok(true)
+    }
+
+    fn allows_agent_preview(
+        &self,
+        session: &crate::sessions::Session,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if matches!(
+            action,
+            Action::StopPreview {
+                teardown_command: Some(_),
+                ..
             }
+        ) {
+            return Err(CoreError::invalid(
+                "Only a person can change a preview's teardown command.",
+            ));
+        }
+        Ok(if let Action::SavePreviewSetup { stream_id, .. } = action {
+            *stream_id == session.stream_id && self.is_preview_setup(session.id)?
+        } else if let Action::StopPreview { stream_id, .. } = action {
+            *stream_id == session.stream_id
+        } else {
+            false
         })
     }
 }

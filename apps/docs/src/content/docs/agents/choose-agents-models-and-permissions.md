@@ -44,7 +44,7 @@ For a Codex workflow task that should inspect information, choose **Observation 
 
 ## Control agent MCP access
 
-In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** is on by default. When it is off, ordinary agent sessions can only read sessions within their own stream tree (`list_stream_sessions` and `read_session`) and do not receive MergeTray’s workflow and trigger inspection or configuration MCP tools. When it is on, ordinary sessions can read sessions across repositories and draft or inspect workflows and triggers. Automatic (`WorktreeOnly`) and observation sessions never receive these tools, even when the toggle is on.
+In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** is on by default. When it is off, ordinary agent sessions can only read streams, context docs, reviews, Git/PR facts, and sessions (or refresh pull requests) within their own stream tree and do not receive MergeTray’s workflow and trigger inspection or configuration MCP tools. When it is on, ordinary sessions can read across repositories, refresh tracked pull requests, and draft or inspect workflows and triggers (review launches and context edits remain scoped to the caller’s stream tree or own stream). Automatic (`WorktreeOnly`) and observation sessions never receive these tools, even when the toggle is on.
 
 ## Choose how task buttons start sessions
 

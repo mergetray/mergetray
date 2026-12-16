@@ -46,17 +46,20 @@ also have ordinary tools.
 
 | Catalog scope | When it applies |
 | --- | --- |
-| Session | Every session with the bridge, including worktree-only sessions. |
-| Ordinary | Ordinary execution policy. History reads cover the caller's stream and descendants, expanding to any stream when cross-stream access is on. |
+| Session | Every session with the bridge, including worktree-only sessions. Read-only context and review tools (`read_context`, `context_history`, `list_context_comments`, `list_review_comments`, `list_reviews`) accept an optional `streamId`: worktree-only sessions can read only their own stream, while ordinary sessions can read their stream tree (or any stream when cross-stream access is on). |
+| Ordinary | Ordinary execution policy. Covers stream inspection, Git/worktree and pull request facts, pull request sync (`get_stream`, `get_stream_git_status`, `get_pull_request`, `refresh_pull_request`), session history (`list_stream_sessions`, `read_session`), and initiating local/PR reviews (`start_local_review`, `re_review_pull_request`). Reads and `refresh_pull_request` cover the caller's stream tree by default, expanding to any stream when cross-stream access is on. |
 | CrossStreamAndAutomation | Ordinary policy plus cross-stream and automation MCP access in Settings → Agents. This gates the whole configuration group, including reads. |
 | PreviewSetup | The session registered for repository preview setup. |
-| ActiveReview | The session carries a `LocalReview` task. Listing and updating existing comments remain session tools. |
+| ActiveReview | The session carries a `LocalReview` task. Listing and updating existing comments and listing review rounds remain session tools. |
 | WorkflowMemory | An ordinary session associated with a memory-enabled run or eligible follow-up. Saving requires a running task or active follow-up in the same session. |
 
 Read handlers enforce their own target boundaries. For example,
 [history](../crates/core/src/external_actions/history.rs) checks the transcript's
-stream before reading and leaves read markers alone. Cross-stream history
-access does not widen child creation, context or review targets.
+stream before reading and leaves read markers alone, and `resolve_read_stream`
+gates stream details, Git/PR facts, context reads, and review reads. Cross-stream
+access does not widen child creation, context edits, or review-launch targets
+(`start_local_review` and `re_review_pull_request` stay within the caller's
+stream tree).
 
 Writes go through `Core::dispatch` as `Actor::Agent { session_id }`.
 [Action policy](../crates/core/src/policy.rs) checks execution policy, actor
@@ -73,6 +76,12 @@ destructive and open-world hints describe tools to clients and grant no rights.
 - Child creation is limited to the caller's subtree and 25 per turn. Starting
   work is a second action. An explicit Full access request is refused. Check
   `startError` before retrying because the child can already exist.
+- `start_local_review` and `re_review_pull_request` are limited to the caller's
+  stream tree and ordinary sessions. `start_local_review` refuses explicit Full
+  access requests and links re-reviews to the previous non-cleared review so
+  pinned snapshots, earlier findings, and resolution history are preserved.
+  `refresh_pull_request` is limited to ordinary sessions and follows the
+  stream-tree or cross-stream read boundary.
 
 ## Human decisions
 
