@@ -1116,7 +1116,7 @@ impl Core {
                 handoff,
             } => {
                 if let Some(handoff) = handoff {
-                    self.handoff_workflow(id, stream_id, handoff)?;
+                    self.handoff_workflow(id, stream_id, handoff, run.forbid_full_access)?;
                 }
                 if *resolve_stream {
                     let _outcome = self.dispatch(
@@ -1492,6 +1492,16 @@ impl Core {
         launch: &SessionLaunch<'_>,
         session: &Session,
     ) -> Result<ActionOutcome, CoreError> {
+        if run.forbid_full_access
+            && launch
+                .approval_level
+                .or(session.approval_level)
+                .is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+        {
+            return Err(CoreError::invalid(
+                "Only a person can run a workflow with Full access.",
+            ));
+        }
         crate::sessions::ApprovalLevel::validate(
             launch.approval_level,
             session.provider,

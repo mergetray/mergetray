@@ -738,6 +738,7 @@ fn serve(
     let _timeout = stream.set_write_timeout(Some(TIMEOUT));
     let mut body = Vec::new();
     let limit = u64::try_from(MAX_REQUEST).unwrap_or(u64::MAX) + 1;
+    let mut wait_guards = None;
     let response = Read::by_ref(&mut stream)
         .take(limit)
         .read_to_end(&mut body)
@@ -782,15 +783,16 @@ fn serve(
                     .map_err(|error| error.to_string())?;
                 let wait_args =
                     events::parse_wait_args(arguments).map_err(|error| error.to_string())?;
-                let _session_guard =
+                let session_guard =
                     session_waits
                         .try_acquire(caller.session_id)
                         .ok_or_else(|| {
                             "This session already has too many active event waits.".to_owned()
                         })?;
-                let _wait_permit = wait_limiter.try_acquire().ok_or_else(|| {
+                let wait_permit = wait_limiter.try_acquire().ok_or_else(|| {
                     "Too many concurrent event waits are active. Try again shortly.".to_owned()
                 })?;
+                wait_guards = Some((session_guard, wait_permit));
                 // Release the general control socket slot before blocking so long-poll
                 // waits cannot starve fast MCP calls, hooks, or links.
                 drop(permit.take());
@@ -814,6 +816,7 @@ fn serve(
     let _written = stream.write_all(reply.to_string().as_bytes());
     // Close the response even while the listener retains its cancellation handle.
     let _closed = stream.shutdown(std::net::Shutdown::Write);
+    drop(wait_guards);
     drop(permit);
 }
 

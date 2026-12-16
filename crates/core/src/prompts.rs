@@ -479,6 +479,10 @@ impl Core {
         Ok(outcome)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors StartStreamWork action fields plus human-actor flag"
+    )]
     pub(crate) fn start_stream_work(
         &self,
         id: ActionId,
@@ -487,6 +491,7 @@ impl Core {
         model: Option<&str>,
         effort: Option<&str>,
         approval_level: Option<crate::sessions::ApprovalLevel>,
+        human_started: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
         let repository = stream
@@ -510,7 +515,7 @@ impl Core {
             effort: effort.map(str::to_owned),
             approval_level,
         };
-        if let Some(outcome) = self.start_build_step(id, stream_id, agent)? {
+        if let Some(outcome) = self.start_build_step(id, stream_id, agent, human_started)? {
             return Ok(outcome);
         }
         let outcome = self.start_intent_session(
@@ -596,7 +601,7 @@ impl Core {
             effort: effort.map(str::to_owned),
             approval_level,
         };
-        if let Some(outcome) = self.start_build_step(id, stream_id, agent)? {
+        if let Some(outcome) = self.start_build_step(id, stream_id, agent, true)? {
             return Ok(outcome);
         }
         let reference = link.source.reference();

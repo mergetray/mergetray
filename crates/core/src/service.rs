@@ -1178,6 +1178,7 @@ impl Core {
                     model.as_deref(),
                     effort.as_deref(),
                     approval_level,
+                    matches!(actor, Actor::Human),
                 )
             }
             Action::StartIssueWork {

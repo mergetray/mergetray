@@ -199,6 +199,17 @@ impl LaunchAccess {
     const fn forbids_full_access(self) -> bool {
         matches!(self, Self::ForbidFullAccess)
     }
+
+    fn check(self, approval: Option<crate::sessions::ApprovalLevel>) -> Result<(), CoreError> {
+        if self.forbids_full_access()
+            && approval.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+        {
+            return Err(CoreError::invalid(
+                "Only a person can run a workflow with Full access.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Where a run's workflow came from.
@@ -1970,11 +1981,10 @@ impl Core {
             let mut run = self.attach_workflow_tx(tx, id, stream_id, target, tracking, now)?;
             let mut changed = false;
             let access = LaunchAccess::from_forbid(forbid_full_access);
-            if run.workflow_id != workflow_id
-                && run
-                    .switch_to
-                    .as_ref()
-                    .is_some_and(|next| next.definition.id == workflow_id)
+            if run
+                .switch_to
+                .as_ref()
+                .is_some_and(|next| next.definition.id == workflow_id)
             {
                 if run.switch_to_launch_access != access {
                     run.switch_to_launch_access = access;
@@ -2008,6 +2018,7 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
         handoff: &super::WorkflowHandoff,
+        forbid_full_access: bool,
     ) -> Result<(), CoreError> {
         let tracking = self.workflow_tracking(stream_id)?;
         let now = self.now();
@@ -2032,7 +2043,20 @@ impl Core {
                 start_node: node_id.as_deref(),
             },
         };
-        let _run = self.attach_workflow_tx(&tx, id, stream_id, target, tracking, now)?;
+        let target_workflow_id = target.workflow_id;
+        let mut run = self.attach_workflow_tx(&tx, id, stream_id, target, tracking, now)?;
+        if forbid_full_access {
+            if run
+                .switch_to
+                .as_ref()
+                .is_some_and(|next| next.definition.id == target_workflow_id)
+            {
+                run.switch_to_launch_access = LaunchAccess::ForbidFullAccess;
+            } else {
+                run.launch_access = LaunchAccess::ForbidFullAccess;
+            }
+            save(&tx, &run, Some(id), now)?;
+        }
         tx.commit()?;
         self.runner_signal.notify();
         Ok(())
@@ -2689,6 +2713,7 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
         agent: StepAgent,
+        human_started: bool,
     ) -> Result<Option<ActionOutcome>, CoreError> {
         let now = self.now();
         let (before, run) = {
@@ -2705,6 +2730,9 @@ impl Core {
             }
             let mut run = before.clone();
             run.held = false;
+            if human_started {
+                run.launch_access = LaunchAccess::Standard;
+            }
             run.record_choice(StreamStepStatus::Succeeded, now);
             if let Some(step) = run.steps.last_mut() {
                 step.session_id = run.planning_session_id;
@@ -2850,13 +2878,7 @@ impl Core {
             execution_policy,
             allow_automatic_full_access,
         );
-        if run.launch_access.forbids_full_access()
-            && resolved_approval.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
-        {
-            return Err(CoreError::invalid(
-                "Only a person can run a workflow with Full access.",
-            ));
-        }
+        run.launch_access.check(resolved_approval)?;
         if db::environment_for_stream(&*self.lock()?, run.stream_id)?
             .is_some_and(|env| env.state == crate::domain::EnvironmentState::Retired)
         {
@@ -2891,6 +2913,8 @@ impl Core {
             None => None,
         };
         let outcome = if let Some(session) = reusable {
+            run.launch_access
+                .check(launch.approval_level.or(session.approval_level))?;
             self.follow_up_stream_step(id, &launch, &session, outcome)?
         } else {
             self.launch_session(id, &launch, |tx, session, _turn, created| {

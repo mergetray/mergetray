@@ -967,11 +967,7 @@ impl Core {
                 "Only runs of an enabled workflow can be retried by an agent.",
             ));
         }
-        if original.uses_full_access(&conn)?
-            || workflow
-                .definition
-                .uses_full_access_for_provider(&conn, Some(original.provider))?
-        {
+        if original.uses_full_access(&conn)? {
             return Err(CoreError::invalid(
                 "Only a person can retry a workflow with Full access.",
             ));

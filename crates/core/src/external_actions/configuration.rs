@@ -223,6 +223,23 @@ fn get_workflow(
             }
         }
         view.runs = visible_runs;
+        let mut visible_memory = Vec::with_capacity(view.memory.len());
+        for note in view.memory {
+            let visible = match crate::workflows::runs::load(&conn, note.run_id) {
+                Ok(run) => super::workflow_runs::can_read_workflow_run(
+                    &conn,
+                    root_id,
+                    &run,
+                    scope.cross_stream_reads,
+                )?,
+                Err(CoreError::NotFound { .. }) => false,
+                Err(error) => return Err(error),
+            };
+            if visible {
+                visible_memory.push(note);
+            }
+        }
+        view.memory = visible_memory;
     }
     if !scope.workflow_configuration {
         for run in &mut view.runs {

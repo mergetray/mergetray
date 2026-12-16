@@ -79,15 +79,13 @@ pub(super) fn call(
         } => list_workflow_runs(
             core,
             root_id,
-            scope.cross_stream_reads,
+            scope,
             workflow_id,
             stream_id,
             active_only,
             limit,
         ),
-        Request::GetWorkflowRun { run_id } => {
-            get_workflow_run(core, root_id, scope.cross_stream_reads, run_id)
-        }
+        Request::GetWorkflowRun { run_id } => get_workflow_run(core, root_id, scope, run_id),
         Request::RunWorkflow {
             workflow_id,
             request_id,
@@ -108,22 +106,17 @@ pub(super) fn call(
             core,
             session_id,
             root_id,
-            scope.cross_stream_reads,
+            scope,
             workflow_id,
             stream_id,
             provider,
             comment_ids,
         ),
-        Request::RetryWorkflowRun { run_id, request_id } => retry_workflow_run(
-            core,
-            actor,
-            root_id,
-            scope.cross_stream_reads,
-            run_id,
-            request_id,
-        ),
+        Request::RetryWorkflowRun { run_id, request_id } => {
+            retry_workflow_run(core, actor, root_id, scope, run_id, request_id)
+        }
         Request::CancelWorkflowRun { run_id } => {
-            cancel_workflow_run(core, actor, root_id, scope.cross_stream_reads, run_id)
+            cancel_workflow_run(core, actor, root_id, scope, run_id)
         }
     }
 }
@@ -193,7 +186,7 @@ fn start_stream_workflow(
     core: &Core,
     session_id: SessionId,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
     workflow_id: WorkflowId,
     stream_id: Option<StreamId>,
     provider: Option<SessionProvider>,
@@ -224,7 +217,7 @@ fn start_stream_workflow(
             return Err(CoreError::invalid("Unexpected stream workflow run result."));
         };
         let conn = core.lock()?;
-        stream_run_mutation_response(&conn, root_id, cross_stream_reads, &run, Some(workflow_id))
+        stream_run_mutation_response(&conn, root_id, scope, &run, Some(workflow_id))
     } else {
         let outcome = core.dispatch(
             actor,
@@ -239,7 +232,7 @@ fn start_stream_workflow(
             return Err(CoreError::invalid("Unexpected workflow run result."));
         };
         let conn = core.lock()?;
-        workflow_run_mutation_response(&conn, root_id, cross_stream_reads, &run)
+        workflow_run_mutation_response(&conn, root_id, scope.cross_stream_reads, &run)
     }
 }
 
@@ -247,7 +240,7 @@ fn retry_workflow_run(
     core: &Core,
     actor: Actor,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
     run_id: Uuid,
     request_id: Option<String>,
 ) -> Result<Value, CoreError> {
@@ -269,7 +262,7 @@ fn retry_workflow_run(
                 return Err(CoreError::invalid("Unexpected workflow run result."));
             };
             let conn = core.lock()?;
-            workflow_run_mutation_response(&conn, root_id, cross_stream_reads, &run)
+            workflow_run_mutation_response(&conn, root_id, scope.cross_stream_reads, &run)
         }
         LocatedRun::Stream(run) => {
             let outcome = core.dispatch(
@@ -284,7 +277,7 @@ fn retry_workflow_run(
                 return Err(CoreError::invalid("Unexpected stream workflow run result."));
             };
             let conn = core.lock()?;
-            stream_run_mutation_response(&conn, root_id, cross_stream_reads, &run, None)
+            stream_run_mutation_response(&conn, root_id, scope, &run, None)
         }
     }
 }
@@ -293,7 +286,7 @@ fn cancel_workflow_run(
     core: &Core,
     actor: Actor,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
     run_id: Uuid,
 ) -> Result<Value, CoreError> {
     let lookup = {
@@ -307,7 +300,7 @@ fn cancel_workflow_run(
                 return Err(CoreError::invalid("Unexpected workflow run result."));
             };
             let conn = core.lock()?;
-            workflow_run_mutation_response(&conn, root_id, cross_stream_reads, &run)
+            workflow_run_mutation_response(&conn, root_id, scope.cross_stream_reads, &run)
         }
         LocatedRun::Stream(run) => {
             let outcome = core.dispatch(actor, Action::StopStreamRun { run_id: run.id })?;
@@ -315,7 +308,7 @@ fn cancel_workflow_run(
                 return Err(CoreError::invalid("Unexpected stream workflow run result."));
             };
             let conn = core.lock()?;
-            stream_run_mutation_response(&conn, root_id, cross_stream_reads, &run, None)
+            stream_run_mutation_response(&conn, root_id, scope, &run, None)
         }
     }
 }
@@ -355,7 +348,7 @@ fn locate_run(conn: &Connection, id: Uuid) -> Result<LocatedRun, CoreError> {
 fn list_workflow_runs(
     core: &Core,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
     workflow_id: Option<WorkflowId>,
     stream_id: Option<StreamId>,
     active_only: bool,
@@ -363,7 +356,7 @@ fn list_workflow_runs(
 ) -> Result<Value, CoreError> {
     let conn = core.lock()?;
     if let Some(target_stream) = stream_id {
-        ensure_read_stream(&conn, root_id, target_stream, cross_stream_reads)?;
+        ensure_read_stream(&conn, root_id, target_stream, scope.cross_stream_reads)?;
     }
     let max = usize::try_from(limit).unwrap_or(20);
 
@@ -383,7 +376,7 @@ fn list_workflow_runs(
         if active_only && !is_workflow_run_active(run.status) {
             continue;
         }
-        if !can_read_workflow_run(&conn, root_id, &run, cross_stream_reads)? {
+        if !can_read_workflow_run(&conn, root_id, &run, scope.cross_stream_reads)? {
             continue;
         }
         workflow_runs.push(workflow_run_summary(&run));
@@ -408,10 +401,10 @@ fn list_workflow_runs(
         if active_only && !is_stream_run_active(run.state) {
             continue;
         }
-        if !can_read_stream_run(&conn, root_id, run.stream_id, cross_stream_reads)? {
+        if !can_read_stream_run(&conn, root_id, run.stream_id, scope.cross_stream_reads)? {
             continue;
         }
-        stream_runs.push(stream_run_summary(&conn, &run)?);
+        stream_runs.push(stream_run_summary(&conn, root_id, scope, &run)?);
         if stream_runs.len() >= max {
             break;
         }
@@ -426,14 +419,14 @@ fn list_workflow_runs(
 fn get_workflow_run(
     core: &Core,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
     run_id: Uuid,
 ) -> Result<Value, CoreError> {
     let conn = core.lock()?;
     match locate_run(&conn, run_id)? {
         LocatedRun::Workflow(id) => {
             let run = crate::workflows::runs::load(&conn, id)?;
-            if !can_read_workflow_run(&conn, root_id, &run, cross_stream_reads)? {
+            if !can_read_workflow_run(&conn, root_id, &run, scope.cross_stream_reads)? {
                 return Err(CoreError::invalid(
                     "This session can only inspect runs in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
                 ));
@@ -441,8 +434,8 @@ fn get_workflow_run(
             Ok(workflow_run_detail(&run))
         }
         LocatedRun::Stream(run) => {
-            ensure_read_stream(&conn, root_id, run.stream_id, cross_stream_reads)?;
-            stream_run_detail(&conn, &run)
+            ensure_read_stream(&conn, root_id, run.stream_id, scope.cross_stream_reads)?;
+            stream_run_detail(&conn, root_id, scope, &run)
         }
     }
 }
@@ -500,35 +493,34 @@ fn workflow_run_mutation_response(
 fn stream_run_mutation_response(
     conn: &Connection,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
     run: &StreamRun,
     requested_workflow_id: Option<WorkflowId>,
 ) -> Result<Value, CoreError> {
     let queued_switch = requested_workflow_id.is_some_and(|requested| {
-        run.workflow_id != requested
-            && run
-                .switch_to
-                .as_ref()
-                .is_some_and(|next| next.definition.id == requested)
+        run.switch_to
+            .as_ref()
+            .is_some_and(|next| next.definition.id == requested)
     });
-    let mut response = if can_read_stream_run(conn, root_id, run.stream_id, cross_stream_reads)? {
-        stream_run_detail(conn, run)?
-    } else {
-        json!({
-            "kind": "stream_run",
-            "run": {
-                "id": run.id,
-                "streamId": run.stream_id,
-                "workflowId": run.workflow_id,
-                "state": run.state,
-                "switchToWorkflowId": run.switch_to.as_ref().map(|next| next.definition.id),
+    let mut response =
+        if can_read_stream_run(conn, root_id, run.stream_id, scope.cross_stream_reads)? {
+            stream_run_detail(conn, root_id, scope, run)?
+        } else {
+            json!({
+                "kind": "stream_run",
+                "run": {
+                    "id": run.id,
+                    "streamId": run.stream_id,
+                    "workflowId": run.workflow_id,
+                    "state": run.state,
+                    "switchToWorkflowId": run.switch_to.as_ref().map(|next| next.definition.id),
+                    "detailsRedacted": true,
+                },
+                "pendingHumanReview": Value::Null,
+                "pendingHumanGate": Value::Null,
                 "detailsRedacted": true,
-            },
-            "pendingHumanReview": Value::Null,
-            "pendingHumanGate": Value::Null,
-            "detailsRedacted": true,
-        })
-    };
+            })
+        };
     if queued_switch && let Some(map) = response.as_object_mut() {
         let _prev = map.insert("queuedSwitch".to_owned(), Value::Bool(true));
         let _prev = map.insert(
@@ -549,7 +541,7 @@ pub(super) fn can_read_workflow_run(
         return Ok(true);
     }
     let Some(stream_id) = run.stream_id else {
-        return Ok(true);
+        return Ok(false);
     };
     let stream = db::require_stream(conn, stream_id)?;
     stream_in_tree(conn, root_id, &stream)
@@ -620,7 +612,12 @@ fn pending_human_review(run: &WorkflowRun) -> Value {
     })
 }
 
-fn pending_stream_human_gate(conn: &Connection, run: &StreamRun) -> Result<Value, CoreError> {
+fn pending_stream_human_gate(
+    conn: &Connection,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    run: &StreamRun,
+) -> Result<Value, CoreError> {
     if run.state != StreamRunState::NeedsYou {
         return Ok(Value::Null);
     }
@@ -637,8 +634,14 @@ fn pending_stream_human_gate(conn: &Connection, run: &StreamRun) -> Result<Value
         | NodeBody::Check { .. }
         | NodeBody::End { .. } => None,
     });
-    let retryable_by_agent = run.is_retryable_flow_agent_step()
+    let structurally_retryable = run.is_retryable_flow_agent_step()
         && !crate::policy::stream_run_uses_full_access(conn, run)?;
+    let pr_closed = crate::pulls::store::for_stream(conn, run.stream_id)?
+        .is_some_and(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Closed);
+    let can_orchestrate = scope.workflow_runs
+        && (scope.cross_stream_orchestration
+            || stream_in_tree(conn, root_id, &db::require_stream(conn, run.stream_id)?)?);
+    let retryable_by_agent = structurally_retryable && !pr_closed && can_orchestrate;
     Ok(json!({
         "nodeId": node.map(|node| node.id.as_str()),
         "label": node.map(|node| node.label.as_str()),
@@ -646,7 +649,7 @@ fn pending_stream_human_gate(conn: &Connection, run: &StreamRun) -> Result<Value
         "task": task,
         "detail": run.detail,
         "held": run.held,
-        "humanOnly": !retryable_by_agent,
+        "humanOnly": !structurally_retryable,
         "retryableByAgent": retryable_by_agent,
     }))
 }
@@ -723,7 +726,12 @@ fn workflow_run_detail(run: &WorkflowRun) -> Value {
     })
 }
 
-fn stream_run_summary(conn: &Connection, run: &StreamRun) -> Result<Value, CoreError> {
+fn stream_run_summary(
+    conn: &Connection,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    run: &StreamRun,
+) -> Result<Value, CoreError> {
     let current_node = run.cursor_node();
     Ok(json!({
         "id": run.id,
@@ -742,11 +750,16 @@ fn stream_run_summary(conn: &Connection, run: &StreamRun) -> Result<Value, CoreE
         "held": run.held,
         "startedAt": run.started_at,
         "finishedAt": run.finished_at,
-        "pendingHumanGate": pending_stream_human_gate(conn, run)?,
+        "pendingHumanGate": pending_stream_human_gate(conn, root_id, scope, run)?,
     }))
 }
 
-fn stream_run_detail(conn: &Connection, run: &StreamRun) -> Result<Value, CoreError> {
+fn stream_run_detail(
+    conn: &Connection,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    run: &StreamRun,
+) -> Result<Value, CoreError> {
     let current_node = run.cursor_node().map(|node| {
         json!({
             "id": node.id,
@@ -776,6 +789,6 @@ fn stream_run_detail(conn: &Connection, run: &StreamRun) -> Result<Value, CoreEr
             "finishedAt": run.finished_at,
         },
         "pendingHumanReview": Value::Null,
-        "pendingHumanGate": pending_stream_human_gate(conn, run)?,
+        "pendingHumanGate": pending_stream_human_gate(conn, root_id, scope, run)?,
     }))
 }
