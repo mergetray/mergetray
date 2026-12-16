@@ -399,21 +399,15 @@ pub(crate) fn stop_tree(pid: u32) -> std::io::Result<()> {
         }
         Err(error) => return Err(std::io::Error::from(error)),
     }
-    // Darwin can return zero children without changing the thread's errno.
-    errno::set_errno(errno::Errno(0));
-    let descendants =
-        libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByParentProcess {
-            ppid: pid,
-        })
-        .and_then(|children| {
-            let mut first_error = None;
-            for child in children {
-                if let Err(error) = stop_tree(child) {
-                    let _first = first_error.get_or_insert(error);
-                }
+    let descendants = child_pids(pid).and_then(|children| {
+        let mut first_error = None;
+        for child in children {
+            if let Err(error) = stop_tree(child) {
+                let _first = first_error.get_or_insert(error);
             }
-            first_error.map_or(Ok(()), Err)
-        });
+        }
+        first_error.map_or(Ok(()), Err)
+    });
     // Even a failed child lookup must not leave this process frozen.
     let killed = match kill_process(target, Signal::KILL) {
         Ok(()) | Err(Errno::SRCH) => Ok(()),
@@ -421,6 +415,46 @@ pub(crate) fn stop_tree(pid: u32) -> std::io::Result<()> {
     };
     descendants?;
     killed
+}
+
+#[cfg(target_os = "macos")]
+fn child_pids(pid: u32) -> std::io::Result<Vec<u32>> {
+    // Darwin can return zero children without changing the thread's errno.
+    errno::set_errno(errno::Errno(0));
+    libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByParentProcess { ppid: pid })
+}
+
+#[cfg(target_os = "linux")]
+fn child_pids(pid: u32) -> std::io::Result<Vec<u32>> {
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Some(candidate) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if parse_proc_stat_ppid(&stat) == Some(pid) {
+            children.push(candidate);
+        }
+    }
+    Ok(children)
+}
+
+/// Extracts the parent PID (field 4) from Linux `/proc/<pid>/stat`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_ascii_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
 }
 
 const STDERR_TAIL_BYTES: usize = 4096;
@@ -581,5 +615,68 @@ mod tests {
         first.stop();
         let _first_status = first.2.wait_for_exit();
         let _second_status = second.2.wait_for_exit();
+    }
+
+    #[test]
+    fn parse_proc_stat_ppid_handles_spaces_and_parentheses_in_comm() {
+        assert_eq!(
+            parse_proc_stat_ppid("1234 (sleep) S 567 1234 567 0 -1\n"),
+            Some(567)
+        );
+        assert_eq!(
+            parse_proc_stat_ppid("1234 (my (weird) proc) S 890 1234 890 0 -1\n"),
+            Some(890)
+        );
+        assert_eq!(parse_proc_stat_ppid("1234 (broken"), None);
+        assert_eq!(parse_proc_stat_ppid("1234 (short) S"), None);
+        assert_eq!(parse_proc_stat_ppid("1234 (bad) S not_a_pid"), None);
+    }
+
+    #[test]
+    fn stop_tree_terminates_descendant_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let tmp_file = dir.path().join("child.pid.tmp");
+        let script = format!(
+            "sleep 30 & echo $! > '{}' && mv '{}' '{}' && wait",
+            tmp_file.display(),
+            tmp_file.display(),
+            pid_file.display(),
+        );
+        let mut command = Command::new("/bin/sh");
+        let _command = command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut parent = spawn_group(&mut command).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let child_pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+                && let Some(pid) = Pid::from_raw(pid)
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for child pid file"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        assert!(rustix::process::test_kill_process(child_pid).is_ok());
+        stop_tree(parent.id()).unwrap();
+        let _status = parent.wait().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rustix::process::test_kill_process(child_pid).is_ok() {
+            assert!(
+                std::time::Instant::now() < exit_deadline,
+                "descendant process {child_pid:?} survived stop_tree"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

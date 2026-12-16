@@ -30,7 +30,7 @@ impl SessionToolScope {
     };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolScope {
     Session,
     Ordinary,
@@ -53,7 +53,7 @@ impl ToolScope {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
     Session,
     Configuration,
@@ -213,5 +213,81 @@ fn referenced_definitions(
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod docs {
+    use std::fmt::Write;
+
+    fn render() -> String {
+        let mut doc = String::from(
+            "# MergeTray MCP tools\n\nGenerated from the runtime catalog. See [MCP](MCP.md) for scopes, authorization and regeneration. \
+             A trailing `?` marks an optional argument. Each group links to its full input schemas.\n",
+        );
+        let mut group = None;
+        for tool in &super::get().unwrap().0 {
+            if group != Some(tool.group) {
+                group = Some(tool.group);
+                let label = format!("{:?}", tool.group);
+                writeln!(
+                    doc,
+                    "\n## [{label}](../crates/core/src/external_actions/{}.json)",
+                    label.to_lowercase()
+                )
+                .unwrap();
+            }
+            let descriptor = &tool.descriptor;
+            let schema = &descriptor.input_schema;
+            let required = schema.get("required").and_then(serde_json::Value::as_array);
+            let args = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|name| {
+                    if required.is_some_and(|keys| keys.iter().any(|key| key == name)) {
+                        name.clone()
+                    } else {
+                        format!("{name}?")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let hints = descriptor.annotations;
+            let mut labels = format!("**{:?}**", tool.scope);
+            if hints.read_only_hint {
+                labels.push_str(" · read-only");
+            }
+            if hints.destructive_hint {
+                labels.push_str(" · destructive");
+            }
+            if hints.open_world_hint {
+                labels.push_str(" · open world");
+            }
+            writeln!(
+                doc,
+                "\n### `{}`\n\n{labels} · `({args})`\n\n{}",
+                descriptor.name, descriptor.description
+            )
+            .unwrap();
+        }
+        doc
+    }
+
+    const PATH: &str = "../../docs/MCP-TOOLS.md";
+
+    #[test]
+    fn catalog_is_current() {
+        let actual = std::fs::read_to_string(PATH).expect("read docs/MCP-TOOLS.md");
+        assert!(
+            actual == render(),
+            "Run cargo test -p mergetray-core --lib regenerate_mcp_catalog -- --ignored"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes docs/MCP-TOOLS.md"]
+    fn regenerate_mcp_catalog() {
+        std::fs::write(PATH, render()).unwrap();
     }
 }

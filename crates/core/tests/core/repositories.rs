@@ -672,18 +672,13 @@ fn removing_a_repository_refuses_while_archived_routine_has_executing_run() {
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].status, ActionStatus::Failed);
 
-    // Cancelling the executing run and stopping its session unblocks removal.
+    // Cancelling the executing run stops its session and unblocks removal.
     let _cancelled = h.dispatch(Action::CancelWorkflowRun { run_id }).unwrap();
     if let Some(stream_id) = running.stream_id {
         for session in &h.detail(stream_id).sessions {
             if session.session.state != SessionState::Interrupted
                 && session.session.state != SessionState::Idle
             {
-                let _stopped = h
-                    .dispatch(Action::InterruptSession {
-                        session_id: session.session.id,
-                    })
-                    .unwrap();
                 let _interrupted = h.wait_for_state(session.session.id, SessionState::Interrupted);
             }
         }

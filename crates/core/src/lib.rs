@@ -4,8 +4,8 @@
 //! interface. This crate must not depend on Tauri, so the same operations can
 //! later be exposed through another transport. See `AGENTS.md`.
 
-#[cfg(not(target_os = "macos"))]
-compile_error!("MergeTray currently supports macOS only.");
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("mergetray-core currently supports macOS and Linux only.");
 
 pub mod actions;
 mod claude;

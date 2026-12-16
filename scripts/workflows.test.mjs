@@ -43,6 +43,11 @@ test("build-macos.yml guards signing to mergetray/mergetray main and uses the 0.
     /\n  build:\n    if: github\.repository == 'mergetray\/mergetray' && github\.ref == 'refs\/heads\/main'\n/,
     "Expected build-macos.yml build job to guard signing to mergetray/mergetray refs/heads/main",
   );
+  assert.match(
+    content,
+    /\n    runs-on: macos-26\n/,
+    "Expected build-macos.yml release builds to remain on macos-26",
+  );
   assert.ok(
     !content.includes("0.2.${process.env.GITHUB_RUN_NUMBER}"),
     "Expected build-macos.yml to stop emitting 0.2.N versions",
@@ -86,7 +91,7 @@ test("release-drafter.yml guards draft release creation to mergetray/mergetray",
   );
 });
 
-test("ci.yml keeps the required `check` status as a gate over lanes chosen by changed files", async () => {
+test("ci.yml gates rustfmt on Linux, runs Rust CI on macos-15, and keeps the required `check` status", async () => {
   const content = await readFile(new URL("ci.yml", workflowsDir), "utf8");
   const { LANES } = await import("./ci-changes.mjs");
 
@@ -95,11 +100,37 @@ test("ci.yml keeps the required `check` status as a gate over lanes chosen by ch
   assert.doesNotMatch(triggers, /paths(-ignore)?:/);
 
   assert.match(content, /\n  changes:\n    runs-on: ubuntu-/);
+
+  // rustfmt runs on Linux before requesting a macOS runner for the desktop Rust lane.
+  assert.match(
+    content,
+    /\n  rustfmt:\n    needs: changes\n    if: needs\.changes\.outputs\.rust-desktop == 'true'\n/,
+    "Expected a rustfmt job gated on the rust-desktop lane output",
+  );
+  assert.match(
+    content,
+    /\.\/scripts\/check\.sh --lane rustfmt\n/,
+    "Expected the rustfmt job to run ./scripts/check.sh --lane rustfmt",
+  );
+  const rustfmtJob = content.slice(
+    content.indexOf("\n  rustfmt:\n"),
+    content.indexOf("\n  rust-desktop:\n"),
+  );
+  const rustfmtRunner = rustfmtJob.match(/\n    runs-on: (\S+)/)?.[1];
+  assert.ok(
+    rustfmtRunner?.startsWith("ubuntu-"),
+    `Expected rustfmt to run on Linux, got: ${rustfmtRunner}`,
+  );
+
   for (const lane of LANES) {
+    const expectedNeeds =
+      lane === "rust-desktop" ? "\\[changes, rustfmt\\]" : "changes";
     assert.match(
       content,
-      new RegExp(`\\n  ${lane}:\\n    needs: changes\\n    if: needs\\.changes\\.outputs\\.${lane} == 'true'\\n`),
-      `Expected a ${lane} job gated on the changes job`,
+      new RegExp(
+        `\\n  ${lane}:\\n    needs: ${expectedNeeds}\\n    if: needs\\.changes\\.outputs\\.${lane} == 'true'\\n`,
+      ),
+      `Expected a ${lane} job gated on ${lane === "rust-desktop" ? "[changes, rustfmt]" : "changes"}`,
     );
     assert.match(
       content,
@@ -109,7 +140,7 @@ test("ci.yml keeps the required `check` status as a gate over lanes chosen by ch
     const job = content.slice(content.indexOf(`\n  ${lane}:\n`));
     const runner = job.match(/\n    runs-on: (\S+)/)?.[1];
     assert.ok(
-      lane === "rust" ? runner?.startsWith("macos-") : runner?.startsWith("ubuntu-"),
+      lane === "rust-desktop" ? runner === "macos-15" : runner?.startsWith("ubuntu-"),
       `Unexpected runner for ${lane}: ${runner}`,
     );
   }
@@ -117,8 +148,36 @@ test("ci.yml keeps the required `check` status as a gate over lanes chosen by ch
   assert.match(
     content,
     new RegExp(
-      `\\n  check:\\n    if: always\\(\\)\\n    needs: \\[changes, ${LANES.join(", ")}\\]\\n    runs-on: ubuntu-`,
+      `\\n  check:\\n    if: always\\(\\)\\n    needs: \\[changes, rustfmt, ${LANES.join(", ")}\\]\\n    runs-on: ubuntu-`,
     ),
-    "Expected a `check` gate job that always runs after every lane",
+    "Expected a `check` gate job that always runs after rustfmt and every lane",
   );
+});
+
+test("retry-ci.yml retries timed-out macOS CI runs safely from the default branch with a retry cap", async () => {
+  const content = await readFile(new URL("retry-ci.yml", workflowsDir), "utf8");
+  assert.match(
+    content,
+    /\non:\n  workflow_run:\n    workflows: \[CI\]\n    types: \[completed\]\n/,
+    "Expected retry-ci.yml to trigger on completed CI workflow_run events",
+  );
+  assert.match(
+    content,
+    /github\.event\.workflow_run\.conclusion == 'failure' \|\| github\.event\.workflow_run\.conclusion == 'cancelled'/,
+    "Expected retry-ci.yml to filter to failed or cancelled CI runs",
+  );
+  assert.match(
+    content,
+    /github\.event\.workflow_run\.run_attempt <= 2/,
+    "Expected retry-ci.yml to cap automatic retries at 2",
+  );
+  assert.match(content, /\n    runs-on: ubuntu-/);
+  assert.match(content, /\n      actions: write\n/);
+  assert.match(content, /\n      checks: read\n/);
+  assert.doesNotMatch(
+    content,
+    /ref:.*workflow_run\.head_/,
+    "Expected retry-ci.yml never to check out untrusted PR head refs",
+  );
+  assert.match(content, /\bnode scripts\/retry-ci\.mjs\b/);
 });
