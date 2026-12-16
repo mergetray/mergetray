@@ -152,7 +152,7 @@ mod tests {
             &program,
             format!(
                 r#"#!/bin/sh
-mode=$(stat -f '%Lp' "$PWD" 2>/dev/null || stat -c '%a' "$PWD")
+mode=$(stat -c '%a' "$PWD" 2>/dev/null || stat -f '%Lp' "$PWD")
 printf 'CWD=%s MODE=%s ARGS=%s\n' "$PWD" "$mode" "$*" >> '{}'
 printf '{{"type":"response","id":"get_state","success":true,"data":{{"model":{{"provider":"fake","id":"m1"}}}}}}\n'
 printf '{{"type":"response","id":"get_available_models","success":true,"data":{{"models":[{{"provider":"fake","id":"m1","name":"M1","reasoning":false}}]}}}}\n'
