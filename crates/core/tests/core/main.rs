@@ -28,6 +28,7 @@ mod lifecycle;
 mod links;
 mod local_checkout;
 mod mcp_orchestration;
+mod mcp_stream_inspection;
 mod merge_methods;
 mod metrics;
 mod notifications;

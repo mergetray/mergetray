@@ -57,6 +57,7 @@ impl ToolScope {
 pub(super) enum Group {
     Session,
     Orchestration,
+    Streams,
     Configuration,
     History,
     Reviews,
@@ -102,6 +103,7 @@ impl Catalog {
         let groups: &[(Group, &str)] = &[
             (Group::Session, include_str!("session.json")),
             (Group::Orchestration, include_str!("orchestration.json")),
+            (Group::Streams, include_str!("streams.json")),
             (Group::Configuration, include_str!("configuration.json")),
             (Group::History, include_str!("history.json")),
             (Group::Reviews, include_str!("reviews.json")),
@@ -173,11 +175,12 @@ fn session_tool_scope(group: Group, name: &str) -> ToolScope {
         (_, "read_review_diff" | "add_review_comment" | "report_review_coverage") => {
             ToolScope::ActiveReview
         }
+        (_, "start_local_review" | "re_review_pull_request") => ToolScope::Ordinary,
         (_, "save_workflow_memory") => ToolScope::WorkflowMemory,
         (Group::Orchestration, "create_stream") | (Group::Configuration, _) => {
             ToolScope::CrossStreamAndAutomation
         }
-        (Group::Orchestration | Group::History, _) => ToolScope::Ordinary,
+        (Group::Orchestration | Group::History | Group::Streams, _) => ToolScope::Ordinary,
         _ => ToolScope::Session,
     }
 }

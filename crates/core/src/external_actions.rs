@@ -26,6 +26,7 @@ mod context;
 pub(crate) mod history;
 mod orchestration;
 mod reviews;
+mod streams;
 
 pub(crate) use catalog::SessionToolScope;
 
@@ -311,11 +312,12 @@ impl Core {
             catalog::Group::Orchestration => {
                 orchestration::call(self, session_id, root_id, name, args)
             }
-            catalog::Group::Reviews => reviews::call(self, session_id, root_id, name, args),
+            catalog::Group::Streams => streams::call(self, session_id, root_id, scope, name, args),
+            catalog::Group::Reviews => reviews::call(self, session_id, root_id, scope, name, args),
             catalog::Group::History => {
                 history::call(self, root_id, scope.cross_stream_and_automation, name, args)
             }
-            catalog::Group::Context => context::call(self, session_id, root_id, name, args),
+            catalog::Group::Context => context::call(self, session_id, root_id, scope, name, args),
             catalog::Group::Configuration => {
                 configuration::call(self, Actor::Agent { session_id }, name, args)
             }
@@ -799,6 +801,43 @@ pub fn forward_mcp_from_env() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Resolves an optional read target stream against the caller's visibility scope.
+///
+/// - The caller's own stream is always readable.
+/// - Restricted (`WorktreeOnly`) sessions can only read their own stream.
+/// - Ordinary sessions can read their own stream tree by default, or any existing
+///   stream when cross-stream MCP access is enabled in Settings → Agents.
+pub(super) fn resolve_read_stream(
+    core: &Core,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    stream_id: Option<StreamId>,
+) -> Result<StreamId, CoreError> {
+    let target_id = stream_id.unwrap_or(root_id);
+    if target_id == root_id {
+        return Ok(target_id);
+    }
+    if !scope.ordinary {
+        return Err(CoreError::invalid(
+            "An automatic step can only read its own stream.",
+        ));
+    }
+    if scope.cross_stream_and_automation {
+        let _stream = db::require_stream(&*core.lock()?, target_id)?;
+        return Ok(target_id);
+    }
+    let _stream = core.control_parent(root_id, target_id).map_err(|error| {
+        if matches!(error, CoreError::Invalid(_)) {
+            CoreError::invalid(
+                "This session can only read streams in its own stream tree. Turn on cross-stream and automation MCP access in Settings → Agents to read other streams.",
+            )
+        } else {
+            error
+        }
+    })?;
+    Ok(target_id)
+}
+
 /// Parse a tool call into its typed request. The schema has already passed, so a
 /// failure here (a malformed id, say) is the caller's error, not an encoding one.
 pub(crate) fn parse_request<T: serde::de::DeserializeOwned>(
@@ -878,6 +917,15 @@ mod tests {
         );
         check_variants::<ApprovalLevel>(
             enum_values(&properties["approvalLevel"]).filter(|value| !value.is_null()),
+        );
+
+        let local_review = input_schema(catalog, SessionToolScope::ALL, "start_local_review");
+        let review_properties = &local_review["properties"];
+        check_variants::<SessionProvider>(
+            enum_values(&review_properties["provider"]).filter(|value| !value.is_null()),
+        );
+        check_variants::<ApprovalLevel>(
+            enum_values(&review_properties["approvalLevel"]).filter(|value| !value.is_null()),
         );
 
         let workflow = input_schema(catalog, SessionToolScope::ALL, "edit_workflow");

@@ -1045,7 +1045,35 @@ impl Core {
             Action::StartLocalReview {
                 stream_id,
                 provider,
-            } => self.start_local_review(id, stream_id, provider),
+                model,
+                effort,
+                approval_level,
+            } => {
+                if matches!(actor, Actor::Agent { .. })
+                    && let Some(model) = &model
+                {
+                    let models = self.list_models(provider)?;
+                    if !models.iter().any(|option| option.id == *model) {
+                        let available = models
+                            .into_iter()
+                            .map(|option| option.id)
+                            .collect::<Vec<_>>();
+                        return Err(CoreError::invalid(format!(
+                            "Unknown model '{model}'. Available models: {}",
+                            available.join(", ")
+                        )));
+                    }
+                }
+                self.start_local_review(
+                    id,
+                    actor,
+                    stream_id,
+                    provider,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    approval_level,
+                )
+            }
             Action::StartPlanning {
                 approval_level,
                 stream_id,

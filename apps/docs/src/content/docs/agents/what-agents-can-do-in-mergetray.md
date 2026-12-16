@@ -15,7 +15,9 @@ Each [sub-stream](/docs/streams/sub-streams/) gets its own brief and sessions, i
 
 You can specify an agent, model and approval level. The delegating agent can’t explicitly select **Full access**. If it leaves the level unspecified, a child using the same provider inherits the parent session’s approval level, including **Full access**. A different provider uses its own default.
 
-> Check the sub-streams. Which ones need me? Read the reproduction session and summarize what worked. If it’s idle, send a follow-up asking it to add a regression test; if it’s still working, queue that request for the next turn.
+> Check the sub-streams. Which ones need me? Read the reproduction session, inspect its Git status and pull request checks, and summarize what worked. If it’s idle, send a follow-up asking it to add a regression test; if it’s still working, queue that request for the next turn.
+
+An ordinary session can read full stream details (brief, linked sources, workflow progress, environment, sessions, and pull request summary), inspect a stream’s context doc and review comments, check tracked Git/worktree status and pull request facts (checks, review threads, and last-refreshed time), and request a fresh GitHub pull request sync.
 
 When a delegated session is idle, failed, or ended, a coordinating agent can send a follow-up or retry the failed turn. While a delegated session is busy, the coordinator can queue or cancel a follow-up message, or interrupt and end the session. Reading a session surfaces pending approvals, questions, and queued messages so the coordinator can report what awaits you without resolving approvals itself.
 
@@ -25,12 +27,12 @@ Coordinating agents can also manage stream titles, notes, work types, involvemen
 
 > Find the “Refresh expired sessions” stream in our API repository. Read its latest session and compare its findings with the reproduction here. If both tests used an expired login, send a follow-up there or open a new top-level stream to track the server fix.
 
-An agent can see session status, changed files and the last reply, then read the recorded conversation, command output, pending approvals, and queued messages. Long entries can be cut short. Reading a session leaves your unread markers alone.
+An agent can inspect stream details, context docs, review history, Git/worktree status, pull request checks and review threads, and session transcripts, including changed files, pending approvals, and queued messages. Long entries can be cut short. Reading a stream or session leaves your unread markers alone.
 
 In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** controls how far ordinary sessions can reach.
 
-- **On** (the default) lets an ordinary session read and orchestrate sessions and streams across repositories in MergeTray, create top-level streams, and inspect or configure workflows and triggers. Direct context doc and local review edits still stay scoped to the agent’s own stream.
-- **Off** limits session history, session control, and stream management to the current stream and its descendants. Even a sibling stream is outside that scope. Top-level stream creation and workflow/trigger tools are unavailable.
+- **On** (the default) lets an ordinary session read and orchestrate streams and sessions across repositories in MergeTray, refresh tracked pull requests, create top-level streams, and inspect or configure workflows and triggers. Direct context doc edits and review launches stay scoped to the agent’s own stream or stream tree.
+- **Off** limits reads, pull request refreshes, session control, and stream management to the current stream and its descendants. Even a sibling stream is outside that scope. Top-level stream creation and workflow/trigger tools are unavailable.
 
 ## Keep the brief current
 
@@ -40,7 +42,11 @@ Agents can check [context history](/docs/streams/context-docs-and-comments/), ed
 
 ## Review the fix locally
 
-Before opening a pull request, choose **Agent review** when the stream offers it. During an active review, the agent can inspect a snapshot of the changes and post findings on specific lines in **Code**. Asking for feedback in an ordinary chat won’t start a recorded review.
+Before opening a pull request, choose **Agent review** when the stream offers it, or ask a coordinating agent to start a local review or re-review on a stream in its stream tree. During an active review, the agent can inspect a snapshot of the changes and post findings on specific lines in **Code**.
+
+> Inspect the review rounds on the login sub-stream, start a local re-review after the fix, and check whether earlier findings were resolved.
+
+An agent can inspect past review rounds, pinned snapshots, and local review threads, start a local review or re-review in its stream tree, or trigger a pull request re-review on an existing idle pull request review session in its stream tree. Earlier findings, pinned snapshots, and resolution history are preserved across rounds.
 
 > Read the local review threads. Check whether the fix now preserves a valid login. Reply with the test evidence and resolve only the findings it addresses.
 

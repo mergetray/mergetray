@@ -46,19 +46,22 @@ also have ordinary tools.
 
 | Catalog scope | When it applies |
 | --- | --- |
-| Session | Every session with the bridge, including worktree-only sessions. |
-| Ordinary | Ordinary execution policy. History reads and session/stream orchestration cover the caller's stream tree by default, expanding to any stream when cross-stream access is on. |
+| Session | Every session with the bridge, including worktree-only sessions. Read-only context and review tools (`read_context`, `context_history`, `list_context_comments`, `list_review_comments`, `list_reviews`) accept an optional `streamId`: worktree-only sessions can read only their own stream, while ordinary sessions can read their stream tree (or any stream when cross-stream access is on). |
+| Ordinary | Ordinary execution policy. Covers stream inspection, Git/worktree and pull request facts, pull request sync (`get_stream`, `get_stream_git_status`, `get_pull_request`, `refresh_pull_request`), session history (`list_stream_sessions`, `read_session`), session/stream orchestration, and initiating local/PR reviews (`start_local_review`, `re_review_pull_request`). Reads, `refresh_pull_request`, and session/stream orchestration cover the caller's stream tree by default, expanding to any stream when cross-stream access is on. |
 | CrossStreamAndAutomation | Ordinary policy plus cross-stream and automation MCP access in Settings → Agents. This gates top-level stream creation (`create_stream`) and the whole configuration group, including reads. |
 | PreviewSetup | The session registered for repository preview setup. |
-| ActiveReview | The session carries a `LocalReview` task. Listing and updating existing comments remain session tools. |
+| ActiveReview | The session carries a `LocalReview` task. Listing and updating existing comments and listing review rounds remain session tools. |
 | WorkflowMemory | An ordinary session associated with a memory-enabled run or eligible follow-up. Saving requires a running task or active follow-up in the same session. |
 
 Read handlers enforce their own target boundaries. For example,
 [history](../crates/core/src/external_actions/history.rs) checks the transcript's
 stream before reading, surfaces pending/recent approvals and queued messages
-so coordinators can report what awaits a person, and leaves read markers alone.
-Cross-stream access expands history, session orchestration, and stream
-management targets, but does not widen context doc or review targets.
+so coordinators can report what awaits a person, and leaves read markers alone;
+`resolve_read_stream` gates stream details, Git/PR facts, context reads, and
+review reads. Cross-stream access expands history, stream inspection,
+`refresh_pull_request`, session orchestration, and stream management targets,
+but does not widen context edits or review-launch targets (`start_local_review`
+and `re_review_pull_request` stay within the caller's stream tree).
 
 Writes go through `Core::dispatch` as `Actor::Agent { session_id }`.
 [Action policy](../crates/core/src/policy.rs) checks execution policy, actor
@@ -79,8 +82,9 @@ destructive and open-world hints describe tools to clients and grant no rights.
   registered repository from `list_repositories` (inheriting the parent's
   repository when omitted) and is limited to the caller's subtree unless
   cross-stream MCP access is enabled. Top-level stream creation requires
-  cross-stream MCP access. Starting work is a second action; check `startError`
-  before retrying because the stream can already exist.
+  cross-stream MCP access. Starting work is a second action; an explicit Full
+  access request is refused, and callers should check `startError` before
+  retrying because the stream can already exist.
 - Session orchestration (`start_session`, `send_follow_up`,
   `queue_session_message`, `cancel_queued_message`, `retry_session`,
   `interrupt_session`, `end_session`) is scoped to the caller's stream tree by
@@ -95,6 +99,12 @@ destructive and open-world hints describe tools to clients and grant no rights.
   to top-level requires cross-stream MCP access, a session cannot discard its
   own stream, and `Action::EditStream { intent: Some(_) }` remains human-only
   so context edits stay on `edit_context`.
+- `start_local_review` and `re_review_pull_request` are limited to the caller's
+  stream tree and ordinary sessions. `start_local_review` refuses explicit Full
+  access requests and links re-reviews to the previous non-cleared review so
+  pinned snapshots, earlier findings, and resolution history are preserved.
+  `refresh_pull_request` is limited to ordinary sessions and follows the
+  stream-tree or cross-stream read boundary.
 
 ## Human decisions
 

@@ -44,7 +44,7 @@ For a Codex workflow task that should inspect information, choose **Observation 
 
 ## Control agent MCP access
 
-In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** is on by default. When it is off, ordinary agent sessions can only read and orchestrate sessions and streams within their own stream tree and do not receive top-level stream creation or workflow and trigger MCP tools. When it is on, ordinary sessions can read and orchestrate sessions and streams across repositories, create top-level streams, and draft or inspect workflows and triggers (while explicit Full-access escalation and resolving human approvals remain blocked). Automatic (`WorktreeOnly`) and observation sessions never receive these tools, even when the toggle is on.
+In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** is on by default. When it is off, ordinary agent sessions can only read and orchestrate streams, context docs, reviews, Git/PR facts, and sessions (or refresh pull requests) within their own stream tree and do not receive top-level stream creation or workflow and trigger MCP tools. When it is on, ordinary sessions can read and orchestrate sessions and streams across repositories, refresh tracked pull requests, create top-level streams, and draft or inspect workflows and triggers (while review launches, context edits, explicit Full-access escalation, and resolving human approvals remain restricted). Automatic (`WorktreeOnly`) and observation sessions never receive these tools, even when the toggle is on.
 
 ## Choose how task buttons start sessions
 
