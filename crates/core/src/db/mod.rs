@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0004_allow_detached_environment_repository.sql"),
     include_str!("migrations/0005_event_sequence.sql"),
     include_str!("migrations/0006_tool_images.sql"),
+    include_str!("migrations/0007_github_review_comments.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a

@@ -149,41 +149,65 @@ fn fixed_threads(
 }
 
 /// The local comment a thread's marker names, if MergeTray posted it.
-fn marked_comment(body: &str) -> Option<&str> {
+pub(crate) fn marked_comment(body: &str) -> Option<&str> {
     let (_, rest) = body.rsplit_once("<!-- mergetray-review-comment:")?;
     rest.strip_suffix(" -->")
 }
 
-/// GitHub's open threads for agent comments already closed here. They stay
-/// open until the re-review of the fixes is posted, which resolves them.
+/// GitHub's open threads for comments already closed here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FixedHere {
+    /// Agent findings awaiting re-review and threads ready to resolve on GitHub.
+    pub closed: u32,
+    /// The ones for agent findings, which posting a re-review resolves.
+    pub by_rereview: u32,
+}
+
 pub(crate) fn fixed_here(
     conn: &Connection,
     stream_id: StreamId,
     snapshot: &PullRequestSnapshot,
-) -> Result<u32, CoreError> {
+) -> Result<FixedHere, CoreError> {
+    let mut fixed = FixedHere::default();
     if snapshot.state != PullRequestState::Open {
-        return Ok(0);
+        return Ok(fixed);
     }
-    let mut closed = conn.prepare_cached(
+    let mut closed_by_thread = conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM review_comments c WHERE c.stream_id = ?1
+         AND c.github_thread_id = ?2 AND c.status != 'open' AND ({}))",
+        crate::review_comments::HAS_REQUIRED_EXPLANATION
+    ))?;
+    let mut closed_by_marker = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM review_comments WHERE id = ?1 AND stream_id = ?2
          AND status != 'open' AND author_session_id IS NOT NULL)",
     )?;
-    let mut count: u32 = 0;
     for thread in snapshot
         .review_threads
         .iter()
         .filter(|thread| !thread.resolved)
     {
-        let Some(id) = marked_comment(&thread.body) else {
-            continue;
+        let by_rereview = match marked_comment(&thread.body) {
+            Some(id) => closed_by_marker.query_row(rusqlite::params![id, stream_id], |row| {
+                row.get::<_, bool>(0)
+            })?,
+            None => false,
         };
-        if closed.query_row(rusqlite::params![id, stream_id], |row| {
-            row.get::<_, bool>(0)
-        })? {
-            count = count.saturating_add(1);
+        let closed = by_rereview
+            || match thread.id.as_deref() {
+                Some(thread_id) => closed_by_thread
+                    .query_row(rusqlite::params![stream_id, thread_id], |row| {
+                        row.get::<_, bool>(0)
+                    })?,
+                None => false,
+            };
+        if closed {
+            fixed.closed = fixed.closed.saturating_add(1);
+        }
+        if by_rereview {
+            fixed.by_rereview = fixed.by_rereview.saturating_add(1);
         }
     }
-    Ok(count)
+    Ok(fixed)
 }
 
 impl Core {

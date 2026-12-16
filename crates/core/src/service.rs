@@ -47,7 +47,12 @@ const SCROLLBACK_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 /// through [`Core::dispatch_with_observation`] so the action records them
 /// without a redundant second fetch. Never part of the public `Action` API.
 pub(crate) enum CoreObservation {
-    PullRequest(Box<crate::pulls::PullRequestSnapshot>),
+    /// A snapshot with the observation ticket taken before it was fetched
+    /// (see `pulls::order`), so a newer refresh saved meanwhile wins.
+    PullRequest {
+        snapshot: Box<crate::pulls::PullRequestSnapshot>,
+        ticket: u64,
+    },
     Issue(Box<crate::domain::IssueSnapshot>),
 }
 
@@ -143,6 +148,13 @@ pub struct Core {
     pub(crate) viewer: Mutex<Option<crate::pulls::Viewer>>,
     /// Pull request polling bookkeeping for this run.
     pub(crate) sync_schedule: Mutex<crate::pulls::SyncSchedule>,
+    /// Serializes outbound review comment syncs, including inline and batch requests.
+    pub(crate) review_comment_sync: Mutex<()>,
+    pub(crate) syncing_replies:
+        Mutex<HashMap<crate::ids::ReviewReplyId, crate::ids::ReviewCommentId>>,
+    /// Which pull request observation is newest, so overlapping refreshes
+    /// never save an older one over a newer one.
+    pub(crate) pull_observations: crate::pulls::ObservationOrder,
     /// Cached per-stream local git probe results for fast `stream_detail` refreshes.
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
     /// GitHub avatars fetched this run, for the pull request page.
@@ -306,6 +318,9 @@ impl Core {
             starting: Mutex::new(HashSet::new()),
             viewer: Mutex::new(None),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
+            review_comment_sync: Mutex::new(()),
+            syncing_replies: Mutex::default(),
+            pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             runner_signal,
@@ -677,6 +692,10 @@ impl Core {
                 }
             }
             Action::ClearReviewComments { stream_id } => self.clear_review_comments(id, stream_id),
+            Action::SyncReviewCommentsToGithub {
+                stream_id,
+                comment_ids,
+            } => self.sync_review_comments_to_github(id, stream_id, &comment_ids),
             Action::AddReviewComment {
                 stream_id,
                 path,
@@ -1605,7 +1624,7 @@ impl Core {
                         .snapshot
                         .apply_file_exclusions(&repository.excluded_files)?;
                 }
-                crate::pulls::store::save_snapshot(tx, &pull_request)?;
+                crate::pulls::store::save_stored_snapshot(tx, &pull_request)?;
             }
             db::insert_event(
                 tx,

@@ -469,7 +469,13 @@ mod tests {
         assert!(render_variables("{{alert_title}}", &variables, |_| Ok(String::new())).is_err());
         let legacy: AgentTask =
             serde_json::from_str(r#"{"kind":"address_review","number":42}"#).unwrap();
-        assert_eq!(legacy, AgentTask::AddressReview { number: 42 });
+        assert_eq!(
+            legacy,
+            AgentTask::AddressReview {
+                number: 42,
+                comment_ids: Vec::new()
+            }
+        );
         let legacy: TaskDefinition = serde_json::from_value(serde_json::json!({
             "id": TaskDefinitionId::generate(), "revision": 1, "name": "Old task", "template": "reply old", "parameters": []
         })).unwrap();

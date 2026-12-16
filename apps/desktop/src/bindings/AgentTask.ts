@@ -12,4 +12,4 @@ export type AgentTask = { "kind": "address_comments", snapshot: TaskSnapshot, co
 /**
  * A person chose to build, so Continue work can reuse this session.
  */
-personStartedBuild: boolean, } | { "kind": "definition", number: number, definitionId: TaskDefinitionId, purpose: AgentTaskKind, snapshot: TaskSnapshot | null, } | { "kind": "merge_base_branch", number: number, } | { "kind": "rebase_branch", number: number, } | { "kind": "resolve_merge_conflicts", number: number, } | { "kind": "address_review", number: number, } | { "kind": "fix_failing_checks", number: number, } | { "kind": "review_pull_request", number: number, };
+personStartedBuild: boolean, } | { "kind": "definition", number: number, definitionId: TaskDefinitionId, purpose: AgentTaskKind, snapshot: TaskSnapshot | null, commentIds: Array<ReviewCommentId>, } | { "kind": "merge_base_branch", number: number, } | { "kind": "rebase_branch", number: number, } | { "kind": "resolve_merge_conflicts", number: number, } | { "kind": "address_review", number: number, commentIds: Array<ReviewCommentId>, } | { "kind": "fix_failing_checks", number: number, } | { "kind": "review_pull_request", number: number, };

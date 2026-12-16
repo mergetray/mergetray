@@ -55,6 +55,9 @@ pub enum EventPayload {
     ReviewCommentsCleared {
         count: u32,
     },
+    ReviewCommentsSyncedToGithub {
+        count: u32,
+    },
     /// The agent's review was posted to the pull request on GitHub.
     AgentReviewPosted {
         review_id: crate::ids::CodeReviewId,
@@ -452,6 +455,7 @@ impl EventPayload {
             Self::ReviewCommentEdited { .. } => "review_comment_edited",
             Self::ReviewCommentReplied { .. } => "review_comment_replied",
             Self::ReviewCommentsCleared { .. } => "review_comments_cleared",
+            Self::ReviewCommentsSyncedToGithub { .. } => "review_comments_synced_to_github",
             Self::ReviewCommentAdded { .. } => "review_comment_added",
             Self::CodeReviewChanged { .. } => "code_review_changed",
             Self::AgentReviewPosted { .. } => "agent_review_posted",

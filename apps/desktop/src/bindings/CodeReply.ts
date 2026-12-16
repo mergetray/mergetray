@@ -3,4 +3,4 @@ import type { CommentAuthor } from "./CommentAuthor";
 import type { ReviewReplyId } from "./ReviewReplyId";
 import type { Timestamp } from "./Timestamp";
 
-export type CodeReply = { id: ReviewReplyId, author: CommentAuthor, body: string, edited: boolean, createdAt: Timestamp, };
+export type CodeReply = { id: ReviewReplyId, author: CommentAuthor, body: string, edited: boolean, createdAt: Timestamp, githubCommentId: string | null, githubUrl: string | null, pendingSync: boolean, };

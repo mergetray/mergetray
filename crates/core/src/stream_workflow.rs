@@ -266,7 +266,10 @@ fn effective_instance(
 
 fn has_open_local_comments(conn: &Connection, stream_id: StreamId) -> Result<bool, CoreError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM review_comments WHERE stream_id = ?1 AND status = 'open')",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM review_comments WHERE stream_id = ?1 AND {})",
+            crate::review_comments::OPEN_HERE
+        ),
         [stream_id],
         |row| row.get(0),
     )?)

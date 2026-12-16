@@ -244,6 +244,8 @@ export function eventLabel(payload: EventPayload): string {
       return "Environment recreated";
     case "review_comments_cleared":
       return `Cleared ${String(payload.count)} local comments`;
+    case "review_comments_synced_to_github":
+      return `Synced ${String(payload.count)} ${payload.count === 1 ? "comment" : "comments"} to GitHub`;
     case "code_review_changed":
       return `Code review ${payload.status}`;
     case "agent_review_posted":
