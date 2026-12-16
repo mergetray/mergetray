@@ -1095,6 +1095,7 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         let current = store::load(&*self.lock()?, pull_request_id)?
             .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
+        let ticket = self.pull_observations.begin();
         let snapshot = match observed {
             Some(snapshot) if snapshot.number == current.snapshot.number => snapshot,
             _ => self.fetch_snapshot(&current.repo, current.snapshot.number)?,
@@ -1103,6 +1104,17 @@ impl Core {
         let outcome = self.commit(id, |tx| {
             let mut pull_request = store::load(tx, pull_request_id)?
                 .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
+            if !self.pull_observations.accept(pull_request_id, ticket)? {
+                // A refresh that started later already saved what GitHub has
+                // now; this older answer would undo it.
+                also(tx)?;
+                let stream = db::require_stream(tx, pull_request.stream_id)?;
+                return Ok(ActionOutcome::PullRequestRecorded {
+                    stream,
+                    pull_request: Box::new(pull_request),
+                    changes: Vec::new(),
+                });
+            }
             let mut snapshot = snapshot;
             snapshot.viewer_mentioned |= pull_request.snapshot.viewer_mentioned;
             // GitHub briefly reports Unknown while recomputing mergeability after

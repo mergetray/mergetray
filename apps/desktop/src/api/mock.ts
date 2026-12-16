@@ -2182,6 +2182,7 @@ function seedTheirPullRequest(
             createdAt: new Date(now - 3_300_000).toISOString(),
             comments: 1,
             threadComments: [],
+            commentsComplete: true,
             reviewId: null,
             diffHunk:
               "@@ -40,3 +40,4 @@\n const total = cart.total;\n-charge(total);\n+const amt = total - card.balance;",
@@ -5755,6 +5756,7 @@ function seedActivity(
       createdAt: "2026-11-10T10:00:00Z",
       comments: 1,
       threadComments: [],
+      commentsComplete: true,
     };
   });
   pull(review, 97, {
@@ -5807,6 +5809,7 @@ function seedActivity(
         createdAt: "2026-09-21T10:00:00Z",
         comments: 2,
         threadComments: [],
+        commentsComplete: true,
       },
       {
         id: "PRRT_2",
@@ -5824,6 +5827,7 @@ function seedActivity(
         createdAt: "2026-09-22T10:00:00Z",
         comments: 1,
         threadComments: [],
+        commentsComplete: true,
       },
       {
         id: "PRRT_3",
@@ -5840,6 +5844,7 @@ function seedActivity(
         createdAt: "2026-09-23T10:00:00Z",
         comments: 3,
         threadComments: [],
+        commentsComplete: true,
       },
       {
         id: "PRRT_4",
@@ -5856,6 +5861,7 @@ function seedActivity(
         createdAt: "2026-09-24T10:00:00Z",
         comments: 1,
         threadComments: [],
+        commentsComplete: true,
       },
     ],
     checks: {

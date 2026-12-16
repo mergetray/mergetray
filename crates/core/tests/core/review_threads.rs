@@ -36,6 +36,7 @@ fn threaded(name: &str) -> (Harness, CloneFixture, StreamId, PullRequestId) {
                 created_at: "2026-09-01T00:00:00Z".to_owned(),
                 comments: 1,
                 thread_comments: Vec::new(),
+                comments_complete: true,
                 review_id: None,
                 diff_hunk: String::new(),
             })

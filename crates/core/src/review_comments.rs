@@ -18,6 +18,23 @@ use crate::pulls::{PullRequestSnapshot, ReviewThread, ReviewThreadComment};
 use crate::stream_code::CodeFile;
 use crate::time::Timestamp;
 
+/// A won't-fix resolution needs a posted or pending explanation on this thread.
+pub(crate) const HAS_REQUIRED_EXPLANATION: &str =
+    "c.status != 'wont_fix' OR c.github_wont_fix_replied OR EXISTS (
+        SELECT 1 FROM review_comment_replies r
+        WHERE r.comment_id = c.id AND r.github_comment_id IS NULL AND NOT r.local_only
+    )";
+
+struct SyncingReplies<'a>(&'a Core);
+
+impl Drop for SyncingReplies<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut replies) = self.0.syncing_replies.lock() {
+            replies.clear();
+        }
+    }
+}
+
 text_enum!(
     /// The side of the diff a comment is on: removed lines are old, the rest new.
     CommentSide {
@@ -366,16 +383,18 @@ pub(crate) fn open_by_github_threads(
 }
 
 /// Where a comment's line is in this file's diff: a line on its side with the
-/// same text, the nearest to where it was written. `None` when there's none.
-/// GitHub threads imported without a diff hunk fall back to matching their line
-/// number directly unless GitHub already marked them outdated.
+/// same text, the nearest to where it was written. `None` when there's none,
+/// or when GitHub marked its thread outdated. GitHub threads imported without
+/// a diff hunk fall back to matching their line number directly.
 pub(crate) fn anchor(file: &CodeFile, comment: &CodeComment) -> Option<u32> {
-    if comment.line_text.is_empty()
-        && let Some(github) = comment.github.as_ref()
+    if comment
+        .github
+        .as_ref()
+        .is_some_and(|github| github.outdated)
     {
-        if github.outdated {
-            return None;
-        }
+        return None;
+    }
+    if comment.line_text.is_empty() && comment.github.is_some() {
         return file
             .hunks
             .iter()
@@ -431,6 +450,24 @@ fn infer_side(thread: &ReviewThread) -> CommentSide {
     } else {
         CommentSide::New
     }
+}
+
+/// Whether an unfinished review or addressing run in `stream_id` selected a
+/// comment linked to a GitHub thread, which moving the pull request would take
+/// out of its reach.
+pub(crate) fn github_threads_selected(
+    conn: &Connection,
+    stream_id: StreamId,
+) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM code_reviews r, json_each(r.comment_ids) selected
+             JOIN review_comments c ON c.id = selected.value
+             WHERE r.stream_id = ?1 AND r.finished_at IS NULL
+               AND c.stream_id = ?1 AND c.github_thread_id IS NOT NULL)",
+        [stream_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// Moves GitHub-linked review comments when a pull request moves between streams.
@@ -613,6 +650,9 @@ fn update_existing_github_thread(
     now: Timestamp,
 ) -> Result<(), CoreError> {
     let new_replies = upsert_github_replies(conn, existing.id, data.replies, now)?;
+    if thread.comments_complete {
+        prune_github_replies(conn, existing.id, data.replies)?;
+    }
     let remote_changed = existing.remote_resolved != Some(thread.resolved);
     let next_status = if remote_changed {
         if thread.resolved {
@@ -873,6 +913,24 @@ fn upsert_github_replies(
     Ok(added)
 }
 
+/// Drops replies GitHub authored that its complete comment list no longer has.
+/// Local replies, sent or not, stay.
+fn prune_github_replies(
+    conn: &Connection,
+    comment_id: ReviewCommentId,
+    replies: &[ReviewThreadComment],
+) -> Result<(), CoreError> {
+    let kept: Vec<&str> = replies.iter().map(|reply| reply.id.as_str()).collect();
+    let _deleted = conn.execute(
+        "DELETE FROM review_comment_replies
+         WHERE comment_id = ?1 AND author_github_login IS NOT NULL
+           AND github_comment_id IS NOT NULL
+           AND github_comment_id NOT IN (SELECT value FROM json_each(?2))",
+        params![comment_id, serde_json::to_string(&kept)?],
+    )?;
+    Ok(())
+}
+
 fn written(body: &str) -> Result<&str, CoreError> {
     let body = body.trim();
     if body.is_empty() {
@@ -920,9 +978,13 @@ impl Core {
             .lock()
             .map_err(|_poisoned| CoreError::LockPoisoned)?;
         let pull = self.open_pull_request(stream_id)?;
-        let all_comments = stream_comments(&*self.lock()?, stream_id)?;
-        let targets = select_pending_github_targets(all_comments, comment_ids)?;
+        // Refuse a selection with nothing to send before asking GitHub.
+        let _selected = select_pending_github_targets(
+            stream_comments(&*self.lock()?, stream_id)?,
+            comment_ids,
+        )?;
         // A previous attempt may have reached GitHub without recording the reply ID.
+        let ticket = self.pull_observations.begin();
         let remote = self.fetch_snapshot(&pull.repo, pull.snapshot.number)?;
         if remote.state != crate::pulls::PullRequestState::Open {
             return Err(CoreError::invalid(format!(
@@ -930,27 +992,60 @@ impl Core {
                 remote.number
             )));
         }
-        let mut count = 0_u32;
-        for (comment, github) in targets
-            .iter()
-            .filter_map(|c| c.github.as_ref().map(|g| (c, g)))
-        {
-            let thread = remote
+        // Take in what GitHub has now before deciding what to publish: a reply
+        // left since the last refresh reopens a thread resolved here.
+        let claims = SyncingReplies(self);
+        let targets = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            if self.pull_observations.accept(pull.id, ticket)? {
+                sync_github_threads(&tx, stream_id, &remote, self.now())?;
+            }
+            let targets = still_pending(stream_comments(&tx, stream_id)?, comment_ids);
+            // Claim the selected replies before releasing the database lock.
+            self.syncing_replies
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)?
+                .extend(targets.iter().flat_map(|comment| {
+                    comment
+                        .replies
+                        .iter()
+                        .filter(|reply| reply.pending_sync)
+                        .map(|reply| (reply.id, comment.id))
+                }));
+            tx.commit()?;
+            targets
+        };
+        let thread_of = |github: &GithubCommentLink| {
+            remote
                 .review_threads
                 .iter()
-                .find(|thread| thread.id.as_deref() == Some(github.thread_id.as_str()));
-            let Some(thread) = thread else {
-                if comment_ids.is_empty() {
-                    continue;
-                }
-                return Err(CoreError::not_found(
-                    "GitHub review thread",
-                    &github.thread_id,
-                ));
+                .find(|thread| thread.id.as_deref() == Some(github.thread_id.as_str()))
+        };
+        let missing = targets
+            .iter()
+            .filter_map(|comment| comment.github.as_ref())
+            .filter(|github| thread_of(github).is_none())
+            .count();
+        if missing > 0 {
+            return Err(CoreError::invalid(format!(
+                "GitHub didn't return {missing} review {} with changes to sync. Refresh the pull request and try again.",
+                if missing == 1 { "thread" } else { "threads" }
+            )));
+        }
+        let mut count = 0_u32;
+        for comment in &targets {
+            let Some((github, thread)) = comment
+                .github
+                .as_ref()
+                .and_then(|github| thread_of(github).map(|thread| (github, thread)))
+            else {
+                continue;
             };
             self.push_comment_changes_to_github(&pull.repo, comment, github, thread)?;
             count = count.saturating_add(1);
         }
+        drop(claims);
         self.refresh_pull_request_then(id, pull.id, |tx| {
             if count == 0 {
                 return Ok(());
@@ -1053,6 +1148,9 @@ impl Core {
         let body = written(body)?;
         self.on_comment(id, comment_id, |tx, now| {
             by_author(tx, comment_id, reply_id, &author, "edit")?;
+            if reply_id.is_some() {
+                self.check_reply_sync(comment_id, reply_id)?;
+            }
             let _rows = match reply_id {
                 Some(reply_id) => tx.execute(
                     "UPDATE review_comment_replies SET body = ?2, edited = 1,
@@ -1081,6 +1179,7 @@ impl Core {
         let author = CommentAuthor::from_session(actor.session_id());
         self.on_comment(id, comment_id, |tx, _now| {
             by_author(tx, comment_id, reply_id, &author, "delete")?;
+            self.check_reply_sync(comment_id, reply_id)?;
             if let Some(reply_id) = reply_id {
                 let _rows = tx.execute(
                     "DELETE FROM review_comment_replies WHERE id = ?1",
@@ -1097,6 +1196,28 @@ impl Core {
                 reply_id: None,
             })
         })
+    }
+
+    fn check_reply_sync(
+        &self,
+        comment_id: ReviewCommentId,
+        reply_id: Option<ReviewReplyId>,
+    ) -> Result<(), CoreError> {
+        let replies = self
+            .syncing_replies
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+        // Deleting a thread would cascade to all its replies.
+        let syncing = match reply_id {
+            Some(id) => replies.contains_key(&id),
+            None => replies.values().any(|id| *id == comment_id),
+        };
+        if syncing {
+            return Err(CoreError::invalid(
+                "A reply in this thread is syncing to GitHub. Try again when it finishes.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn set_review_comment_status(
@@ -1310,6 +1431,24 @@ fn by_author(
             "Only its author can {verb} this comment."
         ))),
     }
+}
+
+/// The comments among `comment_ids` (or all, when empty) that still have
+/// changes GitHub can take, after taking in what GitHub has now.
+fn still_pending(
+    all_comments: Vec<CodeComment>,
+    comment_ids: &[ReviewCommentId],
+) -> Vec<CodeComment> {
+    all_comments
+        .into_iter()
+        .filter(|comment| comment_ids.is_empty() || comment_ids.contains(&comment.id))
+        .filter(|comment| {
+            comment.github.as_ref().is_some_and(|gh| {
+                gh.pending_sync
+                    && gh.pending_status != Some(GithubReviewStatusChange::NeedsWontFixNote)
+            })
+        })
+        .collect()
 }
 
 fn select_pending_github_targets(

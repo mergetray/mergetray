@@ -5,6 +5,7 @@ mod actions;
 pub(crate) mod agent_review;
 mod avatars;
 mod draft;
+mod order;
 pub(crate) mod parse;
 mod schedule;
 pub(crate) mod store;
@@ -12,6 +13,7 @@ pub(crate) mod store;
 use std::collections::BTreeMap;
 
 pub(crate) use avatars::AvatarCache;
+pub(crate) use order::ObservationOrder;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -225,6 +227,10 @@ pub struct ReviewThread {
     /// Every submitted comment in this thread, oldest first.
     #[serde(default)]
     pub thread_comments: Vec<ReviewThreadComment>,
+    /// Every page of `thread_comments` was fetched, so a comment missing
+    /// from it was deleted on GitHub.
+    #[serde(default)]
+    pub comments_complete: bool,
     /// The review it was posted with, by GitHub node id.
     #[serde(default)]
     pub review_id: Option<String>,

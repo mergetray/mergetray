@@ -572,7 +572,7 @@ impl Core {
             .collect::<Result<Vec<_>, _>>()?;
 
         let pull_request = pull_store::for_stream(&conn, id)?;
-        let fixed_review_threads = fixed_here(&conn, pull_request.as_ref())?;
+        let fixed_review_threads = fixed_here(&conn, pull_request.as_ref())?.closed;
         let available = |rule| -> Result<_, CoreError> {
             crate::workflows::attached_actions_for_rule(
                 &conn,
@@ -1770,6 +1770,7 @@ fn base_summaries(
             local_changes: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
+            rereview_threads: 0,
             github_resolution_pending: false,
             agent_review: None,
         };
@@ -1807,7 +1808,7 @@ struct ReadinessInputs {
     local_changes: HashMap<StreamId, Result<readiness::LocalChangesFact, String>>,
     open_local_comments: HashMap<StreamId, u32>,
     /// Open threads on each stream's pull request for comments closed here.
-    fixed_review_threads: HashMap<StreamId, u32>,
+    fixed_review_threads: HashMap<StreamId, crate::pulls::agent_review::FixedHere>,
     github_resolutions_pending: HashSet<StreamId>,
     repositories: HashMap<RepositoryId, Repository>,
     environments: HashMap<StreamId, Environment>,
@@ -1903,26 +1904,32 @@ fn ancestors_of(
     ancestors
 }
 
-/// The pull request's open threads for agent comments already closed here.
-fn fixed_here(conn: &Connection, pull: Option<&PullRequest>) -> Result<u32, CoreError> {
-    pull.map_or(Ok(0), |pull| {
-        crate::pulls::agent_review::fixed_here(conn, pull.stream_id, &pull.snapshot)
-    })
+/// The pull request's open threads for comments already closed here.
+fn fixed_here(
+    conn: &Connection,
+    pull: Option<&PullRequest>,
+) -> Result<crate::pulls::agent_review::FixedHere, CoreError> {
+    pull.map_or(
+        Ok(crate::pulls::agent_review::FixedHere::default()),
+        |pull| crate::pulls::agent_review::fixed_here(conn, pull.stream_id, &pull.snapshot),
+    )
 }
 
-/// Each stream's open threads for agent comments already closed here.
+/// Each stream's open threads for comments already closed here.
 fn fixed_review_threads_by_stream(
     conn: &Connection,
     pull_requests: &HashMap<StreamId, Vec<PullRequest>>,
-) -> Result<HashMap<StreamId, u32>, CoreError> {
+) -> Result<HashMap<StreamId, crate::pulls::agent_review::FixedHere>, CoreError> {
     let mut fixed = HashMap::new();
     for (stream, pulls) in pull_requests {
-        let mut count: u32 = 0;
+        let mut total = crate::pulls::agent_review::FixedHere::default();
         for pull in pulls {
-            count = count.saturating_add(fixed_here(conn, Some(pull))?);
+            let here = fixed_here(conn, Some(pull))?;
+            total.closed = total.closed.saturating_add(here.closed);
+            total.by_rereview = total.by_rereview.saturating_add(here.by_rereview);
         }
-        if count > 0 {
-            let _previous = fixed.insert(*stream, count);
+        if total.closed > 0 {
+            let _previous = fixed.insert(*stream, total);
         }
     }
     Ok(fixed)
@@ -2220,14 +2227,12 @@ impl ReadinessInputs {
             let (stream, count) = row?;
             let _previous = open_local_comments.insert(stream, count);
         }
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare(&format!(
             "SELECT DISTINCT c.stream_id FROM review_comments c
              WHERE c.github_resolved = 0 AND c.status != 'open' AND NOT c.github_defer_resolution
-               AND (c.status != 'wont_fix' OR c.github_wont_fix_replied OR EXISTS (
-                   SELECT 1 FROM review_comment_replies r
-                   WHERE r.comment_id = c.id AND r.github_comment_id IS NULL AND NOT r.local_only
-               ))",
-        )?;
+               AND ({})",
+            crate::review_comments::HAS_REQUIRED_EXPLANATION
+        ))?;
         let github_resolutions_pending = statement
             .query_map([], |row| row.get(0))?
             .collect::<Result<HashSet<_>, _>>()?;
@@ -2302,8 +2307,11 @@ impl ReadinessInputs {
             fixed_review_threads: self
                 .fixed_review_threads
                 .get(&stream.id)
-                .copied()
-                .unwrap_or_default(),
+                .map_or(0, |fixed| fixed.closed),
+            rereview_threads: self
+                .fixed_review_threads
+                .get(&stream.id)
+                .map_or(0, |fixed| fixed.by_rereview),
             github_resolution_pending: self.github_resolutions_pending.contains(&stream.id),
             open_work: self
                 .progress

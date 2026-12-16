@@ -675,6 +675,8 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                     fill={false}
                     className="flex-1"
                     placeholder="Explain why you won’t fix this before syncing to GitHub…"
+                    // Saving clears the box; typing meanwhile would be lost.
+                    disabled={replying}
                     label="Won’t fix explanation"
                     value={reply}
                     onChange={(value) => {
@@ -755,6 +757,8 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                 fill={false}
                 className="flex-1"
                 placeholder="Reply…"
+                // Saving clears the box; typing meanwhile would be lost.
+                disabled={replying}
                 label="Reply to comment"
                 value={reply}
                 onChange={(value) => {

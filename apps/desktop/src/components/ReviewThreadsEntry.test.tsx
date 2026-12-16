@@ -25,6 +25,7 @@ it("preserves quoted HTML and hides only the trailing review identity", () => {
             createdAt: "2026-11-10T00:00:00Z",
             comments: 1,
             threadComments: [],
+            commentsComplete: true,
             reviewId: null,
             diffHunk: "",
           },

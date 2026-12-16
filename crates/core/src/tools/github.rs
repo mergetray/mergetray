@@ -525,6 +525,42 @@ pub struct GhCli {
 }
 
 impl GhCli {
+    /// Fetches a long thread's remaining comments, oldest first. A thread
+    /// still unfinished after the page limit stays marked incomplete.
+    fn fetch_thread_comments(
+        &self,
+        snapshot: &mut PullRequestSnapshot,
+        thread_id: &str,
+        cursor: String,
+        reference: &str,
+    ) -> Result<(), SourceError> {
+        let mut next = Some(cursor);
+        for _ in 0..MAX_REVIEW_THREAD_PAGES {
+            let Some(cursor) = next else {
+                break;
+            };
+            let invocation = self
+                .invocation()?
+                .args(["api", "graphql", "-f"])
+                .arg(format!(
+                    "query={}",
+                    crate::pulls::parse::THREAD_COMMENTS_PAGE_QUERY
+                ))
+                .args(["-f", &format!("id={thread_id}")])
+                .args(["-f", &format!("endCursor={cursor}")]);
+            let response = self.graphql_json(&invocation, reference)?;
+            let node = response
+                .pointer("/data/node")
+                .filter(|node| !node.is_null())
+                .ok_or_else(|| SourceError::Parse {
+                    detail: format!("missing review thread {thread_id} in {reference}"),
+                })?;
+            next = crate::pulls::parse::append_thread_comments(snapshot, thread_id, node)
+                .map_err(|detail| SourceError::Parse { detail })?;
+        }
+        Ok(())
+    }
+
     pub fn new(exe: Option<PathBuf>, path_env: String) -> Self {
         Self {
             exe,
@@ -1731,6 +1767,8 @@ impl GitHub for GhCli {
             .map_err(|detail| SourceError::Parse { detail })?;
         let mut next_cursor = crate::pulls::parse::review_threads_next_cursor(pull_request)
             .map_err(|detail| SourceError::Parse { detail })?;
+        let mut comment_cursors = crate::pulls::parse::thread_comment_cursors(pull_request)
+            .map_err(|detail| SourceError::Parse { detail })?;
 
         for _ in 1..MAX_REVIEW_THREAD_PAGES {
             let Some(cursor) = next_cursor else {
@@ -1753,8 +1791,15 @@ impl GitHub for GhCli {
                 .map_err(|detail| SourceError::Parse { detail })?;
             next_cursor = crate::pulls::parse::review_threads_next_cursor(pull_request)
                 .map_err(|detail| SourceError::Parse { detail })?;
+            comment_cursors.extend(
+                crate::pulls::parse::thread_comment_cursors(pull_request)
+                    .map_err(|detail| SourceError::Parse { detail })?,
+            );
         }
         snapshot.review_threads_complete = next_cursor.is_none();
+        for (thread_id, cursor) in comment_cursors {
+            self.fetch_thread_comments(&mut snapshot, &thread_id, cursor, &reference)?;
+        }
         Ok(snapshot)
     }
 

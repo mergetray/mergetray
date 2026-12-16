@@ -14,12 +14,16 @@ use crate::domain::RepoRef;
 
 /// Unified single-query pull request fetch (replaces `gh pr view` + separate
 /// review GraphQL query). Variables: `owner`, `name`, `number`.
-pub(crate) const PULL_REQUEST_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number title body url state isDraft headRefName headRefOid baseRefName author{login avatarUrl(size:64)}reviewDecision mergeable mergeStateStatus mergedAt closedAt updatedAt autoMergeRequest{enabledAt}isInMergeQueue isMergeQueueEnabled additions deletions changedFiles files(first:100){nodes{path additions deletions}}latestReviews(first:100){nodes{author{__typename login avatarUrl(size:64)}state submittedAt commit{oid}}}reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{slug}...on EnterpriseTeam{slug}}}}headCommit:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{name status conclusion detailsUrl checkSuite{workflowRun{workflow{name}}}}...on StatusContext{context state targetUrl}}}}}}}reviewThreads(first:100){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}}}pageInfo{hasNextPage endCursor}}timelineItems(last:40,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,REVIEW_REQUESTED_EVENT,DEPLOYED_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ...on IssueComment{createdAt lastEditedAt body author{__typename login avatarUrl(size:64)}url}...on PullRequestReview{id submittedAt state body author{__typename login avatarUrl(size:64)}url}...on PullRequestCommit{commit{committedDate messageHeadline abbreviatedOid author{name user{login avatarUrl(size:64)}}}}...on MergedEvent{createdAt actor{login avatarUrl(size:64)}commit{abbreviatedOid}}...on DeployedEvent{createdAt actor{login avatarUrl(size:64)}deployment{environment latestStatus{environmentUrl}}}...on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login avatarUrl(size:64)}}...on ClosedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReopenedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReadyForReviewEvent{createdAt actor{login avatarUrl(size:64)}}...on ConvertToDraftEvent{createdAt actor{login avatarUrl(size:64)}}...on ReviewRequestedEvent{createdAt actor{login avatarUrl(size:64)}requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{name}...on EnterpriseTeam{name}}}}}commits(last:3){nodes{commit{oid deployments(last:10){nodes{environment state createdAt creator{login}latestStatus{state environmentUrl createdAt}}}}}}}}rateLimit{remaining limit}}";
+pub(crate) const PULL_REQUEST_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number title body url state isDraft headRefName headRefOid baseRefName author{login avatarUrl(size:64)}reviewDecision mergeable mergeStateStatus mergedAt closedAt updatedAt autoMergeRequest{enabledAt}isInMergeQueue isMergeQueueEnabled additions deletions changedFiles files(first:100){nodes{path additions deletions}}latestReviews(first:100){nodes{author{__typename login avatarUrl(size:64)}state submittedAt commit{oid}}}reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{slug}...on EnterpriseTeam{slug}}}}headCommit:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{name status conclusion detailsUrl checkSuite{workflowRun{workflow{name}}}}...on StatusContext{context state targetUrl}}}}}}}reviewThreads(first:100){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}timelineItems(last:40,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,REVIEW_REQUESTED_EVENT,DEPLOYED_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ...on IssueComment{createdAt lastEditedAt body author{__typename login avatarUrl(size:64)}url}...on PullRequestReview{id submittedAt state body author{__typename login avatarUrl(size:64)}url}...on PullRequestCommit{commit{committedDate messageHeadline abbreviatedOid author{name user{login avatarUrl(size:64)}}}}...on MergedEvent{createdAt actor{login avatarUrl(size:64)}commit{abbreviatedOid}}...on DeployedEvent{createdAt actor{login avatarUrl(size:64)}deployment{environment latestStatus{environmentUrl}}}...on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login avatarUrl(size:64)}}...on ClosedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReopenedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReadyForReviewEvent{createdAt actor{login avatarUrl(size:64)}}...on ConvertToDraftEvent{createdAt actor{login avatarUrl(size:64)}}...on ReviewRequestedEvent{createdAt actor{login avatarUrl(size:64)}requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{name}...on EnterpriseTeam{name}}}}}commits(last:3){nodes{commit{oid deployments(last:10){nodes{environment state createdAt creator{login}latestStatus{state environmentUrl createdAt}}}}}}}}rateLimit{remaining limit}}";
 
 /// Continuation query for pull requests with more than 100 review threads.
 /// Only fetches the next page of `reviewThreads` without re-fetching the PR body,
 /// files, timeline, deployments, or reviews. Variables: `owner`, `name`, `number`, `endCursor`.
-pub(crate) const REVIEW_THREADS_PAGE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$endCursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
+pub(crate) const REVIEW_THREADS_PAGE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$endCursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
+
+/// Continuation query for review threads with more than 100 comments.
+/// Variables: `id` (the thread's node id), `endCursor`.
+pub(crate) const THREAD_COMMENTS_PAGE_QUERY: &str = "query($id:ID!,$endCursor:String!){node(id:$id){...on PullRequestReviewThread{comments(first:100,after:$endCursor){nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
 
 /// Check every page before delegating merging to GitHub: it only waits for
 /// required checks. Keep the head in the same response as the checks.
@@ -355,6 +359,7 @@ fn review_thread(thread: &Value) -> Result<ReviewThread, String> {
             .and_then(|count| u32::try_from(count).ok())
             .ok_or("missing review thread comment count")?,
         thread_comments,
+        comments_complete: comments_page(thread)? == CommentsPage::Last,
         review_id: text("/pullRequestReview/id"),
         diff_hunk: text("/diffHunk").map_or_default(|hunk| last_lines(&hunk, 3)),
     })
@@ -472,6 +477,75 @@ pub(crate) fn review_threads_next_cursor(pull_request: &Value) -> Result<Option<
         .map(ToOwned::to_owned)
         .ok_or("missing reviewThreads pageInfo.endCursor")?;
     Ok(Some(end_cursor))
+}
+
+/// Where a page of a thread's comments leaves off.
+#[derive(Debug, PartialEq, Eq)]
+enum CommentsPage {
+    /// The answer has no page info, so whether comments are missing is unknown.
+    Unknown,
+    Last,
+    Next(String),
+}
+
+fn comments_page(thread: &Value) -> Result<CommentsPage, String> {
+    let Some(page_info) = thread.pointer("/comments/pageInfo") else {
+        return Ok(CommentsPage::Unknown);
+    };
+    let has_next_page = page_info
+        .get("hasNextPage")
+        .and_then(Value::as_bool)
+        .ok_or("missing comments pageInfo.hasNextPage")?;
+    if !has_next_page {
+        return Ok(CommentsPage::Last);
+    }
+    page_info
+        .get("endCursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| !cursor.is_empty())
+        .map(|cursor| CommentsPage::Next(cursor.to_owned()))
+        .ok_or_else(|| "missing comments pageInfo.endCursor".to_owned())
+}
+
+/// Threads on this page of review threads with more comments to fetch, as
+/// (thread id, cursor).
+pub(crate) fn thread_comment_cursors(
+    pull_request: &Value,
+) -> Result<Vec<(String, String)>, String> {
+    let mut cursors = Vec::new();
+    for thread in required_nodes(pull_request, "reviewThreads")? {
+        if let CommentsPage::Next(cursor) = comments_page(thread)? {
+            cursors.push((required_text(thread, "id")?, cursor));
+        }
+    }
+    Ok(cursors)
+}
+
+/// Appends a page of one thread's comments, from the `node` of
+/// [`THREAD_COMMENTS_PAGE_QUERY`], and returns the cursor for the next page.
+pub(crate) fn append_thread_comments(
+    snapshot: &mut PullRequestSnapshot,
+    thread_id: &str,
+    node: &Value,
+) -> Result<Option<String>, String> {
+    let nodes = node
+        .pointer("/comments/nodes")
+        .and_then(Value::as_array)
+        .ok_or("missing review thread comments")?;
+    let more = parse_thread_comments(thread_id, nodes)?;
+    let next = match comments_page(node)? {
+        CommentsPage::Unknown => return Err("missing comments pageInfo".to_owned()),
+        CommentsPage::Last => None,
+        CommentsPage::Next(cursor) => Some(cursor),
+    };
+    let thread = snapshot
+        .review_threads
+        .iter_mut()
+        .find(|thread| thread.id.as_deref() == Some(thread_id))
+        .ok_or_else(|| format!("no review thread {thread_id} to add comments to"))?;
+    thread.thread_comments.extend(more);
+    thread.comments_complete = next.is_none();
+    Ok(next)
 }
 
 /// Appends one continuation page of review threads to `snapshot`.
@@ -1838,5 +1912,77 @@ mod tests {
         assert!(!parsed.thread_comments[0].author_is_bot);
         assert_eq!(parsed.thread_comments[1].id, "PRRC_2");
         assert!(parsed.thread_comments[1].author_is_bot);
+        // Without page info, whether every comment arrived is unknown.
+        assert!(!parsed.comments_complete);
+    }
+
+    fn comment_node(id: &str) -> Value {
+        json!({
+            "id": id,
+            "state": "SUBMITTED",
+            "author": { "__typename": "User", "login": "mona" },
+            "body": format!("Comment {id}"),
+            "url": format!("https://github.com/acme/widgets/pull/12#{id}"),
+            "createdAt": "2026-09-01T10:00:00Z",
+            "updatedAt": null
+        })
+    }
+
+    #[test]
+    fn thread_comments_page_until_complete() {
+        let page = |ids: &[&str], next: Option<&str>| {
+            json!({
+                "totalCount": 3,
+                "nodes": ids.iter().map(|id| comment_node(id)).collect::<Vec<_>>(),
+                "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next }
+            })
+        };
+        let pull_request = json!({
+            "reviewThreads": {
+                "nodes": [
+                    {
+                        "id": "PRRT_long", "isResolved": false, "isOutdated": false,
+                        "path": "a.rs", "line": 1, "originalLine": 1,
+                        "comments": page(&["c1"], Some("after_c1"))
+                    },
+                    {
+                        "id": "PRRT_short", "isResolved": false, "isOutdated": false,
+                        "path": "a.rs", "line": 2, "originalLine": 2,
+                        "comments": page(&["s1"], None)
+                    }
+                ]
+            }
+        });
+        let mut snapshot = snapshot(&sample(), &repo(), None).unwrap();
+        snapshot.review_threads = parse_review_threads(&pull_request).unwrap();
+        assert!(!snapshot.review_threads[0].comments_complete);
+        assert!(snapshot.review_threads[1].comments_complete);
+        assert_eq!(
+            thread_comment_cursors(&pull_request).unwrap(),
+            vec![("PRRT_long".to_owned(), "after_c1".to_owned())]
+        );
+
+        let next = json!({ "comments": page(&["c2"], Some("after_c2")) });
+        assert_eq!(
+            append_thread_comments(&mut snapshot, "PRRT_long", &next)
+                .unwrap()
+                .as_deref(),
+            Some("after_c2")
+        );
+        assert!(!snapshot.review_threads[0].comments_complete);
+        let last = json!({ "comments": page(&["c3"], None) });
+        assert_eq!(
+            append_thread_comments(&mut snapshot, "PRRT_long", &last).unwrap(),
+            None
+        );
+        let thread = &snapshot.review_threads[0];
+        assert!(thread.comments_complete);
+        let ids: Vec<&str> = thread
+            .thread_comments
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, ["c1", "c2", "c3"]);
+        assert!(append_thread_comments(&mut snapshot, "PRRT_missing", &last).is_err());
     }
 }

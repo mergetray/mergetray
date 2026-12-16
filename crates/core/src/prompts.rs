@@ -690,6 +690,7 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         if self.task_session_reuse(launch.stream_id, action)?
             && let Some(session) = self.reusable_task_session(launch)?
+            && same_selection(session.task.as_ref(), launch.task.as_ref())
         {
             return self.send_follow_up(
                 id,
@@ -1004,6 +1005,15 @@ fn compatible_task(previous: Option<&AgentTask>, next: Option<&AgentTask>) -> bo
         _ => previous
             .is_none_or(|task| !review(task) && task.kind() != AgentTaskKind::AutomationTask),
     }
+}
+
+/// A session reused here keeps its original task, and each turn's addressing
+/// round takes its comments from that task. A launch that selects comments can
+/// only reuse a session that selected the same ones. (The workflow runner
+/// installs the new task when it reuses a session, so it needs no such check.)
+fn same_selection(previous: Option<&AgentTask>, next: Option<&AgentTask>) -> bool {
+    let wanted = next.map_or(&[][..], AgentTask::address_comment_ids);
+    wanted.is_empty() || previous.map_or(&[][..], AgentTask::address_comment_ids) == wanted
 }
 
 fn shared_definition_for(

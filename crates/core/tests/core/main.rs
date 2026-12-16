@@ -124,6 +124,7 @@ struct FakeGitHub {
     /// Refuse reviews with inline comments, as GitHub does for a line outside the diff.
     reject_inline: Mutex<bool>,
     resolve_failure: Mutex<bool>,
+    review_reply_started: std::sync::atomic::AtomicBool,
     review_reply_response_lost: Mutex<bool>,
     review_refresh_failure: Mutex<bool>,
     /// REST reads by path, for sources: GitHub's JSON, or `gh`'s error.
@@ -448,6 +449,7 @@ impl GitHub for FakeGitHub {
                     url: None,
                     created_at: "2026-09-24T00:00:00Z".to_owned(),
                     comments: 1,
+                    comments_complete: true,
                     thread_comments: vec![mergetray_core::pulls::ReviewThreadComment {
                         id: comment_id,
                         author: Some("tester".to_owned()),
@@ -506,6 +508,8 @@ impl GitHub for FakeGitHub {
         thread_id: &str,
         body: &str,
     ) -> Result<String, SourceError> {
+        self.review_reply_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if *self.resolve_failure.lock().unwrap() {
             return Err(SourceError::NotAuthenticated {
                 detail: "Sign in again.".to_owned(),

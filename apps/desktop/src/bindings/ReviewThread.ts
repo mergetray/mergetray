@@ -35,6 +35,11 @@ comments: number,
  */
 threadComments: Array<ReviewThreadComment>, 
 /**
+ * Every page of `thread_comments` was fetched, so a comment missing
+ * from it was deleted on GitHub.
+ */
+commentsComplete: boolean, 
+/**
  * The review it was posted with, by GitHub node id.
  */
 reviewId: string | null, 

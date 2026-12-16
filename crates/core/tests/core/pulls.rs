@@ -522,6 +522,7 @@ fn base_branch_recomputation_side_effects_are_not_new_activity() {
             created_at: "2026-12-14T09:00:00Z".to_owned(),
             comments: 1,
             thread_comments: Vec::new(),
+            comments_complete: true,
             review_id: None,
             diff_hunk: "@@ -1,3 +1,3 @@".to_owned(),
         }];
