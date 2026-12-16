@@ -17,7 +17,7 @@ pnpm dev:docs         # the public docs (apps/docs) at http://127.0.0.1:4321/doc
 pnpm build:app        # build MergeTray.app (release; uses the real database)
 pnpm install:app      # install a local build; refuses to replace a different installed version
 pnpm bindings         # regenerate TypeScript types after changing Rust types
-./scripts/check.sh    # everything below; must pass before every commit (CI runs it as --lane rust-core/rust-desktop/desktop/website/licenses)
+./scripts/check.sh    # everything below; must pass before every commit (CI runs it as --lane rustfmt/rust-core/rust-desktop/desktop/website/licenses)
 cargo test -p mergetray-core --test live_github -- --ignored   # live gh checks
 cargo test -p mergetray-core --test live_codex -- --ignored    # one real Codex turn
 cargo test -p mergetray-core --test live_claude -- --ignored   # real Claude Code, interactively

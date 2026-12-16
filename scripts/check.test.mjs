@@ -539,6 +539,16 @@ test("--lane licenses runs only the license check", async () => {
   });
 });
 
+test("--lane rustfmt runs only rustfmt and works off macOS", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withFakeTools(ctx);
+    const result = await runCheck(ctx, ["--lane", "rustfmt"], { os: "Linux" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(await calls(), ["cargo fmt --all --check"]);
+    assert.match(result.stdout, /All checks passed/);
+  });
+});
+
 test("--lane rust runs the Rust checks and the bindings check on macOS", async () => {
   await withFakeSysctl(8, async (ctx) => {
     const calls = await withFakeTools(ctx);
