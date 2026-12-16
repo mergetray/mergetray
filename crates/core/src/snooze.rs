@@ -58,7 +58,7 @@ const TREE: &str = "WITH RECURSIVE up(id, parent_id) AS (
 
 /// Every stream in the tree `stream_id` belongs to; empty if it doesn't exist.
 pub(crate) fn tree(conn: &Connection, stream_id: StreamId) -> Result<Vec<StreamId>, CoreError> {
-    let mut statement = conn.prepare(&format!("{TREE} SELECT id FROM members"))?;
+    let mut statement = conn.prepare_cached(&format!("{TREE} SELECT id FROM members"))?;
     Ok(statement
         .query_map([stream_id], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?)
@@ -85,15 +85,26 @@ fn query(
     sql: &str,
     stream_id: Option<StreamId>,
 ) -> Result<HashMap<StreamId, SnoozeStatus>, CoreError> {
-    let activity_snooze_days: u32 = conn.query_row(
-        "SELECT activity_snooze_days FROM settings WHERE id = 1",
-        [],
-        |row| row.get(0),
-    )?;
+    let activity_snooze_days: u32 = conn
+        .prepare_cached("SELECT activity_snooze_days FROM settings WHERE id = 1")?
+        .query_row([], |row| row.get(0))?;
+    // Skip per-stream wake-event probes unless this stream is activity-snoozed
+    // or a branch activity-snooze exists anywhere in the database.
     let columns = format!(
-        "id, parent_id, title, attention, snoozed_until, snoozed_at, snooze_scope, woken_at, {LAST_WAKE}"
+        "id, parent_id, title, attention, snoozed_until, snoozed_at, snooze_scope, woken_at,
+         CASE
+             WHEN (attention = 'snoozed' AND snoozed_until IS NULL AND snoozed_at IS NOT NULL)
+                  OR EXISTS (
+                      SELECT 1 FROM streams b
+                      WHERE b.attention = 'snoozed'
+                        AND b.snooze_scope = 'branch'
+                        AND b.snoozed_until IS NULL
+                        AND b.snoozed_at IS NOT NULL
+                  )
+             THEN {LAST_WAKE}
+         END"
     );
-    let mut statement = conn.prepare(&sql.replace("{COLUMNS}", &columns))?;
+    let mut statement = conn.prepare_cached(&sql.replace("{COLUMNS}", &columns))?;
     let params = stream_id.map_or_else(Vec::new, |id| vec![id]);
     let nodes = statement
         .query_map(rusqlite::params_from_iter(params), |row| {

@@ -540,7 +540,8 @@ impl Core {
         observed: DetailObservations,
     ) -> Result<StreamDetail, CoreError> {
         let conn = self.lock()?;
-        let summaries = tree_summaries_with_code(&conn, self.now(), id, observed.readiness)?;
+        let (summaries, mut pull_requests, fixed_review_threads_by_stream) =
+            tree_summaries_with_code_and_pulls(&conn, self.now(), id, observed.readiness)?;
         let by_id: HashMap<StreamId, &StreamSummary> = summaries
             .iter()
             .map(|summary| (summary.stream.id, summary))
@@ -552,7 +553,7 @@ impl Core {
 
         let ancestors = ancestors_of(&by_id, &summary);
 
-        let descendants = descendants_of(&conn, &summaries, id)?;
+        let descendants = descendants_of(&summaries, &pull_requests, id);
 
         let repository = summary
             .stream
@@ -571,30 +572,17 @@ impl Core {
             .map(|session| summarize_session(&conn, session))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let pull_request = pull_store::for_stream(&conn, id)?;
-        let fixed_review_threads = fixed_here(&conn, pull_request.as_ref())?;
-        let available = |rule| -> Result<_, CoreError> {
-            crate::workflows::attached_actions_for_rule(
-                &conn,
-                &summary,
-                pull_request.as_ref(),
-                rule,
-            )
-        };
-        let local_comment_actions = available(readiness::RuleId::LocalCommentsOpen)?;
-        let local_review_actions = available(readiness::RuleId::LocalReviewAvailable)?;
-        let mut review_actions = available(readiness::RuleId::PrReviewCommentsOpen)?;
-        // On your own PR, unresolved threads ask to be addressed before another
-        // review; on a teammate's PR, open threads shouldn't hide reviewing it.
-        if pull_request.as_ref().is_none_or(|pull| {
-            !pull.snapshot.viewer_is_author || pull.snapshot.unresolved_threads == 0
-        }) {
-            review_actions.extend(available(readiness::RuleId::PrReviewRequestedFromYou)?);
-            review_actions.extend(available(readiness::RuleId::PrChangedSinceYourReview)?);
-            review_actions.extend(available(readiness::RuleId::PrReviewAvailable)?);
-            review_actions.extend(available(readiness::RuleId::PrReReviewAvailable)?);
-        }
-        let branch_update_actions = available(readiness::RuleId::PrBranchUpdateAvailable)?;
+        let pull_request = pull_requests
+            .remove(&id)
+            .and_then(|mut pulls| pulls.drain(..).next());
+        let fixed_review_threads = fixed_review_threads_by_stream
+            .get(&id)
+            .copied()
+            .unwrap_or(0);
+        let latest_run = crate::workflows::attached::latest(&conn, id)?;
+        let active_run = latest_run.as_ref().filter(|run| run.is_active());
+        let (local_comment_actions, local_review_actions, review_actions, branch_update_actions) =
+            stream_rule_actions(&conn, &summary, pull_request.as_ref(), active_run)?;
         let environment = environment_view(&conn, id, repository.as_ref())?;
         let mut stream_workflow = crate::stream_workflow::view(
             &conn,
@@ -614,6 +602,7 @@ impl Core {
             pull_request.as_ref(),
             &sessions,
             observed.session_activity,
+            latest_run,
         )?;
         Ok(StreamDetail {
             stream_workflow,
@@ -1124,14 +1113,8 @@ impl Core {
             Some(terminal) => Some(self.terminal_summary(&conn, terminal)?),
             None => None,
         };
-        let read_sources = crate::reading::sources(&conn, session.stream_id, false)?
-            .into_iter()
-            .filter(|source| matches!(source, crate::reading::ReadSource::SessionOutput { session_id: id, .. } if *id == session_id))
-            .collect();
-        let unread_sources = crate::reading::sources(&conn, session.stream_id, true)?
-            .into_iter()
-            .filter(|source| matches!(source, crate::reading::ReadSource::SessionOutput { session_id: id, .. } if *id == session_id))
-            .collect();
+        let (read_sources, unread_sources) =
+            crate::reading::session_sources(&conn, session.stream_id, session_id)?;
         let turns = session_store::turns_for_session(&conn, session_id)?;
         let suggestion = self
             .sessions
@@ -1144,6 +1127,9 @@ impl Core {
                             && turn.status == crate::sessions::TurnStatus::Completed
                     })
             });
+        let items = session_store::items_for_session(&conn, session_id)?;
+        let approvals = session_store::approvals_for_session(&conn, session_id)?;
+        let summary = summarize_session_from_loaded(&conn, session, &items, &turns, &approvals)?;
         Ok(SessionDetail {
             refill_resume_at: conn.query_row(
                 "SELECT resume_at FROM session_refill_resumes r WHERE session_id = ?1 AND attempted = 0
@@ -1156,12 +1142,12 @@ impl Core {
             unread_sources,
             terminal,
             task_result: crate::sessions::results::load(&conn, session_id)?,
-            items: session_store::items_for_session(&conn, session_id)?,
+            items,
             turns,
-            approvals: session_store::approvals_for_session(&conn, session_id)?,
+            approvals,
             queued_messages: session_store::queued_messages(&conn, session_id)?,
             suggestion,
-            summary: summarize_session(&conn, session)?,
+            summary,
         })
     }
 
@@ -1192,6 +1178,44 @@ struct DetailObservations {
     session_activity_error: Option<String>,
     environment: Option<Environment>,
     head: Option<String>,
+}
+
+type StreamRuleActions = (
+    Vec<readiness::CallToAction>,
+    Vec<readiness::CallToAction>,
+    Vec<readiness::CallToAction>,
+    Vec<readiness::CallToAction>,
+);
+
+fn stream_rule_actions(
+    conn: &Connection,
+    summary: &StreamSummary,
+    pull_request: Option<&PullRequest>,
+    active_run: Option<&crate::workflows::attached::StreamRun>,
+) -> Result<StreamRuleActions, CoreError> {
+    let available = |rule| -> Result<_, CoreError> {
+        crate::workflows::attached_actions_for_rule(conn, summary, pull_request, active_run, rule)
+    };
+    let local_comment_actions = available(readiness::RuleId::LocalCommentsOpen)?;
+    let local_review_actions = available(readiness::RuleId::LocalReviewAvailable)?;
+    let mut review_actions = available(readiness::RuleId::PrReviewCommentsOpen)?;
+    // On your own PR, unresolved threads ask to be addressed before another
+    // review; on a teammate's PR, open threads shouldn't hide reviewing it.
+    if pull_request
+        .is_none_or(|pull| !pull.snapshot.viewer_is_author || pull.snapshot.unresolved_threads == 0)
+    {
+        review_actions.extend(available(readiness::RuleId::PrReviewRequestedFromYou)?);
+        review_actions.extend(available(readiness::RuleId::PrChangedSinceYourReview)?);
+        review_actions.extend(available(readiness::RuleId::PrReviewAvailable)?);
+        review_actions.extend(available(readiness::RuleId::PrReReviewAvailable)?);
+    }
+    let branch_update_actions = available(readiness::RuleId::PrBranchUpdateAvailable)?;
+    Ok((
+        local_comment_actions,
+        local_review_actions,
+        review_actions,
+        branch_update_actions,
+    ))
 }
 
 /// What the stream Workflow projects its stage from.
@@ -1413,6 +1437,30 @@ fn summarize_session(conn: &Connection, session: Session) -> Result<SessionSumma
     })
 }
 
+fn summarize_session_from_loaded(
+    conn: &Connection,
+    session: Session,
+    items: &[SessionItemRecord],
+    turns: &[SessionTurn],
+    approvals: &[Approval],
+) -> Result<SessionSummary, CoreError> {
+    let outline = session_store::outline_from_loaded(items, turns);
+    let latest_turn = session_store::latest_finished_turn(conn, session.id)?;
+    let pending_approvals = approvals
+        .iter()
+        .filter(|approval| approval.status == crate::sessions::ApprovalStatus::Pending)
+        .count();
+    Ok(SessionSummary {
+        reviewed: latest_turn.is_some() && latest_turn == session.reviewed_turn_id,
+        pending_approvals: u32::try_from(pending_approvals).unwrap_or(u32::MAX),
+        session,
+        last_message: outline.last_message,
+        changed_files: outline.changed_files,
+        commands_run: outline.commands_run,
+        turns: outline.turns,
+    })
+}
+
 fn repository_view(repository: Repository, codex_home: Option<&Path>) -> RepositoryView {
     let path = Path::new(&repository.clone_path);
     let health = if !path.exists() {
@@ -1444,7 +1492,7 @@ fn status_occurrences(
     } else {
         ("", "")
     };
-    let mut statement = conn.prepare(&format!(
+    let mut statement = conn.prepare_cached(&format!(
         "SELECT e.stream_id, json_extract(c.value, '$.type'), MAX(e.recorded_sequence)
         FROM events e {index}, json_each(e.payload_json, '$.changes') c
         WHERE e.kind = 'pull_request_changed' {only} AND json_extract(c.value, '$.type') IN
@@ -1465,7 +1513,7 @@ fn status_occurrences(
 }
 
 fn all_summaries(conn: &Connection, now: Timestamp) -> Result<Vec<StreamSummary>, CoreError> {
-    summaries(conn, now, None, &crate::snooze::load(conn, now)?, None)
+    Ok(summaries_with_pulls(conn, now, None, &crate::snooze::load(conn, now)?, None)?.0)
 }
 
 /// Summaries for the whole tree that contains `id`, the same as `all_summaries`
@@ -1475,20 +1523,26 @@ fn tree_summaries(
     now: Timestamp,
     id: StreamId,
 ) -> Result<Vec<StreamSummary>, CoreError> {
-    tree_summaries_with_code(conn, now, id, None)
+    Ok(tree_summaries_with_code_and_pulls(conn, now, id, None)?.0)
 }
 
-fn tree_summaries_with_code(
+type TreeSummariesWithPulls = (
+    Vec<StreamSummary>,
+    HashMap<StreamId, Vec<PullRequest>>,
+    HashMap<StreamId, u32>,
+);
+
+fn tree_summaries_with_code_and_pulls(
     conn: &Connection,
     now: Timestamp,
     id: StreamId,
     local_changes: Option<Result<readiness::LocalChangesFact, String>>,
-) -> Result<Vec<StreamSummary>, CoreError> {
+) -> Result<TreeSummariesWithPulls, CoreError> {
     let tree = crate::snooze::tree(conn, id)?;
     if tree.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new(), HashMap::new()));
     }
-    summaries(
+    summaries_with_pulls(
         conn,
         now,
         Some(&tree),
@@ -1516,13 +1570,13 @@ fn pull_requests_by_head<'a>(
 
 /// Summaries for every stream, or only `scope`, which must be whole trees.
 /// `snoozes` covers at least the streams summarized.
-fn summaries(
+fn summaries_with_pulls(
     conn: &Connection,
     now: Timestamp,
     scope: Option<&[StreamId]>,
     snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
     local_changes: Option<(StreamId, Result<readiness::LocalChangesFact, String>)>,
-) -> Result<Vec<StreamSummary>, CoreError> {
+) -> Result<TreeSummariesWithPulls, CoreError> {
     let mut summaries = base_summaries(conn, now, scope, snoozes)?;
     let mut inputs = ReadinessInputs::load(conn, now, scope)?;
     if let Some((id, code)) = local_changes {
@@ -1535,70 +1589,15 @@ fn summaries(
         .is_none()
         .then(|| pull_requests_by_head(inputs.pull_requests.values().flatten()));
     for summary in &mut summaries {
-        if let Some(label) = inputs.pull_request_source_label(summary.stream.id) {
-            summary.source_label = label;
-        }
-        let facts = inputs.facts(summary);
-        let mut status = crate::status::project(&facts, Some(&catalog));
-        status.lifecycle = crate::status::LifecycleStatus::of(&summary.stream);
-        status.recently_finished = status
-            .lifecycle
-            .changed_at
-            .is_some_and(|closed| closed.plus_millis(7 * 86_400_000) > now);
-        if summary.stream.attention != Attention::Done {
-            status.completion = crate::status::completion_blockers(
-                status.execution.iter().map(|s| (s.session_id, s.state)),
-                facts.open_work,
-                None,
-            );
-        }
-        if let Some(pull) = inputs
-            .pull_requests
-            .get(&summary.stream.id)
-            .and_then(|pulls| pulls.first())
-        {
-            let stored_base;
-            let base = if let Some(by_head) = &pulls_by_head {
-                by_head
-                    .get(&(&pull.repo, pull.snapshot.base_branch.as_str()))
-                    .and_then(|pulls| pulls.iter().rev().copied().find(|base| base.id != pull.id))
-            } else {
-                stored_base = pull_store::stack_base(conn, pull)?;
-                stored_base.as_ref()
-            };
-            crate::status::attach_pull_request(&mut status, pull, base, facts.fixed_review_threads);
-        }
-        for action in &mut status.pending_actions {
-            if let Some(occurrence) = occurrences.get(&(summary.stream.id, action.rule)) {
-                action.stable_key = format!("{}:{occurrence}", action.stable_key);
-            }
-        }
-        (status.involvement, status.involvement_override) = crate::status::involvement(
+        populate_summary(
             conn,
-            &summary.stream,
-            inputs
-                .pull_requests
-                .get(&summary.stream.id)
-                .and_then(|pulls| pulls.first())
-                .map(|p| &p.snapshot),
+            now,
+            summary,
+            &inputs,
+            &catalog,
+            &occurrences,
+            pulls_by_head.as_ref(),
         )?;
-        let mut readiness = readiness::evaluate_with_tasks(&facts, &catalog);
-        if status.involvement == crate::status::Involvement::Team {
-            readiness.category = readiness::ReadinessCategory::Quiet;
-        }
-        if let Some(pulls) = inputs.pull_requests.get(&summary.stream.id) {
-            for pull in pulls {
-                readiness.explanation.facts.push(format!(
-                    "PR #{} fetched at {} (Unix milliseconds).",
-                    pull.snapshot.number,
-                    pull.fetched_at.as_millis()
-                ));
-            }
-        }
-        status.snooze = std::mem::take(&mut summary.status.snooze);
-        status.set_read_sources(summary.unread_sources.clone());
-        summary.status = status;
-        summary.readiness = readiness;
     }
     apply_rollup(&mut summaries);
     for summary in &mut summaries {
@@ -1612,7 +1611,92 @@ fn summaries(
         descendants.stacked_pull_requests = progress.stacked_pull_requests;
         descendants.delivery = progress.delivery;
     }
-    Ok(summaries)
+    Ok((summaries, inputs.pull_requests, inputs.fixed_review_threads))
+}
+
+fn populate_summary(
+    conn: &Connection,
+    now: Timestamp,
+    summary: &mut StreamSummary,
+    inputs: &ReadinessInputs,
+    catalog: &crate::tasks::TaskCatalog,
+    occurrences: &HashMap<(StreamId, readiness::RuleId), i64>,
+    pulls_by_head: Option<&HashMap<(&RepoRef, &str), Vec<&PullRequest>>>,
+) -> Result<(), CoreError> {
+    if let Some(label) = inputs.pull_request_source_label(summary.stream.id) {
+        summary.source_label = label;
+    }
+    let primary_pull = inputs
+        .pull_requests
+        .get(&summary.stream.id)
+        .and_then(|pulls| pulls.first());
+    if summary.stream.origin == StreamOrigin::PullRequestSync
+        && let Some(pull) = primary_pull
+    {
+        summary.origin_reference = Some(format!(
+            "{}/{}#{}",
+            pull.repo.owner, pull.repo.name, pull.snapshot.number
+        ));
+    }
+    let facts = inputs.facts(summary);
+    let mut status = crate::status::project(&facts, Some(catalog));
+    status.lifecycle = crate::status::LifecycleStatus::of(&summary.stream);
+    status.recently_finished = status
+        .lifecycle
+        .changed_at
+        .is_some_and(|closed| closed.plus_millis(7 * 86_400_000) > now);
+    if summary.stream.attention != Attention::Done {
+        status.completion = crate::status::completion_blockers(
+            status.execution.iter().map(|s| (s.session_id, s.state)),
+            facts.open_work,
+            None,
+        );
+    }
+    if let Some(pull) = primary_pull {
+        let stored_base;
+        let base = if let Some(by_head) = pulls_by_head {
+            by_head
+                .get(&(&pull.repo, pull.snapshot.base_branch.as_str()))
+                .and_then(|pulls| pulls.iter().rev().copied().find(|base| base.id != pull.id))
+        } else {
+            stored_base = pull_store::stack_base(conn, pull)?;
+            stored_base.as_ref()
+        };
+        crate::status::attach_pull_request(&mut status, pull, base, facts.fixed_review_threads);
+    }
+    for action in &mut status.pending_actions {
+        if let Some(occurrence) = occurrences.get(&(summary.stream.id, action.rule)) {
+            action.stable_key = format!("{}:{occurrence}", action.stable_key);
+        }
+    }
+    let involvement_facts = inputs
+        .involvement_facts
+        .get(&summary.stream.id)
+        .copied()
+        .unwrap_or_default();
+    (status.involvement, status.involvement_override) = crate::status::resolve_involvement(
+        &summary.stream,
+        primary_pull.map(|p| &p.snapshot),
+        involvement_facts,
+    );
+    let mut readiness = readiness::evaluate_with_tasks(&facts, catalog);
+    if status.involvement == crate::status::Involvement::Team {
+        readiness.category = readiness::ReadinessCategory::Quiet;
+    }
+    if let Some(pulls) = inputs.pull_requests.get(&summary.stream.id) {
+        for pull in pulls {
+            readiness.explanation.facts.push(format!(
+                "PR #{} fetched at {} (Unix milliseconds).",
+                pull.snapshot.number,
+                pull.fetched_at.as_millis()
+            ));
+        }
+    }
+    status.snooze = std::mem::take(&mut summary.status.snooze);
+    status.set_read_sources(summary.unread_sources.clone());
+    summary.status = status;
+    summary.readiness = readiness;
+    Ok(())
 }
 
 /// Own-stream facts for condition admission. Temporary guards never rearm a condition.
@@ -1655,9 +1739,17 @@ pub(crate) fn pr_condition_candidates(
                 .iter()
                 .any(|session| session.state.is_active());
         if let Some(pulls) = inputs.pull_requests.get(&summary.stream.id) {
+            let involvement_facts = inputs
+                .involvement_facts
+                .get(&summary.stream.id)
+                .copied()
+                .unwrap_or_default();
             for pull in pulls {
-                let (involvement, _) =
-                    crate::status::involvement(conn, &summary.stream, Some(&pull.snapshot))?;
+                let (involvement, _) = crate::status::resolve_involvement(
+                    &summary.stream,
+                    Some(&pull.snapshot),
+                    involvement_facts,
+                );
                 candidates.push((
                     pull.clone(),
                     eligible && involvement == crate::status::Involvement::Yours,
@@ -1670,39 +1762,38 @@ pub(crate) fn pr_condition_candidates(
 
 /// Streams with their derived attention and counts, before readiness.
 /// Each stream's origin as a short reference, such as `acme/widgets#12`.
-fn origin_references(conn: &Connection) -> Result<HashMap<StreamId, String>, CoreError> {
-    let mut statement = conn
-        .prepare_cached("SELECT stream_id, source_json FROM stream_links WHERE role = 'origin'")?;
-    let rows = statement.query_map([], |row| {
-        let stream_id: StreamId = row.get(0)?;
-        let source: LinkedSource = db::json_column(row, 1)?;
-        Ok((stream_id, source))
+fn origin_references(
+    conn: &Connection,
+    scope: Option<&[StreamId]>,
+) -> Result<HashMap<StreamId, String>, CoreError> {
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let link_filter = if scope.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT stream_id,
+                CASE json_extract(source_json, '$.kind')
+                    WHEN 'github_issue' THEN
+                        json_extract(source_json, '$.issue.repo.owner') || '/' ||
+                        json_extract(source_json, '$.issue.repo.name') || '#' ||
+                        json_extract(source_json, '$.issue.number')
+                    WHEN 'linear_issue' THEN
+                        json_extract(source_json, '$.issue.identifier')
+                END
+         FROM stream_links
+         WHERE role = 'origin' {link_filter}"
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(&scope), |row| {
+        Ok((row.get::<_, StreamId>(0)?, row.get::<_, Option<String>>(1)?))
     })?;
     let mut references = HashMap::new();
     for row in rows {
-        let (stream_id, source) = row?;
-        let _previous = references.insert(stream_id, source.reference());
-    }
-    // A stream sync made for a pull request comes from that pull request.
-    let mut statement = conn.prepare_cached(
-        "SELECT pr.stream_id, pr.repo_owner, pr.repo_name, pr.number FROM pull_requests pr
-         JOIN streams s ON s.id = pr.stream_id
-         WHERE s.origin = 'pull_request_sync' ORDER BY pr.created_at DESC, pr.id DESC",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, StreamId>(0)?,
-            format!(
-                "{}/{}#{}",
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, u32>(3)?
-            ),
-        ))
-    })?;
-    for row in rows {
         let (stream_id, reference) = row?;
-        let _previous = references.insert(stream_id, reference);
+        if let Some(reference) = reference {
+            let _previous = references.insert(stream_id, reference);
+        }
     }
     Ok(references)
 }
@@ -1713,11 +1804,11 @@ fn base_summaries(
     scope: Option<&[StreamId]>,
     snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
 ) -> Result<Vec<StreamSummary>, CoreError> {
-    let origin_references = origin_references(conn)?;
+    let origin_references = origin_references(conn, scope)?;
     let mut unread_sources = crate::reading::sources_by_stream(conn, scope, true)?;
     let scope = scope.map(serde_json::to_string).transpose()?;
     // Start the approval count at the partial pending index instead of probing it for every session.
-    let mut statement = conn.prepare(&format!(
+    let mut statement = conn.prepare_cached(&format!(
         "SELECT {},
             COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed'), updated_at) AS last_activity_at,
             (SELECT COUNT(*) FROM sessions s WHERE s.stream_id = streams.id
@@ -1807,6 +1898,7 @@ struct ReadinessInputs {
     open_local_comments: HashMap<StreamId, u32>,
     /// Open threads on each stream's pull request for comments closed here.
     fixed_review_threads: HashMap<StreamId, u32>,
+    involvement_facts: HashMap<StreamId, crate::status::InvolvementFacts>,
     repositories: HashMap<RepositoryId, Repository>,
     environments: HashMap<StreamId, Environment>,
     sessions: HashMap<StreamId, Vec<SessionFact>>,
@@ -1901,36 +1993,17 @@ fn ancestors_of(
     ancestors
 }
 
-/// The pull request's open threads for agent comments already closed here.
-fn fixed_here(conn: &Connection, pull: Option<&PullRequest>) -> Result<u32, CoreError> {
-    pull.map_or(Ok(0), |pull| {
-        crate::pulls::agent_review::fixed_here(conn, pull.stream_id, &pull.snapshot)
-    })
-}
-
-/// Each stream's open threads for agent comments already closed here.
-fn fixed_review_threads_by_stream(
-    conn: &Connection,
-    pull_requests: &HashMap<StreamId, Vec<PullRequest>>,
-) -> Result<HashMap<StreamId, u32>, CoreError> {
-    let mut fixed = HashMap::new();
-    for (stream, pulls) in pull_requests {
-        let mut count: u32 = 0;
-        for pull in pulls {
-            count = count.saturating_add(fixed_here(conn, Some(pull))?);
-        }
-        if count > 0 {
-            let _previous = fixed.insert(*stream, count);
-        }
-    }
-    Ok(fixed)
-}
-
 /// The agent's latest review posted to each stream's pull request.
 fn agent_reviews_by_stream(
     conn: &Connection,
     scope: Option<&[StreamId]>,
 ) -> Result<HashMap<StreamId, readiness::AgentReviewFact>, CoreError> {
+    let has_any: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE kind = 'agent_review_posted')")?
+        .query_row([], |row| row.get(0))?;
+    if !has_any {
+        return Ok(HashMap::new());
+    }
     let scope = scope.map(serde_json::to_string).transpose()?;
     let filter = if scope.is_some() {
         "WHERE id IN (SELECT value FROM json_each(?1))"
@@ -2107,7 +2180,7 @@ fn sessions_by_stream(
         ""
     };
     let workflow_owned_turn = crate::reading::WORKFLOW_OWNED_TURN_SQL;
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare_cached(
         &format!("SELECT s.id, s.stream_id, s.state, s.provider,
             EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.status != 'in_progress'),
             (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending'),
@@ -2174,8 +2247,9 @@ impl ReadinessInputs {
         now: Timestamp,
         scope: Option<&[StreamId]>,
     ) -> Result<Self, CoreError> {
+        let scope_json = scope.map(serde_json::to_string).transpose()?;
         let mut repositories = HashMap::new();
-        let mut statement = conn.prepare(&format!(
+        let mut statement = conn.prepare_cached(&format!(
             "SELECT {} FROM repositories",
             db::REPOSITORY_COLUMNS
         ))?;
@@ -2184,11 +2258,19 @@ impl ReadinessInputs {
             let _previous = repositories.insert(repository.id, repository);
         }
         let mut environments = HashMap::new();
-        let mut statement = conn.prepare(&format!(
-            "SELECT {} FROM environments",
+        let env_filter = if scope_json.is_some() {
+            "WHERE stream_id IN (SELECT value FROM json_each(?1))"
+        } else {
+            ""
+        };
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT {} FROM environments {env_filter}",
             db::ENVIRONMENT_COLUMNS
         ))?;
-        for environment in statement.query_map([], db::environment_from_row)? {
+        for environment in statement.query_map(
+            rusqlite::params_from_iter(&scope_json),
+            db::environment_from_row,
+        )? {
             let environment = environment?;
             let _previous = environments.insert(environment.stream_id, environment);
         }
@@ -2207,8 +2289,17 @@ impl ReadinessInputs {
         }
         let awaiting_comments = awaiting_comments_by_stream(conn, now, scope)?;
         let mut open_local_comments = HashMap::new();
-        let mut statement = conn.prepare("SELECT stream_id, COUNT(*) FROM review_comments WHERE status = 'open' GROUP BY stream_id")?;
-        for row in statement.query_map([], |row| {
+        let comment_filter = if scope_json.is_some() {
+            "AND stream_id IN (SELECT value FROM json_each(?1))"
+        } else {
+            ""
+        };
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT stream_id, COUNT(*) FROM review_comments
+             WHERE status = 'open' {comment_filter}
+             GROUP BY stream_id"
+        ))?;
+        for row in statement.query_map(rusqlite::params_from_iter(&scope_json), |row| {
             Ok((row.get::<_, StreamId>(0)?, row.get::<_, u32>(1)?))
         })? {
             let (stream, count) = row?;
@@ -2219,16 +2310,21 @@ impl ReadinessInputs {
             local_changes: HashMap::new(),
             agent_reviews: agent_reviews_by_stream(conn, scope)?,
             open_local_comments,
-            fixed_review_threads: fixed_review_threads_by_stream(conn, &pull_requests)?,
+            fixed_review_threads: crate::pulls::agent_review::fixed_here_by_stream(
+                conn,
+                &pull_requests,
+                scope,
+            )?,
+            involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
             repositories,
             environments,
             sessions,
             pull_requests,
             awaiting_comments,
-            workflow_results: pending_workflow_results(conn)?,
-            attached_runs: crate::workflows::attached::activity(conn)?,
-            planning: crate::stream_workflow::planning(conn)?,
+            workflow_results: pending_workflow_results(conn, scope)?,
+            attached_runs: crate::workflows::attached::activity(conn, scope)?,
+            planning: crate::stream_workflow::planning(conn, scope)?,
         })
     }
 
@@ -2314,10 +2410,10 @@ impl ReadinessInputs {
 
 /// The streams under `root`, depth first in creation order, with their pull requests.
 fn descendants_of(
-    conn: &Connection,
     summaries: &[StreamSummary],
+    pull_requests: &HashMap<StreamId, Vec<PullRequest>>,
     root: StreamId,
-) -> Result<Vec<DescendantStream>, CoreError> {
+) -> Vec<DescendantStream> {
     let mut children: HashMap<StreamId, Vec<&StreamSummary>> = HashMap::new();
     for summary in summaries {
         if let Some(parent) = summary.stream.parent_id {
@@ -2340,7 +2436,10 @@ fn descendants_of(
             descendants.push(DescendantStream {
                 summary: summary.clone(),
                 depth,
-                pull_request: pull_store::for_stream(conn, summary.stream.id)?,
+                pull_request: pull_requests
+                    .get(&summary.stream.id)
+                    .and_then(|pulls| pulls.first())
+                    .cloned(),
             });
         }
         // Reversed so the oldest child comes off the stack first.
@@ -2353,7 +2452,7 @@ fn descendants_of(
                 .map(|summary| (*summary, depth + 1)),
         );
     }
-    Ok(descendants)
+    descendants
 }
 
 #[derive(Default)]
@@ -2479,17 +2578,27 @@ fn expand_home(path: &str) -> PathBuf {
 
 fn pending_workflow_results(
     conn: &Connection,
+    scope: Option<&[StreamId]>,
 ) -> Result<HashMap<StreamId, Vec<readiness::WorkflowResultFact>>, CoreError> {
     let mut workflow_results: HashMap<StreamId, Vec<readiness::WorkflowResultFact>> =
         HashMap::new();
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
     // Scan the partial attention index to skip settled runs.
-    let mut statement = conn.prepare("SELECT stream_id, workflow_id, id, json_extract(run_json, '$.definition.name'),
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT stream_id, workflow_id, id, json_extract(run_json, '$.definition.name'),
         coalesce((SELECT json_extract(node.value, '$.body') FROM json_each(run_json, '$.definition.nodes') node
             WHERE status = 'review' AND json_extract(node.value, '$.id') = json_extract(run_json, '$.cursor')), 'null'),
         json_array_length(run_json, '$.steps') - 1
         FROM workflow_runs INDEXED BY workflow_runs_review
-        WHERE json_extract(run_json, '$.needsAttention') = 1 AND stream_id IS NOT NULL ORDER BY queued_at, id")?;
-    for row in statement.query_map([], |row| {
+        WHERE json_extract(run_json, '$.needsAttention') = 1 AND stream_id IS NOT NULL {filter}
+        ORDER BY queued_at, id"
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
         let review = match db::json_column::<Option<crate::workflows::NodeBody>>(row, 4)? {
             Some(crate::workflows::NodeBody::HumanReview {
                 question, choices, ..
@@ -3101,5 +3210,347 @@ mod tests {
                 "expected reveal refusal for {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn tree_summaries_scopes_runs_environments_origins_comments_and_planning() {
+        let mut conn = many_streams();
+        let manual_def: String = conn
+            .query_row(
+                "SELECT definition_json FROM workflows WHERE id = '00000000-0000-7002-8000-000000000001'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let manual_def_sql = manual_def.replace('\'', "''");
+        conn.execute_batch(&format!(
+            r#"WITH RECURSIVE n(i) AS (VALUES(1001) UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+             INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+             SELECT printf('00000000-0000-7000-8000-%012d', i), 'Unrelated', '',
+                    CASE WHEN i % 2 = 0 THEN 'pull_request_sync' ELSE 'user' END,
+                    'active', i, i FROM n;
+             INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+             SELECT replace(id, '-8000-', '-d000-'), id, 'standalone', '/nonexistent/' || id, '', '', '', 'active', created_at
+             FROM streams;
+             INSERT INTO stream_workflows (stream_id, template, stage, head)
+             SELECT id, 'deliver', 'planning', NULL FROM streams;
+             INSERT INTO stream_links (id, stream_id, role, kind, external_id, url, source_json, fetched_at, created_at)
+             SELECT replace(id, '-8000-', '-e000-'), id, 'origin',
+                    CASE WHEN created_at % 2 = 0 THEN 'github_issue' ELSE 'linear_issue' END,
+                    'ext-' || created_at, 'https://example.com/' || created_at,
+                    CASE WHEN created_at % 2 = 0 THEN
+                        '{{"kind":"github_issue","issue":{{"repo":{{"owner":"acme","name":"widgets"}},"number":' || created_at || '}},'
+                        || '"snapshot":{{"title":"Issue","body":"' || printf('%0400d', 0) || '","state":"open","url":"","labels":[],"updatedAt":"","fetchedAt":1,"comments":[]}}}}'
+                    ELSE
+                        '{{"kind":"linear_issue","issue":{{"id":"lin-' || created_at || '","identifier":"ENG-' || created_at || '"}},'
+                        || '"snapshot":{{"title":"Linear","description":"' || printf('%0400d', 0) || '","state":"Todo","stateType":"unstarted","url":"","team":"Eng","labels":[],"updatedAt":"","fetchedAt":1}}}}'
+                    END,
+                    1, created_at
+             FROM streams WHERE origin = 'user';
+             INSERT INTO review_comments (id, stream_id, path, side, line, line_text, author_session_id, body, status, created_at, updated_at)
+             SELECT replace(id, '-8000-', '-f000-'), id, 'src/lib.rs', 'new', 10, 'fn x() {{}}', 'sess-1', 'Fix this',
+                    CASE WHEN created_at % 2 = 0 THEN 'open' ELSE 'resolved' END, created_at, created_at
+             FROM streams;
+             INSERT INTO stream_runs (id, stream_id, workflow_id, active, started_at, run_json)
+             SELECT replace(id, '-8000-', '-1000-'), id, '00000000-0000-7002-8000-000000000001', 1, created_at,
+                    json_object(
+                        'id', replace(id, '-8000-', '-1000-'),
+                        'streamId', id,
+                        'workflowId', '00000000-0000-7002-8000-000000000001',
+                        'revision', 1,
+                        'definition', json('{manual_def_sql}'),
+                        'cursor', 'planning',
+                        'visit', 1,
+                        'state', CASE WHEN created_at = 23 THEN 'running' ELSE 'needs_you' END,
+                        'detail', CASE WHEN created_at = 24 THEN 'Paused for check' ELSE NULL END,
+                        'held', json('false'),
+                        'personStarted', json('false'),
+                        'origin', 'default',
+                        'askedAboutClose', json('false'),
+                        'steps', json('[]'),
+                        'startedAt', created_at
+                    )
+             FROM streams;"#,
+        ))
+        .unwrap();
+
+        let now = Timestamp::from_millis(10_000);
+        let all = all_summaries(&conn, now).unwrap();
+        let (tree, steps) = thousands_of_steps(&mut conn, |conn| {
+            tree_summaries(conn, now, stream_id(23)).unwrap()
+        });
+        assert_eq!(tree.len(), 10);
+        for summary in &tree {
+            let full = all
+                .iter()
+                .find(|candidate| candidate.stream.id == summary.stream.id)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(summary).unwrap(),
+                serde_json::to_value(full).unwrap()
+            );
+            if summary.stream.id == stream_id(22) {
+                assert_eq!(summary.origin_reference.as_deref(), Some("acme/widgets#22"));
+            }
+            if summary.stream.id == stream_id(23) {
+                assert_eq!(summary.origin_reference.as_deref(), Some("ENG-23"));
+                assert_eq!(summary.status.underway, crate::status::Underway::Workflow);
+            }
+        }
+        assert!(
+            steps < 60,
+            "tree_summaries with 2,400 realistic streams took {steps} thousand VM steps"
+        );
+    }
+
+    fn seed_involvement_and_threads(conn: &Connection) {
+        conn.execute_batch(
+            r#"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO streams (id, title, intent, origin, attention, involvement_override,
+                                  involvement_engaged, created_at, updated_at)
+             SELECT printf('00000000-0000-7000-8000-%012d', i),
+                    'Stream ' || i,
+                    CASE WHEN i = 2 THEN 'has intent' ELSE '' END,
+                    CASE WHEN i <= 200 THEN 'pull_request_sync' ELSE 'user' END,
+                    'active',
+                    CASE WHEN i = 1 THEN 'yours' WHEN i = 201 THEN 'team' ELSE NULL END,
+                    CASE WHEN i = 3 THEN 1 ELSE 0 END,
+                    i, i
+             FROM n;
+             INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+             VALUES ('00000000-0000-7000-9000-000000000001',
+                     '00000000-0000-7000-8000-000000000004',
+                     'stream_edited', '{"type":"stream_edited","fields":["intent"]}', 10, 1);
+             INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
+                                        snapshot_json, fetched_at, created_at)
+             SELECT replace(id, '-8000-', '-c000-'), id, 'acme', 'widgets', created_at, 'open',
+                    json_set('{"title":"PR","url":"https://github.com/acme/widgets/pull/1","isDraft":false,
+                               "viewerIsAuthor":false,"reviewRequestedFromViewer":false,
+                               "approvedBy":[],"changesRequestedBy":[],"reviewRequestedFrom":[],
+                               "checks":{"state":"none","passed":0,"failed":0,"pending":0,"failing":[]},
+                               "mergeable":"mergeable","mergeState":"CLEAN","autoMerge":false,
+                               "additions":1,"deletions":0,"changedFiles":1,"updatedAt":"",
+                               "unresolvedThreads":20}',
+                             '$.number', created_at, '$.state', 'open',
+                             '$.headBranch', 'branch-' || created_at, '$.baseBranch', 'main',
+                             '$.headSha', 'sha-' || created_at,
+                             '$.viewerIsAuthor', json(CASE WHEN created_at = 5 OR created_at > 200 THEN 'true' ELSE 'false' END)),
+                    100, created_at
+             FROM streams WHERE created_at <= 250;
+             WITH RECURSIVE t(j) AS (VALUES(1) UNION ALL SELECT j + 1 FROM t WHERE j < 20)
+             UPDATE pull_requests
+             SET snapshot_json = json_set(
+                 snapshot_json,
+                 '$.reviewThreads',
+                 json((SELECT json_group_array(json_object(
+                     'id', 'thread-' || j,
+                     'resolved', json('false'),
+                     'outdated', json('false'),
+                     'body', 'Note <!-- mergetray-review-comment:comment-' || number || '-' || j || ' -->',
+                     'createdAt', '',
+                     'comments', 1
+                 )) FROM t))
+             );
+             WITH RECURSIVE t(j) AS (VALUES(1) UNION ALL SELECT j + 1 FROM t WHERE j < 10)
+             INSERT INTO review_comments (id, stream_id, path, side, line, line_text, author_session_id,
+                                          body, status, created_at, updated_at)
+             SELECT 'comment-' || pr.number || '-' || t.j,
+                    pr.stream_id, 'src/lib.rs', 'new', t.j, 'code',
+                    CASE WHEN t.j <= 5 THEN 'sess-1' ELSE NULL END,
+                    'Body',
+                    CASE WHEN t.j <= 3 THEN 'resolved' ELSE 'open' END,
+                    1, 1
+             FROM pull_requests pr, t;"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn all_summaries_batches_involvement_and_fixed_review_threads() {
+        use crate::status::Involvement;
+
+        let mut conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        seed_involvement_and_threads(&conn);
+
+        let now = Timestamp::from_millis(10_000);
+        let (summaries, steps) =
+            thousands_of_steps(&mut conn, |conn| all_summaries(conn, now).unwrap());
+        assert_eq!(summaries.len(), 400);
+        let by_num = |i: u32| {
+            summaries
+                .iter()
+                .find(|s| s.stream.id == stream_id(i))
+                .unwrap()
+        };
+        assert_eq!(by_num(1).status.involvement, Involvement::Yours);
+        assert_eq!(
+            by_num(1).status.involvement_override,
+            Some(Involvement::Yours)
+        );
+        for engaged in [2, 3, 4, 5, 202] {
+            assert_eq!(by_num(engaged).status.involvement, Involvement::Yours);
+        }
+        for team in [6, 201] {
+            assert_eq!(by_num(team).status.involvement, Involvement::Team);
+        }
+        assert_eq!(
+            by_num(10)
+                .status
+                .pull_request
+                .as_ref()
+                .unwrap()
+                .fixed_threads,
+            3
+        );
+        assert_eq!(
+            by_num(10).origin_reference.as_deref(),
+            Some("acme/widgets#10")
+        );
+        assert!(
+            steps < 90,
+            "all_summaries over 400 streams and 5,000 PR review threads took {steps} thousand VM steps"
+        );
+    }
+
+    fn seed_session_with_pr_history(
+        conn: &Connection,
+        dir: &Path,
+        stream_id: StreamId,
+        session_id: SessionId,
+    ) {
+        let env_id = crate::ids::EnvironmentId::generate();
+        let now = Timestamp::from_millis(100);
+        let _rows = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES (?1, 'Test', '', 'user', 'active', ?2, ?2)",
+                params![stream_id, now],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                 VALUES (?1, ?2, 'standalone', ?3, '', '', '', 'active', ?4)",
+                params![env_id, stream_id, dir.to_str().unwrap(), now],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id, title, brief, state, reviewed_turn_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'codex', 'thread-1', 'Session', '', 'idle', 'turn-2', ?4, ?4)",
+                params![session_id, stream_id, env_id, now],
+            )
+            .unwrap();
+        conn.execute_batch(&format!(
+            r#"INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+               VALUES ('{session_id}', 'turn-1', 'completed', 10, 20),
+                      ('{session_id}', 'turn-2', 'completed', 30, 40);
+               INSERT INTO read_marks (stream_id, source)
+               VALUES ('{stream_id}', json_object('type', 'session_output', 'sessionId', '{session_id}', 'turnId', 'turn-1'));
+               WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+               INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+               SELECT printf('00000000-0000-7000-9000-%012d', i), '{stream_id}', 'pull_request_changed',
+                      '{{"type":"pull_request_changed","pullRequestId":"00000000-0000-7000-b000-000000000001","number":1,"changes":[{{"type":"checks_passed"}}]}}',
+                      i, i
+               FROM n;"#,
+        ))
+        .unwrap();
+        for i in 1..=60_u32 {
+            let item = crate::sessions::SessionItem::FileChange {
+                status: crate::sessions::ItemStatus::Completed,
+                changes: vec![crate::sessions::FileChangeSummary {
+                    path: format!("src/file_{}.rs", i % 10),
+                    kind: crate::sessions::FileChangeKind::Update,
+                    additions: 5,
+                    deletions: 1,
+                    diff: Some("a".repeat(2_000)),
+                }],
+            };
+            session_store::upsert_item(
+                conn,
+                session_id,
+                &SessionItemRecord {
+                    item_id: format!("fc-{i}"),
+                    turn_id: "turn-1".to_owned(),
+                    item,
+                    completed_at: now,
+                },
+            )
+            .unwrap();
+        }
+        for (item_id, turn_id, text) in [
+            ("msg-1", "turn-1", "First answer"),
+            ("msg-2", "turn-2", "Second answer"),
+        ] {
+            session_store::upsert_item(
+                conn,
+                session_id,
+                &SessionItemRecord {
+                    item_id: item_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    item: crate::sessions::SessionItem::AgentMessage {
+                        text: text.to_owned(),
+                        final_answer: true,
+                    },
+                    completed_at: now,
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn session_detail_skips_pr_events_and_reuses_loaded_items_for_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let stream_id = StreamId::generate();
+        let session_id = SessionId::generate();
+        {
+            let conn = core.lock().unwrap();
+            seed_session_with_pr_history(&conn, dir.path(), stream_id, session_id);
+        }
+
+        let steps = Arc::new(AtomicU64::new(0));
+        {
+            let mut conn = core.lock().unwrap();
+            let counter = Arc::clone(&steps);
+            conn.progress_handler(
+                1000,
+                Some(move || {
+                    let _previous = counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        }
+        let detail = core.session_detail(session_id).unwrap();
+        {
+            let mut conn = core.lock().unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        }
+
+        assert_eq!(detail.read_sources.len(), 2);
+        assert_eq!(
+            detail.unread_sources,
+            vec![ReadSource::SessionOutput {
+                session_id,
+                turn_id: "turn-2".to_owned(),
+            }]
+        );
+        assert_eq!(
+            detail.summary.last_message.as_deref(),
+            Some("Second answer")
+        );
+        assert_eq!(detail.summary.changed_files.len(), 10);
+        assert_eq!(detail.summary.turns, 2);
+        assert!(detail.summary.reviewed);
+        let taken = steps.load(Ordering::Relaxed);
+        assert!(
+            taken < 10,
+            "session_detail took {taken} thousand VM steps with 1,000 PR events on the stream"
+        );
     }
 }

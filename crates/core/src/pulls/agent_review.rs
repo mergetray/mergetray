@@ -154,36 +154,71 @@ fn marked_comment(body: &str) -> Option<&str> {
     rest.strip_suffix(" -->")
 }
 
-/// GitHub's open threads for agent comments already closed here. They stay
-/// open until the re-review of the fixes is posted, which resolves them.
-pub(crate) fn fixed_here(
+/// Counts each stream's open pull request threads for agent comments already
+/// closed here in a single query.
+pub(crate) fn fixed_here_by_stream(
     conn: &Connection,
-    stream_id: StreamId,
-    snapshot: &PullRequestSnapshot,
-) -> Result<u32, CoreError> {
-    if snapshot.state != PullRequestState::Open {
-        return Ok(0);
-    }
-    let mut closed = conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM review_comments WHERE id = ?1 AND stream_id = ?2
-         AND status != 'open' AND author_session_id IS NOT NULL)",
-    )?;
-    let mut count: u32 = 0;
-    for thread in snapshot
-        .review_threads
-        .iter()
-        .filter(|thread| !thread.resolved)
-    {
-        let Some(id) = marked_comment(&thread.body) else {
-            continue;
-        };
-        if closed.query_row(rusqlite::params![id, stream_id], |row| {
-            row.get::<_, bool>(0)
-        })? {
-            count = count.saturating_add(1);
+    pull_requests: &std::collections::HashMap<StreamId, Vec<super::PullRequest>>,
+    scope: Option<&[StreamId]>,
+) -> Result<std::collections::HashMap<StreamId, u32>, CoreError> {
+    let mut candidates = Vec::new();
+    let mut candidate_streams = std::collections::HashSet::new();
+    for (&stream_id, pulls) in pull_requests {
+        for pull in pulls
+            .iter()
+            .filter(|pull| pull.snapshot.state == PullRequestState::Open)
+        {
+            for thread in pull
+                .snapshot
+                .review_threads
+                .iter()
+                .filter(|thread| !thread.resolved)
+            {
+                if let Some(id) = marked_comment(&thread.body) {
+                    let _inserted = candidate_streams.insert(stream_id);
+                    candidates.push((stream_id, id));
+                }
+            }
         }
     }
-    Ok(count)
+    if candidates.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let filter_streams: Option<Vec<StreamId>> = if scope.is_some() || candidate_streams.len() <= 32
+    {
+        Some(candidate_streams.into_iter().collect())
+    } else {
+        None
+    };
+    let streams_json = filter_streams
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let filter = if streams_json.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    // Covering scan over the `review_comments_closed_agent` partial index.
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT id, stream_id FROM review_comments
+         WHERE status != 'open' AND author_session_id IS NOT NULL {filter}"
+    ))?;
+    let mut closed = std::collections::HashSet::new();
+    for row in statement.query_map(rusqlite::params_from_iter(&streams_json), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, StreamId>(1)?))
+    })? {
+        let (id, stream_id) = row?;
+        let _inserted = closed.insert((stream_id, id));
+    }
+    let mut counts = std::collections::HashMap::new();
+    for (stream_id, id) in candidates {
+        if closed.contains(&(stream_id, id.to_owned())) {
+            let entry = counts.entry(stream_id).or_insert(0_u32);
+            *entry = entry.saturating_add(1);
+        }
+    }
+    Ok(counts)
 }
 
 impl Core {
@@ -401,10 +436,7 @@ impl Core {
     pub(super) fn post_agent_reviews(&self, report: &mut SyncReport) {
         let due = self.lock().and_then(|conn| {
             let mut due = Vec::new();
-            for pull in store::all(&conn)? {
-                if pull.snapshot.state != PullRequestState::Open {
-                    continue;
-                }
+            for pull in store::open(&conn)? {
                 let Some(review) = latest(&conn, pull.stream_id)? else {
                     continue;
                 };

@@ -421,7 +421,7 @@ impl StreamRun {
         place(&self.definition, cursor).map(|place| place.stage)
     }
 
-    pub(super) const fn is_active(&self) -> bool {
+    pub(crate) const fn is_active(&self) -> bool {
         !matches!(
             self.state,
             StreamRunState::Finished | StreamRunState::Replaced
@@ -757,7 +757,7 @@ pub(crate) fn active(
 }
 
 /// The stream's current run, or its last one.
-pub(super) fn latest(
+pub(crate) fn latest(
     conn: &Connection,
     stream_id: StreamId,
 ) -> Result<Option<StreamRun>, CoreError> {
@@ -939,9 +939,41 @@ pub(crate) fn attach_for_pull_request(
 /// already say what to do there.
 pub(crate) fn activity(
     conn: &Connection,
+    scope: Option<&[StreamId]>,
 ) -> Result<std::collections::HashMap<StreamId, RunActivity>, CoreError> {
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    // Skip deserializing full workflow definitions for runs calmly waiting at `needs_you`.
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT run_json FROM stream_runs
+         WHERE active = 1 {filter}
+           AND (
+             json_extract(run_json, '$.state') IN ('ready', 'running')
+             OR (
+               json_extract(run_json, '$.state') = 'needs_you'
+               AND (
+                 json_extract(run_json, '$.detail') IS NOT NULL
+                 OR (
+                   json_extract(run_json, '$.activeStateAction') IS NULL
+                   AND json_extract(run_json, '$.steps[#-1].status') = 'succeeded'
+                   AND json_extract(run_json, '$.steps[#-1].sessionId') IS NOT NULL
+                   AND json_extract(run_json, '$.steps[#-1].nodeId') = json_extract(run_json, '$.cursor')
+                   AND json_extract(run_json, '$.steps[#-1].visit') = json_extract(run_json, '$.visit')
+                 )
+               )
+             )
+           )
+         ORDER BY started_at, id"
+    ))?;
     let mut activity = std::collections::HashMap::new();
-    for run in all_active(conn)? {
+    for run in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
+        db::json_column::<StreamRun>(row, 0)
+    })? {
+        let run = run?;
         let doing = match (run.state, &run.detail) {
             (StreamRunState::Ready | StreamRunState::Running, _) => RunActivity::Busy(
                 run.active_node()?

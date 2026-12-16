@@ -868,29 +868,70 @@ pub(crate) const fn group_rank(group: Option<InboxGroup>) -> u8 {
     }
 }
 
-/// Current involvement plus durable evidence of prior engagement. Reading a
-/// stream alone is deliberately absent: browsing is not taking ownership.
-pub(crate) fn involvement(
+/// Stored involvement inputs loaded in bulk for summary queries.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct InvolvementFacts {
+    pub manual: Option<Involvement>,
+    pub engaged: bool,
+}
+
+const ENGAGED_SQL: &str = "CASE
+    WHEN origin = 'pull_request_sync' AND involvement_override IS NULL THEN (
+        involvement_engaged
+        OR intent != '' OR note IS NOT NULL
+        OR EXISTS (SELECT 1 FROM environments WHERE stream_id = streams.id)
+        OR EXISTS (SELECT 1 FROM sessions WHERE stream_id = streams.id)
+        OR EXISTS (SELECT 1 FROM stream_links WHERE stream_id = streams.id)
+        OR EXISTS (SELECT 1 FROM events WHERE stream_id = streams.id AND
+           kind IN ('note_written', 'source_linked', 'environment_created', 'session_started', 'stream_edited')
+            AND (kind != 'stream_edited' OR EXISTS
+                (SELECT 1 FROM json_each(payload_json, '$.fields') WHERE value = 'intent')))
+    )
+    ELSE 0
+END";
+
+/// Loads involvement override and prior-engagement facts for every stream, or
+/// only `scope`, in one query.
+pub(crate) fn involvement_facts_by_stream(
     conn: &rusqlite::Connection,
+    scope: Option<&[crate::ids::StreamId]>,
+) -> Result<
+    std::collections::HashMap<crate::ids::StreamId, InvolvementFacts>,
+    crate::error::CoreError,
+> {
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope.is_some() {
+        "WHERE id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT id, involvement_override, {ENGAGED_SQL} FROM streams {filter}"
+    ))?;
+    let mut facts = std::collections::HashMap::new();
+    for row in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
+        Ok((
+            row.get::<_, crate::ids::StreamId>(0)?,
+            InvolvementFacts {
+                manual: row.get(1)?,
+                engaged: row.get(2)?,
+            },
+        ))
+    })? {
+        let (stream_id, fact) = row?;
+        let _previous = facts.insert(stream_id, fact);
+    }
+    Ok(facts)
+}
+
+/// Resolves current involvement from preloaded stored facts and PR observations.
+pub(crate) fn resolve_involvement(
     stream: &Stream,
     pr: Option<&PullRequestSnapshot>,
-) -> Result<(Involvement, Option<Involvement>), crate::error::CoreError> {
-    let (manual, engaged): (Option<Involvement>, bool) = conn.query_row(
-        "SELECT involvement_override, involvement_engaged
-          OR intent != '' OR note IS NOT NULL
-          OR EXISTS (SELECT 1 FROM environments WHERE stream_id = streams.id)
-          OR EXISTS (SELECT 1 FROM sessions WHERE stream_id = streams.id)
-          OR EXISTS (SELECT 1 FROM stream_links WHERE stream_id = streams.id)
-          OR EXISTS (SELECT 1 FROM events WHERE stream_id = streams.id AND
-             kind IN ('note_written', 'source_linked', 'environment_created', 'session_started', 'stream_edited')
-              AND (kind != 'stream_edited' OR EXISTS
-                  (SELECT 1 FROM json_each(payload_json, '$.fields') WHERE value = 'intent')))
-         FROM streams WHERE id = ?1",
-        [stream.id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    facts: InvolvementFacts,
+) -> (Involvement, Option<Involvement>) {
     let automatic = if stream.origin != crate::domain::StreamOrigin::PullRequestSync
-        || engaged
+        || facts.engaged
         || pr.is_some_and(|pr| {
             pr.viewer_is_author
                 || pr.review_requested_from_viewer
@@ -901,5 +942,24 @@ pub(crate) fn involvement(
     } else {
         Involvement::Team
     };
-    Ok((manual.unwrap_or(automatic), manual))
+    (facts.manual.unwrap_or(automatic), facts.manual)
+}
+
+/// Current involvement plus durable evidence of prior engagement. Reading a
+/// stream alone is deliberately absent: browsing is not taking ownership.
+pub(crate) fn involvement(
+    conn: &rusqlite::Connection,
+    stream: &Stream,
+    pr: Option<&PullRequestSnapshot>,
+) -> Result<(Involvement, Option<Involvement>), crate::error::CoreError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT involvement_override, {ENGAGED_SQL} FROM streams WHERE id = ?1"
+    ))?;
+    let facts = statement.query_row([stream.id], |row| {
+        Ok(InvolvementFacts {
+            manual: row.get(0)?,
+            engaged: row.get(1)?,
+        })
+    })?;
+    Ok(resolve_involvement(stream, pr, facts))
 }
