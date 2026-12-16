@@ -83,6 +83,7 @@ strictness policies, and testing conventions:
 
 - State ownership and execution boundaries:
   [docs/STATE-AND-EVENTS.md](docs/STATE-AND-EVENTS.md)
+- [MergeTray MCP](docs/MCP.md) and the [generated tool catalog](docs/MCP-TOOLS.md)
 - Extending readiness rules and action buttons:
   [docs/EXTENDING-READINESS.md](docs/EXTENDING-READINESS.md)
 
