@@ -21,6 +21,7 @@ mod context_comments;
 mod discard;
 mod environments;
 mod external_actions;
+mod github_review_comments;
 mod headless_claude;
 mod headless_pi;
 mod lifecycle;
@@ -123,6 +124,8 @@ struct FakeGitHub {
     /// Refuse reviews with inline comments, as GitHub does for a line outside the diff.
     reject_inline: Mutex<bool>,
     resolve_failure: Mutex<bool>,
+    review_reply_started: std::sync::atomic::AtomicBool,
+    review_reply_response_lost: Mutex<bool>,
     review_refresh_failure: Mutex<bool>,
     /// REST reads by path, for sources: GitHub's JSON, or `gh`'s error.
     api: Mutex<HashMap<String, Result<serde_json::Value, String>>>,
@@ -142,6 +145,9 @@ struct FakeGitHub {
     probe_issues_calls: std::sync::atomic::AtomicUsize,
     pr_probes_enabled: std::sync::atomic::AtomicBool,
     issue_probes_enabled: std::sync::atomic::AtomicBool,
+    /// Once set, the next pull request fetch reports on the first channel
+    /// after reading its answer and waits on the second before returning it.
+    pause_after_fetch: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl FakeGitHub {
@@ -429,17 +435,33 @@ impl GitHub for FakeGitHub {
         self.reviews.lock().unwrap().push((number, review.clone()));
         self.update_pull_request(number, |pr| {
             for (index, comment) in review.comments.iter().enumerate() {
+                let comment_id = format!("PRRC_{number}_{}_{index}", pr.review_threads.len());
                 pr.review_threads.push(mergetray_core::pulls::ReviewThread {
                     id: Some(format!("PRRT_{number}_{}_{index}", pr.review_threads.len())),
                     resolved: false,
                     outdated: false,
                     path: Some(comment.path.clone()),
                     line: Some(comment.line),
+                    side: Some(if comment.old_side {
+                        mergetray_core::review_comments::CommentSide::Old
+                    } else {
+                        mergetray_core::review_comments::CommentSide::New
+                    }),
                     author: Some("tester".to_owned()),
                     body: comment.body.clone(),
                     url: None,
                     created_at: "2026-09-24T00:00:00Z".to_owned(),
                     comments: 1,
+                    comments_complete: true,
+                    thread_comments: vec![mergetray_core::pulls::ReviewThreadComment {
+                        id: comment_id,
+                        author: Some("tester".to_owned()),
+                        author_is_bot: false,
+                        body: comment.body.clone(),
+                        url: None,
+                        created_at: "2026-09-24T00:00:00Z".to_owned(),
+                        updated_at: None,
+                    }],
                     review_id: None,
                     diff_hunk: String::new(),
                 });
@@ -464,6 +486,66 @@ impl GitHub for FakeGitHub {
             }
         }
         Ok(())
+    }
+
+    fn unresolve_review_thread(&self, _repo: &RepoRef, thread_id: &str) -> Result<(), SourceError> {
+        if *self.resolve_failure.lock().unwrap() {
+            return Err(SourceError::NotAuthenticated {
+                detail: "Sign in again.".to_owned(),
+            });
+        }
+        for pr in self.pulls.lock().unwrap().values_mut() {
+            for thread in &mut pr.review_threads {
+                if thread.id.as_deref() == Some(thread_id) && thread.resolved {
+                    thread.resolved = false;
+                    pr.unresolved_threads += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reply_to_review_thread(
+        &self,
+        _repo: &RepoRef,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<String, SourceError> {
+        self.review_reply_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if *self.resolve_failure.lock().unwrap() {
+            return Err(SourceError::NotAuthenticated {
+                detail: "Sign in again.".to_owned(),
+            });
+        }
+        for pr in self.pulls.lock().unwrap().values_mut() {
+            for thread in &mut pr.review_threads {
+                if thread.id.as_deref() == Some(thread_id) {
+                    let reply_id = format!("PRRC_reply_{thread_id}_{}", thread.comments + 1);
+                    thread.comments += 1;
+                    thread
+                        .thread_comments
+                        .push(mergetray_core::pulls::ReviewThreadComment {
+                            id: reply_id.clone(),
+                            author: Some("tester".to_owned()),
+                            author_is_bot: false,
+                            body: body.to_owned(),
+                            url: thread.url.clone(),
+                            created_at: "2026-09-25T00:00:00Z".to_owned(),
+                            updated_at: None,
+                        });
+                    if std::mem::take(&mut *self.review_reply_response_lost.lock().unwrap()) {
+                        return Err(SourceError::Parse {
+                            detail: "Lost the response after posting the reply.".to_owned(),
+                        });
+                    }
+                    return Ok(reply_id);
+                }
+            }
+        }
+        Err(SourceError::Parse {
+            detail: format!("Unknown thread {thread_id}"),
+        })
     }
 
     fn assignable_users(&self, _repo: &RepoRef) -> Result<Vec<String>, SourceError> {
@@ -604,15 +686,16 @@ impl GitHub for FakeGitHub {
                 detail: "Refresh failed after posting.".to_owned(),
             });
         }
-        self.pulls
-            .lock()
-            .unwrap()
-            .get(&number)
-            .cloned()
-            .ok_or_else(|| SourceError::Inaccessible {
-                reference: format!("{repo}#{number}"),
-                detail: "no such pull request".to_owned(),
-            })
+        let fetched = self.pulls.lock().unwrap().get(&number).cloned();
+        let pause = self.pause_after_fetch.lock().unwrap().take();
+        if let Some((fetched, resume)) = pause {
+            fetched.send(()).unwrap();
+            resume.recv().unwrap();
+        }
+        fetched.ok_or_else(|| SourceError::Inaccessible {
+            reference: format!("{repo}#{number}"),
+            detail: "no such pull request".to_owned(),
+        })
     }
 
     fn probe_pull_requests(
@@ -726,6 +809,7 @@ impl FakeGitHub {
                 commented_by: Vec::new(),
                 unresolved_threads: 0,
                 review_threads: Vec::new(),
+                review_threads_complete: true,
                 checks: ChecksSummary {
                     state: ChecksState::None,
                     passed: 0,

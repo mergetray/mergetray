@@ -76,6 +76,7 @@ text_enum!(
         PrChangesRequested => "pr_changes_requested",
         /// Your pull request has open review comments.
         PrReviewCommentsOpen => "pr_review_comments_open",
+        PrReviewSyncPending => "pr_review_sync_pending",
         /// Your pull request is a draft.
         PrDraft => "pr_draft",
         /// The worktree has changes your pull request doesn't: uncommitted,
@@ -176,7 +177,7 @@ impl RuleId {
             Self::IssueCommentAwaitsYou | Self::WorkflowStopped => 7,
             Self::PrConflicts => 8,
             // The pull request page's next move, in priority order.
-            Self::PrDraft => 9,
+            Self::PrDraft | Self::PrReviewSyncPending => 9,
             Self::PrPushNeeded => 10,
             Self::PrReviewCommentsOpen | Self::LocalCommentsOpen => 11,
             Self::PrChangesRequested => 12,
@@ -587,6 +588,9 @@ pub(crate) fn calls_to_action(
     use CallToAction::{OpenSession, StartSession};
     let stream_id = facts.stream_id;
     let actions = match target {
+        ReadinessTarget::PullRequest { .. } if rule == RuleId::PrReviewSyncPending => {
+            vec![sync_review_comments(stream_id)]
+        }
         ReadinessTarget::PullRequests if rule == RuleId::PrReadyToCreate => {
             vec![CallToAction::PreparePullRequest]
         }
@@ -662,6 +666,16 @@ pub(crate) fn calls_to_action(
         return workflows.into_iter().chain(first).chain(existing).collect();
     }
     actions
+}
+
+fn sync_review_comments(stream_id: StreamId) -> CallToAction {
+    run(
+        "Sync to GitHub",
+        Action::SyncReviewCommentsToGithub {
+            stream_id,
+            comment_ids: Vec::new(),
+        },
+    )
 }
 
 /// Answer a waiting issue comment on GitHub, start the work it asks for, or
@@ -875,6 +889,7 @@ fn pull_request_steps(
     };
     let review = review.into_iter().map(step);
     match readiness.rule {
+        RuleId::PrReviewSyncPending => lead([step(sync_review_comments(stream_id))], true),
         RuleId::PrDraft => {
             let mut steps = lead(
                 [step(run(
@@ -1184,6 +1199,8 @@ pub(crate) struct PullRequestWork<'a> {
     /// The latest local review against the worktree as it is now.
     pub local_review: Option<LocalReviewState>,
     pub agent_review: Option<&'a AgentReviewFact>,
+    /// Open threads for agent findings closed here, which the re-review resolves.
+    pub rereview_threads: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1235,14 +1252,39 @@ pub(crate) struct Facts<'a> {
     /// Open threads on the stream's pull request for agent comments closed
     /// here: posting the re-review of the fixes resolves them.
     pub fixed_review_threads: u32,
+    /// The ones for agent findings, which posting the re-review resolves.
+    /// GitHub threads closed here are resolved by syncing instead.
+    pub rereview_threads: u32,
+    pub github_resolution_pending: bool,
     pub agent_review: Option<AgentReviewFact>,
 }
 
 impl Facts<'_> {
     /// Rules for one of the stream's open pull requests, with what it knows.
     fn pull_request_rules(&self, pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
+        self.github_review_sync_rule(pr, out);
         let work = Some(self.pull_request_work());
         pull_request_rules_with(pr, work, self.fixed_review_threads, out);
+    }
+
+    pub(crate) fn github_review_sync_rule(
+        &self,
+        pr: &PullRequestSnapshot,
+        out: &mut Vec<Readiness>,
+    ) {
+        if self.github_resolution_pending {
+            out.push(result(
+                ReadinessCategory::NeedsYou,
+                format!("Sync review comments on #{} to GitHub", pr.number),
+                RuleId::PrReviewSyncPending,
+                ReadinessTarget::PullRequest {
+                    number: pr.number,
+                    url: pr.url.clone(),
+                    can_merge: false,
+                    merge_queue_enabled: pr.merge_queue_enabled,
+                },
+            ));
+        }
     }
 
     fn pull_request_work(&self) -> PullRequestWork<'_> {
@@ -1255,6 +1297,7 @@ impl Facts<'_> {
             unpushed: code.is_some_and(|code| code.unpushed),
             local_review: code.map(|code| code.review),
             agent_review: self.agent_review.as_ref(),
+            rereview_threads: self.rereview_threads,
         }
     }
 }
@@ -1633,12 +1676,16 @@ fn your_pull_request_moves(
             },
             RuleId::PrPushNeeded,
         ));
-    } else if fixed > 0 && !pr.is_draft && open == 0 {
+    } else if work.rereview_threads > 0 && !pr.is_draft && open == 0 {
         // Its threads close when a re-review of the pushed fixes is posted.
         moves.push((
             format!(
                 "Re-review #{n} to resolve {} on GitHub",
-                plural(fixed, "fixed comment", "fixed comments")
+                plural(
+                    work.rereview_threads.min(fixed),
+                    "fixed comment",
+                    "fixed comments"
+                )
             ),
             RuleId::PrAgentReReviewNeeded,
         ));
@@ -2622,6 +2669,7 @@ mod tests {
             commented_by: Vec::new(),
             unresolved_threads: 0,
             review_threads: Vec::new(),
+            review_threads_complete: true,
             checks: ChecksSummary {
                 state: ChecksState::Passing,
                 passed: 3,
@@ -2670,6 +2718,8 @@ mod tests {
             open_work: 0,
             open_local_comments: 0,
             fixed_review_threads: 0,
+            rereview_threads: 0,
+            github_resolution_pending: false,
             agent_review: None,
         }
     }
@@ -3881,6 +3931,29 @@ mod tests {
         assert_eq!(status.delivery, Some(DeliveryPhase::ReadyToMerge));
     }
 
+    #[test]
+    fn locally_closed_github_threads_offer_sync_in_readiness() {
+        let mut f = facts();
+        let pr = PullRequestSnapshot {
+            viewer_is_author: true,
+            unresolved_threads: 1,
+            ..pr(7)
+        };
+        f.pull_requests = vec![&pr];
+        f.fixed_review_threads = 1;
+        f.github_resolution_pending = true;
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::PrReviewSyncPending);
+        assert_eq!(shown(&readiness), labels(["*Sync to GitHub"]));
+        assert!(
+            crate::status::project(&f, None)
+                .pending_actions
+                .iter()
+                .any(|action| action.rule == RuleId::PrReviewSyncPending
+                    && !action.actions.is_empty())
+        );
+    }
+
     /// GitHub's threads stay open until the re-review of the fixes is
     /// posted. Comments already resolved here aren't asked for again; the
     /// step that resolves them on GitHub is.
@@ -3951,6 +4024,7 @@ mod tests {
 
         // Nothing left to push: the re-review resolves them on GitHub.
         f.local_changes = code(false, false, LocalReviewState::Current);
+        f.rereview_threads = 2;
         assert_eq!(
             next(&f),
             (
@@ -3959,5 +4033,12 @@ mod tests {
                 labels(["*Re-review", "Request review", "Merge"])
             )
         );
+
+        // Threads closed here that a re-review can't resolve (a person's
+        // GitHub threads) don't ask for one.
+        f.rereview_threads = 0;
+        let readiness = evaluate_with_tasks(&f, &catalog);
+        assert_ne!(readiness.rule, R::PrAgentReReviewNeeded);
+        assert!(!readiness.next_action.contains("to resolve"));
     }
 }

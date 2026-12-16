@@ -149,20 +149,30 @@ fn fixed_threads(
 }
 
 /// The local comment a thread's marker names, if MergeTray posted it.
-fn marked_comment(body: &str) -> Option<&str> {
+pub(crate) fn marked_comment(body: &str) -> Option<&str> {
     let (_, rest) = body.rsplit_once("<!-- mergetray-review-comment:")?;
     rest.strip_suffix(" -->")
 }
 
-/// Counts each stream's open pull request threads for agent comments already
-/// closed here in a single query.
+/// GitHub's open threads for comments already closed here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FixedHere {
+    /// Agent findings awaiting re-review and threads ready to resolve on GitHub.
+    pub closed: u32,
+    /// The ones for agent findings, which posting a re-review resolves.
+    pub by_rereview: u32,
+}
+
+/// Counts each stream's open pull request threads for comments already closed
+/// here in batched queries instead of per-thread lookups.
 pub(crate) fn fixed_here_by_stream(
     conn: &Connection,
     pull_requests: &std::collections::HashMap<StreamId, Vec<super::PullRequest>>,
     scope: Option<&[StreamId]>,
-) -> Result<std::collections::HashMap<StreamId, u32>, CoreError> {
+) -> Result<std::collections::HashMap<StreamId, FixedHere>, CoreError> {
     let mut candidates = Vec::new();
-    let mut candidate_streams = std::collections::HashSet::new();
+    let mut marker_streams = std::collections::HashSet::new();
+    let mut thread_streams = std::collections::HashSet::new();
     for (&stream_id, pulls) in pull_requests {
         for pull in pulls
             .iter()
@@ -174,26 +184,67 @@ pub(crate) fn fixed_here_by_stream(
                 .iter()
                 .filter(|thread| !thread.resolved)
             {
-                if let Some(id) = marked_comment(&thread.body) {
-                    let _inserted = candidate_streams.insert(stream_id);
-                    candidates.push((stream_id, id));
+                let marker_id = marked_comment(&thread.body);
+                let thread_id = thread.id.as_deref();
+                if marker_id.is_none() && thread_id.is_none() {
+                    continue;
                 }
+                if marker_id.is_some() {
+                    let _inserted = marker_streams.insert(stream_id);
+                }
+                if thread_id.is_some() {
+                    let _inserted = thread_streams.insert(stream_id);
+                }
+                candidates.push((stream_id, marker_id, thread_id));
             }
         }
     }
     if candidates.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let filter_streams: Option<Vec<StreamId>> = if scope.is_some() || candidate_streams.len() <= 32
-    {
-        Some(candidate_streams.into_iter().collect())
+    let closed_by_marker = load_closed_agent_markers(conn, &marker_streams, scope)?;
+    let closed_by_thread = load_closed_github_threads(conn, &thread_streams, scope)?;
+    let mut counts: std::collections::HashMap<StreamId, FixedHere> =
+        std::collections::HashMap::new();
+    for (stream_id, marker_id, thread_id) in candidates {
+        let by_rereview =
+            marker_id.is_some_and(|id| closed_by_marker.contains(&(stream_id, id.to_owned())));
+        let closed = by_rereview
+            || thread_id.is_some_and(|id| closed_by_thread.contains(&(stream_id, id.to_owned())));
+        if closed || by_rereview {
+            let entry = counts.entry(stream_id).or_default();
+            if closed {
+                entry.closed = entry.closed.saturating_add(1);
+            }
+            if by_rereview {
+                entry.by_rereview = entry.by_rereview.saturating_add(1);
+            }
+        }
+    }
+    Ok(counts)
+}
+
+fn stream_filter_json(
+    streams: &std::collections::HashSet<StreamId>,
+    scope: Option<&[StreamId]>,
+) -> Result<Option<String>, CoreError> {
+    if scope.is_some() || streams.len() <= 32 {
+        let ids: Vec<StreamId> = streams.iter().copied().collect();
+        Ok(Some(serde_json::to_string(&ids)?))
     } else {
-        None
-    };
-    let streams_json = filter_streams
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+        Ok(None)
+    }
+}
+
+fn load_closed_agent_markers(
+    conn: &Connection,
+    streams: &std::collections::HashSet<StreamId>,
+    scope: Option<&[StreamId]>,
+) -> Result<std::collections::HashSet<(StreamId, String)>, CoreError> {
+    if streams.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let streams_json = stream_filter_json(streams, scope)?;
     let filter = if streams_json.is_some() {
         "AND stream_id IN (SELECT value FROM json_each(?1))"
     } else {
@@ -211,14 +262,38 @@ pub(crate) fn fixed_here_by_stream(
         let (id, stream_id) = row?;
         let _inserted = closed.insert((stream_id, id));
     }
-    let mut counts = std::collections::HashMap::new();
-    for (stream_id, id) in candidates {
-        if closed.contains(&(stream_id, id.to_owned())) {
-            let entry = counts.entry(stream_id).or_insert(0_u32);
-            *entry = entry.saturating_add(1);
-        }
+    Ok(closed)
+}
+
+fn load_closed_github_threads(
+    conn: &Connection,
+    streams: &std::collections::HashSet<StreamId>,
+    scope: Option<&[StreamId]>,
+) -> Result<std::collections::HashSet<(StreamId, String)>, CoreError> {
+    if streams.is_empty() {
+        return Ok(std::collections::HashSet::new());
     }
-    Ok(counts)
+    let streams_json = stream_filter_json(streams, scope)?;
+    let filter = if streams_json.is_some() {
+        "AND c.stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    // Uses `idx_review_comments_stream_github_thread` (`WHERE github_thread_id IS NOT NULL`).
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT c.github_thread_id, c.stream_id FROM review_comments c
+         WHERE c.github_thread_id IS NOT NULL AND c.status != 'open' {filter}
+           AND ({})",
+        crate::review_comments::HAS_REQUIRED_EXPLANATION
+    ))?;
+    let mut closed = std::collections::HashSet::new();
+    for row in statement.query_map(rusqlite::params_from_iter(&streams_json), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, StreamId>(1)?))
+    })? {
+        let (thread_id, stream_id) = row?;
+        let _inserted = closed.insert((stream_id, thread_id));
+    }
+    Ok(closed)
 }
 
 impl Core {

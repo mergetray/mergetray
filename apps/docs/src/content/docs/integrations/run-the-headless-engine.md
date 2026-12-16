@@ -1,11 +1,11 @@
 ---
 title: Run the headless engine
-description: Start an isolated engine on macOS and send requests over standard input.
+description: Start an isolated engine on macOS or Linux and send requests over standard input.
 sidebar:
   order: 4
 ---
 
-From a MergeTray source checkout on macOS, build the headless executable and start it in a terminal. Use a fresh, short directory path for your first run. The engine keeps its database and working folders there.
+From a MergeTray source checkout on macOS or Linux, build the headless executable and start it in a terminal. Use a fresh, short directory path for your first run. The engine keeps its database and working folders there.
 
 ```sh
 cargo build -p mergetray-core --features headless --bin mergetray-headless --locked

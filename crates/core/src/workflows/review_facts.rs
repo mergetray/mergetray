@@ -187,7 +187,12 @@ impl Core {
             Some(session_id) => !changed_code(&conn, session_id)?,
             None => false,
         };
-        let comments = review_comments::stream_comments(&conn, stream_id)?;
+        let comments: Vec<_> = review_comments::stream_comments(&conn, stream_id)?
+            .into_iter()
+            .filter(|comment| {
+                !matches!(comment.author, CommentAuthor::Github { .. }) || needs_addressing(comment)
+            })
+            .collect();
         Ok(ReviewFacts {
             refused: comments.iter().any(|comment| {
                 comment.severity == Some(CommentSeverity::Blocking)
@@ -196,7 +201,7 @@ impl Core {
             }),
             open: comments
                 .into_iter()
-                .filter(|comment| comment.status == CommentStatus::Open)
+                .filter(needs_addressing)
                 .map(|comment| comment.id)
                 .collect(),
             covered: current && independent,
@@ -204,6 +209,18 @@ impl Core {
             no_changes,
         })
     }
+}
+
+/// An open comment this stream's review loop has to address. A GitHub thread
+/// still open on GitHub is the pull request's comment rules' to follow; one
+/// resolved there but reopened here is only seen here.
+fn needs_addressing(comment: &review_comments::CodeComment) -> bool {
+    comment.status == CommentStatus::Open
+        && (!matches!(comment.author, CommentAuthor::Github { .. })
+            || comment
+                .github
+                .as_ref()
+                .is_some_and(|github| github.resolved))
 }
 
 fn counted(count: usize, one: &str, many: &str) -> String {
@@ -296,4 +313,80 @@ pub(super) fn chosen_port<'a>(body: &'a NodeBody, facts: &ReviewFacts) -> Option
             .min_by_key(|check| check.fact.priority())
             .map_or("otherwise", |check| check.id.as_str()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::ReviewCommentId;
+    use crate::review_comments::{CodeComment, CommentSide, GithubCommentLink};
+    use crate::time::Timestamp;
+
+    fn comment(
+        author: CommentAuthor,
+        status: CommentStatus,
+        resolved_on_github: Option<bool>,
+    ) -> CodeComment {
+        CodeComment {
+            id: ReviewCommentId::generate(),
+            path: "a.rs".to_owned(),
+            side: CommentSide::New,
+            line: 1,
+            line_text: String::new(),
+            anchor: None,
+            author,
+            severity: None,
+            review_id: None,
+            body: "Look here.".to_owned(),
+            edited: false,
+            status,
+            resolved_by: None,
+            fixing_by: None,
+            created_at: Timestamp::from_millis(0),
+            replies: Vec::new(),
+            github: resolved_on_github.map(|resolved| GithubCommentLink {
+                thread_id: "PRRT_1".to_owned(),
+                url: None,
+                resolved,
+                outdated: false,
+                pending_sync: false,
+                pending_status: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn github_threads_reopened_here_still_need_addressing() {
+        let github = || CommentAuthor::Github {
+            login: "mona".to_owned(),
+            is_bot: false,
+        };
+        // Open on GitHub: the pull request's comment rules cover it.
+        assert!(!needs_addressing(&comment(
+            github(),
+            CommentStatus::Open,
+            Some(false)
+        )));
+        // Resolved on GitHub but reopened here: nothing else would see it.
+        assert!(needs_addressing(&comment(
+            github(),
+            CommentStatus::Open,
+            Some(true)
+        )));
+        assert!(!needs_addressing(&comment(
+            github(),
+            CommentStatus::Resolved,
+            Some(true)
+        )));
+        assert!(needs_addressing(&comment(
+            CommentAuthor::Person,
+            CommentStatus::Open,
+            None
+        )));
+        assert!(!needs_addressing(&comment(
+            CommentAuthor::Person,
+            CommentStatus::Resolved,
+            None
+        )));
+    }
 }

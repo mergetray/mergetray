@@ -128,6 +128,8 @@ pub enum AgentTask {
         definition_id: crate::ids::TaskDefinitionId,
         purpose: AgentTaskKind,
         snapshot: Option<Box<crate::tasks::TaskSnapshot>>,
+        #[serde(default)]
+        comment_ids: Vec<crate::ids::ReviewCommentId>,
     },
     MergeBaseBranch {
         number: u32,
@@ -140,6 +142,8 @@ pub enum AgentTask {
     },
     AddressReview {
         number: u32,
+        #[serde(default)]
+        comment_ids: Vec<crate::ids::ReviewCommentId>,
     },
     FixFailingChecks {
         number: u32,
@@ -208,6 +212,27 @@ impl AgentTask {
         }
     }
 
+    /// Unified review comments this task is addressing, if any.
+    pub(crate) fn address_comment_ids(&self) -> &[crate::ids::ReviewCommentId] {
+        match self {
+            Self::AddressComments { comment_ids, .. }
+            | Self::AddressReview { comment_ids, .. }
+            | Self::Definition {
+                purpose: AgentTaskKind::AddressReview | AgentTaskKind::AddressComments,
+                comment_ids,
+                ..
+            } => comment_ids,
+            Self::LocalReview { .. }
+            | Self::AutomationTask { .. }
+            | Self::Definition { .. }
+            | Self::MergeBaseBranch { .. }
+            | Self::RebaseBranch { .. }
+            | Self::ResolveMergeConflicts { .. }
+            | Self::FixFailingChecks { .. }
+            | Self::ReviewPullRequest { .. } => &[],
+        }
+    }
+
     /// The pull request (in the stream) the task is about.
     pub(crate) fn pull_request(&self) -> Result<u32, CoreError> {
         match self {
@@ -221,7 +246,7 @@ impl AgentTask {
             | Self::MergeBaseBranch { number }
             | Self::RebaseBranch { number }
             | Self::ResolveMergeConflicts { number }
-            | Self::AddressReview { number }
+            | Self::AddressReview { number, .. }
             | Self::FixFailingChecks { number }
             | Self::ReviewPullRequest { number } => Ok(*number),
         }
@@ -665,6 +690,7 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         if self.task_session_reuse(launch.stream_id, action)?
             && let Some(session) = self.reusable_task_session(launch)?
+            && same_selection(session.task.as_ref(), launch.task.as_ref())
         {
             return self.send_follow_up(
                 id,
@@ -833,12 +859,16 @@ impl Core {
                 let _written = write!(kept, " {url}");
             }
         }
+        let unified =
+            crate::review_comments::open_by_github_threads(&*self.lock()?, stream_id, thread_ids)?;
+        let comment_ids = crate::review_comments::append_address_instructions(&unified, &mut kept)?;
         self.start_agent_task_with(
             id,
             actor,
             stream_id,
             &AgentTask::AddressReview {
                 number: pull_request.snapshot.number,
+                comment_ids,
             },
             provider,
             &kept,
@@ -918,6 +948,7 @@ impl Core {
                 definition,
                 prompt: prompt.clone(),
             })),
+            comment_ids: task.address_comment_ids().to_vec(),
         };
         let action = task
             .kind()
@@ -974,6 +1005,17 @@ fn compatible_task(previous: Option<&AgentTask>, next: Option<&AgentTask>) -> bo
         _ => previous
             .is_none_or(|task| !review(task) && task.kind() != AgentTaskKind::AutomationTask),
     }
+}
+
+/// A session reused here keeps its original task, and each turn's addressing
+/// round takes its comments from that task. So a launch can only reuse a
+/// session that selected the same comments, or none when it selects none:
+/// otherwise planning or building would inherit an earlier addressing scope.
+/// (The workflow runner installs the new task when it reuses a session, so it
+/// needs no such check.)
+fn same_selection(previous: Option<&AgentTask>, next: Option<&AgentTask>) -> bool {
+    previous.map_or(&[][..], AgentTask::address_comment_ids)
+        == next.map_or(&[][..], AgentTask::address_comment_ids)
 }
 
 fn shared_definition_for(

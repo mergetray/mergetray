@@ -1408,6 +1408,7 @@ impl Core {
                 definition_id: snapshot.definition.id,
                 purpose,
                 snapshot: Some(snapshot),
+                comment_ids: Vec::new(),
             },
             _ => AgentTask::AutomationTask {
                 snapshot,

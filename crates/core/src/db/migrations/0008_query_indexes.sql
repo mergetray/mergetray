@@ -30,3 +30,11 @@ CREATE INDEX terminals_running_shell
 CREATE INDEX review_comments_closed_agent
     ON review_comments (stream_id, id)
     WHERE status != 'open' AND author_session_id IS NOT NULL;
+
+CREATE INDEX review_comments_open_here
+    ON review_comments (stream_id)
+    WHERE status = 'open' AND (author_github_login IS NULL OR github_resolved);
+
+CREATE INDEX review_comments_github_resolution_pending
+    ON review_comments (stream_id, id)
+    WHERE github_resolved = 0 AND status != 'open' AND github_defer_resolution = 0;

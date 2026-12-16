@@ -4,7 +4,7 @@ Thanks for your interest in contributing to MergeTray!
 
 ## Prerequisites
 
-MergeTray currently supports **macOS 14 (Sonoma) or later only**.
+The MergeTray desktop app currently supports **macOS 14 (Sonoma) or later only**. `mergetray-core` (including `mergetray-headless`) builds and passes tests on macOS and Linux.
 
 - Xcode Command Line Tools (`xcode-select --install`)
 - [Rust via rustup](https://rustup.rs/) (version pinned in
@@ -68,12 +68,13 @@ MergeTray currently supports **macOS 14 (Sonoma) or later only**.
    to use all cores (or any integer `1`–`100`), `CHECK_MAX_CONCURRENT=<N>` to
    adjust the slot count, or `CHECK_NO_LOCK=1` to skip the cross-worktree lock.
 
-   CI runs the same gate as separate lanes (`./scripts/check.sh --lane rust`,
-   `desktop`, `website`, or `licenses`). On a pull request,
-   `scripts/ci-changes.mjs` picks the lanes from the changed files, so a
-   docs-only change runs none. Only the Rust lane needs macOS; the others run
-   on Linux. The required `check` job passes when every lane passed or was
-   skipped.
+   CI runs the same gate as separate lanes (`./scripts/check.sh --lane rustfmt`,
+   `rust-core`, `rust-desktop`, `desktop`, `website`, or `licenses`). On a pull
+   request, `scripts/ci-changes.mjs` picks the lanes from the changed files, so
+   a docs-only change runs none and a pure `mergetray-core` change runs on
+   Linux. Only `rust-desktop` needs macOS (gated by `rustfmt` on Linux); the
+   others run on Linux. The required `check` job passes when every lane passed
+   or was skipped.
 
 ## Architecture and conventions
 
@@ -82,6 +83,7 @@ strictness policies, and testing conventions:
 
 - State ownership and execution boundaries:
   [docs/STATE-AND-EVENTS.md](docs/STATE-AND-EVENTS.md)
+- [MergeTray MCP](docs/MCP.md) and the [generated tool catalog](docs/MCP-TOOLS.md)
 - Extending readiness rules and action buttons:
   [docs/EXTENDING-READINESS.md](docs/EXTENDING-READINESS.md)
 

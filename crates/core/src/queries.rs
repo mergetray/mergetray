@@ -577,8 +577,7 @@ impl Core {
             .and_then(|mut pulls| pulls.drain(..).next());
         let fixed_review_threads = fixed_review_threads_by_stream
             .get(&id)
-            .copied()
-            .unwrap_or(0);
+            .map_or(0, |fixed| fixed.closed);
         let latest_run = crate::workflows::attached::latest(&conn, id)?;
         let active_run = latest_run.as_ref().filter(|run| run.is_active());
         let (local_comment_actions, local_review_actions, review_actions, branch_update_actions) =
@@ -1529,7 +1528,7 @@ fn tree_summaries(
 type TreeSummariesWithPulls = (
     Vec<StreamSummary>,
     HashMap<StreamId, Vec<PullRequest>>,
-    HashMap<StreamId, u32>,
+    HashMap<StreamId, crate::pulls::agent_review::FixedHere>,
 );
 
 fn tree_summaries_with_code_and_pulls(
@@ -1861,6 +1860,8 @@ fn base_summaries(
             local_changes: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
+            rereview_threads: 0,
+            github_resolution_pending: false,
             agent_review: None,
         };
         summaries.push(StreamSummary {
@@ -1897,7 +1898,8 @@ struct ReadinessInputs {
     local_changes: HashMap<StreamId, Result<readiness::LocalChangesFact, String>>,
     open_local_comments: HashMap<StreamId, u32>,
     /// Open threads on each stream's pull request for comments closed here.
-    fixed_review_threads: HashMap<StreamId, u32>,
+    fixed_review_threads: HashMap<StreamId, crate::pulls::agent_review::FixedHere>,
+    github_resolutions_pending: HashSet<StreamId>,
     involvement_facts: HashMap<StreamId, crate::status::InvolvementFacts>,
     repositories: HashMap<RepositoryId, Repository>,
     environments: HashMap<StreamId, Environment>,
@@ -2296,8 +2298,9 @@ impl ReadinessInputs {
         };
         let mut statement = conn.prepare_cached(&format!(
             "SELECT stream_id, COUNT(*) FROM review_comments
-             WHERE status = 'open' {comment_filter}
-             GROUP BY stream_id"
+             WHERE {} {comment_filter}
+             GROUP BY stream_id",
+            crate::review_comments::OPEN_HERE
         ))?;
         for row in statement.query_map(rusqlite::params_from_iter(&scope_json), |row| {
             Ok((row.get::<_, StreamId>(0)?, row.get::<_, u32>(1)?))
@@ -2305,6 +2308,21 @@ impl ReadinessInputs {
             let (stream, count) = row?;
             let _previous = open_local_comments.insert(stream, count);
         }
+        let pending_filter = if scope_json.is_some() {
+            "AND c.stream_id IN (SELECT value FROM json_each(?1))"
+        } else {
+            ""
+        };
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT DISTINCT c.stream_id FROM review_comments c
+             WHERE c.github_resolved = 0 AND c.status != 'open' AND c.github_defer_resolution = 0
+               {pending_filter}
+               AND ({})",
+            crate::review_comments::HAS_REQUIRED_EXPLANATION
+        ))?;
+        let github_resolutions_pending = statement
+            .query_map(rusqlite::params_from_iter(&scope_json), |row| row.get(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
         Ok(Self {
             default_agent: crate::settings::default_agent(conn)?,
             local_changes: HashMap::new(),
@@ -2315,6 +2333,7 @@ impl ReadinessInputs {
                 &pull_requests,
                 scope,
             )?,
+            github_resolutions_pending,
             involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
             repositories,
@@ -2380,8 +2399,12 @@ impl ReadinessInputs {
             fixed_review_threads: self
                 .fixed_review_threads
                 .get(&stream.id)
-                .copied()
-                .unwrap_or_default(),
+                .map_or(0, |fixed| fixed.closed),
+            rereview_threads: self
+                .fixed_review_threads
+                .get(&stream.id)
+                .map_or(0, |fixed| fixed.by_rereview),
+            github_resolution_pending: self.github_resolutions_pending.contains(&stream.id),
             open_work: self
                 .progress
                 .get(&stream.id)

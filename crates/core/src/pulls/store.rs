@@ -40,12 +40,19 @@ pub(crate) fn insert(conn: &Connection, pull_request: &PullRequest) -> Result<()
         ],
     )?;
     remember_engagement(conn, pull_request)?;
+    crate::review_comments::sync_github_threads(
+        conn,
+        pull_request.stream_id,
+        &pull_request.snapshot,
+        pull_request.fetched_at,
+    )?;
     Ok(())
 }
 
 /// Drops a pull request, when a new one takes the place of one closed without merging.
-pub(crate) fn delete(conn: &Connection, id: PullRequestId) -> Result<(), CoreError> {
-    let _rows = conn.execute("DELETE FROM pull_requests WHERE id = ?1", params![id])?;
+pub(crate) fn delete(conn: &Connection, pull: &PullRequest) -> Result<(), CoreError> {
+    crate::review_comments::prune_github_threads(conn, pull.stream_id, &[])?;
+    let _rows = conn.execute("DELETE FROM pull_requests WHERE id = ?1", [pull.id])?;
     Ok(())
 }
 
@@ -54,14 +61,45 @@ pub(crate) fn move_to_stream(
     id: PullRequestId,
     stream_id: StreamId,
 ) -> Result<(), CoreError> {
+    let previous = load(conn, id)?;
+    if let Some(pull) = &previous
+        && pull.stream_id != stream_id
+        && crate::review_comments::github_threads_selected(conn, pull.stream_id)?
+    {
+        return Err(CoreError::invalid(
+            "Wait for the review or addressing run on this pull request's comments to finish before moving it.",
+        ));
+    }
     let _rows = conn.execute(
         "UPDATE pull_requests SET stream_id = ?2 WHERE id = ?1",
         params![id, stream_id],
     )?;
+    if let Some(pull) = previous {
+        // The rows move as they are: the stored snapshot is not a fresh
+        // observation, so replaying it could undo a confirmed change.
+        crate::review_comments::move_github_threads(conn, pull.stream_id, stream_id)?;
+    }
     Ok(())
 }
 
+/// Records a freshly observed snapshot and projects its review threads.
 pub(crate) fn save_snapshot(
+    conn: &Connection,
+    pull_request: &PullRequest,
+) -> Result<(), CoreError> {
+    save_stored_snapshot(conn, pull_request)?;
+    crate::review_comments::sync_github_threads(
+        conn,
+        pull_request.stream_id,
+        &pull_request.snapshot,
+        pull_request.fetched_at,
+    )?;
+    Ok(())
+}
+
+/// Rewrites a snapshot derived from the stored one (such as recomputed
+/// filtered counts) without treating its review threads as new observations.
+pub(crate) fn save_stored_snapshot(
     conn: &Connection,
     pull_request: &PullRequest,
 ) -> Result<(), CoreError> {

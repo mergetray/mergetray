@@ -118,9 +118,17 @@ pub(crate) fn review_context(
         "\n\nRe-review after review {} ({}, tree {tree}). {diff_guidance} Verify every earlier comment below with update_review_comment and a brief reply (resolved, open, or wont_fix) instead of duplicating it. Post new findings with add_review_comment (suggestions and nits apply only to lines changed since the earlier review). Call report_review_coverage with complete: true only after verifying all earlier comments and finishing; if blocked, explain what remains without setting complete: true.\n\nEarlier comments:\n",
         previous.id, previous.status,
     );
-    prompt.push_str(&serde_json::to_string_pretty(
-        &crate::review_comments::stream_comments(conn, stream)?,
-    )?);
+    let earlier_comments: Vec<_> = crate::review_comments::stream_comments(conn, stream)?
+        .into_iter()
+        .filter(|c| {
+            c.review_id.is_some()
+                || !matches!(
+                    c.author,
+                    crate::review_comments::CommentAuthor::Github { .. }
+                )
+        })
+        .collect();
+    prompt.push_str(&serde_json::to_string_pretty(&earlier_comments)?);
     Ok(Some(previous.id))
 }
 
@@ -146,21 +154,35 @@ pub(crate) fn begin(
         }) => *previous_review_id,
         _ => None,
     };
-    let (kind, comments) = match &session.task {
-        Some(crate::prompts::AgentTask::AddressComments { comment_ids, .. }) => {
-            (ReviewKind::Address, comment_ids.clone())
-        }
-        _ => (
+    let address_ids = session
+        .task
+        .as_ref()
+        .map_or(&[][..], crate::prompts::AgentTask::address_comment_ids);
+    let (kind, comments) = if !address_ids.is_empty()
+        || matches!(
+            session.task,
+            Some(crate::prompts::AgentTask::AddressComments { .. })
+        ) {
+        (ReviewKind::Address, address_ids.to_vec())
+    } else {
+        (
             ReviewKind::Review,
             if previous.is_some() {
                 crate::review_comments::stream_comments(conn, session.stream_id)?
                     .into_iter()
+                    .filter(|c| {
+                        c.review_id.is_some()
+                            || !matches!(
+                                c.author,
+                                crate::review_comments::CommentAuthor::Github { .. }
+                            )
+                    })
                     .map(|c| c.id)
                     .collect()
             } else {
                 Vec::new()
             },
-        ),
+        )
     };
     let _inserted = conn.execute(
         "INSERT INTO code_reviews(id, stream_id, session_id, snapshot, head, status, detail, created_at, kind, comment_ids, previous_review_id)

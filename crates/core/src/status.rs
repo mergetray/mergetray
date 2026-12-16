@@ -614,6 +614,7 @@ pub(crate) fn project(
         .iter()
         .filter(|pr| pr.state == PullRequestState::Open)
     {
+        facts.github_review_sync_rule(pr, &mut candidates);
         pr_candidates(pr, facts.fixed_review_threads, &mut candidates);
     }
     let pending_actions = candidates

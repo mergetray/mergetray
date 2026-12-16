@@ -2832,6 +2832,15 @@ impl Core {
                 Some(&selected),
                 &mut prompt,
             )?;
+        } else if purpose == Some(AgentTaskKind::AddressReview) {
+            let conn = self.lock()?;
+            let comments = if run.comment_ids.is_empty() {
+                crate::review_comments::open_by_github_threads(&conn, run.stream_id, &[])?
+            } else {
+                crate::review_comments::selected(&conn, run.stream_id, &run.comment_ids)?
+            };
+            comment_ids =
+                crate::review_comments::append_address_instructions(&comments, &mut prompt)?;
         }
         let snapshot = Box::new(TaskSnapshot {
             definition: TaskDefinition {
@@ -2861,6 +2870,7 @@ impl Core {
                 definition_id: snapshot.definition.id,
                 purpose,
                 snapshot: Some(snapshot),
+                comment_ids,
             },
             (Some(_) | None, None) | (None, Some(_)) => AgentTask::AutomationTask {
                 snapshot,
