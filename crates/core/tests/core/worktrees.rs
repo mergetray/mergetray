@@ -530,3 +530,93 @@ fn force_retire_respects_hard_blockers_and_policy() {
         "terminal should not be closed when a hard blocker prevents retirement"
     );
 }
+
+#[test]
+fn retiring_a_worktree_with_read_only_directories_empties_trash() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Read-only deps", Some(fixture.repository), None);
+    let environment = h.worktree_for(stream);
+    let wt = Path::new(&environment.path);
+    std::fs::write(wt.join(".gitignore"), "node_modules/\n").unwrap();
+    git(wt, &["add", ".gitignore"]);
+    let _sha = commit(wt, "ignore node_modules");
+
+    let pkg = wt.join("node_modules/pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("index.js"), "export {}").unwrap();
+    std::fs::set_permissions(&pkg, Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(wt.join("node_modules"), Permissions::from_mode(0o555)).unwrap();
+
+    h.mark_done(stream);
+    assert_eq!(state_of(&h, stream), EnvironmentState::Retired);
+    assert!(!wt.exists());
+
+    let trash = h.worktrees.path().join(".trash");
+    wait_until("the trash to empty", || {
+        std::fs::read_dir(&trash).map_or(true, |mut entries| entries.next().is_none())
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retiring_and_startup_empty_trash_with_deny_delete_acl_on_node_modules() {
+    use mergetray_core::tools::process::Invocation;
+
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .unwrap()
+        .unwrap()
+        .name;
+    let acl = format!("{user} deny delete");
+
+    // 1. Retiring a worktree whose node_modules has `deny delete` empties `.trash`.
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Protected node_modules", Some(fixture.repository), None);
+    let environment = h.worktree_for(stream);
+    let wt = Path::new(&environment.path);
+    std::fs::write(wt.join(".gitignore"), "node_modules/\n").unwrap();
+    git(wt, &["add", ".gitignore"]);
+    let _sha = commit(wt, "ignore node_modules");
+
+    let node_modules = wt.join("node_modules");
+    let pkg = node_modules.join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("index.js"), "export {}").unwrap();
+    let _output = Invocation::new(Path::new("/bin/chmod"), "/usr/bin:/bin")
+        .args(["+a", &acl, node_modules.to_str().unwrap()])
+        .run()
+        .unwrap();
+
+    h.mark_done(stream);
+    assert_eq!(state_of(&h, stream), EnvironmentState::Retired);
+    assert!(!wt.exists());
+
+    let trash = h.worktrees.path().join(".trash");
+    wait_until("the retired worktree trash to empty", || {
+        std::fs::read_dir(&trash).map_or(true, |mut entries| entries.next().is_none())
+    });
+
+    // 2. Startup empties leftover `.trash` entries whose node_modules have `deny delete`.
+    let startup_worktrees = tempfile::tempdir().unwrap();
+    let leftover = startup_worktrees.path().join(".trash/old-stream-abc");
+    let leftover_nm = leftover.join("node_modules");
+    std::fs::create_dir_all(leftover_nm.join("dep")).unwrap();
+    std::fs::write(leftover_nm.join("dep/index.js"), "export {}").unwrap();
+    let _output = Invocation::new(Path::new("/bin/chmod"), "/usr/bin:/bin")
+        .args(["+a", &acl, leftover_nm.to_str().unwrap()])
+        .run()
+        .unwrap();
+
+    let github = Arc::new(FakeGitHub::default());
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let _core = Core::open_in_memory(deps(github, clock, startup_worktrees.path())).unwrap();
+
+    let startup_trash = startup_worktrees.path().join(".trash");
+    wait_until("startup trash cleanup to empty leftover worktree", || {
+        std::fs::read_dir(&startup_trash).map_or(true, |mut entries| entries.next().is_none())
+    });
+}
