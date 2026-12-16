@@ -84,5 +84,6 @@ Use plain words and short sentences. Name things for what they are ("Intent", "S
 - Commit `apps/desktop/src/bindings` exactly as `pnpm bindings` emits it. These files are intentionally excluded from Prettier; never format them, including with editor actions or explicit Prettier commands.
 - Commit generated bindings along with the Rust change that produced them.
 - Before opening a pull request, check the public docs in `apps/docs` and update any guides affected by user-facing changes.
+- When MCP behavior changes, keep the [public guide](apps/docs/src/content/docs/agents/what-agents-can-do-in-mergetray.md) and [contributor guide](docs/MCP.md) in sync.
 - Write PR titles as plain descriptions of the change; merged PR titles feed the draft release notes.
 - Use the user's installed tools (`git`, `gh`, `codex`, `claude`, `pi`, `agy`); don't bundle them.
