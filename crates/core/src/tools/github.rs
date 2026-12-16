@@ -269,6 +269,27 @@ pub trait GitHub: Send + Sync + Debug {
             detail: "This GitHub adapter cannot resolve review threads.".to_owned(),
         })
     }
+    /// Mark a review thread unresolved, by its node id.
+    fn unresolve_review_thread(
+        &self,
+        _repo: &RepoRef,
+        _thread_id: &str,
+    ) -> Result<(), SourceError> {
+        Err(SourceError::Parse {
+            detail: "This GitHub adapter cannot reopen review threads.".to_owned(),
+        })
+    }
+    /// Post a reply to a review thread, returning GitHub's node id for the reply comment.
+    fn reply_to_review_thread(
+        &self,
+        _repo: &RepoRef,
+        _thread_id: &str,
+        _body: &str,
+    ) -> Result<String, SourceError> {
+        Err(SourceError::Parse {
+            detail: "This GitHub adapter cannot reply to review threads.".to_owned(),
+        })
+    }
     fn issue_children(&self, _issue: &IssueRef) -> Result<Vec<IssueRef>, SourceError> {
         Err(SourceError::Parse {
             detail: "This GitHub adapter cannot read sub-issues.".to_owned(),
@@ -1431,6 +1452,58 @@ impl GitHub for GhCli {
         Ok(())
     }
 
+    fn unresolve_review_thread(&self, repo: &RepoRef, thread_id: &str) -> Result<(), SourceError> {
+        let invocation = self.invocation()?.args([
+            "api",
+            "graphql",
+            "-f",
+            "query=mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }",
+            "-f",
+            &format!("id={thread_id}"),
+        ]);
+        let response: serde_json::Value = Self::json(&invocation, &repo.to_string())?;
+        if response
+            .pointer("/data/unresolveReviewThread/thread/isResolved")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        {
+            return Err(SourceError::Parse {
+                detail: format!(
+                    "GitHub did not confirm that review thread {thread_id} was reopened"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn reply_to_review_thread(
+        &self,
+        repo: &RepoRef,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<String, SourceError> {
+        let input = serde_json::json!({
+            "query": "mutation($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { comment { id } } }",
+            "variables": {
+                "threadId": thread_id,
+                "body": body,
+            },
+        });
+        let invocation = self
+            .invocation()?
+            .args(["api", "graphql", "--input", "-"])
+            .stdin(input.to_string());
+        let response: serde_json::Value = Self::json(&invocation, &repo.to_string())?;
+        response
+            .pointer("/data/addPullRequestReviewThreadReply/comment/id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| SourceError::Parse {
+                detail: format!("GitHub did not confirm a reply id for review thread {thread_id}"),
+            })
+    }
+
     fn assignable_users(&self, repo: &RepoRef) -> Result<Vec<String>, SourceError> {
         let reference = repo.to_string();
         let invocation = self
@@ -1668,6 +1741,7 @@ impl GitHub for GhCli {
             next_cursor = crate::pulls::parse::review_threads_next_cursor(pull_request)
                 .map_err(|detail| SourceError::Parse { detail })?;
         }
+        snapshot.review_threads_complete = next_cursor.is_none();
         Ok(snapshot)
     }
 
@@ -2813,6 +2887,58 @@ printf 'https://github.com/acme/widgets/pull/42\n'
         );
         assert!(args.iter().any(|arg| arg == "--draft"), "{args:?}");
         assert_eq!(std::fs::read_to_string(&stdin_path)?, body);
+        Ok(())
+    }
+
+    #[test]
+    fn reply_and_unresolve_review_thread_pass_safe_graphql_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let program = dir.path().join("gh");
+        let args_path = dir.path().join("gh.args");
+        let stdin_path = dir.path().join("gh.stdin");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+: > "$0.args"
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "$0.args"
+done
+case "$*" in
+  *--input*)
+    cat > "$0.stdin"
+    printf '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"PRRC_new"}}}}\n'
+    ;;
+  *)
+    printf '{"data":{"unresolveReviewThread":{"thread":{"isResolved":false}}}}\n'
+    ;;
+esac
+"#,
+        )?;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+        let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
+        let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
+        let reply_id = gh.reply_to_review_thread(&repo, "PRRT_1", "@/etc/passwd\nLine 2")?;
+        assert_eq!(reply_id, "PRRC_new");
+        let payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stdin_path)?)?;
+        assert_eq!(payload["variables"]["threadId"], "PRRT_1");
+        assert_eq!(payload["variables"]["body"], "@/etc/passwd\nLine 2");
+
+        gh.unresolve_review_thread(&repo, "@/etc/passwd")?;
+        let args: Vec<String> = std::fs::read_to_string(&args_path)?
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-f", "id=@/etc/passwd"]),
+            "expected -f id=@/etc/passwd, got {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "-F"),
+            "unresolve_review_thread must not use -F: {args:?}"
+        );
         Ok(())
     }
 }

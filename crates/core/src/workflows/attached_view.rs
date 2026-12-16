@@ -582,7 +582,7 @@ fn push_state_action_items(
         return Ok(());
     };
     let open_comments: u32 = conn.query_row(
-        "SELECT COUNT(*) FROM review_comments WHERE stream_id = ?1 AND status = 'open'",
+        "SELECT COUNT(*) FROM review_comments WHERE stream_id = ?1 AND status = 'open' AND author_github_login IS NULL",
         [summary.stream.id],
         |row| row.get(0),
     )?;

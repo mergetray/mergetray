@@ -889,6 +889,10 @@ export function StreamView({
                   onOpenWorkflowRun={(workflowId, runId) => {
                     setPendingRun({ workflowId, runId });
                   }}
+                  onShowComment={(id) => {
+                    setFocusComment({ id });
+                    showCode();
+                  }}
                 />
               </div>
             ),

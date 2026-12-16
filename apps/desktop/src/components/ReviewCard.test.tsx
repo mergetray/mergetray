@@ -38,6 +38,7 @@ const finding: CodeComment = {
   edited: false,
   createdAt: 1,
   replies: [],
+  github: null,
 };
 const nit: CodeComment = { ...finding, id: "nit", severity: "nit", body: "Rename the metric" };
 
@@ -77,4 +78,40 @@ it("groups the stream's comments by review round, newest round first", () => {
       (round) => round.title,
     ),
   ).toEqual(["Other comments"]);
+});
+
+it("groups GitHub pull request comments into their own Pull request round", () => {
+  const ghComment: CodeComment = {
+    ...finding,
+    id: "gh-1",
+    reviewId: null,
+    severity: null,
+    author: { type: "github", login: "mona", isBot: false },
+    createdAt: 25,
+    github: {
+      threadId: "PRRT_1",
+      pendingStatus: null,
+      url: "https://github.com/acme/widgets/pull/1#r1",
+      resolved: false,
+      outdated: false,
+      pendingSync: false,
+    },
+  };
+  const mine: CodeComment = {
+    ...finding,
+    id: "mine",
+    reviewId: null,
+    severity: null,
+    author: { type: "person" },
+    createdAt: 15,
+  };
+  const rounds = commentRounds({
+    reviews: [],
+    files: [{ comments: [ghComment, mine] }],
+    unlistedComments: [],
+  });
+  expect(rounds.map((round) => [round.key, round.title])).toEqual([
+    ["github", "Pull request"],
+    ["other", "Your comments"],
+  ]);
 });

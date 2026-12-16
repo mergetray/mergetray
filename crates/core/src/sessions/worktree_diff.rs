@@ -20,13 +20,13 @@ impl super::runtime::SessionRuntime {
         let baseline =
             capture(&self.tools, Path::new(&environment.path)).map_err(|error| error.to_string());
         if purpose == super::TurnPurpose::Task
-            && matches!(
-                session.task,
-                Some(
+            && session.task.as_ref().is_some_and(|task| {
+                matches!(
+                    task,
                     crate::prompts::AgentTask::LocalReview { .. }
                         | crate::prompts::AgentTask::AddressComments { .. }
-                )
-            )
+                ) || !task.address_comment_ids().is_empty()
+            })
         {
             let id = crate::ids::CodeReviewId::generate();
             let snapshot = baseline

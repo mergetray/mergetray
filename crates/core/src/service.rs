@@ -143,6 +143,8 @@ pub struct Core {
     pub(crate) viewer: Mutex<Option<crate::pulls::Viewer>>,
     /// Pull request polling bookkeeping for this run.
     pub(crate) sync_schedule: Mutex<crate::pulls::SyncSchedule>,
+    /// Serializes outbound review comment syncs, including inline and batch requests.
+    pub(crate) review_comment_sync: Mutex<()>,
     /// Cached per-stream local git probe results for fast `stream_detail` refreshes.
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
     stopping: AtomicBool,
@@ -304,6 +306,7 @@ impl Core {
             starting: Mutex::new(HashSet::new()),
             viewer: Mutex::new(None),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
+            review_comment_sync: Mutex::new(()),
             local_git: Mutex::new(HashMap::new()),
             runner_signal,
             sync_signal,
@@ -674,6 +677,10 @@ impl Core {
                 }
             }
             Action::ClearReviewComments { stream_id } => self.clear_review_comments(id, stream_id),
+            Action::SyncReviewCommentsToGithub {
+                stream_id,
+                comment_ids,
+            } => self.sync_review_comments_to_github(id, stream_id, &comment_ids),
             Action::AddReviewComment {
                 stream_id,
                 path,

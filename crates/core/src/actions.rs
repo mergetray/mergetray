@@ -378,6 +378,13 @@ pub enum Action {
     ClearReviewComments {
         stream_id: StreamId,
     },
+    /// Publish pending local replies and resolve/reopen changes on GitHub-linked
+    /// review comments back to the stream's open pull request. Empty `comment_ids`
+    /// syncs all comments with pending changes.
+    SyncReviewCommentsToGithub {
+        stream_id: StreamId,
+        comment_ids: Vec<crate::ids::ReviewCommentId>,
+    },
     /// Delete your own comment and its replies, or just your reply.
     DeleteReviewComment {
         comment_id: crate::ids::ReviewCommentId,
@@ -1189,6 +1196,7 @@ impl Action {
             | Self::ReplyToReviewComment { .. }
             | Self::EditReviewComment { .. }
             | Self::ClearReviewComments { .. }
+            | Self::SyncReviewCommentsToGithub { .. }
             | Self::DeleteReviewComment { .. }
             | Self::SetReviewCommentStatus { .. }
             | Self::StageFiles { .. }

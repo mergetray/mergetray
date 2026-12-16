@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { apiErrorOf } from "../api";
+import { apiErrorOf, backend } from "../api";
 import { useDispatch } from "../api/queries";
 import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
@@ -76,6 +76,7 @@ function useCommentAction() {
     run,
     busy: dispatch.isPending,
     replying: dispatch.isPending && dispatch.variables.type === "reply_to_review_comment",
+    syncing: dispatch.isPending && dispatch.variables.type === "sync_review_comments_to_github",
     error: dispatch.isError ? dispatch.error : null,
   };
 }
@@ -84,6 +85,7 @@ function useAuthorName() {
   const agents = useContext(CommentAgents);
   return (author: CommentAuthor) => {
     if (author.type === "person") return "You";
+    if (author.type === "github") return `@${author.login}`;
     const provider = agents.get(author.sessionId);
     return provider === undefined ? "Agent" : SESSION_PROVIDERS[provider].name;
   };
@@ -256,6 +258,16 @@ export function CommentComposer({
 
 function Avatar({ author }: { author: CommentAuthor }) {
   const agents = useContext(CommentAgents);
+  if (author.type === "github") {
+    return (
+      <span className="ct-av github" aria-hidden="true">
+        {author.login
+          .replace(/\[bot\]$/, "")
+          .slice(0, 2)
+          .toUpperCase()}
+      </span>
+    );
+  }
   const provider = author.type === "agent" ? agents.get(author.sessionId) : undefined;
   return (
     <span className={author.type === "person" ? "ct-av" : "ct-av agent"} aria-hidden="true">
@@ -275,6 +287,12 @@ interface MessageProps {
   edited: boolean;
   /** A reply, not the comment that opens the thread. */
   reply?: boolean;
+  /** Link to the GitHub review thread/comment, when present. */
+  githubUrl?: string | null;
+  /** Local reply on a GitHub-linked thread that hasn't been published yet. */
+  pendingSync?: boolean;
+  /** Already synced to GitHub, so local edit/delete is disabled. */
+  syncedToGithub?: boolean;
   draft: string | undefined;
   onDraft: (body: string) => void;
   deleting: boolean;
@@ -293,6 +311,9 @@ function Message({
   body,
   edited,
   reply = false,
+  githubUrl = null,
+  pendingSync = false,
+  syncedToGithub = false,
   draft,
   onDraft,
   deleting,
@@ -306,15 +327,26 @@ function Message({
   const editing = draft !== undefined;
   const authorName = useAuthorName();
   const openSession = useContext(OpenCommentSession);
-  const mine = author.type === "person";
+  const mine = author.type === "person" && !syncedToGithub;
   return (
     <div className={`ct-msg${mine ? " mine" : ""}${reply ? " ct-reply" : ""}`}>
       <Avatar author={author} />
       <div className="ct-main">
         <div className="ct-meta">
           <b>{authorName(author)}</b>
+          {author.type === "github" && author.isBot && <span className="ct-bot">Bot</span>}
           {severity && (
             <span className={`ct-sev ct-sev-${severity}`}>{COMMENT_SEVERITY[severity]}</span>
+          )}
+          {pendingSync && <span className="ct-gh-pending">Pending sync</span>}
+          {githubUrl !== null && (
+            <button
+              type="button"
+              className="ct-tool"
+              onClick={() => void backend.openUrl(githubUrl)}
+            >
+              View on GitHub
+            </button>
           )}
           {author.type === "agent" && openSession && (
             <button
@@ -426,19 +458,36 @@ function Reply({
         author={reply.author}
         body={reply.body}
         edited={reply.edited}
+        githubUrl={reply.githubUrl}
+        pendingSync={reply.pendingSync}
+        syncedToGithub={reply.githubCommentId !== null}
         {...message(reply.id, close, restore)}
       />
     </div>
   );
 }
 
+function githubSyncLabel(comment: CodeComment): string | null {
+  const github = comment.github;
+  if (!github?.pendingSync) return null;
+  const unsyncedReplies = comment.replies.filter((r) => r.pendingSync).length;
+  if (github.pendingStatus !== null) {
+    if (github.pendingStatus === "reopen") {
+      return unsyncedReplies > 0 ? "Post & reopen on GitHub" : "Reopen on GitHub";
+    }
+    return unsyncedReplies > 0 ? "Post & resolve on GitHub" : "Resolve on GitHub";
+  }
+  return unsyncedReplies === 1 ? "Post reply to GitHub" : "Post replies to GitHub";
+}
+
 /**
  * A comment and its replies, under the line it's on. Open threads take a
- * reply or a resolution; resolved and won't-fix ones fold to a line. It opens
- * in when it arrives and closes up when deleted.
+ * reply or a resolution; resolved and won't-fix ones fold to a line unless
+ * they still have changes pending sync to GitHub.
  */
 export function CommentThread({ comment }: { comment: CodeComment }) {
-  const { run, busy, replying, error } = useCommentAction();
+  const streamId = useContext(Stream);
+  const { run, busy, replying, syncing, error } = useCommentAction();
   const {
     ref: revealRef,
     close: closeThread,
@@ -460,25 +509,57 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
   const agents = useContext(CommentAgents);
   const fixingBy = comment.fixingBy;
   const fixingProvider = fixingBy === null ? undefined : agents.get(fixingBy);
+  const github = comment.github;
+  const pendingSync = github?.pendingSync ?? false;
+  const syncLabel = githubSyncLabel(comment);
+  const needsWontFixNote = github?.pendingStatus === "needs_wont_fix_note";
   const done = comment.status !== "open";
   const settle = () => {
     changeDraft({ ...draft, edit: null });
     setDeleting(undefined);
   };
-  const status = (next: CodeComment["status"]) => {
-    run(
-      { type: "set_review_comment_status", commentId: comment.id, status: next },
-      {
-        done: () => {
-          setUnfolded(false);
+  const applyStatus = (next: CodeComment["status"]) => {
+    const setNextStatus = () => {
+      run(
+        { type: "set_review_comment_status", commentId: comment.id, status: next },
+        {
+          done: () => {
+            setUnfolded(false);
+          },
         },
-      },
-    );
+      );
+    };
+    if (next !== "open" && reply.trim() !== "") {
+      run(
+        { type: "reply_to_review_comment", commentId: comment.id, body: reply },
+        {
+          done: () => {
+            changeDraft({ ...draft, reply: "" });
+            setNextStatus();
+          },
+        },
+      );
+      return;
+    }
+    setNextStatus();
   };
-  const outcome =
-    comment.status === "resolved"
-      ? `✓ Resolved${comment.resolvedBy === null ? "" : comment.resolvedBy.type === "person" ? " by you" : " by the agent"}`
-      : "Won’t fix";
+  const syncToGithub = () => {
+    if (streamId === null) return;
+    run({
+      type: "sync_review_comments_to_github",
+      streamId,
+      commentIds: [comment.id],
+    });
+  };
+  const resolvedByLabel =
+    comment.resolvedBy === null
+      ? ""
+      : comment.resolvedBy.type === "person"
+        ? " by you"
+        : comment.resolvedBy.type === "github"
+          ? ` by @${comment.resolvedBy.login}`
+          : " by the agent";
+  const outcome = comment.status === "resolved" ? `✓ Resolved${resolvedByLabel}` : "Won’t fix";
   const message = (
     replyId: ReviewReplyId | null,
     close: (then: () => void) => void,
@@ -511,7 +592,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
   });
   return (
     <div ref={revealRef} className="ct-reveal" tabIndex={-1} data-comment-id={comment.id}>
-      {done && !unfolded && draft.edit === null ? (
+      {done && !unfolded && draft.edit === null && !pendingSync ? (
         <div className="cthread resolved">
           <button
             type="button"
@@ -563,6 +644,8 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
             severity={comment.severity}
             body={comment.body}
             edited={comment.edited}
+            githubUrl={github?.url ?? null}
+            syncedToGithub={github !== null && comment.author.type === "github"}
             {...message(null, closeThread, restoreThread)}
           />
           {comment.replies.map((r) => (
@@ -570,31 +653,87 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
           ))}
           {error && <ErrorNotice error={apiErrorOf(error)} />}
           {done ? (
-            <div className="ct-foot">
-              <span className={comment.status === "resolved" ? "ct-status ct-ok" : "ct-status"}>
-                {outcome}
-              </span>
-              <span style={{ flex: 1 }} />
-              <Button
-                size="compact"
-                variant="ghost"
-                disabled={busy}
-                onClick={() => {
-                  status("open");
-                }}
-              >
-                Reopen
-              </Button>
-              <Button
-                size="compact"
-                variant="ghost"
-                onClick={() => {
-                  setUnfolded(false);
-                }}
-              >
-                Collapse
-              </Button>
-            </div>
+            <>
+              {needsWontFixNote && (
+                <form
+                  className="ct-foot"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (busy || reply.trim() === "") return;
+                    run(
+                      { type: "reply_to_review_comment", commentId: comment.id, body: reply },
+                      {
+                        done: () => {
+                          changeDraft({ ...draft, reply: "" });
+                        },
+                      },
+                    );
+                  }}
+                >
+                  <TextInput
+                    size="standard"
+                    fill={false}
+                    className="flex-1"
+                    placeholder="Explain why you won’t fix this before syncing to GitHub…"
+                    label="Won’t fix explanation"
+                    value={reply}
+                    onChange={(value) => {
+                      changeDraft({ ...draft, reply: value });
+                    }}
+                  />
+                  <Button
+                    loading={replying}
+                    size="standard"
+                    type="submit"
+                    disabled={busy || reply.trim() === ""}
+                  >
+                    {replying ? "Saving…" : "Save note"}
+                  </Button>
+                </form>
+              )}
+              <div className="ct-foot">
+                <span className={comment.status === "resolved" ? "ct-status ct-ok" : "ct-status"}>
+                  {outcome}
+                </span>
+                {pendingSync && <span className="ct-gh-pending">Pending GitHub sync</span>}
+                <span style={{ flex: 1 }} />
+                {syncLabel !== null && streamId !== null && (
+                  <Button
+                    size="compact"
+                    variant="solid"
+                    loading={syncing}
+                    disabled={busy || needsWontFixNote}
+                    {...(needsWontFixNote
+                      ? { title: "Add an explanatory comment before syncing to GitHub" }
+                      : {})}
+                    onClick={syncToGithub}
+                  >
+                    {syncing ? "Syncing…" : syncLabel}
+                  </Button>
+                )}
+                <Button
+                  size="compact"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    applyStatus("open");
+                  }}
+                >
+                  Reopen
+                </Button>
+                {!pendingSync && (
+                  <Button
+                    size="compact"
+                    variant="ghost"
+                    onClick={() => {
+                      setUnfolded(false);
+                    }}
+                  >
+                    Collapse
+                  </Button>
+                )}
+              </div>
+            </>
           ) : (
             <form
               className="ct-foot"
@@ -630,12 +769,23 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
               >
                 {replying ? "Saving…" : "Reply"}
               </Button>
+              {syncLabel !== null && streamId !== null && (
+                <Button
+                  loading={syncing}
+                  size="standard"
+                  variant="solid"
+                  disabled={busy}
+                  onClick={syncToGithub}
+                >
+                  {syncing ? "Syncing…" : syncLabel}
+                </Button>
+              )}
               <Button
                 size="standard"
                 variant="ghost"
                 disabled={busy}
                 onClick={() => {
-                  status("resolved");
+                  applyStatus("resolved");
                 }}
               >
                 Resolve
@@ -645,7 +795,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                 variant="ghost"
                 disabled={busy}
                 onClick={() => {
-                  status("wont_fix");
+                  applyStatus("wont_fix");
                 }}
               >
                 Won’t fix

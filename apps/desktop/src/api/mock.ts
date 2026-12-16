@@ -998,6 +998,7 @@ function previewLocalReview(streamId: StreamId, provider: SessionProvider): Acti
         fixingBy: null,
         createdAt: Date.now(),
         replies: [],
+        github: null,
       });
     };
     const blocking = round.filter((finding) => finding.severity === "blocking").length;
@@ -1107,10 +1108,20 @@ function previewAddress(
               body: fix,
               edited: false,
               createdAt: Date.now(),
+              githubCommentId: null,
+              githubUrl: null,
+              pendingSync: comment.github !== null,
             });
             comment.fixingBy = null;
             comment.status = "resolved";
             comment.resolvedBy = { type: "agent", sessionId: m.session.id };
+            if (comment.github !== null) {
+              comment.github = {
+                ...comment.github,
+                pendingSync: true,
+                pendingStatus: comment.github.resolved ? null : "resolve",
+              };
+            }
           },
         ]),
         () => {
@@ -2154,11 +2165,13 @@ function seedTheirPullRequest(
             outdated: false,
             path: "src/checkout/giftCards.ts",
             line: Number(line),
+            side: "new" as const,
             author: "coderabbitai",
             body: String(body),
             url: null,
             createdAt: new Date(now - 3_300_000).toISOString(),
             comments: 1,
+            threadComments: [],
             reviewId: null,
             diffHunk:
               "@@ -40,3 +40,4 @@\n const total = cart.total;\n-charge(total);\n+const amt = total - card.balance;",
@@ -2862,6 +2875,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           fixingBy: null,
           createdAt: now,
           replies: [],
+          github: null,
         });
         emit(
           actionId,
@@ -2880,11 +2894,74 @@ function execute(action: Action, notify = true): ActionOutcome {
             message: "Wait for the review or addressing run to finish before clearing comments.",
           });
         const comments = mockComments(stream.id);
-        const count = comments.length;
-        comments.splice(0);
+        const localCount = comments.filter((c) => c.github === null).length;
+        const kept = comments.filter((c) => c.github !== null);
+        comments.splice(0, comments.length, ...kept);
         for (const review of reviews) review.commentsClearedAt ??= now;
-        emit(actionId, stream, { type: "review_comments_cleared", count }, now);
+        emit(actionId, stream, { type: "review_comments_cleared", count: localCount }, now);
         return { type: "review_history_changed", stream };
+      }
+      case "sync_review_comments_to_github": {
+        const stream = findStream(action.streamId);
+        const pull = mockPullRequest(stream.id);
+        if (pull?.snapshot.state !== "open")
+          fail({ kind: "invalid", message: "This stream has no open pull request." });
+        const all = mockComments(stream.id);
+        const targets =
+          action.commentIds.length === 0
+            ? all.filter(
+                (c) =>
+                  c.github?.pendingSync === true &&
+                  c.github.pendingStatus !== "needs_wont_fix_note",
+              )
+            : action.commentIds.map((id) => {
+                const match = all.find((c) => c.id === id);
+                if (match === undefined)
+                  fail({ kind: "not_found", message: `Review comment ${id} does not exist` });
+                return match;
+              });
+        if (targets.length === 0)
+          fail({
+            kind: "invalid",
+            message: "There are no pending GitHub comment changes to sync.",
+          });
+        for (const comment of targets) {
+          const github = comment.github;
+          if (!github?.pendingSync)
+            fail({
+              kind: "invalid",
+              message: "This comment has no pending changes to sync to GitHub.",
+            });
+          if (github.pendingStatus === "needs_wont_fix_note")
+            fail({
+              kind: "invalid",
+              message:
+                "Write a comment explaining why you won't fix this before syncing to GitHub.",
+            });
+          const thread = pull.snapshot.reviewThreads.find((t) => t.id === github.threadId);
+          for (const reply of comment.replies.filter((r) => r.pendingSync)) {
+            reply.githubCommentId = `PRRC_mock_${reply.id}`;
+            reply.pendingSync = false;
+            if (thread !== undefined) thread.comments += 1;
+          }
+          if (github.pendingStatus !== null) {
+            github.resolved = github.pendingStatus === "resolve";
+            if (thread !== undefined) thread.resolved = github.resolved;
+          }
+          github.pendingStatus = null;
+          github.pendingSync = false;
+        }
+        pull.snapshot.unresolvedThreads = pull.snapshot.reviewThreads.filter(
+          (t) => !t.resolved,
+        ).length;
+        pull.fetchedAt = now;
+        emit(
+          actionId,
+          stream,
+          { type: "review_comments_synced_to_github", count: targets.length },
+          now,
+        );
+        return { type: "pull_request_recorded", stream, pullRequest: pull, changes: [] };
       }
       case "update_review_comment":
         return fail({ kind: "invalid", message: "Only an addressing agent can report progress." });
@@ -2905,6 +2982,22 @@ function execute(action: Action, notify = true): ActionOutcome {
         if (action.type === "set_review_comment_status") {
           comment.status = action.status;
           comment.resolvedBy = action.status === "open" ? null : { type: "person" };
+          if (comment.github !== null) {
+            const closed = action.status !== "open";
+            const hasPendingReply = comment.replies.some((r) => r.pendingSync);
+            let pendingStatus: typeof comment.github.pendingStatus = null;
+            if (closed !== comment.github.resolved) {
+              if (!closed) pendingStatus = "reopen";
+              else if (action.status === "wont_fix" && !hasPendingReply)
+                pendingStatus = "needs_wont_fix_note";
+              else pendingStatus = "resolve";
+            }
+            comment.github = {
+              ...comment.github,
+              pendingSync: pendingStatus !== null || hasPendingReply,
+              pendingStatus,
+            };
+          }
           emit(
             actionId,
             stream,
@@ -2949,7 +3042,15 @@ function execute(action: Action, notify = true): ActionOutcome {
             body,
             edited: false,
             createdAt: now,
+            githubCommentId: null,
+            githubUrl: null,
+            pendingSync: comment.github !== null,
           });
+          if (comment.github !== null) {
+            comment.github.pendingSync = true;
+            if (comment.github.pendingStatus === "needs_wont_fix_note")
+              comment.github.pendingStatus = "resolve";
+          }
           emit(actionId, stream, { type: "review_comment_replied", commentId: comment.id }, now);
           return changed;
         }
@@ -4321,6 +4422,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           definitionId: definition.id,
           purpose: action.task.kind === "definition" ? action.task.purpose : action.task.kind,
           snapshot: { definition, prompt },
+          commentIds: [],
         };
         const sessionAction =
           task.purpose === "merge_base_branch" || task.purpose === "rebase_branch"
@@ -5615,6 +5717,7 @@ function seedActivity(
       fixingBy: null,
       createdAt: Date.now(),
       replies: [],
+      github: null,
     });
     return {
       id: `PRRT_97_${String(index)}`,
@@ -5622,6 +5725,7 @@ function seedActivity(
       outdated: true,
       path: finding.path,
       line: finding.line,
+      side: "new" as const,
       author: "demo",
       body: `**Suggestion:** ${finding.body}\n\n<!-- mergetray-review-comment:${id} -->`,
       url: `https://github.com/acme/widgets/pull/97#discussion_r97${String(index)}`,
@@ -5629,6 +5733,7 @@ function seedActivity(
       diffHunk: "",
       createdAt: "2026-11-10T10:00:00Z",
       comments: 1,
+      threadComments: [],
     };
   });
   pull(review, 97, {
@@ -5671,6 +5776,7 @@ function seedActivity(
         outdated: false,
         path: "src/checkout/coupon.ts",
         line: 42,
+        side: "new",
         author: "ana",
         body: "Expired coupons still apply when the cart is restored from a saved session.",
         url: "https://github.com/acme/widgets/pull/94#discussion_r1",
@@ -5679,6 +5785,7 @@ function seedActivity(
           "   const coupon = restore(session);\n-  if (coupon) apply(coupon);\n+  if (coupon && !coupon.expired) apply(coupon);",
         createdAt: "2026-09-21T10:00:00Z",
         comments: 2,
+        threadComments: [],
       },
       {
         id: "PRRT_2",
@@ -5686,6 +5793,7 @@ function seedActivity(
         outdated: false,
         path: "src/checkout/total.ts",
         line: 88,
+        side: "new",
         author: "coderabbitai",
         body: "The total is rounded before the discount, so it can be off by a cent.",
         url: "https://github.com/acme/widgets/pull/94#discussion_r2",
@@ -5694,6 +5802,7 @@ function seedActivity(
           "   const subtotal = sum(items);\n-  return round(subtotal) - discount;\n+  return round(subtotal - discount);",
         createdAt: "2026-09-22T10:00:00Z",
         comments: 1,
+        threadComments: [],
       },
       {
         id: "PRRT_3",
@@ -5701,6 +5810,7 @@ function seedActivity(
         outdated: false,
         path: "src/checkout/Cart.tsx",
         line: 15,
+        side: "new",
         author: "ana",
         body: 'Rename this prop; "items" is ambiguous here.',
         url: "https://github.com/acme/widgets/pull/94#discussion_r3",
@@ -5708,6 +5818,7 @@ function seedActivity(
         diffHunk: "",
         createdAt: "2026-09-23T10:00:00Z",
         comments: 3,
+        threadComments: [],
       },
       {
         id: "PRRT_4",
@@ -5715,6 +5826,7 @@ function seedActivity(
         outdated: false,
         path: "src/checkout/coupon.test.ts",
         line: 10,
+        side: "new",
         author: "ana",
         body: "Add a test for a coupon that expires mid-checkout.",
         url: "https://github.com/acme/widgets/pull/94#discussion_r4",
@@ -5722,6 +5834,7 @@ function seedActivity(
         diffHunk: "",
         createdAt: "2026-09-24T10:00:00Z",
         comments: 1,
+        threadComments: [],
       },
     ],
     checks: {
@@ -5824,7 +5937,11 @@ function seedActivity(
             : "Review the local changes.",
       });
     }
-    findMockSession(addressing.session.id).session.task = { kind: "address_review", number: 94 };
+    findMockSession(addressing.session.id).session.task = {
+      kind: "address_review",
+      number: 94,
+      commentIds: [],
+    };
     emit(
       null,
       findStream(checkout),

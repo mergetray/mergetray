@@ -4,4 +4,4 @@ import type { SessionId } from "./SessionId";
 /**
  * Who wrote a comment or reply, or resolved a thread.
  */
-export type CommentAuthor = { "type": "person" } | { "type": "agent", sessionId: SessionId, };
+export type CommentAuthor = { "type": "person" } | { "type": "agent", sessionId: SessionId, } | { "type": "github", login: string, isBot: boolean, };

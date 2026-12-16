@@ -40,12 +40,19 @@ pub(crate) fn insert(conn: &Connection, pull_request: &PullRequest) -> Result<()
         ],
     )?;
     remember_engagement(conn, pull_request)?;
+    crate::review_comments::sync_github_threads(
+        conn,
+        pull_request.stream_id,
+        &pull_request.snapshot,
+        pull_request.fetched_at,
+    )?;
     Ok(())
 }
 
 /// Drops a pull request, when a new one takes the place of one closed without merging.
-pub(crate) fn delete(conn: &Connection, id: PullRequestId) -> Result<(), CoreError> {
-    let _rows = conn.execute("DELETE FROM pull_requests WHERE id = ?1", params![id])?;
+pub(crate) fn delete(conn: &Connection, pull: &PullRequest) -> Result<(), CoreError> {
+    crate::review_comments::prune_github_threads(conn, pull.stream_id, &[])?;
+    let _rows = conn.execute("DELETE FROM pull_requests WHERE id = ?1", [pull.id])?;
     Ok(())
 }
 
@@ -54,10 +61,20 @@ pub(crate) fn move_to_stream(
     id: PullRequestId,
     stream_id: StreamId,
 ) -> Result<(), CoreError> {
+    let previous = load(conn, id)?;
     let _rows = conn.execute(
         "UPDATE pull_requests SET stream_id = ?2 WHERE id = ?1",
         params![id, stream_id],
     )?;
+    if let Some(pull) = previous {
+        crate::review_comments::move_github_threads(conn, pull.stream_id, stream_id)?;
+        crate::review_comments::sync_github_threads(
+            conn,
+            stream_id,
+            &pull.snapshot,
+            pull.fetched_at,
+        )?;
+    }
     Ok(())
 }
 
@@ -75,6 +92,12 @@ pub(crate) fn save_snapshot(
         ],
     )?;
     remember_engagement(conn, pull_request)?;
+    crate::review_comments::sync_github_threads(
+        conn,
+        pull_request.stream_id,
+        &pull_request.snapshot,
+        pull_request.fetched_at,
+    )?;
     Ok(())
 }
 

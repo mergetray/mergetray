@@ -173,7 +173,7 @@ impl Core {
         cached.clone()
     }
 
-    pub(super) fn fetch_snapshot(
+    pub(crate) fn fetch_snapshot(
         &self,
         repo: &RepoRef,
         number: u32,
@@ -244,7 +244,7 @@ impl Core {
                 if !replaces(&own, &pull_request.snapshot) {
                     return Err(has_pull_request(stream, &own));
                 }
-                store::delete(tx, own.id)?;
+                store::delete(tx, &own)?;
             }
             also(tx)?;
             store::insert(tx, &pull_request)?;
@@ -306,7 +306,7 @@ impl Core {
                     if !replaces(&own, &pull.snapshot) {
                         return Err(has_pull_request(&stream, &own));
                     }
-                    store::delete(tx, own.id)?;
+                    store::delete(tx, &own)?;
                 }
                 store::move_to_stream(tx, pull.id, stream_id)?;
                 pull.stream_id = stream_id;
@@ -1077,7 +1077,7 @@ impl Core {
 
     /// Fetches the pull request again and records it, writing `also` in the
     /// same transaction: what an action changed besides the pull request.
-    pub(super) fn refresh_pull_request_then(
+    pub(crate) fn refresh_pull_request_then(
         &self,
         id: ActionId,
         pull_request_id: PullRequestId,

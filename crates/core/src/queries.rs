@@ -1770,6 +1770,7 @@ fn base_summaries(
             local_changes: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
+            github_resolution_pending: false,
             agent_review: None,
         };
         summaries.push(StreamSummary {
@@ -1807,6 +1808,7 @@ struct ReadinessInputs {
     open_local_comments: HashMap<StreamId, u32>,
     /// Open threads on each stream's pull request for comments closed here.
     fixed_review_threads: HashMap<StreamId, u32>,
+    github_resolutions_pending: HashSet<StreamId>,
     repositories: HashMap<RepositoryId, Repository>,
     environments: HashMap<StreamId, Environment>,
     sessions: HashMap<StreamId, Vec<SessionFact>>,
@@ -2207,19 +2209,35 @@ impl ReadinessInputs {
         }
         let awaiting_comments = awaiting_comments_by_stream(conn, now, scope)?;
         let mut open_local_comments = HashMap::new();
-        let mut statement = conn.prepare("SELECT stream_id, COUNT(*) FROM review_comments WHERE status = 'open' GROUP BY stream_id")?;
+        let mut statement = conn.prepare(
+            "SELECT stream_id, COUNT(*) FROM review_comments
+             WHERE status = 'open' AND author_github_login IS NULL
+             GROUP BY stream_id",
+        )?;
         for row in statement.query_map([], |row| {
             Ok((row.get::<_, StreamId>(0)?, row.get::<_, u32>(1)?))
         })? {
             let (stream, count) = row?;
             let _previous = open_local_comments.insert(stream, count);
         }
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT c.stream_id FROM review_comments c
+             WHERE c.github_resolved = 0 AND c.status != 'open' AND NOT c.github_defer_resolution
+               AND (c.status != 'wont_fix' OR c.github_wont_fix_replied OR EXISTS (
+                   SELECT 1 FROM review_comment_replies r
+                   WHERE r.comment_id = c.id AND r.github_comment_id IS NULL AND NOT r.local_only
+               ))",
+        )?;
+        let github_resolutions_pending = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
         Ok(Self {
             default_agent: crate::settings::default_agent(conn)?,
             local_changes: HashMap::new(),
             agent_reviews: agent_reviews_by_stream(conn, scope)?,
             open_local_comments,
             fixed_review_threads: fixed_review_threads_by_stream(conn, &pull_requests)?,
+            github_resolutions_pending,
             progress: HashMap::new(),
             repositories,
             environments,
@@ -2286,6 +2304,7 @@ impl ReadinessInputs {
                 .get(&stream.id)
                 .copied()
                 .unwrap_or_default(),
+            github_resolution_pending: self.github_resolutions_pending.contains(&stream.id),
             open_work: self
                 .progress
                 .get(&stream.id)

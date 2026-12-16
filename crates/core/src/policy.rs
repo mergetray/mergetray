@@ -282,6 +282,11 @@ impl Action {
                 denial: "Only a person can clear review comments.",
                 ..HUMAN
             },
+            Action::SyncReviewCommentsToGithub { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can sync review comments to GitHub.",
+                ..HUMAN
+            },
             Action::AgentEditContext { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::OwnStream(*stream_id),

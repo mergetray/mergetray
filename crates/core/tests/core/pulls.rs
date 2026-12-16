@@ -515,11 +515,13 @@ fn base_branch_recomputation_side_effects_are_not_new_activity() {
             outdated: false,
             path: Some("src/lib.rs".to_owned()),
             line: Some(10),
+            side: None,
             author: Some("ana".to_owned()),
             body: "nit".to_owned(),
             url: None,
             created_at: "2026-12-14T09:00:00Z".to_owned(),
             comments: 1,
+            thread_comments: Vec::new(),
             review_id: None,
             diff_hunk: "@@ -1,3 +1,3 @@".to_owned(),
         }];

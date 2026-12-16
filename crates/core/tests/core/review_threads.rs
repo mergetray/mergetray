@@ -29,11 +29,13 @@ fn threaded(name: &str) -> (Harness, CloneFixture, StreamId, PullRequestId) {
                 outdated: false,
                 path: Some("src/cards.ts".to_owned()),
                 line: Some(12),
+                side: None,
                 author: Some("coderabbitai".to_owned()),
                 body: body.to_owned(),
                 url: Some(format!("https://github.com/acme/widgets/pull/1#{id}")),
                 created_at: "2026-09-01T00:00:00Z".to_owned(),
                 comments: 1,
+                thread_comments: Vec::new(),
                 review_id: None,
                 diff_hunk: String::new(),
             })

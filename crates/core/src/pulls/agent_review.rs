@@ -149,13 +149,14 @@ fn fixed_threads(
 }
 
 /// The local comment a thread's marker names, if MergeTray posted it.
-fn marked_comment(body: &str) -> Option<&str> {
+pub(crate) fn marked_comment(body: &str) -> Option<&str> {
     let (_, rest) = body.rsplit_once("<!-- mergetray-review-comment:")?;
     rest.strip_suffix(" -->")
 }
 
-/// GitHub's open threads for agent comments already closed here. They stay
-/// open until the re-review of the fixes is posted, which resolves them.
+/// GitHub's open threads for comments already closed here (either agent
+/// review findings waiting for re-review, or GitHub threads resolved locally
+/// and pending sync).
 pub(crate) fn fixed_here(
     conn: &Connection,
     stream_id: StreamId,
@@ -164,7 +165,11 @@ pub(crate) fn fixed_here(
     if snapshot.state != PullRequestState::Open {
         return Ok(0);
     }
-    let mut closed = conn.prepare_cached(
+    let mut closed_by_thread = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM review_comments WHERE stream_id = ?1
+         AND github_thread_id = ?2 AND status != 'open')",
+    )?;
+    let mut closed_by_marker = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM review_comments WHERE id = ?1 AND stream_id = ?2
          AND status != 'open' AND author_session_id IS NOT NULL)",
     )?;
@@ -174,12 +179,19 @@ pub(crate) fn fixed_here(
         .iter()
         .filter(|thread| !thread.resolved)
     {
-        let Some(id) = marked_comment(&thread.body) else {
-            continue;
+        let closed = if let Some(thread_id) = thread.id.as_deref()
+            && closed_by_thread.query_row(rusqlite::params![stream_id, thread_id], |row| {
+                row.get::<_, bool>(0)
+            })? {
+            true
+        } else if let Some(id) = marked_comment(&thread.body) {
+            closed_by_marker.query_row(rusqlite::params![id, stream_id], |row| {
+                row.get::<_, bool>(0)
+            })?
+        } else {
+            false
         };
-        if closed.query_row(rusqlite::params![id, stream_id], |row| {
-            row.get::<_, bool>(0)
-        })? {
+        if closed {
             count = count.saturating_add(1);
         }
     }

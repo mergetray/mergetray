@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 
 import { apiErrorOf, backend } from "../api";
 import { useDispatch } from "../api/queries";
+import type { CodeComment } from "../bindings/CodeComment";
 import type { ChecksState } from "../bindings/ChecksState";
 import type { Deployment } from "../bindings/Deployment";
 import type { PullRequest } from "../bindings/PullRequest";
@@ -175,7 +176,18 @@ function Who({ item }: { item: PullRequestTimelineItem }) {
   );
 }
 
+interface ThreadLinks {
+  comments: ReadonlyMap<string, CodeComment>;
+  onShowComment: ((id: string) => void) | undefined;
+}
+const ThreadLinksContext = createContext<ThreadLinks>({
+  comments: new Map(),
+  onShowComment: undefined,
+});
+
 function Thread({ thread }: { thread: ReviewThread }) {
+  const links = useContext(ThreadLinksContext);
+  const linked = thread.id === null ? undefined : links.comments.get(thread.id);
   const done = thread.resolved;
   const [open, setOpen] = useState(!done);
   const where = thread.line === null ? "" : `line ${String(thread.line)}`;
@@ -185,6 +197,9 @@ function Thread({ thread }: { thread: ReviewThread }) {
         <span className="prc-path">{thread.path ?? "file"}</span>
         <span className="prc-ln">{where}</span>
         {done && <span className="prc-st">✓ Resolved</span>}
+        {linked?.github?.pendingSync === true && (
+          <span className="ct-gh-pending">Pending sync</span>
+        )}
         {thread.outdated && !done && <span className="prc-ln">Outdated</span>}
         <span className="prp-spacer" />
         {done && (
@@ -196,6 +211,17 @@ function Thread({ thread }: { thread: ReviewThread }) {
             }}
           >
             {open ? "Hide" : "Show"}
+          </button>
+        )}
+        {linked !== undefined && links.onShowComment !== undefined && (
+          <button
+            type="button"
+            className="prp-a"
+            onClick={() => {
+              links.onShowComment?.(linked.id);
+            }}
+          >
+            Open in Code
           </button>
         )}
         {thread.url !== null && <OpenLink url={thread.url} label="View on GitHub" />}
@@ -441,7 +467,15 @@ function TimelineEntry({
  * reviews with their threads, comments, deployments and events. Renders list
  * items for the timeline the description starts.
  */
-export function PullRequestTimeline({ pr }: { pr: PullRequest }) {
+export function PullRequestTimeline({
+  pr,
+  localComments,
+  onShowComment,
+}: {
+  pr: PullRequest;
+  localComments?: ReadonlyMap<string, CodeComment>;
+  onShowComment?: (id: string) => void;
+}) {
   const s = pr.snapshot;
   const reviews = new Set(s.timeline.flatMap((item) => (item.id === null ? [] : [item.id])));
   const threadsOf = (id: string | null) =>
@@ -451,7 +485,7 @@ export function PullRequestTimeline({ pr }: { pr: PullRequest }) {
     (thread) => thread.reviewId === null || !reviews.has(thread.reviewId),
   );
   return (
-    <>
+    <ThreadLinksContext value={{ comments: localComments ?? new Map(), onShowComment }}>
       {entries(s.timeline).map((entry, index) =>
         entry.kind === "commits" ? (
           <Event key={`commits-${String(index)}`} icon={<CommitIcon />}>
@@ -495,7 +529,7 @@ export function PullRequestTimeline({ pr }: { pr: PullRequest }) {
           </div>
         </li>
       )}
-    </>
+    </ThreadLinksContext>
   );
 }
 

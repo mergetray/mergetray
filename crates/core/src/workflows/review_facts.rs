@@ -187,7 +187,10 @@ impl Core {
             Some(session_id) => !changed_code(&conn, session_id)?,
             None => false,
         };
-        let comments = review_comments::stream_comments(&conn, stream_id)?;
+        let comments: Vec<_> = review_comments::stream_comments(&conn, stream_id)?
+            .into_iter()
+            .filter(|comment| !matches!(comment.author, CommentAuthor::Github { .. }))
+            .collect();
         Ok(ReviewFacts {
             refused: comments.iter().any(|comment| {
                 comment.severity == Some(CommentSeverity::Blocking)

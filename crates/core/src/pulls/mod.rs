@@ -176,6 +176,23 @@ pub struct Deployment {
     pub updated_at: String,
 }
 
+/// One comment inside a GitHub pull request review thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReviewThreadComment {
+    pub id: String,
+    pub author: Option<String>,
+    #[serde(default)]
+    pub author_is_bot: bool,
+    pub body: String,
+    pub url: Option<String>,
+    /// When it was written, as reported (ISO 8601).
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
 /// A review thread on a pull request: an inline comment and its replies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +206,9 @@ pub struct ReviewThread {
     pub outdated: bool,
     pub path: Option<String>,
     pub line: Option<u32>,
+    /// Which side of the diff the comment is on (`old` for LEFT, `new` for RIGHT).
+    #[serde(default)]
+    pub side: Option<crate::review_comments::CommentSide>,
     /// Who started it, and what they said.
     pub author: Option<String>,
     pub body: String,
@@ -197,6 +217,9 @@ pub struct ReviewThread {
     pub created_at: String,
     /// How many comments it has, replies included.
     pub comments: u32,
+    /// Every submitted comment in this thread, oldest first.
+    #[serde(default)]
+    pub thread_comments: Vec<ReviewThreadComment>,
     /// The review it was posted with, by GitHub node id.
     #[serde(default)]
     pub review_id: Option<String>,
@@ -399,6 +422,10 @@ pub struct PullRequestSnapshot {
     /// Every review thread, in GitHub's order. Empty in older snapshots.
     #[serde(default)]
     pub review_threads: Vec<ReviewThread>,
+    /// Whether the fetch reached the last page of review threads.
+    #[serde(default)]
+    #[ts(skip)]
+    pub review_threads_complete: bool,
     pub checks: ChecksSummary,
     pub mergeable: Mergeability,
     /// GitHub's merge state, such as `clean`, `blocked`, or `behind`.
@@ -766,7 +793,20 @@ pub fn diff(before: &PullRequestSnapshot, after: &PullRequestSnapshot) -> Vec<Pu
     if !before.head_sha.is_empty() && before.head_sha != after.head_sha {
         changes.push(C::Pushed);
     }
-    if before.commented_by != after.commented_by
+    if review_changed(before, after) {
+        changes.push(C::ReviewUpdated);
+    }
+    if changes.is_empty()
+        && before.updated_at != after.updated_at
+        && !only_base_moved(before, after)
+    {
+        changes.push(C::Updated);
+    }
+    changes
+}
+
+fn review_changed(before: &PullRequestSnapshot, after: &PullRequestSnapshot) -> bool {
+    before.commented_by != after.commented_by
         || before.changes_requested_at != after.changes_requested_at
         || before.review_requested_from_viewer != after.review_requested_from_viewer
         || (after.review_requested_from_viewer
@@ -778,6 +818,17 @@ pub fn diff(before: &PullRequestSnapshot, after: &PullRequestSnapshot) -> Vec<Pu
                     && old.comments >= thread.comments
             })
         })
+        || (after.review_threads_complete
+            && before
+                .review_threads
+                .iter()
+                .filter_map(|thread| thread.id.as_ref())
+                .any(|id| {
+                    !after
+                        .review_threads
+                        .iter()
+                        .any(|thread| thread.id.as_ref() == Some(id))
+                }))
         || after.timeline.iter().any(|item| {
             item.is_review
                 && !before
@@ -785,16 +836,6 @@ pub fn diff(before: &PullRequestSnapshot, after: &PullRequestSnapshot) -> Vec<Pu
                     .iter()
                     .any(|old| old.url == item.url && old.occurred_at == item.occurred_at)
         })
-    {
-        changes.push(C::ReviewUpdated);
-    }
-    if changes.is_empty()
-        && before.updated_at != after.updated_at
-        && !only_base_moved(before, after)
-    {
-        changes.push(C::Updated);
-    }
-    changes
 }
 
 /// Whether the only differences are ones GitHub makes when the base branch
