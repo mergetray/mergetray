@@ -58,4 +58,5 @@ Later, **New stream** (⌘N) does the same from anywhere in the app.
 ## Next
 
 - [Installation](/docs/installation/): download, update, and where MergeTray keeps its data.
+- [What agents can do in MergeTray](/docs/agents/what-agents-can-do-in-mergetray/) has prompts to try in your first session.
 - [Choose what to automate](/docs/workflows/automate/) to guide a change through review, start a routine or share instructions across workflows.
