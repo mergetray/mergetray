@@ -27,8 +27,10 @@ mod headless_pi;
 mod lifecycle;
 mod links;
 mod local_checkout;
+mod mcp_events;
 mod mcp_orchestration;
 mod mcp_stream_inspection;
+mod mcp_workflow_runs;
 mod merge_methods;
 mod metrics;
 mod notifications;
@@ -1088,7 +1090,16 @@ impl Harness {
 
     fn set_cross_stream_and_automation_mcp(&self, allow: bool) {
         let mut settings = self.core.settings().unwrap();
-        settings.allow_cross_stream_and_automation_mcp = allow;
+        settings.allow_cross_stream_reads_mcp = allow;
+        settings.allow_cross_stream_orchestration_mcp = allow;
+        settings.allow_workflow_runs_mcp = allow;
+        settings.allow_workflow_configuration_mcp = allow;
+        let _saved = self.dispatch(Action::SetSettings { settings }).unwrap();
+    }
+
+    fn update_settings(&self, edit: impl FnOnce(&mut mergetray_core::settings::Settings)) {
+        let mut settings = self.core.settings().unwrap();
+        edit(&mut settings);
         let _saved = self.dispatch(Action::SetSettings { settings }).unwrap();
     }
 

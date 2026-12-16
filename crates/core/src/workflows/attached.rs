@@ -411,7 +411,7 @@ impl StreamRun {
             .ok_or_else(|| CoreError::invalid("This workflow has no current step."))
     }
 
-    pub(super) fn cursor_node(&self) -> Option<&WorkflowNode> {
+    pub(crate) fn cursor_node(&self) -> Option<&WorkflowNode> {
         let cursor = self.cursor.as_deref()?;
         self.definition.nodes.iter().find(|node| node.id == cursor)
     }
@@ -733,7 +733,7 @@ impl StreamRun {
     }
 }
 
-fn load(conn: &Connection, id: StreamRunId) -> Result<StreamRun, CoreError> {
+pub(crate) fn load(conn: &Connection, id: StreamRunId) -> Result<StreamRun, CoreError> {
     conn.query_row(
         "SELECT run_json FROM stream_runs WHERE id = ?1",
         [id],
@@ -1184,7 +1184,7 @@ fn all_active(conn: &Connection) -> Result<Vec<StreamRun>, CoreError> {
         .collect::<Result<_, _>>()?)
 }
 
-pub(super) fn approved(
+pub(crate) fn approved(
     conn: &Connection,
     id: WorkflowId,
 ) -> Result<Option<ApprovedWorkflow>, CoreError> {

@@ -16,7 +16,10 @@ pub(crate) struct SessionToolScope {
     pub(crate) preview_setup: bool,
     pub(crate) active_review: bool,
     pub(crate) workflow_memory: bool,
-    pub(crate) cross_stream_and_automation: bool,
+    pub(crate) cross_stream_reads: bool,
+    pub(crate) cross_stream_orchestration: bool,
+    pub(crate) workflow_runs: bool,
+    pub(crate) workflow_configuration: bool,
 }
 
 impl SessionToolScope {
@@ -26,7 +29,10 @@ impl SessionToolScope {
         preview_setup: true,
         active_review: true,
         workflow_memory: true,
-        cross_stream_and_automation: true,
+        cross_stream_reads: true,
+        cross_stream_orchestration: true,
+        workflow_runs: true,
+        workflow_configuration: true,
     };
 }
 
@@ -37,7 +43,10 @@ enum ToolScope {
     PreviewSetup,
     ActiveReview,
     WorkflowMemory,
-    CrossStreamAndAutomation,
+    CrossStreamOrchestration,
+    WorkflowInspect,
+    WorkflowRuns,
+    WorkflowConfiguration,
 }
 
 impl ToolScope {
@@ -48,7 +57,10 @@ impl ToolScope {
             Self::PreviewSetup => scope.preview_setup,
             Self::ActiveReview => scope.active_review,
             Self::WorkflowMemory => scope.workflow_memory,
-            Self::CrossStreamAndAutomation => scope.cross_stream_and_automation,
+            Self::CrossStreamOrchestration => scope.cross_stream_orchestration,
+            Self::WorkflowInspect => scope.workflow_runs || scope.workflow_configuration,
+            Self::WorkflowRuns => scope.workflow_runs,
+            Self::WorkflowConfiguration => scope.workflow_configuration,
         }
     }
 }
@@ -59,9 +71,43 @@ pub(super) enum Group {
     Orchestration,
     Streams,
     Configuration,
+    WorkflowRuns,
+    Events,
     History,
     Reviews,
     Context,
+}
+
+impl Group {
+    #[cfg(test)]
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Session => "Session",
+            Self::Orchestration => "Orchestration",
+            Self::Streams => "Streams",
+            Self::Configuration => "Configuration",
+            Self::WorkflowRuns => "WorkflowRuns",
+            Self::Events => "Events",
+            Self::History => "History",
+            Self::Reviews => "Reviews",
+            Self::Context => "Context",
+        }
+    }
+
+    #[cfg(test)]
+    const fn file_stem(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Orchestration => "orchestration",
+            Self::Streams => "streams",
+            Self::Configuration => "configuration",
+            Self::WorkflowRuns => "workflow_runs",
+            Self::Events => "events",
+            Self::History => "history",
+            Self::Reviews => "reviews",
+            Self::Context => "context",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -105,6 +151,8 @@ impl Catalog {
             (Group::Orchestration, include_str!("orchestration.json")),
             (Group::Streams, include_str!("streams.json")),
             (Group::Configuration, include_str!("configuration.json")),
+            (Group::WorkflowRuns, include_str!("workflow_runs.json")),
+            (Group::Events, include_str!("events.json")),
             (Group::History, include_str!("history.json")),
             (Group::Reviews, include_str!("reviews.json")),
             (Group::Context, include_str!("context.json")),
@@ -177,10 +225,16 @@ fn session_tool_scope(group: Group, name: &str) -> ToolScope {
         }
         (_, "start_local_review" | "re_review_pull_request") => ToolScope::Ordinary,
         (_, "save_workflow_memory") => ToolScope::WorkflowMemory,
-        (Group::Orchestration, "create_stream") | (Group::Configuration, _) => {
-            ToolScope::CrossStreamAndAutomation
+        (Group::Orchestration, "create_stream") => ToolScope::CrossStreamOrchestration,
+        (Group::Configuration, "list_stream_workflows" | "list_workflows" | "get_workflow")
+        | (Group::WorkflowRuns, "list_workflow_runs" | "get_workflow_run") => {
+            ToolScope::WorkflowInspect
         }
-        (Group::Orchestration | Group::History | Group::Streams, _) => ToolScope::Ordinary,
+        (Group::Configuration, _) => ToolScope::WorkflowConfiguration,
+        (Group::WorkflowRuns, _) => ToolScope::WorkflowRuns,
+        (Group::Orchestration | Group::Events | Group::History | Group::Streams, _) => {
+            ToolScope::Ordinary
+        }
         _ => ToolScope::Session,
     }
 }
@@ -236,11 +290,11 @@ mod docs {
         for tool in &super::get().unwrap().0 {
             if group != Some(tool.group) {
                 group = Some(tool.group);
-                let label = format!("{:?}", tool.group);
                 writeln!(
                     doc,
-                    "\n## [{label}](../crates/core/src/external_actions/{}.json)",
-                    label.to_lowercase()
+                    "\n## [{}](../crates/core/src/external_actions/{}.json)",
+                    tool.group.title(),
+                    tool.group.file_stem()
                 )
                 .unwrap();
             }

@@ -571,6 +571,17 @@ impl WorkflowDefinition {
         &self,
         conn: &rusqlite::Connection,
     ) -> Result<bool, crate::error::CoreError> {
+        self.uses_full_access_for_provider(conn, None)
+    }
+
+    /// Whether any agent step in this definition uses Full access (explicitly or
+    /// through Settings defaults). When `run_provider` is `Some`, steps without
+    /// a pinned provider are checked against that provider instead of all four.
+    pub(crate) fn uses_full_access_for_provider(
+        &self,
+        conn: &rusqlite::Connection,
+        run_provider: Option<crate::sessions::SessionProvider>,
+    ) -> Result<bool, crate::error::CoreError> {
         use crate::sessions::SessionProvider;
 
         let tasks = crate::tasks::load(conn)?.definitions;
@@ -604,7 +615,7 @@ impl WorkflowDefinition {
                     .find(|task| Some(task.id) == *task_definition_id)
                     .map_or(execution_policy, |task| &task.execution_policy)
             };
-            let candidates: &[SessionProvider] = match provider {
+            let candidates: &[SessionProvider] = match provider.as_ref().or(run_provider.as_ref()) {
                 Some(provider) => std::slice::from_ref(provider),
                 None => &all_providers,
             };

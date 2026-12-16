@@ -44,7 +44,14 @@ For a Codex workflow task that should inspect information, choose **Observation 
 
 ## Control agent MCP access
 
-In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** is on by default. When it is off, ordinary agent sessions can only read and orchestrate streams, context docs, reviews, Git/PR facts, and sessions (or refresh pull requests) within their own stream tree and do not receive top-level stream creation or workflow and trigger MCP tools. When it is on, ordinary sessions can read and orchestrate sessions and streams across repositories, refresh tracked pull requests, create top-level streams, and draft or inspect workflows and triggers (while review launches, context edits, explicit Full-access escalation, and resolving human approvals remain restricted). Automatic (`WorktreeOnly`) and observation sessions never receive these tools, even when the toggle is on.
+In **Settings → Agents → Agent MCP access**, four independent toggles control what ordinary agent sessions can reach through MergeTray’s MCP server:
+
+- **Allow cross-stream reads** (on by default): read streams, context docs, reviews, Git/PR facts, sessions, child streams, workflow runs, and events outside the current stream tree, and refresh tracked pull requests. When off, those reads and pull request refreshes stay within the current stream and its descendants.
+- **Allow cross-stream orchestration** (on by default): create top-level or cross-tree child streams, orchestrate sessions and stream metadata, and start, retry, or stop stream workflows outside the current stream tree (review launches, context edits, explicit Full-access escalation, and resolving human approvals remain restricted).
+- **Allow running workflows** (on by default): start enabled routines and stream workflows, inspect run progress and pending human review gates, and retry or cancel runs. Human review decisions and **Full access** workflows remain human-only.
+- **Allow workflow and trigger configuration** (on by default): inspect, draft, edit, pause, and archive workflows and triggers. Enabling or editing active workflows still asks you first.
+
+Automatic (`WorktreeOnly`) and observation sessions never receive these capabilities, even when the toggles are on.
 
 ## Choose how task buttons start sessions
 

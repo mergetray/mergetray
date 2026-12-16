@@ -112,12 +112,18 @@ or store provider credentials; it runs your installed `git`, `gh`, `codex`,
   CLIs and terminals run under your own macOS user account (same UID), so
   owner-only file permissions isolate MergeTray's data from other local user
   accounts, not from unsandboxed processes running as your own user. By default
-  in **Settings → Agents**, **Allow cross-stream reads and workflow
-  configuration** (`allow_cross_stream_and_automation_mcp`) is enabled for
-  ordinary sessions (automatic and observation sessions never gain those tools),
-  and **Allow Full access in automatic steps** (`allow_automatic_full_access`)
-  is enabled so automatic Google Antigravity steps without a per-step approval
-  level run `agy acp --dangerously-skip-permissions` in trusted repositories
+  in **Settings → Agents**, ordinary-session MCP capabilities are controlled by
+  four independent toggles: **Allow cross-stream reads**
+  (`allow_cross_stream_reads_mcp`, on by default), **Allow cross-stream
+  orchestration** (`allow_cross_stream_orchestration_mcp`, on by default),
+  **Allow running workflows** (`allow_workflow_runs_mcp`, on by default; human
+  review gates and Full-access workflows stay human-only), and **Allow workflow
+  and trigger configuration** (`allow_workflow_configuration_mcp`, on by
+  default). Automatic and observation sessions never gain those capabilities.
+  Separately, **Allow Full access in automatic steps**
+  (`allow_automatic_full_access`) is enabled so automatic Google Antigravity
+  steps without a per-step approval level run `agy acp --dangerously-skip-permissions`
+  in trusted repositories
   (turning it off runs those steps in ACP `auto` mode instead). In automatic
   (`WorktreeOnly`) steps, Claude Code and Pi gate all read, search, and write
   tools to symlink-free worktree paths via tool hooks (not an OS sandbox);

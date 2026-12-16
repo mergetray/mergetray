@@ -536,15 +536,14 @@ impl Core {
         session_id: SessionId,
         brief: &str,
     ) -> Result<(String, Value), CoreError> {
-        let allow_cross_stream =
-            crate::settings::allow_cross_stream_and_automation_mcp(&*self.lock()?)?;
+        let permissions = crate::settings::mcp_permissions(&*self.lock()?)?;
         let mut settings = self.session_settings(
             rpc,
             &launch.execution_policy,
             environment,
             session_id,
             brief,
-            launch.tool_scope(allow_cross_stream),
+            launch.tool_scope(permissions),
         )?;
         if let Some(level) = launch.approval_level {
             level.apply_codex_thread(&mut settings);
@@ -1540,15 +1539,18 @@ pub(crate) struct SessionLaunch<'a> {
 impl SessionLaunch<'_> {
     pub(super) const fn tool_scope(
         &self,
-        allow_cross_stream_and_automation_mcp: bool,
+        permissions: crate::settings::McpPermissions,
     ) -> crate::external_actions::SessionToolScope {
+        let ordinary = self.execution_policy.is_ordinary();
         crate::external_actions::SessionToolScope {
-            ordinary: self.execution_policy.is_ordinary(),
+            ordinary,
             preview_setup: self.preview_setup,
             active_review: matches!(self.task, Some(AgentTask::LocalReview { .. })),
             workflow_memory: self.workflow_memory,
-            cross_stream_and_automation: self.execution_policy.is_ordinary()
-                && allow_cross_stream_and_automation_mcp,
+            cross_stream_reads: ordinary && permissions.cross_stream_reads,
+            cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+            workflow_runs: ordinary && permissions.workflow_runs,
+            workflow_configuration: ordinary && permissions.workflow_configuration,
         }
     }
 }

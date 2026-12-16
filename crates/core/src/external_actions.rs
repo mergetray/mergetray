@@ -4,11 +4,12 @@
 //! (`crate::links`), which need no session: they open a view or deliver
 //! through a trigger's link source, which checks its token.
 
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -23,10 +24,12 @@ use crate::sessions::{ExecutionPolicy, SessionProvider, store};
 mod catalog;
 mod configuration;
 mod context;
+mod events;
 pub(crate) mod history;
 mod orchestration;
 mod reviews;
 mod streams;
+mod workflow_runs;
 
 pub(crate) use catalog::SessionToolScope;
 
@@ -37,6 +40,8 @@ const MAX_TOOL_REQUEST: usize = 64 * 1024;
 const MAX_REQUEST: usize = crate::triggers::MAX_BODY_BYTES * 6 + MAX_TOOL_REQUEST;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+const MAX_CONCURRENT_EVENT_WAITS: usize = 16;
+const MAX_WAITS_PER_SESSION: usize = 2;
 const BUSY_REPLY: &[u8] = br#"{"error":"MergeTray is busy handling other requests. Try again."}"#;
 const SOCKET_ENV: &str = "MERGETRAY_CONTROL_SOCKET";
 const TOKEN_FILE_ENV: &str = "MERGETRAY_CONTROL_TOKEN_FILE";
@@ -132,14 +137,16 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session.id)?;
-        let cross_stream_and_automation =
-            ordinary && crate::settings::allow_cross_stream_and_automation_mcp(&conn)?;
+        let permissions = crate::settings::mcp_permissions(&conn)?;
         Ok(SessionToolScope {
             ordinary,
             preview_setup,
             active_review,
             workflow_memory,
-            cross_stream_and_automation,
+            cross_stream_reads: ordinary && permissions.cross_stream_reads,
+            cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+            workflow_runs: ordinary && permissions.workflow_runs,
+            workflow_configuration: ordinary && permissions.workflow_configuration,
         })
     }
 
@@ -159,14 +166,16 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session_id)?;
-        let cross_stream_and_automation =
-            ordinary && crate::settings::allow_cross_stream_and_automation_mcp(&conn)?;
+        let permissions = crate::settings::mcp_permissions(&conn)?;
         Ok(Some(SessionToolScope {
             ordinary,
             preview_setup,
             active_review,
             workflow_memory,
-            cross_stream_and_automation,
+            cross_stream_reads: ordinary && permissions.cross_stream_reads,
+            cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+            workflow_runs: ordinary && permissions.workflow_runs,
+            workflow_configuration: ordinary && permissions.workflow_configuration,
         }))
     }
 
@@ -242,8 +251,7 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session_id)?;
-        let cross_stream_and_automation =
-            ordinary && crate::settings::allow_cross_stream_and_automation_mcp(&conn)?;
+        let permissions = crate::settings::mcp_permissions(&conn)?;
         Ok((
             session_id,
             session.stream_id,
@@ -252,7 +260,10 @@ impl Core {
                 preview_setup,
                 active_review,
                 workflow_memory,
-                cross_stream_and_automation,
+                cross_stream_reads: ordinary && permissions.cross_stream_reads,
+                cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+                workflow_runs: ordinary && permissions.workflow_runs,
+                workflow_configuration: ordinary && permissions.workflow_configuration,
             },
         ))
     }
@@ -294,33 +305,44 @@ impl Core {
         Ok(json!(tools))
     }
 
-    fn control_call(&self, token: &str, name: &str, args: &Value) -> Result<Value, CoreError> {
+    fn control_call(
+        &self,
+        caller: &ControlCaller,
+        name: &str,
+        args: &Value,
+        stopping: &AtomicBool,
+    ) -> Result<Value, CoreError> {
         let ControlCaller {
             session_id,
             root_id,
             scope,
-        } = self.resolve_caller(token)?;
+        } = *caller;
         let group = catalog::get()?.validate(scope, name, args)?;
         match group {
-            catalog::Group::Session => self.session_tool(
-                session_id,
-                root_id,
-                scope.cross_stream_and_automation,
-                name,
-                args,
-            ),
+            catalog::Group::Session => self.session_tool(session_id, root_id, scope, name, args),
             catalog::Group::Orchestration => {
                 orchestration::call(self, session_id, root_id, name, args)
             }
             catalog::Group::Streams => streams::call(self, session_id, root_id, scope, name, args),
             catalog::Group::Reviews => reviews::call(self, session_id, root_id, scope, name, args),
             catalog::Group::History => {
-                history::call(self, root_id, scope.cross_stream_and_automation, name, args)
+                history::call(self, root_id, scope.cross_stream_reads, name, args)
+            }
+            catalog::Group::Events => {
+                events::call(self, session_id, root_id, scope, name, args, stopping)
+            }
+            catalog::Group::WorkflowRuns => {
+                workflow_runs::call(self, session_id, root_id, scope, name, args)
             }
             catalog::Group::Context => context::call(self, session_id, root_id, scope, name, args),
-            catalog::Group::Configuration => {
-                configuration::call(self, Actor::Agent { session_id }, name, args)
-            }
+            catalog::Group::Configuration => configuration::call(
+                self,
+                Actor::Agent { session_id },
+                root_id,
+                scope.cross_stream_reads,
+                name,
+                args,
+            ),
         }
     }
 
@@ -328,7 +350,7 @@ impl Core {
         &self,
         session_id: SessionId,
         root_id: StreamId,
-        cross_stream: bool,
+        scope: SessionToolScope,
         name: &str,
         args: &Value,
     ) -> Result<Value, CoreError> {
@@ -375,13 +397,13 @@ impl Core {
                 reference,
             } => {
                 let target_id = stream_id.unwrap_or(root_id);
-                let stream = if cross_stream {
+                let stream = if scope.cross_stream_orchestration {
                     db::require_stream(&*self.lock()?, target_id)?
                 } else {
                     self.control_parent(root_id, target_id).map_err(|error| {
                         if matches!(error, CoreError::Invalid(_)) {
                             CoreError::invalid(
-                                "The target stream must be in this session's stream tree. Turn on cross-stream and automation MCP access in Settings → Agents to act on other streams.",
+                                "The target stream must be in this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to act on other streams.",
                             )
                         } else {
                             error
@@ -405,7 +427,7 @@ impl Core {
                 self.create_child_stream(session_id, root_id, request)
             }
             SessionRequest::ListChildStreams { parent_stream_id } => {
-                self.list_child_streams_tool(root_id, cross_stream, parent_stream_id)
+                self.list_child_streams_tool(root_id, scope.cross_stream_reads, parent_stream_id)
             }
             SessionRequest::SaveWorkflowMemory {
                 did,
@@ -572,8 +594,47 @@ impl Core {
     }
 }
 
+#[derive(Clone, Default)]
+struct SessionWaitTracker {
+    active: Arc<Mutex<HashMap<SessionId, usize>>>,
+}
+
+impl SessionWaitTracker {
+    fn try_acquire(&self, session_id: SessionId) -> Option<SessionWaitGuard> {
+        let mut active = self.active.lock().ok()?;
+        let count = active.entry(session_id).or_default();
+        if *count >= MAX_WAITS_PER_SESSION {
+            return None;
+        }
+        *count += 1;
+        Some(SessionWaitGuard {
+            active: Arc::clone(&self.active),
+            session_id,
+        })
+    }
+}
+
+struct SessionWaitGuard {
+    active: Arc<Mutex<HashMap<SessionId, usize>>>,
+    session_id: SessionId,
+}
+
+impl Drop for SessionWaitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock()
+            && let Some(count) = active.get_mut(&self.session_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                let _removed = active.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ControlServer {
+    core: Arc<Core>,
     guard: crate::local_socket::SocketGuard,
     stopping: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -585,7 +646,10 @@ impl ControlServer {
         let guard = listener.socket_guard();
         let stopping = Arc::new(AtomicBool::new(false));
         let limiter = crate::local_socket::ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+        let wait_limiter = crate::local_socket::ConnectionLimiter::new(MAX_CONCURRENT_EVENT_WAITS);
+        let session_waits = SessionWaitTracker::default();
         let mut server = Self {
+            core: Arc::clone(&core),
             guard,
             stopping: Arc::clone(&stopping),
             thread: None,
@@ -614,12 +678,21 @@ impl ControlServer {
                                 continue;
                             };
                             let core = Arc::clone(&core);
+                            let wait_limiter = wait_limiter.clone();
+                            let session_waits = session_waits.clone();
+                            let worker_stopping = Arc::clone(&stopping);
                             let spawned = stream.try_clone().and_then(|connection| {
                                 std::thread::Builder::new()
                                     .name("agent-request".to_owned())
                                     .spawn(move || {
-                                        let _permit = permit;
-                                        serve(stream, &core);
+                                        serve(
+                                            stream,
+                                            &core,
+                                            Some(permit),
+                                            &wait_limiter,
+                                            &session_waits,
+                                            &worker_stopping,
+                                        );
                                     })
                                     .map(|worker| (connection, worker))
                             });
@@ -644,6 +717,7 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.core.notify_events();
         let _woken = UnixStream::connect(self.guard.path());
         if let Some(thread) = self.thread.take() {
             let _joined = thread.join();
@@ -652,7 +726,14 @@ impl Drop for ControlServer {
     }
 }
 
-fn serve(mut stream: UnixStream, core: &Core) {
+fn serve(
+    mut stream: UnixStream,
+    core: &Core,
+    mut permit: Option<crate::local_socket::ConnectionPermit>,
+    wait_limiter: &crate::local_socket::ConnectionLimiter,
+    session_waits: &SessionWaitTracker,
+    stopping: &AtomicBool,
+) {
     let _timeout = stream.set_read_timeout(Some(TIMEOUT));
     let _timeout = stream.set_write_timeout(Some(TIMEOUT));
     let mut body = Vec::new();
@@ -692,7 +773,38 @@ fn serve(mut stream: UnixStream, core: &Core) {
                 None | Some(Value::Null) => &json!({}),
                 Some(arguments) => arguments,
             };
-            core.control_call(token, name, arguments)
+            let caller = core
+                .resolve_caller(token)
+                .map_err(|error| error.to_string())?;
+            if name == "wait_for_events" {
+                let _group = catalog::get()
+                    .and_then(|catalog| catalog.validate(caller.scope, name, arguments))
+                    .map_err(|error| error.to_string())?;
+                let wait_args =
+                    events::parse_wait_args(arguments).map_err(|error| error.to_string())?;
+                let _session_guard =
+                    session_waits
+                        .try_acquire(caller.session_id)
+                        .ok_or_else(|| {
+                            "This session already has too many active event waits.".to_owned()
+                        })?;
+                let _wait_permit = wait_limiter.try_acquire().ok_or_else(|| {
+                    "Too many concurrent event waits are active. Try again shortly.".to_owned()
+                })?;
+                // Release the general control socket slot before blocking so long-poll
+                // waits cannot starve fast MCP calls, hooks, or links.
+                drop(permit.take());
+                return events::wait_for_events(
+                    core,
+                    caller.session_id,
+                    caller.root_id,
+                    caller.scope,
+                    wait_args,
+                    stopping,
+                )
+                .map_err(|error| error.to_string());
+            }
+            core.control_call(&caller, name, arguments, stopping)
                 .map_err(|error| error.to_string())
         });
     let reply = match response {
@@ -702,6 +814,7 @@ fn serve(mut stream: UnixStream, core: &Core) {
     let _written = stream.write_all(reply.to_string().as_bytes());
     // Close the response even while the listener retains its cancellation handle.
     let _closed = stream.shutdown(std::net::Shutdown::Write);
+    drop(permit);
 }
 
 fn too_large(limit: usize) -> String {
@@ -822,14 +935,14 @@ pub(super) fn resolve_read_stream(
             "An automatic step can only read its own stream.",
         ));
     }
-    if scope.cross_stream_and_automation {
+    if scope.cross_stream_reads {
         let _stream = db::require_stream(&*core.lock()?, target_id)?;
         return Ok(target_id);
     }
     let _stream = core.control_parent(root_id, target_id).map_err(|error| {
         if matches!(error, CoreError::Invalid(_)) {
             CoreError::invalid(
-                "This session can only read streams in its own stream tree. Turn on cross-stream and automation MCP access in Settings → Agents to read other streams.",
+                "This session can only read streams in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
             )
         } else {
             error

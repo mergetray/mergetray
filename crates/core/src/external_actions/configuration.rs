@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::actions::{Action, Actor};
 use crate::error::CoreError;
-use crate::ids::{RepositoryId, TriggerId, TriggerSourceId, WorkflowId};
+use crate::ids::{RepositoryId, StreamId, TriggerId, TriggerSourceId, WorkflowId};
 use crate::service::Core;
 use crate::triggers::TriggerDefinition;
 use crate::triggers::sources::{SourceDefinition, TriggerSourceInput};
@@ -104,6 +104,8 @@ const fn default_limit() -> u32 {
 pub(crate) fn call(
     core: &Core,
     actor: Actor,
+    root_id: StreamId,
+    cross_stream_reads: bool,
     name: &str,
     args: &Value,
 ) -> Result<Value, CoreError> {
@@ -126,7 +128,23 @@ pub(crate) fn call(
             return Ok(serde_json::to_value(workflows)?);
         }
         Request::GetWorkflow { workflow_id } => {
-            return Ok(serde_json::to_value(core.workflow(workflow_id)?)?);
+            let mut view = core.workflow(workflow_id)?;
+            if !cross_stream_reads {
+                let conn = core.lock()?;
+                let mut visible_runs = Vec::with_capacity(view.runs.len());
+                for run in view.runs {
+                    if super::workflow_runs::can_read_workflow_run(
+                        &conn,
+                        root_id,
+                        &run,
+                        cross_stream_reads,
+                    )? {
+                        visible_runs.push(run);
+                    }
+                }
+                view.runs = visible_runs;
+            }
+            return Ok(serde_json::to_value(view)?);
         }
         Request::CreateWorkflow {
             repository_id,

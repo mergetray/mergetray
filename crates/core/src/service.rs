@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -123,6 +123,39 @@ impl CoreDeps {
 
 type SharedConnection = Arc<Mutex<Connection>>;
 
+/// Broadcasts committed `events` inserts to waiting MCP long-poll callers.
+#[derive(Debug, Default)]
+pub(crate) struct EventSignal {
+    version: Mutex<u64>,
+    wake: Condvar,
+}
+
+impl EventSignal {
+    pub(crate) fn version(&self) -> u64 {
+        self.version.lock().map_or(0, |version| *version)
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Ok(mut version) = self.version.lock() {
+            *version = version.wrapping_add(1);
+            self.wake.notify_all();
+        }
+    }
+
+    pub(crate) fn wait_for_change(&self, observed: u64, timeout: Duration) -> u64 {
+        let Ok(version) = self.version.lock() else {
+            return observed;
+        };
+        match self
+            .wake
+            .wait_timeout_while(version, timeout, |current| *current == observed)
+        {
+            Ok((guard, _timed_out)) => *guard,
+            Err(_) => observed,
+        }
+    }
+}
+
 /// The application core. Cheap to share behind an `Arc`; internally serialized.
 #[derive(Debug)]
 pub struct Core {
@@ -167,6 +200,8 @@ pub struct Core {
     pub(crate) runner_signal: Arc<RunnerSignal>,
     /// Wakes pull request sync when a stream is focused or a session changes.
     pub(crate) sync_signal: Arc<RunnerSignal>,
+    /// Wakes MCP event waiters whenever an event transaction commits or shutdown begins.
+    pub(crate) event_signal: Arc<EventSignal>,
     /// What the automation runner's last pass found.
     pub(crate) runner_health: Mutex<SchedulerHealth>,
     /// Streams waiting for a generated title.
@@ -181,6 +216,32 @@ pub struct Core {
     /// directory lock last: a restarting engine that wins the directory finds
     /// the database free.
     pub(crate) directory_owner: Option<std::fs::File>,
+}
+
+fn install_event_hooks(
+    conn: &mut Connection,
+    event_signal: &Arc<EventSignal>,
+) -> Result<(), CoreError> {
+    let event_inserted = Arc::new(AtomicBool::new(false));
+    let inserted = Arc::clone(&event_inserted);
+    conn.update_hook(Some(move |action, _db: &str, table: &str, _rowid: i64| {
+        if action == rusqlite::hooks::Action::SQLITE_INSERT && table == "events" {
+            inserted.store(true, Ordering::Release);
+        }
+    }))?;
+    let inserted = Arc::clone(&event_inserted);
+    let signal = Arc::clone(event_signal);
+    conn.commit_hook(Some(move || {
+        if inserted.swap(false, Ordering::AcqRel) {
+            signal.notify();
+        }
+        false
+    }))?;
+    let inserted = Arc::clone(&event_inserted);
+    conn.rollback_hook(Some(move || {
+        inserted.store(false, Ordering::Release);
+    }))?;
+    Ok(())
 }
 
 fn prepare_private_folders(deps: &CoreDeps, owned: bool) {
@@ -273,6 +334,8 @@ impl Core {
 
         prepare_private_folders(&deps, owner.is_some());
         crate::worktrees::empty_trash_on_start(&deps.worktrees_root);
+        let event_signal = Arc::new(EventSignal::default());
+        install_event_hooks(&mut conn, &event_signal)?;
         let conn = Arc::new(Mutex::new(conn));
         let runner_signal = Arc::new(RunnerSignal::default());
         let sync_signal = Arc::new(RunnerSignal::default());
@@ -325,6 +388,7 @@ impl Core {
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             runner_signal,
             sync_signal,
+            event_signal,
             runner_health: Mutex::new(SchedulerHealth::default()),
             naming: crate::stream_title::NamingQueue::default(),
             http_address: Mutex::new(None),
@@ -359,6 +423,7 @@ impl Core {
         }
         self.runner_signal.notify();
         self.sync_signal.notify();
+        self.event_signal.notify();
         self.naming.notify();
         // Agent processes belong to the app too. Record why sessions stopped
         // before the process goes, so the closing connection isn't a "failure".
@@ -403,6 +468,10 @@ impl Core {
         if let Some(notify) = &self.deps.on_change {
             (notify.0)();
         }
+    }
+
+    pub(crate) fn notify_events(&self) {
+        self.event_signal.notify();
     }
 
     /// Whether `shutdown` has started; background loops should stop.
