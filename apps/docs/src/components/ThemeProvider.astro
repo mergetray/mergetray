@@ -1,0 +1,22 @@
+---
+// Like the rest of mergetray.com, the docs follow the system's light or dark
+// setting, and switch when it changes. Replaces Starlight's provider, which
+// also honored a stored choice from its theme picker (removed here).
+---
+
+{/* Inlined so the page never flashes the wrong theme. */}
+<script is:inline>
+  (() => {
+    const light = window.matchMedia("(prefers-color-scheme: light)");
+    const apply = () => {
+      document.documentElement.dataset.theme = light.matches ? "light" : "dark";
+    };
+    apply();
+    light.addEventListener("change", apply);
+    try {
+      localStorage.removeItem("starlight-theme");
+    } catch {
+      // Storage may be unavailable; nothing was stored then.
+    }
+  })();
+</script>

@@ -220,6 +220,25 @@ impl Invocation {
 
     /// Runs the program and returns its output, whether or not it succeeded.
     pub fn output(&self) -> Result<CommandOutput, ToolError> {
+        self.output_bytes().map(|(output, stdout)| CommandOutput {
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            ..output
+        })
+    }
+
+    /// Runs the program and fails unless it exits successfully, returning
+    /// its standard output as bytes, for output that isn't text (an image).
+    pub fn run_bytes(&self) -> Result<Vec<u8>, ToolError> {
+        let (output, stdout) = self.output_bytes()?;
+        if output.success {
+            Ok(stdout)
+        } else {
+            Err(self.failure(&output))
+        }
+    }
+
+    /// The program's output, with standard output as bytes beside it rather than in it.
+    fn output_bytes(&self) -> Result<(CommandOutput, Vec<u8>), ToolError> {
         let started_at = SystemClock.now().as_millis();
         let start = Instant::now();
         let result = self.output_inner();
@@ -232,7 +251,9 @@ impl Invocation {
                 .to_owned(),
             started_at: u64::try_from(started_at).unwrap_or_default(),
             duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-            success: result.as_ref().is_ok_and(|output| output.success),
+            success: result
+                .as_ref()
+                .is_ok_and(|(output, _stdout)| output.success),
         };
         let mut recent = ACTIVITY
             .lock()
@@ -274,7 +295,7 @@ impl Invocation {
         command
     }
 
-    fn output_inner(&self) -> Result<CommandOutput, ToolError> {
+    fn output_inner(&self) -> Result<(CommandOutput, Vec<u8>), ToolError> {
         let start = Instant::now();
         let program = self.display();
         self.check_cancelled(&program)?;
@@ -359,13 +380,17 @@ impl Invocation {
             let _written = writer.join();
         }
         let stdout = join_reader(stdout_reader, &program)?;
-        let stderr = join_reader(stderr_reader, &program)?;
-        Ok(CommandOutput {
-            success: status.success(),
-            code: status.code(),
+        let stderr = String::from_utf8_lossy(&join_reader(stderr_reader, &program)?).into_owned();
+        // Text output, for failure messages, is filled in by `output`.
+        Ok((
+            CommandOutput {
+                success: status.success(),
+                code: status.code(),
+                stdout: String::new(),
+                stderr,
+            },
             stdout,
-            stderr,
-        })
+        ))
     }
 
     /// Formats a non-zero [`CommandOutput`] as [`ToolError::Failed`].
@@ -412,9 +437,9 @@ fn spawn_reader(mut pipe: impl Read + Send + 'static) -> Reader {
     })
 }
 
-fn join_reader(reader: Option<Reader>, program: &str) -> Result<String, ToolError> {
+fn join_reader(reader: Option<Reader>, program: &str) -> Result<Vec<u8>, ToolError> {
     let Some(reader) = reader else {
-        return Ok(String::new());
+        return Ok(Vec::new());
     };
     let bytes = reader
         .join()
@@ -426,7 +451,7 @@ fn join_reader(reader: Option<Reader>, program: &str) -> Result<String, ToolErro
             program: program.to_owned(),
             detail: error.to_string(),
         })?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
 #[cfg(test)]

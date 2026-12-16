@@ -181,6 +181,8 @@ export interface Backend {
   writeTerminal(terminalId: TerminalId, data: string): Promise<void>;
   resizeTerminal(terminalId: TerminalId, rows: number, cols: number): Promise<void>;
   sessionImage(sessionId: SessionId, path: string): Promise<string>;
+  /** A GitHub avatar, from a pull request snapshot's `avatars`, as a data URL. */
+  pullRequestAvatar(url: string): Promise<string>;
   /** Resolves a Markdown file link inside a session to a verified path in its worktree. */
   sessionFilePath(sessionId: SessionId, path: string): Promise<string>;
   /** One of the stream's context images (from `add_context_image`) as a data URL. */

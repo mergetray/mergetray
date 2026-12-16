@@ -68,6 +68,13 @@ MergeTray currently supports **macOS 14 (Sonoma) or later only**.
    to use all cores (or any integer `1`–`100`), `CHECK_MAX_CONCURRENT=<N>` to
    adjust the slot count, or `CHECK_NO_LOCK=1` to skip the cross-worktree lock.
 
+   CI runs the same gate as separate lanes (`./scripts/check.sh --lane rust`,
+   `desktop`, `website`, or `licenses`). On a pull request,
+   `scripts/ci-changes.mjs` picks the lanes from the changed files, so a
+   docs-only change runs none. Only the Rust lane needs macOS; the others run
+   on Linux. The required `check` job passes when every lane passed or was
+   skipped.
+
 ## Architecture and conventions
 
 See [AGENTS.md](AGENTS.md) for architecture rules, Rust and TypeScript

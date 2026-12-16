@@ -18,6 +18,7 @@ import {
   TEXT_TYPES,
   escapeHtml,
   fromMarkdown,
+  htmlComments,
   isBlank,
   makeBlock,
   newId,
@@ -268,6 +269,8 @@ const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
 const MOD_LABEL = IS_MAC ? "⌘" : "Ctrl+";
 
 type Focus = { id: string; offset: number | "end" } | "none" | null;
+/** The blocks before an edit, each with the HTML comments inside it then. */
+type BeforeEdit = readonly { block: Block; inner: readonly string[] }[];
 
 interface Snapshot {
   blocks: Block[];
@@ -325,6 +328,81 @@ export interface ImageStore {
   upload: () => Promise<string[]>;
   /** A kept image as an address an `<img>` shows; rejects with the reason it can't. */
   show: (path: string) => Promise<string>;
+}
+
+/** Two blocks' hidden comments as one, in order. */
+function joinHidden(first: string, second: string): string {
+  if (first === "") return second;
+  if (second === "") return first;
+  return `${first.replace(/\n+$/, "")}${second}`;
+}
+
+/**
+ * Hidden comments moving to another block, ending on their own line: comments that
+ * ended on their block's line would otherwise join the new block's text.
+ */
+function ownLine(hidden: string): string {
+  return hidden === "" || hidden.endsWith("\n") ? hidden : `${hidden.trimEnd()}\n`;
+}
+
+/** HTML comments as hidden comments, each on its own line. */
+function asHidden(comments: readonly string[]): string {
+  return comments.length === 0 ? "" : `\n\n${comments.join("\n")}\n\n`;
+}
+
+/** The HTML comments inside a block's text, caption, cells and contents, in order. */
+function innerComments(b: Block): string[] {
+  const nested = b.body.includes("<!--")
+    ? fromMarkdown(b.body).flatMap((n) => [...htmlComments(n.hidden), ...innerComments(n)])
+    : [];
+  return [b.html, b.cap, ...b.rows.flat()].flatMap(htmlComments).concat(nested);
+}
+
+/**
+ * Comments that an edit inside one block, which the browser makes itself,
+ * deleted with the text around them, go before the block with its hidden
+ * ones, as `rehome` does for edits across blocks.
+ */
+function keepLostComments(b: Block, before: readonly string[]) {
+  const left = new Map<string, number>();
+  for (const c of innerComments(b)) left.set(c, (left.get(c) ?? 0) + 1);
+  const lost = before.filter((c) => {
+    const n = left.get(c) ?? 0;
+    if (n <= 0) return true;
+    left.set(c, n - 1);
+    return false;
+  });
+  if (lost.length > 0) b.hidden = joinHidden(b.hidden, asHidden(lost));
+}
+
+function withoutHtmlComments(html: string): string {
+  if (!html.includes("<!--")) return html;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_COMMENT);
+  let comment = walker.nextNode();
+  while (comment) {
+    const next = walker.nextNode();
+    comment.parentNode?.removeChild(comment);
+    comment = next;
+  }
+  return template.innerHTML;
+}
+
+/**
+ * A copy of a block without its hidden comments, inside its text or before it:
+ * those stay with the original rather than travel with copies. Code holds
+ * comment syntax as escaped text, so it's kept.
+ */
+function withoutComments(b: Block): Block {
+  return {
+    ...b,
+    hidden: "",
+    html: withoutHtmlComments(b.html),
+    cap: withoutHtmlComments(b.cap),
+    rows: b.rows.map((row) => row.map(withoutHtmlComments)),
+    body: b.body.includes("<!--") ? toMarkdown(fromMarkdown(b.body).map(withoutComments)) : b.body,
+  };
 }
 
 /** Whether an image's address is a local path, which only the image store can show. */
@@ -461,6 +539,10 @@ function codeText(node: Node): string {
   return out;
 }
 
+function hasComment(node: Node): boolean {
+  return document.createTreeWalker(node, NodeFilter.SHOW_COMMENT).nextNode() !== null;
+}
+
 /** Keep only the editor's inline tags: b, i, u, s, code, mark, a (web links), br. */
 function clean(html: string): string {
   const d = document.createElement("template");
@@ -498,10 +580,11 @@ function clean(html: string): string {
     if (tag === "a" && !/^(https?:|mailto:)/.test(el.getAttribute("href") ?? ""))
       el.replaceWith(...el.childNodes);
   });
+  // Hidden HTML comments have no text but are content: they save with the block.
   d.content.querySelectorAll("b,i,u,s,code,mark,a,sup,var").forEach((el) => {
-    if (!el.textContent && !el.querySelector("br")) el.remove();
+    if (!el.textContent && !el.querySelector("br") && !hasComment(el)) el.remove();
   });
-  if (!d.content.textContent) return "";
+  if (!d.content.textContent && !hasComment(d.content)) return "";
   return d.innerHTML.replace(/\u200b/g, "").replace(/<br>$/, "");
 }
 
@@ -1196,12 +1279,14 @@ export function createBlockEditor(
     endBurst();
   }
   /** Wrap a structural edit: sync, snapshot, mutate, render. */
-  function edit(fn: () => Focus | undefined, focus?: Focus) {
+  function edit(fn: () => Focus | undefined, focus?: Focus, keepHidden = true) {
     syncAll();
     pushHist();
     endBurst();
     const previous = focusState();
+    const before = commentsBefore();
     let f = fn();
+    if (keepHidden) rehome(before);
     if (f === undefined) f = focus ?? null;
     if (
       (f === "none" || f === null) &&
@@ -1213,6 +1298,43 @@ export function createBlockEditor(
       f = previous;
     render(f);
     changed();
+  }
+  // Edits change blocks in place, so the comments inside them are read first.
+  function commentsBefore(): BeforeEdit {
+    return blocks.map((block) => ({ block, inner: innerComments(block) }));
+  }
+  /**
+   * Hidden comments of blocks an edit removed move to the next block that's
+   * left, or to an empty paragraph at the end, so deleting or merging text
+   * doesn't drop a bot's markers. Comments inside text the edit deleted, or
+   * turned into code, go before their block, or with its hidden ones if it's
+   * gone; comments moved to another block, as when two merge, stay there.
+   */
+  function rehome(before: BeforeEdit) {
+    const left = new Set(blocks.map((b) => b.id));
+    // How many of each inner comment the edit lost.
+    const lost = new Map<string, number>();
+    for (const { inner } of before) for (const c of inner) lost.set(c, (lost.get(c) ?? 0) + 1);
+    for (const c of blocks.flatMap(innerComments)) lost.set(c, (lost.get(c) ?? 0) - 1);
+    const take = (inner: readonly string[]) =>
+      inner.filter((c) => {
+        const n = lost.get(c) ?? 0;
+        if (n <= 0) return false;
+        lost.set(c, n - 1);
+        return true;
+      });
+    let carried = "";
+    for (const { block: b, inner } of before) {
+      if (!left.has(b.id)) {
+        if (b.hidden !== "") carried = joinHidden(carried, ownLine(b.hidden));
+        carried = joinHidden(carried, asHidden(take(inner)));
+        continue;
+      }
+      const kept = byId(b.id);
+      if (kept) kept.hidden = joinHidden(joinHidden(carried, kept.hidden), asHidden(take(inner)));
+      carried = "";
+    }
+    if (carried !== "") blocks.push(makeBlock("p", "", { hidden: carried }));
   }
   function changed() {
     window.clearTimeout(changeTimer);
@@ -1418,6 +1540,7 @@ export function createBlockEditor(
     pushHist();
     endBurst();
     const { si, so, ei, eo } = info;
+    const before = commentsBefore();
     const first = at(si);
     const last = at(ei);
     let focus: { id: string; offset: number };
@@ -1430,7 +1553,8 @@ export function createBlockEditor(
         first.html = clean(sliceHtml(first, 0, so) + sliceHtml(first, eo, Infinity));
         focus = { id: first.id, offset: so };
       } else {
-        const n = makeBlock("p");
+        const n = makeBlock("p", "", { hidden: ownLine(first.hidden) });
+        first.hidden = "";
         blocks.splice(si, 1, n);
         focus = { id: n.id, offset: 0 };
       }
@@ -1450,7 +1574,8 @@ export function createBlockEditor(
         blocks.splice(si, ei - si);
         focus = { id: last.id, offset: 0 };
       } else {
-        const n = makeBlock("p");
+        const n = makeBlock("p", "", { hidden: ownLine(first.hidden) });
+        first.hidden = "";
         blocks.splice(si, ei - si + 1, n);
         focus = { id: n.id, offset: 0 };
       }
@@ -1460,6 +1585,7 @@ export function createBlockEditor(
       blocks.push(n);
       focus = { id: n.id, offset: 0 };
     }
+    rehome(before);
     selected.clear();
     render(focus);
     changed();
@@ -1520,7 +1646,8 @@ export function createBlockEditor(
     if (closestIn(active, ".cap, .cell") || foreign(active)) return;
     let list: Block[];
     let info: RangeInfo | null = null;
-    if (selected.size) list = blocks.filter((b) => selected.has(b.id)).map((b) => ({ ...b }));
+    // Hidden comments stay where they are rather than travel with copies.
+    if (selected.size) list = blocks.filter((b) => selected.has(b.id)).map(withoutComments);
     else {
       info = rangeInfo();
       if (!isCross(info)) return;
@@ -1534,7 +1661,7 @@ export function createBlockEditor(
             k === 0 ? span.so : 0,
             span.si + k === span.ei ? span.eo : Infinity,
           );
-        return c;
+        return withoutComments(c);
       });
     }
     e.preventDefault();
@@ -1702,7 +1829,7 @@ export function createBlockEditor(
       const list = blocks.filter((b) => ids.has(b.id));
       const lastBlock = list[list.length - 1];
       if (!lastBlock) return "none";
-      const copies = list.map((b) => ({ ...structuredClone(b), id: newId() }));
+      const copies = list.map((b) => ({ ...withoutComments(structuredClone(b)), id: newId() }));
       blocks.splice(idx(lastBlock.id) + 1, 0, ...copies);
       selected = new Set(copies.map((c) => c.id));
       return "none";
@@ -2656,22 +2783,34 @@ export function createBlockEditor(
     const cell = closestIn(e.target, ".cell");
     if (cell) {
       const b = blockOf(cell);
-      if (b) syncOne(b);
+      if (b) {
+        const inner = innerComments(b);
+        syncOne(b);
+        keepLostComments(b, inner);
+      }
       changed();
       return;
     }
     const ce = closestIn(e.target, ".cap") ?? curCe();
     const b = ce && blockOf(ce);
     if (!ce || !b) return;
-    if (!ce.textContent && !ce.querySelector("img")) ce.innerHTML = "";
+    const inner = innerComments(b);
+    // An emptied block loses the browser's stray <br>s, but not the hidden comments it holds.
+    if (!ce.textContent && !ce.querySelector("img")) {
+      [...ce.childNodes].forEach((n) => {
+        if (n.nodeType !== Node.COMMENT_NODE && !hasComment(n)) n.remove();
+      });
+    }
     if (ce.classList.contains("cap")) {
       const cap = clean(ce.innerHTML);
       if (cap !== b.cap) stale(b.id);
       b.cap = cap;
+      keepLostComments(b, inner);
       changed();
       return;
     }
     syncOne(b);
+    keepLostComments(b, inner);
     paintCode(b);
     if (b.type === "math") repaintSoon(b);
     const c = caretInfo(ce);
@@ -3459,8 +3598,11 @@ export function createBlockEditor(
     const { before, after } = splitAtCaret(ce);
     b.html = before;
     const i = idx(b.id);
-    if (!before && b.type === "p") blocks.splice(i, 1, ...parsed);
-    else blocks.splice(i + 1, 0, ...parsed);
+    if (!before && b.type === "p") {
+      // The pasted blocks take the paragraph's place, and its hidden comments.
+      only.hidden = joinHidden(ownLine(b.hidden), only.hidden);
+      blocks.splice(i, 1, ...parsed);
+    } else blocks.splice(i + 1, 0, ...parsed);
     if (after) {
       if (TEXT_TYPES.has(lastNew.type) && !isLiteral(lastNew))
         lastNew.html = clean(lastNew.html + after);
@@ -4040,11 +4182,15 @@ export function createBlockEditor(
     replace: async (next: string, animate: boolean) => {
       closePops();
       hideFmtForce();
-      edit(() => {
-        blocks = parse(next);
-        selected.clear();
-        return "none";
-      });
+      edit(
+        () => {
+          blocks = parse(next);
+          selected.clear();
+          return "none";
+        },
+        undefined,
+        false,
+      );
       if (!animate || reducedMotion()) return;
       await writeIn();
     },

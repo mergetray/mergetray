@@ -2,6 +2,7 @@ import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { Repository } from "../bindings/Repository";
 import type { SessionProvider } from "../bindings/SessionProvider";
+import type { StreamDetail } from "../bindings/StreamDetail";
 
 export function repositoryName(repository: Repository | undefined): string {
   return repository?.repo?.name ?? repository?.clonePath.split("/").pop() ?? "No repository";
@@ -33,4 +34,35 @@ export function needsAgentConfigPrompt(
   if (provider === "antigravity") return trusted !== true;
   if (trusted !== null) return false;
   return !(provider === "codex" && view.codexConfigTrusted);
+}
+
+/**
+ * Whether the stream can still change repository: nothing ties it to one yet
+ * (no worktree, pull request, or session). The core refuses a worktree or a
+ * pull request; sessions ran in the repository's code.
+ */
+export function canChangeRepository(detail: StreamDetail): boolean {
+  return detail.environment === null && detail.pullRequest === null && detail.sessions.length === 0;
+}
+
+/** Where a repository move from the first-session picker stands. */
+export interface RepositoryMove {
+  pending: boolean;
+  failed: boolean;
+  /** The repository last asked for; `undefined` when none was. */
+  requested: RepositoryId | null | undefined;
+}
+
+/**
+ * Whether the first session must wait for a repository move: while it runs,
+ * after it fails (until the person picks again), and until the stream's detail
+ * shows the new repository. Starting sooner could prepare the old one.
+ */
+export function waitingOnRepositoryMove(
+  move: RepositoryMove,
+  current: RepositoryId | null,
+): boolean {
+  return (
+    move.pending || move.failed || (move.requested !== undefined && move.requested !== current)
+  );
 }

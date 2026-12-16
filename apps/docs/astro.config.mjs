@@ -4,10 +4,13 @@ import starlightLlmsTxt from "starlight-llms-txt";
 
 // The docs are one part of mergetray.com. `scripts/build-website.mjs` copies
 // this build into the Pages site at /docs, beside the home page and /updates.
+
 export default defineConfig({
   site: "https://mergetray.com",
   base: "/docs",
   trailingSlash: "always",
+  // The website's dev server links and redirects here by this IPv4 address.
+  server: { host: "127.0.0.1" },
   integrations: [
     starlight({
       title: "MergeTray Docs",
@@ -17,8 +20,11 @@ export default defineConfig({
       favicon: "/icon.png",
       customCss: ["./src/styles/theme.css"],
       components: {
-        // Links back to the rest of mergetray.com.
+        // The same links as the rest of mergetray.com's header.
         SocialIcons: "./src/components/SiteLinks.astro",
+        // Like the rest of the site, follow the system's light or dark setting.
+        ThemeProvider: "./src/components/ThemeProvider.astro",
+        ThemeSelect: "./src/components/ThemeSelect.astro",
       },
       head: [
         {

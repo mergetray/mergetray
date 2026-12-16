@@ -69,6 +69,7 @@ export const tauriBackend: Backend = {
   writeTerminal: (terminalId, data) => call("write_terminal", { terminalId, data }),
   resizeTerminal: (terminalId, rows, cols) => call("resize_terminal", { terminalId, rows, cols }),
   sessionImage: (sessionId, path) => call("session_image", { sessionId, path }),
+  pullRequestAvatar: (url) => call("pull_request_avatar", { url }),
   sessionFilePath: (sessionId, path) => call("session_file_path", { sessionId, path }),
   contextImage: (streamId, path) => call("context_image", { streamId, path }),
   sessionDetail: (sessionId) => call("session_detail", { sessionId }),

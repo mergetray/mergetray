@@ -1132,3 +1132,78 @@ fn purging_archived_parent_recomputes_surviving_child_parent_relation() {
         detail.events
     );
 }
+
+#[test]
+fn a_stream_cant_move_while_its_worktree_is_being_prepared() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let h = harness();
+    let first = h.register_clone("prepare-first");
+    let second = h.register_clone("prepare-second");
+    let stream = h.create("Preparing", Some(first.repository), None);
+
+    // Hold the fetch that starts preparation until the gate opens. MergeTray
+    // turns off hooks, but a fetch from a local origin runs `uploadpack`.
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let gate = dir.path().join("gate");
+    let wrapper = dir.path().join("upload-pack");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -f '{}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\nexec git-upload-pack \"$@\"\n",
+            started.display(),
+            gate.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &first.clone,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            wrapper.to_str().unwrap(),
+        ],
+    );
+
+    let core = h.core.clone();
+    let preparing = std::thread::spawn(move || {
+        core.dispatch(
+            Actor::Human,
+            Action::EnsureEnvironment { stream_id: stream },
+        )
+    });
+    for _ in 0..400 {
+        if started.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(started.exists(), "the worktree never started");
+
+    let refused = h
+        .dispatch(Action::MoveStream {
+            stream_id: stream,
+            repository_id: Some(second.repository),
+        })
+        .unwrap_err();
+    let error = ApiError::from(refused);
+    assert_eq!(error.kind, ApiErrorKind::Conflict);
+    assert!(
+        error.message.contains("being prepared"),
+        "unexpected error: {}",
+        error.message
+    );
+
+    std::fs::write(&gate, "").unwrap();
+    let _prepared = preparing.join().unwrap().unwrap();
+    let detail = h.detail(stream);
+    assert_eq!(detail.summary.stream.repository_id, Some(first.repository));
+    assert_eq!(
+        detail.environment.unwrap().environment.repository_id,
+        Some(first.repository)
+    );
+    let log = h.log("move_stream");
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].status, ActionStatus::Failed);
+}

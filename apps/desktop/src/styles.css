@@ -1764,6 +1764,17 @@
   margin-top: calc((1lh - 15px) / 2);
 }
 
+/* Collapsible sections space like GitHub's: apart from what's around them, and from their summary. */
+.prose * + details,
+.prose details > summary + * {
+  margin-top: 8px;
+}
+
+.prose summary {
+  display: list-item;
+  cursor: pointer;
+}
+
 .prose blockquote {
   padding-left: 12px;
   border-left: 3px solid var(--border-strong);
@@ -6786,6 +6797,10 @@ button.action-summary:hover .action-chevron {
   overflow-x: auto;
 }
 .overview-table {
+  /* The title's start: cell padding, then the marker column and the gap after it. */
+  --overview-cell-start: 12px;
+  --overview-marker: 10px;
+  --overview-gap: 6px;
   width: 100%;
   min-width: 640px;
   border-collapse: collapse;
@@ -6800,28 +6815,43 @@ button.action-summary:hover .action-chevron {
   font-weight: 500;
   border-bottom: 1px solid var(--border);
 }
+/* Lines up with the title. */
 .overview-table th:first-child {
-  width: 26%;
+  padding-left: calc(var(--overview-cell-start) + var(--overview-marker) + var(--overview-gap));
 }
+/* Fits the widest next move across all group tables (set from Home), capped. */
 .overview-table th:nth-child(2) {
-  width: 25%;
+  width: min(var(--overview-next-width, 28%), 40%);
+}
+.overview-table td:nth-child(2),
+.overview-table td:nth-child(2) button {
+  font-weight: 400;
+}
+/* Sized to its text, not the column, so Home measures each entry's own width
+   instead of feeding the column's current width back into itself. */
+.overview-next-content {
+  width: max-content;
+  max-width: 100%;
 }
 .overview-table th:nth-child(3) {
-  width: 31%;
+  width: 22%;
 }
 .overview-table th:nth-child(4) {
-  width: 12%;
+  width: 9%;
   padding-inline: 10px;
 }
 .overview-table th:last-child {
-  width: 6%;
+  width: 48px;
   padding: 0;
 }
 .overview-table td {
-  padding: 14px;
+  height: 56px;
+  padding: 8px 14px;
   vertical-align: middle;
   border-bottom: 1px solid var(--border);
-  overflow-wrap: break-word;
+}
+.overview-table td:first-child {
+  padding-left: var(--overview-cell-start);
 }
 .overview-table tr:last-child td {
   border-bottom: 0;
@@ -6840,31 +6870,51 @@ button.action-summary:hover .action-chevron {
 .overview-table tbody tr:hover {
   background: var(--surface-hover);
 }
+
+/* Every line in a cell is one line: long text truncates and shows in full on hover. */
+.overview-line {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
 .overview-title,
 .overview-delivery {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.overview-delivery-meta {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-top: 4px;
+  gap: var(--overview-gap);
   min-width: 0;
-}
-.overview-delivery-author {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.overview-delivery-meta .diff-stat {
+.overview-title > svg {
   flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted);
+}
+.overview-title + .overview-context {
+  margin-top: 3px;
+  padding-left: calc(var(--overview-marker) + var(--overview-gap));
+}
+.overview-marker {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--overview-marker);
+}
+.overview-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
 }
 .overview-title button {
   min-width: 0;
+  overflow: hidden;
   border: 0;
   padding: 0;
   background: transparent;
@@ -6875,6 +6925,30 @@ button.action-summary:hover .action-chevron {
 .overview-title button:hover {
   text-decoration: underline;
 }
+/* At narrow widths the diff stat gives way first, then the state badge; the PR
+   link keeps its width. Both cut off with "…", and the cell clips the rest.
+   The clip box is padded out by 3px (and pulled back with a negative margin,
+   so layout is unchanged) so the PR link's focus ring (2px at a 1px offset)
+   isn't clipped. overflow-clip-margin would do this, but WebKit lacks it. */
+.overview-delivery {
+  overflow: hidden;
+  padding: 3px;
+  margin: -3px;
+}
+.overview-delivery > button {
+  flex: none;
+}
+.overview-delivery-state {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.overview-delivery .diff-stat {
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+}
 .overview-context {
   font-size: 11px;
   color: var(--text-muted);
@@ -6883,29 +6957,12 @@ button.action-summary:hover .action-chevron {
 button.overview-context:hover {
   color: var(--text);
 }
-.overview-delivery + .overview-context,
-.overview-delivery-meta + .overview-context,
-.overview-title + .overview-context {
-  margin-top: 4px;
-}
-
 .overview-table td:last-child {
   padding: 8px 12px 8px 4px;
   text-align: right;
 }
-.overview-title {
-  flex-wrap: nowrap;
-}
-.overview-title .row-title {
-  min-width: 0;
-}
 .overview-table button {
   font-weight: inherit;
-}
-
-.overview-title .row-title {
-  display: flex;
-  flex-direction: column;
 }
 
 /* ---- Context doc: the stream's title, linked issues, and a block editor ---- */
@@ -8800,6 +8857,165 @@ button.overview-context:hover {
   text-align: left;
 }
 
+/* "What should we build in widgets?": the repository is part of the question,
+   so it's settled before the prompt. Its name opens a searchable list. */
+.session-start-question {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.session-start-question-error {
+  width: 100%;
+  margin: -8px 0 16px;
+  text-align: left;
+}
+
+.repository-chooser-button {
+  display: inline;
+  max-width: 100%;
+  margin: 0 -4px;
+  padding: 0 4px;
+  border-radius: 6px;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline dotted;
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 6px;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease-out,
+    text-decoration-color 0.12s ease-out;
+}
+
+.repository-chooser-button:hover:not(:disabled),
+.repository-chooser-button[data-open] {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  text-decoration-color: var(--accent);
+}
+
+.repository-chooser-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.repository-chooser-button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.repository-chooser-panel {
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font: 400 13px/18px var(--font-sans);
+  text-align: left;
+}
+
+.repository-chooser-search {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* The search is the panel's only field and holds the caret while it's open;
+   a focus ring around it would box in the panel's top. */
+@layer utilities {
+  .repository-chooser-search > span {
+    box-shadow: none !important;
+  }
+}
+
+.repository-chooser-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 264px;
+  padding: 6px 0;
+  overflow-y: auto;
+}
+
+.repository-chooser-option,
+.repository-chooser-action {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  color: var(--text);
+  text-align: left;
+  cursor: default;
+}
+
+.repository-chooser-option[data-active],
+.repository-chooser-action:hover,
+.repository-chooser-action:focus-visible {
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.repository-chooser-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text-muted);
+}
+
+.repository-chooser-name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repository-chooser-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repository-chooser-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.repository-chooser-empty {
+  padding: 7px 10px;
+  color: var(--text-muted);
+}
+
+.repository-chooser-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.repository-chooser-action {
+  color: var(--text-muted);
+}
+
+.repository-chooser-action:hover {
+  color: var(--text);
+}
+
 .session-start-mark {
   width: 44px;
   height: 44px;
@@ -8824,6 +9040,7 @@ button.overview-context:hover {
 .session-start-launching .session-start-title {
   opacity: 0;
   transform: translateY(-6px);
+  pointer-events: none;
 }
 
 /* Spaced as in the running session's footer, so the slide lands exactly on it. */
@@ -11622,6 +11839,13 @@ button.overview-context:hover {
 .prp-av svg {
   width: 14px;
   height: 14px;
+}
+
+.prp-av img {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
 }
 
 .prp-av[data-bot="true"] {

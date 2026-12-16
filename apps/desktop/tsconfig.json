@@ -23,5 +23,5 @@
     "useUnknownInCatchVariables": true,
     "allowUnreachableCode": false
   },
-  "include": ["src", "vite.config.ts", "eslint.config.js"]
+  "include": ["src", "vite.config.ts", "vite.website.config.ts", "eslint.config.js"]
 }

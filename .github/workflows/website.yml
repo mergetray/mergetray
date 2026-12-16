@@ -5,6 +5,9 @@ on:
     paths:
       - apps/docs/**
       - apps/website/**
+      # The site builds through the app's Vite config.
+      - apps/desktop/vite.website.config.ts
+      - apps/desktop/vite.config.ts
       - scripts/build-website.mjs
       - scripts/build-website.test.mjs
       - scripts/publish-update.mjs

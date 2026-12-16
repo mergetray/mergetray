@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch } from "../api/queries";
+import { useDispatch, usePullRequestAvatar } from "../api/queries";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { ChecksState } from "../bindings/ChecksState";
 import type { Deployment } from "../bindings/Deployment";
@@ -155,14 +155,45 @@ function OpenLink({ url, label }: { url: string; label: string }) {
   );
 }
 
-/** A person's or bot's mark on the timeline's rail. */
-export function Avatar({ login, bot = false }: { login: string | null; bot?: boolean }) {
+/** The timeline's avatar addresses by login, from the snapshot it shows. */
+const AvatarUrls = createContext<PullRequestSnapshot["avatars"]>({});
+
+/**
+ * A person's or bot's mark on the timeline's rail: their GitHub avatar, or
+ * their initials while it loads, when there's none, or when it won't show.
+ */
+export function Avatar({
+  login,
+  bot = false,
+  url,
+}: {
+  login: string | null;
+  bot?: boolean;
+  /** The avatar's address; the timeline's own when not given. */
+  url?: string | undefined;
+}) {
+  const known = useContext(AvatarUrls);
+  const address = url ?? (login === null ? undefined : known[login]);
+  const image = usePullRequestAvatar(address ?? null);
+  const [broken, setBroken] = useState<string | null>(null);
+  const src = image.data ?? null;
   return (
     <span className="prp-av" data-bot={bot ? "true" : undefined} aria-hidden="true">
-      {(login ?? "?")
-        .replace(/\[bot\]$/, "")
-        .slice(0, 2)
-        .toUpperCase()}
+      {src !== null && src !== broken ? (
+        <img
+          src={src}
+          alt=""
+          draggable={false}
+          onError={() => {
+            setBroken(src);
+          }}
+        />
+      ) : (
+        (login ?? "?")
+          .replace(/\[bot\]$/, "")
+          .slice(0, 2)
+          .toUpperCase()
+      )}
     </span>
   );
 }
@@ -486,49 +517,51 @@ export function PullRequestTimeline({
   );
   return (
     <ThreadLinksContext value={{ comments: localComments ?? new Map(), onShowComment }}>
-      {entries(s.timeline).map((entry, index) =>
-        entry.kind === "commits" ? (
-          <Event key={`commits-${String(index)}`} icon={<CommitIcon />}>
-            <span>
-              <b>{entry.items[0]?.actor ?? "Someone"}</b> added{" "}
-              {entry.items.length === 1 ? "1 commit" : `${String(entry.items.length)} commits`}{" "}
-              <When at={entry.items.at(-1)?.occurredAt ?? ""} />
+      <AvatarUrls.Provider value={s.avatars}>
+        {entries(s.timeline).map((entry, index) =>
+          entry.kind === "commits" ? (
+            <Event key={`commits-${String(index)}`} icon={<CommitIcon />}>
+              <span>
+                <b>{entry.items[0]?.actor ?? "Someone"}</b> added{" "}
+                {entry.items.length === 1 ? "1 commit" : `${String(entry.items.length)} commits`}{" "}
+                <When at={entry.items.at(-1)?.occurredAt ?? ""} />
+              </span>
+              <ul className="prp-commits">
+                {entry.items.map((commit, at) => (
+                  <li key={`${commit.occurredAt}-${String(at)}`}>
+                    {commit.sha !== null && <code className="prp-sha">{commit.sha}</code>}
+                    <span>{commit.text.replace(/^Commit: /, "")}</span>
+                  </li>
+                ))}
+              </ul>
+            </Event>
+          ) : (
+            <TimelineEntry
+              key={`${entry.item.occurredAt}-${String(index)}`}
+              item={entry.item}
+              threads={threadsOf(entry.item.id)}
+              base={s.baseBranch}
+            />
+          ),
+        )}
+        {loose.length > 0 && (
+          <li className="prp-item">
+            <span className="prp-av" aria-hidden="true">
+              <ChatIcon />
             </span>
-            <ul className="prp-commits">
-              {entry.items.map((commit, at) => (
-                <li key={`${commit.occurredAt}-${String(at)}`}>
-                  {commit.sha !== null && <code className="prp-sha">{commit.sha}</code>}
-                  <span>{commit.text.replace(/^Commit: /, "")}</span>
-                </li>
-              ))}
-            </ul>
-          </Event>
-        ) : (
-          <TimelineEntry
-            key={`${entry.item.occurredAt}-${String(index)}`}
-            item={entry.item}
-            threads={threadsOf(entry.item.id)}
-            base={s.baseBranch}
-          />
-        ),
-      )}
-      {loose.length > 0 && (
-        <li className="prp-item">
-          <span className="prp-av" aria-hidden="true">
-            <ChatIcon />
-          </span>
-          <div className="prp-card">
-            <div className="prp-card-h">
-              <b>Review comments</b>
+            <div className="prp-card">
+              <div className="prp-card-h">
+                <b>Review comments</b>
+              </div>
+              <div className="prp-threads prp-threads-only">
+                {loose.map((thread) => (
+                  <Thread key={thread.id ?? thread.createdAt} thread={thread} />
+                ))}
+              </div>
             </div>
-            <div className="prp-threads prp-threads-only">
-              {loose.map((thread) => (
-                <Thread key={thread.id ?? thread.createdAt} thread={thread} />
-              ))}
-            </div>
-          </div>
-        </li>
-      )}
+          </li>
+        )}
+      </AvatarUrls.Provider>
     </ThreadLinksContext>
   );
 }
@@ -844,7 +877,7 @@ export function MergeBox({
               <div className="prp-rqs">
                 {s.reviewRequestedFrom.map((login) => (
                   <span key={login} className="prp-rq">
-                    <Avatar login={login} />@{login}{" "}
+                    <Avatar login={login} url={s.avatars[login]} />@{login}{" "}
                     <span className="prp-time">· review requested</span>
                   </span>
                 ))}

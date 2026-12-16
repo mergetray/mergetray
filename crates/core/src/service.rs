@@ -147,6 +147,8 @@ pub struct Core {
     pub(crate) review_comment_sync: Mutex<()>,
     /// Cached per-stream local git probe results for fast `stream_detail` refreshes.
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
+    /// GitHub avatars fetched this run, for the pull request page.
+    pub(crate) avatars: Mutex<crate::pulls::AvatarCache>,
     stopping: AtomicBool,
     terminal_events: Sender<TerminalMessage>,
     terminal_persister: Mutex<Option<thread::JoinHandle<()>>>,
@@ -308,6 +310,7 @@ impl Core {
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
             review_comment_sync: Mutex::new(()),
             local_git: Mutex::new(HashMap::new()),
+            avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             runner_signal,
             sync_signal,
             runner_health: Mutex::new(SchedulerHealth::default()),
@@ -1827,6 +1830,15 @@ impl Core {
             if let Some(repository_id) = repository_id {
                 let _repository = db::require_repository(tx, repository_id)?;
             }
+            // Preparation reads the repository outside this transaction; a move
+            // now would leave the new worktree in the old repository.
+            if self.is_preparing(stream_id)? {
+                return Err(CoreError::Conflict {
+                    message: "This stream's working folder is being prepared, so it can't move to another repository now.".to_owned(),
+                    stream_id: Some(stream_id),
+                    repository_id: from,
+                });
+            }
             // A worktree (even a retired one) and a pull request belong to the
             // repository the stream is in now; moving would strand them.
             let pinned_by = if db::environment_for_stream(tx, stream_id)?.is_some() {
@@ -1856,6 +1868,7 @@ impl Core {
             stream.repository_id = repository_id;
             stream.updated_at = self.now();
             db::update_stream(tx, &stream)?;
+            self.follow_repository_default(tx, id, &stream)?;
             db::insert_event(
                 tx,
                 &self.event(

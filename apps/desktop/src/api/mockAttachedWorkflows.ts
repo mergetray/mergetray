@@ -466,6 +466,7 @@ export function createAttachedWorkflowsMock(
       detail: null,
       held: false,
       personStarted: false,
+      origin: "default",
       agent: null,
       askedAboutClose: false,
       switchTo: null,
@@ -482,11 +483,6 @@ export function createAttachedWorkflowsMock(
   }
 
   function replace(run: StreamRun, definition: WorkflowDefinition) {
-    if (!hasFlow(definition)) {
-      run.state = "replaced";
-      create(run.streamId, definition, null);
-      return;
-    }
     const stage = stageOf(run);
     const node =
       (stage === undefined ? undefined : startOf(definition, stage)) ??
@@ -494,7 +490,14 @@ export function createAttachedWorkflowsMock(
       definition.attached?.start ??
       null;
     run.state = "replaced";
-    create(run.streamId, definition, node);
+    create(run.streamId, definition, hasFlow(definition) ? node : null);
+    // As in the core: a stop carries over to the new run.
+    const fresh = runs.get(run.streamId);
+    if (fresh !== undefined && run.held) {
+      fresh.held = true;
+      fresh.state = "needs_you";
+      fresh.detail = "Stopped. Nothing else starts until you continue.";
+    }
   }
 
   /** Moves a run to where its pull request is, as the core does. */
@@ -989,6 +992,32 @@ export function createAttachedWorkflowsMock(
         hasFlow(definition) ? (definition.attached?.start ?? null) : null,
       );
     },
+    /** As in the core: before any work, the new repository's default replaces the old one's. */
+    moved(streamId: string, to: string | null) {
+      const run = runs.get(streamId);
+      if (run === undefined || !isActiveRun(run)) {
+        if (to !== null) this.created(streamId, to);
+        return;
+      }
+      const untouched =
+        run.state !== "running" &&
+        run.steps.length === 0 &&
+        (run.planningSessionId ?? null) === null &&
+        run.switchTo === null;
+      const replaceable = run.origin === "default" || !matchesRepository(run.definition, to);
+      if (!untouched || !replaceable) return;
+      if (to === null) {
+        if (run.held) return;
+        run.state = "replaced";
+        run.detail = "Moved out of its repository.";
+        run.switchTo = null;
+        run.switchToNode = null;
+        run.finishedAt = Date.now();
+        return;
+      }
+      const next = defaultFor(to);
+      if (run.workflowId !== next) replace(run, definitionOf(next));
+    },
     attachForPullRequest(streamId: string, repositoryId: string | null, isTeammate: boolean) {
       if (repositoryId === null) return;
       const existing = runs.get(streamId);
@@ -1027,6 +1056,7 @@ export function createAttachedWorkflowsMock(
       }
       const next = runs.get(streamId);
       if (next === undefined) throw new Error("This workflow can't be attached.");
+      if (next.workflowId === workflowId && next.switchTo === null) next.origin = "person";
       return structuredClone(next);
     },
     /** Build it, as the workflow's build step. False if it isn't planning. */

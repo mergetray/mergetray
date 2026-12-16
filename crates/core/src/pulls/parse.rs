@@ -1,5 +1,7 @@
 //! Parsing GitHub GraphQL pull request responses into a [`PullRequestSnapshot`].
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use super::{
@@ -12,12 +14,12 @@ use crate::domain::RepoRef;
 
 /// Unified single-query pull request fetch (replaces `gh pr view` + separate
 /// review GraphQL query). Variables: `owner`, `name`, `number`.
-pub(crate) const PULL_REQUEST_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number title body url state isDraft headRefName headRefOid baseRefName author{login}reviewDecision mergeable mergeStateStatus mergedAt closedAt updatedAt autoMergeRequest{enabledAt}isInMergeQueue isMergeQueueEnabled additions deletions changedFiles files(first:100){nodes{path additions deletions}}latestReviews(first:100){nodes{author{__typename login}state submittedAt commit{oid}}}reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login}...on Bot{login}...on Mannequin{login}...on Team{slug}...on EnterpriseTeam{slug}}}}headCommit:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{name status conclusion detailsUrl checkSuite{workflowRun{workflow{name}}}}...on StatusContext{context state targetUrl}}}}}}}reviewThreads(first:100){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login}body url createdAt updatedAt diffHunk pullRequestReview{id}}}}pageInfo{hasNextPage endCursor}}timelineItems(last:40,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,REVIEW_REQUESTED_EVENT,DEPLOYED_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ...on IssueComment{createdAt lastEditedAt body author{__typename login}url}...on PullRequestReview{id submittedAt state body author{__typename login}url}...on PullRequestCommit{commit{committedDate messageHeadline abbreviatedOid author{name user{login}}}}...on MergedEvent{createdAt actor{login}commit{abbreviatedOid}}...on DeployedEvent{createdAt actor{login}deployment{environment latestStatus{environmentUrl}}}...on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login}}...on ClosedEvent{createdAt actor{login}}...on ReopenedEvent{createdAt actor{login}}...on ReadyForReviewEvent{createdAt actor{login}}...on ConvertToDraftEvent{createdAt actor{login}}...on ReviewRequestedEvent{createdAt actor{login}requestedReviewer{__typename ...on User{login}...on Bot{login}...on Mannequin{login}...on Team{name}...on EnterpriseTeam{name}}}}}commits(last:3){nodes{commit{oid deployments(last:10){nodes{environment state createdAt creator{login}latestStatus{state environmentUrl createdAt}}}}}}}}rateLimit{remaining limit}}";
+pub(crate) const PULL_REQUEST_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number title body url state isDraft headRefName headRefOid baseRefName author{login avatarUrl(size:64)}reviewDecision mergeable mergeStateStatus mergedAt closedAt updatedAt autoMergeRequest{enabledAt}isInMergeQueue isMergeQueueEnabled additions deletions changedFiles files(first:100){nodes{path additions deletions}}latestReviews(first:100){nodes{author{__typename login avatarUrl(size:64)}state submittedAt commit{oid}}}reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{slug}...on EnterpriseTeam{slug}}}}headCommit:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{name status conclusion detailsUrl checkSuite{workflowRun{workflow{name}}}}...on StatusContext{context state targetUrl}}}}}}}reviewThreads(first:100){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}}}pageInfo{hasNextPage endCursor}}timelineItems(last:40,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,REVIEW_REQUESTED_EVENT,DEPLOYED_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ...on IssueComment{createdAt lastEditedAt body author{__typename login avatarUrl(size:64)}url}...on PullRequestReview{id submittedAt state body author{__typename login avatarUrl(size:64)}url}...on PullRequestCommit{commit{committedDate messageHeadline abbreviatedOid author{name user{login avatarUrl(size:64)}}}}...on MergedEvent{createdAt actor{login avatarUrl(size:64)}commit{abbreviatedOid}}...on DeployedEvent{createdAt actor{login avatarUrl(size:64)}deployment{environment latestStatus{environmentUrl}}}...on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login avatarUrl(size:64)}}...on ClosedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReopenedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReadyForReviewEvent{createdAt actor{login avatarUrl(size:64)}}...on ConvertToDraftEvent{createdAt actor{login avatarUrl(size:64)}}...on ReviewRequestedEvent{createdAt actor{login avatarUrl(size:64)}requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{name}...on EnterpriseTeam{name}}}}}commits(last:3){nodes{commit{oid deployments(last:10){nodes{environment state createdAt creator{login}latestStatus{state environmentUrl createdAt}}}}}}}}rateLimit{remaining limit}}";
 
 /// Continuation query for pull requests with more than 100 review threads.
 /// Only fetches the next page of `reviewThreads` without re-fetching the PR body,
 /// files, timeline, deployments, or reviews. Variables: `owner`, `name`, `number`, `endCursor`.
-pub(crate) const REVIEW_THREADS_PAGE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$endCursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login}body url createdAt updatedAt diffHunk pullRequestReview{id}}}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
+pub(crate) const REVIEW_THREADS_PAGE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$endCursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
 
 /// Check every page before delegating merging to GitHub: it only waits for
 /// required checks. Keep the head in the same response as the checks.
@@ -1097,6 +1099,8 @@ pub(crate) fn snapshot(
         .into_iter()
         .flatten()
         .collect();
+    let mut avatars = BTreeMap::new();
+    collect_avatars(value, &mut avatars);
     Ok(PullRequestSnapshot {
         number,
         title: required_text(value, "title")?,
@@ -1144,7 +1148,36 @@ pub(crate) fn snapshot(
         closed_at: optional_text(value, "closedAt"),
         timeline,
         deployments: deployments(value)?,
+        avatars,
     })
+}
+
+/// Every login's avatar address wherever the response has one: authors,
+/// reviewers, and the people and apps in the timeline. The first one found wins.
+fn collect_avatars(value: &Value, avatars: &mut BTreeMap<String, String>) {
+    match value {
+        Value::Object(fields) => {
+            let login = fields.get("login").and_then(Value::as_str);
+            let avatar = fields.get("avatarUrl").and_then(Value::as_str);
+            if let (Some(login), Some(avatar)) = (login, avatar)
+                && !login.is_empty()
+                && !avatar.is_empty()
+            {
+                let _kept = avatars
+                    .entry(login.to_owned())
+                    .or_insert_with(|| avatar.to_owned());
+            }
+            for field in fields.values() {
+                collect_avatars(field, avatars);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_avatars(item, avatars);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
 }
 
 fn pull_request_state(value: &Value) -> Result<PullRequestState, String> {
@@ -1337,6 +1370,45 @@ mod tests {
         assert!(!snapshot.auto_merge);
         assert!(!snapshot.in_merge_queue);
         assert!(!snapshot.merge_queue_enabled);
+    }
+
+    #[test]
+    fn keeps_each_login_s_avatar_from_anywhere_in_the_pull_request() {
+        let mut value = sample();
+        value["author"]["avatarUrl"] = json!("https://avatars.githubusercontent.com/u/1?s=64");
+        value["latestReviews"]["nodes"][0]["author"]["avatarUrl"] =
+            json!("https://avatars.githubusercontent.com/u/2?s=64");
+        value["timelineItems"]["nodes"] = json!([{
+            "__typename": "IssueComment",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "lastEditedAt": null,
+            "body": "Walkthrough",
+            "author": {
+                "__typename": "Bot",
+                "login": "coderabbitai",
+                "avatarUrl": "https://avatars.githubusercontent.com/in/347564?s=64&v=4"
+            },
+            "url": "https://github.com/acme/widgets/pull/12#issuecomment-1"
+        }]);
+        let snapshot = snapshot(&value, &repo(), None).unwrap();
+        assert_eq!(
+            snapshot.avatars,
+            BTreeMap::from([
+                (
+                    "Alice".to_owned(),
+                    "https://avatars.githubusercontent.com/u/1?s=64".to_owned()
+                ),
+                (
+                    "ana".to_owned(),
+                    "https://avatars.githubusercontent.com/u/2?s=64".to_owned()
+                ),
+                (
+                    "coderabbitai".to_owned(),
+                    "https://avatars.githubusercontent.com/in/347564?s=64&v=4".to_owned()
+                ),
+            ])
+        );
+        assert!(PULL_REQUEST_QUERY.contains("author{__typename login avatarUrl(size:64)}"));
     }
 
     #[test]

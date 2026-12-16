@@ -1159,6 +1159,262 @@ fn new_streams_get_the_repositorys_default_and_only_a_person_changes_it() {
         .unwrap();
 }
 
+#[test]
+fn choosing_a_repository_before_work_starts_uses_that_repositorys_default() {
+    let h = harness();
+    let first = h.register_clone("first").repository;
+    let second = h.register_clone("second").repository;
+    let third = h.register_clone("third").repository;
+    let active_name = |stream| {
+        let view = h.detail(stream).attached_workflow;
+        view.run
+            .filter(|run| !matches!(run.state, State::Finished | State::Replaced))
+            .map(|run| run.definition.name)
+    };
+    let probe = h.create("Probe", Some(first), None);
+    let semi = h
+        .detail(probe)
+        .attached_workflow
+        .choices
+        .into_iter()
+        .find(|c| c.name == "Semi-automatic")
+        .unwrap()
+        .workflow_id;
+    let _set = h
+        .dispatch(Action::SetRepositoryWorkflow {
+            repository_id: second,
+            workflow_id: semi,
+            kind: mergetray_core::workflows::RepositoryWorkflowKind::OwnStreams,
+        })
+        .unwrap();
+    let move_to = |stream, repository_id| {
+        h.dispatch(Action::MoveStream {
+            stream_id: stream,
+            repository_id,
+        })
+        .unwrap()
+    };
+
+    // A stream made without a repository gets one when it's chosen.
+    let unplaced = h.create("Unplaced", None, None);
+    assert_eq!(active_name(unplaced), None);
+    let _moved = move_to(unplaced, Some(second));
+    assert_eq!(active_name(unplaced).as_deref(), Some("Semi-automatic"));
+
+    // The wrong repository's default gives way to the right one's, both ways.
+    let wrong = h.create("Wrong repository", Some(first), None);
+    assert_eq!(active_name(wrong).as_deref(), Some("Manual"));
+    let _moved = move_to(wrong, Some(second));
+    assert_eq!(active_name(wrong).as_deref(), Some("Semi-automatic"));
+    let _moved = move_to(wrong, Some(first));
+    assert_eq!(active_name(wrong).as_deref(), Some("Manual"));
+    let runs = h.core.stream_runs(wrong).unwrap();
+    let ended = |run: &&StreamRun| matches!(run.state, State::Finished | State::Replaced);
+    assert_eq!(runs.iter().filter(|run| !ended(run)).count(), 1);
+
+    // Moving to No repository clears an untouched repository default, so picking
+    // another repository afterward gives that repository's default.
+    let via_none = h.create("Via no repo", Some(second), None);
+    assert_eq!(active_name(via_none).as_deref(), Some("Semi-automatic"));
+    let _moved = move_to(via_none, None);
+    assert_eq!(active_name(via_none), None);
+    let _moved = move_to(via_none, Some(first));
+    assert_eq!(active_name(via_none).as_deref(), Some("Manual"));
+
+    // A global workflow a person chose stays, even when moving to another
+    // repository or to No repository.
+    let chosen = h.create("Chosen", Some(first), None);
+    attach(&h, chosen, semi).unwrap();
+    let _moved = move_to(chosen, Some(third));
+    assert_eq!(active_name(chosen).as_deref(), Some("Semi-automatic"));
+    let _moved = move_to(chosen, None);
+    assert_eq!(active_name(chosen).as_deref(), Some("Semi-automatic"));
+
+    // A repository-scoped workflow is cleared when moving to No repository and
+    // replaced by the destination's default when moving to another repository.
+    let scoped_def = draft(
+        &h,
+        first,
+        (
+            vec![
+                planning(),
+                agent("build", "reply built", Stage::Build, true, false),
+                done(),
+            ],
+            vec![
+                edge("planning", "build", "build"),
+                edge("build", "next", "end"),
+            ],
+        ),
+    );
+    let scoped = scoped_def.id;
+    approve(&h, scoped);
+
+    let scoped_to_none = h.create("Scoped to none", Some(first), None);
+    attach(&h, scoped_to_none, scoped).unwrap();
+    assert_eq!(
+        active_name(scoped_to_none).as_deref(),
+        Some(scoped_def.name.as_str())
+    );
+    let _moved = move_to(scoped_to_none, None);
+    assert_eq!(active_name(scoped_to_none), None);
+
+    let scoped_to_second = h.create("Scoped to second", Some(first), None);
+    attach(&h, scoped_to_second, scoped).unwrap();
+    let _moved = move_to(scoped_to_second, Some(second));
+    assert_eq!(
+        active_name(scoped_to_second).as_deref(),
+        Some("Semi-automatic")
+    );
+
+    let log = h.log("move_stream");
+    assert!(
+        log.iter()
+            .all(|record| record.status == ActionStatus::Succeeded)
+    );
+}
+
+#[test]
+fn a_move_tells_a_persons_choice_from_an_inherited_default_and_keeps_a_stop() {
+    let h = harness();
+    let first = h.register_clone("first").repository;
+    let second = h.register_clone("second").repository;
+    let probe = h.create("Probe", Some(first), None);
+    let choices = h.detail(probe).attached_workflow.choices;
+    let id_of = |name: &str| choices.iter().find(|c| c.name == name).unwrap().workflow_id;
+    let (manual, semi) = (id_of("Manual"), id_of("Semi-automatic"));
+    let set_default = |repository_id, workflow_id| {
+        let _set = h
+            .dispatch(Action::SetRepositoryWorkflow {
+                repository_id,
+                workflow_id,
+                kind: mergetray_core::workflows::RepositoryWorkflowKind::OwnStreams,
+            })
+            .unwrap();
+    };
+    let move_to = |stream, repository_id| {
+        let _moved = h
+            .dispatch(Action::MoveStream {
+                stream_id: stream,
+                repository_id,
+            })
+            .unwrap();
+    };
+    let active = |stream| {
+        h.core
+            .stream_runs(stream)
+            .unwrap()
+            .into_iter()
+            .find(|run| !matches!(run.state, State::Finished | State::Replaced))
+    };
+    let active_name = |stream| active(stream).map(|run| run.definition.name);
+
+    // A person's choice stays, even after it becomes the repository's default.
+    let chosen = h.create("Chosen", Some(first), None);
+    attach(&h, chosen, semi).unwrap();
+    // Older versions didn't save whether a person picked the workflow.
+    let mut legacy = serde_json::to_value(active(chosen).unwrap()).unwrap();
+    let _origin = legacy.as_object_mut().unwrap().remove("origin");
+    let legacy: StreamRun = serde_json::from_value(legacy).unwrap();
+    assert_ne!(legacy.origin, active(probe).unwrap().origin);
+    set_default(first, semi);
+    move_to(chosen, Some(second));
+    assert_eq!(active_name(chosen).as_deref(), Some("Semi-automatic"));
+
+    // An inherited default still follows the move after its repository's
+    // default changes.
+    let inherited = h.create("Inherited", Some(first), None);
+    assert_eq!(active_name(inherited).as_deref(), Some("Semi-automatic"));
+    set_default(first, manual);
+    set_default(second, manual);
+    move_to(inherited, Some(second));
+    assert_eq!(active_name(inherited).as_deref(), Some("Manual"));
+
+    // A stopped run stays stopped through every move.
+    set_default(second, semi);
+    let stopped = h.create("Stopped", Some(first), None);
+    let run = active(stopped).unwrap();
+    let _stopped = h
+        .dispatch(Action::StopStreamRun { run_id: run.id })
+        .unwrap();
+    move_to(stopped, None);
+    assert!(active(stopped).is_some_and(|run| run.held));
+    move_to(stopped, Some(second));
+    let run = active(stopped).unwrap();
+    assert_eq!(run.definition.name, "Semi-automatic");
+    assert!(run.held);
+}
+
+#[test]
+fn moving_cannot_discard_a_queued_start() {
+    let h = harness();
+    let first = h.register_clone("first").repository;
+    let stream = h.create("Queued", Some(first), None);
+    let pending = run(&h, stream);
+    choose(
+        &h,
+        &pending,
+        Choice::StartStateAction {
+            rule_id: "pr-failing-checks".to_owned(),
+            agent: Some(StepAgent::default()),
+            comment_ids: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        h.dispatch(Action::MoveStream {
+            stream_id: stream,
+            repository_id: None
+        })
+        .is_err()
+    );
+    assert_eq!(run(&h, stream).id, pending.id);
+}
+
+#[test]
+fn moving_requires_a_compatible_starting_step() {
+    let h = harness();
+    let first = h.register_clone("first").repository;
+    let second = h.register_clone("second").repository;
+    let build_only = approved(
+        &h,
+        second,
+        line(vec![agent(
+            "build",
+            "reply built",
+            Stage::Build,
+            true,
+            false,
+        )]),
+    );
+    let _set = h
+        .dispatch(Action::SetRepositoryWorkflow {
+            repository_id: second,
+            workflow_id: build_only,
+            kind: mergetray_core::workflows::RepositoryWorkflowKind::OwnStreams,
+        })
+        .unwrap();
+    let id = h.create("Review", Some(first), None);
+    choose(
+        &h,
+        &run(&h, id),
+        Choice::Move {
+            node_id: "review".to_owned(),
+            agent: None,
+            start: false,
+        },
+    )
+    .unwrap();
+    let error = h
+        .dispatch(Action::MoveStream {
+            stream_id: id,
+            repository_id: Some(second),
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("has no"), "{error}");
+    assert_eq!(h.detail(id).summary.stream.repository_id, Some(first));
+}
+
 fn pr_check_loop(h: &Harness, repo: RepositoryId) -> WorkflowId {
     // As in the app. It's how a pull request ends Planning without Build it.
     let stage = Stage::PullRequest;

@@ -396,6 +396,7 @@ fn main() {
             commands::resize_terminal,
             commands::session_detail,
             commands::session_image,
+            commands::pull_request_avatar,
             commands::session_file_path,
             commands::reveal_path,
             commands::context_image,

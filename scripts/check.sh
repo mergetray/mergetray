@@ -6,28 +6,63 @@
 # The Rust and JavaScript checks run as two lanes at once. Each lane's output
 # is shown when the lane finishes, and a failure names the step that failed.
 # Written for the bash 3.2 that macOS ships.
+#
+# CI runs parts of the gate on their own (see .github/workflows/ci.yml):
+#   --lane rust      rustfmt, clippy, Rust tests, bindings are current (macOS only)
+#   --lane desktop   typecheck, desktop build, eslint, prettier, frontend tests
+#   --lane website   website build, script tests
+#   --lane licenses  third-party licenses are current
+# Repeat --lane to run several, one after another. Without it, everything runs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ "$(uname -s)" != "Darwin" ]; then
+TIMEFORMAT='Completed in %3R seconds'
+
+usage() {
+  echo "Usage: ./scripts/check.sh [--print-plan] [--lane rust|desktop|website|licenses]..." >&2
+  exit 2
+}
+
+add_lane() {
+  case "$1" in
+    rust|desktop|website|licenses) selected_lanes="$selected_lanes $1" ;;
+    *) usage ;;
+  esac
+}
+
+# Leaves "$@" intact: the lock below re-runs this script with it.
+print_plan=0
+selected_lanes=""
+lane_next=0
+for arg in "$@"; do
+  if [ "$lane_next" -eq 1 ]; then
+    add_lane "$arg"
+    lane_next=0
+    continue
+  fi
+  case "$arg" in
+    --print-plan) print_plan=1 ;;
+    --lane) lane_next=1 ;;
+    --lane=*) add_lane "${arg#--lane=}" ;;
+    *) usage ;;
+  esac
+done
+[ "$lane_next" -eq 0 ] || usage
+
+# The Rust crates build only on macOS; the other lanes run anywhere.
+needs_macos=1
+case " $selected_lanes " in
+  "  ") ;;
+  *" rust "*) ;;
+  *) needs_macos=0 ;;
+esac
+if [ "$needs_macos" -eq 1 ] && [ "$(uname -s)" != "Darwin" ]; then
   echo "MergeTray currently supports macOS only (detected $(uname -s))." >&2
+  echo "Off macOS, run a lane that doesn't build Rust: --lane desktop, website, or licenses." >&2
   exit 1
 fi
 
-TIMEFORMAT='Completed in %3R seconds'
-
-print_plan=0
-for arg in "$@"; do
-  case "$arg" in
-    --print-plan) print_plan=1 ;;
-    *)
-      echo "Usage: ./scripts/check.sh [--print-plan]" >&2
-      exit 2
-      ;;
-  esac
-done
-
-cores=$(sysctl -n hw.ncpu)
+cores=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN)
 
 default_max_concurrent=1
 if [ -z "${CI:-}" ] && [ -z "${CHECK_NO_LOCK:-}" ]; then
@@ -182,6 +217,11 @@ else
   fi
   rust_jobs=$(( budget > js_jobs ? budget - js_jobs : 1 ))
 fi
+# Selected lanes run one after another, so each gets the whole budget.
+if [ -n "$selected_lanes" ]; then
+  rust_jobs=$budget
+  js_jobs=$budget
+fi
 
 eslint_concurrency=$js_jobs
 if [ "$js_jobs" -le 1 ]; then
@@ -326,10 +366,14 @@ rust_lane() {
     --config 'env.TS_RS_EXPORT_DIR.force=true'
 }
 
-js_lane() {
+website_lane() {
   check "website build" node scripts/build-website.mjs || return
   check "script tests" \
-    node --test "--test-concurrency=$js_jobs" scripts/*.test.mjs || return
+    node --test "--test-concurrency=$js_jobs" scripts/*.test.mjs
+}
+
+# A subshell, so changing directory doesn't affect later lanes.
+desktop_lane() (
   cd apps/desktop
   check "typecheck" pnpm exec tsc --noEmit -p . --incremental || return
   check "desktop build" pnpm exec vite build || return
@@ -337,6 +381,15 @@ js_lane() {
     pnpm exec eslint . --max-warnings 0 --concurrency "$eslint_concurrency" || return
   check "prettier" pnpm exec prettier --check src || return
   check "frontend tests" pnpm exec vitest run --maxWorkers "$js_jobs"
+)
+
+js_lane() {
+  website_lane || return
+  desktop_lane
+}
+
+licenses_lane() {
+  check "third-party licenses are current" node scripts/generate-third-party-licenses.mjs --check
 }
 
 # Copies freshly exported bindings over the committed ones and removes files
@@ -370,8 +423,10 @@ bindings_current() {
 
 # Each lane runs in its own process group (job control), so stopping the
 # script stops everything a lane started.
+# start_lane LANE [LOG]: runs LANE in the background, with output to LOG, or
+# to this script's output if there's no LOG.
 start_lane() {
-  local lane=$1
+  local lane=$1 log=${2:-}
   set -m
   {
     case "${_MERGETRAY_LOCK_FD:-}" in
@@ -384,13 +439,57 @@ start_lane() {
         ;;
     esac
     status=0
-    "${lane}_lane" < /dev/null > "$work/$lane.log" 2>&1 || status=$?
+    if [ -n "$log" ]; then
+      "${lane}_lane" < /dev/null > "$log" 2>&1 || status=$?
+    else
+      "${lane}_lane" < /dev/null || status=$?
+    fi
     echo "$status" > "$work/$lane.status.tmp"
     mv "$work/$lane.status.tmp" "$work/$lane.status"
   } &
   lane_pids="$lane_pids $!"
   set +m
 }
+
+# finish: prints the summary of failed steps and exits.
+finish() {
+  if [ -s "$work/failed" ]; then
+    printf '\n\033[1;31mFailed:\033[0m\n' >&2
+    sed 's/^/  /' "$work/failed" >&2
+    exit 1
+  fi
+  if [ -n "${1:-}" ]; then
+    # A lane stopped without a failing step, which shouldn't happen.
+    printf '\n\033[1;31mThe%s checks stopped unexpectedly.\033[0m\n' "$1" >&2
+    exit 1
+  fi
+  printf '\n\033[1;32mAll checks passed.\033[0m\n'
+  exit 0
+}
+
+# Selected lanes run one at a time, with output as it happens. A failing lane
+# doesn't stop the next, so one run reports every failure. Each still runs in
+# the background through start_lane, so a signal stops it at once and its
+# commands don't hold the lock. (`wait` returns early when a trapped signal
+# arrives; the EXIT trap then stops the lane's process group.)
+if [ -n "$selected_lanes" ]; then
+  failed_lanes=""
+  for lane in $selected_lanes; do
+    printf '\n\033[1;34m━━ %s checks ━━\033[0m\n' "$lane"
+    start_lane "$lane"
+    wait $lane_pids || true
+    lane_pids=""
+    status=$(cat "$work/$lane.status")
+    if [ "$status" -eq 0 ] && [ "$lane" = rust ]; then
+      copy_bindings
+      check "bindings are committed and current" bindings_current || status=$?
+    fi
+    if [ "$status" -ne 0 ]; then
+      failed_lanes="$failed_lanes $lane"
+    fi
+  done
+  finish "$failed_lanes"
+fi
 
 if [ -n "${_MERGETRAY_LOCK_SLOT:-}" ] && [ "$max_concurrent" -gt 1 ]; then
   printf '\033[1mRunning the Rust and JavaScript checks in parallel (slot %s/%s, %s active; Rust: %s jobs, JS: %s workers)…\033[0m\n' \
@@ -399,8 +498,8 @@ else
   printf '\033[1mRunning the Rust and JavaScript checks in parallel (Rust: %s jobs, JS: %s workers)…\033[0m\n' \
     "$CARGO_BUILD_JOBS" "$js_jobs"
 fi
-start_lane rust
-start_lane js
+start_lane rust "$work/rust.log"
+start_lane js "$work/js.log"
 
 title() {
   case $1 in
@@ -433,18 +532,7 @@ lane_pids=""
 copy_bindings
 if [ -z "$failed_lanes" ]; then
   check "bindings are committed and current" bindings_current || true
-  check "third-party licenses are current" node scripts/generate-third-party-licenses.mjs --check || true
+  licenses_lane || true
 fi
 
-if [ -s "$work/failed" ]; then
-  printf '\n\033[1;31mFailed:\033[0m\n' >&2
-  sed 's/^/  /' "$work/failed" >&2
-  exit 1
-fi
-if [ -n "$failed_lanes" ]; then
-  # A lane stopped without a failing step, which shouldn't happen.
-  printf '\n\033[1;31mThe%s checks stopped unexpectedly.\033[0m\n' "$failed_lanes" >&2
-  exit 1
-fi
-
-printf '\n\033[1;32mAll checks passed.\033[0m\n'
+finish "$failed_lanes"

@@ -22,7 +22,7 @@
   --sl-color-hairline-light: #3a3633;
   --sl-color-hairline: #2c2927;
   --sl-color-bg-nav: #151312;
-  --sl-color-bg-sidebar: #151312;
+  --sl-color-bg-sidebar: var(--sl-color-black);
   --sl-color-backdrop-overlay: #121110a8;
 }
 
@@ -44,7 +44,7 @@
   --sl-color-hairline-light: #e4ded5;
   --sl-color-hairline: #ece7df;
   --sl-color-bg-nav: #f6f3ee;
-  --sl-color-bg-sidebar: #f6f3ee;
+  --sl-color-bg-sidebar: var(--sl-color-black);
   --sl-color-backdrop-overlay: #1a171566;
 }
 
@@ -57,20 +57,121 @@ h4,
   letter-spacing: -0.02em;
 }
 
+/* The header matches the home page's: 72px tall, a 32px logo, and the
+   brand set in Manrope at 20px. */
+:root {
+  --sl-nav-height: 72px;
+}
 .site-title {
+  gap: 11px;
   color: var(--sl-color-white);
+  font-size: 20px;
   font-weight: 700;
+  letter-spacing: -0.5px;
 }
 .site-title img {
-  border-radius: 22%;
+  height: 32px;
+  width: 32px;
+  border-radius: 9px;
+}
+@media (max-width: 520px) {
+  :root {
+    --sl-nav-height: 60px;
+  }
+  .site-title {
+    font-size: 17px;
+  }
+  .site-title img {
+    height: 26px;
+    width: 26px;
+  }
+}
+/* Always the edge the home page's header gets once the page scrolls under it
+   (its --line color). */
+header.header {
+  border-bottom: 1px solid #2c2927;
+}
+:root[data-theme="light"] header.header {
+  border-bottom-color: #e4ded5;
+}
+/* No theme picker follows the links, so no divider either. */
+.social-icons::after {
+  display: none;
+}
+.right-group,
+.social-icons {
+  gap: clamp(16px, 2.4vw, 28px) !important;
 }
 
-/* The current page in the sidebar: a quiet tint, not a solid block. */
+/* ---------- The nav: quiet, like the app's sidebar ----------
+   Group names are small labels, pages are even rows, and the current page
+   is a neutral selection rather than a block of color. */
+:root {
+  --mt-nav-hover: #191715;
+  --mt-nav-selected: #2a2725;
+}
+:root[data-theme="light"] {
+  --mt-nav-hover: #f1ede7;
+  --mt-nav-selected: #e4ded5;
+}
+nav.sidebar .top-level > li + li {
+  margin-top: 1.25rem;
+}
+nav.sidebar summary {
+  padding: 0 0.5rem;
+  margin-bottom: 0.25rem;
+}
+nav.sidebar summary .large {
+  font-family: var(--sl-font);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--sl-color-gray-3);
+}
+/* The caret shows where it helps: under the pointer or keyboard focus. */
+nav.sidebar summary .caret {
+  width: 14px;
+  height: 14px;
+  color: var(--sl-color-gray-3);
+  opacity: 0;
+  transition:
+    opacity 150ms ease,
+    transform 0.2s ease-in-out;
+}
+nav.sidebar summary:hover .caret,
+nav.sidebar summary:focus-visible .caret,
+nav.sidebar details:not([open]) > summary .caret {
+  opacity: 1;
+}
+/* No guide lines: indentation is the group. */
+nav.sidebar ul ul li {
+  margin-inline-start: 0.75rem;
+  padding-inline-start: 0;
+  border-inline-start: 0;
+}
+nav.sidebar ul ul li + li {
+  margin-top: 1px;
+}
+nav.sidebar a {
+  padding: 5px 0.5rem;
+  border-radius: 6px;
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--sl-color-gray-2);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+nav.sidebar a:hover {
+  color: var(--sl-color-white);
+  background-color: var(--mt-nav-hover);
+}
 nav.sidebar a[aria-current="page"],
 nav.sidebar a[aria-current="page"]:hover,
 nav.sidebar a[aria-current="page"]:focus {
-  color: var(--sl-color-accent-high);
-  background-color: var(--sl-color-accent-low);
+  font-weight: 500;
+  color: var(--sl-color-white);
+  background-color: var(--mt-nav-selected);
 }
 
 /* Notes and tips stay in the palette. Caution and danger keep their colors. */
@@ -83,4 +184,79 @@ nav.sidebar a[aria-current="page"]:focus {
   --sl-color-asides-text-accent: var(--sl-color-accent-high);
   --sl-color-asides-border: var(--sl-color-accent);
   background-color: var(--sl-color-accent-low);
+}
+
+/* No rule between the page and "On this page". */
+.right-sidebar {
+  border-inline-start: none !important;
+}
+/* The rule under the page title spans the text column, not the whole pane. */
+.content-panel + .content-panel {
+  border-top: none !important;
+}
+.content-panel + .content-panel > .sl-container {
+  border-top: 1px solid var(--sl-color-hairline);
+  padding-top: 1.5rem;
+}
+.content-panel:has(+ .content-panel) {
+  padding-bottom: 0;
+}
+
+/* The page and "On this page", to its right, center together in the room
+   beside the nav. The header's search spans the same block, so their edges
+   line up. */
+@media (min-width: 72rem) {
+  :root {
+    --mt-toc-width: 13rem;
+    /* Outline plus page, never wider than the room beside the nav. In the
+       header, 100% is the header's width, which is the page's too. */
+    --mt-block: min(
+      var(--mt-toc-width) + var(--sl-content-pad-x) + var(--sl-content-width),
+      100% - var(--sl-sidebar-width) - 4rem
+    );
+  }
+  div:has(> .right-sidebar-container) {
+    justify-content: center;
+    padding-inline: 2rem;
+  }
+  .right-sidebar-container {
+    order: 2 !important;
+    margin-inline-start: 0 !important;
+    width: var(--mt-toc-width) !important;
+    flex-shrink: 0;
+  }
+  [data-has-sidebar][data-has-toc] .main-pane {
+    order: 1 !important;
+    flex: 0 1 calc(var(--sl-content-width) + var(--sl-content-pad-x));
+    width: auto !important;
+    min-width: 0;
+  }
+  .right-sidebar-container + .main-pane .sl-container {
+    margin-inline: 0 !important;
+  }
+  /* The block's outer edges: the page's text on the left, the outline's
+     column on the right. */
+  .right-sidebar-panel {
+    padding-inline-end: 0 !important;
+    /* "On this page" lines up with the middle of the page title's first line
+       (Starlight's 1rem, plus 38px). */
+    padding-top: calc(1rem + 38px) !important;
+  }
+  .right-sidebar-container + .main-pane .content-panel {
+    padding-inline-start: 0 !important;
+  }
+  /* The search: from the page's left edge to the outline's right edge. */
+  header.header site-search > button[data-open-modal] {
+    --mt-search-left: calc(
+      var(--sl-sidebar-width) + (100% - var(--sl-sidebar-width) - var(--mt-block)) / 2
+    );
+    position: absolute;
+    top: 50%;
+    left: var(--mt-search-left);
+    /* Stops short of Home, GitHub, Updates, and Download when the block
+       reaches them (about 24rem of links, plus room). */
+    width: min(var(--mt-block), 100% - var(--mt-search-left) - 28rem);
+    max-width: none;
+    transform: translateY(-50%);
+  }
 }
