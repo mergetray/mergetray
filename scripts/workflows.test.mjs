@@ -109,7 +109,7 @@ test("ci.yml keeps the required `check` status as a gate over lanes chosen by ch
     const job = content.slice(content.indexOf(`\n  ${lane}:\n`));
     const runner = job.match(/\n    runs-on: (\S+)/)?.[1];
     assert.ok(
-      lane === "rust" ? runner?.startsWith("macos-") : runner?.startsWith("ubuntu-"),
+      lane === "rust-desktop" ? runner?.startsWith("macos-") : runner?.startsWith("ubuntu-"),
       `Unexpected runner for ${lane}: ${runner}`,
     );
   }

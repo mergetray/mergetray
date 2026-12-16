@@ -1,7 +1,7 @@
 name: CI
 
 # Pull requests run only the lanes their changed files need (scripts/ci-changes.mjs).
-# Pushes to main and manual runs run every lane. Only the Rust lane needs macOS.
+# Pushes to main and manual runs run every lane. Only the desktop Rust lane needs macOS.
 # The `check` job is the required status check: keep it, and don't add a paths
 # filter under `on:`, or pull requests it skips would wait for it forever.
 
@@ -23,7 +23,8 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
-      rust: ${{ steps.lanes.outputs.rust }}
+      rust-core: ${{ steps.lanes.outputs.rust-core }}
+      rust-desktop: ${{ steps.lanes.outputs.rust-desktop }}
       desktop: ${{ steps.lanes.outputs.desktop }}
       website: ${{ steps.lanes.outputs.website }}
       licenses: ${{ steps.lanes.outputs.licenses }}
@@ -50,12 +51,11 @@ jobs:
             node scripts/ci-changes.mjs --all | tee -a "$GITHUB_OUTPUT"
           fi
 
-  rust:
+  rust-core:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    # mergetray-core and mergetray-desktop build only on macOS.
-    runs-on: macos-26
-    timeout-minutes: 45
+    if: needs.changes.outputs.rust-core == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,9 +70,33 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rust-core
 
       - name: Check
-        run: ./scripts/check.sh --lane rust
+        run: ./scripts/check.sh --lane rust-core
+
+  rust-desktop:
+    needs: changes
+    if: needs.changes.outputs.rust-desktop == 'true'
+    # mergetray-desktop builds only on macOS.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust from rust-toolchain.toml
+        run: rustup show active-toolchain
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rust-desktop
+
+      - name: Check
+        run: ./scripts/check.sh --lane rust-desktop
 
   desktop:
     needs: changes
@@ -150,7 +174,7 @@ jobs:
 
   check:
     if: always()
-    needs: [changes, rust, desktop, website, licenses]
+    needs: [changes, rust-core, rust-desktop, desktop, website, licenses]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
