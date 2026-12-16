@@ -444,7 +444,7 @@ impl Core {
         observation: Option<CoreObservation>,
     ) -> Result<ActionOutcome, CoreError> {
         let observed = match observation {
-            Some(CoreObservation::PullRequest(snapshot)) => Some(*snapshot),
+            Some(CoreObservation::PullRequest { snapshot, .. }) => Some(*snapshot),
             _ => None,
         };
         self.attach_pull_request_then(id, stream_id, number, observed, |_tx| Ok(()))
@@ -1069,7 +1069,7 @@ impl Core {
         observation: Option<CoreObservation>,
     ) -> Result<ActionOutcome, CoreError> {
         let observed = match observation {
-            Some(CoreObservation::PullRequest(snapshot)) => Some(*snapshot),
+            Some(CoreObservation::PullRequest { snapshot, ticket }) => Some((*snapshot, ticket)),
             _ => None,
         };
         self.refresh_pull_request_then_with(id, pull_request_id, observed, |_tx| Ok(()))
@@ -1090,15 +1090,24 @@ impl Core {
         &self,
         id: ActionId,
         pull_request_id: PullRequestId,
-        observed: Option<PullRequestSnapshot>,
+        observed: Option<(PullRequestSnapshot, u64)>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), CoreError>,
     ) -> Result<ActionOutcome, CoreError> {
         let current = store::load(&*self.lock()?, pull_request_id)?
             .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
-        let ticket = self.pull_observations.begin();
-        let snapshot = match observed {
-            Some(snapshot) if snapshot.number == current.snapshot.number => snapshot,
-            _ => self.fetch_snapshot(&current.repo, current.snapshot.number)?,
+        // An observation fetched elsewhere keeps the ticket taken before its
+        // fetch: a refresh saved since then is newer than it.
+        let (snapshot, ticket) = match observed {
+            Some((snapshot, ticket)) if snapshot.number == current.snapshot.number => {
+                (snapshot, ticket)
+            }
+            _ => {
+                let ticket = self.pull_observations.begin();
+                (
+                    self.fetch_snapshot(&current.repo, current.snapshot.number)?,
+                    ticket,
+                )
+            }
         };
         let changes = diff(&current.snapshot, &snapshot);
         let outcome = self.commit(id, |tx| {
@@ -1571,6 +1580,8 @@ impl Core {
         let repo = first.repo.clone();
         let numbers: Vec<u32> = prs.iter().map(|pr| pr.snapshot.number).collect();
         let viewer = self.viewer();
+        // Taken before the probe, so a refresh saved after it wins.
+        let probe_ticket = self.pull_observations.begin();
         let probes = match self
             .deps
             .github
@@ -1609,7 +1620,7 @@ impl Core {
                 });
                 match parse::classify_probe(&pull_request.snapshot, probe, mentioned) {
                     parse::ProbeOutcome::Unchanged => Ok(None),
-                    parse::ProbeOutcome::Patchable(patched) => Ok(Some(*patched)),
+                    parse::ProbeOutcome::Patchable(patched) => Ok(Some((*patched, probe_ticket))),
                     parse::ProbeOutcome::NeedsFullFetch => {
                         self.fetch_changed_snapshot(&pull_request)
                     }
@@ -1619,12 +1630,15 @@ impl Core {
             };
             match change {
                 Ok(None) => {}
-                Ok(Some(snapshot)) => match self.dispatch_with_observation(
+                Ok(Some((snapshot, ticket))) => match self.dispatch_with_observation(
                     Actor::Sync,
                     Action::RefreshPullRequest {
                         pull_request_id: pull_request.id,
                     },
-                    Some(CoreObservation::PullRequest(Box::new(snapshot))),
+                    Some(CoreObservation::PullRequest {
+                        snapshot: Box::new(snapshot),
+                        ticket,
+                    }),
                 ) {
                     Ok(outcome) => {
                         report.updated += 1;
@@ -1639,12 +1653,15 @@ impl Core {
         }
     }
 
+    /// The pull request's snapshot if it changed, with the observation ticket
+    /// taken before fetching it.
     fn fetch_changed_snapshot(
         &self,
         pull_request: &PullRequest,
-    ) -> Result<Option<PullRequestSnapshot>, CoreError> {
+    ) -> Result<Option<(PullRequestSnapshot, u64)>, CoreError> {
+        let ticket = self.pull_observations.begin();
         let snapshot = self.fetch_snapshot(&pull_request.repo, pull_request.snapshot.number)?;
-        Ok((snapshot != pull_request.snapshot).then_some(snapshot))
+        Ok((snapshot != pull_request.snapshot).then_some((snapshot, ticket)))
     }
 
     /// Whether `stream_id`'s currently attached pull request is closed without merging.
@@ -1683,9 +1700,13 @@ impl Core {
                 continue;
             }
             let observation = if self.stream_has_closed_pull_request(opened.stream_id) {
+                let ticket = self.pull_observations.begin();
                 match self.fetch_snapshot(&opened.repo, opened.number) {
                     Ok(snapshot) if snapshot.state == PullRequestState::Closed => continue,
-                    Ok(snapshot) => Some(CoreObservation::PullRequest(Box::new(snapshot))),
+                    Ok(snapshot) => Some(CoreObservation::PullRequest {
+                        snapshot: Box::new(snapshot),
+                        ticket,
+                    }),
                     Err(error) => {
                         report.errors.push(error.to_string());
                         continue;

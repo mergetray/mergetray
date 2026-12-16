@@ -145,6 +145,9 @@ struct FakeGitHub {
     probe_issues_calls: std::sync::atomic::AtomicUsize,
     pr_probes_enabled: std::sync::atomic::AtomicBool,
     issue_probes_enabled: std::sync::atomic::AtomicBool,
+    /// Once set, the next pull request fetch reports on the first channel
+    /// after reading its answer and waits on the second before returning it.
+    pause_after_fetch: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl FakeGitHub {
@@ -683,15 +686,16 @@ impl GitHub for FakeGitHub {
                 detail: "Refresh failed after posting.".to_owned(),
             });
         }
-        self.pulls
-            .lock()
-            .unwrap()
-            .get(&number)
-            .cloned()
-            .ok_or_else(|| SourceError::Inaccessible {
-                reference: format!("{repo}#{number}"),
-                detail: "no such pull request".to_owned(),
-            })
+        let fetched = self.pulls.lock().unwrap().get(&number).cloned();
+        let pause = self.pause_after_fetch.lock().unwrap().take();
+        if let Some((fetched, resume)) = pause {
+            fetched.send(()).unwrap();
+            resume.recv().unwrap();
+        }
+        fetched.ok_or_else(|| SourceError::Inaccessible {
+            reference: format!("{repo}#{number}"),
+            detail: "no such pull request".to_owned(),
+        })
     }
 
     fn probe_pull_requests(

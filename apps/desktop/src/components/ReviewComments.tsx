@@ -497,9 +497,14 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
   const [draft, setDraft] = useState<ThreadDraft>(
     () => drafts?.get(comment.id) ?? { reply: "", edit: null },
   );
-  const changeDraft = (next: ThreadDraft) => {
-    drafts?.set(comment.id, next);
-    setDraft(next);
+  // Saves finish after the person may have typed elsewhere in the thread, so
+  // each change applies to the latest draft rather than the one it started from.
+  const changeDraft = (change: Partial<ThreadDraft>) => {
+    setDraft((current) => {
+      const next = { ...current, ...change };
+      drafts?.set(comment.id, next);
+      return next;
+    });
   };
   // Which message is being deleted: the comment (null) or a reply.
   const [deleting, setDeleting] = useState<ReviewReplyId | null | undefined>(undefined);
@@ -515,7 +520,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
   const needsWontFixNote = github?.pendingStatus === "needs_wont_fix_note";
   const done = comment.status !== "open";
   const settle = () => {
-    changeDraft({ ...draft, edit: null });
+    changeDraft({ edit: null });
     setDeleting(undefined);
   };
   const applyStatus = (next: CodeComment["status"]) => {
@@ -534,7 +539,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
         { type: "reply_to_review_comment", commentId: comment.id, body: reply },
         {
           done: () => {
-            changeDraft({ ...draft, reply: "" });
+            changeDraft({ reply: "" });
             setNextStatus();
           },
         },
@@ -567,16 +572,16 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
   ) => ({
     draft: draft.edit?.replyId === replyId ? draft.edit.body : undefined,
     onDraft: (body: string) => {
-      changeDraft({ ...draft, edit: { replyId, body } });
+      changeDraft({ edit: { replyId, body } });
     },
     deleting: deleting === replyId,
     busy,
     onEdit: (body: string) => {
       setDeleting(undefined);
-      changeDraft({ ...draft, edit: { replyId, body } });
+      changeDraft({ edit: { replyId, body } });
     },
     onDelete: () => {
-      changeDraft({ ...draft, edit: null });
+      changeDraft({ edit: null });
       setDeleting(replyId);
     },
     onCancel: settle,
@@ -664,7 +669,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                       { type: "reply_to_review_comment", commentId: comment.id, body: reply },
                       {
                         done: () => {
-                          changeDraft({ ...draft, reply: "" });
+                          changeDraft({ reply: "" });
                         },
                       },
                     );
@@ -680,7 +685,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                     label="Won’t fix explanation"
                     value={reply}
                     onChange={(value) => {
-                      changeDraft({ ...draft, reply: value });
+                      changeDraft({ reply: value });
                     }}
                   />
                   <Button
@@ -746,7 +751,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                   { type: "reply_to_review_comment", commentId: comment.id, body: reply },
                   {
                     done: () => {
-                      changeDraft({ ...draft, reply: "" });
+                      changeDraft({ reply: "" });
                     },
                   },
                 );
@@ -762,7 +767,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                 label="Reply to comment"
                 value={reply}
                 onChange={(value) => {
-                  changeDraft({ ...draft, reply: value });
+                  changeDraft({ reply: value });
                 }}
               />
               <Button

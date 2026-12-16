@@ -1462,3 +1462,227 @@ fn addressing_new_threads_does_not_reuse_an_earlier_selection() {
         if comment_ids == vec![selected]
     ));
 }
+
+#[test]
+fn background_sync_does_not_save_a_snapshot_fetched_before_a_newer_refresh() {
+    let h = harness();
+    let (stream, pr_id, number, _path, _fixture) =
+        pr_stream_with_file(&h, "gh-comments-stale-sync", "one\ntwo\n");
+    // Background sync looks again only when something changed.
+    h.github.update_pull_request(number, |snapshot| {
+        snapshot.title = "Retitled".to_owned();
+    });
+    let (fetched_tx, fetched) = std::sync::mpsc::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    *h.github.pause_after_fetch.lock().unwrap() = Some((fetched_tx, resume_rx));
+    std::thread::scope(|scope| {
+        let background = scope.spawn(|| h.core.sync_pull_requests());
+        fetched.recv().unwrap();
+        // GitHub gains a thread after the background fetch, and a newer
+        // refresh brings it in before the background answer is saved.
+        install_thread(&h, number, "late_thread");
+        refresh(&h, pr_id);
+        let thread = file_comments(&h, stream, "a.ts").remove(0).id;
+        let _replied = h
+            .dispatch(Action::ReplyToReviewComment {
+                comment_id: thread,
+                body: "Pending reply.".to_owned(),
+            })
+            .unwrap();
+        resume.send(()).unwrap();
+        let _report = background.join().unwrap();
+    });
+    let comments = file_comments(&h, stream, "a.ts");
+    assert_eq!(comments.len(), 1, "the older snapshot pruned the thread");
+    assert_eq!(comments[0].replies.len(), 1);
+    assert!(comments[0].replies[0].pending_sync);
+}
+
+fn pause_next_fetch(h: &Harness) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (fetched_tx, fetched) = std::sync::mpsc::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    *h.github.pause_after_fetch.lock().unwrap() = Some((fetched_tx, resume_rx));
+    (fetched, resume)
+}
+
+#[test]
+fn sync_stops_when_a_newer_refresh_saved_during_its_fetch() {
+    let h = harness();
+    let (stream, pr_id, number, _path, _fixture) =
+        pr_stream_with_file(&h, "gh-comments-sync-stale", "one\ntwo\n");
+    install_thread(&h, number, "stale_sync");
+    refresh(&h, pr_id);
+    let comment_id = file_comments(&h, stream, "a.ts")[0].id;
+    let _replied = h
+        .dispatch(Action::ReplyToReviewComment {
+            comment_id,
+            body: "Pending reply.".to_owned(),
+        })
+        .unwrap();
+    let (fetched, resume) = pause_next_fetch(&h);
+    let synced = std::thread::scope(|scope| {
+        let sync = scope.spawn(|| {
+            h.dispatch(Action::SyncReviewCommentsToGithub {
+                stream_id: stream,
+                comment_ids: vec![],
+            })
+        });
+        fetched.recv().unwrap();
+        // GitHub resolves the thread; a newer refresh records it, and the
+        // person reopens it here before the older sync answer is used.
+        h.github.update_pull_request(number, |snapshot| {
+            snapshot.unresolved_threads = 0;
+            snapshot.review_threads[0].resolved = true;
+        });
+        refresh(&h, pr_id);
+        assert_eq!(
+            file_comments(&h, stream, "a.ts")[0].status,
+            CommentStatus::Resolved
+        );
+        let _reopened = h
+            .dispatch(Action::SetReviewCommentStatus {
+                comment_id,
+                status: CommentStatus::Open,
+            })
+            .unwrap();
+        resume.send(()).unwrap();
+        sync.join().unwrap()
+    });
+    let error = synced.unwrap_err().to_string();
+    assert!(error.contains("changed on GitHub"), "{error}");
+    let comment = &file_comments(&h, stream, "a.ts")[0];
+    assert_eq!(comment.status, CommentStatus::Open);
+    let link = comment.github.as_ref().unwrap();
+    assert!(link.resolved);
+    assert!(link.pending_sync);
+    assert!(comment.replies[0].pending_sync);
+}
+
+#[test]
+fn sync_stops_when_the_pr_moves_to_another_stream_during_its_fetch() {
+    let mut h = harness();
+    let database = h.worktrees.path().join("sync-moved.sqlite");
+    tasks::reopen(&mut h, &database);
+    let (source, pr_id, number, _path, fixture) =
+        pr_stream_with_file(&h, "gh-comments-sync-moved", "one\ntwo\n");
+    let target = h.create("Destination", Some(fixture.repository), None);
+    install_thread(&h, number, "moved_sync");
+    refresh(&h, pr_id);
+    let comment_id = file_comments(&h, source, "a.ts")[0].id;
+    let _replied = h
+        .dispatch(Action::ReplyToReviewComment {
+            comment_id,
+            body: "Pending reply.".to_owned(),
+        })
+        .unwrap();
+    let (fetched, resume) = pause_next_fetch(&h);
+    let synced = std::thread::scope(|scope| {
+        let sync = scope.spawn(|| {
+            h.dispatch(Action::SyncReviewCommentsToGithub {
+                stream_id: source,
+                comment_ids: vec![],
+            })
+        });
+        fetched.recv().unwrap();
+        let _moved = h
+            .dispatch(Action::LinkPullRequest {
+                stream_id: target,
+                number,
+            })
+            .unwrap();
+        resume.send(()).unwrap();
+        sync.join().unwrap()
+    });
+    let error = synced.unwrap_err().to_string();
+    assert!(error.contains("moved"), "{error}");
+    assert!(
+        file_comments(&h, source, "a.ts").is_empty(),
+        "the sync projected threads into the old stream"
+    );
+    let conn = rusqlite::Connection::open(database).unwrap();
+    let (moved_to, pending): (StreamId, bool) = conn
+        .query_row(
+            "SELECT c.stream_id, r.github_comment_id IS NULL FROM review_comments c
+             JOIN review_comment_replies r ON r.comment_id = c.id WHERE c.id = ?1",
+            [comment_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(moved_to, target);
+    assert!(pending);
+}
+
+#[test]
+fn planning_does_not_reuse_a_session_that_addressed_selected_threads() {
+    let h = harness();
+    let (stream, pr_id, number, _path, fixture) =
+        pr_stream_with_file(&h, "gh-comments-reuse-plan", "one\ntwo\n");
+    install_thread(&h, number, "addressed");
+    refresh(&h, pr_id);
+    let mut settings = h.core.settings().unwrap();
+    settings.session_reuse = [
+        mergetray_core::settings::SessionAction::AddressReview,
+        mergetray_core::settings::SessionAction::StreamWork,
+    ]
+    .into_iter()
+    .map(|action| mergetray_core::settings::SessionReuse {
+        repository_id: Some(fixture.repository),
+        action,
+    })
+    .collect();
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+    let started = |action: Action| match h.dispatch(action).unwrap() {
+        ActionOutcome::SessionStarted { session, .. }
+        | ActionOutcome::SessionUpdated { session, .. } => {
+            let _idle = h.wait_for_state(session.id, SessionState::Idle);
+            session.id
+        }
+        other => panic!("expected a session, got {other:?}"),
+    };
+    let addressing = started(Action::AddressPullRequestComments {
+        stream_id: stream,
+        thread_ids: vec!["addressed".to_owned()],
+        provider: Some(SessionProvider::Codex),
+    });
+    let planning = started(Action::StartPlanning {
+        approval_level: None,
+        stream_id: stream,
+        provider: SessionProvider::Codex,
+        model: None,
+        effort: None,
+    });
+    assert_ne!(
+        addressing, planning,
+        "planning reused the addressing session and its selection"
+    );
+}
+
+#[test]
+fn reopening_a_thread_resolved_on_github_asks_to_address_it() {
+    let h = harness();
+    let (stream, pr_id, number, _path, _fixture) =
+        pr_stream_with_file(&h, "gh-comments-reopen-ready", "one\ntwo\n");
+    install_thread(&h, number, "reopened");
+    h.github.update_pull_request(number, |pr| {
+        pr.unresolved_threads = 0;
+        pr.review_threads[0].resolved = true;
+    });
+    refresh(&h, pr_id);
+    let comment = &file_comments(&h, stream, "a.ts")[0];
+    assert_eq!(comment.status, CommentStatus::Resolved);
+    assert_ne!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::LocalCommentsOpen
+    );
+    let _reopened = h
+        .dispatch(Action::SetReviewCommentStatus {
+            comment_id: comment.id,
+            status: CommentStatus::Open,
+        })
+        .unwrap();
+    // GitHub counts no unresolved threads, so the reopen is only known here.
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::LocalCommentsOpen
+    );
+}

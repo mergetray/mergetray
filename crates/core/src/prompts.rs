@@ -1008,12 +1008,14 @@ fn compatible_task(previous: Option<&AgentTask>, next: Option<&AgentTask>) -> bo
 }
 
 /// A session reused here keeps its original task, and each turn's addressing
-/// round takes its comments from that task. A launch that selects comments can
-/// only reuse a session that selected the same ones. (The workflow runner
-/// installs the new task when it reuses a session, so it needs no such check.)
+/// round takes its comments from that task. So a launch can only reuse a
+/// session that selected the same comments, or none when it selects none:
+/// otherwise planning or building would inherit an earlier addressing scope.
+/// (The workflow runner installs the new task when it reuses a session, so it
+/// needs no such check.)
 fn same_selection(previous: Option<&AgentTask>, next: Option<&AgentTask>) -> bool {
-    let wanted = next.map_or(&[][..], AgentTask::address_comment_ids);
-    wanted.is_empty() || previous.map_or(&[][..], AgentTask::address_comment_ids) == wanted
+    previous.map_or(&[][..], AgentTask::address_comment_ids)
+        == next.map_or(&[][..], AgentTask::address_comment_ids)
 }
 
 fn shared_definition_for(

@@ -18,6 +18,12 @@ use crate::pulls::{PullRequestSnapshot, ReviewThread, ReviewThreadComment};
 use crate::stream_code::CodeFile;
 use crate::time::Timestamp;
 
+/// Open comments that only this stream's readiness can report: local ones, and
+/// GitHub threads reopened here while GitHub still shows them resolved (GitHub
+/// counts open threads itself).
+pub(crate) const OPEN_HERE: &str =
+    "status = 'open' AND (author_github_login IS NULL OR github_resolved)";
+
 /// A won't-fix resolution needs a posted or pending explanation on this thread.
 pub(crate) const HAS_REQUIRED_EXPLANATION: &str =
     "c.status != 'wont_fix' OR c.github_wont_fix_replied OR EXISTS (
@@ -998,9 +1004,23 @@ impl Core {
         let targets = {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
-            if self.pull_observations.accept(pull.id, ticket)? {
-                sync_github_threads(&tx, stream_id, &remote, self.now())?;
+            if crate::pulls::store::load(&tx, pull.id)?
+                .is_none_or(|current| current.stream_id != stream_id)
+            {
+                return Err(CoreError::invalid(format!(
+                    "#{} moved to another stream while syncing. Sync its comments there.",
+                    remote.number
+                )));
             }
+            // A newer refresh saved meanwhile: this answer is older than what
+            // the comments now show, so it can't decide what to publish.
+            if !self.pull_observations.accept(pull.id, ticket)? {
+                return Err(CoreError::invalid(format!(
+                    "#{} changed on GitHub while syncing. Sync again.",
+                    remote.number
+                )));
+            }
+            sync_github_threads(&tx, stream_id, &remote, self.now())?;
             let targets = still_pending(stream_comments(&tx, stream_id)?, comment_ids);
             // Claim the selected replies before releasing the database lock.
             self.syncing_replies

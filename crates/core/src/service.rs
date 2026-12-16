@@ -47,7 +47,12 @@ const SCROLLBACK_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 /// through [`Core::dispatch_with_observation`] so the action records them
 /// without a redundant second fetch. Never part of the public `Action` API.
 pub(crate) enum CoreObservation {
-    PullRequest(Box<crate::pulls::PullRequestSnapshot>),
+    /// A snapshot with the observation ticket taken before it was fetched
+    /// (see `pulls::order`), so a newer refresh saved meanwhile wins.
+    PullRequest {
+        snapshot: Box<crate::pulls::PullRequestSnapshot>,
+        ticket: u64,
+    },
     Issue(Box<crate::domain::IssueSnapshot>),
 }
 

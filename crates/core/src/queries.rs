@@ -2216,11 +2216,10 @@ impl ReadinessInputs {
         }
         let awaiting_comments = awaiting_comments_by_stream(conn, now, scope)?;
         let mut open_local_comments = HashMap::new();
-        let mut statement = conn.prepare(
-            "SELECT stream_id, COUNT(*) FROM review_comments
-             WHERE status = 'open' AND author_github_login IS NULL
-             GROUP BY stream_id",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT stream_id, COUNT(*) FROM review_comments WHERE {} GROUP BY stream_id",
+            crate::review_comments::OPEN_HERE
+        ))?;
         for row in statement.query_map([], |row| {
             Ok((row.get::<_, StreamId>(0)?, row.get::<_, u32>(1)?))
         })? {
