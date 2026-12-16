@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::actions::{Action, Actor};
 use crate::error::CoreError;
-use crate::ids::{RepositoryId, TriggerId, TriggerSourceId, WorkflowId};
+use crate::ids::{RepositoryId, StreamId, TriggerId, TriggerSourceId, WorkflowId};
 use crate::service::Core;
 use crate::triggers::TriggerDefinition;
 use crate::triggers::sources::{SourceDefinition, TriggerSourceInput};
@@ -104,6 +104,8 @@ const fn default_limit() -> u32 {
 pub(crate) fn call(
     core: &Core,
     actor: Actor,
+    root_id: StreamId,
+    scope: super::SessionToolScope,
     name: &str,
     args: &Value,
 ) -> Result<Value, CoreError> {
@@ -126,7 +128,7 @@ pub(crate) fn call(
             return Ok(serde_json::to_value(workflows)?);
         }
         Request::GetWorkflow { workflow_id } => {
-            return Ok(serde_json::to_value(core.workflow(workflow_id)?)?);
+            return get_workflow(core, root_id, scope, workflow_id);
         }
         Request::CreateWorkflow {
             repository_id,
@@ -198,4 +200,56 @@ fn dispatch_action(core: &Core, actor: Actor, action: Action) -> Result<Value, C
         }
     }
     Ok(serde_json::to_value(core.dispatch(actor, action)?)?)
+}
+
+fn get_workflow(
+    core: &Core,
+    root_id: StreamId,
+    scope: super::SessionToolScope,
+    workflow_id: WorkflowId,
+) -> Result<Value, CoreError> {
+    let mut view = core.workflow(workflow_id)?;
+    if !scope.cross_stream_reads {
+        let conn = core.lock()?;
+        let mut visible_runs = Vec::with_capacity(view.runs.len());
+        for run in view.runs {
+            if super::workflow_runs::can_read_workflow_run(
+                &conn,
+                root_id,
+                &run,
+                scope.cross_stream_reads,
+            )? {
+                visible_runs.push(run);
+            }
+        }
+        view.runs = visible_runs;
+        let mut visible_memory = Vec::with_capacity(view.memory.len());
+        for note in view.memory {
+            let visible = match crate::workflows::runs::load(&conn, note.run_id) {
+                Ok(run) => super::workflow_runs::can_read_workflow_run(
+                    &conn,
+                    root_id,
+                    &run,
+                    scope.cross_stream_reads,
+                )?,
+                Err(CoreError::NotFound { .. }) => false,
+                Err(error) => return Err(error),
+            };
+            if visible {
+                visible_memory.push(note);
+            }
+        }
+        view.memory = visible_memory;
+    }
+    if !scope.workflow_configuration {
+        for run in &mut view.runs {
+            if matches!(
+                run.triggering_event.as_ref().map(|event| &event.payload),
+                Some(crate::events::EventPayload::ExternalEventReceived { .. })
+            ) {
+                run.triggering_event = None;
+            }
+        }
+    }
+    Ok(serde_json::to_value(view)?)
 }

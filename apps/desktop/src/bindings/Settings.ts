@@ -17,10 +17,26 @@ export type Settings = { defaultAgent: SessionProvider | null, theme: ThemeMode,
  */
 automaticStepLimit: number, 
 /**
- * Whether ordinary agent sessions may read streams/sessions across repositories
- * and inspect or configure workflows and triggers via MergeTray's MCP server.
+ * Whether ordinary agent sessions may read streams, sessions, workflow runs,
+ * and events outside their own stream tree via MergeTray's MCP server.
  */
-allowCrossStreamAndAutomationMcp: boolean, 
+allowCrossStreamReadsMcp: boolean, 
+/**
+ * Whether ordinary agent sessions may orchestrate streams outside their own
+ * stream tree (creating child streams and starting or stopping stream workflows
+ * on other streams) via MergeTray's MCP server.
+ */
+allowCrossStreamOrchestrationMcp: boolean, 
+/**
+ * Whether ordinary agent sessions may start eligible routines and stream workflows,
+ * inspect run progress, and retry or cancel runs via MergeTray's MCP server.
+ */
+allowWorkflowRunsMcp: boolean, 
+/**
+ * Whether ordinary agent sessions may inspect and configure workflows and
+ * triggers via MergeTray's MCP server.
+ */
+allowWorkflowConfigurationMcp: boolean, 
 /**
  * Whether automatic (`WorktreeOnly`) workflow steps and routines without an
  * explicit per-step approval level may run with Full access (Antigravity

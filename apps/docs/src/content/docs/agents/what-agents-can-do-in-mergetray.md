@@ -29,10 +29,18 @@ Coordinating agents can also manage stream titles, notes, work types, involvemen
 
 An agent can inspect stream details, context docs, review history, Git/worktree status, pull request checks and review threads, and session transcripts, including changed files, pending approvals, and queued messages. Long entries can be cut short. Reading a stream or session leaves your unread markers alone.
 
-In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** controls how far ordinary sessions can reach.
+In **Settings → Agents → Agent MCP access**, four independent toggles control what ordinary sessions can reach:
 
-- **On** (the default) lets an ordinary session read and orchestrate streams and sessions across repositories in MergeTray, refresh tracked pull requests, create top-level streams, and inspect or configure workflows and triggers. Direct context doc edits and review launches stay scoped to the agent’s own stream or stream tree.
-- **Off** limits reads, pull request refreshes, session control, and stream management to the current stream and its descendants. Even a sibling stream is outside that scope. Top-level stream creation and workflow/trigger tools are unavailable.
+- **Allow cross-stream reads** (on by default) lets an ordinary session read streams, context docs, review history, Git/PR facts, sessions, child streams, workflow runs, and events across repositories in MergeTray, and refresh tracked pull requests. When off, stream-bound reads and pull request refreshes stay within the current stream and its descendants; standalone routine runs (which create their own streams) remain visible whenever workflow inspection is enabled.
+- **Allow cross-stream orchestration** (on by default) lets an ordinary session create top-level or cross-tree child streams, manage sessions and stream metadata, and start, retry, or stop stream workflows outside the current stream tree (including standalone routine runs started elsewhere once they own an out-of-tree stream). Direct context doc edits and review launches stay scoped to the agent’s own stream or stream tree.
+- **Allow running workflows** (on by default) lets an ordinary session start enabled routines and stream workflows on demand, inspect run progress and pending human review gates, and retry or cancel runs. Turning it off disables starting, retrying, and cancelling runs; read-only workflow and run inspection remains available while **Allow workflow and trigger configuration** is on. Human review decisions and **Full access** workflows stay human-only.
+- **Allow workflow and trigger configuration** (on by default) lets an ordinary session inspect workflows, runs, and webhook trigger deliveries, and draft, edit, pause, and archive workflows and triggers. Enabling or editing active workflows still asks you first.
+
+## Wait for updates and run workflows
+
+> Start our enabled “Release check” routine, wait for it to finish or reach a review gate, and summarize its findings here.
+
+Coordinating agents can launch approved routines and stream workflows, check run status and pending human review gates, retry failed or stopped steps, and cancel runs without bypassing human review decisions or **Full access** restrictions. They can also follow MergeTray's event feed (`list_events`) and wait for completed turns, failures, approval requests, workflow transitions, and PR changes (`wait_for_events`) without polling loops.
 
 ## Keep the brief current
 
@@ -66,6 +74,6 @@ Agents can inspect recorded payloads and rejection reasons, configure [trigger c
 
 - An agent can save draft edits, pause a routine or permanently archive a routine without a separate approval. To activate a stream workflow, review its steps and choose **Turn on** yourself. Stream workflows can’t be paused.
 - MergeTray asks before an agent enables or resumes a routine, edits an enabled workflow, changes a trigger used by an enabled workflow or archives a stream workflow. Review the proposed change in the session. Choose **Approve** to apply it or **Decline** to keep the current settings.
-- Only a person can edit or enable a workflow that uses **Full access**.
+- Only a person can edit, enable, start, retry, or cancel a workflow that uses **Full access**, or answer a workflow human review gate.
 
 [Automatic steps in a stream](/docs/workflows/run-a-workflow-in-a-stream/) can work on files, local reviews and context. They decline requests for more access. They can’t delegate work, read session history or configure automation, even with the setting on. [Observation-only tasks](/docs/agents/choose-agents-models-and-permissions/) also lack those tools and can’t change MergeTray data.

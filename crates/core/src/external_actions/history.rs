@@ -90,7 +90,7 @@ fn ensure_stream_in_tree(
     let _stream = core.control_parent(root_id, target_id).map_err(|error| {
         if matches!(error, CoreError::Invalid(_)) {
             CoreError::invalid(
-                "This session can only read sessions in its own stream tree. Turn on cross-stream and automation MCP access in Settings → Agents to read other streams.",
+                "This session can only read sessions in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
             )
         } else {
             error

@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0006_tool_images.sql"),
     include_str!("migrations/0007_github_review_comments.sql"),
     include_str!("migrations/0008_query_indexes.sql"),
+    include_str!("migrations/0009_granular_mcp_permissions.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -1561,5 +1562,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(scratch, 0);
+    }
+
+    #[test]
+    fn migration_0009_backfills_granular_mcp_permissions_from_existing_setting() {
+        for legacy_value in [0_i64, 1_i64] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", false).unwrap();
+            for (version, sql) in (1_i64..=8).zip(MIGRATIONS.iter().take(8)) {
+                let tx = conn.transaction().unwrap();
+                tx.execute_batch(sql).unwrap();
+                tx.pragma_update(None, "user_version", version).unwrap();
+                tx.commit().unwrap();
+            }
+            let _rows = conn
+                .execute(
+                    "UPDATE settings SET allow_cross_stream_and_automation_mcp = ?1 WHERE id = 1",
+                    [legacy_value],
+                )
+                .unwrap();
+
+            migrate(&mut conn).unwrap();
+
+            let (reads, orchestration, runs, config): (bool, bool, bool, bool) = conn
+                .query_row(
+                    "SELECT allow_cross_stream_reads_mcp, allow_cross_stream_orchestration_mcp,
+                            allow_workflow_runs_mcp, allow_workflow_configuration_mcp
+                     FROM settings WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            let expected = legacy_value == 1;
+            assert_eq!(reads, expected);
+            assert_eq!(orchestration, expected);
+            assert_eq!(runs, expected);
+            assert_eq!(config, expected);
+
+            let legacy_col_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('settings')
+                                   WHERE name = 'allow_cross_stream_and_automation_mcp')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!legacy_col_exists);
+        }
     }
 }

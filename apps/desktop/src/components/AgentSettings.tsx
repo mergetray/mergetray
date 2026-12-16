@@ -109,19 +109,55 @@ export function AgentSettings() {
           <SettingsGroup
             id="agent-mcp-heading"
             title="Agent MCP access"
-            description="What ordinary agent sessions can read and change through MergeTray’s MCP server."
+            description="What ordinary agent sessions can read and change through MergeTray’s MCP server. Automatic and observation sessions never gain these tools."
           >
             <Switch
-              checked={settings.allowCrossStreamAndAutomationMcp}
+              checked={settings.allowCrossStreamReadsMcp}
               disabled={busy}
-              label="Allow cross-stream reads and workflow configuration"
-              onChange={(allowCrossStreamAndAutomationMcp) => {
-                change({ ...settings, allowCrossStreamAndAutomationMcp });
+              label="Allow cross-stream reads"
+              onChange={(allowCrossStreamReadsMcp) => {
+                change({ ...settings, allowCrossStreamReadsMcp });
               }}
             />
             <p className="text-[var(--text-muted)]">
-              When off, sessions only read their own stream tree and can’t inspect or edit workflows
-              and triggers. Automatic and observation sessions never gain these tools.
+              Read streams, context docs, reviews, Git/PR facts, sessions, workflow runs, and events
+              outside the current stream tree, and refresh tracked pull requests.
+            </p>
+            <Switch
+              checked={settings.allowCrossStreamOrchestrationMcp}
+              disabled={busy}
+              label="Allow cross-stream orchestration"
+              onChange={(allowCrossStreamOrchestrationMcp) => {
+                change({ ...settings, allowCrossStreamOrchestrationMcp });
+              }}
+            />
+            <p className="text-[var(--text-muted)]">
+              Create top-level or cross-tree child streams, manage sessions and stream metadata, and
+              start, retry, or stop stream workflows outside the current stream tree.
+            </p>
+            <Switch
+              checked={settings.allowWorkflowRunsMcp}
+              disabled={busy}
+              label="Allow running workflows"
+              onChange={(allowWorkflowRunsMcp) => {
+                change({ ...settings, allowWorkflowRunsMcp });
+              }}
+            />
+            <p className="text-[var(--text-muted)]">
+              Start enabled routines and stream workflows, inspect run progress, and retry or cancel
+              runs. Human review gates and Full-access workflows stay human-only.
+            </p>
+            <Switch
+              checked={settings.allowWorkflowConfigurationMcp}
+              disabled={busy}
+              label="Allow workflow and trigger configuration"
+              onChange={(allowWorkflowConfigurationMcp) => {
+                change({ ...settings, allowWorkflowConfigurationMcp });
+              }}
+            />
+            <p className="text-[var(--text-muted)]">
+              Inspect, draft, edit, pause, and archive workflows and triggers. Enabling or editing
+              active workflows still asks you first.
             </p>
           </SettingsGroup>
           <SessionBehaviorSettings settings={settings} disabled={busy} onChange={change} />

@@ -160,6 +160,56 @@ pub struct StreamRun {
     pub steps: Vec<StreamStep>,
     pub started_at: Timestamp,
     pub finished_at: Option<Timestamp>,
+    /// Set when an agent attached or retried this run so later step launches
+    /// cannot escalate to Full access if Settings change meanwhile.
+    #[serde(default, skip_serializing_if = "LaunchAccess::is_default")]
+    #[ts(skip)]
+    pub(crate) launch_access: LaunchAccess,
+    /// Carried onto the replacement run when a queued `switch_to` activates.
+    #[serde(default, skip_serializing_if = "LaunchAccess::is_default")]
+    #[ts(skip)]
+    pub(crate) switch_to_launch_access: LaunchAccess,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LaunchAccess {
+    #[default]
+    Standard,
+    ForbidFullAccess,
+}
+
+impl LaunchAccess {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip_serializing_if passes a reference"
+    )]
+    const fn is_default(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+
+    const fn from_forbid(forbid: bool) -> Self {
+        if forbid {
+            Self::ForbidFullAccess
+        } else {
+            Self::Standard
+        }
+    }
+
+    const fn forbids_full_access(self) -> bool {
+        matches!(self, Self::ForbidFullAccess)
+    }
+
+    fn check(self, approval: Option<crate::sessions::ApprovalLevel>) -> Result<(), CoreError> {
+        if self.forbids_full_access()
+            && approval.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+        {
+            return Err(CoreError::invalid(
+                "Only a person can run a workflow with Full access.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Where a run's workflow came from.
@@ -372,6 +422,8 @@ impl StreamRun {
             steps: Vec::new(),
             started_at: now,
             finished_at: None,
+            launch_access: LaunchAccess::Standard,
+            switch_to_launch_access: LaunchAccess::Standard,
         };
         if let Some(node) = node {
             run.enter(node);
@@ -379,6 +431,24 @@ impl StreamRun {
             run.visit = 1;
         }
         run
+    }
+
+    /// Whether the run is paused on a failed or interrupted Flow agent step
+    /// that can be retried via `ContinueStreamRun { choice: Start { agent: None } }`.
+    pub(crate) fn is_retryable_flow_agent_step(&self) -> bool {
+        self.state == StreamRunState::NeedsYou
+            && self.active_state_action.is_none()
+            && matches!(
+                self.cursor_node().map(|node| &node.body),
+                Some(NodeBody::AgentTask { .. })
+            )
+            && self.steps.last().is_some_and(|step| {
+                Some(step.node_id.as_str()) == self.cursor.as_deref()
+                    && matches!(
+                        step.status,
+                        StreamStepStatus::Failed | StreamStepStatus::Interrupted
+                    )
+            })
     }
 
     pub(super) fn active_state_rule(&self) -> Option<&StateActionRule> {
@@ -411,7 +481,7 @@ impl StreamRun {
             .ok_or_else(|| CoreError::invalid("This workflow has no current step."))
     }
 
-    pub(super) fn cursor_node(&self) -> Option<&WorkflowNode> {
+    pub(crate) fn cursor_node(&self) -> Option<&WorkflowNode> {
         let cursor = self.cursor.as_deref()?;
         self.definition.nodes.iter().find(|node| node.id == cursor)
     }
@@ -652,6 +722,7 @@ impl StreamRun {
         self.detail = detail;
         self.switch_to = None;
         self.switch_to_node = None;
+        self.switch_to_launch_access = LaunchAccess::Standard;
         self.finished_at = Some(now);
     }
 
@@ -733,7 +804,7 @@ impl StreamRun {
     }
 }
 
-fn load(conn: &Connection, id: StreamRunId) -> Result<StreamRun, CoreError> {
+pub(crate) fn load(conn: &Connection, id: StreamRunId) -> Result<StreamRun, CoreError> {
     conn.query_row(
         "SELECT run_json FROM stream_runs WHERE id = ?1",
         [id],
@@ -850,6 +921,7 @@ pub(super) fn follow_repository_default(
         run.detail = Some("Moved out of its repository.".to_owned());
         run.switch_to = None;
         run.switch_to_node = None;
+        run.switch_to_launch_access = LaunchAccess::Standard;
         run.finished_at = Some(now);
         return save(conn, &run, Some(id), now);
     };
@@ -1184,7 +1256,7 @@ fn all_active(conn: &Connection) -> Result<Vec<StreamRun>, CoreError> {
         .collect::<Result<_, _>>()?)
 }
 
-pub(super) fn approved(
+pub(crate) fn approved(
     conn: &Connection,
     id: WorkflowId,
 ) -> Result<Option<ApprovedWorkflow>, CoreError> {
@@ -1293,6 +1365,7 @@ fn replace_at(
     run.detail = Some(format!("Switched to “{}”.", next.definition.name));
     run.switch_to = None;
     run.switch_to_node = None;
+    run.switch_to_launch_access = LaunchAccess::Standard;
     run.finished_at = Some(now);
     save(conn, run, action_id, now)?;
     let mut fresh = StreamRun::new(run.stream_id, next, node, now);
@@ -1362,6 +1435,7 @@ fn settle(
         && let Some(next) = run.switch_to.take()
     {
         let switch_node = run.switch_to_node.take();
+        let switch_launch_access = std::mem::take(&mut run.switch_to_launch_access);
         let stage = run.stage();
         let explicit = switch_node.is_some();
         let target_node = if has_flow(&next.definition) {
@@ -1402,13 +1476,18 @@ fn settle(
             });
             if unfinished && !run.held {
                 let mut fresh = replace_at(conn, run, *next, node.as_deref(), action_id, now)?;
+                fresh.launch_access = switch_launch_access;
                 fresh.held = true;
                 fresh.needs_you(
                     "The last step in the previous workflow didn't finish. Check what it did before you continue.",
                 );
                 return save(conn, &fresh, action_id, now);
             }
-            let _fresh = replace_at(conn, run, *next, node.as_deref(), action_id, now)?;
+            let mut fresh = replace_at(conn, run, *next, node.as_deref(), action_id, now)?;
+            if switch_launch_access.forbids_full_access() {
+                fresh.launch_access = switch_launch_access;
+                return save(conn, &fresh, action_id, now);
+            }
             return Ok(());
         }
         // The step led somewhere the chosen workflow doesn't go. The person
@@ -1890,6 +1969,7 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
         workflow_id: WorkflowId,
+        forbid_full_access: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let tracking = self.workflow_tracking(stream_id)?;
         let now = self.now();
@@ -1899,13 +1979,33 @@ impl Core {
         };
         self.commit(id, |tx| {
             let mut run = self.attach_workflow_tx(tx, id, stream_id, target, tracking, now)?;
-            // A switch that waits for a running step comes after work started,
-            // when moving the stream no longer changes its workflow.
-            if run.workflow_id == workflow_id
-                && run.switch_to.is_none()
-                && run.origin != RunOrigin::Person
+            let mut changed = false;
+            let access = LaunchAccess::from_forbid(forbid_full_access);
+            if run
+                .switch_to
+                .as_ref()
+                .is_some_and(|next| next.definition.id == workflow_id)
             {
-                run.origin = RunOrigin::Person;
+                if run.switch_to_launch_access != access {
+                    run.switch_to_launch_access = access;
+                    changed = true;
+                }
+            } else {
+                if run.launch_access != access {
+                    run.launch_access = access;
+                    changed = true;
+                }
+                // A switch that waits for a running step comes after work started,
+                // when moving the stream no longer changes its workflow.
+                if run.workflow_id == workflow_id
+                    && run.switch_to.is_none()
+                    && run.origin != RunOrigin::Person
+                {
+                    run.origin = RunOrigin::Person;
+                    changed = true;
+                }
+            }
+            if changed {
                 save(tx, &run, Some(id), now)?;
             }
             Ok(updated(run))
@@ -1918,6 +2018,7 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
         handoff: &super::WorkflowHandoff,
+        forbid_full_access: bool,
     ) -> Result<(), CoreError> {
         let tracking = self.workflow_tracking(stream_id)?;
         let now = self.now();
@@ -1942,7 +2043,20 @@ impl Core {
                 start_node: node_id.as_deref(),
             },
         };
-        let _run = self.attach_workflow_tx(&tx, id, stream_id, target, tracking, now)?;
+        let target_workflow_id = target.workflow_id;
+        let mut run = self.attach_workflow_tx(&tx, id, stream_id, target, tracking, now)?;
+        if forbid_full_access {
+            if run
+                .switch_to
+                .as_ref()
+                .is_some_and(|next| next.definition.id == target_workflow_id)
+            {
+                run.switch_to_launch_access = LaunchAccess::ForbidFullAccess;
+            } else {
+                run.launch_access = LaunchAccess::ForbidFullAccess;
+            }
+            save(&tx, &run, Some(id), now)?;
+        }
         tx.commit()?;
         self.runner_signal.notify();
         Ok(())
@@ -2091,6 +2205,7 @@ impl Core {
         run_id: StreamRunId,
         visit: u32,
         choice: StreamRunChoice,
+        forbid_full_access: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let observed = load(&*self.lock()?, run_id)?;
         let mut tracking = self.run_tracking(&observed)?;
@@ -2119,6 +2234,7 @@ impl Core {
                 ));
             }
             run.held = false;
+            run.launch_access = LaunchAccess::from_forbid(forbid_full_access);
             match choice {
                 StreamRunChoice::StartStateAction {
                     rule_id,
@@ -2597,6 +2713,7 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
         agent: StepAgent,
+        human_started: bool,
     ) -> Result<Option<ActionOutcome>, CoreError> {
         let now = self.now();
         let (before, run) = {
@@ -2613,6 +2730,9 @@ impl Core {
             }
             let mut run = before.clone();
             run.held = false;
+            if human_started {
+                run.launch_access = LaunchAccess::Standard;
+            }
             run.record_choice(StreamStepStatus::Succeeded, now);
             if let Some(step) = run.steps.last_mut() {
                 step.session_id = run.planning_session_id;
@@ -2758,6 +2878,7 @@ impl Core {
             execution_policy,
             allow_automatic_full_access,
         );
+        run.launch_access.check(resolved_approval)?;
         if db::environment_for_stream(&*self.lock()?, run.stream_id)?
             .is_some_and(|env| env.state == crate::domain::EnvironmentState::Retired)
         {
@@ -2792,6 +2913,8 @@ impl Core {
             None => None,
         };
         let outcome = if let Some(session) = reusable {
+            run.launch_access
+                .check(launch.approval_level.or(session.approval_level))?;
             self.follow_up_stream_step(id, &launch, &session, outcome)?
         } else {
             self.launch_session(id, &launch, |tx, session, _turn, created| {
