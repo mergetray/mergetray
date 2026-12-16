@@ -18,33 +18,137 @@ Mark this session's stream Done when nothing remains needing attention. Requires
 
 ### `rename_stream`
 
-**Session** · `(title)`
+**Session** · `(streamId?, title)`
 
-Change this session's own stream title. Leaves intent, branch, and working folder unchanged.
+Change a stream's title (defaults to this session's stream). Leaves intent, branch, and working folder unchanged. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
 
 ### `attach_issue`
 
-**Session** · open world · `(reference)`
+**Session** · open world · `(reference, streamId?)`
 
-Attach a GitHub issue to this session's stream. Accepts a URL, owner/repo#number, or #number in a repository stream.
+Attach a GitHub issue to a stream (defaults to this session's stream). Accepts a URL, owner/repo#number, or #number in a repository stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
 
 ### `create_child_stream`
 
-**Session** · `(approvalLevel?, effort?, intent, model?, parentStreamId?, provider?, startWork?, title)`
+**Session** · `(approvalLevel?, effort?, intent, model?, parentStreamId?, provider?, repositoryId?, startWork?, title)`
 
-Create a child stream in this session's stream tree. Set startWork to true to start a session for the child's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). If starting fails, the child is still created and startError explains why.
+Create a child stream under this session's stream tree (or under any stream when cross-stream MCP access is enabled in Settings → Agents). Omit repositoryId to inherit the parent stream's repository, or pass a repository ID from list_repositories. Set startWork to true to start a session for the child's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). If starting fails, the child is still created and startError explains why.
 
 ### `list_child_streams`
 
 **Session** · read-only · `(parentStreamId?)`
 
-List direct child streams with their status and readiness. Parent defaults to this session's stream.
+List direct child streams with their status and readiness. Parent defaults to this session's stream. Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents).
 
 ### `save_workflow_memory`
 
 **WorkflowMemory** · `(did, learned, nextStep?, takeaway)`
 
 Save a short note for later runs of this workflow (repeated calls update this run's note). Available in a running workflow task or an active follow-up.
+
+## [Orchestration](../crates/core/src/external_actions/orchestration.json)
+
+### `start_session`
+
+**Ordinary** · `(approvalLevel?, effort?, model?, prompt?, provider?, streamId)`
+
+Start a new agent session in an existing stream (cannot target this session's own stream). Provide prompt to start with a specific message, or omit prompt to start work on the stream's intent. Scoped to descendant streams by default (expands to any other stream when cross-stream MCP access is enabled in Settings → Agents). Explicit Full access is refused.
+
+### `send_follow_up`
+
+**Ordinary** · `(approvalLevel?, effort?, model?, sessionId, text)`
+
+Send a follow-up message to an idle, interrupted, failed, or ended session (reopening it if ended; cannot target this session itself). Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents). Explicit Full access is refused.
+
+### `queue_session_message`
+
+**Ordinary** · `(sessionId, text)`
+
+Queue a follow-up message to run automatically once a busy session finishes its current turn (cannot target this session itself). Returns messageId so it can be cancelled before it runs. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `cancel_queued_message`
+
+**Ordinary** · `(messageId, sessionId)`
+
+Remove a queued message from a session before it runs (cannot target this session itself). Get messageId from queue_session_message or read_session. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `retry_session`
+
+**Ordinary** · `(approvalLevel?, effort?, model?, sessionId)`
+
+Retry a session after a failed or interrupted turn by continuing where it left off (cannot target this session itself). Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents). Explicit Full access is refused.
+
+### `interrupt_session`
+
+**Ordinary** · `(sessionId)`
+
+Stop an active session's current turn, expiring any pending approvals on that turn (cannot target this session itself). Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `end_session`
+
+**Ordinary** · `(sessionId)`
+
+End an inactive session, revoking its MCP access while keeping its transcript and stream open (interrupt it first if still working; cannot target this session itself). Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `list_repositories`
+
+**Ordinary** · read-only · `()`
+
+List registered repositories with their IDs, GitHub owner/name (if any), clone path, default branch, and clone health. Use repository IDs when creating or moving streams.
+
+### `create_stream`
+
+**CrossStreamAndAutomation** · `(approvalLevel?, effort?, intent, model?, provider?, repositoryId?, startWork?, title)`
+
+Create a new top-level stream in a registered repository or without a repository for cross-repo work. Requires cross-stream MCP access in Settings → Agents. Set startWork to true to start a session for the stream's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). If starting fails, the stream is still created and startError explains why.
+
+### `set_stream_note`
+
+**Ordinary** · `(streamId?, text)`
+
+Write or clear (empty string) a stream's reminder note. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `set_stream_work_type`
+
+**Ordinary** · `(streamId?, workType)`
+
+Set or clear (empty string) a stream's one-line work type label, such as Epic or Issue. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `set_stream_involvement`
+
+**Ordinary** · `(involvement, streamId?)`
+
+Set a stream's involvement override (yours or team) or pass null to clear the override. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `unlink_issue`
+
+**Ordinary** · `(linkId, streamId?)`
+
+Remove an external issue link from a stream. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `move_stream`
+
+**Ordinary** · `(repositoryId, streamId)`
+
+Move a stream to another registered repository, or to no repository (null). Refused if the stream already has a worktree, a pull request, or is preparing its working folder. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `set_stream_parent`
+
+**Ordinary** · `(parentStreamId, streamIds)`
+
+Reparent one or more streams under parentStreamId, or promote them to top-level when parentStreamId is null. Refused if a stream would move inside itself or one of its own descendants. Scoped to moves within this session's stream tree by default (promoting to top-level or touching other streams requires cross-stream MCP access in Settings → Agents).
+
+### `set_stream_attention`
+
+**Ordinary** · `(scope?, state, streamId?, until?)`
+
+Change a stream's lifecycle state (streamId defaults to this session's stream): active (reopen or wake), snoozed (defer until a future timestamp in epoch milliseconds or until new activity), done (mark resolved with existing completion checks), or cancelled (archive dropped work with existing completion checks). Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
+
+### `discard_stream`
+
+**Ordinary** · destructive · `(streamId)`
+
+Permanently delete an empty stream that has no intent, note, linked issue, worktree, session, terminal, pull request, or sub-stream (cannot discard this session's own stream). Streams with work must be cancelled/archived with set_stream_attention instead. Scoped to this session's stream tree by default (expands to any stream when cross-stream MCP access is enabled in Settings → Agents).
 
 ## [Configuration](../crates/core/src/external_actions/configuration.json)
 
@@ -174,7 +278,7 @@ List a stream's agent sessions, newest first, with state, model, turn and comman
 
 **Ordinary** · read-only · `(limit?, offset?, sessionId)`
 
-Read a session's transcript: its brief, turns, task result and transcript items, oldest first. Pages with offset and limit; nextOffset is null on the last page. Strings over 4000 characters are cut (command output keeps its end) and the item is marked clipped. Reading never marks output as read.
+Read a session's transcript: its brief, turns, task result, transcript items (oldest first), pending and recent approvals (so coordinators can report what awaits a person without resolving approvals themselves), and queued messages. Pages items with offset and limit; nextOffset is null on the last page. Strings over 4000 characters are cut (command output keeps its end) and the item is marked clipped. Reading never marks output as read.
 
 ## [Reviews](../crates/core/src/external_actions/reviews.json)
 

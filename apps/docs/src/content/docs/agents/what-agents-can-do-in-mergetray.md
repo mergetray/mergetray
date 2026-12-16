@@ -11,22 +11,26 @@ Open a stream and [start a session](/docs/agents/start-and-continue-sessions/). 
 
 > Create two sub-streams here. Start an agent in the first to reproduce the sign-out after an update. Leave the second, “Check the fix after release”, for me to start later.
 
-Each [sub-stream](/docs/streams/sub-streams/) gets its own brief and sessions in the parent’s repository. By default, the agent creates the child without starting work. If the session fails to start, the child still exists. Open **Context → Sub-streams** to find it.
+Each [sub-stream](/docs/streams/sub-streams/) gets its own brief and sessions, inheriting the parent’s repository by default or targeting any registered repository MergeTray knows about. By default, the agent creates the child without starting work, and can start a session in it later. If the session fails to start, the child still exists. Open **Context → Sub-streams** to find it.
 
 You can specify an agent, model and approval level. The delegating agent can’t explicitly select **Full access**. If it leaves the level unspecified, a child using the same provider inherits the parent session’s approval level, including **Full access**. A different provider uses its own default.
 
-> Check the sub-streams. Which ones need me? Read the reproduction session and summarize what worked.
+> Check the sub-streams. Which ones need me? Read the reproduction session and summarize what worked. If it’s idle, send a follow-up asking it to add a regression test; if it’s still working, queue that request for the next turn.
 
-## Catch up across repositories
+When a delegated session is idle, failed, or ended, a coordinating agent can send a follow-up or retry the failed turn. While a delegated session is busy, the coordinator can queue or cancel a follow-up message, or interrupt and end the session. Reading a session surfaces pending approvals, questions, and queued messages so the coordinator can report what awaits you without resolving approvals itself.
 
-> Find the “Refresh expired sessions” stream in our API repository. Read its latest session and compare its findings with the reproduction here. Did both tests use an expired login?
+Coordinating agents can also manage stream titles, notes, work types, involvement, linked issues, repository placement (before a worktree or PR exists), parent-child organization, and lifecycle states — reopening, snoozing, marking done (with the same completion checks), cancelling/archiving, or discarding empty streams.
 
-An agent can see session status, changed files and the last reply, then read the recorded conversation and command output. Long entries can be cut short. Reading a session leaves your unread markers alone. This access lets the agent read the API session. It can’t send a follow-up to that session or edit the API stream’s context.
+## Catch up and coordinate across repositories
 
-In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** controls two things together.
+> Find the “Refresh expired sessions” stream in our API repository. Read its latest session and compare its findings with the reproduction here. If both tests used an expired login, send a follow-up there or open a new top-level stream to track the server fix.
 
-- **On** (the default) lets an ordinary session read sessions across repositories in MergeTray and inspect or configure workflows and triggers.
-- **Off** limits session history to the current stream and its descendants. Even a sibling stream is outside that scope. Workflow and trigger tools are unavailable.
+An agent can see session status, changed files and the last reply, then read the recorded conversation, command output, pending approvals, and queued messages. Long entries can be cut short. Reading a session leaves your unread markers alone.
+
+In **Settings → Agents → Agent MCP access**, **Allow cross-stream reads and workflow configuration** controls how far ordinary sessions can reach.
+
+- **On** (the default) lets an ordinary session read and orchestrate sessions and streams across repositories in MergeTray, create top-level streams, and inspect or configure workflows and triggers. Direct context doc and local review edits still stay scoped to the agent’s own stream.
+- **Off** limits session history, session control, and stream management to the current stream and its descendants. Even a sibling stream is outside that scope. Top-level stream creation and workflow/trigger tools are unavailable.
 
 ## Keep the brief current
 

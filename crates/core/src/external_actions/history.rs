@@ -77,7 +77,7 @@ pub(super) fn call(
                     crate::sessions::store::require_session(&*core.lock()?, session_id)?.stream_id;
                 ensure_stream_in_tree(core, root_id, target_stream)?;
             }
-            read_session_payload(core, session_id, offset, limit, false)
+            read_session_payload(core, session_id, offset, limit, true)
         }
     }
 }
@@ -127,6 +127,19 @@ pub(crate) fn read_session_payload(
             Ok(value)
         })
         .collect::<Result<Vec<_>, CoreError>>()?;
+    let queued_messages = detail
+        .queued_messages
+        .iter()
+        .map(|message| {
+            let mut value = serde_json::to_value(message)?;
+            if clip(&mut value, false)
+                && let Value::Object(object) = &mut value
+            {
+                let _previous = object.insert("clipped".to_owned(), json!(true));
+            }
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>, CoreError>>()?;
     let mut task_result = serde_json::to_value(detail.task_result)?;
     let _clipped = clip(&mut task_result, false);
     let mut payload = json!({
@@ -134,6 +147,7 @@ pub(crate) fn read_session_payload(
         "turns": detail.turns,
         "taskResult": task_result,
         "items": items,
+        "queuedMessages": queued_messages,
         "total": total,
         "nextOffset": (end < total).then_some(end),
     });

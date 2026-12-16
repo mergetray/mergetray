@@ -1485,6 +1485,11 @@ pub enum ActionOutcome {
         stream: Stream,
         session: Box<Session>,
     },
+    SessionMessageQueued {
+        stream: Stream,
+        session: Box<Session>,
+        message_id: String,
+    },
     SessionSuggestion {
         session_id: SessionId,
         turn_id: String,
@@ -1581,6 +1586,7 @@ impl ActionOutcome {
             | Self::PreviewStopped { stream }
             | Self::SessionStarted { stream, .. }
             | Self::SessionUpdated { stream, .. }
+            | Self::SessionMessageQueued { stream, .. }
             | Self::PullRequestRecorded { stream, .. } => (Some(stream), None),
             Self::ParentSet { streams } => (streams.first(), None),
             Self::RepositoryRegistered { repository }

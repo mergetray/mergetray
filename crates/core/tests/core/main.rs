@@ -27,6 +27,7 @@ mod headless_pi;
 mod lifecycle;
 mod links;
 mod local_checkout;
+mod mcp_orchestration;
 mod merge_methods;
 mod metrics;
 mod notifications;

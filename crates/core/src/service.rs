@@ -501,13 +501,28 @@ impl Core {
                 tracing::error!(%id, %log_error, "could not record action failure");
             }
         }
-        if let (Ok(_), Some(stream_id)) = (&result, done)
-            && let Some(detail) = self.retire_when_done(actor, stream_id)
-        {
-            if let Actor::Agent { session_id } = actor {
-                self.defer_retirement(stream_id, session_id);
+        if let (Ok(_), Some(stream_id)) = (&result, done) {
+            let retire_actor = if matches!(actor, Actor::Agent { .. }) {
+                Actor::Automation
+            } else {
+                actor
+            };
+            if let Some(detail) = self.retire_when_done(retire_actor, stream_id) {
+                if let Actor::Agent { session_id } = actor
+                    && self
+                        .lock()
+                        .ok()
+                        .and_then(|conn| {
+                            crate::sessions::store::load_session(&conn, session_id)
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some_and(|session| session.stream_id == stream_id)
+                {
+                    self.defer_retirement(stream_id, session_id);
+                }
+                tracing::info!(%stream_id, %detail, "done stream worktree retained");
             }
-            tracing::info!(%stream_id, %detail, "done stream worktree retained");
         }
         if result.is_ok() && policy.wakes_runner {
             self.runner_signal.notify();
@@ -907,22 +922,29 @@ impl Core {
                 files,
                 model,
                 effort,
-            } => self.start_session(
-                id,
-                &crate::sessions::SessionLaunch {
-                    provider,
-                    stream_id,
-                    prompt: &prompt,
-                    files: &files,
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    task: None,
-                    approval_level,
-                    execution_policy,
-                    preview_setup: false,
-                    workflow_memory: false,
-                },
-            ),
+            } => {
+                if matches!(actor, Actor::Agent { .. }) {
+                    self.validate_agent_model(provider, model.as_deref())?;
+                }
+                let approval_level =
+                    self.resolve_agent_approval_level(actor, provider, approval_level)?;
+                self.start_session(
+                    id,
+                    &crate::sessions::SessionLaunch {
+                        provider,
+                        stream_id,
+                        prompt: &prompt,
+                        files: &files,
+                        model: model.as_deref(),
+                        effort: effort.as_deref(),
+                        task: None,
+                        approval_level,
+                        execution_policy,
+                        preview_setup: false,
+                        workflow_memory: false,
+                    },
+                )
+            }
             Action::SuggestSessionFollowUp {
                 session_id,
                 turn_id,
@@ -934,35 +956,51 @@ impl Core {
                 files,
                 model,
                 effort,
-            } => self.send_follow_up(
-                id,
-                session_id,
-                &text,
-                &files,
-                crate::sessions::TurnOptions {
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    purpose: crate::sessions::TurnPurpose::Message,
-                    approval_level,
-                },
-            ),
+            } => {
+                if matches!(actor, Actor::Agent { .. }) && model.is_some() {
+                    let provider =
+                        crate::sessions::store::require_session(&*self.lock()?, session_id)?
+                            .provider;
+                    self.validate_agent_model(provider, model.as_deref())?;
+                }
+                self.send_follow_up(
+                    id,
+                    session_id,
+                    &text,
+                    &files,
+                    crate::sessions::TurnOptions {
+                        model: model.as_deref(),
+                        effort: effort.as_deref(),
+                        purpose: crate::sessions::TurnPurpose::Message,
+                        approval_level,
+                    },
+                )
+            }
             Action::RetrySession {
                 approval_level,
                 session_id,
                 model,
                 effort,
-            } => self.send_follow_up(
-                id,
-                session_id,
-                "Continue where you left off.",
-                &[],
-                crate::sessions::TurnOptions {
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    purpose: crate::sessions::TurnPurpose::Message,
-                    approval_level,
-                },
-            ),
+            } => {
+                if matches!(actor, Actor::Agent { .. }) && model.is_some() {
+                    let provider =
+                        crate::sessions::store::require_session(&*self.lock()?, session_id)?
+                            .provider;
+                    self.validate_agent_model(provider, model.as_deref())?;
+                }
+                self.send_follow_up(
+                    id,
+                    session_id,
+                    "Continue where you left off.",
+                    &[],
+                    crate::sessions::TurnOptions {
+                        model: model.as_deref(),
+                        effort: effort.as_deref(),
+                        purpose: crate::sessions::TurnPurpose::Message,
+                        approval_level,
+                    },
+                )
+            }
             Action::CancelRefillResume { session_id } => self.cancel_refill_resume(id, session_id),
             Action::ResumeAfterRefill { session_id } => self.resume_after_refill(id, session_id),
             Action::SteerSession {
@@ -1031,38 +1069,11 @@ impl Core {
                 effort,
                 approval_level,
             } => {
-                if matches!(actor, Actor::Agent { .. })
-                    && let Some(model) = &model
-                {
-                    let models = self.list_models(provider)?;
-                    if !models.iter().any(|option| option.id == *model) {
-                        let available = models
-                            .into_iter()
-                            .map(|option| option.id)
-                            .collect::<Vec<_>>();
-                        return Err(CoreError::invalid(format!(
-                            "Unknown model '{model}'. Available models: {}",
-                            available.join(", ")
-                        )));
-                    }
+                if matches!(actor, Actor::Agent { .. }) {
+                    self.validate_agent_model(provider, model.as_deref())?;
                 }
-                let approval_level = if let Actor::Agent { session_id } = actor {
-                    let level = if let Some(level) = approval_level {
-                        level
-                    } else {
-                        let parent =
-                            crate::sessions::store::require_session(&*self.lock()?, session_id)?;
-                        if parent.provider == provider {
-                            parent.approval_level
-                        } else {
-                            None
-                        }
-                        .unwrap_or_else(|| crate::sessions::ApprovalLevel::default_for(provider))
-                    };
-                    Some(level)
-                } else {
-                    approval_level
-                };
+                let approval_level =
+                    self.resolve_agent_approval_level(actor, provider, approval_level)?;
                 self.start_stream_work(
                     id,
                     stream_id,
@@ -1357,6 +1368,51 @@ impl Core {
             payload,
             occurred_at: self.now(),
         }
+    }
+
+    fn validate_agent_model(
+        &self,
+        provider: crate::sessions::SessionProvider,
+        model: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let Some(model) = model else {
+            return Ok(());
+        };
+        let models = self.list_models(provider)?;
+        if !models.iter().any(|option| option.id == model) {
+            let available = models
+                .into_iter()
+                .map(|option| option.id)
+                .collect::<Vec<_>>();
+            return Err(CoreError::invalid(format!(
+                "Unknown model '{model}'. Available models: {}",
+                available.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    fn resolve_agent_approval_level(
+        &self,
+        actor: Actor,
+        provider: crate::sessions::SessionProvider,
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+    ) -> Result<Option<crate::sessions::ApprovalLevel>, CoreError> {
+        let Actor::Agent { session_id } = actor else {
+            return Ok(approval_level);
+        };
+        let level = if let Some(level) = approval_level {
+            level
+        } else {
+            let parent = crate::sessions::store::require_session(&*self.lock()?, session_id)?;
+            if parent.provider == provider {
+                parent.approval_level
+            } else {
+                None
+            }
+            .unwrap_or_else(|| crate::sessions::ApprovalLevel::default_for(provider))
+        };
+        Ok(Some(level))
     }
 
     fn register_repository(&self, id: ActionId, path: &str) -> Result<ActionOutcome, CoreError> {

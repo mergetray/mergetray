@@ -1,6 +1,6 @@
 //! Authorization and dispatch metadata for state-changing actions.
 
-use crate::actions::{Action, Actor, AttentionChange};
+use crate::actions::{Action, Actor};
 use crate::error::CoreError;
 use crate::ids::{ReviewCommentId, SessionId, StreamId};
 use crate::service::Core;
@@ -11,8 +11,12 @@ enum AgentScope {
     No,
     Config,
     OwnStream(StreamId),
-    CreateChild(Option<StreamId>),
-    StartChild(StreamId),
+    StreamTree(StreamId),
+    CreateStream(Option<StreamId>),
+    StartStreamSession(StreamId),
+    ControlSession(SessionId),
+    Reparent,
+    DiscardStream(StreamId),
     ReviewStream(StreamId),
     ReviewComment(ReviewCommentId),
     ReviewSession(SessionId),
@@ -97,13 +101,9 @@ impl Action {
             | Action::SetRepositoryCommands { .. }
             | Action::SetRepositoryAgentConfigTrust { .. }
             | Action::SetRepositoryExcludedFiles { .. }
-            | Action::SendFollowUp { .. }
-            | Action::RetrySession { .. }
             | Action::SuggestSessionFollowUp { .. }
             | Action::CancelRefillResume { .. }
             | Action::SteerSession { .. }
-            | Action::QueueSessionMessage { .. }
-            | Action::CancelQueuedMessage { .. }
             | Action::ResolveApproval { .. }
             | Action::AnswerSessionQuestion { .. }
             | Action::RemoveWorktree { .. }
@@ -113,6 +113,13 @@ impl Action {
             | Action::RetireEnvironment { force: true, .. }
             | Action::MarkSessionReviewed { .. }
             | Action::ReReviewPullRequest { .. } => HUMAN,
+            Action::SendFollowUp { session_id, .. }
+            | Action::RetrySession { session_id, .. }
+            | Action::QueueSessionMessage { session_id, .. }
+            | Action::CancelQueuedMessage { session_id, .. } => Policy {
+                agent: AgentScope::ControlSession(*session_id),
+                ..HUMAN
+            },
             Action::CheckForUpdates | Action::UpdateAndRestart { .. } => Policy {
                 denial: "Only a person can update the app.",
                 ..HUMAN
@@ -131,10 +138,6 @@ impl Action {
             | Action::ReopenPullRequest { stream_id, .. }
             | Action::PushPullRequest { stream_id, .. }
             | Action::UpdatePullRequest { stream_id, .. }
-            | Action::MoveStream { stream_id, .. }
-            | Action::SetInvolvement { stream_id, .. }
-            | Action::SetNote { stream_id, .. }
-            | Action::SetWorkType { stream_id, .. }
             | Action::CommitChanges { stream_id, .. }
             | Action::StageFiles { stream_id, .. }
             | Action::UnstageFiles { stream_id, .. }
@@ -144,7 +147,6 @@ impl Action {
             | Action::RestoreContextVersion { stream_id, .. }
             | Action::CheckContextCommentTasks { stream_id, .. }
             | Action::DeleteContextComment { stream_id, .. }
-            | Action::DiscardStream { stream_id, .. }
             | Action::SetCommentState { stream_id, .. }
             | Action::EnsureEnvironment { stream_id, .. }
             | Action::UseLocalCheckout { stream_id, .. }
@@ -163,16 +165,18 @@ impl Action {
             | Action::ResolveReviewThreads { stream_id, .. }
             | Action::AddressPullRequestComments { stream_id, .. }
             | Action::StartLocalReview { stream_id, .. }
-            | Action::StartPlanning { stream_id, .. }
-            | Action::StartSession { stream_id, .. } => Policy {
+            | Action::StartPlanning { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 ..HUMAN
             },
             Action::RunWorkflowNow { .. }
             | Action::RetryWorkflowRun { .. }
-            | Action::CancelWorkflowRun { .. }
-            | Action::InterruptSession { .. }
-            | Action::EndSession { .. } => Policy {
+            | Action::CancelWorkflowRun { .. } => Policy {
+                wakes_runner: true,
+                ..HUMAN
+            },
+            Action::InterruptSession { session_id } | Action::EndSession { session_id } => Policy {
+                agent: AgentScope::ControlSession(*session_id),
                 wakes_runner: true,
                 ..HUMAN
             },
@@ -206,22 +210,36 @@ impl Action {
             },
             Action::SetParent { parent_id, .. } => Policy {
                 stream_id: *parent_id,
+                agent: AgentScope::Reparent,
                 sync: true,
                 ..HUMAN
             },
             Action::CreateStream { parent_id, .. } => Policy {
                 stream_id: *parent_id,
-                agent: AgentScope::CreateChild(*parent_id),
+                agent: AgentScope::CreateStream(*parent_id),
+                ..HUMAN
+            },
+            Action::DiscardStream { stream_id } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::DiscardStream(*stream_id),
                 ..HUMAN
             },
             Action::EditStream { stream_id, .. }
-            | Action::AddContextImage { stream_id, .. }
+            | Action::MoveStream { stream_id, .. }
+            | Action::SetInvolvement { stream_id, .. }
+            | Action::SetNote { stream_id, .. }
+            | Action::SetWorkType { stream_id, .. }
+            | Action::LinkSource { stream_id, .. }
+            | Action::UnlinkSource { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::StreamTree(*stream_id),
+                ..HUMAN
+            },
+            Action::AddContextImage { stream_id, .. }
             | Action::AddContextComment { stream_id, .. }
             | Action::EditContextComment { stream_id, .. }
             | Action::ReactToContextComment { stream_id, .. }
-            | Action::ResolveContextThread { stream_id, .. }
-            | Action::LinkSource { stream_id, .. }
-            | Action::UnlinkSource { stream_id, .. } => Policy {
+            | Action::ResolveContextThread { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::OwnStream(*stream_id),
                 ..HUMAN
@@ -239,7 +257,7 @@ impl Action {
             },
             Action::SetAttention { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
-                agent: AgentScope::OwnStream(*stream_id),
+                agent: AgentScope::StreamTree(*stream_id),
                 automation: true,
                 sync: true,
                 ..HUMAN
@@ -320,11 +338,13 @@ impl Action {
                 denial: "Only a person can set up a coding agent.",
                 ..HUMAN
             },
-            Action::StartStreamWork { stream_id, .. } => Policy {
-                stream_id: Some(*stream_id),
-                agent: AgentScope::StartChild(*stream_id),
-                ..HUMAN
-            },
+            Action::StartSession { stream_id, .. } | Action::StartStreamWork { stream_id, .. } => {
+                Policy {
+                    stream_id: Some(*stream_id),
+                    agent: AgentScope::StartStreamSession(*stream_id),
+                    ..HUMAN
+                }
+            }
             Action::TrackPullRequest { .. } => Policy {
                 sync: true,
                 human: false,
@@ -454,39 +474,44 @@ impl Core {
                 }
                 true
             }
-            AgentScope::OwnStream(stream_id) => {
-                if stream_id != session.stream_id {
-                    false
-                } else if let Action::SetAttention { change, .. } = action {
-                    *change == AttentionChange::Done
-                } else if let Action::EditStream { title, intent, .. } = action {
-                    title.is_some() && intent.is_none()
-                } else {
-                    true
-                }
+            AgentScope::OwnStream(stream_id) | AgentScope::ReviewStream(stream_id) => {
+                stream_id == session.stream_id
             }
-            AgentScope::CreateChild(parent_id) => {
-                let parent_id = parent_id
-                    .ok_or_else(|| CoreError::invalid("An agent must create a child stream."))?;
-                let _parent = self.control_parent(session.stream_id, parent_id)?;
+            AgentScope::StreamTree(stream_id) => {
+                if matches!(
+                    action,
+                    Action::EditStream {
+                        intent: Some(_),
+                        ..
+                    }
+                ) {
+                    return Ok(false);
+                }
+                self.agent_stream_in_scope(session.stream_id, stream_id)?;
                 true
             }
-            AgentScope::StartChild(stream_id) => {
+            AgentScope::CreateStream(parent_id) => {
+                self.allows_agent_create_stream(session.stream_id, parent_id, action)?
+            }
+            AgentScope::StartStreamSession(stream_id) => {
+                self.allows_agent_start_session(session.stream_id, stream_id, action)?
+            }
+            AgentScope::ControlSession(target_session_id) => self.allows_agent_control_session(
+                session_id,
+                session.stream_id,
+                target_session_id,
+                action,
+            )?,
+            AgentScope::Reparent => self.allows_agent_reparent(session.stream_id, action)?,
+            AgentScope::DiscardStream(stream_id) => {
                 if stream_id == session.stream_id {
                     return Err(CoreError::invalid(
-                        "An agent must start work in a child stream.",
+                        "A session cannot discard its own stream.",
                     ));
                 }
-                let _child = self.control_parent(session.stream_id, stream_id)?;
-                !matches!(
-                    action,
-                    Action::StartStreamWork {
-                        approval_level: Some(level),
-                        ..
-                    } if level.is_full_access()
-                )
+                self.agent_stream_in_scope(session.stream_id, stream_id)?;
+                true
             }
-            AgentScope::ReviewStream(stream_id) => stream_id == session.stream_id,
             AgentScope::ReviewComment(comment_id) => {
                 let conn = self.lock()?;
                 let target = crate::review_comments::comment_stream(&conn, comment_id)?;
@@ -526,6 +551,142 @@ impl Core {
                 }
             }
         })
+    }
+
+    fn agent_stream_in_scope(
+        &self,
+        root_id: StreamId,
+        target_id: StreamId,
+    ) -> Result<(), CoreError> {
+        let cross_stream = crate::settings::allow_cross_stream_and_automation_mcp(&*self.lock()?)?;
+        if cross_stream {
+            let _stream = crate::db::require_stream(&*self.lock()?, target_id)?;
+            return Ok(());
+        }
+        let _stream = self.control_parent(root_id, target_id).map_err(|error| {
+            if matches!(error, CoreError::Invalid(_)) {
+                CoreError::invalid(
+                    "The target stream must be in this session's stream tree. Turn on cross-stream and automation MCP access in Settings → Agents to act on other streams.",
+                )
+            } else {
+                error
+            }
+        })?;
+        Ok(())
+    }
+
+    fn allows_agent_create_stream(
+        &self,
+        root_id: StreamId,
+        parent_id: Option<StreamId>,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if matches!(
+            action,
+            Action::CreateStream {
+                local_checkout: true,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        let cross_stream = crate::settings::allow_cross_stream_and_automation_mcp(&*self.lock()?)?;
+        if let Some(parent_id) = parent_id {
+            if cross_stream {
+                let _parent = crate::db::require_stream(&*self.lock()?, parent_id)?;
+            } else {
+                let _parent = self.control_parent(root_id, parent_id)?;
+            }
+        } else if !cross_stream {
+            return Err(CoreError::invalid(
+                "An agent must create a child stream. Turn on cross-stream and automation MCP access in Settings → Agents to create a top-level stream.",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn allows_agent_start_session(
+        &self,
+        root_id: StreamId,
+        stream_id: StreamId,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if stream_id == root_id {
+            return Err(CoreError::invalid(
+                "An agent must start work in another stream, such as a child stream.",
+            ));
+        }
+        self.agent_stream_in_scope(root_id, stream_id)?;
+        Ok(
+            if let Action::StartSession {
+                execution_policy,
+                approval_level,
+                ..
+            } = action
+            {
+                execution_policy.is_ordinary()
+                    && !approval_level.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+            } else if let Action::StartStreamWork { approval_level, .. } = action {
+                !approval_level.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+            } else {
+                false
+            },
+        )
+    }
+
+    fn allows_agent_control_session(
+        &self,
+        caller_session_id: SessionId,
+        root_id: StreamId,
+        target_session_id: SessionId,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if target_session_id == caller_session_id {
+            return Err(CoreError::invalid("This session cannot target itself."));
+        }
+        let target = session_store::require_session(&*self.lock()?, target_session_id)?;
+        if matches!(
+            target.execution_policy,
+            crate::sessions::ExecutionPolicy::Observation { .. }
+        ) {
+            return Err(CoreError::invalid(
+                "An agent cannot control an observation session.",
+            ));
+        }
+        self.agent_stream_in_scope(root_id, target.stream_id)?;
+        Ok(!matches!(
+            action,
+            Action::SendFollowUp {
+                approval_level: Some(level),
+                ..
+            } | Action::RetrySession {
+                approval_level: Some(level),
+                ..
+            } if level.is_full_access()
+        ))
+    }
+
+    fn allows_agent_reparent(&self, root_id: StreamId, action: &Action) -> Result<bool, CoreError> {
+        let Action::SetParent {
+            stream_ids,
+            parent_id,
+        } = action
+        else {
+            return Ok(false);
+        };
+        let cross_stream = crate::settings::allow_cross_stream_and_automation_mcp(&*self.lock()?)?;
+        if !cross_stream {
+            let parent_id = parent_id.ok_or_else(|| {
+                CoreError::invalid(
+                    "Promoting a stream to top-level requires cross-stream and automation MCP access in Settings → Agents.",
+                )
+            })?;
+            self.agent_stream_in_scope(root_id, parent_id)?;
+            for &stream_id in stream_ids {
+                self.agent_stream_in_scope(root_id, stream_id)?;
+            }
+        }
+        Ok(true)
     }
 }
 
