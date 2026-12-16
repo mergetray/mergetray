@@ -8,6 +8,7 @@
 # Written for the bash 3.2 that macOS ships.
 #
 # CI runs parts of the gate on their own (see .github/workflows/ci.yml):
+#   --lane rustfmt       rustfmt (runs anywhere)
 #   --lane rust-core     rustfmt, clippy, mergetray-core tests, bindings are current (Linux or macOS)
 #   --lane rust-desktop  rustfmt, clippy, mergetray-desktop tests (macOS only)
 #   --lane rust          rustfmt, clippy, workspace Rust tests, bindings are current (macOS only)
@@ -21,13 +22,13 @@ cd "$(dirname "$0")/.."
 TIMEFORMAT='Completed in %3R seconds'
 
 usage() {
-  echo "Usage: ./scripts/check.sh [--print-plan] [--lane rust|rust-core|rust-desktop|desktop|website|licenses]..." >&2
+  echo "Usage: ./scripts/check.sh [--print-plan] [--lane rustfmt|rust|rust-core|rust-desktop|desktop|website|licenses]..." >&2
   exit 2
 }
 
 add_lane() {
   case "$1" in
-    rust|rust-core|rust-desktop|desktop|website|licenses) selected_lanes="$selected_lanes $1" ;;
+    rustfmt|rust|rust-core|rust-desktop|desktop|website|licenses) selected_lanes="$selected_lanes $1" ;;
     *) usage ;;
   esac
 }
@@ -64,12 +65,12 @@ case " $selected_lanes " in
 esac
 if [ "$needs_macos" -eq 1 ] && [ "$host_os" != "Darwin" ]; then
   echo "MergeTray desktop builds currently support macOS only (detected $host_os)." >&2
-  echo "On Linux, run --lane rust-core, desktop, website, or licenses." >&2
+  echo "On Linux, run --lane rustfmt, rust-core, desktop, website, or licenses." >&2
   exit 1
 fi
 if [ "$needs_core_os" -eq 1 ] && [ "$host_os" != "Darwin" ] && [ "$host_os" != "Linux" ]; then
   echo "mergetray-core currently supports macOS and Linux only (detected $host_os)." >&2
-  echo "On other platforms, run --lane desktop, website, or licenses." >&2
+  echo "On other platforms, run --lane rustfmt, desktop, website, or licenses." >&2
   exit 1
 fi
 
@@ -362,8 +363,12 @@ export MERGETRAY_FAKE_STATE_DIR="$work/fake-state"
 # JavaScript lane is reading at the same time; they're copied in afterwards.
 bindings="$work/bindings"
 
+rustfmt_lane() {
+  check "rustfmt" cargo fmt --all --check
+}
+
 rust_lane() {
-  check "rustfmt" cargo fmt --all --check || return
+  rustfmt_lane || return
   check "clippy (warnings are errors)" \
     cargo clippy --workspace --all-targets --locked -- -D warnings || return
   local test_threads="$RUST_TEST_THREADS"
@@ -462,6 +467,7 @@ bindings_current() {
 
 run_lane() {
   case "$1" in
+    rustfmt) rustfmt_lane ;;
     rust) rust_lane ;;
     rust-core) rust_core_lane ;;
     rust-desktop) rust_desktop_lane ;;

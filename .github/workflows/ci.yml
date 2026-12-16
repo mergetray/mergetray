@@ -76,11 +76,29 @@ jobs:
       - name: Check
         run: ./scripts/check.sh --lane rust-core
 
-  rust-desktop:
+  rustfmt:
     needs: changes
     if: needs.changes.outputs.rust-desktop == 'true'
+    # Fail fast on Linux before requesting a macOS runner.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust from rust-toolchain.toml
+        run: rustup show active-toolchain
+
+      - name: Check
+        run: ./scripts/check.sh --lane rustfmt
+
+  rust-desktop:
+    needs: [changes, rustfmt]
+    if: needs.changes.outputs.rust-desktop == 'true'
     # mergetray-desktop builds only on macOS.
-    runs-on: macos-26
+    # PR/CI runs stay on macos-15 to avoid macos-26 queue timeouts; release builds stay on macos-26.
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -174,7 +192,7 @@ jobs:
 
   check:
     if: always()
-    needs: [changes, rust-core, rust-desktop, desktop, website, licenses]
+    needs: [changes, rustfmt, rust-core, rust-desktop, desktop, website, licenses]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
