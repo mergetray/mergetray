@@ -197,7 +197,9 @@ it("keeps every Overview cell to at most two single-line rows", async () => {
     const prLink = delivery?.querySelector(".overview-delivery button");
     expect(prLink?.textContent).toBe("#97");
     expect(delivery?.querySelector(".overview-delivery > :first-child")).toBe(prLink);
-    expect(delivery?.querySelector(".overview-delivery .diff-stat")?.textContent).toContain("+120");
+    expect(delivery?.querySelector(".overview-delivery .diff-stat")?.textContent).toBe("+120 −18");
+    expect(delivery?.querySelector(".overview-delivery")?.getAttribute("title")).toBe("+120 −18");
+    expect(prLink?.getAttribute("title")).toContain("+120 −18");
     // The state badge can truncate in a narrow column, so its label is also on hover.
     expect(delivery?.querySelector('.overview-delivery [title="In review"]')?.textContent).toBe(
       "In review",

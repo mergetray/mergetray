@@ -911,7 +911,11 @@ function OverviewDelivery({ summary }: { summary: StreamSummary }) {
       </div>
     );
   }
+  const additions = pr.additions > 0 || pr.deletions === 0 ? `+${String(pr.additions)}` : "";
+  const deletions = pr.deletions > 0 ? `−${String(pr.deletions)}` : "";
+  const diff = `${additions} ${deletions}`.trim();
   const facts = [
+    diff,
     pr.checks.failed > 0
       ? `${String(pr.checks.failed)} ${pr.checks.failed === 1 ? "check" : "checks"} failing`
       : null,
@@ -954,17 +958,15 @@ function OverviewDelivery({ summary }: { summary: StreamSummary }) {
     `Checked ${relativeTime(pr.fetchedAt)}`,
   ].join("\n");
   return (
-    <div className="overview-delivery">
+    <div className="overview-delivery" title={diff}>
       <Button variant="link" title={title} onClick={() => void backend.openUrl(pr.url)}>
         #{pr.number}
       </Button>
       {state}
       <span className="diff-stat">
-        {(pr.additions > 0 || pr.deletions === 0) && (
-          <span className="diff-add">+{pr.additions}</span>
-        )}
-        {pr.additions > 0 && pr.deletions > 0 && " "}
-        {pr.deletions > 0 && <span className="diff-delete">−{pr.deletions}</span>}
+        {additions && <span className="diff-add">{additions}</span>}
+        {additions && deletions && " "}
+        {deletions && <span className="diff-delete">{deletions}</span>}
       </span>
     </div>
   );
