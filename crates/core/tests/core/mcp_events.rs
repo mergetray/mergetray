@@ -248,6 +248,7 @@ fn wait_for_events_wakes_immediately_on_turns_approvals_failures_and_pr_changes_
     });
 
     std::thread::sleep(Duration::from_millis(100));
+    let pr_commit_start = Instant::now();
     h.github
         .update_pull_request(pr.snapshot.number, |snapshot| {
             snapshot.checks.state = ChecksState::Failing;
@@ -260,6 +261,10 @@ fn wait_for_events_wakes_immediately_on_turns_approvals_failures_and_pr_changes_
         .unwrap();
 
     let pr_result = pr_waiter.join().unwrap();
+    assert!(
+        pr_commit_start.elapsed() < Duration::from_secs(5),
+        "PR commit should wake wait_for_events well before the 20s timeout"
+    );
     assert_eq!(pr_result["timedOut"], false);
     assert_eq!(pr_result["events"][0]["kind"], "pull_request_changed");
 
@@ -327,6 +332,179 @@ fn long_poll_event_waits_do_not_starve_normal_control_socket_calls_and_exit_prom
         let _reply: Value = waiter.join().unwrap();
     }
 
+    let _stopped = h.dispatch(Action::InterruptSession {
+        session_id: coord.id,
+    });
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies explicit scope:tree intersection and saved-run target NewStream check"
+)]
+fn explicit_tree_scope_intersects_target_filters_and_new_stream_event_check_uses_saved_run_target()
+{
+    use super::workflows::{connected, edge, task_node};
+    use mergetray_core::workflows::{NodeBody, WorkflowTarget, WorkflowTriggerSource};
+
+    let h = harness();
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = true;
+        s.allow_cross_stream_orchestration_mcp = false;
+        s.allow_workflow_runs_mcp = true;
+        s.allow_workflow_configuration_mcp = false;
+    });
+    let fixture = h.register_clone("events-tree-saved-target");
+    let root = h.create("Root", Some(fixture.repository), None);
+    let outside = h.create("Outside", Some(fixture.repository), None);
+    let (coord, _) = h.start_session(root, "hang").unwrap();
+    let _working = h.wait_for_state(coord.id, SessionState::Working);
+    let token = read_thread_token(&sessions::thread_start_params(&coord));
+    let socket = h
+        .worktrees
+        .path()
+        .join("events-tree-saved-target.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    // 1. m2: Explicit scope:"tree" + outside streamIds intersects with the tree (empty),
+    // while omitted scope + outside streamIds returns the outside stream's events.
+    let _outside_note = h
+        .dispatch(Action::SetNote {
+            stream_id: outside,
+            text: "Outside event".to_owned(),
+        })
+        .unwrap();
+    let explicit_tree = body(&tool(
+        &socket,
+        &token,
+        "list_events",
+        &json!({
+            "scope": "tree",
+            "streamIds": [outside],
+            "kinds": ["note_written"]
+        }),
+    ));
+    assert_eq!(explicit_tree["events"].as_array().unwrap().len(), 0);
+    let omitted_scope = body(&tool(
+        &socket,
+        &token,
+        "list_events",
+        &json!({
+            "streamIds": [outside],
+            "kinds": ["note_written"]
+        }),
+    ));
+    assert_eq!(omitted_scope["events"].as_array().unwrap().len(), 1);
+
+    // 2. M2: Run created while workflow targeted an outside stream stays hidden after live workflow target changes to NewStream.
+    let wf = h.create_workflow(Some(fixture.repository));
+    let mut def = connected(&wf);
+    def.target = WorkflowTarget::Stream { stream_id: outside };
+    def.nodes.first_mut().unwrap().body = NodeBody::Trigger {
+        source: WorkflowTriggerSource::Manual,
+        bindings: vec![],
+    };
+    def.nodes.push(task_node("check", "reply ok".to_owned()));
+    def.edges = vec![
+        edge("trigger", "next", "check"),
+        edge("check", "next", "end"),
+    ];
+    let wf_id = def.id;
+    h.edit_current(def);
+    let _enabled = h
+        .dispatch(Action::EnableWorkflow { workflow_id: wf_id })
+        .unwrap();
+    let ActionOutcome::WorkflowRunUpdated { run: outside_run } = h
+        .dispatch(Action::RunWorkflowNow {
+            workflow_id: wf_id,
+            request_id: "outside-run-1".to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("expected WorkflowRunUpdated");
+    };
+    // Now edit the live routine definition to NewStream and turn cross-stream reads OFF.
+    let current = h.core.workflow(wf_id).unwrap().workflow;
+    let mut edited = current.definition;
+    edited.target = WorkflowTarget::NewStream;
+    let _saved = h
+        .dispatch(Action::EditWorkflow {
+            expected_revision: current.revision,
+            definition: edited,
+        })
+        .unwrap();
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = false;
+    });
+    let filtered = body(&tool(
+        &socket,
+        &token,
+        "list_events",
+        &json!({
+            "workflowIds": [wf_id],
+            "runIds": [outside_run.id],
+            "kinds": ["workflow_run_changed"]
+        }),
+    ));
+    assert_eq!(
+        filtered["events"].as_array().unwrap().len(),
+        0,
+        "older outside-stream run event must not become visible after live routine target changes to NewStream: {filtered}"
+    );
+
+    let _stopped = h.dispatch(Action::InterruptSession {
+        session_id: coord.id,
+    });
+}
+
+#[test]
+fn wait_for_events_releases_general_socket_permit_when_pool_is_full() {
+    use std::os::unix::net::UnixStream;
+
+    let h = harness();
+    let fixture = h.register_clone("events-slot-isolation");
+    let root = h.create("Coordinator", Some(fixture.repository), None);
+    let (coord, _) = h.start_session(root, "hang").unwrap();
+    let _working = h.wait_for_state(coord.id, SessionState::Working);
+    let token = read_thread_token(&sessions::thread_start_params(&coord));
+    let socket = h
+        .worktrees
+        .path()
+        .join("events-slot-isolation.control.sock");
+    let server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    let cursor = body(&tool(&socket, &token, "list_events", &json!({})))["latestCursor"]
+        .as_i64()
+        .unwrap();
+
+    // Hold 31 of the 32 general connection slots with idle open connections, leaving 1 slot.
+    let held: Vec<UnixStream> = (0..31)
+        .map(|_| UnixStream::connect(&socket).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Park a wait_for_events call using that last general slot; it must release the general slot once parked.
+    let waiter_socket = socket.clone();
+    let waiter_token = token.clone();
+    let waiter = std::thread::spawn(move || {
+        tool(
+            &waiter_socket,
+            &waiter_token,
+            "wait_for_events",
+            &json!({"after": cursor, "kinds": ["session_failed"], "timeoutSeconds": 25}),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(150));
+
+    // A normal fast call succeeds immediately using the released general slot.
+    let fast_start = Instant::now();
+    let children = body(&tool(&socket, &token, "list_child_streams", &json!({})));
+    assert_eq!(children["parentStreamId"], root.to_string());
+    assert!(fast_start.elapsed() < Duration::from_secs(2));
+
+    drop(held);
+    drop(server);
+    let _reply = waiter.join().unwrap();
     let _stopped = h.dispatch(Action::InterruptSession {
         session_id: coord.id,
     });

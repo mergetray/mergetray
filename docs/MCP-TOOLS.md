@@ -310,19 +310,19 @@ Inspect a routine/triggered workflow run or attached stream workflow run by ID, 
 
 **WorkflowRuns** · `(requestId?, workflowId)`
 
-Start an enabled routine (or fixed-stream workflow) on demand. Refuses draft, paused, archived, expired, trigger-stream, and Full-access workflows. Pass requestId to make retries idempotent.
+Start an enabled routine (or fixed-stream workflow) on demand. Refuses draft, paused, archived, expired, trigger-stream, and Full-access workflows. Pass requestId to make retries idempotent. Multi-repository routines return all queued runs in runIds and runs.
 
 ### `start_stream_workflow`
 
 **WorkflowRuns** · `(commentIds?, provider?, streamId?, workflowId)`
 
-Start an enabled stream workflow on a stream: either attach an approved stream workflow (from list_stream_workflows) or run a manual/readiness-triggered stream workflow. Refuses disabled, unapproved, and Full-access workflows. Scoped to this session's stream tree unless cross-stream orchestration MCP access is enabled.
+Start an enabled stream workflow on a stream: either attach an approved stream workflow (from list_stream_workflows) or run a manual/readiness-triggered stream workflow. If another stream workflow is already running on the stream, queues the switch and sets queuedSwitch to true. Refuses disabled, unapproved, and Full-access workflows. Scoped to this session's stream tree unless cross-stream orchestration MCP access is enabled.
 
 ### `retry_workflow_run`
 
 **WorkflowRuns** · `(requestId?, runId)`
 
-Retry a failed, interrupted, or cancelled routine/triggered run, or retry a failed, interrupted, or stopped agent step on an active stream workflow run. Never bypasses human review gates, Planning, YourTurn, or Full-access restrictions.
+Retry a failed, interrupted, or cancelled routine/triggered run, or retry a failed, interrupted, or stopped Flow agent step on an active stream workflow run (state-action steps are not retried here). Never bypasses human review gates, Planning, YourTurn, or Full-access restrictions.
 
 ### `cancel_workflow_run`
 

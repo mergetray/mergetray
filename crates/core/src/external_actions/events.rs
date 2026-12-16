@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, params_from_iter};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::db;
 use crate::error::CoreError;
 use crate::events::Event;
-use crate::ids::{SessionId, StreamId, WorkflowId};
+use crate::ids::{SessionId, StreamId, WorkflowId, WorkflowRunId};
 use crate::policy::stream_in_tree;
 use crate::service::Core;
 use crate::sessions::store as session_store;
@@ -82,7 +82,7 @@ enum Request {
 }
 
 struct CompiledFilter {
-    scope_all: bool,
+    scope: Option<EventScope>,
     stream_ids: Option<HashSet<StreamId>>,
     session_ids: Option<HashSet<String>>,
     workflow_ids: Option<HashSet<String>>,
@@ -107,8 +107,7 @@ impl CompiledFilter {
             kinds,
             limit,
         } = params;
-        let scope_all = scope == Some(EventScope::All);
-        if scope_all && !scope_flags.cross_stream_reads {
+        if scope == Some(EventScope::All) && !scope_flags.cross_stream_reads {
             return Err(CoreError::invalid(
                 "Reading events across all streams requires cross-stream reads MCP access in Settings → Agents.",
             ));
@@ -144,7 +143,7 @@ impl CompiledFilter {
         let run_ids = run_ids.filter(|ids| !ids.is_empty());
         let kinds = kinds.filter(|items| !items.is_empty());
         Ok(Self {
-            scope_all,
+            scope,
             stream_ids: stream_ids.map(|ids| ids.into_iter().collect()),
             session_ids: session_ids.map(|ids| ids.into_iter().map(|id| id.to_string()).collect()),
             workflow_ids: workflow_ids
@@ -216,6 +215,16 @@ fn list_events(
     }))
 }
 
+fn timeout_reply(cursor: i64, latest_cursor: i64) -> Value {
+    json!({
+        "events": [],
+        "cursor": cursor,
+        "latestCursor": latest_cursor.max(cursor),
+        "hasMore": false,
+        "timedOut": true,
+    })
+}
+
 pub(super) fn wait_for_events(
     core: &Core,
     session_id: SessionId,
@@ -225,6 +234,7 @@ pub(super) fn wait_for_events(
     stopping: &AtomicBool,
 ) -> Result<Value, CoreError> {
     let timeout = Duration::from_secs(u64::from(args.timeout_seconds.min(MAX_WAIT_SECONDS)));
+    let deadline = Instant::now() + timeout;
     let (filter, after) = {
         let conn = core.lock()?;
         let filter = CompiledFilter::compile(&conn, root_id, scope, args.filter)?;
@@ -235,24 +245,21 @@ pub(super) fn wait_for_events(
         (filter, after)
     };
     let mut scan_after = after;
-    let deadline = Instant::now() + timeout;
+    let mut last_latest_cursor = after;
+    let mut scanned_once = false;
     loop {
         let observed = core.event_signal.version();
-        if core.is_stopping() || stopping.load(Ordering::SeqCst) {
-            let latest_cursor = core
-                .lock()
-                .and_then(|conn| latest_sequence(&conn))
-                .unwrap_or(scan_after);
-            return Ok(json!({
-                "events": [],
-                "cursor": latest_cursor.max(scan_after),
-                "latestCursor": latest_cursor,
-                "hasMore": false,
-                "timedOut": true,
-            }));
+        if core.is_stopping()
+            || stopping.load(Ordering::SeqCst)
+            || (scanned_once && Instant::now() >= deadline)
+        {
+            return Ok(timeout_reply(scan_after, last_latest_cursor));
         }
         let (events, has_more, latest_cursor) = {
             let conn = core.lock()?;
+            if scanned_once && Instant::now() >= deadline {
+                return Ok(timeout_reply(scan_after, last_latest_cursor));
+            }
             let session = session_store::require_session(&conn, session_id)?;
             if session.ended_at.is_some() {
                 return Err(CoreError::invalid("This session has ended."));
@@ -266,7 +273,7 @@ pub(super) fn wait_for_events(
                 workflow_configuration: scope.ordinary && permissions.workflow_configuration,
                 ..scope
             };
-            if filter.scope_all && !live_scope.cross_stream_reads {
+            if filter.scope == Some(EventScope::All) && !live_scope.cross_stream_reads {
                 return Err(CoreError::invalid(
                     "Reading events across all streams requires cross-stream reads MCP access in Settings → Agents.",
                 ));
@@ -275,6 +282,8 @@ pub(super) fn wait_for_events(
             let (events, has_more) = query_after(&conn, root_id, live_scope, &filter, scan_after)?;
             (events, has_more, latest)
         };
+        scanned_once = true;
+        last_latest_cursor = latest_cursor;
         if !events.is_empty() {
             let cursor = if has_more {
                 events.last().map_or(latest_cursor, |entry| entry.sequence)
@@ -292,15 +301,12 @@ pub(super) fn wait_for_events(
         scan_after = scan_after.max(latest_cursor);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Ok(json!({
-                "events": [],
-                "cursor": scan_after,
-                "latestCursor": latest_cursor,
-                "hasMore": false,
-                "timedOut": true,
-            }));
+            return Ok(timeout_reply(scan_after, latest_cursor));
         }
-        let _next = core.event_signal.wait_for_change(observed, remaining);
+        let next = core.event_signal.wait_for_change(observed, remaining);
+        if next == observed && Instant::now() >= deadline {
+            return Ok(timeout_reply(scan_after, last_latest_cursor));
+        }
     }
 }
 
@@ -353,6 +359,53 @@ fn stream_tree_ids(conn: &Connection, root_id: StreamId) -> Result<HashSet<Strea
     Ok(rows)
 }
 
+enum KindSqlFilter {
+    Empty,
+    Clause {
+        sql: String,
+        params: Vec<rusqlite::types::Value>,
+    },
+}
+
+fn kind_sql_filter(
+    filter: &CompiledFilter,
+    scope: SessionToolScope,
+    param_start: usize,
+) -> KindSqlFilter {
+    if let Some(kinds) = &filter.kinds {
+        let mut allowed: Vec<&str> = kinds
+            .iter()
+            .map(String::as_str)
+            .filter(|&kind| kind != "external_event_received" || scope.workflow_configuration)
+            .collect();
+        allowed.sort_unstable();
+        if allowed.is_empty() {
+            return KindSqlFilter::Empty;
+        }
+        let placeholders: Vec<String> = (0..allowed.len())
+            .map(|offset| format!("?{}", param_start + offset))
+            .collect();
+        let params = allowed
+            .into_iter()
+            .map(|kind| rusqlite::types::Value::Text(kind.to_owned()))
+            .collect();
+        KindSqlFilter::Clause {
+            sql: format!("kind IN ({})", placeholders.join(", ")),
+            params,
+        }
+    } else if scope.workflow_configuration {
+        KindSqlFilter::Clause {
+            sql: "kind != 'sources_read_changed'".to_owned(),
+            params: Vec::new(),
+        }
+    } else {
+        KindSqlFilter::Clause {
+            sql: "kind NOT IN ('sources_read_changed', 'external_event_received')".to_owned(),
+            params: Vec::new(),
+        }
+    }
+}
+
 fn query_after(
     conn: &Connection,
     root_id: StreamId,
@@ -360,14 +413,24 @@ fn query_after(
     filter: &CompiledFilter,
     after: i64,
 ) -> Result<(Vec<EventItem>, bool), CoreError> {
+    let KindSqlFilter::Clause {
+        sql: kind_clause,
+        params: kind_params,
+    } = kind_sql_filter(filter, scope, 2)
+    else {
+        return Ok((Vec::new(), false));
+    };
     let tree = stream_tree_ids(conn, root_id)?;
     let mut statement = conn.prepare(&format!(
         "SELECT recorded_sequence, {} FROM events
-         WHERE recorded_sequence > ?1
+         WHERE recorded_sequence > ?1 AND {kind_clause}
          ORDER BY recorded_sequence ASC",
         db::EVENT_COLUMNS
     ))?;
-    let mut rows = statement.query(params![after])?;
+    let mut query_params = Vec::with_capacity(1 + kind_params.len());
+    query_params.push(rusqlite::types::Value::Integer(after));
+    query_params.extend(kind_params);
+    let mut rows = statement.query(params_from_iter(query_params))?;
     let mut matched = Vec::new();
     let mut has_more = false;
     while let Some(row) = rows.next()? {
@@ -398,13 +461,21 @@ fn query_recent(
     scope: SessionToolScope,
     filter: &CompiledFilter,
 ) -> Result<Vec<EventItem>, CoreError> {
+    let KindSqlFilter::Clause {
+        sql: kind_clause,
+        params: kind_params,
+    } = kind_sql_filter(filter, scope, 1)
+    else {
+        return Ok(Vec::new());
+    };
     let tree = stream_tree_ids(conn, root_id)?;
     let mut statement = conn.prepare(&format!(
         "SELECT recorded_sequence, {} FROM events
+         WHERE {kind_clause}
          ORDER BY recorded_sequence DESC",
         db::EVENT_COLUMNS
     ))?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(params_from_iter(kind_params))?;
     let mut matched = Vec::new();
     while let Some(row) = rows.next()? {
         let sequence: i64 = row.get(0)?;
@@ -482,8 +553,12 @@ fn event_visible_and_matches(
         }
     }
 
-    // Default scope when neither scope:"all" nor explicit target filters are given is own stream tree.
-    if !filter.scope_all && !filter.has_explicit_targets() {
+    // Explicit scope:"tree" always intersects with this session's stream tree, even with
+    // explicit target filters and cross-stream reads enabled. Default scope when neither
+    // scope:"all" nor explicit target filters are given is also own stream tree.
+    if filter.scope == Some(EventScope::Tree)
+        || (filter.scope != Some(EventScope::All) && !filter.has_explicit_targets())
+    {
         return Ok(event.stream_id.is_some_and(|id| tree.contains(&id)));
     }
 
@@ -496,25 +571,26 @@ fn event_visible_and_matches(
     {
         return Ok(true);
     }
-    // Without cross-stream reads, standalone NewStream routine events remain visible
-    // when workflow runs or configuration access is enabled.
+    // Without cross-stream reads, standalone NewStream routine run events remain visible
+    // when workflow runs or configuration access is enabled, checked against the run's
+    // saved target rather than the routine's live definition.
     if (scope.workflow_runs || scope.workflow_configuration)
-        && let Some(workflow_id) = payload_value
-            .get("workflowId")
+        && let Some(run_id) = payload_value
+            .get("runId")
             .and_then(Value::as_str)
-            .and_then(|id| WorkflowId::parse(id).ok())
-        && is_new_stream_routine(conn, workflow_id)?
+            .and_then(|id| WorkflowRunId::parse(id).ok())
+        && is_new_stream_workflow_run(conn, run_id)?
     {
         return Ok(true);
     }
     Ok(false)
 }
 
-fn is_new_stream_routine(conn: &Connection, workflow_id: WorkflowId) -> Result<bool, CoreError> {
+fn is_new_stream_workflow_run(conn: &Connection, run_id: WorkflowRunId) -> Result<bool, CoreError> {
     let target_kind: Option<String> = conn
         .query_row(
-            "SELECT json_extract(definition_json, '$.target.kind') FROM workflows WHERE id = ?1",
-            [workflow_id],
+            "SELECT json_extract(run_json, '$.definition.target.kind') FROM workflow_runs WHERE id = ?1",
+            [run_id],
             |row| row.get(0),
         )
         .optional()?;

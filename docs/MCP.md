@@ -65,15 +65,21 @@ Read handlers enforce their own target boundaries. For example,
 stream before reading, surfaces pending/recent approvals and queued messages
 so coordinators can report what awaits a person, and leaves read markers alone;
 `resolve_read_stream` gates stream details, Git/PR facts, context reads, and
-review reads; and [events](../crates/core/src/external_actions/events.rs)
-enforces stream-tree scoping and hides `external_event_received` payloads
-unless workflow configuration access is on. Cross-stream reads
+review reads; [events](../crates/core/src/external_actions/events.rs)
+enforces stream-tree scoping (honoring explicit `scope: "tree"` even with target
+filters) and hides `external_event_received` payloads unless workflow
+configuration access is on; and `get_workflow` strips webhook `triggeringEvent`
+payloads unless workflow configuration access is on. Cross-stream reads
 (`allow_cross_stream_reads_mcp`) expand history, stream inspection, event
-reads, and `refresh_pull_request`, without widening write targets.
+reads, workflow run details (including mutation responses), and
+`refresh_pull_request`, without widening write targets; standalone `NewStream`
+routine runs remain visible whenever workflow inspection is enabled (either
+`allow_workflow_runs_mcp` or `allow_workflow_configuration_mcp`).
 Cross-stream orchestration (`allow_cross_stream_orchestration_mcp`) expands
 session orchestration, stream management, top-level stream creation, and
-stream workflow run targets outside the caller's stream tree, while context
-edits and review-launch targets (`start_local_review` and
+workflow run control targets outside the caller's stream tree (including
+`NewStream` runs started elsewhere once they own an out-of-tree stream), while
+context edits and review-launch targets (`start_local_review` and
 `re_review_pull_request`) stay within the caller's own stream or stream tree.
 
 Writes go through `Core::dispatch` as `Actor::Agent { session_id }`.

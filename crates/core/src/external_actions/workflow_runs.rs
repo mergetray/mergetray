@@ -91,20 +91,14 @@ pub(super) fn call(
         Request::RunWorkflow {
             workflow_id,
             request_id,
-        } => {
-            let request_id = request_id.unwrap_or_else(|| Uuid::now_v7().to_string());
-            let outcome = core.dispatch(
-                actor,
-                Action::RunWorkflowNow {
-                    workflow_id,
-                    request_id,
-                },
-            )?;
-            let ActionOutcome::WorkflowRunUpdated { run } = outcome else {
-                return Err(CoreError::invalid("Unexpected workflow run result."));
-            };
-            Ok(workflow_run_detail(&run))
-        }
+        } => run_workflow(
+            core,
+            actor,
+            root_id,
+            scope.cross_stream_reads,
+            workflow_id,
+            request_id,
+        ),
         Request::StartStreamWorkflow {
             workflow_id,
             stream_id,
@@ -114,22 +108,92 @@ pub(super) fn call(
             core,
             session_id,
             root_id,
+            scope.cross_stream_reads,
             workflow_id,
             stream_id,
             provider,
             comment_ids,
         ),
-        Request::RetryWorkflowRun { run_id, request_id } => {
-            retry_workflow_run(core, actor, run_id, request_id)
+        Request::RetryWorkflowRun { run_id, request_id } => retry_workflow_run(
+            core,
+            actor,
+            root_id,
+            scope.cross_stream_reads,
+            run_id,
+            request_id,
+        ),
+        Request::CancelWorkflowRun { run_id } => {
+            cancel_workflow_run(core, actor, root_id, scope.cross_stream_reads, run_id)
         }
-        Request::CancelWorkflowRun { run_id } => cancel_workflow_run(core, actor, run_id),
     }
 }
 
+fn run_workflow(
+    core: &Core,
+    actor: Actor,
+    root_id: StreamId,
+    cross_stream_reads: bool,
+    workflow_id: WorkflowId,
+    request_id: Option<String>,
+) -> Result<Value, CoreError> {
+    let request_id = request_id.unwrap_or_else(|| Uuid::now_v7().to_string());
+    let outcome = core.dispatch(
+        actor,
+        Action::RunWorkflowNow {
+            workflow_id,
+            request_id,
+        },
+    )?;
+    let ActionOutcome::WorkflowRunUpdated { run } = outcome else {
+        return Err(CoreError::invalid("Unexpected workflow run result."));
+    };
+    let conn = core.lock()?;
+    let batch = if run.batch_run_ids.len() > 1 {
+        let mut loaded = Vec::with_capacity(run.batch_run_ids.len());
+        for &batch_id in &run.batch_run_ids {
+            if batch_id == run.id {
+                loaded.push(run.clone());
+            } else if let Ok(other) = crate::workflows::runs::load(&conn, batch_id) {
+                loaded.push(Box::new(other));
+            }
+        }
+        if loaded.is_empty() { vec![run] } else { loaded }
+    } else {
+        vec![run]
+    };
+    let run_ids: Vec<WorkflowRunId> = batch.iter().map(|item| item.id).collect();
+    let mut rendered = Vec::with_capacity(batch.len());
+    for item in &batch {
+        rendered.push(workflow_run_mutation_response(
+            &conn,
+            root_id,
+            cross_stream_reads,
+            item,
+        )?);
+    }
+    let Some(mut primary) = rendered.first().cloned() else {
+        return Err(CoreError::invalid("Unexpected empty workflow run batch."));
+    };
+    let runs: Vec<Value> = rendered
+        .into_iter()
+        .filter_map(|mut entry| entry.as_object_mut().and_then(|map| map.remove("run")))
+        .collect();
+    if let Some(map) = primary.as_object_mut() {
+        let _prev = map.insert("runIds".to_owned(), json!(run_ids));
+        let _prev = map.insert("runs".to_owned(), Value::Array(runs));
+    }
+    Ok(primary)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps all start_stream_workflow MCP parameters and caller scope"
+)]
 fn start_stream_workflow(
     core: &Core,
     session_id: SessionId,
     root_id: StreamId,
+    cross_stream_reads: bool,
     workflow_id: WorkflowId,
     stream_id: Option<StreamId>,
     provider: Option<SessionProvider>,
@@ -159,7 +223,8 @@ fn start_stream_workflow(
         let ActionOutcome::StreamRunUpdated { run } = outcome else {
             return Err(CoreError::invalid("Unexpected stream workflow run result."));
         };
-        Ok(stream_run_detail(&run))
+        let conn = core.lock()?;
+        stream_run_mutation_response(&conn, root_id, cross_stream_reads, &run, Some(workflow_id))
     } else {
         let outcome = core.dispatch(
             actor,
@@ -173,13 +238,16 @@ fn start_stream_workflow(
         let ActionOutcome::WorkflowRunUpdated { run } = outcome else {
             return Err(CoreError::invalid("Unexpected workflow run result."));
         };
-        Ok(workflow_run_detail(&run))
+        let conn = core.lock()?;
+        workflow_run_mutation_response(&conn, root_id, cross_stream_reads, &run)
     }
 }
 
 fn retry_workflow_run(
     core: &Core,
     actor: Actor,
+    root_id: StreamId,
+    cross_stream_reads: bool,
     run_id: Uuid,
     request_id: Option<String>,
 ) -> Result<Value, CoreError> {
@@ -200,7 +268,8 @@ fn retry_workflow_run(
             let ActionOutcome::WorkflowRunUpdated { run } = outcome else {
                 return Err(CoreError::invalid("Unexpected workflow run result."));
             };
-            Ok(workflow_run_detail(&run))
+            let conn = core.lock()?;
+            workflow_run_mutation_response(&conn, root_id, cross_stream_reads, &run)
         }
         LocatedRun::Stream(run) => {
             let outcome = core.dispatch(
@@ -214,12 +283,19 @@ fn retry_workflow_run(
             let ActionOutcome::StreamRunUpdated { run } = outcome else {
                 return Err(CoreError::invalid("Unexpected stream workflow run result."));
             };
-            Ok(stream_run_detail(&run))
+            let conn = core.lock()?;
+            stream_run_mutation_response(&conn, root_id, cross_stream_reads, &run, None)
         }
     }
 }
 
-fn cancel_workflow_run(core: &Core, actor: Actor, run_id: Uuid) -> Result<Value, CoreError> {
+fn cancel_workflow_run(
+    core: &Core,
+    actor: Actor,
+    root_id: StreamId,
+    cross_stream_reads: bool,
+    run_id: Uuid,
+) -> Result<Value, CoreError> {
     let lookup = {
         let conn = core.lock()?;
         locate_run(&conn, run_id)?
@@ -230,14 +306,16 @@ fn cancel_workflow_run(core: &Core, actor: Actor, run_id: Uuid) -> Result<Value,
             let ActionOutcome::WorkflowRunUpdated { run } = outcome else {
                 return Err(CoreError::invalid("Unexpected workflow run result."));
             };
-            Ok(workflow_run_detail(&run))
+            let conn = core.lock()?;
+            workflow_run_mutation_response(&conn, root_id, cross_stream_reads, &run)
         }
         LocatedRun::Stream(run) => {
             let outcome = core.dispatch(actor, Action::StopStreamRun { run_id: run.id })?;
             let ActionOutcome::StreamRunUpdated { run } = outcome else {
                 return Err(CoreError::invalid("Unexpected stream workflow run result."));
             };
-            Ok(stream_run_detail(&run))
+            let conn = core.lock()?;
+            stream_run_mutation_response(&conn, root_id, cross_stream_reads, &run, None)
         }
     }
 }
@@ -318,7 +396,7 @@ fn list_workflow_runs(
         "SELECT run_json FROM stream_runs
          WHERE (?1 IS NULL OR workflow_id = ?1)
            AND (?2 IS NULL OR stream_id = ?2)
-         ORDER BY active DESC, started_at DESC, rowid DESC",
+         ORDER BY started_at DESC, rowid DESC",
     )?;
     let sr_rows = sr_stmt
         .query_map(rusqlite::params![workflow_id, stream_id], |row| {
@@ -330,13 +408,10 @@ fn list_workflow_runs(
         if active_only && !is_stream_run_active(run.state) {
             continue;
         }
-        if !cross_stream_reads {
-            let target = db::require_stream(&conn, run.stream_id)?;
-            if !stream_in_tree(&conn, root_id, &target)? {
-                continue;
-            }
+        if !can_read_stream_run(&conn, root_id, run.stream_id, cross_stream_reads)? {
+            continue;
         }
-        stream_runs.push(stream_run_summary(&run));
+        stream_runs.push(stream_run_summary(&conn, &run)?);
         if stream_runs.len() >= max {
             break;
         }
@@ -367,9 +442,22 @@ fn get_workflow_run(
         }
         LocatedRun::Stream(run) => {
             ensure_read_stream(&conn, root_id, run.stream_id, cross_stream_reads)?;
-            Ok(stream_run_detail(&run))
+            stream_run_detail(&conn, &run)
         }
     }
+}
+
+fn can_read_stream_run(
+    conn: &Connection,
+    root_id: StreamId,
+    target_id: StreamId,
+    cross_stream_reads: bool,
+) -> Result<bool, CoreError> {
+    if cross_stream_reads {
+        return Ok(true);
+    }
+    let stream = db::require_stream(conn, target_id)?;
+    stream_in_tree(conn, root_id, &stream)
 }
 
 fn ensure_read_stream(
@@ -378,13 +466,77 @@ fn ensure_read_stream(
     target_id: StreamId,
     cross_stream_reads: bool,
 ) -> Result<(), CoreError> {
-    let stream = db::require_stream(conn, target_id)?;
-    if cross_stream_reads || stream_in_tree(conn, root_id, &stream)? {
+    if can_read_stream_run(conn, root_id, target_id, cross_stream_reads)? {
         return Ok(());
     }
     Err(CoreError::invalid(
         "This session can only inspect runs in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
     ))
+}
+
+fn workflow_run_mutation_response(
+    conn: &Connection,
+    root_id: StreamId,
+    cross_stream_reads: bool,
+    run: &WorkflowRun,
+) -> Result<Value, CoreError> {
+    if can_read_workflow_run(conn, root_id, run, cross_stream_reads)? {
+        return Ok(workflow_run_detail(run));
+    }
+    Ok(json!({
+        "kind": "workflow_run",
+        "run": {
+            "id": run.id,
+            "workflowId": run.workflow_id,
+            "status": run.status,
+            "streamId": run.stream_id,
+            "detailsRedacted": true,
+        },
+        "pendingHumanReview": Value::Null,
+        "detailsRedacted": true,
+    }))
+}
+
+fn stream_run_mutation_response(
+    conn: &Connection,
+    root_id: StreamId,
+    cross_stream_reads: bool,
+    run: &StreamRun,
+    requested_workflow_id: Option<WorkflowId>,
+) -> Result<Value, CoreError> {
+    let queued_switch = requested_workflow_id.is_some_and(|requested| {
+        run.workflow_id != requested
+            && run
+                .switch_to
+                .as_ref()
+                .is_some_and(|next| next.definition.id == requested)
+    });
+    let mut response = if can_read_stream_run(conn, root_id, run.stream_id, cross_stream_reads)? {
+        stream_run_detail(conn, run)?
+    } else {
+        json!({
+            "kind": "stream_run",
+            "run": {
+                "id": run.id,
+                "streamId": run.stream_id,
+                "workflowId": run.workflow_id,
+                "state": run.state,
+                "switchToWorkflowId": run.switch_to.as_ref().map(|next| next.definition.id),
+                "detailsRedacted": true,
+            },
+            "pendingHumanReview": Value::Null,
+            "pendingHumanGate": Value::Null,
+            "detailsRedacted": true,
+        })
+    };
+    if queued_switch && let Some(map) = response.as_object_mut() {
+        let _prev = map.insert("queuedSwitch".to_owned(), Value::Bool(true));
+        let _prev = map.insert(
+            "requestedWorkflowId".to_owned(),
+            json!(requested_workflow_id),
+        );
+    }
+    Ok(response)
 }
 
 pub(super) fn can_read_workflow_run(
@@ -468,9 +620,9 @@ fn pending_human_review(run: &WorkflowRun) -> Value {
     })
 }
 
-fn pending_stream_human_gate(run: &StreamRun) -> Value {
+fn pending_stream_human_gate(conn: &Connection, run: &StreamRun) -> Result<Value, CoreError> {
     if run.state != StreamRunState::NeedsYou {
-        return Value::Null;
+        return Ok(Value::Null);
     }
     let node = run.cursor_node();
     let task = node.and_then(|node| match &node.body {
@@ -485,15 +637,18 @@ fn pending_stream_human_gate(run: &StreamRun) -> Value {
         | NodeBody::Check { .. }
         | NodeBody::End { .. } => None,
     });
-    json!({
+    let retryable_by_agent = run.is_retryable_flow_agent_step()
+        && !crate::policy::stream_run_uses_full_access(conn, run)?;
+    Ok(json!({
         "nodeId": node.map(|node| node.id.as_str()),
         "label": node.map(|node| node.label.as_str()),
         "nodeKind": node.map(|node| node_kind(&node.body)),
         "task": task,
         "detail": run.detail,
         "held": run.held,
-        "humanOnly": true,
-    })
+        "humanOnly": !retryable_by_agent,
+        "retryableByAgent": retryable_by_agent,
+    }))
 }
 
 fn workflow_run_summary(run: &WorkflowRun) -> Value {
@@ -568,9 +723,9 @@ fn workflow_run_detail(run: &WorkflowRun) -> Value {
     })
 }
 
-fn stream_run_summary(run: &StreamRun) -> Value {
+fn stream_run_summary(conn: &Connection, run: &StreamRun) -> Result<Value, CoreError> {
     let current_node = run.cursor_node();
-    json!({
+    Ok(json!({
         "id": run.id,
         "streamId": run.stream_id,
         "workflowId": run.workflow_id,
@@ -580,17 +735,18 @@ fn stream_run_summary(run: &StreamRun) -> Value {
         "currentNodeLabel": current_node.map(|node| node.label.as_str()),
         "currentNodeKind": current_node.map(|node| node_kind(&node.body)),
         "activeStateAction": run.active_state_action,
+        "switchToWorkflowId": run.switch_to.as_ref().map(|next| next.definition.id),
         "visit": run.visit,
         "state": run.state,
         "detail": run.detail,
         "held": run.held,
         "startedAt": run.started_at,
         "finishedAt": run.finished_at,
-        "pendingHumanGate": pending_stream_human_gate(run),
-    })
+        "pendingHumanGate": pending_stream_human_gate(conn, run)?,
+    }))
 }
 
-fn stream_run_detail(run: &StreamRun) -> Value {
+fn stream_run_detail(conn: &Connection, run: &StreamRun) -> Result<Value, CoreError> {
     let current_node = run.cursor_node().map(|node| {
         json!({
             "id": node.id,
@@ -598,7 +754,7 @@ fn stream_run_detail(run: &StreamRun) -> Value {
             "kind": node_kind(&node.body),
         })
     });
-    json!({
+    Ok(json!({
         "kind": "stream_run",
         "run": {
             "id": run.id,
@@ -609,6 +765,7 @@ fn stream_run_detail(run: &StreamRun) -> Value {
             "cursor": run.cursor,
             "currentNode": current_node,
             "activeStateAction": run.active_state_action,
+            "switchToWorkflowId": run.switch_to.as_ref().map(|next| next.definition.id),
             "visit": run.visit,
             "state": run.state,
             "detail": run.detail,
@@ -619,6 +776,6 @@ fn stream_run_detail(run: &StreamRun) -> Value {
             "finishedAt": run.finished_at,
         },
         "pendingHumanReview": Value::Null,
-        "pendingHumanGate": pending_stream_human_gate(run),
-    })
+        "pendingHumanGate": pending_stream_human_gate(conn, run)?,
+    }))
 }

@@ -105,7 +105,7 @@ pub(crate) fn call(
     core: &Core,
     actor: Actor,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: super::SessionToolScope,
     name: &str,
     args: &Value,
 ) -> Result<Value, CoreError> {
@@ -128,23 +128,7 @@ pub(crate) fn call(
             return Ok(serde_json::to_value(workflows)?);
         }
         Request::GetWorkflow { workflow_id } => {
-            let mut view = core.workflow(workflow_id)?;
-            if !cross_stream_reads {
-                let conn = core.lock()?;
-                let mut visible_runs = Vec::with_capacity(view.runs.len());
-                for run in view.runs {
-                    if super::workflow_runs::can_read_workflow_run(
-                        &conn,
-                        root_id,
-                        &run,
-                        cross_stream_reads,
-                    )? {
-                        visible_runs.push(run);
-                    }
-                }
-                view.runs = visible_runs;
-            }
-            return Ok(serde_json::to_value(view)?);
+            return get_workflow(core, root_id, scope, workflow_id);
         }
         Request::CreateWorkflow {
             repository_id,
@@ -216,4 +200,39 @@ fn dispatch_action(core: &Core, actor: Actor, action: Action) -> Result<Value, C
         }
     }
     Ok(serde_json::to_value(core.dispatch(actor, action)?)?)
+}
+
+fn get_workflow(
+    core: &Core,
+    root_id: StreamId,
+    scope: super::SessionToolScope,
+    workflow_id: WorkflowId,
+) -> Result<Value, CoreError> {
+    let mut view = core.workflow(workflow_id)?;
+    if !scope.cross_stream_reads {
+        let conn = core.lock()?;
+        let mut visible_runs = Vec::with_capacity(view.runs.len());
+        for run in view.runs {
+            if super::workflow_runs::can_read_workflow_run(
+                &conn,
+                root_id,
+                &run,
+                scope.cross_stream_reads,
+            )? {
+                visible_runs.push(run);
+            }
+        }
+        view.runs = visible_runs;
+    }
+    if !scope.workflow_configuration {
+        for run in &mut view.runs {
+            if matches!(
+                run.triggering_event.as_ref().map(|event| &event.payload),
+                Some(crate::events::EventPayload::ExternalEventReceived { .. })
+            ) {
+                run.triggering_event = None;
+            }
+        }
+    }
+    Ok(serde_json::to_value(view)?)
 }

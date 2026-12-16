@@ -339,7 +339,7 @@ impl Core {
                 self,
                 Actor::Agent { session_id },
                 root_id,
-                scope.cross_stream_reads,
+                scope,
                 name,
                 args,
             ),

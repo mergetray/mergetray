@@ -7,8 +7,8 @@ use crate::ids::{
 };
 use crate::service::Core;
 use crate::sessions::{SessionProvider, store as session_store};
-use crate::workflows::attached::{StreamRunChoice, StreamRunState, StreamStepStatus};
-use crate::workflows::{NodeBody, WorkflowState, WorkflowTarget};
+use crate::workflows::attached::StreamRunChoice;
+use crate::workflows::{WorkflowState, WorkflowTarget};
 
 #[derive(Clone, Copy)]
 enum AgentScope {
@@ -967,9 +967,7 @@ impl Core {
                 "Only runs of an enabled workflow can be retried by an agent.",
             ));
         }
-        if original
-            .definition
-            .uses_full_access_for_provider(&conn, Some(original.provider))?
+        if original.uses_full_access(&conn)?
             || workflow
                 .definition
                 .uses_full_access_for_provider(&conn, Some(original.provider))?
@@ -978,17 +976,12 @@ impl Core {
                 "Only a person can retry a workflow with Full access.",
             ));
         }
-        if original.definition.target != WorkflowTarget::NewStream
-            && let Some(stream_id) = original.stream_id
-        {
-            require_orchestration_stream_tx(
-                &conn,
-                caller_stream_id,
-                stream_id,
-                permissions.cross_stream_orchestration,
-                "This run belongs to a stream outside this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to manage it.",
-            )?;
-        }
+        require_workflow_run_orchestration_scope(
+            &conn,
+            caller_stream_id,
+            &original,
+            permissions.cross_stream_orchestration,
+        )?;
         Ok(true)
     }
 
@@ -1000,25 +993,17 @@ impl Core {
         let conn = self.lock()?;
         let permissions = require_workflow_runs_mcp(&conn)?;
         let run = crate::workflows::runs::load(&conn, run_id)?;
-        if run
-            .definition
-            .uses_full_access_for_provider(&conn, Some(run.provider))?
-        {
+        if run.uses_full_access(&conn)? {
             return Err(CoreError::invalid(
                 "Only a person can cancel a workflow with Full access.",
             ));
         }
-        if run.definition.target != WorkflowTarget::NewStream
-            && let Some(stream_id) = run.stream_id
-        {
-            require_orchestration_stream_tx(
-                &conn,
-                caller_stream_id,
-                stream_id,
-                permissions.cross_stream_orchestration,
-                "This run belongs to a stream outside this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to manage it.",
-            )?;
-        }
+        require_workflow_run_orchestration_scope(
+            &conn,
+            caller_stream_id,
+            &run,
+            permissions.cross_stream_orchestration,
+        )?;
         Ok(true)
     }
 
@@ -1075,29 +1060,16 @@ impl Core {
             permissions.cross_stream_orchestration,
             "This run belongs to a stream outside this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to manage it.",
         )?;
-        let is_retryable_agent_step = run.state == StreamRunState::NeedsYou
-            && run.active_state_action.is_none()
-            && matches!(
-                run.cursor_node().map(|node| &node.body),
-                Some(NodeBody::AgentTask { .. })
-            )
-            && run.steps.last().is_some_and(|step| {
-                Some(step.node_id.as_str()) == run.cursor.as_deref()
-                    && matches!(
-                        step.status,
-                        StreamStepStatus::Failed | StreamStepStatus::Interrupted
-                    )
-            });
-        if !is_retryable_agent_step {
+        if !run.is_retryable_flow_agent_step() {
             return Err(CoreError::invalid(
-                "Only a failed, interrupted, or stopped agent step can be retried by an agent.",
+                "Only a failed, interrupted, or stopped Flow agent step can be retried by an agent.",
             ));
         }
         Ok(true)
     }
 }
 
-fn stream_run_uses_full_access(
+pub(crate) fn stream_run_uses_full_access(
     conn: &rusqlite::Connection,
     run: &crate::workflows::attached::StreamRun,
 ) -> Result<bool, CoreError> {
@@ -1124,13 +1096,44 @@ fn stream_run_uses_full_access(
                 return Ok(true);
             }
         }
-        return run
+        if run
             .definition
-            .uses_full_access_for_provider(conn, Some(agent.provider));
+            .uses_full_access_for_provider(conn, Some(agent.provider))?
+        {
+            return Ok(true);
+        }
     }
     let default_agent = crate::settings::default_agent(conn)?;
     run.definition
         .uses_full_access_for_provider(conn, Some(default_agent))
+}
+
+fn require_workflow_run_orchestration_scope(
+    conn: &rusqlite::Connection,
+    caller_stream_id: StreamId,
+    run: &crate::workflows::WorkflowRun,
+    allow_cross_stream: bool,
+) -> Result<(), CoreError> {
+    let Some(stream_id) = run.stream_id else {
+        return Ok(());
+    };
+    if allow_cross_stream {
+        return Ok(());
+    }
+    if run.definition.target == WorkflowTarget::NewStream
+        && let Some(origin_stream_id) = run.started_by_stream_id
+        && let Some(origin_stream) = crate::db::load_stream(conn, origin_stream_id)?
+        && stream_in_tree(conn, caller_stream_id, &origin_stream)?
+    {
+        return Ok(());
+    }
+    require_orchestration_stream_tx(
+        conn,
+        caller_stream_id,
+        stream_id,
+        false,
+        "This run belongs to a stream outside this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to manage it.",
+    )
 }
 
 fn require_workflow_runs_mcp(

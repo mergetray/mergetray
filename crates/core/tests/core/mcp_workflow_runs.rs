@@ -464,6 +464,20 @@ fn agent_starts_inspects_and_stops_stream_workflows_respecting_stream_tree_and_o
         &json!({"workflowId": trigger_wf_id, "streamId": outside}),
     ));
     assert_eq!(outside_started["run"]["streamId"], outside.to_string());
+    // Cross-stream reads are OFF, so mutation responses on outside streams redact run details.
+    assert_eq!(outside_started["detailsRedacted"], true);
+    assert!(outside_started["run"].get("steps").is_none());
+    assert!(outside_started["run"].get("variables").is_none());
+    let outside_run_id =
+        WorkflowRunId::parse(outside_started["run"]["id"].as_str().unwrap()).unwrap();
+    let outside_cancelled = body(&tool(
+        &socket,
+        &token,
+        "cancel_workflow_run",
+        &json!({"runId": outside_run_id}),
+    ));
+    assert_eq!(outside_cancelled["detailsRedacted"], true);
+    assert!(outside_cancelled["run"].get("steps").is_none());
 
     let outside_child = body(&tool(
         &socket,
@@ -473,20 +487,42 @@ fn agent_starts_inspects_and_stops_stream_workflows_respecting_stream_tree_and_o
     ));
     assert_eq!(outside_child["parentStreamId"], outside.to_string());
 
-    // 4. Turning OFF workflow runs removes run tools and blocks direct dispatch even when config is ON.
+    // 4. Turning OFF workflow runs removes run tools and blocks valid starts even when config is ON.
     h.update_settings(|s| {
         s.allow_cross_stream_reads_mcp = true;
         s.allow_cross_stream_orchestration_mcp = true;
         s.allow_workflow_runs_mcp = false;
         s.allow_workflow_configuration_mcp = true;
     });
-    let disabled_run = tool(
+    let listed_off = mcp_request(
         &socket,
         &token,
-        "run_workflow",
-        &json!({"workflowId": trigger_wf_id}),
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
     );
-    assert_eq!(disabled_run["result"]["isError"], true);
+    let names_off: Vec<&str> = listed_off["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    for forbidden in [
+        "run_workflow",
+        "start_stream_workflow",
+        "retry_workflow_run",
+        "cancel_workflow_run",
+    ] {
+        assert!(
+            !names_off.contains(&forbidden),
+            "expected {forbidden} hidden when workflow_runs is off: {names_off:?}"
+        );
+    }
+    let disabled_start = tool(
+        &socket,
+        &token,
+        "start_stream_workflow",
+        &json!({"workflowId": trigger_wf_id, "streamId": child}),
+    );
+    assert_eq!(disabled_start["result"]["isError"], true);
     let direct_err = h
         .core
         .dispatch(
@@ -681,7 +717,7 @@ fn attached_stream_workflow_start_stop_and_retry_under_default_settings() {
         .unwrap();
     let _build_working = h.wait_for_state(build_session, SessionState::Working);
 
-    // Agent stops the running stream workflow step -> interrupted & needs_you.
+    // Agent stops the running stream workflow step -> interrupted & needs_you (retryable, not human-only).
     let stopped = body(&tool(
         &socket,
         &token,
@@ -694,6 +730,8 @@ fn attached_stream_workflow_start_stop_and_retry_under_default_settings() {
         stopped["run"]["state"],
         serde_json::to_value(StreamRunState::NeedsYou).unwrap()
     );
+    assert_eq!(stopped["pendingHumanGate"]["humanOnly"], false);
+    assert_eq!(stopped["pendingHumanGate"]["retryableByAgent"], true);
     let current = &h.core.stream_runs(child2).unwrap()[0];
     assert_eq!(
         current.steps.last().unwrap().status,
@@ -719,6 +757,16 @@ fn attached_stream_workflow_start_stop_and_retry_under_default_settings() {
         let current = &runs[0];
         current.state == StreamRunState::Running && current.steps.len() >= 2
     });
+    // While the retried build step is running, requesting another attached workflow queues a switch explicitly.
+    let queued_switch = body(&tool(
+        &socket,
+        &token,
+        "start_stream_workflow",
+        &json!({"workflowId": semi_auto_id, "streamId": child2}),
+    ));
+    assert_eq!(queued_switch["queuedSwitch"], true);
+    assert_eq!(queued_switch["requestedWorkflowId"], semi_auto_id);
+    assert_eq!(queued_switch["run"]["switchToWorkflowId"], semi_auto_id);
     let log = h.log("continue_stream_run");
     assert!(
         log.iter().any(|entry| entry.actor == ActorKind::Agent
@@ -878,6 +926,685 @@ fn get_workflow_filters_runs_outside_stream_tree_when_cross_stream_reads_off() {
         .collect();
     assert!(full_ids.contains(&child_run.id.to_string().as_str()));
     assert!(full_ids.contains(&outside_run.id.to_string().as_str()));
+
+    let _stopped = h.dispatch(Action::InterruptSession {
+        session_id: session.id,
+    });
+}
+
+#[test]
+fn get_workflow_strips_webhook_triggering_events_without_workflow_configuration() {
+    let h = harness();
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = true;
+        s.allow_cross_stream_orchestration_mcp = false;
+        s.allow_workflow_runs_mcp = true;
+        s.allow_workflow_configuration_mcp = false;
+    });
+    let fixture = h.register_clone("mcp-webhook-redact");
+    let root = h.create("Root", Some(fixture.repository), None);
+    let (session, _) = h.start_session(root, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let token = read_thread_token(&sessions::thread_start_params(&session));
+    let socket = h.worktrees.path().join("mcp-webhook-redact.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    let trigger = h
+        .create_trigger(triggers::grafana(), triggers::grafana_http())
+        .unwrap();
+    let source_id = h
+        .core
+        .list_triggers()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.trigger.id == trigger.id)
+        .unwrap()
+        .sources[0]
+        .source
+        .id;
+
+    let wf = h.create_workflow(Some(fixture.repository));
+    let mut def = connected(&wf);
+    def.nodes.first_mut().unwrap().body = NodeBody::Trigger {
+        source: WorkflowTriggerSource::Webhook {
+            trigger_id: Some(trigger.id),
+        },
+        bindings: vec![],
+    };
+    def.nodes.push(task_node("check", "reply done".to_owned()));
+    def.edges = vec![
+        edge("trigger", "next", "check"),
+        edge("check", "next", "end"),
+    ];
+    let wf_id = def.id;
+    h.edit_current(def);
+    enable_workflow(&h, wf_id);
+
+    let _received = h
+        .core
+        .dispatch(
+            Actor::External {
+                trigger_id: trigger.id,
+                source_id,
+            },
+            Action::ReceiveExternalEvent {
+                trigger_id: trigger.id,
+                source_id,
+                headers: BTreeMap::from([(
+                    "authorization".to_owned(),
+                    format!("Bearer {}", triggers::SECRET),
+                )]),
+                body: r#"{"status":"firing","groupKey":"g1","alerts":[{"labels":{"alertname":"top-secret-webhook-body"}}]}"#.to_owned(),
+                external_id: None,
+            },
+        )
+        .unwrap();
+    let _pass = h.core.run_workflows();
+    assert!(!h.core.workflow(wf_id).unwrap().runs.is_empty());
+
+    // Without workflow_configuration, get_workflow strips ExternalEventReceived triggeringEvent.
+    let redacted = body(&tool(
+        &socket,
+        &token,
+        "get_workflow",
+        &json!({"workflowId": wf_id}),
+    ));
+    assert!(
+        !redacted["runs"][0]["triggeringEvent"]
+            .to_string()
+            .contains("top-secret-webhook-body"),
+        "webhook body leaked without workflow_configuration: {redacted}"
+    );
+    assert!(redacted["runs"][0]["triggeringEvent"].is_null());
+
+    // With workflow_configuration enabled, triggeringEvent is returned.
+    h.update_settings(|s| {
+        s.allow_workflow_configuration_mcp = true;
+    });
+    let full = body(&tool(
+        &socket,
+        &token,
+        "get_workflow",
+        &json!({"workflowId": wf_id}),
+    ));
+    assert!(
+        full["runs"][0]["triggeringEvent"]
+            .to_string()
+            .contains("top-secret-webhook-body"),
+        "expected triggeringEvent with workflow_configuration enabled: {full}"
+    );
+
+    let _stopped = h.dispatch(Action::InterruptSession {
+        session_id: session.id,
+    });
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies M4 default-agent retry guard, M5 saved-task retry guard, A1 launch-time Full-access guard, and A2 standalone routine ownership"
+)]
+fn workflow_run_security_boundaries_cover_saved_tasks_default_agent_launch_time_and_standalone_ownership()
+ {
+    let h = harness();
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = true;
+        s.allow_cross_stream_orchestration_mcp = false;
+        s.allow_workflow_runs_mcp = true;
+        s.allow_workflow_configuration_mcp = false;
+        s.allow_automatic_full_access = true;
+        s.default_agent = Some(SessionProvider::Codex);
+    });
+    let fixture = h.register_clone("mcp-security-bounds");
+    let root = h.create("Coordinator", Some(fixture.repository), None);
+    let child = h.create("Child", Some(fixture.repository), Some(root));
+    let (session, _) = h.start_session(root, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let token = read_thread_token(&sessions::thread_start_params(&session));
+    let socket = h.worktrees.path().join("mcp-security-bounds.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    // 1. M5: Saved task snapshot uses Ordinary (Full access under Codex setting), live task changed to WorktreeOnly.
+    let ActionOutcome::TaskDefinitionSaved {
+        definition: saved_task,
+    } = h
+        .dispatch(Action::SaveTaskDefinition {
+            id: None,
+            expected_revision: None,
+            name: "Saved policy task".to_owned(),
+            template: "reply hi".to_owned(),
+            parameters: vec![],
+            result_schema: None,
+            execution_policy: ExecutionPolicy::Ordinary,
+        })
+        .unwrap()
+    else {
+        panic!("expected TaskDefinitionSaved");
+    };
+    let mut run_task_node = task_node("run_task", String::new());
+    if let NodeBody::AgentTask {
+        prompt,
+        task_definition_id,
+        execution_policy,
+        provider,
+        ..
+    } = &mut run_task_node.body
+    {
+        *prompt = None;
+        *task_definition_id = Some(saved_task.id);
+        *execution_policy = ExecutionPolicy::WorktreeOnly;
+        *provider = Some(SessionProvider::Codex);
+    }
+    let saved_wf = manual_routine(
+        &h,
+        fixture.repository,
+        vec![run_task_node],
+        vec![
+            edge("trigger", "next", "run_task"),
+            edge("run_task", "next", "end"),
+        ],
+    );
+    enable_workflow(&h, saved_wf);
+    let ActionOutcome::WorkflowRunUpdated { run: orig_run } = h
+        .dispatch(Action::RunWorkflowNow {
+            workflow_id: saved_wf,
+            request_id: "human-orig".to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("expected WorkflowRunUpdated");
+    };
+    let _cancelled = h
+        .dispatch(Action::CancelWorkflowRun {
+            run_id: orig_run.id,
+        })
+        .unwrap();
+
+    // Downgrade live task to WorktreeOnly while Codex default approval is Full access.
+    let _updated_task = h
+        .dispatch(Action::SaveTaskDefinition {
+            id: Some(saved_task.id),
+            expected_revision: Some(saved_task.revision),
+            name: saved_task.name,
+            template: saved_task.template,
+            parameters: saved_task.parameters,
+            result_schema: saved_task.result_schema,
+            execution_policy: ExecutionPolicy::WorktreeOnly,
+        })
+        .unwrap();
+    let _set_codex_full = h
+        .dispatch(Action::SetAgentPreference {
+            preference: mergetray_core::settings::AgentPreference::ApprovalLevel {
+                provider: SessionProvider::Codex,
+                level: Some(ApprovalLevel::CodexFullAccess),
+            },
+        })
+        .unwrap();
+    let retry_saved_full = tool(
+        &socket,
+        &token,
+        "retry_workflow_run",
+        &json!({"runId": orig_run.id}),
+    );
+    assert_eq!(
+        retry_saved_full["result"]["isError"], true,
+        "{retry_saved_full}"
+    );
+    assert!(
+        retry_saved_full.to_string().contains("Full access"),
+        "{retry_saved_full}"
+    );
+    let _clear_codex_full = h
+        .dispatch(Action::SetAgentPreference {
+            preference: mergetray_core::settings::AgentPreference::ApprovalLevel {
+                provider: SessionProvider::Codex,
+                level: None,
+            },
+        })
+        .unwrap();
+
+    // 2. A1: Agent queues a non-Full-access routine, then Settings changes to Full access before launch.
+    let mut agy_node = task_node("work", "reply hi".to_owned());
+    if let NodeBody::AgentTask {
+        execution_policy,
+        provider,
+        ..
+    } = &mut agy_node.body
+    {
+        *execution_policy = ExecutionPolicy::WorktreeOnly;
+        *provider = Some(SessionProvider::Antigravity);
+    }
+    let toctou_wf = manual_routine(
+        &h,
+        fixture.repository,
+        vec![agy_node],
+        vec![edge("trigger", "next", "work"), edge("work", "next", "end")],
+    );
+    enable_workflow(&h, toctou_wf);
+    h.set_automatic_full_access(false);
+    let queued = body(&tool(
+        &socket,
+        &token,
+        "run_workflow",
+        &json!({"workflowId": toctou_wf}),
+    ));
+    let toctou_run_id = WorkflowRunId::parse(queued["run"]["id"].as_str().unwrap()).unwrap();
+    // Flip allow_automatic_full_access ON before the runner launches the Antigravity step.
+    h.set_automatic_full_access(true);
+    let _pass = h.core.run_workflows();
+    let _pass2 = h.core.run_workflows();
+    let after = h
+        .core
+        .workflow(toctou_wf)
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|r| r.id == toctou_run_id)
+        .unwrap();
+    assert_eq!(after.status, WorkflowRunStatus::Failed);
+    assert!(
+        after
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Full access")),
+        "expected launch-time Full-access refusal, got: {:?}",
+        after.detail
+    );
+
+    // 3. A2: Human-started NewStream run that already owns an out-of-tree stream cannot be cancelled by agent with cross-stream orchestration OFF.
+    let review_wf = manual_routine(
+        &h,
+        fixture.repository,
+        vec![
+            task_node("work", "reply ok".to_owned()),
+            WorkflowNode {
+                id: "review".to_owned(),
+                label: "Human review".to_owned(),
+                max_iterations: None,
+                shared: None,
+                body: NodeBody::HumanReview {
+                    question: "Proceed?".to_owned(),
+                    choices: vec![ReviewChoice {
+                        id: "approved".to_owned(),
+                        label: "Approve".to_owned(),
+                    }],
+                    answer_variable: None,
+                },
+            },
+        ],
+        vec![
+            edge("trigger", "next", "work"),
+            edge("work", "next", "review"),
+            edge("review", "approved", "end"),
+        ],
+    );
+    enable_workflow(&h, review_wf);
+    let ActionOutcome::WorkflowRunUpdated { run: human_run } = h
+        .dispatch(Action::RunWorkflowNow {
+            workflow_id: review_wf,
+            request_id: "human-standalone".to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("expected WorkflowRunUpdated");
+    };
+    wait_until("human standalone run creates its stream", || {
+        let _pass = h.core.run_workflows();
+        h.core
+            .workflow(review_wf)
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.id == human_run.id)
+            .is_some_and(|r| r.stream_id.is_some() && r.status == WorkflowRunStatus::Review)
+    });
+    let denied_cancel = tool(
+        &socket,
+        &token,
+        "cancel_workflow_run",
+        &json!({"runId": human_run.id}),
+    );
+    assert_eq!(denied_cancel["result"]["isError"], true, "{denied_cancel}");
+    assert!(
+        denied_cancel
+            .to_string()
+            .contains("cross-stream orchestration"),
+        "{denied_cancel}"
+    );
+    let _human_cancelled = h
+        .dispatch(Action::CancelWorkflowRun {
+            run_id: human_run.id,
+        })
+        .unwrap();
+
+    // 4. M4: Attached stream run with restricted saved run.agent (Codex) cannot be retried by agent when default_agent is Antigravity (Full access).
+    let attached = h.create_workflow(Some(fixture.repository));
+    let mut def = connected(&attached);
+    "Unpinned attached".clone_into(&mut def.name);
+    let mut placements = BTreeMap::new();
+    let _prev = placements.insert(
+        "planning".to_owned(),
+        AttachedNode {
+            stage: WorkflowStage::Planning,
+            starts_stage: true,
+            automatic: false,
+            while_changed: false,
+            time_limit_minutes: None,
+        },
+    );
+    let _prev = placements.insert(
+        "build".to_owned(),
+        AttachedNode {
+            stage: WorkflowStage::Build,
+            starts_stage: true,
+            automatic: true,
+            while_changed: false,
+            time_limit_minutes: None,
+        },
+    );
+    let _prev = placements.insert(
+        "end".to_owned(),
+        AttachedNode {
+            stage: WorkflowStage::Done,
+            starts_stage: true,
+            automatic: true,
+            while_changed: false,
+            time_limit_minutes: None,
+        },
+    );
+    let mut build_node = task_node("build", "hang".to_owned());
+    if let NodeBody::AgentTask {
+        execution_policy, ..
+    } = &mut build_node.body
+    {
+        *execution_policy = ExecutionPolicy::WorktreeOnly;
+    }
+    def.nodes = vec![
+        WorkflowNode {
+            id: "planning".to_owned(),
+            label: "Planning".to_owned(),
+            max_iterations: None,
+            shared: None,
+            body: NodeBody::Planning,
+        },
+        build_node,
+        WorkflowNode {
+            id: "end".to_owned(),
+            label: "Done".to_owned(),
+            max_iterations: None,
+            shared: None,
+            body: NodeBody::End {
+                outcome: EndOutcome::Succeeded,
+                resolve_stream: false,
+                handoff: None,
+            },
+        },
+    ];
+    def.edges = vec![
+        edge("planning", "build", "build"),
+        edge("build", "next", "end"),
+    ];
+    def.target = WorkflowTarget::TriggerStream;
+    def.attached = Some(AttachedWorkflow {
+        start: Some("planning".to_owned()),
+        nodes: placements,
+        loops: BTreeMap::new(),
+        state_actions: vec![],
+    });
+    let attached_id = def.id;
+    h.edit_current(def);
+    let revision = h.core.workflow(attached_id).unwrap().workflow.revision;
+    let _approved = h
+        .dispatch(Action::ApproveWorkflow {
+            workflow_id: attached_id,
+            revision,
+        })
+        .unwrap();
+    let ActionOutcome::StreamRunUpdated { run: attached_run } = h
+        .dispatch(Action::AttachWorkflow {
+            stream_id: child,
+            workflow_id: attached_id,
+        })
+        .unwrap()
+    else {
+        panic!("expected StreamRunUpdated");
+    };
+    let _started = h
+        .dispatch(Action::ContinueStreamRun {
+            run_id: attached_run.id,
+            visit: attached_run.visit,
+            choice: StreamRunChoice::Follow {
+                port: "build".to_owned(),
+                agent: Some(StepAgent {
+                    provider: SessionProvider::Codex,
+                    model: None,
+                    effort: None,
+                    approval_level: None,
+                }),
+            },
+        })
+        .unwrap();
+    wait_until("codex build step running", || {
+        let _pass = h.core.run_workflows();
+        h.core.stream_runs(child).unwrap()[0].state == StreamRunState::Running
+    });
+    let _human_stopped = h
+        .dispatch(Action::StopStreamRun {
+            run_id: attached_run.id,
+        })
+        .unwrap();
+    // Switch default_agent to Antigravity (which resolves WorktreeOnly -> AntigravityFullAccess).
+    let _set_default_agy = h
+        .dispatch(Action::SetAgentPreference {
+            preference: mergetray_core::settings::AgentPreference::DefaultAgent {
+                provider: SessionProvider::Antigravity,
+            },
+        })
+        .unwrap();
+    let retry_default_full = tool(
+        &socket,
+        &token,
+        "retry_workflow_run",
+        &json!({"runId": attached_run.id}),
+    );
+    assert_eq!(
+        retry_default_full["result"]["isError"], true,
+        "{retry_default_full}"
+    );
+    assert!(
+        retry_default_full.to_string().contains("Full access"),
+        "{retry_default_full}"
+    );
+
+    let _stopped = h.dispatch(Action::InterruptSession {
+        session_id: session.id,
+    });
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies multi-repository batch start, requestId conflict guards, and newest-first attached run sorting"
+)]
+fn workflow_run_idempotency_multi_repo_batch_and_newest_first_attached_sort() {
+    let h = harness();
+    h.set_automatic_full_access(false);
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = true;
+        s.allow_cross_stream_orchestration_mcp = true;
+        s.allow_workflow_runs_mcp = true;
+        s.allow_workflow_configuration_mcp = false;
+    });
+    let repo_a = h.register_clone("mcp-batch-a");
+    let repo_b = h.register_clone("mcp-batch-b");
+    let root = h.create("Root", Some(repo_a.repository), None);
+    let stream_a = h.create("Stream A", Some(repo_a.repository), Some(root));
+    let stream_b = h.create("Stream B", Some(repo_a.repository), Some(root));
+    let (session, _) = h.start_session(root, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let token = read_thread_token(&sessions::thread_start_params(&session));
+    let socket = h.worktrees.path().join("mcp-batch.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    // 1. m7: Multi-repository routine start returns all queued run IDs (including on replay).
+    let wf = h.create_workflow(Some(repo_a.repository));
+    let mut def = connected(&wf);
+    "Multi repo check".clone_into(&mut def.name);
+    def.repository_ids = vec![repo_a.repository, repo_b.repository];
+    def.nodes.first_mut().unwrap().body = NodeBody::Trigger {
+        source: WorkflowTriggerSource::Manual,
+        bindings: vec![],
+    };
+    def.nodes.push(task_node("check", "reply ok".to_owned()));
+    def.edges = vec![
+        edge("trigger", "next", "check"),
+        edge("check", "next", "end"),
+    ];
+    let multi_wf = def.id;
+    h.edit_current(def);
+    enable_workflow(&h, multi_wf);
+
+    let first_start = body(&tool(
+        &socket,
+        &token,
+        "run_workflow",
+        &json!({"workflowId": multi_wf, "requestId": "batch-req-1"}),
+    ));
+    let run_ids: Vec<&str> = first_start["runIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(run_ids.len(), 2, "{first_start}");
+    assert_eq!(first_start["runs"].as_array().unwrap().len(), 2);
+
+    let replayed_start = body(&tool(
+        &socket,
+        &token,
+        "run_workflow",
+        &json!({"workflowId": multi_wf, "requestId": "batch-req-1"}),
+    ));
+    let replay_ids: Vec<&str> = replayed_start["runIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(replay_ids, run_ids);
+
+    // 2. m6: Reusing a start requestId for retry (or reusing a retry requestId across runs) is rejected.
+    let first_run_id = WorkflowRunId::parse(run_ids[0]).unwrap();
+    let second_run_id = WorkflowRunId::parse(run_ids[1]).unwrap();
+    let _c1 = body(&tool(
+        &socket,
+        &token,
+        "cancel_workflow_run",
+        &json!({"runId": first_run_id}),
+    ));
+    let _c2 = body(&tool(
+        &socket,
+        &token,
+        "cancel_workflow_run",
+        &json!({"runId": second_run_id}),
+    ));
+    let conflicting_retry = tool(
+        &socket,
+        &token,
+        "retry_workflow_run",
+        &json!({"runId": first_run_id, "requestId": "batch-req-1"}),
+    );
+    assert_eq!(
+        conflicting_retry["result"]["isError"], true,
+        "{conflicting_retry}"
+    );
+    let retry_a = body(&tool(
+        &socket,
+        &token,
+        "retry_workflow_run",
+        &json!({"runId": first_run_id, "requestId": "retry-req-1"}),
+    ));
+    let retry_a_replay = body(&tool(
+        &socket,
+        &token,
+        "retry_workflow_run",
+        &json!({"runId": first_run_id, "requestId": "retry-req-1"}),
+    ));
+    assert_eq!(retry_a["run"]["id"], retry_a_replay["run"]["id"]);
+    let retry_b_conflict = tool(
+        &socket,
+        &token,
+        "retry_workflow_run",
+        &json!({"runId": second_run_id, "requestId": "retry-req-1"}),
+    );
+    assert_eq!(
+        retry_b_conflict["result"]["isError"], true,
+        "{retry_b_conflict}"
+    );
+
+    // 3. m10: list_workflow_runs sorts attached runs newest first before applying limit.
+    let stream_workflows = body(&tool(&socket, &token, "list_stream_workflows", &json!({})));
+    let manual_id = stream_workflows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|wf| wf["definition"]["name"] == "Manual")
+        .unwrap()["definition"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let semi_id = stream_workflows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|wf| wf["definition"]["name"] == "Semi-automatic")
+        .unwrap()["definition"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Older active run on stream_a at t0.
+    let _older_active = body(&tool(
+        &socket,
+        &token,
+        "start_stream_workflow",
+        &json!({"workflowId": manual_id, "streamId": stream_a}),
+    ));
+    h.clock.advance_millis(10_000);
+    // Newer run on stream_b at t1, immediately replaced (inactive) by switching to Semi-automatic at t2.
+    let newer_first = body(&tool(
+        &socket,
+        &token,
+        "start_stream_workflow",
+        &json!({"workflowId": manual_id, "streamId": stream_b}),
+    ));
+    h.clock.advance_millis(10_000);
+    let newer_second = body(&tool(
+        &socket,
+        &token,
+        "start_stream_workflow",
+        &json!({"workflowId": semi_id, "streamId": stream_b}),
+    ));
+    let listed_top2 = body(&tool(
+        &socket,
+        &token,
+        "list_workflow_runs",
+        &json!({"limit": 2}),
+    ));
+    let top2_ids: Vec<&str> = listed_top2["streamRuns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        top2_ids,
+        vec![
+            newer_second["run"]["id"].as_str().unwrap(),
+            newer_first["run"]["id"].as_str().unwrap(),
+        ],
+        "expected newest two attached runs regardless of active status: {listed_top2}"
+    );
 
     let _stopped = h.dispatch(Action::InterruptSession {
         session_id: session.id,

@@ -1317,19 +1317,27 @@ impl Core {
                 workflow_id,
                 provider,
                 comment_ids,
-            } => self.start_workflow_in_stream(
-                id,
-                stream_id,
-                workflow_id,
-                provider,
-                comment_ids.as_deref().unwrap_or_default(),
-            ),
+            } => {
+                let agent_stream = self.actor_agent_stream(actor)?;
+                self.start_workflow_in_stream(
+                    id,
+                    stream_id,
+                    workflow_id,
+                    provider,
+                    comment_ids.as_deref().unwrap_or_default(),
+                    agent_stream,
+                )
+            }
             Action::RunWorkflowNow {
                 workflow_id,
                 request_id,
-            } => self.run_workflow_now(id, workflow_id, &request_id),
+            } => {
+                let agent_stream = self.actor_agent_stream(actor)?;
+                self.run_workflow_now(id, workflow_id, &request_id, agent_stream)
+            }
             Action::RetryWorkflowRun { run_id, request_id } => {
-                self.retry_workflow_run(id, run_id, &request_id)
+                let agent_stream = self.actor_agent_stream(actor)?;
+                self.retry_workflow_run(id, run_id, &request_id, agent_stream)
             }
             Action::AdmitWorkflowRun { workflow_id } => self.admit_workflow_run(id, workflow_id),
             Action::AdvanceWorkflowRun { run_id } => self.advance_workflow_run(id, run_id),
@@ -1340,7 +1348,12 @@ impl Core {
             Action::AttachWorkflow {
                 stream_id,
                 workflow_id,
-            } => self.attach_workflow(id, stream_id, workflow_id),
+            } => self.attach_workflow(
+                id,
+                stream_id,
+                workflow_id,
+                matches!(actor, Actor::Agent { .. }),
+            ),
             Action::SetRepositoryWorkflow {
                 repository_id,
                 workflow_id,
@@ -1350,7 +1363,13 @@ impl Core {
                 run_id,
                 visit,
                 choice,
-            } => self.continue_stream_run(id, run_id, visit, choice),
+            } => self.continue_stream_run(
+                id,
+                run_id,
+                visit,
+                choice,
+                matches!(actor, Actor::Agent { .. }),
+            ),
             Action::StopStreamRun { run_id } => self.stop_stream_run(id, run_id),
             Action::AdvanceStreamRun { run_id } => self.advance_stream_run(id, run_id),
             Action::SaveSharedNode {
@@ -1434,6 +1453,20 @@ impl Core {
                 write_configuration(&|tx| self.enable_trigger_source(tx, id, source_id))
             }
             Action::PauseWorkflow { workflow_id } => self.pause_workflow(id, workflow_id),
+        }
+    }
+
+    fn actor_agent_stream(&self, actor: Actor) -> Result<Option<StreamId>, CoreError> {
+        match actor {
+            Actor::Agent { session_id } => Ok(Some(
+                session_store::require_session(&*self.lock()?, session_id)?.stream_id,
+            )),
+            Actor::Human
+            | Actor::Hook
+            | Actor::Sync
+            | Actor::Automation
+            | Actor::Source { .. }
+            | Actor::External { .. } => Ok(None),
         }
     }
 
