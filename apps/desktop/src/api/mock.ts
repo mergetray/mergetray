@@ -4695,8 +4695,9 @@ function execute(action: Action, notify = true): ActionOutcome {
             message: "This session has no active turn; send a follow-up instead.",
           });
         const list = queuedMessages.get(action.sessionId) ?? [];
+        const messageId = `queued-${String(Date.now())}-${String(list.length + 1)}`;
         list.push({
-          id: `queued-${String(Date.now())}-${String(list.length + 1)}`,
+          id: messageId,
           text: action.text.trim(),
           files: [...action.files],
           createdAt: now,
@@ -4704,9 +4705,10 @@ function execute(action: Action, notify = true): ActionOutcome {
         queuedMessages.set(action.sessionId, list);
         changed(m);
         return {
-          type: "session_updated",
+          type: "session_message_queued",
           stream: { ...findStream(m.session.streamId) },
           session: { ...m.session },
+          messageId,
         };
       }
       case "cancel_queued_message": {

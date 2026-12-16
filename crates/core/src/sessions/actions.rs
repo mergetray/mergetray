@@ -208,9 +208,10 @@ impl Core {
             }
             store::enqueue_message(tx, session_id, &message_id, trimmed, &files, now)?;
             let stream = db::require_stream(tx, session.stream_id)?;
-            Ok(ActionOutcome::SessionUpdated {
+            Ok(ActionOutcome::SessionMessageQueued {
                 stream,
                 session: Box::new(session),
+                message_id: message_id.clone(),
             })
         })?;
         self.sessions.changed(session_id);

@@ -17,13 +17,14 @@ use crate::Core;
 use crate::actions::{Action, ActionOutcome, Actor, SourceInput};
 use crate::db;
 use crate::error::CoreError;
-use crate::ids::{SessionId, StreamId};
+use crate::ids::{RepositoryId, SessionId, StreamId};
 use crate::sessions::{ExecutionPolicy, SessionProvider, store};
 
 mod catalog;
 mod configuration;
 mod context;
 pub(crate) mod history;
+mod orchestration;
 mod reviews;
 mod streams;
 
@@ -52,6 +53,7 @@ struct ControlCaller {
 struct CreateChildRequest {
     title: String,
     intent: String,
+    repository_id: Option<RepositoryId>,
     #[serde(default)]
     start_work: bool,
     provider: Option<SessionProvider>,
@@ -77,9 +79,11 @@ enum SessionRequest {
         teardown_command: Option<String>,
     },
     RenameStream {
+        stream_id: Option<StreamId>,
         title: String,
     },
     AttachIssue {
+        stream_id: Option<StreamId>,
         reference: String,
     },
     CreateChildStream(CreateChildRequest),
@@ -298,7 +302,16 @@ impl Core {
         } = self.resolve_caller(token)?;
         let group = catalog::get()?.validate(scope, name, args)?;
         match group {
-            catalog::Group::Session => self.session_tool(session_id, root_id, name, args),
+            catalog::Group::Session => self.session_tool(
+                session_id,
+                root_id,
+                scope.cross_stream_and_automation,
+                name,
+                args,
+            ),
+            catalog::Group::Orchestration => {
+                orchestration::call(self, session_id, root_id, name, args)
+            }
             catalog::Group::Streams => streams::call(self, session_id, root_id, scope, name, args),
             catalog::Group::Reviews => reviews::call(self, session_id, root_id, scope, name, args),
             catalog::Group::History => {
@@ -315,6 +328,7 @@ impl Core {
         &self,
         session_id: SessionId,
         root_id: StreamId,
+        cross_stream: bool,
         name: &str,
         args: &Value,
     ) -> Result<Value, CoreError> {
@@ -341,11 +355,12 @@ impl Core {
                 unavailable_reason,
                 teardown_command,
             ),
-            SessionRequest::RenameStream { title } => {
+            SessionRequest::RenameStream { stream_id, title } => {
+                let target_id = stream_id.unwrap_or(root_id);
                 let outcome = self.dispatch(
                     Actor::Agent { session_id },
                     Action::EditStream {
-                        stream_id: root_id,
+                        stream_id: target_id,
                         title: Some(title),
                         intent: None,
                     },
@@ -355,13 +370,29 @@ impl Core {
                 };
                 Ok(json!({ "id": stream.id, "title": stream.title }))
             }
-            SessionRequest::AttachIssue { reference } => {
-                let stream = db::require_stream(&*self.lock()?, root_id)?;
+            SessionRequest::AttachIssue {
+                stream_id,
+                reference,
+            } => {
+                let target_id = stream_id.unwrap_or(root_id);
+                let stream = if cross_stream {
+                    db::require_stream(&*self.lock()?, target_id)?
+                } else {
+                    self.control_parent(root_id, target_id).map_err(|error| {
+                        if matches!(error, CoreError::Invalid(_)) {
+                            CoreError::invalid(
+                                "The target stream must be in this session's stream tree. Turn on cross-stream and automation MCP access in Settings → Agents to act on other streams.",
+                            )
+                        } else {
+                            error
+                        }
+                    })?
+                };
                 let issue = self.parse_source_reference(&reference, stream.repository_id)?;
                 let outcome = self.dispatch(
                     Actor::Agent { session_id },
                     Action::LinkSource {
-                        stream_id: root_id,
+                        stream_id: target_id,
                         source: SourceInput::GithubIssue { issue },
                     },
                 )?;
@@ -374,24 +405,7 @@ impl Core {
                 self.create_child_stream(session_id, root_id, request)
             }
             SessionRequest::ListChildStreams { parent_stream_id } => {
-                let parent_id = parent_stream_id.unwrap_or(root_id);
-                let _parent = self.control_parent(root_id, parent_id)?;
-                let streams: Vec<Value> = self
-                    .list_streams()?
-                    .into_iter()
-                    .filter(|summary| summary.stream.parent_id == Some(parent_id))
-                    .map(|summary| {
-                        json!({
-                            "id": summary.stream.id,
-                            "title": summary.stream.title,
-                            "intent": summary.stream.intent,
-                            "attention": summary.effective_attention,
-                            "readiness": summary.readiness,
-                            "status": summary.status,
-                        })
-                    })
-                    .collect();
-                Ok(json!({ "parentStreamId": parent_id, "children": streams }))
+                self.list_child_streams_tool(root_id, cross_stream, parent_stream_id)
             }
             SessionRequest::SaveWorkflowMemory {
                 did,
@@ -414,6 +428,37 @@ impl Core {
         }
     }
 
+    fn list_child_streams_tool(
+        &self,
+        root_id: StreamId,
+        cross_stream: bool,
+        parent_stream_id: Option<StreamId>,
+    ) -> Result<Value, CoreError> {
+        let parent_id = parent_stream_id.unwrap_or(root_id);
+        if cross_stream {
+            let _parent = db::require_stream(&*self.lock()?, parent_id)?;
+        } else {
+            let _parent = self.control_parent(root_id, parent_id)?;
+        }
+        let streams: Vec<Value> = self
+            .list_streams()?
+            .into_iter()
+            .filter(|summary| summary.stream.parent_id == Some(parent_id))
+            .map(|summary| {
+                json!({
+                    "id": summary.stream.id,
+                    "title": summary.stream.title,
+                    "intent": summary.stream.intent,
+                    "repositoryId": summary.stream.repository_id,
+                    "attention": summary.effective_attention,
+                    "readiness": summary.readiness,
+                    "status": summary.status,
+                })
+            })
+            .collect();
+        Ok(json!({ "parentStreamId": parent_id, "children": streams }))
+    }
+
     fn create_child_stream(
         &self,
         session_id: SessionId,
@@ -423,6 +468,7 @@ impl Core {
         let CreateChildRequest {
             title,
             intent,
+            repository_id,
             start_work,
             provider,
             model,
@@ -446,7 +492,7 @@ impl Core {
         let action = Action::CreateStream {
             title,
             intent,
-            repository_id: parent.repository_id,
+            repository_id: repository_id.or(parent.repository_id),
             parent_id: Some(parent_id),
             source: None,
             local_checkout: false,
@@ -476,8 +522,12 @@ impl Core {
             (None, None)
         };
         Ok(json!({
-            "id": stream.id, "title": stream.title, "parentStreamId": parent_id,
-            "sessionId": started_session_id, "startError": start_error,
+            "id": stream.id,
+            "title": stream.title,
+            "parentStreamId": parent_id,
+            "repositoryId": stream.repository_id,
+            "sessionId": started_session_id,
+            "startError": start_error,
         }))
     }
 
@@ -911,6 +961,28 @@ mod tests {
                 .iter()
                 .map(|handoff| handoff["properties"]["kind"]["const"].clone()),
         );
+
+        let start = input_schema(catalog, SessionToolScope::ALL, "start_session");
+        check_variants::<SessionProvider>(enum_values(&start["$defs"]["SessionProvider"]));
+        check_variants::<ApprovalLevel>(enum_values(&start["$defs"]["ApprovalLevel"]));
+        let involvement = input_schema(catalog, SessionToolScope::ALL, "set_stream_involvement");
+        check_variants::<crate::status::Involvement>(enum_values(
+            &involvement["$defs"]["Involvement"],
+        ));
+        let attention = input_schema(catalog, SessionToolScope::ALL, "set_stream_attention");
+        check_variants::<crate::domain::SnoozeScope>(enum_values(
+            &attention["$defs"]["SnoozeScope"],
+        ));
+        let attention_states: std::collections::BTreeSet<_> =
+            enum_values(&attention["$defs"]["AttentionState"])
+                .map(|value| value.to_string())
+                .collect();
+        let expected_states: std::collections::BTreeSet<_> =
+            ["\"active\"", "\"snoozed\"", "\"done\"", "\"cancelled\""]
+                .into_iter()
+                .map(ToOwned::to_owned)
+                .collect();
+        assert_eq!(attention_states, expected_states);
     }
 
     fn enum_values(schema: &Value) -> impl Iterator<Item = Value> + '_ {

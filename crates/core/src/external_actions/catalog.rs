@@ -56,6 +56,7 @@ impl ToolScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
     Session,
+    Orchestration,
     Streams,
     Configuration,
     History,
@@ -101,6 +102,7 @@ impl Catalog {
         let mut tools = Vec::new();
         let groups: &[(Group, &str)] = &[
             (Group::Session, include_str!("session.json")),
+            (Group::Orchestration, include_str!("orchestration.json")),
             (Group::Streams, include_str!("streams.json")),
             (Group::Configuration, include_str!("configuration.json")),
             (Group::History, include_str!("history.json")),
@@ -175,8 +177,10 @@ fn session_tool_scope(group: Group, name: &str) -> ToolScope {
         }
         (_, "start_local_review" | "re_review_pull_request") => ToolScope::Ordinary,
         (_, "save_workflow_memory") => ToolScope::WorkflowMemory,
-        (Group::Configuration, _) => ToolScope::CrossStreamAndAutomation,
-        (Group::History | Group::Streams, _) => ToolScope::Ordinary,
+        (Group::Orchestration, "create_stream") | (Group::Configuration, _) => {
+            ToolScope::CrossStreamAndAutomation
+        }
+        (Group::Orchestration | Group::History | Group::Streams, _) => ToolScope::Ordinary,
         _ => ToolScope::Session,
     }
 }
