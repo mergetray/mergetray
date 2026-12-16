@@ -3442,20 +3442,31 @@ mod tests {
                 params![session_id, stream_id, env_id, now],
             )
             .unwrap();
-        conn.execute_batch(&format!(
-            r#"INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
-               VALUES ('{session_id}', 'turn-1', 'completed', 10, 20),
-                      ('{session_id}', 'turn-2', 'completed', 30, 40);
-               INSERT INTO read_marks (stream_id, source)
-               VALUES ('{stream_id}', json_object('type', 'session_output', 'sessionId', '{session_id}', 'turnId', 'turn-1'));
-               WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
-               INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
-               SELECT printf('00000000-0000-7000-9000-%012d', i), '{stream_id}', 'pull_request_changed',
-                      '{{"type":"pull_request_changed","pullRequestId":"00000000-0000-7000-b000-000000000001","number":1,"changes":[{{"type":"checks_passed"}}]}}',
-                      i, i
-               FROM n;"#,
-        ))
-        .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+                 VALUES (?1, 'turn-1', 'completed', 10, 20), (?1, 'turn-2', 'completed', 30, 40)",
+                params![session_id],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO read_marks (stream_id, source)
+                 VALUES (?1, json_object('type', 'session_output', 'sessionId', ?2, 'turnId', 'turn-1'))",
+                params![stream_id, session_id],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                r#"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                   INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+                   SELECT printf('00000000-0000-7000-9000-%012d', i), ?1, 'pull_request_changed',
+                          '{"type":"pull_request_changed","pullRequestId":"00000000-0000-7000-b000-000000000001","number":1,"changes":[{"type":"checks_passed"}]}',
+                          i, i
+                   FROM n"#,
+                params![stream_id],
+            )
+            .unwrap();
         for i in 1..=60_u32 {
             let item = crate::sessions::SessionItem::FileChange {
                 status: crate::sessions::ItemStatus::Completed,
