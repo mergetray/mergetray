@@ -87,10 +87,23 @@ pub struct Settings {
     /// count, or wait.
     #[serde(default = "default_automatic_steps")]
     pub automatic_step_limit: u32,
-    /// Whether ordinary agent sessions may read streams/sessions across repositories
-    /// and inspect or configure workflows and triggers via MergeTray's MCP server.
+    /// Whether ordinary agent sessions may read streams, sessions, workflow runs,
+    /// and events outside their own stream tree via MergeTray's MCP server.
     #[serde(default)]
-    pub allow_cross_stream_and_automation_mcp: bool,
+    pub allow_cross_stream_reads_mcp: bool,
+    /// Whether ordinary agent sessions may orchestrate streams outside their own
+    /// stream tree (creating child streams and starting or stopping stream workflows
+    /// on other streams) via MergeTray's MCP server.
+    #[serde(default)]
+    pub allow_cross_stream_orchestration_mcp: bool,
+    /// Whether ordinary agent sessions may start eligible routines and stream workflows,
+    /// inspect run progress, and retry or cancel runs via MergeTray's MCP server.
+    #[serde(default)]
+    pub allow_workflow_runs_mcp: bool,
+    /// Whether ordinary agent sessions may inspect and configure workflows and
+    /// triggers via MergeTray's MCP server.
+    #[serde(default)]
+    pub allow_workflow_configuration_mcp: bool,
     /// Whether automatic (`WorktreeOnly`) workflow steps and routines without an
     /// explicit per-step approval level may run with Full access (Antigravity
     /// `--dangerously-skip-permissions`).
@@ -205,7 +218,9 @@ impl Core {
                     activity_snooze_days, hidden_models, snooze_morning_hour, session_reuse, model_selections,
                     color_vision, alpha_features, workflow_classifier, launch_telemetry, default_agent,
                     automatic_step_limit, approval_levels,
-                    allow_cross_stream_and_automation_mcp, allow_automatic_full_access
+                    allow_cross_stream_reads_mcp, allow_cross_stream_orchestration_mcp,
+                    allow_workflow_runs_mcp, allow_workflow_configuration_mcp,
+                    allow_automatic_full_access
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -220,8 +235,11 @@ impl Core {
                     activity_snooze_days: row.get(4)?,
                     snooze_morning_hour: row.get(6)?,
                     automatic_step_limit: row.get(14)?,
-                    allow_cross_stream_and_automation_mcp: row.get(16)?,
-                    allow_automatic_full_access: row.get(17)?,
+                    allow_cross_stream_reads_mcp: row.get(16)?,
+                    allow_cross_stream_orchestration_mcp: row.get(17)?,
+                    allow_workflow_runs_mcp: row.get(18)?,
+                    allow_workflow_configuration_mcp: row.get(19)?,
+                    allow_automatic_full_access: row.get(20)?,
                     alpha_features: crate::db::json_column(row, 10)?,
                     workflow_classifier: crate::db::optional_json_column(row, 11)?,
                     hidden_models: crate::db::json_column(row, 5)?,
@@ -335,8 +353,11 @@ impl Core {
                  snooze_morning_hour = ?6, session_reuse = ?7,
                  color_vision = ?8, alpha_features = ?9, workflow_classifier = ?10,
                  launch_telemetry = ?11, automatic_step_limit = ?12,
-                 allow_cross_stream_and_automation_mcp = ?13,
-                 allow_automatic_full_access = ?14 WHERE id = 1",
+                 allow_cross_stream_reads_mcp = ?13,
+                 allow_cross_stream_orchestration_mcp = ?14,
+                 allow_workflow_runs_mcp = ?15,
+                 allow_workflow_configuration_mcp = ?16,
+                 allow_automatic_full_access = ?17 WHERE id = 1",
                 params![
                     settings.theme,
                     settings.notifications_enabled,
@@ -354,7 +375,10 @@ impl Core {
                         .transpose()?,
                     settings.launch_telemetry,
                     settings.automatic_step_limit,
-                    settings.allow_cross_stream_and_automation_mcp,
+                    settings.allow_cross_stream_reads_mcp,
+                    settings.allow_cross_stream_orchestration_mcp,
+                    settings.allow_workflow_runs_mcp,
+                    settings.allow_workflow_configuration_mcp,
                     settings.allow_automatic_full_access,
                 ],
             )?;
@@ -390,13 +414,32 @@ pub(crate) fn default_approval_level(
         .map(|entry| entry.level))
 }
 
-pub(crate) fn allow_cross_stream_and_automation_mcp(
-    conn: &rusqlite::Connection,
-) -> Result<bool, CoreError> {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each MCP capability toggle is an independent user permission"
+)]
+pub(crate) struct McpPermissions {
+    pub(crate) cross_stream_reads: bool,
+    pub(crate) cross_stream_orchestration: bool,
+    pub(crate) workflow_runs: bool,
+    pub(crate) workflow_configuration: bool,
+}
+
+pub(crate) fn mcp_permissions(conn: &rusqlite::Connection) -> Result<McpPermissions, CoreError> {
     Ok(conn.query_row(
-        "SELECT allow_cross_stream_and_automation_mcp FROM settings WHERE id = 1",
+        "SELECT allow_cross_stream_reads_mcp, allow_cross_stream_orchestration_mcp,
+                allow_workflow_runs_mcp, allow_workflow_configuration_mcp
+         FROM settings WHERE id = 1",
         [],
-        |row| row.get(0),
+        |row| {
+            Ok(McpPermissions {
+                cross_stream_reads: row.get(0)?,
+                cross_stream_orchestration: row.get(1)?,
+                workflow_runs: row.get(2)?,
+                workflow_configuration: row.get(3)?,
+            })
+        },
     )?)
 }
 

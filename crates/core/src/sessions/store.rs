@@ -124,9 +124,8 @@ pub(crate) fn latest_finished_turn(
     session_id: SessionId,
 ) -> Result<Option<String>, CoreError> {
     Ok(conn
-        .query_row(LATEST_FINISHED_TURN_SQL, params![session_id], |row| {
-            row.get(0)
-        })
+        .prepare_cached(LATEST_FINISHED_TURN_SQL)?
+        .query_row(params![session_id], |row| row.get(0))
         .optional()?)
 }
 
@@ -560,11 +559,11 @@ pub(crate) fn pending_approval_count(
     conn: &Connection,
     session_id: SessionId,
 ) -> Result<u32, CoreError> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM approvals WHERE session_id = ?1 AND status = 'pending'",
-        params![session_id],
-        |row| row.get(0),
-    )?)
+    Ok(conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM approvals WHERE session_id = ?1 AND status = 'pending'",
+        )?
+        .query_row(params![session_id], |row| row.get(0))?)
 }
 
 /// The pending approval for a provider request id on a given connection.
@@ -661,11 +660,11 @@ pub(crate) fn last_message(
     session_id: SessionId,
 ) -> Result<Option<String>, CoreError> {
     let mut statement = conn.prepare_cached(
-        "SELECT item_json FROM session_items WHERE session_id = ?1
+        "SELECT json_extract(item_json, '$.text') FROM session_items WHERE session_id = ?1
          AND json_extract(item_json, '$.type') = 'agent_message' ORDER BY seq DESC",
     )?;
-    for item in statement.query_map(params![session_id], |row| db::json_column(row, 0))? {
-        if let SessionItem::AgentMessage { text, .. } = item?
+    for row in statement.query_map(params![session_id], |row| row.get::<_, Option<String>>(0))? {
+        if let Some(text) = row?
             && !text.trim().is_empty()
         {
             return Ok(Some(text));
@@ -675,46 +674,92 @@ pub(crate) fn last_message(
 }
 
 // Otherwise SQLite favors transcript order and scans command output and reasoning.
-const CHANGED_ITEMS_SQL: &str =
-    "SELECT item_json FROM session_items INDEXED BY session_items_type WHERE session_id = ?1
-     AND json_extract(item_json, '$.type') IN ('file_change', 'turn_diff') ORDER BY seq";
+// Extract only `$.path` so megabytes of unified diff text aren't deserialized into Rust.
+const CHANGED_PATHS_SQL: &str = "SELECT json_extract(c.value, '$.path')
+     FROM session_items i INDEXED BY session_items_type,
+          json_each(i.item_json, '$.changes') c
+     WHERE i.session_id = ?1
+       AND json_extract(i.item_json, '$.type') IN ('file_change', 'turn_diff')
+       AND (json_extract(i.item_json, '$.type') = 'turn_diff'
+            OR json_extract(i.item_json, '$.status') = 'completed')
+     ORDER BY i.seq, c.key";
 
 pub(crate) fn outline(conn: &Connection, session_id: SessionId) -> Result<Outline, CoreError> {
     let last_message = last_message(conn, session_id)?;
-    let commands_run = conn.query_row(
-        "SELECT COUNT(*) FROM session_items WHERE session_id = ?1
-         AND json_extract(item_json, '$.type') = 'command'",
-        params![session_id],
-        |row| row.get(0),
-    )?;
-    let mut statement = conn.prepare_cached(CHANGED_ITEMS_SQL)?;
+    let commands_run = conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM session_items WHERE session_id = ?1
+             AND json_extract(item_json, '$.type') = 'command'",
+        )?
+        .query_row(params![session_id], |row| row.get(0))?;
+    let mut statement = conn.prepare_cached(CHANGED_PATHS_SQL)?;
     let mut changed_files: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for item in statement.query_map(params![session_id], |row| db::json_column(row, 0))? {
-        if let SessionItem::FileChange {
-            changes,
-            status: super::ItemStatus::Completed,
-        }
-        | SessionItem::TurnDiff { changes } = item?
+    for path in statement.query_map(params![session_id], |row| row.get::<_, Option<String>>(0))? {
+        if let Some(path) = path?
+            && seen.insert(path.clone())
         {
-            for change in changes {
-                if seen.insert(change.path.clone()) {
-                    changed_files.push(change.path);
-                }
-            }
+            changed_files.push(path);
         }
     }
-    let turns: u32 = conn.query_row(
-        "SELECT COUNT(*) FROM session_turns WHERE session_id = ?1",
-        params![session_id],
-        |row| row.get(0),
-    )?;
+    let turns: u32 = conn
+        .prepare_cached("SELECT COUNT(*) FROM session_turns WHERE session_id = ?1")?
+        .query_row(params![session_id], |row| row.get(0))?;
     Ok(Outline {
         last_message,
         changed_files,
         commands_run,
         turns,
     })
+}
+
+/// Derives a session outline from items and turns already loaded in memory.
+pub(crate) fn outline_from_loaded(items: &[SessionItemRecord], turns: &[SessionTurn]) -> Outline {
+    let last_message = items.iter().rev().find_map(|record| {
+        if let SessionItem::AgentMessage { text, .. } = &record.item
+            && !text.trim().is_empty()
+        {
+            Some(text.clone())
+        } else {
+            None
+        }
+    });
+    let mut commands_run: u32 = 0;
+    let mut changed_files: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for record in items {
+        match &record.item {
+            SessionItem::Command { .. } => {
+                commands_run = commands_run.saturating_add(1);
+            }
+            SessionItem::FileChange {
+                changes,
+                status: super::ItemStatus::Completed,
+            }
+            | SessionItem::TurnDiff { changes } => {
+                for change in changes {
+                    if seen.insert(change.path.as_str()) {
+                        changed_files.push(change.path.clone());
+                    }
+                }
+            }
+            SessionItem::Warning { .. }
+            | SessionItem::UserMessage { .. }
+            | SessionItem::AgentMessage { .. }
+            | SessionItem::Reasoning { .. }
+            | SessionItem::FileChange { .. }
+            | SessionItem::Plan { .. }
+            | SessionItem::ToolImage { .. }
+            | SessionItem::ToolCall { .. }
+            | SessionItem::WebSearch { .. } => {}
+        }
+    }
+    Outline {
+        last_message,
+        changed_files,
+        commands_run,
+        turns: u32::try_from(turns.len()).unwrap_or(u32::MAX),
+    }
 }
 
 pub(crate) fn enqueue_message(
@@ -867,6 +912,110 @@ mod tests {
         assert_eq!(
             latest_finished_turn(&conn, SessionId::generate()).unwrap(),
             None
+        );
+    }
+
+    fn test_change(path: &str, diff: &str) -> super::super::FileChangeSummary {
+        super::super::FileChangeSummary {
+            path: path.to_owned(),
+            kind: super::super::FileChangeKind::Update,
+            additions: 5,
+            deletions: 1,
+            diff: Some(diff.to_owned()),
+        }
+    }
+
+    #[test]
+    fn outline_extracts_changed_files_in_order_and_skips_unfinished_file_changes() {
+        use super::super::ItemStatus;
+
+        let conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let session = SessionId::generate();
+        let now = Timestamp::from_millis(10);
+        let huge_diff = "x".repeat(20_000);
+        let items = [
+            (
+                "m1",
+                SessionItem::AgentMessage {
+                    text: "Final answer".to_owned(),
+                    final_answer: true,
+                },
+            ),
+            (
+                "m2",
+                SessionItem::AgentMessage {
+                    text: "   \n\t ".to_owned(),
+                    final_answer: false,
+                },
+            ),
+            (
+                "c1",
+                SessionItem::Command {
+                    command: "cargo test".to_owned(),
+                    cwd: "/tmp".to_owned(),
+                    status: ItemStatus::Completed,
+                    exit_code: Some(0),
+                    output: "ok".to_owned(),
+                    output_truncated: false,
+                },
+            ),
+            (
+                "f1",
+                SessionItem::FileChange {
+                    status: ItemStatus::Completed,
+                    changes: vec![
+                        test_change("src/a.rs", &huge_diff),
+                        test_change("src/b.rs", &huge_diff),
+                    ],
+                },
+            ),
+            (
+                "f2",
+                SessionItem::FileChange {
+                    status: ItemStatus::Failed,
+                    changes: vec![test_change("src/failed.rs", &huge_diff)],
+                },
+            ),
+            (
+                "f3",
+                SessionItem::FileChange {
+                    status: ItemStatus::InProgress,
+                    changes: vec![test_change("src/pending.rs", &huge_diff)],
+                },
+            ),
+            (
+                "td1",
+                SessionItem::TurnDiff {
+                    changes: vec![
+                        test_change("src/b.rs", &huge_diff),
+                        test_change("src/c.rs", &huge_diff),
+                    ],
+                },
+            ),
+        ];
+        for (item_id, item) in items {
+            upsert_item(
+                &conn,
+                session,
+                &SessionItemRecord {
+                    item_id: item_id.to_owned(),
+                    turn_id: "turn-1".to_owned(),
+                    item,
+                    completed_at: now,
+                },
+            )
+            .unwrap();
+        }
+        let _started = record_turn_started(&conn, session, "turn-1", now).unwrap();
+
+        let summary = outline(&conn, session).unwrap();
+        assert_eq!(summary.last_message.as_deref(), Some("Final answer"));
+        assert_eq!(summary.commands_run, 1);
+        assert_eq!(summary.turns, 1);
+        assert_eq!(
+            summary.changed_files,
+            vec!["src/a.rs", "src/b.rs", "src/c.rs"]
         );
     }
 }

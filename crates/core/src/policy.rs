@@ -1,18 +1,39 @@
 //! Authorization and dispatch metadata for state-changing actions.
 
-use crate::actions::{Action, Actor, AttentionChange};
+use crate::actions::{Action, Actor};
 use crate::error::CoreError;
-use crate::ids::{ReviewCommentId, SessionId, StreamId};
+use crate::ids::{
+    PullRequestId, ReviewCommentId, SessionId, StreamId, StreamRunId, WorkflowId, WorkflowRunId,
+};
 use crate::service::Core;
-use crate::sessions::store as session_store;
+use crate::sessions::{SessionProvider, store as session_store};
+use crate::workflows::attached::StreamRunChoice;
+use crate::workflows::{WorkflowState, WorkflowTarget};
 
 #[derive(Clone, Copy)]
 enum AgentScope {
     No,
     Config,
+    RunWorkflow(WorkflowId),
+    StartStreamWorkflow {
+        stream_id: StreamId,
+        workflow_id: WorkflowId,
+        provider: Option<SessionProvider>,
+    },
+    RetryWorkflowRun(WorkflowRunId),
+    CancelWorkflowRun(WorkflowRunId),
+    RetryStreamRun(StreamRunId),
+    StopStreamRun(StreamRunId),
     OwnStream(StreamId),
-    CreateChild(Option<StreamId>),
-    StartChild(StreamId),
+    StreamTree(StreamId),
+    CreateStream(Option<StreamId>),
+    StartStreamSession(StreamId),
+    ControlSession(SessionId),
+    Reparent,
+    DiscardStream(StreamId),
+    StartLocalReview(StreamId),
+    ReReviewPullRequest(SessionId),
+    RefreshPullRequest(PullRequestId),
     ReviewStream(StreamId),
     ReviewComment(ReviewCommentId),
     ReviewSession(SessionId),
@@ -68,12 +89,21 @@ impl Action {
                 denial: "Only a person can create a workflow for streams.",
                 ..HUMAN
             },
-            Action::AttachWorkflow { stream_id, .. } => Policy {
+            Action::AttachWorkflow {
+                stream_id,
+                workflow_id,
+            } => Policy {
                 stream_id: Some(*stream_id),
+                agent: AgentScope::StartStreamWorkflow {
+                    stream_id: *stream_id,
+                    workflow_id: *workflow_id,
+                    provider: None,
+                },
                 wakes_runner: true,
                 ..ATTACHED_WORKFLOW_PERSON
             },
-            Action::ContinueStreamRun { .. } => Policy {
+            Action::ContinueStreamRun { run_id, .. } => Policy {
+                agent: AgentScope::RetryStreamRun(*run_id),
                 wakes_runner: true,
                 ..ATTACHED_WORKFLOW_PERSON
             },
@@ -82,10 +112,13 @@ impl Action {
                 automation: true,
                 ..HUMAN
             },
+            Action::StopStreamRun { run_id } => Policy {
+                agent: AgentScope::StopStreamRun(*run_id),
+                ..ATTACHED_WORKFLOW_PERSON
+            },
             Action::CopyWorkflow { .. }
             | Action::ApproveWorkflow { .. }
-            | Action::SetRepositoryWorkflow { .. }
-            | Action::StopStreamRun { .. } => ATTACHED_WORKFLOW_PERSON,
+            | Action::SetRepositoryWorkflow { .. } => ATTACHED_WORKFLOW_PERSON,
             Action::SetSettings { .. }
             | Action::SetAgentPreference { .. }
             | Action::DeleteTaskDefinition { .. }
@@ -98,13 +131,9 @@ impl Action {
             | Action::SetRepositoryCommands { .. }
             | Action::SetRepositoryAgentConfigTrust { .. }
             | Action::SetRepositoryExcludedFiles { .. }
-            | Action::SendFollowUp { .. }
-            | Action::RetrySession { .. }
             | Action::SuggestSessionFollowUp { .. }
             | Action::CancelRefillResume { .. }
             | Action::SteerSession { .. }
-            | Action::QueueSessionMessage { .. }
-            | Action::CancelQueuedMessage { .. }
             | Action::ResolveApproval { .. }
             | Action::AnswerSessionQuestion { .. }
             | Action::RemoveWorktree { .. }
@@ -112,8 +141,18 @@ impl Action {
             | Action::CloseTerminal { .. }
             | Action::CleanUpWorktrees { .. }
             | Action::RetireEnvironment { force: true, .. }
-            | Action::MarkSessionReviewed { .. }
-            | Action::ReReviewPullRequest { .. } => HUMAN,
+            | Action::MarkSessionReviewed { .. } => HUMAN,
+            Action::ReReviewPullRequest { session_id } => Policy {
+                agent: AgentScope::ReReviewPullRequest(*session_id),
+                ..HUMAN
+            },
+            Action::SendFollowUp { session_id, .. }
+            | Action::RetrySession { session_id, .. }
+            | Action::QueueSessionMessage { session_id, .. }
+            | Action::CancelQueuedMessage { session_id, .. } => Policy {
+                agent: AgentScope::ControlSession(*session_id),
+                ..HUMAN
+            },
             Action::CheckForUpdates | Action::UpdateAndRestart { .. } => Policy {
                 denial: "Only a person can update the app.",
                 ..HUMAN
@@ -132,10 +171,6 @@ impl Action {
             | Action::ReopenPullRequest { stream_id, .. }
             | Action::PushPullRequest { stream_id, .. }
             | Action::UpdatePullRequest { stream_id, .. }
-            | Action::MoveStream { stream_id, .. }
-            | Action::SetInvolvement { stream_id, .. }
-            | Action::SetNote { stream_id, .. }
-            | Action::SetWorkType { stream_id, .. }
             | Action::CommitChanges { stream_id, .. }
             | Action::StageFiles { stream_id, .. }
             | Action::UnstageFiles { stream_id, .. }
@@ -145,7 +180,6 @@ impl Action {
             | Action::RestoreContextVersion { stream_id, .. }
             | Action::CheckContextCommentTasks { stream_id, .. }
             | Action::DeleteContextComment { stream_id, .. }
-            | Action::DiscardStream { stream_id, .. }
             | Action::SetCommentState { stream_id, .. }
             | Action::EnsureEnvironment { stream_id, .. }
             | Action::UseLocalCheckout { stream_id, .. }
@@ -163,22 +197,47 @@ impl Action {
             | Action::DismissReviewThreads { stream_id, .. }
             | Action::ResolveReviewThreads { stream_id, .. }
             | Action::AddressPullRequestComments { stream_id, .. }
-            | Action::StartLocalReview { stream_id, .. }
-            | Action::StartPlanning { stream_id, .. }
-            | Action::StartSession { stream_id, .. } => Policy {
+            | Action::StartPlanning { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 ..HUMAN
             },
-            Action::RunWorkflowNow { .. }
-            | Action::RetryWorkflowRun { .. }
-            | Action::CancelWorkflowRun { .. }
-            | Action::InterruptSession { .. }
-            | Action::EndSession { .. } => Policy {
+            Action::StartLocalReview { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::StartLocalReview(*stream_id),
+                ..HUMAN
+            },
+            Action::RunWorkflowNow { workflow_id, .. } => Policy {
+                agent: AgentScope::RunWorkflow(*workflow_id),
                 wakes_runner: true,
                 ..HUMAN
             },
-            Action::StartWorkflowInStream { stream_id, .. } => Policy {
+            Action::RetryWorkflowRun { run_id, .. } => Policy {
+                agent: AgentScope::RetryWorkflowRun(*run_id),
+                wakes_runner: true,
+                ..HUMAN
+            },
+            Action::CancelWorkflowRun { run_id } => Policy {
+                agent: AgentScope::CancelWorkflowRun(*run_id),
+                wakes_runner: true,
+                ..HUMAN
+            },
+            Action::InterruptSession { session_id } | Action::EndSession { session_id } => Policy {
+                agent: AgentScope::ControlSession(*session_id),
+                wakes_runner: true,
+                ..HUMAN
+            },
+            Action::StartWorkflowInStream {
+                stream_id,
+                workflow_id,
+                provider,
+                ..
+            } => Policy {
                 stream_id: Some(*stream_id),
+                agent: AgentScope::StartStreamWorkflow {
+                    stream_id: *stream_id,
+                    workflow_id: *workflow_id,
+                    provider: Some(*provider),
+                },
                 wakes_runner: true,
                 denial: "Only a person can start a stream workflow.",
                 ..HUMAN
@@ -214,22 +273,36 @@ impl Action {
             },
             Action::SetParent { parent_id, .. } => Policy {
                 stream_id: *parent_id,
+                agent: AgentScope::Reparent,
                 sync: true,
                 ..HUMAN
             },
             Action::CreateStream { parent_id, .. } => Policy {
                 stream_id: *parent_id,
-                agent: AgentScope::CreateChild(*parent_id),
+                agent: AgentScope::CreateStream(*parent_id),
+                ..HUMAN
+            },
+            Action::DiscardStream { stream_id } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::DiscardStream(*stream_id),
                 ..HUMAN
             },
             Action::EditStream { stream_id, .. }
-            | Action::AddContextImage { stream_id, .. }
+            | Action::MoveStream { stream_id, .. }
+            | Action::SetInvolvement { stream_id, .. }
+            | Action::SetNote { stream_id, .. }
+            | Action::SetWorkType { stream_id, .. }
+            | Action::LinkSource { stream_id, .. }
+            | Action::UnlinkSource { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::StreamTree(*stream_id),
+                ..HUMAN
+            },
+            Action::AddContextImage { stream_id, .. }
             | Action::AddContextComment { stream_id, .. }
             | Action::EditContextComment { stream_id, .. }
             | Action::ReactToContextComment { stream_id, .. }
-            | Action::ResolveContextThread { stream_id, .. }
-            | Action::LinkSource { stream_id, .. }
-            | Action::UnlinkSource { stream_id, .. } => Policy {
+            | Action::ResolveContextThread { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::OwnStream(*stream_id),
                 ..HUMAN
@@ -247,7 +320,7 @@ impl Action {
             },
             Action::SetAttention { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
-                agent: AgentScope::OwnStream(*stream_id),
+                agent: AgentScope::StreamTree(*stream_id),
                 automation: true,
                 sync: true,
                 ..HUMAN
@@ -290,6 +363,11 @@ impl Action {
                 denial: "Only a person can clear review comments.",
                 ..HUMAN
             },
+            Action::SyncReviewCommentsToGithub { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can sync review comments to GitHub.",
+                ..HUMAN
+            },
             Action::AgentEditContext { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::OwnStream(*stream_id),
@@ -323,17 +401,20 @@ impl Action {
                 denial: "Only a person can set up a coding agent.",
                 ..HUMAN
             },
-            Action::StartStreamWork { stream_id, .. } => Policy {
-                stream_id: Some(*stream_id),
-                agent: AgentScope::StartChild(*stream_id),
-                ..HUMAN
-            },
+            Action::StartSession { stream_id, .. } | Action::StartStreamWork { stream_id, .. } => {
+                Policy {
+                    stream_id: Some(*stream_id),
+                    agent: AgentScope::StartStreamSession(*stream_id),
+                    ..HUMAN
+                }
+            }
             Action::TrackPullRequest { .. } => Policy {
                 sync: true,
                 human: false,
                 ..HUMAN
             },
-            Action::RefreshPullRequest { .. } => Policy {
+            Action::RefreshPullRequest { pull_request_id } => Policy {
+                agent: AgentScope::RefreshPullRequest(*pull_request_id),
                 automation: true,
                 sync: true,
                 ..HUMAN
@@ -450,89 +531,660 @@ impl Core {
         Ok(match scope {
             AgentScope::No => false,
             AgentScope::Config => {
-                if !crate::settings::allow_cross_stream_and_automation_mcp(&*self.lock()?)? {
+                if !crate::settings::mcp_permissions(&*self.lock()?)?.workflow_configuration {
                     return Err(CoreError::invalid(
-                        "Workflow and trigger MCP access is off. Turn it on in Settings → Agents.",
+                        "Workflow and trigger configuration MCP access is off. Turn it on in Settings → Agents.",
                     ));
                 }
                 true
             }
-            AgentScope::OwnStream(stream_id) => {
-                if stream_id != session.stream_id {
-                    false
-                } else if let Action::SetAttention { change, .. } = action {
-                    *change == AttentionChange::Done
-                } else if let Action::EditStream { title, intent, .. } = action {
-                    title.is_some() && intent.is_none()
-                } else {
-                    true
-                }
+            AgentScope::RunWorkflow(workflow_id) => {
+                self.allow_agent_run_workflow(session.stream_id, workflow_id)?
             }
-            AgentScope::CreateChild(parent_id) => {
-                let parent_id = parent_id
-                    .ok_or_else(|| CoreError::invalid("An agent must create a child stream."))?;
-                let _parent = self.control_parent(session.stream_id, parent_id)?;
-                true
+            AgentScope::StartStreamWorkflow {
+                stream_id,
+                workflow_id,
+                provider,
+            } => self.allow_agent_start_stream_workflow(
+                session.stream_id,
+                stream_id,
+                workflow_id,
+                provider,
+            )?,
+            AgentScope::RetryWorkflowRun(run_id) => {
+                self.allow_agent_retry_workflow_run(session.stream_id, run_id)?
             }
-            AgentScope::StartChild(stream_id) => {
-                if stream_id == session.stream_id {
-                    return Err(CoreError::invalid(
-                        "An agent must start work in a child stream.",
-                    ));
-                }
-                let _child = self.control_parent(session.stream_id, stream_id)?;
-                !matches!(
-                    action,
-                    Action::StartStreamWork {
-                        approval_level: Some(level),
-                        ..
-                    } if level.is_full_access()
-                )
+            AgentScope::CancelWorkflowRun(run_id) => {
+                self.allow_agent_cancel_workflow_run(session.stream_id, run_id)?
             }
-            AgentScope::ReviewStream(stream_id) => stream_id == session.stream_id,
+            AgentScope::StopStreamRun(run_id) => {
+                self.allow_agent_stop_stream_run(session.stream_id, run_id)?
+            }
+            AgentScope::RetryStreamRun(run_id) => {
+                self.allow_agent_retry_stream_run(session.stream_id, run_id, action)?
+            }
+            AgentScope::OwnStream(stream_id) | AgentScope::ReviewStream(stream_id) => {
+                stream_id == session.stream_id
+            }
+            AgentScope::StreamTree(stream_id) => {
+                self.allows_agent_stream_tree(session.stream_id, stream_id, action)?
+            }
+            AgentScope::CreateStream(parent_id) => {
+                self.allows_agent_create_stream(session.stream_id, parent_id, action)?
+            }
+            AgentScope::StartStreamSession(stream_id) => {
+                self.allows_agent_start_session(session.stream_id, stream_id, action)?
+            }
+            AgentScope::ControlSession(target_session_id) => self.allows_agent_control_session(
+                session_id,
+                session.stream_id,
+                target_session_id,
+                action,
+            )?,
+            AgentScope::Reparent => self.allows_agent_reparent(session.stream_id, action)?,
+            AgentScope::DiscardStream(stream_id) => {
+                self.allows_agent_discard_stream(session.stream_id, stream_id)?
+            }
+            AgentScope::StartLocalReview(stream_id) => {
+                self.allows_agent_start_local_review(session.stream_id, stream_id, action)?
+            }
+            AgentScope::ReReviewPullRequest(target_session_id) => {
+                self.allows_agent_re_review_pull_request(session.stream_id, target_session_id)?
+            }
+            AgentScope::RefreshPullRequest(pull_request_id) => {
+                self.allows_agent_refresh_pull_request(session.stream_id, pull_request_id)?
+            }
             AgentScope::StartBuilding(stream_id) => {
                 stream_id == session.stream_id && self.may_start_building(stream_id, session_id)?
             }
             AgentScope::ReviewComment(comment_id) => {
-                let conn = self.lock()?;
-                let target = crate::review_comments::comment_stream(&conn, comment_id)?;
-                if target != session.stream_id {
-                    return Ok(false);
-                }
-                if matches!(action, Action::SetReviewCommentStatus { status, .. }
-                    if *status != crate::review_comments::CommentStatus::Open)
-                {
-                    return Err(CoreError::invalid(
-                        "Use update_review_comment with an explanatory reply.",
-                    ));
-                }
-                true
+                self.allow_agent_review_comment(session.stream_id, comment_id, action)?
             }
             AgentScope::ReviewSession(target) | AgentScope::WorkflowMemory(target) => {
                 target == session_id
             }
-            AgentScope::Preview => {
-                if matches!(
-                    action,
-                    Action::StopPreview {
-                        teardown_command: Some(_),
-                        ..
-                    }
-                ) {
-                    return Err(CoreError::invalid(
-                        "Only a person can change a preview's teardown command.",
-                    ));
-                }
-                if let Action::SavePreviewSetup { stream_id, .. } = action {
-                    *stream_id == session.stream_id && self.is_preview_setup(session.id)?
-                } else if let Action::StopPreview { stream_id, .. } = action {
-                    *stream_id == session.stream_id
-                } else {
-                    false
-                }
-            }
+            AgentScope::Preview => self.allows_agent_preview(&session, action)?,
         })
     }
+
+    fn allows_agent_stream_tree(
+        &self,
+        root_stream_id: StreamId,
+        stream_id: StreamId,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if matches!(
+            action,
+            Action::EditStream {
+                intent: Some(_),
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        self.agent_stream_in_scope(root_stream_id, stream_id)?;
+        Ok(true)
+    }
+
+    fn allows_agent_discard_stream(
+        &self,
+        root_stream_id: StreamId,
+        stream_id: StreamId,
+    ) -> Result<bool, CoreError> {
+        if stream_id == root_stream_id {
+            return Err(CoreError::invalid(
+                "A session cannot discard its own stream.",
+            ));
+        }
+        self.agent_stream_in_scope(root_stream_id, stream_id)?;
+        Ok(true)
+    }
+
+    fn allows_agent_start_local_review(
+        &self,
+        root_stream_id: StreamId,
+        stream_id: StreamId,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        self.agent_stream_in_scope(root_stream_id, stream_id)?;
+        Ok(!matches!(
+            action,
+            Action::StartLocalReview {
+                approval_level: Some(level),
+                ..
+            } if level.is_full_access()
+        ))
+    }
+
+    fn allows_agent_re_review_pull_request(
+        &self,
+        root_stream_id: StreamId,
+        target_session_id: SessionId,
+    ) -> Result<bool, CoreError> {
+        let target_stream =
+            session_store::require_session(&*self.lock()?, target_session_id)?.stream_id;
+        self.agent_stream_in_scope(root_stream_id, target_stream)?;
+        Ok(true)
+    }
+
+    fn allows_agent_refresh_pull_request(
+        &self,
+        root_stream_id: StreamId,
+        pull_request_id: PullRequestId,
+    ) -> Result<bool, CoreError> {
+        let (target_stream, cross_stream) = {
+            let conn = self.lock()?;
+            let pull = crate::pulls::store::load(&conn, pull_request_id)?
+                .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
+            let cross_stream = crate::settings::mcp_permissions(&conn)?.cross_stream_reads;
+            (pull.stream_id, cross_stream)
+        };
+        if target_stream != root_stream_id && !cross_stream {
+            let _target = self
+                .control_parent(root_stream_id, target_stream)
+                .map_err(|error| {
+                    if matches!(error, CoreError::Invalid(_)) {
+                        CoreError::invalid(
+                            "This session can only refresh pull requests in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to access other streams.",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+        }
+        Ok(true)
+    }
+
+    fn allow_agent_review_comment(
+        &self,
+        caller_stream_id: StreamId,
+        comment_id: ReviewCommentId,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        let target = crate::review_comments::comment_stream(&conn, comment_id)?;
+        if target != caller_stream_id {
+            return Ok(false);
+        }
+        if matches!(action, Action::SetReviewCommentStatus { status, .. }
+            if *status != crate::review_comments::CommentStatus::Open)
+        {
+            return Err(CoreError::invalid(
+                "Use update_review_comment with an explanatory reply.",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn allows_agent_preview(
+        &self,
+        session: &crate::sessions::Session,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if matches!(
+            action,
+            Action::StopPreview {
+                teardown_command: Some(_),
+                ..
+            }
+        ) {
+            return Err(CoreError::invalid(
+                "Only a person can change a preview's teardown command.",
+            ));
+        }
+        Ok(if let Action::SavePreviewSetup { stream_id, .. } = action {
+            *stream_id == session.stream_id && self.is_preview_setup(session.id)?
+        } else if let Action::StopPreview { stream_id, .. } = action {
+            *stream_id == session.stream_id
+        } else {
+            false
+        })
+    }
+
+    fn agent_stream_in_scope(
+        &self,
+        root_id: StreamId,
+        target_id: StreamId,
+    ) -> Result<(), CoreError> {
+        let cross_stream =
+            crate::settings::mcp_permissions(&*self.lock()?)?.cross_stream_orchestration;
+        if cross_stream {
+            let _stream = crate::db::require_stream(&*self.lock()?, target_id)?;
+            return Ok(());
+        }
+        let _stream = self.control_parent(root_id, target_id).map_err(|error| {
+            if matches!(error, CoreError::Invalid(_)) {
+                CoreError::invalid(
+                    "The target stream must be in this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to act on other streams.",
+                )
+            } else {
+                error
+            }
+        })?;
+        Ok(())
+    }
+
+    fn allows_agent_create_stream(
+        &self,
+        root_id: StreamId,
+        parent_id: Option<StreamId>,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if matches!(
+            action,
+            Action::CreateStream {
+                local_checkout: true,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        let cross_stream =
+            crate::settings::mcp_permissions(&*self.lock()?)?.cross_stream_orchestration;
+        if let Some(parent_id) = parent_id {
+            if cross_stream {
+                let _parent = crate::db::require_stream(&*self.lock()?, parent_id)?;
+            } else {
+                let _parent = self.control_parent(root_id, parent_id)?;
+            }
+        } else if !cross_stream {
+            return Err(CoreError::invalid(
+                "An agent must create a child stream. Turn on cross-stream orchestration MCP access in Settings → Agents to create a top-level stream.",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn allows_agent_start_session(
+        &self,
+        root_id: StreamId,
+        stream_id: StreamId,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if stream_id == root_id {
+            return Err(CoreError::invalid(
+                "An agent must start work in another stream, such as a child stream.",
+            ));
+        }
+        self.agent_stream_in_scope(root_id, stream_id)?;
+        Ok(
+            if let Action::StartSession {
+                execution_policy,
+                approval_level,
+                ..
+            } = action
+            {
+                execution_policy.is_ordinary()
+                    && !approval_level.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+            } else if let Action::StartStreamWork { approval_level, .. } = action {
+                !approval_level.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+            } else {
+                false
+            },
+        )
+    }
+
+    fn allows_agent_control_session(
+        &self,
+        caller_session_id: SessionId,
+        root_id: StreamId,
+        target_session_id: SessionId,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if target_session_id == caller_session_id {
+            return Err(CoreError::invalid("This session cannot target itself."));
+        }
+        let target = session_store::require_session(&*self.lock()?, target_session_id)?;
+        if matches!(
+            target.execution_policy,
+            crate::sessions::ExecutionPolicy::Observation { .. }
+        ) {
+            return Err(CoreError::invalid(
+                "An agent cannot control an observation session.",
+            ));
+        }
+        self.agent_stream_in_scope(root_id, target.stream_id)?;
+        Ok(!matches!(
+            action,
+            Action::SendFollowUp {
+                approval_level: Some(level),
+                ..
+            } | Action::RetrySession {
+                approval_level: Some(level),
+                ..
+            } if level.is_full_access()
+        ))
+    }
+
+    fn allows_agent_reparent(&self, root_id: StreamId, action: &Action) -> Result<bool, CoreError> {
+        let Action::SetParent {
+            stream_ids,
+            parent_id,
+        } = action
+        else {
+            return Ok(false);
+        };
+        let cross_stream =
+            crate::settings::mcp_permissions(&*self.lock()?)?.cross_stream_orchestration;
+        if !cross_stream {
+            let parent_id = parent_id.ok_or_else(|| {
+                CoreError::invalid(
+                    "Promoting a stream to top-level requires cross-stream orchestration MCP access in Settings → Agents.",
+                )
+            })?;
+            self.agent_stream_in_scope(root_id, parent_id)?;
+            for &stream_id in stream_ids {
+                self.agent_stream_in_scope(root_id, stream_id)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn allow_agent_run_workflow(
+        &self,
+        caller_stream_id: StreamId,
+        workflow_id: WorkflowId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        let permissions = require_workflow_runs_mcp(&conn)?;
+        let workflow = crate::workflows::store::require(&conn, workflow_id)?;
+        if workflow.definition.attached.is_some() {
+            return Err(CoreError::invalid(
+                "Use start_stream_workflow for stream workflows.",
+            ));
+        }
+        if workflow.state != WorkflowState::Enabled {
+            return Err(CoreError::invalid(
+                "Only an enabled workflow can be started by an agent.",
+            ));
+        }
+        let default_agent = crate::settings::default_agent(&conn)?;
+        if workflow
+            .definition
+            .uses_full_access_for_provider(&conn, Some(default_agent))?
+        {
+            return Err(CoreError::invalid(
+                "Only a person can run a workflow with Full access.",
+            ));
+        }
+        if let WorkflowTarget::Stream { stream_id } = workflow.definition.target {
+            require_orchestration_stream_tx(
+                &conn,
+                caller_stream_id,
+                stream_id,
+                permissions.cross_stream_orchestration,
+                "This workflow targets a stream outside this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to run it.",
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn allow_agent_start_stream_workflow(
+        &self,
+        caller_stream_id: StreamId,
+        stream_id: StreamId,
+        workflow_id: WorkflowId,
+        provider: Option<SessionProvider>,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        let permissions = require_workflow_runs_mcp(&conn)?;
+        require_orchestration_stream_tx(
+            &conn,
+            caller_stream_id,
+            stream_id,
+            permissions.cross_stream_orchestration,
+            "The target stream must be in this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to orchestrate other streams.",
+        )?;
+        let workflow = crate::workflows::store::require(&conn, workflow_id)?;
+        if workflow.state != WorkflowState::Enabled {
+            return Err(CoreError::invalid(
+                "Only an enabled workflow can be started by an agent.",
+            ));
+        }
+        if workflow.definition.attached.is_some() {
+            let approved = crate::workflows::attached::approved(&conn, workflow_id)?
+                .ok_or_else(|| CoreError::invalid("Turn this workflow on before using it."))?;
+            let default_agent = crate::settings::default_agent(&conn)?;
+            if approved
+                .definition
+                .uses_full_access_for_provider(&conn, Some(default_agent))?
+            {
+                return Err(CoreError::invalid(
+                    "Only a person can run a workflow with Full access.",
+                ));
+            }
+        } else if workflow
+            .definition
+            .uses_full_access_for_provider(&conn, provider)?
+        {
+            return Err(CoreError::invalid(
+                "Only a person can run a workflow with Full access.",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn allow_agent_retry_workflow_run(
+        &self,
+        caller_stream_id: StreamId,
+        run_id: WorkflowRunId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        let permissions = require_workflow_runs_mcp(&conn)?;
+        let original = crate::workflows::runs::load(&conn, run_id)?;
+        let workflow = crate::workflows::store::require(&conn, original.workflow_id)?;
+        if workflow.state != WorkflowState::Enabled {
+            return Err(CoreError::invalid(
+                "Only runs of an enabled workflow can be retried by an agent.",
+            ));
+        }
+        if original.uses_full_access(&conn)? {
+            return Err(CoreError::invalid(
+                "Only a person can retry a workflow with Full access.",
+            ));
+        }
+        require_workflow_run_orchestration_scope(
+            &conn,
+            caller_stream_id,
+            &original,
+            permissions.cross_stream_orchestration,
+        )?;
+        Ok(true)
+    }
+
+    fn allow_agent_cancel_workflow_run(
+        &self,
+        caller_stream_id: StreamId,
+        run_id: WorkflowRunId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        let permissions = require_workflow_runs_mcp(&conn)?;
+        let run = crate::workflows::runs::load(&conn, run_id)?;
+        if run.uses_full_access(&conn)? {
+            return Err(CoreError::invalid(
+                "Only a person can cancel a workflow with Full access.",
+            ));
+        }
+        require_workflow_run_orchestration_scope(
+            &conn,
+            caller_stream_id,
+            &run,
+            permissions.cross_stream_orchestration,
+        )?;
+        Ok(true)
+    }
+
+    fn allow_agent_stop_stream_run(
+        &self,
+        caller_stream_id: StreamId,
+        run_id: StreamRunId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        let permissions = require_workflow_runs_mcp(&conn)?;
+        let run = crate::workflows::attached::load(&conn, run_id)?;
+        if stream_run_uses_full_access(&conn, &run)? {
+            return Err(CoreError::invalid(
+                "Only a person can stop a workflow with Full access.",
+            ));
+        }
+        require_orchestration_stream_tx(
+            &conn,
+            caller_stream_id,
+            run.stream_id,
+            permissions.cross_stream_orchestration,
+            "This run belongs to a stream outside this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to manage it.",
+        )?;
+        Ok(true)
+    }
+
+    fn allow_agent_retry_stream_run(
+        &self,
+        caller_stream_id: StreamId,
+        run_id: StreamRunId,
+        action: &Action,
+    ) -> Result<bool, CoreError> {
+        if !matches!(
+            action,
+            Action::ContinueStreamRun {
+                choice: StreamRunChoice::Start { agent: None },
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        let conn = self.lock()?;
+        let permissions = require_workflow_runs_mcp(&conn)?;
+        let run = crate::workflows::attached::load(&conn, run_id)?;
+        if stream_run_uses_full_access(&conn, &run)? {
+            return Err(CoreError::invalid(
+                "Only a person can retry a workflow with Full access.",
+            ));
+        }
+        require_orchestration_stream_tx(
+            &conn,
+            caller_stream_id,
+            run.stream_id,
+            permissions.cross_stream_orchestration,
+            "This run belongs to a stream outside this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to manage it.",
+        )?;
+        if !run.is_retryable_flow_agent_step() {
+            return Err(CoreError::invalid(
+                "Only a failed, interrupted, or stopped Flow agent step can be retried by an agent.",
+            ));
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) fn stream_run_uses_full_access(
+    conn: &rusqlite::Connection,
+    run: &crate::workflows::attached::StreamRun,
+) -> Result<bool, CoreError> {
+    if let Some(agent) = &run.agent {
+        if agent
+            .approval_level
+            .is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+        {
+            return Ok(true);
+        }
+        if agent.approval_level.is_none() {
+            let default_approval = crate::settings::default_approval_level(conn, agent.provider)?;
+            let allow_automatic_full_access = crate::settings::allow_automatic_full_access(conn)?;
+            if default_approval.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+                || crate::sessions::ApprovalLevel::resolve_for_step(
+                    None,
+                    default_approval,
+                    agent.provider,
+                    &crate::sessions::ExecutionPolicy::WorktreeOnly,
+                    allow_automatic_full_access,
+                )
+                .is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+            {
+                return Ok(true);
+            }
+        }
+        if run
+            .definition
+            .uses_full_access_for_provider(conn, Some(agent.provider))?
+        {
+            return Ok(true);
+        }
+    }
+    let default_agent = crate::settings::default_agent(conn)?;
+    run.definition
+        .uses_full_access_for_provider(conn, Some(default_agent))
+}
+
+fn require_workflow_run_orchestration_scope(
+    conn: &rusqlite::Connection,
+    caller_stream_id: StreamId,
+    run: &crate::workflows::WorkflowRun,
+    allow_cross_stream: bool,
+) -> Result<(), CoreError> {
+    let Some(stream_id) = run.stream_id else {
+        return Ok(());
+    };
+    if allow_cross_stream {
+        return Ok(());
+    }
+    if run.definition.target == WorkflowTarget::NewStream
+        && let Some(origin_stream_id) = run.started_by_stream_id
+        && let Some(origin_stream) = crate::db::load_stream(conn, origin_stream_id)?
+        && stream_in_tree(conn, caller_stream_id, &origin_stream)?
+    {
+        return Ok(());
+    }
+    require_orchestration_stream_tx(
+        conn,
+        caller_stream_id,
+        stream_id,
+        false,
+        "This run belongs to a stream outside this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to manage it.",
+    )
+}
+
+fn require_workflow_runs_mcp(
+    conn: &rusqlite::Connection,
+) -> Result<crate::settings::McpPermissions, CoreError> {
+    let permissions = crate::settings::mcp_permissions(conn)?;
+    if !permissions.workflow_runs {
+        return Err(CoreError::invalid(
+            "Running workflows via MCP is off. Turn it on in Settings → Agents.",
+        ));
+    }
+    Ok(permissions)
+}
+
+fn require_orchestration_stream_tx(
+    conn: &rusqlite::Connection,
+    root_id: StreamId,
+    target_id: StreamId,
+    allow_cross_stream: bool,
+    message: &'static str,
+) -> Result<(), CoreError> {
+    let target = crate::db::require_stream(conn, target_id)?;
+    if allow_cross_stream || stream_in_tree(conn, root_id, &target)? {
+        return Ok(());
+    }
+    Err(CoreError::invalid(message))
+}
+
+pub(crate) fn stream_in_tree(
+    conn: &rusqlite::Connection,
+    root_id: StreamId,
+    target: &crate::domain::Stream,
+) -> Result<bool, CoreError> {
+    let mut cursor = Some(target.clone());
+    while let Some(stream) = cursor {
+        if stream.id == root_id {
+            return Ok(true);
+        }
+        cursor = stream
+            .parent_id
+            .map(|id| crate::db::require_stream(conn, id))
+            .transpose()?;
+    }
+    Ok(false)
 }
 
 impl Core {
@@ -608,7 +1260,7 @@ pub(crate) fn require_workflow_enable_access(
     actor: Actor,
     workflow: &crate::workflows::Workflow,
 ) -> Result<(), CoreError> {
-    if workflow.state == crate::workflows::WorkflowState::Enabled {
+    if workflow.state == WorkflowState::Enabled {
         return Ok(());
     }
     if actor != Actor::Human && workflow.definition.uses_full_access(conn)? {

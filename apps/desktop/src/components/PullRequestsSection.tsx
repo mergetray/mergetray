@@ -49,6 +49,7 @@ interface PullRequestsSectionProps extends WorkflowNavigation {
   detail: StreamDetail;
   demotePrimary?: boolean;
   onCreatePullRequest: () => void;
+  onShowComment?: (id: string) => void;
 }
 
 function WorkflowButtons({
@@ -119,6 +120,7 @@ export function PullRequestsSection({
   detail,
   demotePrimary = false,
   onCreatePullRequest,
+  onShowComment,
   ...navigation
 }: PullRequestsSectionProps) {
   const { card, read } = useVisiblePullRequestUpdates<HTMLDivElement>(detail);
@@ -259,6 +261,7 @@ export function PullRequestsSection({
           detail={detail}
           pr={pr}
           demotePrimary={demotePrimary}
+          {...(onShowComment !== undefined ? { onShowComment } : {})}
           refresh={
             <span className="prp-checked">
               <span title={absoluteDate(pr.fetchedAt)}>Checked {relativeTime(pr.fetchedAt)}</span>
@@ -309,19 +312,30 @@ function PullRequestPageBody({
   detail,
   pr,
   demotePrimary = false,
+  onShowComment,
   refresh,
   ...navigation
 }: {
   detail: StreamDetail;
   pr: PullRequest;
   demotePrimary?: boolean;
+  onShowComment?: (id: string) => void;
   refresh: ReactNode;
 } & WorkflowNavigation) {
   const ahead = usePullRequestAhead(detail, pr);
+  const code = useStreamCode(detail.summary.stream.id, { type: "branch" });
   const threads = useThreadChoices(detail, pr);
   const s = pr.snapshot;
-  // Comments fixed here stay open on GitHub until the re-review is posted.
+  // Comments fixed here stay open on GitHub until synced or re-reviewed.
   const fixed = Math.min(detail.fixedReviewThreads, s.unresolvedThreads);
+  const threadComments = new Map(
+    [
+      ...(code.data?.files.flatMap((file) => file.comments) ?? []),
+      ...(code.data?.unlistedComments ?? []),
+    ].flatMap((comment) =>
+      comment.github === null ? [] : [[comment.github.threadId, comment] as const],
+    ),
+  );
   return (
     <ThreadChoicesProvider choices={threads}>
       <div className="prp" id={`pr-${String(s.number)}`}>
@@ -345,7 +359,11 @@ function PullRequestPageBody({
             </>
           }
         >
-          <PullRequestTimeline pr={pr} />
+          <PullRequestTimeline
+            pr={pr}
+            localComments={threadComments}
+            {...(onShowComment !== undefined ? { onShowComment } : {})}
+          />
         </PullRequestDocument>
         <DeploymentsBox pr={pr} />
         <MergeBox pr={pr} ahead={ahead} fixed={fixed}>

@@ -228,7 +228,7 @@ fn prompt_commands_without_a_folder_use_private_tempdir_not_shared_tmp() {
         &fake_claude,
         format!(
             r#"#!/bin/sh
-mode=$(stat -f '%Lp' "$PWD" 2>/dev/null || stat -c '%a' "$PWD")
+mode=$(stat -c '%a' "$PWD" 2>/dev/null || stat -f '%Lp' "$PWD")
 printf 'CWD=%s MODE=%s ARGS=%s\n' "$PWD" "$mode" "$*" >> '{}'
 printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"mergetray-completions","response":{{"commands":[]}}}}}}\n'
 "#,
@@ -241,7 +241,7 @@ printf '{{"type":"control_response","response":{{"subtype":"success","request_id
         &fake_pi,
         format!(
             r#"#!/bin/sh
-mode=$(stat -f '%Lp' "$PWD" 2>/dev/null || stat -c '%a' "$PWD")
+mode=$(stat -c '%a' "$PWD" 2>/dev/null || stat -f '%Lp' "$PWD")
 printf 'CWD=%s MODE=%s ARGS=%s\n' "$PWD" "$mode" "$*" >> '{}'
 printf '{{"type":"response","id":"get_commands","success":true,"data":{{"commands":[]}}}}\n'
 "#,

@@ -18,10 +18,19 @@
   },
   {
     "name": "list_review_comments",
-    "description": "Read all local comments on this session's stream, including authors, severity, status and replies. Read before reviewing to avoid duplicate findings.",
+    "description": "Read all local comments on a stream, including authors, severity, status, replies, and resolution history. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents). Read before reviewing to avoid duplicate findings.",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "streamId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream reads MCP access is enabled in Settings → Agents."
+        }
+      },
       "required": [],
       "additionalProperties": false
     },
@@ -29,6 +38,130 @@
       "readOnlyHint": true,
       "destructiveHint": false,
       "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_reviews",
+    "description": "Inspect review rounds on a stream: local code review rounds (with status, pinned Git tree snapshots, head SHAs, previousReviewId chains, reviewed files, finding counts, and verified comments), posted GitHub agent reviews, pull request review sessions, and open/resolved comment counts. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "streamId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream reads MCP access is enabled in Settings → Agents."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "start_local_review",
+    "description": "Start a local code review (or re-review if an earlier non-cleared review exists) on a stream. Pins a Git tree snapshot and preserves earlier findings, pinned snapshots, and resolution history; re-reviews automatically link previousReviewId and ask the reviewer to verify earlier findings. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents). Explicit Full access requests are refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "streamId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "description": "Stream to review; defaults to this session's stream. Scoped to this session's stream tree by default (any stream when cross-stream orchestration MCP access is enabled in Settings → Agents)."
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "codex",
+            "claude_code",
+            "pi",
+            "antigravity",
+            null
+          ],
+          "description": "Harness to run the review; defaults to this session's provider."
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Model id supported by the selected provider. For Pi, use provider/model."
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Reasoning effort supported by the selected provider and model."
+        },
+        "approvalLevel": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "claude_manual",
+            "claude_accept_edits",
+            "claude_auto",
+            "claude_plan",
+            "codex_read_only",
+            "codex_ask",
+            "codex_auto",
+            "codex_full_access",
+            "pi_ask_commands",
+            "pi_ask_outside",
+            "antigravity_default",
+            "antigravity_accept_edits",
+            "antigravity_auto",
+            "antigravity_full_access",
+            "antigravity_plan",
+            null
+          ],
+          "description": "Approval level for the selected provider; explicit Full access is refused."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "re_review_pull_request",
+    "description": "Initiate a pull request re-review on an existing idle pull request review session. Refreshes the pull request from GitHub, pulls the latest branch commits into its worktree, verifies HEAD matches the pull request, and sends a re-review turn preserving earlier findings and conversation history. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The existing pull request review session to re-review (from list_reviews or list_stream_sessions)."
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
     }
   },
   {

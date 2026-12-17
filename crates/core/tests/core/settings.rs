@@ -9,7 +9,10 @@ use mergetray_core::settings::{
 fn agent_mcp_access_and_automatic_full_access_start_on() {
     let h = harness();
     let settings = h.core.settings().unwrap();
-    assert!(settings.allow_cross_stream_and_automation_mcp);
+    assert!(settings.allow_cross_stream_reads_mcp);
+    assert!(settings.allow_cross_stream_orchestration_mcp);
+    assert!(settings.allow_workflow_runs_mcp);
+    assert!(settings.allow_workflow_configuration_mcp);
     assert!(settings.allow_automatic_full_access);
 }
 
@@ -90,7 +93,10 @@ fn settings_survive_reopening_the_database() {
         notification_sound: false,
         notify_when_focused: true,
         automatic_step_limit: 2,
-        allow_cross_stream_and_automation_mcp: true,
+        allow_cross_stream_reads_mcp: true,
+        allow_cross_stream_orchestration_mcp: true,
+        allow_workflow_runs_mcp: false,
+        allow_workflow_configuration_mcp: true,
         allow_automatic_full_access: true,
         activity_snooze_days: 30,
         snooze_morning_hour: 10,

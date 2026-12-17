@@ -539,6 +539,16 @@ test("--lane licenses runs only the license check", async () => {
   });
 });
 
+test("--lane rustfmt runs only rustfmt and works off macOS", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withFakeTools(ctx);
+    const result = await runCheck(ctx, ["--lane", "rustfmt"], { os: "Linux" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(await calls(), ["cargo fmt --all --check"]);
+    assert.match(result.stdout, /All checks passed/);
+  });
+});
+
 test("--lane rust runs the Rust checks and the bindings check on macOS", async () => {
   await withFakeSysctl(8, async (ctx) => {
     const calls = await withFakeTools(ctx);
@@ -553,14 +563,59 @@ test("--lane rust runs the Rust checks and the bindings check on macOS", async (
   });
 });
 
-test("the Rust lane and the full run require macOS; other lanes do not", async () => {
+test("--lane rust-core runs mergetray-core checks and bindings verification on Linux and macOS", async () => {
+  for (const os of ["Linux", "Darwin"]) {
+    await withFakeSysctl(8, async (ctx) => {
+      const calls = await withFakeTools(ctx);
+      const result = await runCheck(ctx, ["--lane", "rust-core"], { os });
+      assert.equal(result.code, 0, `${os}: ${result.stderr}`);
+      const log = await calls();
+      assert.deepEqual(
+        log.map((line) => line.split(" ").slice(0, 2).join(" ")),
+        ["cargo fmt", "cargo clippy", "cargo test", "git diff", "git ls-files"],
+        os,
+      );
+      assert.match(log[1], /-p mergetray-core --all-targets --locked/);
+      assert.match(log[2], /-p mergetray-core --locked --quiet/);
+      assert.match(result.stdout, /bindings are committed and current/);
+    });
+  }
+});
+
+test("--lane rust-desktop runs mergetray-desktop checks without bindings verification on macOS", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withFakeTools(ctx);
+    const result = await runCheck(ctx, ["--lane", "rust-desktop"]);
+    assert.equal(result.code, 0, result.stderr);
+    const log = await calls();
+    assert.deepEqual(
+      log.map((line) => line.split(" ").slice(0, 2).join(" ")),
+      ["cargo fmt", "cargo clippy", "cargo test"],
+    );
+    assert.match(log[1], /-p mergetray-desktop --all-targets --locked/);
+    assert.match(log[2], /-p mergetray-desktop --locked --quiet/);
+    assert.doesNotMatch(result.stdout, /bindings are committed and current/);
+  });
+});
+
+test("desktop Rust lanes and the full run require macOS; rust-core requires macOS or Linux", async () => {
   await withFakeSysctl(8, async (ctx) => {
     await withFakeTools(ctx);
-    for (const args of [[], ["--lane", "rust"], ["--lane", "desktop", "--lane", "rust"]]) {
+    for (const args of [
+      [],
+      ["--lane", "rust"],
+      ["--lane", "rust-desktop"],
+      ["--lane", "desktop", "--lane", "rust-desktop"],
+    ]) {
       const result = await runCheck(ctx, args, { os: "Linux" });
       assert.equal(result.code, 1, args.join(" "));
       assert.match(result.stderr, /macOS only/);
     }
+    const unsupportedCore = await runCheck(ctx, ["--lane", "rust-core"], {
+      os: "FreeBSD",
+    });
+    assert.equal(unsupportedCore.code, 1);
+    assert.match(unsupportedCore.stderr, /macOS and Linux only/);
   });
 });
 

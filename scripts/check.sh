@@ -8,10 +8,13 @@
 # Written for the bash 3.2 that macOS ships.
 #
 # CI runs parts of the gate on their own (see .github/workflows/ci.yml):
-#   --lane rust      rustfmt, clippy, Rust tests, bindings are current (macOS only)
-#   --lane desktop   typecheck, desktop build, eslint, prettier, frontend tests
-#   --lane website   website build, script tests
-#   --lane licenses  third-party licenses are current
+#   --lane rustfmt       rustfmt (runs anywhere)
+#   --lane rust-core     rustfmt, clippy, mergetray-core tests, bindings are current (Linux or macOS)
+#   --lane rust-desktop  rustfmt, clippy, mergetray-desktop tests (macOS only)
+#   --lane rust          rustfmt, clippy, workspace Rust tests, bindings are current (macOS only)
+#   --lane desktop       typecheck, desktop build, eslint, prettier, frontend tests
+#   --lane website       website build, script tests
+#   --lane licenses      third-party licenses are current
 # Repeat --lane to run several, one after another. Without it, everything runs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,13 +22,13 @@ cd "$(dirname "$0")/.."
 TIMEFORMAT='Completed in %3R seconds'
 
 usage() {
-  echo "Usage: ./scripts/check.sh [--print-plan] [--lane rust|desktop|website|licenses]..." >&2
+  echo "Usage: ./scripts/check.sh [--print-plan] [--lane rustfmt|rust|rust-core|rust-desktop|desktop|website|licenses]..." >&2
   exit 2
 }
 
 add_lane() {
   case "$1" in
-    rust|desktop|website|licenses) selected_lanes="$selected_lanes $1" ;;
+    rustfmt|rust|rust-core|rust-desktop|desktop|website|licenses) selected_lanes="$selected_lanes $1" ;;
     *) usage ;;
   esac
 }
@@ -49,16 +52,25 @@ for arg in "$@"; do
 done
 [ "$lane_next" -eq 0 ] || usage
 
-# The Rust crates build only on macOS; the other lanes run anywhere.
+# mergetray-desktop builds only on macOS; mergetray-core builds on macOS and
+# Linux; the other lanes run anywhere.
+host_os=$(uname -s)
 needs_macos=1
+needs_core_os=0
 case " $selected_lanes " in
   "  ") ;;
-  *" rust "*) ;;
+  *" rust "*|*" rust-desktop "*) ;;
+  *" rust-core "*) needs_macos=0; needs_core_os=1 ;;
   *) needs_macos=0 ;;
 esac
-if [ "$needs_macos" -eq 1 ] && [ "$(uname -s)" != "Darwin" ]; then
-  echo "MergeTray currently supports macOS only (detected $(uname -s))." >&2
-  echo "Off macOS, run a lane that doesn't build Rust: --lane desktop, website, or licenses." >&2
+if [ "$needs_macos" -eq 1 ] && [ "$host_os" != "Darwin" ]; then
+  echo "MergeTray desktop builds currently support macOS only (detected $host_os)." >&2
+  echo "On Linux, run --lane rustfmt, rust-core, desktop, website, or licenses." >&2
+  exit 1
+fi
+if [ "$needs_core_os" -eq 1 ] && [ "$host_os" != "Darwin" ] && [ "$host_os" != "Linux" ]; then
+  echo "mergetray-core currently supports macOS and Linux only (detected $host_os)." >&2
+  echo "On other platforms, run --lane rustfmt, desktop, website, or licenses." >&2
   exit 1
 fi
 
@@ -351,8 +363,12 @@ export MERGETRAY_FAKE_STATE_DIR="$work/fake-state"
 # JavaScript lane is reading at the same time; they're copied in afterwards.
 bindings="$work/bindings"
 
+rustfmt_lane() {
+  check "rustfmt" cargo fmt --all --check
+}
+
 rust_lane() {
-  check "rustfmt" cargo fmt --all --check || return
+  rustfmt_lane || return
   check "clippy (warnings are errors)" \
     cargo clippy --workspace --all-targets --locked -- -D warnings || return
   local test_threads="$RUST_TEST_THREADS"
@@ -364,6 +380,34 @@ rust_lane() {
     cargo test --workspace --locked --quiet \
     --config "env.TS_RS_EXPORT_DIR.value=\"$bindings\"" \
     --config 'env.TS_RS_EXPORT_DIR.force=true'
+}
+
+rust_core_lane() {
+  check "rustfmt" cargo fmt --all --check || return
+  check "clippy (mergetray-core, warnings are errors)" \
+    cargo clippy -p mergetray-core --all-targets --locked -- -D warnings || return
+  local test_threads="$RUST_TEST_THREADS"
+  if [ -z "$user_rust_test_threads" ]; then
+    test_threads=$(test_threads_for_active "$(count_active_slots)")
+  fi
+  check "mergetray-core tests (also regenerates TypeScript bindings, $test_threads threads)" \
+    env RUST_TEST_THREADS="$test_threads" \
+    cargo test -p mergetray-core --locked --quiet \
+    --config "env.TS_RS_EXPORT_DIR.value=\"$bindings\"" \
+    --config 'env.TS_RS_EXPORT_DIR.force=true'
+}
+
+rust_desktop_lane() {
+  check "rustfmt" cargo fmt --all --check || return
+  check "clippy (mergetray-desktop, warnings are errors)" \
+    cargo clippy -p mergetray-desktop --all-targets --locked -- -D warnings || return
+  local test_threads="$RUST_TEST_THREADS"
+  if [ -z "$user_rust_test_threads" ]; then
+    test_threads=$(test_threads_for_active "$(count_active_slots)")
+  fi
+  check "mergetray-desktop tests ($test_threads threads)" \
+    env RUST_TEST_THREADS="$test_threads" \
+    cargo test -p mergetray-desktop --locked --quiet
 }
 
 website_lane() {
@@ -421,6 +465,20 @@ bindings_current() {
   fi
 }
 
+run_lane() {
+  case "$1" in
+    rustfmt) rustfmt_lane ;;
+    rust) rust_lane ;;
+    rust-core) rust_core_lane ;;
+    rust-desktop) rust_desktop_lane ;;
+    desktop) desktop_lane ;;
+    website) website_lane ;;
+    licenses) licenses_lane ;;
+    js) js_lane ;;
+    *) return 2 ;;
+  esac
+}
+
 # Each lane runs in its own process group (job control), so stopping the
 # script stops everything a lane started.
 # start_lane LANE [LOG]: runs LANE in the background, with output to LOG, or
@@ -440,9 +498,9 @@ start_lane() {
     esac
     status=0
     if [ -n "$log" ]; then
-      "${lane}_lane" < /dev/null > "$log" 2>&1 || status=$?
+      run_lane "$lane" < /dev/null > "$log" 2>&1 || status=$?
     else
-      "${lane}_lane" < /dev/null || status=$?
+      run_lane "$lane" < /dev/null || status=$?
     fi
     echo "$status" > "$work/$lane.status.tmp"
     mv "$work/$lane.status.tmp" "$work/$lane.status"
@@ -480,7 +538,7 @@ if [ -n "$selected_lanes" ]; then
     wait $lane_pids || true
     lane_pids=""
     status=$(cat "$work/$lane.status")
-    if [ "$status" -eq 0 ] && [ "$lane" = rust ]; then
+    if [ "$status" -eq 0 ] && { [ "$lane" = rust ] || [ "$lane" = rust-core ]; }; then
       copy_bindings
       check "bindings are committed and current" bindings_current || status=$?
     fi

@@ -5,6 +5,7 @@ import type { CommentAuthor } from "./CommentAuthor";
 import type { CommentSeverity } from "./CommentSeverity";
 import type { CommentSide } from "./CommentSide";
 import type { CommentStatus } from "./CommentStatus";
+import type { GithubCommentLink } from "./GithubCommentLink";
 import type { ReviewCommentId } from "./ReviewCommentId";
 import type { SessionId } from "./SessionId";
 import type { Timestamp } from "./Timestamp";
@@ -20,4 +21,4 @@ line: number, lineText: string,
 /**
  * Where that line is in the diff shown; `None` when it's gone (outdated).
  */
-anchor: number | null, author: CommentAuthor, severity: CommentSeverity | null, reviewId: CodeReviewId | null, body: string, edited: boolean, status: CommentStatus, resolvedBy: CommentAuthor | null, fixingBy: SessionId | null, createdAt: Timestamp, replies: Array<CodeReply>, };
+anchor: number | null, author: CommentAuthor, severity: CommentSeverity | null, reviewId: CodeReviewId | null, body: string, edited: boolean, status: CommentStatus, resolvedBy: CommentAuthor | null, fixingBy: SessionId | null, createdAt: Timestamp, replies: Array<CodeReply>, github: GithubCommentLink | null, };

@@ -246,11 +246,16 @@ fn login_shell_path_for(shell: &Path, inherited: &str) -> Result<String, ToolErr
         })
 }
 
+#[cfg(target_os = "macos")]
+const DEFAULT_SHELL: &str = "/bin/zsh";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_SHELL: &str = "/bin/sh";
+
 pub(crate) fn user_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "/bin/zsh".to_owned())
+        .unwrap_or_else(|| DEFAULT_SHELL.to_owned())
 }
 
 /// Arguments to ask `shell` to print its exported `PATH` between markers.
@@ -333,6 +338,7 @@ fn past_xcode_stub(git: PathBuf, developer_dir: impl FnOnce() -> Option<PathBuf>
 
 /// The folder `xcode-select` points at (Xcode or the Command Line Tools).
 /// `xcode-select` is not itself a stub, so this never prompts to install them.
+#[cfg(target_os = "macos")]
 fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
     let output = Invocation::new(Path::new("/usr/bin/xcode-select"), path_env)
         .arg("-p")
@@ -342,6 +348,11 @@ fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
         .ok()?;
     let dir = output.stdout.trim();
     (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn xcode_developer_dir(_path_env: &str) -> Option<PathBuf> {
+    None
 }
 
 fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
@@ -516,5 +527,10 @@ PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
             login_shell_path_for(&zsh, "/usr/bin:/bin").unwrap(),
             "/custom/zsh/bin:/usr/bin"
         );
+    }
+
+    #[test]
+    fn default_shell_exists_on_this_platform() {
+        assert!(is_executable(Path::new(DEFAULT_SHELL)), "{DEFAULT_SHELL}");
     }
 }
