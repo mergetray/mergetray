@@ -1628,6 +1628,43 @@ mod tests {
         serde_json::from_str(&json).unwrap()
     }
 
+    /// A foreign-key-free in-memory database migrated to `version`.
+    fn connection_at_version(version: usize) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        for (number, sql) in (1_i64..).zip(MIGRATIONS.iter().take(version)) {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", number).unwrap();
+            tx.commit().unwrap();
+        }
+        conn
+    }
+
+    /// A stream named `id` with one run of `workflow` holding `run`.
+    fn insert_stream_run(
+        conn: &Connection,
+        id: &str,
+        workflow: &str,
+        active: bool,
+        run: &serde_json::Value,
+    ) {
+        let _stream = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                [id],
+            )
+            .unwrap();
+        let _run = conn
+            .execute(
+                "INSERT INTO stream_runs (id, stream_id, workflow_id, active, started_at, run_json)
+                 VALUES (?1, ?1, ?2, ?3, 0, ?4)",
+                params![id, workflow, active, run.to_string()],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn migration_0011_makes_semi_automatic_archive_merged_streams() {
         const MANUAL: &str = "00000000-0000-7002-8000-000000000001";
@@ -1636,14 +1673,7 @@ mod tests {
         const APPROVED: &str =
             "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
         const RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", false).unwrap();
-        for (version, sql) in (1_i64..=10).zip(MIGRATIONS.iter().take(10)) {
-            let tx = conn.transaction().unwrap();
-            tx.execute_batch(sql).unwrap();
-            tx.pragma_update(None, "user_version", version).unwrap();
-            tx.commit().unwrap();
-        }
+        let mut conn = connection_at_version(10);
         let semi = json_row(&conn, SAVED, SEMI);
         let manual = json_row(&conn, SAVED, MANUAL);
         assert_eq!(merged_resolves(&semi), Some(false));
@@ -1662,42 +1692,58 @@ mod tests {
         });
         // (stream, workflow, active, run)
         let runs = [
-            ("active-semi", SEMI, true, serde_json::json!({ "definition": semi })),
-            ("ended-semi", SEMI, false, serde_json::json!({ "definition": semi })),
-            ("manual", MANUAL, true, serde_json::json!({ "definition": manual })),
-            ("renamed", SEMI, true, serde_json::json!({ "definition": renamed })),
+            (
+                "active-semi",
+                SEMI,
+                true,
+                serde_json::json!({ "definition": semi }),
+            ),
+            (
+                "ended-semi",
+                SEMI,
+                false,
+                serde_json::json!({ "definition": semi }),
+            ),
+            (
+                "manual",
+                MANUAL,
+                true,
+                serde_json::json!({ "definition": manual }),
+            ),
+            (
+                "renamed",
+                SEMI,
+                true,
+                serde_json::json!({ "definition": renamed }),
+            ),
             ("switching", MANUAL, true, switching.clone()),
             ("ended-switching", MANUAL, false, switching),
         ];
         for (stream, workflow, active, json) in &runs {
-            let _stream = conn
-                .execute(
-                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
-                     VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
-                    [stream],
-                )
-                .unwrap();
-            let _run = conn
-                .execute(
-                    "INSERT INTO stream_runs (id, stream_id, workflow_id, active, started_at, run_json)
-                     VALUES (?1, ?1, ?2, ?3, 0, ?4)",
-                    params![stream, workflow, active, json.to_string()],
-                )
-                .unwrap();
+            insert_stream_run(&conn, stream, workflow, *active, json);
         }
 
         migrate(&mut conn).unwrap();
 
         assert_eq!(merged_resolves(&json_row(&conn, SAVED, SEMI)), Some(true));
-        assert_eq!(merged_resolves(&json_row(&conn, SAVED, MANUAL)), Some(false));
-        assert_eq!(merged_resolves(&json_row(&conn, APPROVED, SEMI)), Some(true));
+        assert_eq!(
+            merged_resolves(&json_row(&conn, SAVED, MANUAL)),
+            Some(false)
+        );
+        assert_eq!(
+            merged_resolves(&json_row(&conn, APPROVED, SEMI)),
+            Some(true)
+        );
         assert_eq!(
             merged_resolves(&json_row(&conn, APPROVED, MANUAL)),
             Some(false)
         );
         // Ended runs, Manual, and a renamed step are left alone.
         for (stream, _, _, json) in &runs {
-            if matches!(*stream, "ended-semi" | "manual" | "renamed" | "ended-switching") {
+            if matches!(
+                *stream,
+                "ended-semi" | "manual" | "renamed" | "ended-switching"
+            ) {
                 assert_eq!(json_row(&conn, RUN, stream), *json, "{stream}");
             }
         }

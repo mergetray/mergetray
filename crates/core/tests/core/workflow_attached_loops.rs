@@ -1813,9 +1813,8 @@ fn shipped_semi_automatic_archives_the_stream_when_its_pull_request_merges() {
 fn semi_automatic_archives_a_merged_stream_while_its_own_step_is_mid_turn() {
     let h = harness();
     let fixture = h.register_clone("semi-merged-working");
-    let (working, _gate) = gated(&h, "merged-mid-fix.script");
     for (archived, (script, state)) in [
-        (working.as_str(), SessionState::Working),
+        ("hang", SessionState::Working),
         ("run true", SessionState::WaitingForApproval),
     ]
     .into_iter()
