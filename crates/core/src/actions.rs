@@ -744,6 +744,11 @@ pub enum Action {
         model: Option<String>,
         effort: Option<String>,
     },
+    /// An agent in the stream says it's about to change code: ends Planning
+    /// and moves an attached workflow from Planning to Build. Agents only.
+    StartBuilding {
+        stream_id: StreamId,
+    },
     /// Build from the stream's intent, leaving the changes for review. Ends
     /// Planning once the agent starts.
     StartStreamWork {
@@ -1263,6 +1268,7 @@ impl Action {
             | Self::StartAgentTask { .. }
             | Self::StartLocalReview { .. }
             | Self::StartPlanning { .. }
+            | Self::StartBuilding { .. }
             | Self::StartStreamWork { .. }
             | Self::StartIssueWork { .. }
             | Self::RespondToIssueComment { .. }
@@ -1403,6 +1409,11 @@ pub enum ActionOutcome {
     },
     StreamWorkflowSet {
         stream: Stream,
+    },
+    /// `started` is false when the stream had already left Planning.
+    BuildingStarted {
+        stream: Stream,
+        started: bool,
     },
     InvolvementSet {
         stream: Stream,
@@ -1584,6 +1595,7 @@ impl ActionOutcome {
             | Self::ContextImageAdded { stream, .. }
             | Self::StreamMoved { stream }
             | Self::StreamWorkflowSet { stream }
+            | Self::BuildingStarted { stream, .. }
             | Self::InvolvementSet { stream, .. }
             | Self::AttentionSet { stream }
             | Self::ChangesCommitted { stream, .. }

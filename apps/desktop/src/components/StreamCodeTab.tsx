@@ -29,9 +29,11 @@ import type { StreamCode } from "../bindings/StreamCode";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { SessionId } from "../bindings/SessionId";
 import { diffChunks, fileContents, foldedRows, hasContents, type DiffItem } from "../lib/diffRows";
+import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import { liveFiles, phaseOf, typedLines, type LiveEdit } from "../lib/liveEdits";
 import { highlightCode } from "../lib/codeHighlight";
 import { absoluteDate, relativeTime } from "../lib/format";
+import { commentChipLabel } from "../lib/commentChip";
 import { plainText } from "../lib/markdown";
 import { readStored, writeStored } from "../lib/storage";
 import { Button } from "./Button";
@@ -628,10 +630,15 @@ function BranchLine({ detail, data }: { detail: StreamDetail; data: StreamCode }
           <span className="code-unpushed">{unpushed} not pushed</span>
         </>
       )}
-      {" · "}
-      {pullRequest === undefined
-        ? "no pull request yet"
-        : `pull request #${String(pullRequest.number)} ${pullRequest.state.toLowerCase()}`}
+      {/* The website's demo doesn't mention a pull request it hasn't got. */}
+      {!(WEBSITE_DEMO && pullRequest === undefined) && (
+        <>
+          {" · "}
+          {pullRequest === undefined
+            ? "no pull request yet"
+            : `pull request #${String(pullRequest.number)} ${pullRequest.state.toLowerCase()}`}
+        </>
+      )}
     </>
   );
 }
@@ -1379,9 +1386,7 @@ function FileDiffCard({
         </span>
         <span className="dfile-meta">
           {file.comments.length > 0 && (
-            <span className="comment-chip">
-              {plural(file.comments.filter((c) => c.status === "open").length, "open comment")}
-            </span>
+            <span className="comment-chip">{commentChipLabel(file.comments)}</span>
           )}
           {(phase === "writing" || typing) && (
             <span className="dfile-writing">

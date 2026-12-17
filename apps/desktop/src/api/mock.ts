@@ -1,4 +1,5 @@
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
+import type { AttachedWorkflowView } from "../bindings/AttachedWorkflowView";
 import type { ApprovalLevel } from "../bindings/ApprovalLevel";
 import type { StreamWorkflowInstance } from "../bindings/StreamWorkflowInstance";
 import type { StreamWorkflowView } from "../bindings/StreamWorkflowView";
@@ -15,6 +16,8 @@ import {
   seedMockReview,
   findMockComment,
   addMockReview,
+  parseUnifiedDiff,
+  setMockCodeChanges,
 } from "./mockCode";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import { repositoryLabel, repositoryName } from "../lib/repository";
@@ -81,6 +84,10 @@ import type { Settings } from "../bindings/Settings";
 import type { SessionSummary } from "../bindings/SessionSummary";
 import type { SessionTurn } from "../bindings/SessionTurn";
 import { DAY, HOUR } from "../lib/format";
+import { writeStored } from "../lib/storage";
+import { rememberTab } from "../lib/streamTabs";
+import { writeDockCollapsed } from "../lib/workflow/dock";
+import { DEMO_SCENE, WEBSITE_DEMO } from "../lib/websiteDemo";
 import { sourceFacts } from "../lib/sources";
 import { BackendError, type Backend, type FailWith, type ToolMenuEntry } from "./backend";
 import { applyCommentChange, newCommentState, previewInInbox } from "./optimistic";
@@ -91,7 +98,13 @@ import {
   mergeBlocker,
   needsReviewRequest,
 } from "./mockPulls";
-import { createAttachedWorkflowsMock } from "./mockAttachedWorkflows";
+import {
+  createAttachedWorkflowsMock,
+  SEMI_AUTOMATIC_WORKFLOW,
+  setMockStepMillis,
+  setMockSwitchAtOnce,
+} from "./mockAttachedWorkflows";
+import homepageDiff from "./fixtures/homepage.diff?raw";
 import { mockContext } from "./mockContext";
 import { mockContextComments } from "./mockContextComments";
 import { applyAgentPreference, withAgentPreferences } from "../lib/agentPreference";
@@ -113,6 +126,19 @@ const MOCK_AVATARS = Object.fromEntries(
 const repositories: RepositoryView[] = [];
 const streams: Stream[] = [];
 const links: StreamLink[] = [];
+
+/** The website's picture leaves the workflow's buttons out of the stream header. */
+function demoView(view: AttachedWorkflowView): AttachedWorkflowView {
+  if (!WEBSITE_DEMO) return view;
+  // The review scene ends on the workflow's next step (Create PR), shown once
+  // the run gets there; it never shows Stop or Take over.
+  if (DEMO_SCENE === "review" && view.now === "Open the pull request")
+    return {
+      ...view,
+      actions: view.actions.filter((action) => action.source.kind !== "interrupt"),
+    };
+  return { ...view, actions: [] };
+}
 const commentStates: CommentState[] = [];
 const actions: ActionRecord[] = [];
 const events: Event[] = [];
@@ -339,6 +365,35 @@ function terminalOutput(terminal: MockTerminal, text: string) {
   terminal.viewer?.({ type: "output", data: encode(text) });
 }
 
+/** The website demo's terminal: a message, typed out a key at a time, then the prompt. */
+function wakeUpNeo(terminal: MockTerminal, prompt: string) {
+  const lines = ["Wake up, Neo...", "The Matrix has you...", "Follow the white rabbit."];
+  let at = 600;
+  const type = (text: string, pause: number) => {
+    for (const char of text) {
+      at += 70 + Math.random() * 90;
+      const when = at;
+      setTimeout(() => {
+        terminalOutput(terminal, char);
+      }, when);
+    }
+    at += pause;
+  };
+  for (const line of lines) {
+    // Each line takes the screen to itself, as it does in the film.
+    setTimeout(() => {
+      terminalOutput(terminal, "\u001b[2J\u001b[H\u001b[32m");
+    }, at);
+    type(line, 2200);
+  }
+  setTimeout(() => {
+    terminalOutput(terminal, "\u001b[2J\u001b[H\u001b[32mKnock, knock, Neo.\u001b[0m\r\n\r\n");
+  }, at);
+  setTimeout(() => {
+    terminalOutput(terminal, prompt);
+  }, at + 1600);
+}
+
 const mockRuns = (state: "passing" | "pending") =>
   ["Lint and types", "Unit tests", "Playwright", "Preview deploy"].map((name, index) => ({
     name,
@@ -423,7 +478,7 @@ function ensureMockEnvironment(stream: Stream, now: number): [Environment, boole
     repositoryId: repository?.repository.id ?? null,
     kind: repository ? "worktree" : "standalone",
     path: repository
-      ? `/Users/demo/.mergetray/worktrees/acme-${repositoryName(repository.repository)}/${slug}`
+      ? `/Users/demo/.mergetray/worktrees/${repository.repository.repo?.owner ?? "acme"}-${repositoryName(repository.repository)}/${slug}`
       : `/Users/demo/.mergetray/chats/${stream.id}`,
     // A pull request's stream checks out the pull request's branch.
     branch: repository ? (pullOf(stream)?.headBranch ?? `mergetray/${slug}`) : "",
@@ -701,6 +756,8 @@ const attachedMock = createAttachedWorkflowsMock(
     streamWorkflows.get(streamId)?.stage === "revise" ||
     unpublishedHeads.has(streamId) ||
     hasUncommittedChanges(streamId),
+  (streamId) =>
+    mockSessions.some((m) => m.session.streamId === streamId && m.session.state === "working"),
 );
 const workflowsMock = mockWorkflows({
   fail,
@@ -845,6 +902,29 @@ function addItem(m: MockSession, turnId: string, item: SessionItem) {
 
 function finishTurn(m: MockSession, turnId: string, reply: string) {
   const itemId = crypto.randomUUID();
+  // The website's demo hands over the reply whole: a streamed reply shows
+  // inside the turn's steps, then moves below them when the turn ends.
+  if (WEBSITE_DEMO) {
+    m.items.push({
+      itemId,
+      turnId,
+      item: { type: "agent_message", text: reply, finalAnswer: true },
+      completedAt: Date.now(),
+    });
+    notify(m, {
+      type: "item_completed",
+      record: m.items[m.items.length - 1] ?? fail({ kind: "internal", message: "no item" }),
+    });
+    const turn = m.turns.find((t) => t.turnId === turnId);
+    if (turn) {
+      turn.status = "completed";
+      turn.completedAt = Date.now();
+    }
+    m.session.state = "idle";
+    m.session.currentTurnId = null;
+    changed(m);
+    return;
+  }
   const words = reply.split(" ");
   words.forEach((word, index) => {
     setTimeout(
@@ -898,6 +978,39 @@ function scriptPreviewTurn(outcome: ActionOutcome, play: (m: MockSession, turnId
   }
   return outcome;
 }
+
+/** What the website demo's agent says to anything a visitor sends: go get the app. */
+const DOWNLOAD = "https://mergetray.com/updates/";
+const DEMO_REPLIES = [
+  `[Download the app](${DOWNLOAD}) and give the real thing a try, why don't cha?`,
+  `I'm just a demo. The real me lives in the app. [Download it](${DOWNLOAD}) and say hi.`,
+  `Nice prompt. It deserves a real agent. [Download MergeTray](${DOWNLOAD}) and try it there.`,
+  `I'd love to, but I'm made of sample data. [Download the app](${DOWNLOAD}) for the real thing.`,
+  `This is the trailer. [Download the app](${DOWNLOAD}) for the movie.`,
+  `Bold of you to ask a demo. [Download MergeTray](${DOWNLOAD}) and ask a real agent.`,
+  `Plot twist: nothing here is saved. [Download the app](${DOWNLOAD}) and make it count.`,
+  `You type like someone who should [download MergeTray](${DOWNLOAD}).`,
+  `I can't do that, Dave. But the app can. [Download it](${DOWNLOAD}).`,
+  `Look at you, typing into a homepage. [Download the app](${DOWNLOAD}) and do it for real.`,
+  `This one's on the house, and it's fake. [Download the app](${DOWNLOAD}) for the real thing.`,
+  `My hands are tied. They're mock hands. [Download MergeTray](${DOWNLOAD}).`,
+  `Good idea. Even better idea: [download the app](${DOWNLOAD}) and run it there.`,
+  `I'd get right on that, but I'm decorative. [Download the app](${DOWNLOAD}).`,
+  `Same agents, real code, no pretend. [Download MergeTray](${DOWNLOAD}).`,
+  `You've got taste. [Download the app](${DOWNLOAD}) and put it to work.`,
+  `Free tip: the app answers back for real. [Download it](${DOWNLOAD}).`,
+  `Demo me says hi. Real me is [one download away](${DOWNLOAD}).`,
+  `Psst. This is a picture of an app. [Download the actual app](${DOWNLOAD}).`,
+  `Love the enthusiasm. Point it at your own repo: [download MergeTray](${DOWNLOAD}).`,
+  `That's just, like, your opinion, man. [Download the app](${DOWNLOAD}) and find out for real.`,
+];
+
+function demoReply(): string {
+  return DEMO_REPLIES[Math.floor(Math.random() * DEMO_REPLIES.length)] ?? DEMO_REPLIES[0] ?? "";
+}
+
+/** A message's scripted reply, played when a person sends exactly that text. */
+const scriptedReplies = new Map<string, (m: MockSession, turnId: string) => void>();
 
 /** Runs steps in order while the turn is still current, a beat apart. */
 function playTurn(m: MockSession, turnId: string, steps: (() => void)[], gap = 700) {
@@ -1215,6 +1328,17 @@ function runTurn(m: MockSession, text: string) {
         return;
       }
     }
+    const reply = scriptedReplies.get(text);
+    if (reply) {
+      scriptedReplies.delete(text);
+      reply(m, turnId);
+      return;
+    }
+    // A visitor typing into the website's demo gets pointed at the real thing.
+    if (WEBSITE_DEMO) {
+      finishTurn(m, turnId, demoReply());
+      return;
+    }
     if (text.startsWith("hang")) return; // Works until interrupted, like the fake App Server.
     if (text === "ask") {
       m.approvals.push({
@@ -1291,6 +1415,22 @@ function runTurn(m: MockSession, text: string) {
       });
       m.session.state = "waiting_for_approval";
       changed(m);
+      return;
+    }
+    if (text.startsWith("image")) {
+      // Reads an image mid-turn, then keeps working so the image stays above live activity.
+      addItem(m, turnId, { type: "reasoning", summary: "Opening the screenshot." });
+      addItem(m, turnId, { type: "tool_image", source: "/tmp/mergetray-preview.png" });
+      changed(m);
+      setTimeout(() => {
+        if (m.session.currentTurnId !== turnId) return;
+        addItem(m, turnId, { type: "reasoning", summary: "Comparing it with the layout." });
+        changed(m);
+        setTimeout(() => {
+          if (m.session.currentTurnId !== turnId) return;
+          finishTurn(m, turnId, "The image sits above the work.");
+        }, 1500);
+      }, 1500);
       return;
     }
     if (streamWorkflows.get(m.session.streamId)?.stage === "planning") {
@@ -1763,10 +1903,19 @@ function mockReadiness(stream: Stream): Readiness {
     actions: mockSteps(stream, rule, category, target),
   });
   const attached = attachedMock.activity(stream.id);
+  // As in the core, a running step says which agent is doing its work.
+  const workingAgent = mockSessions.find(
+    (m) =>
+      m.session.streamId === stream.id &&
+      m.session.endedAt === null &&
+      m.session.state === "working",
+  );
   if (attached !== null)
     return make(
       attached.busy ? "working" : "needs_you",
-      attached.text,
+      attached.busy && workingAgent !== undefined
+        ? `${agentName(workingAgent.session)} is working`
+        : attached.text,
       { kind: "nothing" },
       attached.busy ? "workflow_working" : "workflow_stopped",
     );
@@ -4200,6 +4349,8 @@ function execute(action: Action, notify = true): ActionOutcome {
             terminal,
             `Browser preview: a fake dev server.\r\n  Local:   ${MOCK_PREVIEW_URL}\r\n`,
           );
+        } else if (WEBSITE_DEMO) {
+          wakeUpNeo(terminal, `${environment.path} $ `);
         } else {
           terminalOutput(
             terminal,
@@ -4653,7 +4804,12 @@ function execute(action: Action, notify = true): ActionOutcome {
           type: "session_suggestion",
           sessionId: action.sessionId,
           turnId: action.turnId,
-          text: m.session.state === "idle" ? "Compare the approaches before implementing." : null,
+          // The website's demo suggests nothing: the hint would change the
+          // composer's height as the session goes idle and busy.
+          text:
+            m.session.state === "idle" && !WEBSITE_DEMO
+              ? "Compare the approaches before implementing."
+              : null,
         };
       }
       case "retry_session":
@@ -4725,6 +4881,15 @@ function execute(action: Action, notify = true): ActionOutcome {
             message:
               "Antigravity doesn't support steering mid-turn. Queue the message for the next turn instead.",
           });
+        // In the website's demo, a visitor steering the agent hears back from it.
+        const turnId = m.session.currentTurnId;
+        if (WEBSITE_DEMO && turnId !== null) {
+          addItem(m, turnId, { type: "user_message", text: action.text });
+          setTimeout(() => {
+            addItem(m, turnId, { type: "agent_message", text: demoReply(), finalAnswer: false });
+            changed(m);
+          }, 900);
+        }
         return {
           type: "session_updated",
           stream: { ...findStream(m.session.streamId) },
@@ -5196,6 +5361,11 @@ function execute(action: Action, notify = true): ActionOutcome {
         });
       case "save_workflow_memory":
         return fail({ kind: "invalid", message: "Only a workflow session can save memory." });
+      case "start_building":
+        return fail({
+          kind: "invalid",
+          message: "Only an agent working in this stream can start building it.",
+        });
       case "set_attention": {
         const stream = findStream(action.streamId);
         const from = stream.attention;
@@ -5272,9 +5442,15 @@ function execute(action: Action, notify = true): ActionOutcome {
 
 function seed() {
   if (new URLSearchParams(window.location.search).has("empty")) return;
-  const repository = execute({ type: "register_repository", path: "/Users/demo/code/widgets" });
+  // The website's demo is MergeTray working on its own website.
+  const repository = execute({
+    type: "register_repository",
+    path: WEBSITE_DEMO ? "/Users/demo/code/mergetray" : "/Users/demo/code/widgets",
+  });
   if (repository.type !== "repository_registered") return;
-  repository.repository.repo = { owner: "acme", name: "widgets" };
+  repository.repository.repo = WEBSITE_DEMO
+    ? { owner: "mergetray", name: "mergetray" }
+    : { owner: "acme", name: "widgets" };
   const repositoryId = repository.repository.id;
   const create = (
     title: string,
@@ -5293,6 +5469,40 @@ function seed() {
     });
     return outcome.type === "stream_created" ? outcome.stream.id : "";
   };
+  if (WEBSITE_DEMO) {
+    // Nothing stands between a visitor and a reply: the repository's agent
+    // config is trusted, and every agent is installed.
+    execute({ type: "set_repository_agent_config_trust", repositoryId, trusted: true });
+    mockAgents.codex = "/Users/demo/.local/bin/codex";
+    mockAgents.pi = "/Users/demo/.local/bin/pi";
+    // A small, calm world: this stream, and three that need you.
+    seedTheirPullRequest(repositoryId, 36, "Faster session restore", "ana", true);
+    create("Docs search", "Search across every guide in the docs.", null);
+    create("Updates feed", "Publish release notes as an RSS feed.", null);
+    workflowsMock.seed(repositoryId, Date.now());
+    if (DEMO_SCENE === "plan") seedHomepagePlan(create);
+    else if (DEMO_SCENE === "workflow") seedHomepageWorkflow(create);
+    else if (DEMO_SCENE === "review") seedHomepageReview(create);
+    else if (DEMO_SCENE === "build") seedHomepageBuild(create);
+    else if (DEMO_SCENE === "pr") seedHomepagePullRequest(create);
+    else seedHomepage(create);
+    // Every scene's stream is on Semi-automatic (Streams and Workflows attach
+    // it themselves, with their own run).
+    if (
+      DEMO_SCENE === "plan" ||
+      DEMO_SCENE === "build" ||
+      DEMO_SCENE === "review" ||
+      DEMO_SCENE === "pr"
+    ) {
+      for (const stream of streams.filter((s) => s.title === "Homepage updates"))
+        execute({
+          type: "attach_workflow",
+          streamId: stream.id,
+          workflowId: SEMI_AUTOMATIC_WORKFLOW,
+        });
+    }
+    return;
+  }
   const checkout = create(
     "A smoother checkout",
     "Make it easier for new students to choose a package and finish booking.",
@@ -5377,6 +5587,992 @@ function seed() {
     type: "set_note",
     streamId: later,
     text: "Snoozed until the trail maps are licensed. Ask Dana on Monday.",
+  });
+}
+
+/** A version of the Homepage stream's own context doc. */
+const HOMEPAGE_CONTEXT = [
+  "## Early guidance",
+  "",
+  "Replace the content in **How it works** on the home page, with a section for each of these:",
+  "",
+  "- **Streams:** everything in one place. Customizable, multi-screen layouts.",
+  "- **The planning loop:** rich Markdown that people and agents both edit, threaded comments, and context from GitHub or Linear.",
+  "- **Build:** an agent builds from the plan, or writes it as it goes, and leaves notes and checklists.",
+  "- **The review loop:** another agent reviews the work before it's a pull request, a third addresses the findings, and it repeats until it's clean.",
+  "- **The PR loop:** a generated description, a draft or ready pull request, and checks and comments synced back as threads.",
+  "- **Workflows:** observe and control every step, or automate everything. Routines start streams from triggers.",
+  "- **Bring your own harness:** you already pay for it.",
+  "",
+  "## Plan",
+  "",
+  "Keep the scroll spine. Seven beats, each with an eyebrow, a heading, a sentence or two, and a figure. Figures use the app's own labels and icons: **Needs you**, **Agent review**, **Blocking / Nit**, **Create draft PR**, **Manual / Semi-automatic / Teammate PR**.",
+  "",
+  "Streams shows the app itself: the browser mock, built into `/demo/` and embedded on the page.",
+  "",
+  "## Verification",
+  "",
+  "- [x] Walk every beat in dark and light",
+  "- [x] Reduced motion shows each figure finished",
+  "- [x] `./scripts/check.sh --lane website`",
+  "- [ ] Full `./scripts/check.sh` before committing",
+  "- [ ] Mobile layout",
+].join("\n");
+
+/** Moves a stream's workflow run to Open the pull request, as a person would on the graph. */
+function moveRunToPullRequest(streamId: StreamId) {
+  const run = attachedMock.view(streamId, repositoryOf(streamId)?.id ?? null).run;
+  // The step that waits for you to open the pull request (Create PR).
+  const node = run?.definition.nodes.find(
+    (candidate) =>
+      candidate.body.kind === "your_turn" && candidate.body.task === "open_pull_request",
+  )?.id;
+  if (run === null || node === undefined) return;
+  execute({
+    type: "continue_stream_run",
+    runId: run.id,
+    visit: run.visit,
+    choice: { kind: "move", nodeId: node, agent: null, start: false },
+  });
+}
+
+/**
+ * The website's review scene (`?demo=review`): the Homepage stream's Sessions
+ * and Code, on the real homepage.js diff. In view, the page posts
+ * "mergetray-demo:play": an Agent review session leaves a Blocking and a Nit
+ * comment on real lines, one at a time, then an Address comments session
+ * fixes the first and answers the second.
+ */
+function seedHomepageReview(
+  create: (title: string, intent: string, parentId: string | null) => string,
+) {
+  const id = create("Homepage updates", "Rewrite the home page's How it works.", null);
+  writeStored("mergetray.view", `stream:${id}`);
+  writeStored("mergetray.sidebar", "hidden");
+  rememberTab(id, "code");
+  const path = "apps/website/homepage.js";
+  const files = parseUnifiedDiff(homepageDiff).filter((file) => file.path === path);
+  setMockCodeChanges(id, files);
+  const lineOf = (text: string) =>
+    files
+      .flatMap((file) => file.hunks.flatMap((hunk) => hunk.lines))
+      .find((line) => line.text === text && line.newLine !== null)?.newLine ?? 1;
+  const comments = mockComments(id);
+  const start = (prompt: string) =>
+    execute({
+      type: "start_session",
+      executionPolicy: { kind: "ordinary" },
+      provider: "claude_code",
+      streamId: id,
+      prompt,
+      files: [],
+      model: null,
+      effort: null,
+    });
+  // The build is done when the beat loads: one session, with its edit.
+  const built = start("Build it from the plan.");
+  scriptPreviewTurn(built, (m, turnId) => {
+    addItem(m, turnId, {
+      type: "file_change",
+      status: "completed",
+      changes: files.map((file) => ({
+        path: file.path,
+        kind: "update",
+        additions: file.additions,
+        deletions: file.deletions,
+        diff: file.diff,
+      })),
+    });
+    finishTurn(
+      m,
+      turnId,
+      "Built it: the hero module is smaller, and the content below is in view.",
+    );
+  });
+  const round = (
+    kind: "review" | "address",
+    sessionId: SessionId,
+    turnId: string,
+    commentIds: string[],
+    previousReviewId: string | null,
+  ): CodeReview => {
+    const now = Date.now();
+    const record: CodeReview = {
+      id: crypto.randomUUID(),
+      sessionId,
+      turnId,
+      snapshot: "a".repeat(40),
+      head: "a".repeat(40),
+      status: "running",
+      reviewedFiles: [path],
+      kind,
+      commentIds,
+      previousReviewId,
+      verifiedCommentIds: [],
+      findingCount: 0,
+      detail: null,
+      createdAt: now,
+      finishedAt: null,
+      commentsClearedAt: null,
+    };
+    addMockReview(id, record);
+    return record;
+  };
+  const comment = (
+    reviewer: SessionId,
+    reviewId: string,
+    severity: "blocking" | "nit",
+    lineText: string,
+    body: string,
+  ): CodeComment => ({
+    id: crypto.randomUUID(),
+    path,
+    side: "new",
+    line: lineOf(lineText),
+    lineText,
+    anchor: null,
+    author: { type: "agent", sessionId: reviewer },
+    severity,
+    reviewId,
+    body,
+    edited: false,
+    status: "open",
+    resolvedBy: null,
+    fixingBy: null,
+    createdAt: Date.now(),
+    replies: [],
+    github: null,
+  });
+
+  // Then a session addresses them; the panel follows it, as it does any new round.
+  const address = (review: CodeReview, blocking: CodeComment, nit: CodeComment) => {
+    const fixing = start("Address the review comments.");
+    if (fixing.type !== "session_started" || fixing.session.currentTurnId === null) return;
+    const fixer = fixing.session.id;
+    const addressRound = round(
+      "address",
+      fixer,
+      fixing.session.currentTurnId,
+      [blocking.id, nit.id],
+      review.id,
+    );
+    scriptPreviewTurn(fixing, (m, turnId) => {
+      playTurn(
+        m,
+        turnId,
+        [
+          () => {
+            blocking.fixingBy = fixer;
+            addItem(m, turnId, {
+              type: "tool_call",
+              name: "Read",
+              status: "completed",
+              detail: path,
+            });
+          },
+          () => {
+            nit.replies.push({
+              id: crypto.randomUUID(),
+              author: { type: "agent", sessionId: fixer },
+              body: "It scales the room around the module, and the comment above says how. Keeping the name.",
+              edited: false,
+              createdAt: Date.now(),
+              githubCommentId: null,
+              githubUrl: null,
+              pendingSync: false,
+            });
+            nit.status = "wont_fix";
+            nit.resolvedBy = { type: "agent", sessionId: fixer };
+          },
+          () => {
+            addItem(m, turnId, {
+              type: "file_change",
+              status: "completed",
+              changes: [{ path, kind: "update", additions: 2, deletions: 1, diff: null }],
+            });
+            blocking.fixingBy = null;
+            blocking.status = "resolved";
+            blocking.resolvedBy = { type: "agent", sessionId: fixer };
+          },
+          () => {
+            addressRound.status = "completed";
+            addressRound.finishedAt = Date.now();
+            // The review is done: the workflow moves on to the pull request.
+            setTimeout(() => {
+              moveRunToPullRequest(id);
+            }, 400);
+            finishTurn(
+              m,
+              turnId,
+              "Fixed the blocking one: `--closed-scale` is set before the first paint now, so the module no longer jumps. Kept `ROOM_SCALE` and said why in a reply.",
+            );
+          },
+        ],
+        1600,
+      );
+    });
+  };
+
+  // An agent review, in its own session: the panel follows it as it starts.
+  const play = () => {
+    const reviewing = start("Review the changes on this branch.");
+    if (reviewing.type !== "session_started" || reviewing.session.currentTurnId === null) return;
+    const reviewer = reviewing.session.id;
+    const review = round("review", reviewer, reviewing.session.currentTurnId, [], null);
+    const blocking = comment(
+      reviewer,
+      review.id,
+      "blocking",
+      '  host.style.setProperty("--closed-scale", String(MODULE_SCALE / ROOM_SCALE));',
+      "`--closed-scale` is only set in `measure()`, after the first paint, so the module draws at full size for a frame and then jumps. Set it before the first paint.",
+    );
+    const nit = comment(
+      reviewer,
+      review.id,
+      "nit",
+      "const ROOM_SCALE = 0.8;",
+      "This is the share of the canvas the module fills, not a scale. `MODULE_SHARE`?",
+    );
+    scriptPreviewTurn(reviewing, (m, turnId) => {
+      playTurn(
+        m,
+        turnId,
+        [
+          () => {
+            addItem(m, turnId, {
+              type: "tool_call",
+              name: "Read",
+              status: "completed",
+              detail: path,
+            });
+          },
+          () => {
+            blocking.createdAt = Date.now();
+            comments.push(blocking);
+            review.commentIds = [blocking.id];
+            review.findingCount = 1;
+          },
+          () => {
+            nit.createdAt = Date.now();
+            comments.push(nit);
+            review.commentIds = [blocking.id, nit.id];
+            review.findingCount = 2;
+          },
+          () => {
+            review.status = "completed";
+            review.finishedAt = Date.now();
+            finishTurn(m, turnId, "Two findings in homepage.js: one blocking, one nit.");
+            setTimeout(() => {
+              address(review, blocking, nit);
+            }, 1500);
+          },
+        ],
+        1600,
+      );
+    });
+  };
+  let played = false;
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.data !== "mergetray-demo:play" || played) return;
+    played = true;
+    play();
+  });
+}
+
+/** The Verification checklist, ticked off one item at a time by the build scene. */
+const VERIFICATION = [
+  "Hero module drawn smaller, with the content below in view",
+  "Walk every beat in dark and light",
+  "Reduced motion shows each figure finished",
+  "`./scripts/check.sh --lane website`",
+];
+const verification = (done: number) =>
+  VERIFICATION.map((item, i) => `- [${i < done ? "x" : " "}] ${item}`).join("\n");
+
+/**
+ * The website's build scene (`?demo=build`): the Homepage stream's Sessions and
+ * Context. In view, the page posts "mergetray-demo:play": Claude Code builds
+ * from the plan (the real website diff) and ticks off the Verification
+ * checklist in the context doc as it goes. It ends idle, so a visitor can type.
+ */
+function seedHomepageBuild(
+  create: (title: string, intent: string, parentId: string | null) => string,
+) {
+  const id = create("Homepage updates", "Rewrite the home page's How it works.", null);
+  writeStored("mergetray.view", `stream:${id}`);
+  writeStored("mergetray.sidebar", "hidden");
+  rememberTab(id, "code");
+  execute({
+    type: "edit_context",
+    streamId: id,
+    baseRevision: contextMock.state(id).revision,
+    markdown: HOMEPAGE_CONTEXT.replace(
+      /## Verification[\s\S]*$/,
+      `## Verification\n\n${verification(0)}`,
+    ),
+    reason: "",
+  });
+  // Some of the work is done already; the agent writes one small file next.
+  const files = parseUnifiedDiff(homepageDiff);
+  const written = files.filter((file) => /website\/(index\.html|style\.css)$/.test(file.path));
+  const next = files.filter((file) => file.path === "apps/website/homepage.js");
+  setMockCodeChanges(id, written);
+  // Code shows a stream's worktree, so it needs one before the agent starts.
+  execute({ type: "ensure_environment", streamId: id });
+  let played = false;
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.data !== "mergetray-demo:play" || played) return;
+    played = true;
+    const started = execute({
+      type: "start_session",
+      executionPolicy: { kind: "ordinary" },
+      provider: "claude_code",
+      streamId: id,
+      prompt: "Make the hero module smaller, so the content below comes into view.",
+      files: [],
+      model: null,
+      effort: null,
+    });
+    // About ten seconds: the file types out (Code types a changed file in
+    // while an agent works), then a box is checked and a note left.
+    const at = (ms: number, step: (m: MockSession, turnId: string) => void) => {
+      setTimeout(() => {
+        const m = mockSessions.find((candidate) => candidate.session.streamId === id);
+        const turnId = m?.session.currentTurnId;
+        if (m === undefined || turnId == null) return;
+        step(m, turnId);
+        changed(m);
+      }, ms);
+    };
+    if (started.type !== "session_started") return;
+    scriptPreviewTurn(started, () => {
+      // The steps below play on their own clock.
+    });
+    // After Code's first look at the worktree (as the agent starts), so it
+    // counts as new and types in at the next look, about two seconds on.
+    at(2600, (m, turnId) => {
+      setMockCodeChanges(id, [...next, ...written]);
+      addItem(m, turnId, {
+        type: "file_change",
+        status: "completed",
+        changes: next.map((file) => ({
+          path: file.path,
+          kind: "update",
+          additions: file.additions,
+          deletions: file.deletions,
+          diff: file.diff,
+        })),
+      });
+    });
+    at(8600, (m) => {
+      scrollContextTo("Verification");
+      contextMock.agentEdit(
+        findStream(id),
+        m.session.id,
+        "Verification",
+        verification(1),
+        `Checked: ${VERIFICATION[0] ?? ""}`,
+        Date.now(),
+      );
+    });
+    at(9400, (m) => {
+      threadsMock.add(
+        findStream(id),
+        contextMock.state(id).revision,
+        { actor: "agent", sessionId: m.session.id },
+        null,
+        "Verification",
+        null,
+        "`MODULE_SCALE` shrinks the drawing; `ROOM_SCALE` only trims the space around it. The fold math didn't need to change.",
+        Date.now(),
+      );
+    });
+    at(10000, (m, turnId) => {
+      finishTurn(m, turnId, "The hero module is smaller, and the content below is in view.");
+    });
+  });
+}
+
+/** The pull request scene's description, as MergeTray writes it. */
+const HOMEPAGE_PR_BODY = [
+  "## Summary",
+  "",
+  "- Rewrites **How it works** as six beats on the scroll spine: Streams, Planning, Build, Reviews, Pull requests and Workflows.",
+  "- Streams, Planning, Build, Reviews and Workflows embed the real app, on its browser mock, at `/demo/`.",
+  "- Sticky tabs follow the beats, and the exploded module's parts link down to them.",
+  "",
+  "## Testing",
+  "",
+  "- `./scripts/check.sh --lane website`",
+  "- Walked every beat in dark and light, with and without reduced motion.",
+].join("\n");
+
+/** CI's lanes, as the pull request's checks. */
+const checksOf = (states: Record<string, "pending" | "passing" | "failing">) => {
+  const runs = Object.entries(states).map(([name, state]) => ({
+    name,
+    state,
+    url: `https://github.com/mergetray/mergetray/actions/runs/${name}`,
+  }));
+  const count = (state: string) => runs.filter((run) => run.state === state).length;
+  return {
+    state: count("failing") > 0 ? "failing" : count("pending") > 0 ? "pending" : "passing",
+    passed: count("passing"),
+    failed: count("failing"),
+    pending: count("pending"),
+    failing: runs.filter((run) => run.state === "failing").map((run) => run.name),
+    runs,
+  } as const;
+};
+
+/**
+ * The website's pull request scene (`?demo=pr`): the Homepage updates
+ * stream's Sessions and Pull Request, with the draft already open. In view,
+ * the page posts "mergetray-demo:play": a check fails and a teammate's
+ * comment syncs in, the session fixes both, and the pull request ends green,
+ * approved and ready to merge.
+ */
+function seedHomepagePullRequest(
+  create: (title: string, intent: string, parentId: string | null) => string,
+) {
+  const id = create("Homepage updates", "Rewrite the home page's How it works.", null);
+  writeStored("mergetray.view", `stream:${id}`);
+  writeStored("mergetray.sidebar", "hidden");
+  rememberTab(id, "pull-request");
+  const files = parseUnifiedDiff(homepageDiff);
+  setMockCodeChanges(id, files);
+  execute({ type: "ensure_environment", streamId: id });
+  const lanes = ["website", "desktop", "rust", "licenses"] as const;
+  const pull = () => mockPulls.find((candidate) => candidate.streamId === id);
+  const update = (change: (snapshot: PullRequest["snapshot"]) => void) => {
+    const pr = pull();
+    if (!pr) return;
+    change(pr.snapshot);
+    pr.fetchedAt = Date.now();
+    for (const listener of listeners) listener();
+  };
+  // Already open when the beat loads: a draft with its description, and the
+  // session that opened it, so both panels are drawn before it scrolls in.
+  execute({
+    type: "create_pull_request",
+    streamId: id,
+    title: "Rewrite the home page's How it works",
+    body: HOMEPAGE_PR_BODY,
+    draft: true,
+    commitRemaining: true,
+  });
+  update((snapshot) => {
+    snapshot.url = `https://github.com/mergetray/mergetray/pull/${String(snapshot.number)}`;
+    snapshot.additions = files.reduce((sum, file) => sum + file.additions, 0);
+    snapshot.deletions = files.reduce((sum, file) => sum + file.deletions, 0);
+    snapshot.changedFiles = files.length;
+    snapshot.checks = checksOf(Object.fromEntries(lanes.map((lane) => [lane, "pending"])));
+    snapshot.mergeable = "mergeable";
+    snapshot.mergeState = "blocked";
+  });
+  const opened = execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    provider: "claude_code",
+    streamId: id,
+    prompt: "Open a draft pull request.",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  const number = pull()?.snapshot.number ?? 0;
+  scriptPreviewTurn(opened, (m, turnId) => {
+    finishTurn(m, turnId, `Opened #${String(number)} as a draft. The checks are running.`);
+  });
+  const agent = opened.type === "session_started" ? opened.session.id : null;
+
+  // The session's fix, as the workflow starts it when a check fails.
+  const fix = () => {
+    if (agent === null) return;
+    const sent = execute({
+      type: "send_follow_up",
+      sessionId: agent,
+      text: "Fix the failing desktop check, and address maya's comment.",
+      files: [],
+      model: null,
+      effort: null,
+    });
+    scriptPreviewTurn(sent, (m, turnId) => {
+      playTurn(
+        m,
+        turnId,
+        [
+          () => {
+            addItem(m, turnId, {
+              type: "tool_call",
+              name: "Read",
+              status: "completed",
+              detail: "apps/website/how-it-works.js",
+            });
+          },
+          () => {
+            addItem(m, turnId, {
+              type: "file_change",
+              status: "completed",
+              changes: [
+                {
+                  path: "apps/website/how-it-works.js",
+                  kind: "update",
+                  additions: 2,
+                  deletions: 1,
+                  diff: null,
+                },
+              ],
+            });
+          },
+          () => {
+            addItem(m, turnId, {
+              type: "command",
+              command: "./scripts/check.sh --lane desktop",
+              cwd: "/Users/demo/.mergetray/worktrees/mergetray-mergetray/homepage-updates",
+              status: "completed",
+              exitCode: 0,
+              output: "eslint\nfrontend tests\n\nAll checks passed.",
+              outputTruncated: false,
+            });
+          },
+          () => {
+            finishTurn(
+              m,
+              turnId,
+              "Pushed the fix: the frames load 1000px ahead now, and the desktop check passes. Replied to maya and resolved her thread.",
+            );
+          },
+        ],
+        1100,
+      );
+    });
+  };
+
+  const steps: [number, () => void][] = [
+    [
+      800,
+      () => {
+        update((snapshot) => {
+          snapshot.checks = checksOf({
+            website: "passing",
+            desktop: "failing",
+            rust: "passing",
+            licenses: "passing",
+          });
+          snapshot.commentedBy = ["maya"];
+          snapshot.unresolvedThreads = 1;
+          snapshot.reviewThreads = [
+            {
+              id: "PRRT_demo",
+              resolved: false,
+              outdated: false,
+              path: "apps/website/how-it-works.js",
+              line: 132,
+              side: "new",
+              author: "maya",
+              body: "Could the frames load a bit further ahead? I caught one loading on a fast scroll.",
+              url: null,
+              createdAt: new Date().toISOString(),
+              comments: 1,
+              threadComments: [],
+              commentsComplete: true,
+              reviewId: null,
+              diffHunk:
+                '+    // Well ahead of the screen, so it\'s ready by the time it scrolls in.\n+    { rootMargin: "1000px 0px" },',
+            },
+          ];
+        });
+      },
+    ],
+    [2000, fix],
+    [
+      6500,
+      () => {
+        update((snapshot) => {
+          snapshot.checks = checksOf(Object.fromEntries(lanes.map((lane) => [lane, "pending"])));
+          snapshot.unresolvedThreads = 0;
+          snapshot.reviewThreads = snapshot.reviewThreads.map((thread) => ({
+            ...thread,
+            resolved: true,
+            comments: 2,
+          }));
+        });
+      },
+    ],
+    [
+      9000,
+      () => {
+        update((snapshot) => {
+          snapshot.checks = checksOf(Object.fromEntries(lanes.map((lane) => [lane, "passing"])));
+          snapshot.isDraft = false;
+          snapshot.reviewDecision = "approved";
+          snapshot.approvedBy = ["maya"];
+          snapshot.mergeState = "clean";
+        });
+      },
+    ],
+  ];
+  let played = false;
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.data !== "mergetray-demo:play" || played) return;
+    played = true;
+    for (const [at, step] of steps) setTimeout(step, at);
+  });
+}
+
+/**
+ * The website's workflow scene (`?demo=workflow`): the Homepage stream's
+ * Workflow panel. When the beat scrolls into view, Build it starts a
+ * Semi-automatic run: Build, Agent review, Address, review again, and a wait
+ * at Pull request. Then it starts over.
+ */
+function seedHomepageWorkflow(
+  create: (title: string, intent: string, parentId: string | null) => string,
+) {
+  const id = create("Homepage updates", "Rewrite the home page's How it works.", null);
+  writeStored("mergetray.view", `stream:${id}`);
+  writeStored("mergetray.sidebar", "hidden");
+  rememberTab(id, "workflow");
+  execute({
+    type: "edit_context",
+    streamId: id,
+    baseRevision: contextMock.state(id).revision,
+    markdown: HOMEPAGE_CONTEXT,
+    reason: "",
+  });
+  execute({ type: "attach_workflow", streamId: id, workflowId: SEMI_AUTOMATIC_WORKFLOW });
+  const round = () => {
+    attachedMock.restart(id, SEMI_AUTOMATIC_WORKFLOW);
+    setTimeout(() => {
+      attachedMock.build(id);
+      for (const listener of listeners) listener();
+    }, 1500);
+  };
+  // Slow enough to read each step as it lights up.
+  setMockStepMillis(4500);
+  let playing = false;
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.data !== "mergetray-demo:play" || playing) return;
+    playing = true;
+    round();
+    // A round takes about 24 seconds and holds at Pull request before the next.
+    setInterval(round, 32_000);
+  });
+}
+
+/** What the planning scene's person types, and the plan the agent writes back. */
+const NO_EYEBROWS = "Please, no eyebrows, that's a nasty AI tell.";
+const PLAN_WITHOUT_EYEBROWS = [
+  "Keep the scroll spine. Seven beats, each with a heading, a sentence or two, and a figure. No eyebrows. Figures use the app's own labels and icons: **Needs you**, **Agent review**, **Blocking / Nit**, **Create draft PR**, **Manual / Semi-automatic / Teammate PR**.",
+  "",
+  "Streams shows the app itself: the browser mock, built into `/demo/` and embedded on the page.",
+].join("\n");
+
+/**
+ * The Streams scene's opening: a pointer glides to the stream's row on
+ * Overview and clicks it, and the stream slides up into view.
+ */
+function openFromOverview(title: string) {
+  const main = document.querySelector<HTMLElement>(".main");
+  const name = [...(main?.querySelectorAll("*") ?? [])].find(
+    (element) => element.children.length === 0 && element.textContent.trim() === title,
+  );
+  const row = name?.closest<HTMLElement>("tr, [role=row], button, a") ?? name;
+  if (!(row instanceof HTMLElement) || main === null) return;
+  const pointer = document.createElement("div");
+  pointer.className = "demo-pointer";
+  pointer.innerHTML =
+    '<svg width="22" height="28" viewBox="0 0 22 28" aria-hidden="true"><path d="M2 2v20l5.5-5.2 3.6 8.4 3.5-1.5-3.5-8.2H19z" fill="#000" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+  document.body.append(pointer);
+  const target = name?.getBoundingClientRect() ?? row.getBoundingClientRect();
+  pointer.style.transform = `translate(${String(window.innerWidth * 0.78)}px, ${String(window.innerHeight * 0.92)}px)`;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      pointer.classList.add("moving");
+      pointer.style.transform = `translate(${String(target.left + 12)}px, ${String(target.top + target.height / 2)}px)`;
+    });
+  });
+  setTimeout(() => {
+    pointer.classList.add("pressing");
+  }, 1900);
+  setTimeout(() => {
+    row.click();
+    main.classList.add("demo-slide-up");
+    pointer.classList.add("leaving");
+  }, 2150);
+  setTimeout(() => {
+    main.classList.remove("demo-slide-up");
+    pointer.remove();
+  }, 3200);
+}
+
+/** Scrolls the Context panel (only it, not the page around it) to a section's heading. */
+function scrollContextTo(heading: string) {
+  for (const panel of document.querySelectorAll(".stream-tab-scroll")) {
+    // The doc editor draws headings as blocks (`.blk.t-h2`), not <h2>s.
+    const title = [...panel.querySelectorAll(":is(h1, h2, h3, .t-h1, .t-h2, .t-h3)")].find(
+      (candidate) => candidate.textContent.trim() === heading,
+    );
+    if (title === undefined) continue;
+    const offset = title.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+    panel.scrollTo({ top: panel.scrollTop + offset - 24, behavior: "smooth" });
+  }
+}
+
+/** Types into the open session's composer a key at a time, then sends it. */
+function typeIntoComposer(text: string): boolean {
+  const box = document.querySelector<HTMLTextAreaElement>(
+    ".session-conversation .composer textarea",
+  );
+  if (box === null) return false;
+  let typed = 0;
+  const key = () => {
+    typed += 1;
+    // React tracks the field's own value, so set it the way the browser does.
+    Reflect.set(HTMLTextAreaElement.prototype, "value", text.slice(0, typed), box);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    if (typed < text.length) setTimeout(key, 18 + Math.random() * 30);
+    else
+      setTimeout(() => {
+        box.closest("form")?.requestSubmit();
+      }, 600);
+  };
+  key();
+  return true;
+}
+
+/**
+ * The website's planning scene (`?demo=plan`): the Homepage stream's context
+ * doc, the same one the Streams scene shows, and the session that planned it.
+ * When the beat scrolls into view the page posts "mergetray-demo:play": a
+ * person types into the session, and the agent edits the plan (an agent edit
+ * you can review) and answers. After that it's an ordinary browser preview
+ * session, so the visitor can keep going.
+ */
+function seedHomepagePlan(
+  create: (title: string, intent: string, parentId: string | null) => string,
+) {
+  const id = create("Homepage updates", "Rewrite the home page's How it works.", null);
+  writeStored("mergetray.view", `stream:${id}`);
+  writeStored("mergetray.sidebar", "hidden");
+  execute({
+    type: "edit_context",
+    streamId: id,
+    baseRevision: contextMock.state(id).revision,
+    markdown: HOMEPAGE_CONTEXT,
+    reason: "",
+  });
+  const started = execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    provider: "claude_code",
+    streamId: id,
+    prompt:
+      "Plan the How it works section. Read the home page, then write the approach into the context doc.",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  scriptPreviewTurn(started, (m, turnId) => {
+    playTurn(
+      m,
+      turnId,
+      [
+        ...["apps/website/index.html", "apps/website/how-it-works.js"].map((detail) => () => {
+          addItem(m, turnId, { type: "tool_call", name: "Read", status: "completed", detail });
+        }),
+        () => {
+          finishTurn(
+            m,
+            turnId,
+            "The plan is in the context doc: seven beats on the spine, each with a figure built from the app's own labels and icons.",
+          );
+        },
+      ],
+      1,
+    );
+  });
+  scriptedReplies.set(NO_EYEBROWS, (m, turnId) => {
+    // The agent says what it'll do, then does it: the doc scrolls to the Plan,
+    // and a moment later the edit lands.
+    const reply =
+      "You're absolutely right. I'll take the eyebrows out of the plan: each beat is a heading, a sentence or two, and a figure.";
+    finishTurn(m, turnId, reply);
+    const spoken = reply.split(" ").length * 120;
+    setTimeout(() => {
+      scrollContextTo("Plan");
+    }, spoken + 400);
+    setTimeout(() => {
+      contextMock.agentEdit(
+        findStream(id),
+        m.session.id,
+        "Plan",
+        PLAN_WITHOUT_EYEBROWS,
+        "No eyebrows over the beats' headings.",
+        Date.now(),
+      );
+      changed(m);
+    }, spoken + 1800);
+  });
+  // The person types only once the agent has finished, and the panel has
+  // caught up with that (it refreshes about a second later), so nothing
+  // overlaps.
+  let playing = false;
+  let idleSince: number | null = null;
+  const play = () => {
+    const m = mockSessions.find((candidate) => candidate.session.streamId === id);
+    const idle = m !== undefined && !isActiveSession(m.session);
+    idleSince = idle ? (idleSince ?? Date.now()) : null;
+    const settled = idleSince !== null && Date.now() - idleSince >= 1500;
+    if (!settled || !typeIntoComposer(NO_EYEBROWS)) setTimeout(play, 250);
+  };
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.data !== "mergetray-demo:play" || playing) return;
+    playing = true;
+    play();
+  });
+}
+
+/**
+ * The website's demo (`?demo`): the change that built it. Its
+ * context is a version of that stream's plan, its session the build, and its
+ * code the real diff. To refresh the diff, from the repository root:
+ *
+ *   { git diff -- . ':(exclude)apps/desktop/src/api/fixtures'
+ *     git ls-files --others --exclude-standard | grep -v fixtures/ |
+ *       xargs -n1 git diff --no-index -- /dev/null; } > apps/desktop/src/api/fixtures/homepage.diff
+ */
+function seedHomepage(create: (title: string, intent: string, parentId: string | null) => string) {
+  const id = create("Homepage updates", "Rewrite the home page's How it works.", null);
+  // The demo starts on Overview without the sidebar (its storage is in memory,
+  // lib/storage.ts). In view, a pointer opens this stream from there.
+  writeStored("mergetray.view", "home");
+  writeStored("mergetray.sidebar", "hidden");
+  // Its Workflow tab opens on the graph alone, with the side drawer closed.
+  writeDockCollapsed(true);
+  let opened = false;
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.data !== "mergetray-demo:play" || opened) return;
+    opened = true;
+    openFromOverview("Homepage updates");
+  });
+  const files = parseUnifiedDiff(homepageDiff);
+  setMockCodeChanges(id, files);
+  execute({
+    type: "edit_context",
+    streamId: id,
+    baseRevision: contextMock.state(id).revision,
+    markdown: HOMEPAGE_CONTEXT,
+    reason: "",
+  });
+  // On Semi-automatic and past Planning, as Build it leaves a stream: the build
+  // step runs while Claude Code works.
+  execute({ type: "attach_workflow", streamId: id, workflowId: SEMI_AUTOMATIC_WORKFLOW });
+  streamWorkflows.set(id, { template: "deliver", stage: "implement" });
+  attachedMock.build(id);
+  // The workflow picker is the scene's one control: a pick shows at once.
+  setMockSwitchAtOnce(true);
+  const outcome = execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    provider: "claude_code",
+    streamId: id,
+    prompt:
+      "Implement the stream's intent from the context doc, following the repository instructions. Run the relevant checks and leave your changes uncommitted for review.",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  if (outcome.type === "session_started") {
+    threadsMock.add(
+      findStream(id),
+      contextMock.state(id).revision,
+      { actor: "agent", sessionId: outcome.session.id },
+      null,
+      "Plan",
+      null,
+      "Approach: build each figure in the website from the app's own markup and copy, rather than mounting the desktop components, which need a backend. Streams embeds the real app on its browser mock instead.",
+      Date.now() - 12 * 60_000,
+    );
+  }
+  const edits = (paths: (path: string) => boolean): SessionItem => ({
+    type: "file_change",
+    status: "completed",
+    changes: files
+      .filter((file) => paths(file.path))
+      .map((file) => ({
+        path: file.path,
+        kind: file.isNew ? "add" : "update",
+        additions: file.additions,
+        deletions: file.deletions,
+        diff: file.diff.slice(0, 4000),
+      })),
+  });
+  const cwd = "/Users/demo/.mergetray/worktrees/homepage";
+  scriptPreviewTurn(outcome, (m, turnId) => {
+    playTurn(
+      m,
+      turnId,
+      [
+        ...[
+          "apps/website/index.html",
+          "apps/website/how-it-works.js",
+          "apps/website/style.css",
+        ].map((detail) => () => {
+          addItem(m, turnId, { type: "tool_call", name: "Read", status: "completed", detail });
+        }),
+        () => {
+          addItem(m, turnId, {
+            type: "agent_message",
+            text: "Seven beats on the spine, each with a figure built from the app's own labels and icons. Streams embeds the real app, on its browser mock, at /demo/.",
+            finalAnswer: false,
+          });
+        },
+        () => {
+          addItem(
+            m,
+            turnId,
+            edits((path) => path.startsWith("apps/website/")),
+          );
+        },
+        () => {
+          addItem(m, turnId, {
+            type: "command",
+            command: "./scripts/check.sh --lane website",
+            cwd,
+            status: "completed",
+            exitCode: 0,
+            output: "website build\nscript tests\n\nAll checks passed.",
+            outputTruncated: false,
+          });
+        },
+        () => {
+          addItem(
+            m,
+            turnId,
+            edits((path) => !path.startsWith("apps/website/")),
+          );
+        },
+        () => {
+          notify(m, {
+            type: "item_started",
+            itemId: crypto.randomUUID(),
+            item: {
+              type: "command",
+              command: "./scripts/check.sh --lane desktop",
+              cwd,
+              status: "in_progress",
+              exitCode: null,
+              output: "",
+              outputTruncated: false,
+            },
+          });
+        },
+      ],
+      // Settled by the time the website shows it.
+      1,
+    );
   });
 }
 
@@ -6282,13 +7478,15 @@ export const mockBackend: Backend = {
       return {
         readSources: readingSources(streamId),
         streamWorkflow: mockStreamWorkflow(streamId),
-        attachedWorkflow: attachedMock.view(
-          streamId,
-          stream.repositoryId,
-          settings.defaultAgent ?? "codex",
-          activeRules,
-          interruptActions,
-          hasContext,
+        attachedWorkflow: demoView(
+          attachedMock.view(
+            streamId,
+            stream.repositoryId,
+            settings.defaultAgent ?? "codex",
+            activeRules,
+            interruptActions,
+            hasContext,
+          ),
         ),
         context: contextMock.state(stream.id),
         contextThreads: threadsMock.threads(stream.id),
@@ -6506,7 +7704,9 @@ export const mockBackend: Backend = {
         summary: sessionSummary(m),
         items: [...m.items],
         taskResult: m.taskResult,
+        // None in the website's demo: the hint changes the composer's height.
         suggestion:
+          !WEBSITE_DEMO &&
           m.session.provider === "claude_code" &&
           m.session.state === "idle" &&
           m.session.endedAt === null &&
@@ -6778,6 +7978,7 @@ export const mockBackend: Backend = {
   onStreamGitChanged: () => Promise.resolve(() => undefined),
   // The browser preview has no URL scheme, command line, notifications, or app menu.
   onLink: () => Promise.resolve(() => undefined),
+
   setToolsMenu: (entries) => {
     toolsMenuEntries = entries;
     return Promise.resolve();
@@ -6805,6 +8006,31 @@ export function selectToolMenuItem(id: string): void {
 }
 
 seed();
+
+// The website's color-blind switch: the page tells each embedded app which
+// color vision to use, and the app follows it like its own setting.
+if (WEBSITE_DEMO)
+  window.addEventListener("message", (event: MessageEvent) => {
+    const data: unknown = event.data;
+    if (
+      typeof data !== "object" ||
+      data === null ||
+      !("type" in data) ||
+      data.type !== "mergetray-demo:vision" ||
+      !("value" in data)
+    )
+      return;
+    const colorVision = data.value === "red_green" ? "red_green" : "standard";
+    if (settings.colorVision === colorVision) return;
+    settings = { ...settings, colorVision };
+    for (const listener of listeners) listener();
+  });
+
+// The mock seeds fresh ids each time it runs, so a hot update would leave the
+// app showing streams that are gone. Reload the page instead.
+import.meta.hot?.accept(() => {
+  window.location.reload();
+});
 
 /** The pull request a session reviews, when started for a pull-request review task. */
 function reviewOf(session: Session): number | null {

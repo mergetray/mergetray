@@ -116,7 +116,7 @@ impl Core {
                 uuid::Uuid::new_v4().to_string()
             },
             title: super::actions::session_title(&prompt, task.as_ref()),
-            brief: self.brief_for(&stream, &environment)?,
+            brief: self.brief_for(&stream, &environment, launch.brief_kind())?,
             state: SessionState::Starting,
             state_detail: None,
             current_turn_id: None,
@@ -129,7 +129,7 @@ impl Core {
             created_at: now,
             updated_at: now,
         };
-        self.record_new_session(id, &session, stream.repository_id, preview_setup)?;
+        self.record_new_session(id, &session, stream.repository_id, launch)?;
         let started = P::spawn(self, &session, &environment, false).and_then(|process| {
             self.start_headless_turn(
                 process.as_ref(),

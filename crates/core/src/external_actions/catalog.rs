@@ -40,6 +40,7 @@ impl SessionToolScope {
 enum ToolScope {
     Session,
     Ordinary,
+    StartBuilding,
     PreviewSetup,
     ActiveReview,
     WorkflowMemory,
@@ -54,6 +55,7 @@ impl ToolScope {
         match self {
             Self::Session => true,
             Self::Ordinary => scope.ordinary,
+            Self::StartBuilding => scope.ordinary && !scope.active_review,
             Self::PreviewSetup => scope.preview_setup,
             Self::ActiveReview => scope.active_review,
             Self::WorkflowMemory => scope.workflow_memory,
@@ -224,6 +226,7 @@ fn session_tool_scope(group: Group, name: &str) -> ToolScope {
             ToolScope::ActiveReview
         }
         (_, "start_local_review" | "re_review_pull_request") => ToolScope::Ordinary,
+        (_, "start_building") => ToolScope::StartBuilding,
         (_, "save_workflow_memory") => ToolScope::WorkflowMemory,
         (Group::Orchestration, "create_stream") => ToolScope::CrossStreamOrchestration,
         (Group::Configuration, "list_stream_workflows" | "list_workflows" | "get_workflow")

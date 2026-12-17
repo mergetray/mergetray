@@ -1,3 +1,4 @@
+import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import {
   focusManager,
   MutationObserver,
@@ -794,11 +795,12 @@ export function requestStateRefresh(client: QueryClient) {
     }
     let request = stateRefreshes.get(query);
     if (request === undefined) {
-      const delay = [queryKeys.environment("")[0], "stream-code"].includes(
-        String(query.queryKey[0]),
-      )
-        ? ENVIRONMENT_REFRESH_MS
-        : STATE_REFRESH_MS;
+      // The website's demo shows code comments as they're written.
+      const delay =
+        !WEBSITE_DEMO &&
+        [queryKeys.environment("")[0], "stream-code"].includes(String(query.queryKey[0]))
+          ? ENVIRONMENT_REFRESH_MS
+          : STATE_REFRESH_MS;
       let dirty = false;
       let scheduled = false;
       const refresh = () => {

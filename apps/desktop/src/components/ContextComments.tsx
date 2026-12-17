@@ -146,12 +146,17 @@ function Thread({
     !quoteInDoc(detail.summary.stream.intent, thread.section, thread.quote);
   const resolvedBy =
     thread.resolvedBy === "agent" ? agentTag(detail, thread.resolvedSessionId) : "you";
+  // A thread posted just now eases in; ones already there when the doc opens don't.
+  const [arriving] = useState(() => justPosted(thread.comments[0]?.createdAt));
   return (
     <article
       id={`ctx-thread-${thread.id}`}
-      className={["cc-thread", active ? "cc-active" : "", isResolved ? "cc-resolved" : ""].join(
-        " ",
-      )}
+      className={[
+        "cc-thread",
+        active ? "cc-active" : "",
+        isResolved ? "cc-resolved" : "",
+        arriving ? "cc-arriving" : "",
+      ].join(" ")}
     >
       {thread.quote !== null && (
         <div className="cc-quote-row">
@@ -265,8 +270,10 @@ function Branch({
   const { comment, children, replies } = node;
   const steps = depth < MAX_INDENT;
   const count = `${String(replies)} ${replies === 1 ? "reply" : "replies"}`;
+  // A reply posted just now eases in (a new thread eases in as a whole).
+  const [arriving] = useState(() => comment.parentId !== null && justPosted(comment.createdAt));
   return (
-    <li className="cc-node">
+    <li className={arriving ? "cc-node cc-arriving" : "cc-node"}>
       <div className="cc-row">
         <Avatar detail={detail} comment={comment} />
         <div className="cc-main">
@@ -824,4 +831,9 @@ function EditForm({
       {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
     </form>
   );
+}
+
+/** Written in the last few seconds: new to whoever is looking, so it animates in. */
+function justPosted(createdAt: number | undefined): boolean {
+  return createdAt !== undefined && Date.now() - createdAt < 4000;
 }

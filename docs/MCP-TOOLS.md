@@ -16,6 +16,12 @@ Preview setup sessions only. Propose the repository's local web preview command 
 
 Mark this session's stream Done when nothing remains needing attention. Requires ordinary permissions; pending input, other active sessions, or open required sub-streams still block completion. Does not stop the session or end its workflow; save workflow memory first when applicable.
 
+### `start_building`
+
+**StartBuilding** · `()`
+
+Call before your first edit to repository files when the person wants a change built, not a plan. Moves this session's stream from Planning to Build; does nothing once it has left Planning. Not for Plan's own session.
+
 ### `rename_stream`
 
 **Session** · `(streamId?, title)`

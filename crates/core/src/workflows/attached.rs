@@ -1081,8 +1081,22 @@ pub(crate) enum AutoAdvance {
     Ready,
 }
 
-/// Moves a Planning run into Build the first time a manual session changes code,
-/// recording that session on Build without auto-exiting Build when the turn ends.
+/// Whether `session_id` is Plan's: one Plan started, with or without a run,
+/// or one it continued for the stream's current run.
+pub(crate) fn is_planning_session(
+    conn: &Connection,
+    stream_id: StreamId,
+    session_id: SessionId,
+) -> Result<bool, CoreError> {
+    Ok(
+        crate::sessions::store::is_planning_session(conn, session_id)?
+            || active(conn, stream_id)?
+                .is_some_and(|run| run.planning_session_id == Some(session_id)),
+    )
+}
+
+/// Ends Planning the first time a session changes code, as if it had called
+/// `start_building`. A local review's or Plan's own session never does.
 pub(crate) fn observe_session_code_change(
     conn: &Connection,
     session_id: SessionId,
@@ -1092,20 +1106,51 @@ pub(crate) fn observe_session_code_change(
     if matches!(session.task, Some(AgentTask::LocalReview { .. })) {
         return Ok(false);
     }
-    let Some(mut run) = active(conn, session.stream_id)? else {
+    start_building(conn, session.stream_id, session_id, None, now)
+}
+
+/// A session in the stream is building: the stream leaves Planning, and an
+/// attached run waiting at Planning moves to Build with this session on it.
+/// Plan's own session and a stream with a pull request change nothing.
+/// Returns whether anything moved.
+pub(crate) fn start_building(
+    conn: &Connection,
+    stream_id: StreamId,
+    session_id: SessionId,
+    action_id: Option<ActionId>,
+    now: Timestamp,
+) -> Result<bool, CoreError> {
+    if is_planning_session(conn, stream_id, session_id)?
+        || crate::pulls::store::for_stream(conn, stream_id)?.is_some()
+    {
         return Ok(false);
+    }
+    let run = active(conn, stream_id)?;
+    let moved_run = match run {
+        Some(run) => enter_build_from_planning(conn, run, session_id, action_id, now)?,
+        None => false,
     };
-    // Plan's own session writes the plan; it never moves the run to Build.
+    let was_planning = crate::stream_workflow::is_planning(conn, stream_id)?;
+    crate::stream_workflow::observe_build_started(conn, stream_id, action_id, now)?;
+    Ok(moved_run || was_planning)
+}
+
+/// Moves a run waiting at Planning into its Build step, recording `session_id`
+/// on Build. It stays in Build until the person marks it ready for review (or
+/// workflow suggestions advance it).
+fn enter_build_from_planning(
+    conn: &Connection,
+    mut run: StreamRun,
+    session_id: SessionId,
+    action_id: Option<ActionId>,
+    now: Timestamp,
+) -> Result<bool, CoreError> {
     if run.state != StreamRunState::NeedsYou
         || run.held
-        || run.planning_session_id == Some(session_id)
         || !run
             .cursor_node()
             .is_some_and(|node| matches!(node.body, NodeBody::Planning))
     {
-        return Ok(false);
-    }
-    if crate::pulls::store::for_stream(conn, session.stream_id)?.is_some() {
         return Ok(false);
     }
     let Some(build_id) = run.target("build") else {
@@ -1119,7 +1164,6 @@ pub(crate) fn observe_session_code_change(
         step.session_id = run.planning_session_id;
     }
     run.follow("build")?;
-    // Stay in Build until the person marks it ready for review (or workflow suggestions advance it).
     run.state = StreamRunState::NeedsYou;
     run.steps.push(StreamStep {
         node_id: build_id,
@@ -1134,8 +1178,7 @@ pub(crate) fn observe_session_code_change(
         started_at: now,
         finished_at: Some(now),
     });
-    save(conn, &run, None, now)?;
-    crate::stream_workflow::observe_build_started(conn, session.stream_id, now)?;
+    save(conn, &run, action_id, now)?;
     Ok(true)
 }
 
@@ -1219,7 +1262,7 @@ pub(crate) fn advance_from_completed_build(
             }
             run.enter(&review_node);
         }
-        crate::stream_workflow::observe_build_started(conn, stream_id, now)?;
+        crate::stream_workflow::observe_build_started(conn, stream_id, None, now)?;
     } else {
         return Ok(AutoAdvance::Unchanged);
     }
@@ -2691,7 +2734,9 @@ impl Core {
     }
 
     /// Remembers the session started from Planning so later steps that reuse
-    /// Planning's session never pick an unrelated chat.
+    /// Planning's session never pick an unrelated chat. A session Plan only
+    /// continued is Plan's for this run alone; one it created is marked for
+    /// good when it's recorded, so it's known even without a run.
     pub(crate) fn record_planning_session(
         &self,
         id: ActionId,
@@ -2907,6 +2952,7 @@ impl Core {
             task: Some(prepared.task),
             preview_setup: false,
             workflow_memory: false,
+            purpose: crate::sessions::LaunchPurpose::Chat,
         };
         let reusable = match session_from.as_deref() {
             Some(source_id) => session_for_source_node(&*self.lock()?, run, source_id, &launch)?,

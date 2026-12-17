@@ -5,10 +5,12 @@ import { TextArea } from "./TextArea";
 import {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import { apiErrorOf, backend } from "../api";
@@ -20,6 +22,7 @@ import type { CodeReply } from "../bindings/CodeReply";
 import type { CommentAuthor } from "../bindings/CommentAuthor";
 import type { CommentSeverity } from "../bindings/CommentSeverity";
 import { COMMENT_SEVERITY } from "../lib/commentSeverity";
+import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import type { SessionId } from "../bindings/SessionId";
 import type { CommentSide } from "../bindings/CommentSide";
 import type { ReviewCommentId } from "../bindings/ReviewCommentId";
@@ -100,8 +103,9 @@ export interface CommentDraft {
   body: string;
 }
 
-const OPEN_MS = 220;
-const FADE_MS = 180;
+// The website's demo opens comments a little slower, so a viewer can follow.
+const OPEN_MS = WEBSITE_DEMO ? 360 : 220;
+const FADE_MS = WEBSITE_DEMO ? 240 : 180;
 /** A comment or reply this new opens in when it first shows: as an agent posts it, or soon after. */
 const ARRIVING_MS = 15_000;
 
@@ -113,6 +117,47 @@ const replacing = new Set<string>();
 /** Whether a comment or reply just arrived, so it should open in. */
 const arriving = (id: string, createdAt: number) =>
   !replacing.has(id) && Date.now() - createdAt < ARRIVING_MS;
+
+/**
+ * On the website's demo, when a thread settles (resolved or won't fix) it
+ * shrinks to its one-line summary, or grows back when it reopens, instead of
+ * snapping to the new height; the new content fades in as it goes.
+ *
+ * The height before the change comes from a ResizeObserver, so renders that
+ * don't settle the thread never force a layout.
+ */
+function useSettle(ref: RefObject<HTMLDivElement | null>, done: boolean) {
+  const height = useRef<number | null>(null);
+  const was = useRef(done);
+  useEffect(() => {
+    const element = ref.current;
+    if (!WEBSITE_DEMO || !element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const box = entry?.borderBoxSize[0];
+      if (box) height.current = box.blockSize;
+    });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+    };
+  }, [ref]);
+  useLayoutEffect(() => {
+    if (was.current === done) return;
+    was.current = done;
+    const element = ref.current;
+    const before = height.current;
+    if (!WEBSITE_DEMO || !element || before === null || reducedMotion()) return;
+    const after = element.offsetHeight;
+    element.animate([{ height: `${String(before)}px` }, { height: `${String(after)}px` }], {
+      duration: OPEN_MS,
+      easing: "cubic-bezier(.2,.8,.2,1)",
+    });
+    element.firstElementChild?.animate([{ opacity: 0 }, { opacity: 1 }], {
+      duration: FADE_MS,
+      easing: "ease-out",
+    });
+  }, [done, ref]);
+}
 
 /**
  * A space that opens to its content's height, then fades the content in
@@ -519,6 +564,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
   const syncLabel = githubSyncLabel(comment);
   const needsWontFixNote = github?.pendingStatus === "needs_wont_fix_note";
   const done = comment.status !== "open";
+  useSettle(revealRef, done);
   const settle = () => {
     changeDraft({ edit: null });
     setDeleting(undefined);

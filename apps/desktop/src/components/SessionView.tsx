@@ -1,4 +1,5 @@
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
+import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import { closestDialog } from "../lib/keyboardTargets";
 import { TextInput } from "./TextInput";
 import { TextArea } from "./TextArea";
@@ -861,7 +862,7 @@ function SessionContent({
           }
           onChoiceChange={setChoice}
           onSubmit={send}
-          onQueue={active && steerable ? queue : undefined}
+          onQueue={active && steerable && !WEBSITE_DEMO ? queue : undefined}
           placeholder={
             active
               ? steerable
@@ -1004,6 +1005,7 @@ const ConversationTurn = memo(function ConversationTurn({
     };
   }, [readable, unread, hasOutput, scroller, streamId, sessionId, turn.turnId, read]);
   const prompts: SessionItemRecord[] = [];
+  const images: SessionItemRecord[] = [];
   const output: SessionItemRecord[] = [];
   const warnings: SessionItemRecord[] = [];
   const changes: SessionItemRecord[] = [];
@@ -1016,8 +1018,9 @@ const ConversationTurn = memo(function ConversationTurn({
       if (prompts.length === 0) prompts.push(record);
       else activity.push(record);
     } else if (item.type === "warning") warnings.push(record);
-    else if (item.type === "tool_image" || (item.type === "agent_message" && item.finalAnswer))
-      output.push(record);
+    // Images sit above the work so live activity streams below them.
+    else if (item.type === "tool_image") images.push(record);
+    else if (item.type === "agent_message" && item.finalAnswer) output.push(record);
     else if (item.type === "file_change" || item.type === "turn_diff") changes.push(record);
     else activity.push(record);
   }
@@ -1103,6 +1106,9 @@ const ConversationTurn = memo(function ConversationTurn({
       {warnings.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
       ))}
+      {images.map((record) => (
+        <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
+      ))}
       <Disclosure
         // Remount when activity first arrives, so it opens then.
         key={`${turn.status}-${String(nothingYet)}`}
@@ -1127,7 +1133,12 @@ const ConversationTurn = memo(function ConversationTurn({
         className={active ? "turn-work turn-work-active" : "turn-work"}
         defaultOpen={
           !nothingYet &&
-          (active || !hasOutput || questions.some((question) => question.status === "pending"))
+          // The website's demo keeps a finished turn's steps open, so the
+          // conversation doesn't jump as the turn ends.
+          (WEBSITE_DEMO ||
+            active ||
+            !hasOutput ||
+            questions.some((question) => question.status === "pending"))
         }
       >
         <ol className="transcript">

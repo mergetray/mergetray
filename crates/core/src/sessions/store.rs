@@ -74,6 +74,31 @@ pub(crate) fn insert_session(conn: &Connection, session: &Session) -> Result<(),
     Ok(())
 }
 
+/// Marks a session Plan started. One it only continued isn't marked, so a
+/// person's own chat keeps building normally.
+pub(crate) fn mark_planning_session(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT OR IGNORE INTO planning_sessions (session_id) VALUES (?1)",
+        [session_id],
+    )?;
+    Ok(())
+}
+
+/// Whether Plan started this session.
+pub(crate) fn is_planning_session(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM planning_sessions WHERE session_id = ?1)",
+        [session_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Records a person's review and end marks.
 pub(crate) fn save_session_marks(conn: &Connection, session: &Session) -> Result<(), CoreError> {
     let _rows = conn.execute(
@@ -567,6 +592,26 @@ pub(crate) fn pending_approval_count(
             "SELECT COUNT(*) FROM approvals WHERE session_id = ?1 AND status = 'pending'",
         )?
         .query_row(params![session_id], |row| row.get(0))?)
+}
+
+/// Whether the person already approved a matching request for the rest of this session.
+pub(crate) fn session_has_approval_key(
+    conn: &Connection,
+    session_id: SessionId,
+    key: &str,
+) -> Result<bool, CoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM approvals \
+             WHERE session_id = ?1 \
+               AND status = 'accepted' \
+               AND decision = 'accept_for_session' \
+               AND json_extract(request_json, '$.sessionApprovalKey') = ?2 \
+             LIMIT 1",
+        )?
+        .query_row(params![session_id, key], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 /// The pending approval for a provider request id on a given connection.

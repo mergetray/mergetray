@@ -80,6 +80,7 @@ import {
   pushEntry,
   startHistory,
 } from "./lib/history";
+import { WEBSITE_DEMO } from "./lib/websiteDemo";
 import { readStored, writeStored } from "./lib/storage";
 import { handleSubmitShortcut } from "./lib/submitShortcut";
 import type { AutomateTab } from "./lib/workflow/automate";
@@ -903,6 +904,8 @@ function BuildStatus() {
   const diagnostics = useDiagnostics();
   const updateStatus = useAppUpdateStatus();
   if (backend.kind === "mock") {
+    // The website's embedded demo shows the app as it looks installed.
+    if (WEBSITE_DEMO) return null;
     return <span className="status-mock">Browser preview · mock data, nothing is saved</span>;
   }
   const build = diagnostics.data?.build;

@@ -1,3 +1,4 @@
+import { WEBSITE_DEMO } from "../../lib/websiteDemo";
 import {
   Background,
   Controls,
@@ -199,7 +200,9 @@ function ShowCurrent({
       return target === undefined ? [] : [nodeRect(target)];
     });
     const view = frameStep(stepFrameBounds(nodeRect(node), neighbors), { width, height }, top);
-    void setCenter(view.x, view.y, { zoom: view.zoom, duration: shown.current ? 150 : 0 });
+    // The website's demo glides between steps; the app keeps up with you.
+    const glide = WEBSITE_DEMO ? 1400 : 150;
+    void setCenter(view.x, view.y, { zoom: view.zoom, duration: shown.current ? glide : 0 });
     shown.current = true;
   }, [getNode, height, outgoing, setCenter, step, top, viewportInitialized, width]);
   return null;

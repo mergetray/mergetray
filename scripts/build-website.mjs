@@ -36,6 +36,24 @@ async function defaultBuildSite(output) {
     ],
     { stdio: "inherit" },
   );
+  // The homepage embeds the app itself, on the in-memory browser mock, at /demo/.
+  execFileSync(
+    "pnpm",
+    [
+      "--filter",
+      "desktop",
+      "exec",
+      "vite",
+      "build",
+      "--mode",
+      "demo",
+      "--base",
+      "/demo/",
+      "--outDir",
+      fileURLToPath(new URL("demo/", output)),
+    ],
+    { stdio: "inherit" },
+  );
   // The docs are a Starlight site built for the /docs base path (apps/docs).
   await rm(new URL("docs/", output), { recursive: true, force: true });
   execFileSync("pnpm", ["--filter", "docs", "build"], {
