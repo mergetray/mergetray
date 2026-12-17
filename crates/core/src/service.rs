@@ -173,6 +173,10 @@ pub struct Core {
     /// them was still working in it, keyed to that session. The runner
     /// retries each once, after the session ends.
     pub(crate) deferred_retirements: Mutex<HashMap<StreamId, SessionId>>,
+    /// While automation closes a stream, the workflow step session it just
+    /// stopped, which may still be winding its turn down. It doesn't hold the
+    /// stream open, like an agent closing its own stream.
+    pub(crate) closing_past: Mutex<HashMap<StreamId, SessionId>>,
     /// Which terminal serves each stream's preview.
     pub(crate) previews: crate::previews::Previews,
     /// Environments a session is starting in right now (see `claim_environment`).
@@ -377,6 +381,7 @@ impl Core {
             sessions,
             preparing: Mutex::new(crate::workspace::PreparingState::default()),
             deferred_retirements: Mutex::new(HashMap::new()),
+            closing_past: Mutex::new(HashMap::new()),
             previews: crate::previews::Previews::default(),
             starting: Mutex::new(HashSet::new()),
             viewer: Mutex::new(None),
@@ -2291,7 +2296,7 @@ impl Core {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction()?;
                 if db::require_stream(&tx, stream_id)?.attention != Attention::Done {
-                    Self::check_for_closing(&tx, actor, stream_id)?;
+                    self.check_for_closing(&tx, actor, stream_id)?;
                 }
             }
             self.tear_down_preview(id, stream_id)?;
@@ -2300,7 +2305,7 @@ impl Core {
             let mut stream = db::require_stream(tx, stream_id)?;
             let from = stream.attention;
             if attention == Attention::Done && from != Attention::Done {
-                Self::check_for_closing(tx, actor, stream_id)?;
+                self.check_for_closing(tx, actor, stream_id)?;
             }
             // Closing a done stream again only records a different reason;
             // an unknown historical reason is left alone by a plain Done.
@@ -2423,6 +2428,7 @@ impl Core {
 impl Core {
     /// Refuses closing when the shared completion rule has blockers.
     fn check_for_closing(
+        &self,
         tx: &Transaction<'_>,
         actor: Actor,
         stream_id: StreamId,
@@ -2437,8 +2443,22 @@ impl Core {
             | Actor::External { .. }
             | Actor::Source { .. } => None,
         };
-        if let Some(blocker) = crate::lifecycle::completion_blockers(tx, stream_id, exempt)?.first()
-        {
+        // The workflow step session automation just stopped may still be
+        // winding its turn down, working or showing the approval or question
+        // the stop expired. Nothing of it holds the stream open.
+        let stopped = if matches!(actor, Actor::Automation) {
+            self.closing_past
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)?
+                .get(&stream_id)
+                .copied()
+        } else {
+            None
+        };
+        let blocker = crate::lifecycle::completion_blockers(tx, stream_id, exempt)?
+            .into_iter()
+            .find(|blocker| stopped.is_none() || blocker.session_id() != stopped);
+        if let Some(blocker) = blocker {
             return Err(CoreError::invalid(blocker.message()));
         }
         Ok(())

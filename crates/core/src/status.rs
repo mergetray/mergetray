@@ -183,6 +183,16 @@ pub enum CompletionBlocker {
 }
 
 impl CompletionBlocker {
+    /// The session that blocks, if a session does.
+    pub(crate) const fn session_id(&self) -> Option<SessionId> {
+        match self {
+            Self::Executing { session_id } | Self::AwaitingInput { session_id } => {
+                Some(*session_id)
+            }
+            Self::OpenWork { .. } => None,
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             Self::Executing { .. } => "A session is still working. Stop it first.".to_owned(),

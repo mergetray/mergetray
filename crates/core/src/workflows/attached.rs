@@ -1804,6 +1804,16 @@ pub(super) fn save_approval(
     Ok(())
 }
 
+/// What following the tracked facts leaves to do once the run is saved.
+#[derive(Default)]
+struct Advanced {
+    /// The session of a step the facts interrupted, to stop.
+    stopped: Option<SessionId>,
+    /// The pull request merged and the run ended at an end step that marks
+    /// the stream Done.
+    resolve_stream: bool,
+}
+
 fn apply_advance_destination(
     tx: &rusqlite::Transaction<'_>,
     id: ActionId,
@@ -1812,9 +1822,10 @@ fn apply_advance_destination(
     tracking: Tracking,
     check_wait: Option<&str>,
     now: Timestamp,
-) -> Result<Option<SessionId>, CoreError> {
+) -> Result<Advanced, CoreError> {
     let session = run.running_step().and_then(|step| step.session_id);
     let mut stopped = None;
+    let mut resolve_stream = false;
     match run.destination(tracking, now)? {
         Destination::Move(node) => {
             // The pull request was opened or updated, which is where
@@ -1842,6 +1853,15 @@ fn apply_advance_destination(
                 run.cursor = Some(done.to_owned());
                 run.visit = run.visit.saturating_add(1);
             }
+            resolve_stream = run.cursor_node().is_some_and(|node| {
+                matches!(
+                    node.body,
+                    NodeBody::End {
+                        resolve_stream: true,
+                        ..
+                    }
+                )
+            });
             run.finish(Some(detail), now);
             stopped = session;
         }
@@ -1899,7 +1919,10 @@ fn apply_advance_destination(
             }
         }
     }
-    Ok(stopped)
+    Ok(Advanced {
+        stopped,
+        resolve_stream,
+    })
 }
 
 impl Core {
@@ -2523,11 +2546,11 @@ impl Core {
         } else {
             (None, None)
         };
-        let (run, stopped) = {
+        let (run, advanced) = {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
             let mut run = load(&tx, run_id)?;
-            let stopped = apply_advance_destination(
+            let advanced = apply_advance_destination(
                 &tx,
                 id,
                 &mut run,
@@ -2538,10 +2561,18 @@ impl Core {
             )?;
             settle_unless_running(&tx, &mut run, id, now)?;
             tx.commit()?;
-            (run, stopped)
+            (run, advanced)
         };
-        if let Some(session_id) = stopped {
+        if let Some(session_id) = advanced.stopped {
             self.stop_run_session(session_id)?;
+        }
+        // The run has ended either way. A stream that can't close yet (another
+        // session still working or asking) stays open for the person, and the
+        // refusal stays in the action log.
+        if advanced.resolve_stream
+            && let Err(error) = self.resolve_merged_stream(run.stream_id, advanced.stopped)
+        {
+            tracing::info!(stream_id = %run.stream_id, %error, "merged stream left open");
         }
         if run.state != StreamRunState::Running {
             return self.commit(id, |tx| Ok(updated(load(tx, run_id)?)));
@@ -2561,6 +2592,39 @@ impl Core {
                 settle(&tx, &mut current, Some(id), self.now())?;
             }
             tx.commit()?;
+        }
+        result
+    }
+
+    /// Marks a merged stream Done. The step session the merge just stopped
+    /// may still be ending its turn: it doesn't hold the stream open, and the
+    /// worktree is retired once it has ended.
+    fn resolve_merged_stream(
+        &self,
+        stream_id: StreamId,
+        stopped: Option<SessionId>,
+    ) -> Result<ActionOutcome, CoreError> {
+        if let Some(session_id) = stopped {
+            let _previous = self
+                .closing_past
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)?
+                .insert(stream_id, session_id);
+        }
+        let result = self.dispatch(
+            Actor::Automation,
+            Action::SetAttention {
+                stream_id,
+                change: AttentionChange::Done,
+            },
+        );
+        if let Some(session_id) = stopped {
+            if let Ok(mut closing) = self.closing_past.lock() {
+                let _removed = closing.remove(&stream_id);
+            }
+            if result.is_ok() {
+                self.defer_retirement(stream_id, session_id);
+            }
         }
         result
     }
