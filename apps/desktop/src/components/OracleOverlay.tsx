@@ -422,7 +422,7 @@ function OracleFlyout({
       }}
     >
       <header className="oracle-flyout-header">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <OracleIcon size={22} />
           <div className="flex min-w-0 items-center gap-1.5">
             <h2 className="truncate text-sm font-semibold">Dingus the Oracle</h2>
@@ -434,26 +434,7 @@ function OracleFlyout({
             </span>
           </div>
         </div>
-        <div className="flex items-center gap-1">
-          {tab === "chat" && sessions.length > 1 && (
-            <Select
-              size="standard"
-              label="Oracle conversation"
-              value={activeSession?.id ?? "__new__"}
-              options={[
-                { value: "__new__", label: "New chat" },
-                ...sessions.map(({ session }) => ({
-                  value: session.id,
-                  label: session.title || "Conversation",
-                })),
-              ]}
-              onChange={(value) => {
-                setSelection(
-                  value === "__new__" ? { kind: "new" } : { kind: "session", id: value },
-                );
-              }}
-            />
-          )}
+        <div className="flex shrink-0 items-center gap-1">
           <IconButton
             size="compact"
             label="Oracle chat"
@@ -509,6 +490,26 @@ function OracleFlyout({
           </IconButton>
         </div>
       </header>
+      {tab === "chat" && sessions.length > 1 && (
+        <div className="oracle-conversation-bar">
+          <Select
+            size="standard"
+            fill
+            label="Oracle conversation"
+            value={activeSession?.id ?? "__new__"}
+            options={[
+              { value: "__new__", label: "New chat" },
+              ...sessions.map(({ session }) => ({
+                value: session.id,
+                label: session.title || "Conversation",
+              })),
+            ]}
+            onChange={(value) => {
+              setSelection(value === "__new__" ? { kind: "new" } : { kind: "session", id: value });
+            }}
+          />
+        </div>
+      )}
 
       <div className="oracle-flyout-body">
         {error !== null && (
@@ -532,6 +533,15 @@ function OracleFlyout({
               onShowComment={() => undefined}
               hideOptions
               hideHint
+              configuredChoice={
+                activeSession.provider === config.provider
+                  ? {
+                      model: config.model,
+                      effort: config.effort,
+                      approvalLevel: config.approvalLevel ?? defaultApproval[config.provider],
+                    }
+                  : undefined
+              }
               agentLabel="Dingus"
             />
           </div>

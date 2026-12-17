@@ -254,6 +254,7 @@ export function SessionView({
   onShowInCode,
   hideOptions = false,
   hideHint = false,
+  configuredChoice,
   agentLabel,
 }: {
   sessionId: SessionId;
@@ -267,6 +268,8 @@ export function SessionView({
   hideOptions?: boolean;
   /** Hide the composer keyboard/command hint line at the bottom. */
   hideHint?: boolean;
+  /** External model/effort/approval defaults (e.g. from Oracle settings) applied on the next turn. */
+  configuredChoice?: SessionChoice | undefined;
   /** Override the agent name shown in composer placeholders (e.g. "Oracle"). */
   agentLabel?: string;
 }) {
@@ -281,6 +284,7 @@ export function SessionView({
         onShowInCode={onShowInCode}
         hideOptions={hideOptions}
         hideHint={hideHint}
+        configuredChoice={configuredChoice}
         agentLabel={agentLabel}
       />
     </ImageSession>
@@ -296,6 +300,7 @@ function SessionContent({
   onShowInCode,
   hideOptions,
   hideHint,
+  configuredChoice,
   agentLabel,
 }: {
   sessionId: SessionId;
@@ -306,6 +311,7 @@ function SessionContent({
   onShowInCode: ((path?: string) => void) | undefined;
   hideOptions: boolean;
   hideHint: boolean;
+  configuredChoice: SessionChoice | undefined;
   agentLabel: string | undefined;
 }) {
   const detail = useSessionDetail(sessionId);
@@ -565,7 +571,15 @@ function SessionContent({
     effort: session.reasoningEffort,
     approvalLevel: session.approvalLevel ?? defaultApproval[session.provider],
   };
-  const picked = choice ?? current;
+  const external: SessionChoice | null =
+    configuredChoice === undefined
+      ? null
+      : {
+          model: configuredChoice.model ?? current.model,
+          effort: configuredChoice.effort ?? current.effort,
+          approvalLevel: configuredChoice.approvalLevel ?? current.approvalLevel,
+        };
+  const picked = choice ?? external ?? current;
   const approvalLevel =
     picked.approvalLevel !== current.approvalLevel ? picked.approvalLevel : undefined;
   const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };

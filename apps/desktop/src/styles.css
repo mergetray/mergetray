@@ -14498,6 +14498,15 @@ button.cc-quote:hover:not(:disabled) {
   flex-shrink: 0;
 }
 
+.oracle-conversation-bar {
+  display: flex;
+  min-width: 0;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+  flex-shrink: 0;
+}
+
 .oracle-flyout-body {
   display: flex;
   flex-direction: column;
