@@ -42,8 +42,15 @@ exploded.innerHTML = `<svg viewBox="-1 -11 ${track + 38} 22" width="${track + 38
   <circle class="knob" cx="${track + 9}" cy="0" r="5" />
 </svg>`;
 
-// Framed tightly, so the module fills the height it's given.
-const ROOM = { together: { w: 4.6, h: 3.7 }, apart: { w: 9.6, h: 9.6 } };
+// Together, the module is drawn at MODULE_SCALE of the height the page leaves
+// it. The canvas is only as tall as the module plus a little room (ROOM_SCALE
+// of the canvas is module), so the content below comes up into view.
+const MODULE_SCALE = 0.75 * 0.75;
+const ROOM_SCALE = 0.8;
+const ROOM = {
+  together: { w: 4.6 / ROOM_SCALE, h: 3.7 / ROOM_SCALE },
+  apart: { w: 9.6, h: 9.6 },
+};
 
 // The stylesheet sizes the module from the viewport's height. Together, it
 // leaves room for everything above it and the harness strip below.
@@ -71,6 +78,7 @@ const measure = () => {
   const px = (n) => `${Math.round(n)}px`;
   host.style.setProperty("--above", px(above));
   host.style.setProperty("--below", px(below));
+  host.style.setProperty("--closed-scale", String(MODULE_SCALE / ROOM_SCALE));
   host.style.setProperty(
     "--closed-cap",
     px((box.width * ROOM.together.h) / ROOM.together.w),
@@ -88,11 +96,9 @@ if (typeof ResizeObserver !== "undefined") {
   new ResizeObserver(() => howItWorks.update()).observe(host);
 }
 
-// Opening scrolls until the whole module is in the window, and no further than
-// its top. Closing goes back to the top of the page, unless the reader has
-// scrolled past the module. The scroll starts from where the page is and
-// follows the parts, since the page is only tall enough once the module has
-// grown. Scrolling by hand stops it.
+// Opening grows the module in place (no scrolling). Closing goes back to the
+// top of the page as the parts come together, unless the reader has scrolled
+// past the module. Scrolling by hand stops it.
 let following = 0;
 const stopFollowing = () => {
   cancelAnimationFrame(following);
@@ -100,48 +106,44 @@ const stopFollowing = () => {
 };
 for (const type of ["wheel", "touchmove", "keydown"])
   window.addEventListener(type, stopFollowing, { passive: true });
-// The open height, as the stylesheet resolves it.
-const openHeight = () => {
-  const probe = document.createElement("div");
-  probe.style.cssText =
-    "position:absolute;visibility:hidden;width:0;height:var(--open)";
-  host.append(probe);
-  const height = probe.getBoundingClientRect().height;
-  probe.remove();
-  return height;
-};
 const progressNow = () =>
   parseFloat(host.style.getPropertyValue("--exploded-progress")) || 0;
 const scrollFor = (apart) => {
   stopFollowing();
-  const box = host.getBoundingClientRect();
+  // Opening never scrolls: the module grows down from where it is and pushes
+  // the page below it down, so the headline and tagline stay in place.
+  // Closing goes back to the top as it shrinks, unless the reader has
+  // scrolled past the module.
+  if (apart) return;
   const from = window.scrollY;
-  let to = 0;
-  if (apart) {
-    const open = openHeight();
-    to = Math.max(
-      0,
-      Math.min(
-        box.top + from - 16,
-        box.top + from + open + 16 - window.innerHeight,
-      ),
-    );
-  } else if (box.bottom <= 0) {
-    return;
-  }
-  if (to === from) return;
-  const end = apart ? 1 : 0;
+  if (from === 0 || host.getBoundingClientRect().bottom <= 0) return;
   const start = progressNow();
   const follow = () => {
-    const progress = progressNow();
-    const t =
-      start === end
-        ? 1
-        : Math.min(1, Math.max(0, (progress - start) / (end - start)));
-    window.scrollTo(0, from + (to - from) * t);
+    const t = start === 0 ? 1 : Math.min(1, Math.max(0, 1 - progressNow() / start));
+    window.scrollTo(0, from * (1 - t));
     following = t < 1 ? requestAnimationFrame(follow) : 0;
   };
   following = requestAnimationFrame(follow);
+};
+
+// Where each part of the module, apart, links to on the page.
+const PART_SECTIONS = {
+  Stream: "#how-streams",
+  Plan: "#how-plan",
+  Context: "#how-plan",
+  Build: "#how-build",
+  Review: "#how-review",
+  Worktree: "#how-streams",
+  "Pull request": "#how-pull-request",
+  Controls: "#how-workflows",
+  "Next step": "#how-workflows",
+  Workflow: "#how-workflows",
+  "By hand": "#how-workflows",
+  "On a schedule": "#how-workflows",
+  "On an event": "#how-workflows",
+  Codex: ".harnesses",
+  "Claude Code": ".harnesses",
+  Pi: ".harnesses",
 };
 
 // Together, the module beckons with a faint shimmer every ten seconds.
@@ -168,6 +170,25 @@ try {
       apart = isApart;
       exploded.setAttribute("aria-checked", String(apart));
       scrollFor(apart);
+    },
+    // Apart, a part with a section of its own links down to it, and says so.
+    partLink: (name) => {
+      const selector = PART_SECTIONS[name];
+      if (!apart || !selector) return null;
+      const target = document.querySelector(selector);
+      const label =
+        target?.id === undefined || target.id === ""
+          ? "Bring your own subscription"
+          : document.querySelector(`.how-tabs a[href="#${target.id}"]`)?.textContent;
+      return label ? `↓ ${label}` : null;
+    },
+    onPart: (name) => {
+      const selector = PART_SECTIONS[name];
+      const target = selector ? document.querySelector(selector) : null;
+      if (!target) return false;
+      stopFollowing();
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      return true;
     },
   });
   exploded.addEventListener("click", handle.toggle);

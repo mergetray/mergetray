@@ -1,0 +1,3746 @@
+diff --git a/apps/desktop/src/App.tsx b/apps/desktop/src/App.tsx
+index f9481ec..2a6d869 100644
+--- a/apps/desktop/src/App.tsx
++++ b/apps/desktop/src/App.tsx
+@@ -79,6 +79,7 @@ import {
+   pushEntry,
+   startHistory,
+ } from "./lib/history";
++import { WEBSITE_DEMO } from "./lib/websiteDemo";
+ import { readStored, writeStored } from "./lib/storage";
+ import { handleSubmitShortcut } from "./lib/submitShortcut";
+ import type { AutomateTab } from "./lib/workflow/automate";
+@@ -897,6 +898,8 @@ function BuildStatus() {
+   const diagnostics = useDiagnostics();
+   const updateStatus = useAppUpdateStatus();
+   if (backend.kind === "mock") {
++    // The website's embedded demo shows the app as it looks installed.
++    if (WEBSITE_DEMO) return null;
+     return <span className="status-mock">Browser preview · mock data, nothing is saved</span>;
+   }
+   const build = diagnostics.data?.build;
+diff --git a/apps/desktop/src/api/index.ts b/apps/desktop/src/api/index.ts
+index aa247c7..783d8de 100644
+--- a/apps/desktop/src/api/index.ts
++++ b/apps/desktop/src/api/index.ts
+@@ -4,13 +4,14 @@ import { tauriBackend } from "./tauri";
+ 
+ /**
+  * Inside the desktop app this is the Rust core. In a plain browser during
+- * development (`pnpm dev:web`) it lazily loads an in-memory mock so production
+- * desktop bundles never ship or eagerly seed the mock backend.
++ * development (`pnpm dev:web`), and in the website's demo (`--mode demo`), it
++ * lazily loads an in-memory mock, so production desktop bundles never ship or
++ * eagerly seed the mock backend.
+  */
+ const driver: Backend =
+   "__TAURI_INTERNALS__" in window
+     ? tauriBackend
+-    : import.meta.env.DEV
++    : import.meta.env.DEV || import.meta.env.MODE === "demo"
+       ? (await import("./mock")).mockBackend
+       : tauriBackend;
+ 
+diff --git a/apps/desktop/src/api/mock.ts b/apps/desktop/src/api/mock.ts
+index 557afac..37f6ce2 100644
+--- a/apps/desktop/src/api/mock.ts
++++ b/apps/desktop/src/api/mock.ts
+@@ -1,4 +1,5 @@
+ import { SESSION_PROVIDERS } from "../lib/sessionProviders";
++import type { AttachedWorkflowView } from "../bindings/AttachedWorkflowView";
+ import type { ApprovalLevel } from "../bindings/ApprovalLevel";
+ import type { StreamWorkflowInstance } from "../bindings/StreamWorkflowInstance";
+ import type { StreamWorkflowView } from "../bindings/StreamWorkflowView";
+@@ -15,6 +16,8 @@ import {
+   seedMockReview,
+   findMockComment,
+   addMockReview,
++  parseUnifiedDiff,
++  setMockCodeChanges,
+ } from "./mockCode";
+ import type { UpdateStatus } from "../bindings/UpdateStatus";
+ import { repositoryLabel, repositoryName } from "../lib/repository";
+@@ -81,6 +84,7 @@ import type { Settings } from "../bindings/Settings";
+ import type { SessionSummary } from "../bindings/SessionSummary";
+ import type { SessionTurn } from "../bindings/SessionTurn";
+ import { DAY, HOUR } from "../lib/format";
++import { WEBSITE_DEMO } from "../lib/websiteDemo";
+ import { sourceFacts } from "../lib/sources";
+ import { BackendError, type Backend, type FailWith, type ToolMenuEntry } from "./backend";
+ import { applyCommentChange, newCommentState, previewInInbox } from "./optimistic";
+@@ -91,7 +95,8 @@ import {
+   mergeBlocker,
+   needsReviewRequest,
+ } from "./mockPulls";
+-import { createAttachedWorkflowsMock } from "./mockAttachedWorkflows";
++import { createAttachedWorkflowsMock, SEMI_AUTOMATIC_WORKFLOW } from "./mockAttachedWorkflows";
++import homepageDiff from "./fixtures/homepage.diff?raw";
+ import { mockContext } from "./mockContext";
+ import { mockContextComments } from "./mockContextComments";
+ import { applyAgentPreference, withAgentPreferences } from "../lib/agentPreference";
+@@ -113,6 +118,13 @@ const MOCK_AVATARS = Object.fromEntries(
+ const repositories: RepositoryView[] = [];
+ const streams: Stream[] = [];
+ const links: StreamLink[] = [];
++
++/** The website's picture leaves the workflow's buttons out of the stream header. */
++function demoView(view: AttachedWorkflowView): AttachedWorkflowView {
++  return WEBSITE_DEMO ? { ...view, actions: [] } : view;
++}
++/** Streams a page can open by name with `?stream=`, like the website's demo. */
++const namedStreams = new Map<string, StreamId>();
+ const commentStates: CommentState[] = [];
+ const actions: ActionRecord[] = [];
+ const events: Event[] = [];
+@@ -697,6 +709,8 @@ const attachedMock = createAttachedWorkflowsMock(
+     streamWorkflows.get(streamId)?.stage === "revise" ||
+     unpublishedHeads.has(streamId) ||
+     hasUncommittedChanges(streamId),
++  (streamId) =>
++    mockSessions.some((m) => m.session.streamId === streamId && m.session.state === "working"),
+ );
+ const workflowsMock = mockWorkflows({
+   fail,
+@@ -1748,10 +1762,19 @@ function mockReadiness(stream: Stream): Readiness {
+     actions: mockSteps(stream, rule, category, target),
+   });
+   const attached = attachedMock.activity(stream.id);
++  // As in the core, a running step says which agent is doing its work.
++  const workingAgent = mockSessions.find(
++    (m) =>
++      m.session.streamId === stream.id &&
++      m.session.endedAt === null &&
++      m.session.state === "working",
++  );
+   if (attached !== null)
+     return make(
+       attached.busy ? "working" : "needs_you",
+-      attached.text,
++      attached.busy && workingAgent !== undefined
++        ? `${agentName(workingAgent.session)} is working`
++        : attached.text,
+       { kind: "nothing" },
+       attached.busy ? "workflow_working" : "workflow_stopped",
+     );
+@@ -5123,9 +5146,15 @@ function execute(action: Action, notify = true): ActionOutcome {
+ 
+ function seed() {
+   if (new URLSearchParams(window.location.search).has("empty")) return;
+-  const repository = execute({ type: "register_repository", path: "/Users/demo/code/widgets" });
++  // The website's demo is MergeTray working on its own website.
++  const repository = execute({
++    type: "register_repository",
++    path: WEBSITE_DEMO ? "/Users/demo/code/mergetray" : "/Users/demo/code/widgets",
++  });
+   if (repository.type !== "repository_registered") return;
+-  repository.repository.repo = { owner: "acme", name: "widgets" };
++  repository.repository.repo = WEBSITE_DEMO
++    ? { owner: "mergetray", name: "mergetray" }
++    : { owner: "acme", name: "widgets" };
+   const repositoryId = repository.repository.id;
+   const create = (
+     title: string,
+@@ -5144,6 +5173,15 @@ function seed() {
+     });
+     return outcome.type === "stream_created" ? outcome.stream.id : "";
+   };
++  if (WEBSITE_DEMO) {
++    // A small, calm world: this stream, and three that need you.
++    seedTheirPullRequest(repositoryId, 36, "Faster session restore", "ana", true);
++    create("Docs search", "Search across every guide in the docs.", null);
++    create("Updates feed", "Publish release notes as an RSS feed.", null);
++    workflowsMock.seed(repositoryId, Date.now());
++    seedHomepage(create);
++    return;
++  }
+   const checkout = create(
+     "A smoother checkout",
+     "Make it easier for new students to choose a package and finish booking.",
+@@ -5231,6 +5269,164 @@ function seed() {
+   });
+ }
+ 
++/** A version of the Homepage stream's own context doc. */
++const HOMEPAGE_CONTEXT = [
++  "## Early guidance",
++  "",
++  "Replace the content in **How it works** on the home page, with a section for each of these:",
++  "",
++  "- **Streams:** everything in one place. Customizable, multi-screen layouts.",
++  "- **The planning loop:** rich Markdown that people and agents both edit, threaded comments, and context from GitHub or Linear.",
++  "- **Build:** an agent builds from the plan, or writes it as it goes, and leaves notes and checklists.",
++  "- **The review loop:** another agent reviews the work before it's a pull request, a third addresses the findings, and it repeats until it's clean.",
++  "- **The PR loop:** a generated description, a draft or ready pull request, and checks and comments synced back as threads.",
++  "- **Workflows:** observe and control every step, or automate everything. Routines start streams from triggers.",
++  "- **Bring your own harness:** you already pay for it.",
++  "",
++  "## Plan",
++  "",
++  "Keep the scroll spine. Seven beats, each with an eyebrow, a heading, a sentence or two, and a figure. Figures use the app's own labels and icons: **Needs you**, **Agent review**, **Blocking / Nit**, **Create draft PR**, **Manual / Semi-automatic / Teammate PR**.",
++  "",
++  "Streams shows the app itself: the browser mock, built into `/demo/` and embedded on the page.",
++  "",
++  "## Verification",
++  "",
++  "- [x] Walk every beat in dark and light",
++  "- [x] Reduced motion shows each figure finished",
++  "- [x] `./scripts/check.sh --lane website`",
++  "- [ ] Full `./scripts/check.sh` before committing",
++  "- [ ] Mobile layout",
++].join("\n");
++
++/**
++ * The website's demo (`?demo&stream=homepage`): the change that built it. Its
++ * context is a version of that stream's plan, its session the build, and its
++ * code the real diff. To refresh the diff, from the repository root:
++ *
++ *   { git diff -- . ':(exclude)apps/desktop/src/api/fixtures'
++ *     git ls-files --others --exclude-standard | grep -v fixtures/ |
++ *       xargs -n1 git diff --no-index -- /dev/null; } > apps/desktop/src/api/fixtures/homepage.diff
++ */
++function seedHomepage(create: (title: string, intent: string, parentId: string | null) => string) {
++  const id = create("Homepage", "Rewrite the home page's How it works.", null);
++  namedStreams.set("homepage", id);
++  const files = parseUnifiedDiff(homepageDiff);
++  setMockCodeChanges(id, files);
++  execute({
++    type: "edit_context",
++    streamId: id,
++    baseRevision: contextMock.state(id).revision,
++    markdown: HOMEPAGE_CONTEXT,
++    reason: "",
++  });
++  // On Semi-automatic and past Planning, as Build it leaves a stream: the build
++  // step runs while Claude Code works.
++  execute({ type: "attach_workflow", streamId: id, workflowId: SEMI_AUTOMATIC_WORKFLOW });
++  streamWorkflows.set(id, { template: "deliver", stage: "implement" });
++  attachedMock.build(id);
++  const outcome = execute({
++    type: "start_session",
++    executionPolicy: { kind: "ordinary" },
++    provider: "claude_code",
++    streamId: id,
++    prompt:
++      "Implement the stream's intent from the context doc, following the repository instructions. Run the relevant checks and leave your changes uncommitted for review.",
++    files: [],
++    model: null,
++    effort: null,
++  });
++  if (outcome.type === "session_started") {
++    threadsMock.add(
++      findStream(id),
++      contextMock.state(id).revision,
++      { actor: "agent", sessionId: outcome.session.id },
++      null,
++      "Plan",
++      null,
++      "Approach: build each figure in the website from the app's own markup and copy, rather than mounting the desktop components, which need a backend. Streams embeds the real app on its browser mock instead.",
++      Date.now() - 12 * 60_000,
++    );
++  }
++  const edits = (paths: (path: string) => boolean): SessionItem => ({
++    type: "file_change",
++    status: "completed",
++    changes: files
++      .filter((file) => paths(file.path))
++      .map((file) => ({
++        path: file.path,
++        kind: file.isNew ? "add" : "update",
++        additions: file.additions,
++        deletions: file.deletions,
++        diff: file.diff.slice(0, 4000),
++      })),
++  });
++  const cwd = "/Users/demo/.mergetray/worktrees/homepage";
++  scriptPreviewTurn(outcome, (m, turnId) => {
++    playTurn(
++      m,
++      turnId,
++      [
++        ...[
++          "apps/website/index.html",
++          "apps/website/how-it-works.js",
++          "apps/website/style.css",
++        ].map((detail) => () => {
++          addItem(m, turnId, { type: "tool_call", name: "Read", status: "completed", detail });
++        }),
++        () => {
++          addItem(m, turnId, {
++            type: "agent_message",
++            text: "Seven beats on the spine, each with a figure built from the app's own labels and icons. Streams embeds the real app, on its browser mock, at /demo/.",
++            finalAnswer: false,
++          });
++        },
++        () => {
++          addItem(
++            m,
++            turnId,
++            edits((path) => path.startsWith("apps/website/")),
++          );
++        },
++        () => {
++          addItem(m, turnId, {
++            type: "command",
++            command: "./scripts/check.sh --lane website",
++            cwd,
++            status: "completed",
++            exitCode: 0,
++            output: "website build\nscript tests\n\nAll checks passed.",
++            outputTruncated: false,
++          });
++        },
++        () => {
++          addItem(
++            m,
++            turnId,
++            edits((path) => !path.startsWith("apps/website/")),
++          );
++        },
++        () => {
++          notify(m, {
++            type: "item_started",
++            itemId: crypto.randomUUID(),
++            item: {
++              type: "command",
++              command: "./scripts/check.sh --lane desktop",
++              cwd,
++              status: "in_progress",
++              exitCode: null,
++              output: "",
++              outputTruncated: false,
++            },
++          });
++        },
++      ],
++      // Settled by the time the website shows it.
++      1,
++    );
++  });
++}
++
+ /**
+  * Three triggers: Grafana alerts over HTTP, with a few deliveries; issues
+  * labeled agent on GitHub, polling; and production deploys on GitHub,
+@@ -6109,13 +6305,15 @@ export const mockBackend: Backend = {
+       return {
+         readSources: readingSources(streamId),
+         streamWorkflow: mockStreamWorkflow(streamId),
+-        attachedWorkflow: attachedMock.view(
+-          streamId,
+-          stream.repositoryId,
+-          settings.defaultAgent ?? "codex",
+-          activeRules,
+-          interruptActions,
+-          hasContext,
++        attachedWorkflow: demoView(
++          attachedMock.view(
++            streamId,
++            stream.repositoryId,
++            settings.defaultAgent ?? "codex",
++            activeRules,
++            interruptActions,
++            hasContext,
++          ),
+         ),
+         context: contextMock.state(stream.id),
+         contextThreads: threadsMock.threads(stream.id),
+@@ -6604,7 +6802,17 @@ export const mockBackend: Backend = {
+   },
+   onStreamGitChanged: () => Promise.resolve(() => undefined),
+   // The browser preview has no URL scheme, command line, notifications, or app menu.
+-  onLink: () => Promise.resolve(() => undefined),
++  // `?stream=<name>` opens a named seeded stream, the way a link would.
++  onLink: (listener) => {
++    const name = new URLSearchParams(window.location.search).get("stream");
++    const streamId = name === null ? undefined : namedStreams.get(name);
++    if (streamId !== undefined) {
++      setTimeout(() => {
++        listener({ kind: "open", target: { kind: "stream", streamId } });
++      }, 0);
++    }
++    return Promise.resolve(() => undefined);
++  },
+   setToolsMenu: (entries) => {
+     toolsMenuEntries = entries;
+     return Promise.resolve();
+diff --git a/apps/desktop/src/api/mockAttachedWorkflows.ts b/apps/desktop/src/api/mockAttachedWorkflows.ts
+index b67fb92..827b58e 100644
+--- a/apps/desktop/src/api/mockAttachedWorkflows.ts
++++ b/apps/desktop/src/api/mockAttachedWorkflows.ts
+@@ -27,6 +27,8 @@ import { validate } from "./mockWorkflows";
+ 
+ const MANUAL = "00000000-0000-7002-8000-000000000001";
+ const SEMI = "00000000-0000-7002-8000-000000000002";
++/** The shipped Semi-automatic workflow, for seeding streams that use it. */
++export const SEMI_AUTOMATIC_WORKFLOW = SEMI;
+ const TEAMMATE_PR = "00000000-0000-7002-8000-000000000003";
+ const STEP_MILLIS = 2500;
+ 
+@@ -309,6 +311,8 @@ export function createAttachedWorkflowsMock(
+   /** The pull request's state, which moves a run as it does in the core. */
+   pullState: (streamId: string) => "open" | "closed" | "merged" | null,
+   isRevising: (streamId: string) => boolean,
++  /** Whether an agent is working in the stream; a running step waits for it, as in the core. */
++  isWorking: (streamId: string) => boolean,
+ ) {
+   const runs = new Map<string, StreamRun>();
+   const defaults = new Map<string, string>();
+@@ -404,24 +408,27 @@ export function createAttachedWorkflowsMock(
+     record(run, cursor, "running", automatic);
+     const { visit } = run;
+     const check = body(run)?.kind === "check";
+-    setTimeout(
+-      () => {
+-        if (run.state !== "running" || run.visit !== visit) return;
+-        const step = run.steps.at(-1);
+-        if (step !== undefined) {
+-          step.status = "succeeded";
+-          step.finishedAt = Date.now();
+-        }
+-        const current = body(run);
+-        if (current?.kind === "agent_task" && current.purpose === "local_review")
+-          reviewed.set(run.streamId, (reviewed.get(run.streamId) ?? 0) + 1);
+-        if (check) follow(run, (reviewed.get(run.streamId) ?? 0) % 2 === 1 ? "findings" : "clean");
+-        else follow(run, "next");
+-        if (run.switchTo !== null) replace(run, run.switchTo.definition);
+-        changed();
+-      },
+-      check ? 0 : STEP_MILLIS,
+-    );
++    const settle = () => {
++      if (run.state !== "running" || run.visit !== visit) return;
++      // The core settles a step from its session, so it runs while the agent works.
++      if (!check && isWorking(run.streamId)) {
++        setTimeout(settle, STEP_MILLIS);
++        return;
++      }
++      const step = run.steps.at(-1);
++      if (step !== undefined) {
++        step.status = "succeeded";
++        step.finishedAt = Date.now();
++      }
++      const current = body(run);
++      if (current?.kind === "agent_task" && current.purpose === "local_review")
++        reviewed.set(run.streamId, (reviewed.get(run.streamId) ?? 0) + 1);
++      if (check) follow(run, (reviewed.get(run.streamId) ?? 0) % 2 === 1 ? "findings" : "clean");
++      else follow(run, "next");
++      if (run.switchTo !== null) replace(run, run.switchTo.definition);
++      changed();
++    };
++    setTimeout(settle, check ? 0 : STEP_MILLIS);
+   }
+ 
+   function startStateAction(run: StreamRun, rule: StateActionRule, automatic: boolean) {
+@@ -599,8 +606,22 @@ export function createAttachedWorkflowsMock(
+         unavailable: null,
+         provider: null,
+       });
+-      const firstAvailable = actions.find((item) => item.unavailable === null);
+-      if (firstAvailable !== undefined) firstAvailable.primary = true;
++      // As in the core (attached_view.rs): Take over switches to Manual, and
++      // neither interrupt is the main action.
++      if (run.workflowId !== MANUAL && run.switchTo === null)
++        actions.push({
++          id: `interrupt:take_over:${run.id}`,
++          label: "Take over",
++          source: { kind: "interrupt" },
++          action: runCta("Take over", {
++            type: "attach_workflow",
++            streamId: run.streamId,
++            workflowId: MANUAL,
++          }),
++          primary: false,
++          unavailable: null,
++          provider: null,
++        });
+       return actions;
+     }
+ 
+diff --git a/apps/desktop/src/api/mockCode.ts b/apps/desktop/src/api/mockCode.ts
+index 53b08c9..b3f1544 100644
+--- a/apps/desktop/src/api/mockCode.ts
++++ b/apps/desktop/src/api/mockCode.ts
+@@ -11,6 +11,101 @@ import type { CodeComment } from "../bindings/CodeComment";
+ 
+ const states = new Map<string, { files: CodeFile[]; commits: StreamCode["commits"] }>();
+ 
++/** A file from a real `git diff`, with its own diff text for a session's edit rows. */
++export type DiffFile = CodeFile & { diff: string };
++
++/** Files from a unified diff (`git diff`), so a stream can show real changes. */
++export function parseUnifiedDiff(text: string): DiffFile[] {
++  const files: DiffFile[] = [];
++  let file: DiffFile | null = null;
++  let hunk: CodeFile["hunks"][number] | null = null;
++  let oldLine = 0;
++  let newLine = 0;
++  for (const line of text.split("\n")) {
++    if (line.startsWith("diff --git ")) {
++      file = {
++        path: / b\/(.+)$/.exec(line)?.[1] ?? "",
++        oldPath: null,
++        isNew: false,
++        staging: "unstaged",
++        binary: false,
++        conflicted: false,
++        comments: [],
++        additions: 0,
++        deletions: 0,
++        hunks: [],
++        diff: "",
++      };
++      files.push(file);
++      hunk = null;
++      continue;
++    }
++    if (file === null) continue;
++    if (line.startsWith("new file mode")) file.isNew = true;
++    const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
++    if (header) {
++      oldLine = Number(header[1]);
++      newLine = Number(header[2]);
++      hunk = { header: line, lines: [] };
++      file.hunks.push(hunk);
++      file.diff += `${line}\n`;
++      continue;
++    }
++    if (hunk === null) continue;
++    if (line.startsWith("+")) {
++      hunk.lines.push({ kind: "addition", oldLine: null, newLine: newLine++, text: line.slice(1) });
++      file.additions += 1;
++    } else if (line.startsWith("-")) {
++      hunk.lines.push({ kind: "deletion", oldLine: oldLine++, newLine: null, text: line.slice(1) });
++      file.deletions += 1;
++    } else if (line.startsWith(" ")) {
++      hunk.lines.push({
++        kind: "context",
++        oldLine: oldLine++,
++        newLine: newLine++,
++        text: line.slice(1),
++      });
++    } else if (line.startsWith("\\ ")) {
++      hunk.lines.push({ kind: "no_newline", oldLine: null, newLine: null, text: line.slice(2) });
++    } else {
++      continue;
++    }
++    file.diff += `${line}\n`;
++  }
++  return files;
++}
++
++/** Streams that show real, uncommitted changes instead of the sample checkout. */
++const realChanges = new Map<string, CodeFile[]>();
++
++export function setMockCodeChanges(streamId: string, files: CodeFile[]) {
++  realChanges.set(streamId, files);
++}
++
++function realCode(
++  environment: Environment,
++  scope: CodeScope,
++  session: { id: string; title: string } | null,
++  files: CodeFile[],
++): StreamCode {
++  return {
++    branch: environment.branch,
++    baseBranch: environment.baseRef,
++    baseCommit: environment.baseCommit,
++    commits: [],
++    uncommittedFiles: files.length,
++    stagedFiles: 0,
++    unstagedFiles: files.length,
++    untrackedFiles: files.filter((file) => file.isNew).length,
++    files: scope.type === "staged" || (scope.type === "last_turn" && session === null) ? [] : files,
++    excludedPaths: [],
++    lastTurn: null,
++    reviews: mockReviews(environment.streamId),
++    openComments: 0,
++    unlistedComments: [],
++  };
++}
++
+ const sha = "a13bc902d3e43de86f556b60897aadc672168a44";
+ 
+ export function mockCode(
+@@ -19,6 +114,8 @@ export function mockCode(
+   /** A session on the stream, for the last turn to come from. */
+   session: { id: string; title: string } | null,
+ ): StreamCode {
++  const real = realChanges.get(environment.streamId);
++  if (real !== undefined) return realCode(environment, scope, session, real);
+   const lines: CodeLine[] = [];
+   const source = [
+     'import { buildOrder, pay, validate } from "./orders";',
+diff --git a/apps/desktop/src/components/AttentionMenu.tsx b/apps/desktop/src/components/AttentionMenu.tsx
+index 4a7a532..27d1826 100644
+--- a/apps/desktop/src/components/AttentionMenu.tsx
++++ b/apps/desktop/src/components/AttentionMenu.tsx
+@@ -8,6 +8,7 @@ import { useState } from "react";
+ import { hoursFromNow, morningAfter, nextMonday } from "../lib/format";
+ import { snoozeLabel } from "../lib/snooze";
+ import { Button } from "./Button";
++import { IconButton } from "./IconButton";
+ import { ArchiveIcon, SnoozeIcon } from "./Icons";
+ import { Menu, type MenuEntry } from "./Menu";
+ import { Modal } from "./Modal";
+@@ -170,17 +171,15 @@ export function AttentionMenu({
+         />
+       )}
+       {archivable && (
+-        <span className="attention-archive">
+-          <Button
+-            variant="outline"
+-            size="standard"
+-            iconLeft={<ArchiveIcon />}
+-            disabled={disabled}
+-            onClick={onArchive}
+-          >
+-            Archive
+-          </Button>
+-        </span>
++        <IconButton
++          size="standard"
++          label="Archive"
++          title="Archive"
++          disabled={disabled}
++          onClick={onArchive}
++        >
++          <ArchiveIcon />
++        </IconButton>
+       )}
+       {noting && note !== undefined && (
+         <SnoozeNoteDialog
+diff --git a/apps/desktop/src/components/SessionView.tsx b/apps/desktop/src/components/SessionView.tsx
+index a6d03dc..c995c53 100644
+--- a/apps/desktop/src/components/SessionView.tsx
++++ b/apps/desktop/src/components/SessionView.tsx
+@@ -1,4 +1,5 @@
+ import { SESSION_PROVIDERS } from "../lib/sessionProviders";
++import { WEBSITE_DEMO } from "../lib/websiteDemo";
+ import { closestDialog } from "../lib/keyboardTargets";
+ import { TextInput } from "./TextInput";
+ import { TextArea } from "./TextArea";
+@@ -829,7 +830,7 @@ function SessionContent({
+           }
+           onChoiceChange={setChoice}
+           onSubmit={send}
+-          onQueue={active && steerable ? queue : undefined}
++          onQueue={active && steerable && !WEBSITE_DEMO ? queue : undefined}
+           placeholder={
+             active
+               ? steerable
+diff --git a/apps/desktop/src/components/StreamGitMenu.tsx b/apps/desktop/src/components/StreamGitMenu.tsx
+index a1c3cfb..f664974 100644
+--- a/apps/desktop/src/components/StreamGitMenu.tsx
++++ b/apps/desktop/src/components/StreamGitMenu.tsx
+@@ -157,7 +157,7 @@ export function StreamGitMenu({
+         label={pr !== null ? `PR #${String(pr.number)}` : "Git"}
+         title={pr !== null ? `Git and pull request #${String(pr.number)}` : "Git and pull request"}
+         icon={pr !== null ? <PullRequestIcon /> : <BranchIcon />}
+-        variant="outline"
++        variant="ghost"
+         size="standard"
+         align="end"
+         disabled={dispatch.isPending}
+diff --git a/apps/desktop/src/lib/storage.ts b/apps/desktop/src/lib/storage.ts
+index be3c53e..a702c15 100644
+--- a/apps/desktop/src/lib/storage.ts
++++ b/apps/desktop/src/lib/storage.ts
+@@ -1,8 +1,17 @@
++import { WEBSITE_DEMO } from "./websiteDemo";
++
+ /**
+  * Browser storage for conveniences like the last view or a sidebar's width.
+  * Storage may be unavailable; then nothing is remembered, which is fine.
++ *
++ * The website's demo remembers in memory only. In development it shares an
++ * origin with the browser preview, so it must neither read nor change what
++ * the preview saved; each load starts from the defaults.
+  */
++const memory = WEBSITE_DEMO ? new Map<string, string>() : null;
++
+ export function readStored(key: string): string | null {
++  if (memory) return memory.get(key) ?? null;
+   try {
+     return localStorage.getItem(key);
+   } catch {
+@@ -11,6 +20,10 @@ export function readStored(key: string): string | null {
+ }
+ 
+ export function writeStored(key: string, value: string): void {
++  if (memory) {
++    memory.set(key, value);
++    return;
++  }
+   try {
+     localStorage.setItem(key, value);
+   } catch {
+@@ -19,6 +32,10 @@ export function writeStored(key: string, value: string): void {
+ }
+ 
+ export function forgetStored(key: string): void {
++  if (memory) {
++    memory.delete(key);
++    return;
++  }
+   try {
+     localStorage.removeItem(key);
+   } catch {
+diff --git a/apps/desktop/src/styles.css b/apps/desktop/src/styles.css
+index f282b65..a65616e 100644
+--- a/apps/desktop/src/styles.css
++++ b/apps/desktop/src/styles.css
+@@ -2539,16 +2539,6 @@
+   gap: 2px;
+ }
+ 
+-/* Separate the bordered Archive button from preceding bare utility icon buttons. */
+-.stream-utility-actions > button + .attention-controls > .attention-archive,
+-.attention-controls > button + .attention-archive {
+-  display: inline-flex;
+-  align-items: center;
+-  margin-left: 6px;
+-  padding-left: 10px;
+-  border-left: 1px solid var(--border);
+-}
+-
+ /* ---- Action log ------------------------------------------------------------ */
+ 
+ .action-list {
+@@ -3459,6 +3449,11 @@ button.action-summary:hover .action-chevron {
+   color: var(--text);
+ }
+ 
++/* The website's demo is a picture: no menu for the tabs that don't fit. */
++.website-demo .stream-tool-dock .dv-tabs-overflow-dropdown-default {
++  display: none;
++}
++
+ .stream-tool-dock[data-dragging] .dv-tab {
+   cursor: grabbing;
+ }
+diff --git a/apps/desktop/vite.website.config.ts b/apps/desktop/vite.website.config.ts
+index acf144d..77138fb 100644
+--- a/apps/desktop/vite.website.config.ts
++++ b/apps/desktop/vite.website.config.ts
+@@ -29,10 +29,33 @@ function docsInDevelopment(): Plugin {
+   };
+ }
+ 
++/**
++ * The homepage embeds the app on its browser mock at /demo/ (built with
++ * `--mode demo` by scripts/build-website.mjs). In development, run
++ * `pnpm dev:web` too; /demo links go to its server.
++ */
++function demoInDevelopment(): Plugin {
++  return {
++    name: "mergetray-demo-redirect",
++    configureServer(server) {
++      server.middlewares.use((request, response, next) => {
++        const url = request.url ?? "";
++        if (url !== "/demo" && !url.startsWith("/demo/") && !url.startsWith("/demo?")) {
++          next();
++          return;
++        }
++        response.statusCode = 302;
++        response.setHeader("Location", `http://localhost:1420/${url.replace(/^\/demo\/?/, "")}`);
++        response.end();
++      });
++    },
++  };
++}
++
+ export default mergeConfig(
+   app,
+   defineConfig({
+-    plugins: [docsInDevelopment()],
++    plugins: [docsInDevelopment(), demoInDevelopment()],
+     root: site(""),
+     server: {
+       // The docs link here, and this redirects to them, by IPv4 address
+diff --git a/apps/website/homepage.js b/apps/website/homepage.js
+index be8d4e6..e85a0a0 100644
+--- a/apps/website/homepage.js
++++ b/apps/website/homepage.js
+@@ -42,8 +42,15 @@ exploded.innerHTML = `<svg viewBox="-1 -11 ${track + 38} 22" width="${track + 38
+   <circle class="knob" cx="${track + 9}" cy="0" r="5" />
+ </svg>`;
+ 
+-// Framed tightly, so the module fills the height it's given.
+-const ROOM = { together: { w: 4.6, h: 3.7 }, apart: { w: 9.6, h: 9.6 } };
++// Together, the module is drawn at MODULE_SCALE of the height the page leaves
++// it. The canvas is only as tall as the module plus a little room (ROOM_SCALE
++// of the canvas is module), so the content below comes up into view.
++const MODULE_SCALE = 0.75 * 0.75;
++const ROOM_SCALE = 0.8;
++const ROOM = {
++  together: { w: 4.6 / ROOM_SCALE, h: 3.7 / ROOM_SCALE },
++  apart: { w: 9.6, h: 9.6 },
++};
+ 
+ // The stylesheet sizes the module from the viewport's height. Together, it
+ // leaves room for everything above it and the harness strip below.
+@@ -71,6 +78,7 @@ const measure = () => {
+   const px = (n) => `${Math.round(n)}px`;
+   host.style.setProperty("--above", px(above));
+   host.style.setProperty("--below", px(below));
++  host.style.setProperty("--closed-scale", String(MODULE_SCALE / ROOM_SCALE));
+   host.style.setProperty(
+     "--closed-cap",
+     px((box.width * ROOM.together.h) / ROOM.together.w),
+diff --git a/apps/website/how-it-works.js b/apps/website/how-it-works.js
+index 7fb99d2..349ae56 100644
+--- a/apps/website/how-it-works.js
++++ b/apps/website/how-it-works.js
+@@ -1,531 +1,573 @@
+-// Interactive "How MergeTray works" section: parallel streams, ready queue,
+-// adjustable workflow loop, and post-deploy monitor feeding back into the loop.
+-
+-const STREAMS = [
+-  {
+-    id: "retries",
+-    source: "Linear",
+-    name: "Webhook retries",
+-    status: "monitoring",
+-    why: "Preview & review clean — ready to merge PR #412",
+-    action: "Merge PR →",
+-    nextState: "monitoring",
+-    activity: "Watching deploy",
+-  },
+-  {
+-    id: "guard",
+-    source: "Sentry",
+-    name: "Null guard",
+-    status: "running",
+-    why: "Plan written — ready for your go-ahead",
+-    action: "Approve plan →",
+-    nextState: "running",
+-    activity: "Fixing CI failure",
+-  },
+-  {
+-    id: "toolbar",
+-    source: "Manual",
+-    name: "Toolbar keys",
+-    status: "running",
+-    why: "Review comments addressed — ready to inspect",
+-    action: "Open review →",
+-    nextState: "monitoring",
+-    activity: "Build ⇄ review loop",
+-  },
+-  {
+-    id: "billing",
+-    source: "GitHub",
+-    name: "Billing CSV",
+-    status: "monitoring",
+-    why: "Deploy healthy · 0 errors after 20m",
+-    action: "Inspect →",
+-    nextState: "monitoring",
+-    activity: "Watching deploy",
+-  },
+-];
+-
+-const READY_ORDER = ["retries", "guard", "toolbar"];
+-
+-const STEPS = [
+-  { id: "plan", name: "Plan" },
+-  { id: "build", name: "Build" },
+-  { id: "review", name: "Review" },
+-  { id: "pr", name: "PR + CI" },
+-  { id: "monitor", name: "Monitor" },
+-];
+-
+-const PRESETS = {
+-  manual: {
+-    plan: "human",
+-    build: "human",
+-    review: "human",
+-    pr: "human",
+-    monitor: "human",
+-  },
+-  semi: {
+-    plan: "human",
+-    build: "auto",
+-    review: "auto",
+-    pr: "human",
+-    monitor: "auto",
+-  },
+-  auto: {
+-    plan: "auto",
+-    build: "auto",
+-    review: "auto",
+-    pr: "auto",
+-    monitor: "auto",
+-  },
++// "How it works": seven beats on a scroll spine. Each figure is a small mockup
++// of the app, using the desktop components' labels and icons (Icons.tsx,
++// ReviewCard, commentSeverity, the workflow presets). Each one has a single
++// interaction or an autoplayed loop. With reduced motion, autoplayed figures
++// show their finished state.
++
++const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
++
++const icon = (paths) =>
++  `<svg class="ic" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
++
++// Copied from apps/desktop/src/components/Icons.tsx.
++const ICON = {
++  person: icon(
++    '<circle cx="8" cy="5" r="2.6" /><path d="M3 14c.6-2.7 2.6-4.2 5-4.2s4.4 1.5 5 4.2" />',
++  ),
++  robot: icon(
++    '<rect x="2.5" y="5" width="11" height="8.5" rx="2" /><path d="M8 5V2.5M6 9h.01M10 9h.01M6.5 11.3h3" />',
++  ),
++  comment: icon('<path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" />'),
++  pr: icon(
++    '<circle cx="4.5" cy="3.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><circle cx="11.5" cy="12.5" r="1.5" /><path d="M4.5 5v6M11.5 11V6.5A2 2 0 009.5 4.5H7M8.5 3L7 4.5 8.5 6" />',
++  ),
++  check: icon('<path d="M3 8.5l3.2 3L13 4.5" />'),
++  cross: icon('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />'),
++  doc: icon('<path d="M3.5 2.5h9v6.5l-4 4.5h-5z" /><path d="M12.5 9h-4v4.5M5.5 5.5h5M5.5 8h2" />'),
++  link: icon(
++    '<path d="M6.5 9.5l3-3M7 4.5l1-1a2.5 2.5 0 013.5 3.5l-1 1M9 11.5l-1 1A2.5 2.5 0 014.5 9l1-1" />',
++  ),
++  clock: icon('<circle cx="8" cy="8" r="5.5" /><path d="M8 5v3l2 1.5" />'),
++  edit: icon('<path d="M10.5 2.5l3 3-8 8H2.5v-3z" />'),
++  run: icon('<path d="M3 4.5l3.5 3.5L3 11.5M8 11.5h5" />'),
++  read: icon('<path d="M2.5 4h11M2.5 8h11M2.5 12h7" />'),
++  stream: icon('<path d="M3 3.5h10M3 8h10M3 12.5h6" />'),
+ };
+ 
+-const HEALTHY_WAVE =
+-  "M0 20 L72 20 L80 9 L88 31 L96 20 L252 20 L260 9 L268 31 L276 20 L360 20";
+-const ALERT_WAVE =
+-  "M0 20 L48 20 L55 5 L62 35 L69 5 L76 35 L83 20 L228 20 L235 5 L242 35 L249 5 L256 35 L263 20 L360 20";
++const spinner = '<span class="spin" aria-hidden="true"></span>';
+ 
+-export function mountHowItWorks(section) {
+-  if (!section) return { update() {} };
+-
+-  const trace = section.querySelector("#trace");
+-  const spine = section.querySelector("#spine");
+-  const spineFill = section.querySelector("#spine-fill");
+-  const lanesSvg = section.querySelector("#lanes-svg");
+-  const stage0 = section.querySelector("#stage-0");
+-  const stage1 = section.querySelector("#stage-1");
+-  const stage2 = section.querySelector("#stage-2");
+-  const stage3 = section.querySelector("#stage-3");
+-  const loopWrap = section.querySelector("#loop-wrap");
+-  const loopSvg = section.querySelector("#loop-svg");
+-  const loopNodes = section.querySelector("#loop-nodes");
+-  const surfaceSummary = section.querySelector("#surface-summary");
+-  const monToggle = section.querySelector("#mon-toggle");
+-  const monDot = section.querySelector("#mon-dot");
+-  const monStatusText = section.querySelector("#mon-status-text");
+-  const monFootLeft = section.querySelector("#mon-foot-left");
+-  const monFootRight = section.querySelector("#mon-foot-right");
+-  const monWave1 = section.querySelector("#mon-wave-1");
+-  const monWave2 = section.querySelector("#mon-wave-2");
+-  const presetButtons = [...section.querySelectorAll("[data-preset]")];
+-  const beats = [...section.querySelectorAll(".beat")];
+-  const pins = beats.map((beat) => beat.querySelector(".node-pin"));
+-
+-  const streams = STREAMS.map((s) => ({ ...s }));
+-  let readyId = READY_ORDER[0];
+-  let modes = { ...PRESETS.semi };
+-  let activeIdx = 0;
+-  let loopedOnce = false;
+-  let pulseTimer = 0;
+-  let workflowVisible = false;
+-  let reachedCount = 1;
+-  let monitorAlert = false;
+-
+-  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+-
+-  function focusStream(id) {
+-    readyId = id;
+-    renderStreams();
+-    renderReadyQueue();
+-    requestAnimationFrame(drawParallelLanes);
++// Elements in a figure appear by frame: data-from and data-until set when an
++// element is visible; data-on and data-off set when it has the "on" class.
++function showFrame(root, frame) {
++  for (const el of root.querySelectorAll("[data-from], [data-until]")) {
++    const from = Number(el.dataset.from ?? 0);
++    const until = Number(el.dataset.until ?? Infinity);
++    el.classList.toggle("is-off", frame < from || frame >= until);
+   }
+-
+-  function handleReadyStream(id) {
+-    const cur = streams.find((s) => s.id === id);
+-    if (!cur) return;
+-    cur.status = cur.nextState;
+-    cur.activity =
+-      cur.status === "monitoring" ? "Watching deploy" : "Build ⇄ review loop";
+-
+-    const idx = READY_ORDER.indexOf(id);
+-    readyId = READY_ORDER[(idx + 1) % READY_ORDER.length];
+-
+-    renderStreams();
+-    renderReadyQueue();
+-    requestAnimationFrame(drawParallelLanes);
++  for (const el of root.querySelectorAll("[data-on]")) {
++    const on = Number(el.dataset.on);
++    const off = Number(el.dataset.off ?? Infinity);
++    el.classList.toggle("on", frame >= on && frame < off);
+   }
++}
+ 
+-  function renderStreams() {
+-    const focusedId = stage0.contains(document.activeElement)
+-      ? document.activeElement.dataset.stream
+-      : null;
+-    stage0.innerHTML = streams
+-      .map((s) => {
+-        const isReady = s.id === readyId;
+-        const isMon = s.status === "monitoring";
+-        const cls = [
+-          "lane-card",
+-          isReady ? "needs-you" : isMon ? "healthy" : "",
+-        ]
+-          .filter(Boolean)
+-          .join(" ");
+-        const dot = isReady
+-          ? '<span class="dot-auto"></span>'
+-          : isMon
+-            ? '<span class="dot-ok"></span>'
+-            : '<span class="dot-working"></span>';
+-        const lbl = isReady
+-          ? "Ready for you"
+-          : isMon
+-            ? "Monitoring"
+-            : "Running";
+-        return `
+-          <button class="${cls}" data-stream="${s.id}" type="button" aria-pressed="${isReady}">
+-            <span class="lane-source">${s.source}</span>
+-            <span class="lane-name">${s.name}</span>
+-            <span class="lane-state">${dot}<span>${lbl}</span></span>
+-          </button>
+-        `;
+-      })
+-      .join("");
+-
+-    if (focusedId) {
+-      stage0.querySelector(`[data-stream="${focusedId}"]`).focus();
++// Plays a figure's frames while it's on screen, holding each for its
++// duration, then starts over.
++function autoplay(figure, durations) {
++  const last = durations.length - 1;
++  let frame = 0;
++  let timer = 0;
++  let visible = false;
++  const tick = () => {
++    window.clearTimeout(timer);
++    if (reduceMotion.matches) {
++      showFrame(figure, last);
++      return;
+     }
+-  }
++    showFrame(figure, frame);
++    if (!visible || document.hidden) return;
++    timer = window.setTimeout(() => {
++      frame = frame === last ? 0 : frame + 1;
++      tick();
++    }, durations[frame]);
++  };
++  new IntersectionObserver(
++    ([entry]) => {
++      visible = entry.isIntersecting;
++      tick();
++    },
++    { threshold: 0.3 },
++  ).observe(figure);
++  reduceMotion.addEventListener("change", tick);
++  document.addEventListener("visibilitychange", tick);
++  tick();
++}
+ 
+-  function renderReadyQueue() {
+-    const focused = stage1.contains(document.activeElement)
+-      ? document.activeElement
+-      : null;
+-    const ready = streams.filter((s) => s.id === readyId);
+-    const quiet = streams.filter((s) => s.id !== readyId);
+-
+-    stage1.innerHTML = `
+-      <div class="queue-group">
+-        <div class="queue-label ready-lbl">
+-          <span>Ready for you</span>
+-          <span class="queue-count">${ready.length}</span>
++/* ---------- 01 Streams ---------- */
++
++// The app itself, on its in-memory browser mock (built into /demo/ by
++// scripts/build-website.mjs). It opens one stream in the app's default window:
++// Sessions beside Context. It's a picture, not a playground: inert, drawn at a
++// desktop window's size,
++// scaled to fit, and loaded only once the beat is close to the screen. The
++// app follows the visitor's reduced-motion setting itself.
++const DEMO_URL = "/demo/?demo&stream=homepage";
++const APP_SIZE = { width: 1280, height: 800 };
++// Narrower than this, the app is drawn too small to read, so it isn't loaded.
++const MIN_APP_WIDTH = 560;
++
++function mountStreams(figure) {
++  figure.innerHTML = `
++    <div class="app-window">
++      <div class="app-view">
++        <div class="app-stage">
++          <iframe title="MergeTray, showing one stream" width="${APP_SIZE.width}" height="${APP_SIZE.height}" tabindex="-1" inert></iframe>
++          <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+         </div>
+-        ${ready
+-          .map(
+-            (s) => `
+-          <div class="ready-row">
+-            <div class="ready-row-left">
+-              <div class="ready-row-title">
+-                <span class="dot-auto"></span>
+-                <span>${s.name}</span>
+-              </div>
+-              <div class="ready-row-why">${s.why}</div>
+-            </div>
+-            <button class="ready-cta" data-act="${s.id}" type="button">${s.action}</button>
+-          </div>`,
+-          )
+-          .join("")}
++        <p class="app-fallback">Open this page on a wider screen to see the app at work.</p>
+       </div>
+-      <div class="queue-group">
+-        <div class="queue-label">
+-          <span>Moving on their own</span>
+-          <span class="queue-count">${quiet.length}</span>
++    </div>`;
++  const appWindow = figure.querySelector(".app-window");
++  const view = figure.querySelector(".app-view");
++  const stage = figure.querySelector(".app-stage");
++  const frame = figure.querySelector("iframe");
++  let near = false;
++  let loaded = false;
++  const update = () => {
++    const width = view.clientWidth;
++    if (width > 0) stage.style.transform = `scale(${width / APP_SIZE.width})`;
++    const wide = width >= MIN_APP_WIDTH;
++    if (near && wide && !loaded) {
++      loaded = true;
++      frame.src = DEMO_URL;
++    }
++    appWindow.classList.toggle("is-narrow", !loaded && !wide);
++  };
++  new ResizeObserver(update).observe(view);
++  update();
++  const watch = new IntersectionObserver(
++    ([entry]) => {
++      if (!entry.isIntersecting) return;
++      watch.disconnect();
++      near = true;
++      update();
++    },
++    { rootMargin: "400px 0px" },
++  );
++  watch.observe(figure);
++}
++
++/* ---------- 02 The planning loop ---------- */
++
++function mountPlan(figure) {
++  figure.innerHTML = `
++    <div class="plan">
++      <div class="doc">
++        <div class="doc-head">${ICON.doc}<span>Context</span><span class="chip">${ICON.link}Linked: LIN-142</span></div>
++        <p class="doc-title">Refresh sessions without signing people out</p>
++        <p class="doc-h">Problem</p>
++        <p>People are signed out when their token expires in the middle of a request.</p>
++        <p class="doc-h">Approach</p>
++        <p>Refresh the token in the background, a minute before it expires.</p>
++        <p class="doc-h">Acceptance</p>
++        <ul class="checklist">
++          <li><span class="box"></span><span>Active sessions refresh without a reload</span></li>
++          <li><span class="box"></span><span class="anchor swap">
++            <span data-until="2">Failed refreshes send people to sign in</span>
++            <span class="agent-edit" data-from="2" data-on="2" data-off="3">Failed refreshes and expired sessions send people to sign in</span>
++          </span></li>
++        </ul>
++      </div>
++      <div class="thread">
++        <div class="cmt">
++          <p class="cmt-who">${ICON.person}<b>You</b></p>
++          <p>Does this cover expired sessions?</p>
+         </div>
+-        <div class="quiet-list">
+-          ${quiet
+-            .map(
+-              (s) => `
+-            <button class="quiet-row" data-pick="${s.id}" type="button">
+-              <span>${s.name}</span>
+-              <span class="quiet-row-right">
+-                <span class="${s.status === "monitoring" ? "dot-ok" : "dot-working"}"></span>
+-                <span>${s.activity}</span>
+-              </span>
+-            </button>`,
+-            )
+-            .join("")}
++        <div class="swap">
++          <div class="cmt agent" data-from="1" data-until="2">
++            <p class="cmt-who">${ICON.robot}<b>Claude Code</b></p>
++            <p class="live">${spinner}Replying…</p>
++          </div>
++          <div class="cmt agent" data-from="2">
++            <p class="cmt-who">${ICON.robot}<b>Claude Code</b></p>
++            <p>Not yet. I added expired sessions to this criterion.</p>
++          </div>
+         </div>
+       </div>
+-    `;
+-
+-    if (focused) {
+-      const pick = focused.dataset.pick;
+-      const selector =
+-        pick && pick !== readyId ? `[data-pick="${pick}"]` : "[data-act]";
+-      stage1.querySelector(selector).focus();
+-    }
+-  }
++    </div>`;
++  // The thread starts level with the criterion it's about, however the doc's
++  // paragraphs wrap. (In one column, CSS drops the offset.)
++  const plan = figure.querySelector(".plan");
++  const row = figure.querySelector(".anchor").closest("li");
++  const align = () => {
++    const top = row.getBoundingClientRect().top - plan.getBoundingClientRect().top;
++    plan.style.setProperty("--anchor-top", `${Math.max(0, Math.round(top))}px`);
++  };
++  if (typeof ResizeObserver !== "undefined") new ResizeObserver(align).observe(plan);
++  document.fonts?.ready.then(align);
++  align();
++  autoplay(figure, [2400, 1500, 2200, 3200]);
++}
+ 
+-  stage0.addEventListener("click", (event) => {
+-    const button = event.target.closest("[data-stream]");
+-    if (button) focusStream(button.dataset.stream);
+-  });
++/* ---------- 03 Build ---------- */
++
++function mountBuild(figure) {
++  figure.innerHTML = `
++    <div class="build">
++      <div class="session">
++        <div class="pane-head">${ICON.robot}<b>Codex</b><span class="muted">Build</span></div>
++        <ul class="rows">
++          <li>${ICON.read}<span>Read <code>auth/session.ts</code></span></li>
++          <li data-from="2">${ICON.edit}<span>Edit <code>auth/session.ts</code></span><span class="add">+24</span><span class="del">−6</span></li>
++          <li data-from="3" class="swap">
++            <span class="row live" data-until="4">${spinner}<span>Running tests…</span></span>
++            <span class="row" data-from="4">${ICON.run}<span><code>pnpm test auth</code></span><span class="ok">14 passed</span></span>
++          </li>
++          <li data-from="5">${ICON.edit}<span>Edit <code>auth/sign-in.tsx</code></span><span class="add">+8</span><span class="del">−2</span></li>
++        </ul>
++      </div>
++      <div class="doc">
++        <div class="doc-head">${ICON.doc}<span>Context</span></div>
++        <p class="doc-h">Checklist</p>
++        <ul class="checklist">
++          <li data-on="2"><span class="box">${ICON.check}</span><span>Refresh the token before it expires</span></li>
++          <li data-on="4"><span class="box">${ICON.check}</span><span>Test expired and failed refreshes</span></li>
++          <li data-on="5"><span class="box">${ICON.check}</span><span>Send failed refreshes to sign in</span></li>
++        </ul>
++        <div class="cmt agent" data-from="1">
++          <p class="cmt-who">${ICON.robot}<b>Codex</b></p>
++          <p>Approach: refresh the token before discarding the old session, so requests in flight keep working.</p>
++        </div>
++      </div>
++    </div>`;
++  autoplay(figure, [1200, 1600, 1600, 1400, 1600, 3600]);
++}
+ 
+-  stage1.addEventListener("click", (event) => {
+-    const button = event.target.closest("[data-act], [data-pick]");
+-    if (!button) return;
+-    if (button.dataset.act) handleReadyStream(button.dataset.act);
+-    else focusStream(button.dataset.pick);
++/* ---------- 04 The review loop ---------- */
++
++const line = (n, sign, text) =>
++  `<div class="ln${sign === "+" ? " add" : ""}"><i>${n}</i><span>${sign} ${text}</span></div>`;
++
++const ROUND_LABEL =["Run round", "Addressing…", "Reviewing…", "Start over"];
++
++function mountReview(figure) {
++  figure.innerHTML = `
++    <div class="fig-bar">
++      <ol class="loop-steps" aria-label="Review loop">
++        <li data-on="0" data-off="1">${ICON.robot}Review</li>
++        <li data-on="1" data-off="2">${ICON.robot}Address</li>
++        <li data-on="2" data-off="3">${ICON.robot}Re-review</li>
++      </ol>
++      <span class="swap round" aria-live="polite">
++        <span data-until="1">Round 1 · 2 open</span>
++        <span data-from="1" data-until="2">Round 1 · addressing</span>
++        <span data-from="2" data-until="3">Round 2 · reviewing</span>
++        <span class="ok" data-from="3">${ICON.check}Round 2 · 0 open</span>
++      </span>
++      <button type="button" class="action run-round">Run round</button>
++    </div>
++    <div class="code">
++      <div class="code-head">${ICON.comment}<b>Agent review</b><span class="muted">auth/session.ts</span></div>
++      <div class="diff">
++        ${line(40, " ", "async function refresh(session) {")}
++        <div class="swap">
++          <div data-until="2">${line(41, "+", "  discard(session.token);")}${line(42, "+", "  const t = await fetchToken(session);")}</div>
++          <div data-from="2">${line(41, "+", "  const t = await fetchToken(session);")}${line(42, "+", "  discard(session.token);")}</div>
++        </div>
++      </div>
++      <div class="finding">
++        <div class="finding-head"><span class="sev sev-blocking">Blocking</span><span class="loc">session.ts:41</span>
++          <span class="swap st">
++            <span data-until="1">Open</span>
++            <span class="live" data-from="1" data-until="2">${spinner}Fixing</span>
++            <span class="ok" data-from="2">${ICON.check}Fixed</span>
++          </span>
++        </div>
++        <p>The old token is discarded before the refresh succeeds. A failed refresh signs people out.</p>
++      </div>
++      <div class="diff">${line(43, "+", "  session.token = t;")}</div>
++      <div class="finding">
++        <div class="finding-head"><span class="sev sev-nit">Nit</span><span class="loc">session.ts:43</span>
++          <span class="swap st">
++            <span data-until="1">Open</span>
++            <span data-from="1">Won’t fix</span>
++          </span>
++        </div>
++        <p>Name <code>t</code> for what it holds.</p>
++        <p class="reply" data-from="1">${ICON.robot}It lives for two lines. Leaving it.</p>
++      </div>
++    </div>`;
++  const button = figure.querySelector(".run-round");
++  let frame = 0;
++  let timer = 0;
++  const show = (n) => {
++    frame = n;
++    showFrame(figure, n);
++    button.textContent = ROUND_LABEL[n];
++    button.setAttribute("aria-disabled", String(n === 1 || n === 2));
++  };
++  button.addEventListener("click", () => {
++    if (frame === 1 || frame === 2) return;
++    window.clearTimeout(timer);
++    if (frame === 3) return show(0);
++    if (reduceMotion.matches) return show(3);
++    const step = (n) => {
++      show(n);
++      if (n < 3) timer = window.setTimeout(() => step(n + 1), 1400);
++    };
++    step(1);
+   });
++  show(0);
++}
+ 
+-  loopNodes.innerHTML = STEPS.map(
+-    (s) => `
+-      <button class="loop-btn" data-step="${s.id}" type="button">
+-        <span class="loop-btn-head">
+-          <span class="loop-btn-name">${s.name}</span>
+-          <span></span>
++/* ---------- 05 The PR loop ---------- */
++
++const check = (name, states) => `
++  <li><span class="swap st-icon">${states
++    .map(([from, until, kind]) => {
++      const range = `data-from="${from}"${until ? ` data-until="${until}"` : ""}`;
++      if (kind === "run") return `<span ${range}>${spinner}</span>`;
++      if (kind === "fail") return `<span class="bad" ${range}>${ICON.cross}</span>`;
++      return `<span class="ok" ${range}>${ICON.check}</span>`;
++    })
++    .join("")}</span><span>${name}</span></li>`;
++
++function mountPullRequest(figure) {
++  figure.innerHTML = `
++    <div class="pr">
++      <div class="pr-head">${ICON.pr}<b>Refresh sessions without signing people out</b>
++        <span class="swap">
++          <span class="badge" data-until="1">Generated</span>
++          <span class="badge" data-from="1" data-until="4">Draft · #418</span>
++          <span class="badge good" data-from="4">Ready for review · #418</span>
+         </span>
+-        <span class="loop-btn-mode"></span>
+-      </button>
+-    `,
+-  ).join("");
+-  const loopButtons = [...loopNodes.querySelectorAll(".loop-btn")];
+-
+-  loopNodes.addEventListener("click", (event) => {
+-    const button = event.target.closest("[data-step]");
+-    if (!button) return;
+-    const id = button.dataset.step;
+-    modes[id] = modes[id] === "auto" ? "human" : "auto";
+-    syncPresetButtons();
+-    renderLoopNodes();
+-    drawLoopLines();
+-    schedulePulse();
+-  });
++      </div>
++      <div class="pr-desc">
++        <p class="doc-h">Summary</p>
++        <ul><li>Refresh the token a minute before it expires.</li><li>Send failed refreshes and expired sessions to sign in.</li></ul>
++        <p class="doc-h">Testing</p>
++        <ul><li><code>pnpm test auth</code></li></ul>
++      </div>
++      <div class="swap">
++        <div class="pr-create" data-until="1">
++          <span class="split"><span>Create draft PR</span><span aria-hidden="true">▾</span></span>
++          <span class="muted">or Create PR, ready for review</span>
++        </div>
++        <ul class="checks" data-from="1">
++          ${check("build", [[1, 2, "run"], [2, 0, "ok"]])}
++          ${check("test", [[1, 2, "run"], [2, 3, "fail"], [3, 4, "run"], [4, 0, "ok"]])}
++          <li class="thread-row" data-from="2">
++            <div class="finding">
++              <div class="finding-head">${ICON.person}<b>maya</b><span class="muted">on GitHub</span><span class="loc">session.ts:44</span>
++                <span class="swap st">
++                  <span data-until="3">Open</span>
++                  <span class="live" data-from="3" data-until="4">${spinner}Fixing</span>
++                  <span class="ok" data-from="4">${ICON.check}Fixed</span>
++                </span>
++              </div>
++              <p>Log why the refresh failed, so we can tell expiry from an outage.</p>
++            </div>
++          </li>
++        </ul>
++      </div>
++      <div class="pr-foot">
++        <span class="swap muted">
++          <span data-until="2">Comments and checks sync back to the stream.</span>
++          <span data-from="2" data-until="4">1 failing check · 1 open comment</span>
++          <span class="ok" data-from="4">${ICON.check}All checks passed</span>
++        </span>
++        <span class="mock-button" data-on="4">Squash and merge</span>
++      </div>
++    </div>`;
++  autoplay(figure, [2200, 1600, 2600, 1600, 3800]);
++}
+ 
+-  function renderLoopNodes() {
+-    for (const button of loopButtons) {
+-      const mode = modes[button.dataset.step];
+-      const auto = mode === "auto";
+-      button.dataset.mode = mode;
+-      button.setAttribute("aria-pressed", String(auto));
+-      button.querySelector(".loop-btn-head > :last-child").className = auto
+-        ? "dot-auto"
+-        : "dot-human";
+-      button.querySelector(".loop-btn-mode").textContent = auto
+-        ? "Auto"
+-        : "Human";
+-    }
++/* ---------- 06 Workflows ---------- */
+ 
+-    const humanSteps = STEPS.filter((s) => modes[s.id] === "human").map(
+-      (s) => s.name,
+-    );
+-    if (humanSteps.length === 0) {
+-      surfaceSummary.innerHTML =
+-        '<span class="dot-auto"></span><span>Runs end-to-end — surfaces in <strong>Ready for you</strong> only if something needs attention.</span>';
+-    } else {
+-      surfaceSummary.innerHTML = `<span class="dot-human"></span><span>Surfaces in <strong>Ready for you</strong> at: <strong>${humanSteps.join(", ")}</strong></span>`;
+-    }
+-  }
++const STEPS = [
++  { id: "plan", name: "Plan" },
++  { id: "build", name: "Build" },
++  { id: "review", name: "Agent review" },
++  { id: "address", name: "Address" },
++  { id: "pr", name: "Pull request" },
++];
+ 
+-  function syncPresetButtons() {
+-    for (const btn of presetButtons) {
+-      const preset = PRESETS[btn.dataset.preset];
+-      const match = STEPS.every((s) => modes[s.id] === preset[s.id]);
+-      btn.setAttribute("aria-pressed", String(match));
+-    }
+-  }
++// "you" waits for you; "agent" runs on its own; "off" isn't in the workflow.
++const PRESETS = [
++  {
++    id: "manual",
++    label: "Manual",
++    modes: { plan: "you", build: "you", review: "you", address: "you", pr: "you" },
++  },
++  {
++    id: "semi",
++    label: "Semi-automatic",
++    modes: { plan: "you", build: "you", review: "agent", address: "agent", pr: "you" },
++  },
++  {
++    id: "teammate",
++    label: "Teammate PR",
++    modes: { plan: "off", build: "off", review: "you", address: "agent", pr: "you" },
++  },
++];
+ 
+-  function drawLoopLines() {
+-    if (window.innerWidth <= 860) {
+-      loopSvg.innerHTML = "";
+-      return;
+-    }
+-    const wr = loopWrap.getBoundingClientRect();
+-    if (wr.width === 0) return;
+-
+-    const boxes = loopButtons.map((el) => {
+-      const b = el.getBoundingClientRect();
+-      return {
+-        left: b.left - wr.left,
+-        right: b.right - wr.left,
+-        top: b.top - wr.top,
+-        cx: b.left - wr.left + b.width / 2,
+-        cy: b.top - wr.top + b.height / 2,
+-      };
+-    });
++const TRIGGERS = [
++  { id: "schedule", label: "Nightly 2:00", icon: ICON.clock },
++  { id: "issue", label: "Linear: label=bug", icon: ICON.link },
++];
+ 
+-    let out = "";
+-    for (let i = 0; i < boxes.length - 1; i++) {
+-      const nextAuto = modes[STEPS[i + 1].id] === "auto";
+-      const col = nextAuto ? "var(--accent)" : "var(--lane)";
+-      const op = nextAuto ? 0.6 : 0.9;
+-      out += `<line x1="${boxes[i].right + 1}" y1="${boxes[i].cy}" x2="${boxes[i + 1].left - 3}" y2="${boxes[i + 1].cy}"
+-        stroke="${col}" stroke-opacity="${op}" stroke-width="1.15" ${nextAuto ? "" : 'stroke-dasharray="3 3.5"'} />`;
+-      out += `<polygon points="${boxes[i + 1].left - 2},${boxes[i + 1].cy} ${boxes[i + 1].left - 6},${boxes[i + 1].cy - 2.6} ${boxes[i + 1].left - 6},${boxes[i + 1].cy + 2.6}"
+-        fill="${col}" fill-opacity="${op}" />`;
+-    }
++const MODE_LABEL = { you: "Waits for you", agent: "Runs on its own", off: "Not used" };
+ 
+-    const buildBox = boxes[1];
+-    const reviewBox = boxes[2];
+-    const loopAuto = modes.build === "auto" && modes.review === "auto";
+-    const col = loopAuto ? "var(--accent)" : "var(--muted)";
+-    const op = loopAuto ? 0.65 : 0.55;
+-    const yTop = Math.max(11, buildBox.top - 20);
+-    out += `
+-      <path d="M ${reviewBox.cx} ${reviewBox.top} C ${reviewBox.cx} ${yTop}, ${buildBox.cx} ${yTop}, ${buildBox.cx} ${buildBox.top}"
+-        fill="none" stroke="${col}" stroke-opacity="${op}" stroke-width="1.15" ${loopAuto ? "" : 'stroke-dasharray="3 3.5"'} />
+-      <polygon points="${buildBox.cx},${buildBox.top - 1} ${buildBox.cx - 3},${buildBox.top - 6} ${buildBox.cx + 3},${buildBox.top - 6}"
+-        fill="${col}" fill-opacity="${op}" />
+-      <text x="${(buildBox.cx + reviewBox.cx) / 2}" y="${yTop - 4}" text-anchor="middle"
+-        fill="${col}" font-family="var(--mono)" font-size="10">loop</text>
+-    `;
+-    loopSvg.innerHTML = out;
+-  }
++function mountWorkflows(figure) {
++  figure.innerHTML = `
++    <div class="fig-bar">
++      <div class="legend"><span>${ICON.person}Waits for you</span><span>${ICON.robot}Runs on its own</span></div>
++      <div class="seg" role="group" aria-label="Workflow">
++        ${PRESETS.map((p) => `<button type="button" data-preset="${p.id}" aria-pressed="false">${p.label}</button>`).join("")}
++      </div>
++    </div>
++    <div class="routine">
++      <div class="node routine-node" data-start="routine">
++        <span class="node-kind">Routine</span>
++        <div class="seg small" role="group" aria-label="Trigger">
++          ${TRIGGERS.map((t) => `<button type="button" data-trigger="${t.id}" aria-pressed="${t.id === "schedule"}">${t.icon}${t.label}</button>`).join("")}
++        </div>
++      </div>
++      <div class="node" data-start="teammate" hidden><span class="node-kind">GitHub</span><span>${ICON.pr}A teammate opens a pull request</span></div>
++      <span class="hand" aria-hidden="true"></span>
++      <div class="node"><span class="node-kind">Creates</span><span>${ICON.stream}New stream</span></div>
++      <span class="hand" aria-hidden="true"></span>
++      <div class="node"><span class="node-kind">Hands off to</span><span class="wf-name"></span></div>
++    </div>
++    <div class="steps">
++      ${STEPS.map((s) => `<button type="button" class="step" data-step="${s.id}"><span class="step-name">${s.name}</span><span class="step-mode"></span></button>`).join("")}
++      <span class="loop-mark" aria-hidden="true">loop until clean</span>
++    </div>
++    <p class="wf-summary" aria-live="polite"></p>`;
++
++  const presetButtons = [...figure.querySelectorAll("[data-preset]")];
++  const triggerButtons = [...figure.querySelectorAll("[data-trigger]")];
++  const stepButtons = [...figure.querySelectorAll("[data-step]")];
++  const starts = [...figure.querySelectorAll("[data-start]")];
++  const name = figure.querySelector(".wf-name");
++  const summary = figure.querySelector(".wf-summary");
++  let modes = { ...PRESETS[1].modes };
++  let active = 0;
++  let loops = 0;
++  let timer = 0;
++  let visible = false;
++
++  const render = () => {
++    const preset = PRESETS.find((p) => STEPS.every((s) => p.modes[s.id] === modes[s.id]));
++    for (const button of presetButtons)
++      button.setAttribute("aria-pressed", String(button.dataset.preset === preset?.id));
++    name.textContent = preset ? preset.label : "Your workflow";
++    // A workflow without Plan and Build (like Teammate PR) starts from a
++    // teammate's pull request, not from a routine.
++    const fromPullRequest = modes.plan === "off";
++    for (const node of starts)
++      node.hidden = (node.dataset.start === "teammate") !== fromPullRequest;
++    for (const button of stepButtons) {
++      const mode = modes[button.dataset.step];
++      button.dataset.mode = mode;
++      // Steps that aren't in the workflow can't be switched on here.
++      button.disabled = mode === "off";
++      button.querySelector(".step-mode").innerHTML =
++        mode === "off" ? MODE_LABEL.off : `${mode === "you" ? ICON.person : ICON.robot}${MODE_LABEL[mode]}`;
++      button.setAttribute("aria-label", `${button.querySelector(".step-name").textContent}: ${MODE_LABEL[mode]}`);
++    }
++    const used = STEPS.filter((s) => modes[s.id] !== "off");
++    const waits = used.filter((s) => modes[s.id] === "you").map((s) => s.name);
++    const runs = used.filter((s) => modes[s.id] === "agent").map((s) => s.name);
++    const start = used.length < STEPS.length ? `Starts at <strong>${used[0]?.name}</strong>. ` : "";
++    summary.innerHTML = !waits.length
++      ? `${start}Runs end to end. Shows up in <strong>Needs you</strong> only when something does.`
++      : runs.length
++        ? `${start}Waits for you at <strong>${waits.join(", ")}</strong>. ${runs.join(", ")} ${runs.length === 1 ? "runs" : "run"} on ${runs.length === 1 ? "its" : "their"} own.`
++        : `${start}Waits for you at every step.`;
++  };
+ 
+-  function schedulePulse() {
+-    window.clearTimeout(pulseTimer);
+-    const playing =
+-      workflowVisible &&
+-      document.visibilityState === "visible" &&
+-      !reduceMotion.matches;
+-    const curMode = modes[STEPS[activeIdx].id];
+-    loopButtons.forEach((button, i) => {
+-      const active = playing && i === activeIdx;
+-      button.classList.toggle("pulse", active && curMode === "auto");
+-      button.classList.toggle("waiting", active && curMode === "human");
++  // A dot walks the steps: quickly through the ones that run on their own,
++  // pausing on the ones that wait for you. Review and Address loop once.
++  const order = () => STEPS.map((s, i) => [s, i]).filter(([s]) => modes[s.id] !== "off").map(([, i]) => i);
++  const pulse = () => {
++    window.clearTimeout(timer);
++    const playing = visible && !document.hidden && !reduceMotion.matches;
++    stepButtons.forEach((button, i) => {
++      button.classList.toggle("pulse", playing && i === active && modes[STEPS[i].id] === "agent");
++      button.classList.toggle("waiting", playing && i === active && modes[STEPS[i].id] === "you");
+     });
+     if (!playing) return;
++    timer = window.setTimeout(
++      () => {
++        const steps = order();
++        if (STEPS[active].id === "address" && loops === 0) {
++          loops = 1;
++          active = 2;
++        } else {
++          const at = steps.indexOf(active);
++          active = steps[(at + 1) % steps.length] ?? steps[0];
++          if (active === steps[0]) loops = 0;
++        }
++        pulse();
++      },
++      modes[STEPS[active].id] === "agent" ? 1300 : 2200,
++    );
++  };
++  const restart = () => {
++    active = order()[0] ?? 0;
++    loops = 0;
++    render();
++    pulse();
++  };
+ 
+-    const delay = curMode === "auto" ? 1350 : 2250;
+-    pulseTimer = window.setTimeout(() => {
+-      if (activeIdx === 2 && !loopedOnce) {
+-        loopedOnce = true;
+-        activeIdx = 1;
+-      } else {
+-        activeIdx = (activeIdx + 1) % STEPS.length;
+-        if (activeIdx === 0) loopedOnce = false;
+-      }
+-      schedulePulse();
+-    }, delay);
+-  }
+-
+-  for (const btn of presetButtons) {
+-    btn.addEventListener("click", () => {
+-      modes = { ...PRESETS[btn.dataset.preset] };
+-      activeIdx = 0;
+-      loopedOnce = false;
+-      syncPresetButtons();
+-      renderLoopNodes();
+-      drawLoopLines();
+-      schedulePulse();
++  for (const button of presetButtons)
++    button.addEventListener("click", () => {
++      modes = { ...(PRESETS.find((p) => p.id === button.dataset.preset) ?? PRESETS[0]).modes };
++      restart();
++    });
++  for (const button of stepButtons)
++    button.addEventListener("click", () => {
++      const id = button.dataset.step;
++      if (modes[id] === "off") return;
++      modes[id] = modes[id] === "you" ? "agent" : "you";
++      restart();
++    });
++  for (const button of triggerButtons)
++    button.addEventListener("click", () => {
++      for (const other of triggerButtons)
++        other.setAttribute("aria-pressed", String(other === button));
+     });
+-  }
+-
+-  function updateMonitorUI() {
+-    stage3.classList.toggle("alert-active", monitorAlert);
+-    monToggle.classList.toggle("alert", monitorAlert);
+-    monToggle.setAttribute("aria-pressed", String(monitorAlert));
+-    monDot.className = monitorAlert ? "dot-auto" : "dot-ok";
+-    monStatusText.textContent = monitorAlert
+-      ? "Alert · waking loop"
+-      : "Healthy";
+-    monFootLeft.textContent = monitorAlert
+-      ? "Regression spotted — signaling workflow above"
+-      : "Production · Latency · Errors";
+-    monFootRight.textContent = monitorAlert
+-      ? "Returning to workflow ↑"
+-      : "Feeds back to workflow ↑";
+-
+-    const wave = monitorAlert ? ALERT_WAVE : HEALTHY_WAVE;
+-    const stroke = monitorAlert ? "var(--accent)" : "var(--ok)";
+-    monWave1.setAttribute("d", wave);
+-    monWave2.setAttribute("d", wave);
+-    monWave1.setAttribute("stroke", stroke);
+-    monWave2.setAttribute("stroke", stroke);
+-    drawParallelLanes();
+-  }
+-
+-  monToggle.addEventListener("click", () => {
+-    monitorAlert = !monitorAlert;
+-    updateMonitorUI();
+-  });
+ 
+-  function drawParallelLanes() {
+-    if (window.innerWidth <= 860) {
+-      lanesSvg.innerHTML = "";
+-      return;
+-    }
++  new IntersectionObserver(([entry]) => {
++    visible = entry.isIntersecting;
++    pulse();
++  }).observe(figure);
++  reduceMotion.addEventListener("change", pulse);
++  document.addEventListener("visibilitychange", pulse);
++  restart();
++}
+ 
+-    const tr = trace.getBoundingClientRect();
+-    if (tr.width === 0) return;
+-
+-    const stages = [stage0, stage1, stage2, stage3].map((el) => {
+-      const r = el.getBoundingClientRect();
+-      return {
+-        left: r.left - tr.left,
+-        right: r.right - tr.left,
+-        top: r.top - tr.top,
+-        bottom: r.bottom - tr.top,
+-        cy: r.top - tr.top + r.height / 2,
+-      };
+-    });
++/* ---------- 07 Bring your own harness ---------- */
+ 
+-    const laneCards = [...stage0.querySelectorAll(".lane-card")];
+-    const laneXs = laneCards.map((card) => {
+-      const r = card.getBoundingClientRect();
+-      return r.left - tr.left + r.width / 2;
+-    });
++// The same logos as the harness strip at the fold (index.html).
++const HARNESSES = [
++  {
++    name: "Claude Code",
++    logo: '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="m4.714 15.956l4.718-2.648l.079-.23l-.08-.128h-.23l-.79-.048l-2.695-.073l-2.337-.097l-2.265-.122l-.57-.121l-.535-.704l.055-.353l.48-.321l.685.06l1.518.104l2.277.157l1.651.098l2.447.255h.389l.054-.158l-.133-.097l-.103-.098l-2.356-1.596l-2.55-1.688l-1.336-.972l-.722-.491L2 6.223l-.158-1.008l.656-.722l.88.06l.224.061l.893.686l1.906 1.476l2.49 1.833l.364.304l.146-.104l.018-.072l-.164-.274l-1.354-2.446l-1.445-2.49l-.644-1.032l-.17-.619a3 3 0 0 1-.103-.729L6.287.133L6.7 0l.995.134l.42.364l.619 1.415L9.735 4.14l1.555 3.03l.455.898l.243.832l.09.255h.159V9.01l.127-1.706l.237-2.095l.23-2.695l.08-.76l.376-.91l.747-.492l.583.28l.48.685l-.067.444l-.286 1.851l-.558 2.903l-.365 1.942h.213l.243-.242l.983-1.306l1.652-2.064l.728-.82l.85-.904l.547-.431h1.032l.759 1.129l-.34 1.166l-1.063 1.347l-.88 1.142l-1.263 1.7l-.79 1.36l.074.11l.188-.02l2.853-.606l1.542-.28l1.84-.315l.832.388l.09.395l-.327.807l-1.967.486l-2.307.462l-3.436.813l-.043.03l.049.061l1.548.146l.662.036h1.62l3.018.225l.79.522l.473.638l-.08.485l-1.213.62l-1.64-.389l-3.825-.91l-1.31-.329h-.183v.11l1.093 1.068l2.003 1.81l2.508 2.33l.127.578l-.321.455l-.34-.049l-2.204-1.657l-.85-.747l-1.925-1.62h-.127v.17l.443.649l2.343 3.521l.122 1.08l-.17.353l-.607.213l-.668-.122l-1.372-1.924l-1.415-2.168l-1.141-1.943l-.14.08l-.674 7.254l-.316.37l-.728.28l-.607-.461l-.322-.747l.322-1.476l.388-1.924l.316-1.53l.285-1.9l.17-.632l-.012-.042l-.14.018l-1.432 1.967l-2.18 2.945l-1.724 1.845l-.413.164l-.716-.37l.066-.662l.401-.589l2.386-3.036l1.439-1.882l.929-1.086l-.006-.158h-.055L4.138 18.56l-1.13.146l-.485-.456l.06-.746l.231-.243l1.907-1.312Z"/></svg>',
++  },
++  {
++    name: "Codex",
++    logo: '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M22.282 9.821a6 6 0 0 0-.516-4.91a6.05 6.05 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a6 6 0 0 0-3.998 2.9a6.05 6.05 0 0 0 .743 7.097a5.98 5.98 0 0 0 .51 4.911a6.05 6.05 0 0 0 6.515 2.9A6 6 0 0 0 13.26 24a6.06 6.06 0 0 0 5.772-4.206a6 6 0 0 0 3.997-2.9a6.06 6.06 0 0 0-.747-7.073M13.26 22.43a4.48 4.48 0 0 1-2.876-1.04l.141-.081l4.779-2.758a.8.8 0 0 0 .392-.681v-6.737l2.02 1.168a.07.07 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494M3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085l4.783 2.759a.77.77 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646M2.34 7.896a4.5 4.5 0 0 1 2.366-1.973V11.6a.77.77 0 0 0 .388.677l5.815 3.354l-2.02 1.168a.08.08 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.08.08 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667m2.01-3.023l-.141-.085l-4.774-2.782a.78.78 0 0 0-.785 0L9.409 9.23V6.897a.07.07 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.8.8 0 0 0-.393.681zm1.097-2.365l2.602-1.5l2.607 1.5v2.999l-2.597 1.5l-2.607-1.5Z"/></svg>',
++  },
++  {
++    name: "Pi",
++    logo: '<svg viewBox="145 145 510 510" width="21" height="21" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M165.29 165.29 H517.36 V400 H400 V517.36 H282.65 V634.72 H165.29 Z M282.65 282.65 V400 H400 V282.65 Z"/><path fill="currentColor" d="M517.36 400 H634.72 V634.72 H517.36 Z"/></svg>',
++  },
++  {
++    name: "Antigravity",
++    logo: '<svg viewBox="0 0 16 16" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 11.25L8 3.25l3.5 8"/><path d="M5.75 8.75h4.5"/><path d="M2.5 13c1.8-1 9.2-1 11 0"/></svg>',
++  },
++];
+ 
+-    let out = "";
+-
+-    // 4 parallel lines from Beat 1 cards -> Beat 2 Ready Queue
+-    laneCards.forEach((_, i) => {
+-      const x = laneXs[i];
+-      const s = streams[i];
+-      const isReady = s.id === readyId;
+-      const isMon = s.status === "monitoring";
+-      const col = isReady
+-        ? "var(--accent)"
+-        : isMon
+-          ? "var(--ok)"
+-          : "var(--lane)";
+-      const op = isReady ? 0.8 : isMon ? 0.48 : 0.7;
+-      const sw = isReady ? 1.3 : 1;
+-      out += `<line x1="${x}" y1="${stages[0].bottom + 1}" x2="${x}" y2="${stages[1].top - 3}"
+-        stroke="${col}" stroke-opacity="${op}" stroke-width="${sw}" />`;
+-      out += `<polygon points="${x},${stages[1].top - 1} ${x - 3},${stages[1].top - 6} ${x + 3},${stages[1].top - 6}"
+-        fill="${col}" fill-opacity="${op}" />`;
+-    });
++function mountHarnesses(figure) {
++  figure.innerHTML = `<ul class="harness-cards">${HARNESSES.map(
++    (h) => `<li><span class="harness-logo">${h.logo}</span><b>${h.name}</b><span class="badge good">Your subscription</span></li>`,
++  ).join("")}</ul>`;
++}
+ 
+-    // Beat 2 -> Beat 3 & Beat 3 -> Beat 4 parallel lanes
+-    for (let seg = 1; seg < stages.length - 1; seg++) {
+-      const from = stages[seg];
+-      const to = stages[seg + 1];
+-      const lit = reachedCount > seg + 1;
+-      laneXs.forEach((x, i) => {
+-        const s = streams[i];
+-        const isReady = s.id === readyId;
+-        const isMon = s.status === "monitoring";
+-        const col =
+-          lit && isReady
+-            ? "var(--accent)"
+-            : lit && isMon
+-              ? "var(--ok)"
+-              : "var(--lane)";
+-        const op = lit && isReady ? 0.72 : lit && isMon ? 0.42 : 0.55;
+-        const sw = lit && isReady ? 1.25 : 1;
+-        out += `<line x1="${x}" y1="${from.bottom + 1}" x2="${x}" y2="${to.top - 3}"
+-          stroke="${col}" stroke-opacity="${op}" stroke-width="${sw}" />`;
+-        out += `<polygon points="${x},${to.top - 1} ${x - 2.6},${to.top - 5.5} ${x + 2.6},${to.top - 5.5}"
+-          fill="${col}" fill-opacity="${op}" />`;
+-      });
+-    }
++/* ---------- Spine ---------- */
+ 
+-    // Return feedback path: Post-deploy monitor (stage 3) -> Workflow (stage 2)
+-    const wf = stages[2];
+-    const mon = stages[3];
+-    const rx = Math.max(wf.right, mon.right) + 22;
+-    const rad = 8;
+-    const fbHot = monitorAlert || reachedCount >= 4;
+-    const fbCol = fbHot ? "var(--accent)" : "var(--lane)";
+-    const fbOp = monitorAlert ? 0.9 : fbHot ? 0.55 : 0.7;
+-    const fbWidth = monitorAlert ? 1.45 : 1.15;
+-    const fbDash = monitorAlert ? "" : 'stroke-dasharray="4 4"';
+-
+-    const d = [
+-      `M ${mon.right + 1} ${mon.cy}`,
+-      `L ${rx - rad} ${mon.cy}`,
+-      `Q ${rx} ${mon.cy} ${rx} ${mon.cy - rad}`,
+-      `L ${rx} ${wf.cy + rad}`,
+-      `Q ${rx} ${wf.cy} ${rx - rad} ${wf.cy}`,
+-      `L ${wf.right + 4} ${wf.cy}`,
+-    ].join(" ");
+-
+-    out += `<path d="${d}" fill="none" stroke="${fbCol}" stroke-opacity="${fbOp}" stroke-width="${fbWidth}" ${fbDash} />`;
+-    out += `<polygon points="${wf.right + 1},${wf.cy} ${wf.right + 7},${wf.cy - 3.2} ${wf.right + 7},${wf.cy + 3.2}"
+-      fill="${fbCol}" fill-opacity="${fbOp}" />`;
+-
+-    lanesSvg.innerHTML = out;
+-  }
++function mountSpine(section) {
++  const trace = section.querySelector("#trace");
++  const spine = section.querySelector("#spine");
++  const spineFill = section.querySelector("#spine-fill");
++  const beats = [...section.querySelectorAll(".beat")];
++  const pins = beats.map((beat) => beat.querySelector(".node-pin"));
+ 
+-  function updateSpine() {
++  const update = () => {
+     const tr = trace.getBoundingClientRect();
+-    if (tr.width === 0) return;
++    if (tr.width === 0 || pins.length === 0) return;
+ 
+     const pinYs = pins.map((pin) => {
+       const pr = pin.getBoundingClientRect();
+@@ -545,8 +587,7 @@ export function mountHowItWorks(section) {
+     const lastDoc = scrollY + tr.top + lastY;
+ 
+     const startScroll = Math.max(0, firstDoc - vh * 0.62);
+-    const naturalEnd = lastDoc - vh * 0.45;
+-    const endScroll = Math.min(naturalEnd, maxScroll);
++    const endScroll = Math.min(lastDoc - vh * 0.45, maxScroll);
+ 
+     let t = 0;
+     if (maxScroll <= 2) {
+@@ -554,55 +595,37 @@ export function mountHowItWorks(section) {
+     } else if (endScroll <= startScroll + 1) {
+       t = Math.max(0, Math.min(1, scrollY / maxScroll));
+     } else {
+-      t = Math.max(
+-        0,
+-        Math.min(1, (scrollY - startScroll) / (endScroll - startScroll)),
+-      );
++      t = Math.max(0, Math.min(1, (scrollY - startScroll) / (endScroll - startScroll)));
+     }
+ 
+     const fillPx = t * len;
+     spineFill.style.height = `${fillPx}px`;
+-
+-    let nextReached = 1;
+     beats.forEach((beat, i) => {
+-      const offset = pinYs[i] - firstY;
+-      const reached = i === 0 || fillPx >= offset - 4;
+-      beat.classList.toggle("reached", reached);
+-      if (reached) nextReached = i + 1;
++      beat.classList.toggle("reached", i === 0 || fillPx >= pinYs[i] - firstY - 4);
+     });
+-
+-    if (nextReached !== reachedCount) {
+-      reachedCount = nextReached;
+-      drawParallelLanes();
+-    }
+-  }
+-
+-  const update = () => {
+-    updateSpine();
+-    drawLoopLines();
+-    drawParallelLanes();
+   };
+ 
+-  window.addEventListener("scroll", updateSpine, { passive: true });
++  window.addEventListener("scroll", update, { passive: true });
+   window.addEventListener("resize", update);
+-  reduceMotion.addEventListener("change", schedulePulse);
+-  document.addEventListener("visibilitychange", schedulePulse);
+-  const workflowObserver = new IntersectionObserver(([entry]) => {
+-    workflowVisible = entry.isIntersecting;
+-    schedulePulse();
+-  });
+-  workflowObserver.observe(stage2);
+-
+-  if (typeof ResizeObserver !== "undefined") {
+-    const observer = new ResizeObserver(update);
+-    observer.observe(trace);
+-  }
++  if (typeof ResizeObserver !== "undefined") new ResizeObserver(update).observe(trace);
+   document.fonts?.ready.then(update);
+-
+-  renderStreams();
+-  renderReadyQueue();
+-  renderLoopNodes();
+   requestAnimationFrame(update);
++  return update;
++}
+ 
+-  return { update };
++const FIGURES = {
++  streams: mountStreams,
++  plan: mountPlan,
++  build: mountBuild,
++  review: mountReview,
++  "pull-request": mountPullRequest,
++  workflows: mountWorkflows,
++  harnesses: mountHarnesses,
++};
++
++export function mountHowItWorks(section) {
++  if (!section) return { update() {} };
++  for (const figure of section.querySelectorAll("[data-figure]"))
++    FIGURES[figure.dataset.figure]?.(figure);
++  return { update: mountSpine(section) };
+ }
+diff --git a/apps/website/index.html b/apps/website/index.html
+index f46e72d..a375a8b 100644
+--- a/apps/website/index.html
++++ b/apps/website/index.html
+@@ -72,7 +72,7 @@
+         ></button>
+       </section>
+       <section class="harnesses" aria-label="Supported harnesses">
+-        <p class="harnesses-label">Works with the harnesses you already love.</p>
++        <p class="harnesses-label">Use the agents you already pay for.</p>
+         <ul class="harnesses-list">
+           <li>
+             <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+@@ -143,127 +143,88 @@
+             </div>
+           </div>
+ 
+-          <svg class="lanes-svg" id="lanes-svg" aria-hidden="true"></svg>
+-
+-          <article class="beat reached" data-stage="0">
++          <article class="beat reached">
+             <div class="node-pin" aria-hidden="true"></div>
+             <div class="beat-text">
+-              <h3>Parallelize agents without getting lost</h3>
++              <p class="eyebrow"><span>01</span>Streams</p>
++              <h3>Every piece of work, in one place.</h3>
+               <p>
+-                Trigger from anywhere with webhooks and integrations with your favorite tools.
++                A stream holds the plan, agent sessions, code, review, and pull request for one change. Arrange its panels however you like, side by side or across screens.
+               </p>
+             </div>
+-            <div class="parallel-grid" id="stage-0"></div>
++            <div class="how-figure" data-figure="streams"></div>
+           </article>
+ 
+-          <article class="beat" data-stage="1">
++          <article class="beat">
+             <div class="node-pin" aria-hidden="true"></div>
+             <div class="beat-text">
+-              <h3>Stay in flow: MergeTray tells you when you&apos;re needed</h3>
++              <p class="eyebrow"><span>02</span>The planning loop</p>
++              <h3>Plan with your agent, in a doc you both edit.</h3>
+               <p>
+-                Streams notify you when a decision or action is needed, so you can stay in flow.
++                Each stream has a context doc: rich Markdown that you and your agents write together. Pull in an issue from GitHub or Linear, discuss any passage in a thread, and settle the approach before any code is written.
+               </p>
+             </div>
+-            <div class="how-figure" id="stage-1"></div>
++            <div class="how-figure" data-figure="plan"></div>
+           </article>
+ 
+-          <article class="beat" data-stage="2">
++          <article class="beat">
+             <div class="node-pin" aria-hidden="true"></div>
+             <div class="beat-text">
+-              <h3>Automate everything you want, nothing you don't</h3>
++              <p class="eyebrow"><span>03</span>Build</p>
++              <h3>Agents build from the plan, and keep it current.</h3>
+               <p>
+-                Each Stream of work owns a Workflow - from fully manual to full YOLO.
++                A builder agent works from the context doc, or writes it as it goes. It leaves notes on its approach and keeps a checklist of what’s left, so the next session, or you, can pick up where it stopped.
+               </p>
+             </div>
+-            <div class="how-figure" id="stage-2">
+-              <div class="wf-top-bar">
+-                <div class="wf-legend">
+-                  <span><i class="dot-auto"></i> Runs on its own</span>
+-                  <span><i class="dot-human"></i> Surfaces for you</span>
+-                </div>
+-                <div
+-                  class="wf-presets"
+-                  role="group"
+-                  aria-label="Workflow presets"
+-                >
+-                  <button
+-                    data-preset="manual"
+-                    aria-pressed="false"
+-                    type="button"
+-                  >
+-                    Manual
+-                  </button>
+-                  <button data-preset="semi" aria-pressed="true" type="button">
+-                    Semi-auto
+-                  </button>
+-                  <button
+-                    data-preset="auto"
+-                    aria-pressed="false"
+-                    type="button"
+-                  >
+-                    Auto
+-                  </button>
+-                </div>
+-              </div>
++            <div class="how-figure" data-figure="build"></div>
++          </article>
+ 
+-              <div class="loop-wrap" id="loop-wrap">
+-                <svg class="loop-svg" id="loop-svg" aria-hidden="true"></svg>
+-                <div class="loop-nodes" id="loop-nodes"></div>
+-              </div>
++          <article class="beat">
++            <div class="node-pin" aria-hidden="true"></div>
++            <div class="beat-text">
++              <p class="eyebrow"><span>04</span>The review loop</p>
++              <h3>Reviewed before it’s a pull request.</h3>
++              <p>
++                A second agent reviews the work and leaves findings on the code. Fix them yourself, or hand them to another agent. Then review again, yourself or with the reviewer, until it’s clean.
++              </p>
++            </div>
++            <div class="how-figure" data-figure="review"></div>
++          </article>
+ 
+-              <div class="surface-summary" id="surface-summary"></div>
++          <article class="beat">
++            <div class="node-pin" aria-hidden="true"></div>
++            <div class="beat-text">
++              <p class="eyebrow"><span>05</span>The PR loop</p>
++              <h3>Open the pull request. MergeTray keeps up with it.</h3>
++              <p>
++                MergeTray writes the title and description and opens the pull request as a draft or ready for review. Checks and comments from people and review bots come back to the code as threads, and the loop runs again.
++              </p>
+             </div>
++            <div class="how-figure" data-figure="pull-request"></div>
+           </article>
+ 
+-          <article class="beat" data-stage="3">
++          <article class="beat">
+             <div class="node-pin" aria-hidden="true"></div>
+             <div class="beat-text">
+-              <h3>Ship and keep watch</h3>
++              <p class="eyebrow"><span>06</span>Workflows</p>
++              <h3>Automate as much as you want, and no more.</h3>
+               <p>
+-                MergeTray can keep watch post-deploy, waking the Workflow if something goes wrong.
++                A workflow decides which steps run on their own and which wait for you. Start with Manual, Semi-automatic, or Teammate PR, or build your own. Routines create streams on a schedule or from new issues and webhooks, then hand them to a workflow.
+               </p>
+             </div>
+-            <div class="how-figure" id="stage-3">
+-              <div class="mon-head">
+-                <span class="mon-title">Post-deploy monitor</span>
+-                <button
+-                  class="mon-toggle"
+-                  id="mon-toggle"
+-                  type="button"
+-                  aria-pressed="false"
+-                  title="Toggle sample regression signal"
+-                >
+-                  <span class="dot-ok" id="mon-dot"></span>
+-                  <span id="mon-status-text">Healthy</span>
+-                </button>
+-              </div>
+-              <div class="pulse-line" aria-hidden="true">
+-                <div class="pulse-track">
+-                  <svg viewBox="0 0 360 40" preserveAspectRatio="none">
+-                    <path
+-                      id="mon-wave-1"
+-                      d="M0 20 L72 20 L80 9 L88 31 L96 20 L252 20 L260 9 L268 31 L276 20 L360 20"
+-                      fill="none"
+-                      stroke="var(--ok)"
+-                      stroke-width="1.35"
+-                    />
+-                  </svg>
+-                  <svg viewBox="0 0 360 40" preserveAspectRatio="none">
+-                    <path
+-                      id="mon-wave-2"
+-                      d="M0 20 L72 20 L80 9 L88 31 L96 20 L252 20 L260 9 L268 31 L276 20 L360 20"
+-                      fill="none"
+-                      stroke="var(--ok)"
+-                      stroke-width="1.35"
+-                    />
+-                  </svg>
+-                </div>
+-              </div>
+-              <div class="mon-foot">
+-                <span id="mon-foot-left">Production · Latency · Errors</span>
+-                <span id="mon-foot-right">Feeds back to workflow ↑</span>
+-              </div>
++            <div class="how-figure" data-figure="workflows"></div>
++          </article>
++
++          <article class="beat">
++            <div class="node-pin" aria-hidden="true"></div>
++            <div class="beat-text">
++              <p class="eyebrow"><span>07</span>Bring your own harness</p>
++              <h3>Your harness, your subscription.</h3>
++              <p>
++                MergeTray runs Claude Code, Codex, Pi, and Antigravity with your own sign-ins and subscriptions. No second bill for the same models.
++              </p>
+             </div>
++            <div class="how-figure" data-figure="harnesses"></div>
+           </article>
+         </div>
+       </section>
+diff --git a/apps/website/style.css b/apps/website/style.css
+index e1b9418..3ad6079 100644
+--- a/apps/website/style.css
++++ b/apps/website/style.css
+@@ -69,10 +69,10 @@ a:focus-visible {
+ a:hover {
+   color: var(--accent);
+ }
++/* The header spans the window, like the docs'. Each section sets its own
++   width inside the page's gutters. */
+ .page {
+-  max-width: 1100px;
+   min-height: 100svh;
+-  margin: auto;
+   padding: 0 6vw 24px;
+   display: flex;
+   flex-direction: column;
+@@ -112,10 +112,9 @@ header nav {
+   border-bottom-color: var(--line);
+ }
+ .site-header-inner {
+-  max-width: 1100px;
+   height: var(--header-h);
+-  margin: 0 auto;
+-  padding: 0 6vw;
++  /* Starlight's header padding, so the docs and the site line up. */
++  padding: 0 16px;
+   display: flex;
+   align-items: center;
+   justify-content: space-between;
+@@ -189,6 +188,11 @@ header nav {
+   flex-shrink: 0;
+   border-radius: 9px;
+ }
++@media (min-width: 800px) {
++  .site-header-inner {
++    padding: 0 24px;
++  }
++}
+ @media (max-width: 520px) {
+   :root {
+     --header-h: 60px;
+@@ -252,9 +256,19 @@ footer {
+   color: var(--muted);
+   font-size: 12px;
+ }
++/* The updates page: the content and the footer share one width, so the
++   footer's border ends where the content does. */
++.update-content,
++.page > footer {
++  width: 100%;
++  max-width: 1100px;
++  margin-inline: auto;
++}
+ .update-content {
+   flex: 1;
+   padding: 100px 0;
++}
++.update-content > * {
+   max-width: 700px;
+ }
+ .update-content h1 {
+@@ -310,6 +324,16 @@ footer {
+   margin-right: 8px;
+   vertical-align: middle;
+ }
++/* Sections share one width, so their dividers line up. The intro is
++   narrower: the module sizes itself from its width. */
++.landing > section {
++  width: 100%;
++  max-width: 1280px;
++  margin-inline: auto;
++}
++.landing > .intro {
++  max-width: 1100px;
++}
+ .intro {
+   text-align: center;
+ }
+@@ -323,7 +347,8 @@ footer {
+ #module {
+   --closed: max(
+     260px,
+-    min(calc(100svh - var(--above, 160px) - var(--below, 140px)), var(--closed-cap, 828px))
++    min(calc(100svh - var(--above, 160px) - var(--below, 140px)), var(--closed-cap, 828px)) *
++      var(--closed-scale, 1)
+   );
+   --open: max(
+     var(--closed),
+@@ -451,7 +476,7 @@ footer {
+   opacity: 0.85;
+ }
+ 
+-/* ---------- How MergeTray works (parallel streams) ---------- */
++/* ---------- How it works ---------- */
+ .how-it-works {
+   border-top: 1px solid var(--line);
+   padding-top: 32px;
+@@ -508,25 +533,21 @@ footer {
+   border-radius: 50%;
+   background: var(--accent);
+ }
+-.lanes-svg {
+-  position: absolute;
+-  inset: 0;
+-  width: 100%;
+-  height: 100%;
+-  pointer-events: none;
+-  overflow: visible;
+-  z-index: 1;
+-}
+ 
+ .beat {
+   position: relative;
+   z-index: 2;
+   display: grid;
+-  grid-template-columns: minmax(210px, 272px) minmax(0, 1fr);
+-  gap: 44px;
+-  align-items: center;
++  grid-template-columns: minmax(190px, 230px) minmax(0, 1fr);
++  gap: 40px;
++  align-items: start;
+   margin-bottom: 84px;
+ }
++/* The text starts level with the mockup's content, inside the figure's
++   border and padding. */
++.beat-text {
++  padding-top: 19px;
++}
+ .beat > * {
+   min-width: 0;
+ }
+@@ -536,8 +557,8 @@ footer {
+ .node-pin {
+   position: absolute;
+   left: -33px;
+-  top: 50%;
+-  transform: translateY(-50%);
++  /* Beside the eyebrow. */
++  top: 23px;
+   width: 7px;
+   height: 7px;
+   border-radius: 50%;
+@@ -552,6 +573,17 @@ footer {
+   border-color: var(--accent);
+   background: var(--accent);
+ }
++.beat-text .eyebrow {
++  display: flex;
++  gap: 8px;
++  margin: 0 0 10px;
++  font-family: var(--mono);
++  font-size: 11.5px;
++  color: var(--muted);
++}
++.eyebrow span {
++  color: var(--accent);
++}
+ .beat-text h3 {
+   font-family: Manrope, sans-serif;
+   font-size: 20px;
+@@ -579,32 +611,35 @@ footer {
+   border-color: var(--lane);
+ }
+ 
++/* Figures: small mockups of the app. Every rule for them is scoped to
++   .how-figure, since this stylesheet is shared with the updates page. */
++
+ /* Status dots — flat, crisp, matching .status::before */
+-.dot-auto,
+-.dot-human,
+-.dot-ok,
+-.dot-working {
++.how-figure .dot-auto,
++.how-figure .dot-human,
++.how-figure .dot-ok,
++.how-figure .dot-working {
+   width: 6px;
+   height: 6px;
+   border-radius: 50%;
+   display: inline-block;
+   flex-shrink: 0;
+ }
+-.dot-auto {
++.how-figure .dot-auto {
+   background: var(--accent);
+ }
+-.dot-human {
++.how-figure .dot-human {
+   border: 1.5px solid var(--muted);
+   background: transparent;
+ }
+-.dot-ok {
++.how-figure .dot-ok {
+   background: var(--ok);
+ }
+-.dot-working {
++.how-figure .dot-working {
+   background: var(--muted);
+-  animation: gentlePulse 2.4s ease-in-out infinite;
++  animation: how-pulse 2.4s ease-in-out infinite;
+ }
+-@keyframes gentlePulse {
++@keyframes how-pulse {
+   0%,
+   100% {
+     opacity: 0.35;
+@@ -614,185 +649,129 @@ footer {
+   }
+ }
+ 
+-/* Beat 1: Parallel streams */
+-.parallel-grid {
+-  display: grid;
+-  grid-template-columns: repeat(4, minmax(0, 1fr));
+-  gap: 10px;
+-}
+-.lane-card {
+-  background: var(--surface);
+-  border: 1px solid var(--line);
+-  border-radius: 8px;
+-  padding: 13px 12px 12px;
+-  text-align: left;
+-  cursor: pointer;
+-  display: flex;
+-  flex-direction: column;
+-  gap: 6px;
+-  transition:
+-    border-color 0.18s,
+-    background 0.18s;
+-}
+-.lane-card:hover {
+-  border-color: var(--lane);
+-  background: var(--surface-hover);
+-}
+-.lane-card.needs-you {
+-  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
+-  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
++.how-figure .ic {
++  display: inline-block;
++  flex-shrink: 0;
++  vertical-align: -2px;
+ }
+-.lane-source {
++.how-figure code,
++.how-figure pre {
+   font-family: var(--mono);
+-  font-size: 10.5px;
+-  color: var(--muted);
++  font-size: 0.92em;
+ }
+-.lane-name {
+-  font-size: 13.5px;
+-  font-weight: 500;
+-  color: var(--text);
+-  line-height: 1.25;
++:where(.how-figure) p {
++  margin: 0;
+ }
+-.lane-state {
+-  font-size: 11.5px;
++.how-figure .muted {
+   color: var(--muted);
+-  display: inline-flex;
+-  align-items: center;
+-  gap: 6px;
+-  margin-top: auto;
+-  padding-top: 2px;
+-}
+-.lane-card.needs-you .lane-state {
+-  color: var(--accent);
+ }
+-.lane-card.healthy .lane-state {
++.how-figure .ok {
+   color: var(--ok);
+ }
+-
+-/* Beat 2: Know what's ready */
+-.queue-group + .queue-group {
+-  margin-top: 14px;
+-  padding-top: 14px;
+-  border-top: 1px solid var(--line);
++.how-figure .bad {
++  color: var(--accent);
+ }
+-.queue-label {
+-  font-size: 12px;
+-  font-weight: 500;
+-  color: var(--muted);
+-  margin-bottom: 9px;
+-  display: flex;
+-  align-items: center;
+-  justify-content: space-between;
++.how-figure .add {
++  color: var(--ok);
+ }
+-.queue-label.ready-lbl {
++.how-figure .del {
+   color: var(--accent);
+ }
+-.queue-count {
+-  font-family: var(--mono);
+-  font-size: 11px;
+-  opacity: 0.85;
++.how-figure .is-off {
++  visibility: hidden;
++  opacity: 0;
+ }
+-.ready-row {
+-  display: flex;
+-  align-items: center;
+-  justify-content: space-between;
+-  gap: 14px;
+-  padding: 11px 13px;
+-  border-radius: 6px;
+-  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+-  background: color-mix(in srgb, var(--accent) 5%, var(--bg));
++/* Visibility waits out the fade, so outgoing frames fade out while incoming
++   ones fade in. */
++.how-figure [data-from],
++.how-figure [data-until] {
++  transition:
++    opacity 0.35s ease,
++    visibility 0.35s;
+ }
+-.ready-row-left {
+-  min-width: 0;
++/* Swapped states share one cell, so the figure keeps its size. */
++.how-figure .swap {
++  display: inline-grid;
+ }
+-.ready-row-title {
+-  font-size: 14px;
+-  font-weight: 500;
+-  color: var(--text);
+-  display: flex;
+-  align-items: center;
+-  gap: 8px;
++.how-figure .swap > * {
++  grid-area: 1 / 1;
+ }
+-.ready-row-why {
+-  font-size: 12.5px;
+-  color: var(--body);
+-  margin-top: 3px;
++.how-figure div.swap,
++.how-figure li.swap {
++  display: grid;
+ }
+-.ready-cta {
+-  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--line));
+-  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+-  color: var(--accent);
+-  font-size: 12.5px;
+-  font-weight: 500;
+-  padding: 6px 12px;
+-  border-radius: 6px;
+-  cursor: pointer;
+-  white-space: nowrap;
+-  transition:
+-    background 0.15s,
+-    border-color 0.15s;
++.how-figure .spin {
++  width: 9px;
++  height: 9px;
++  border-radius: 50%;
++  border: 1.5px solid var(--lane);
++  border-top-color: var(--accent);
++  display: inline-block;
++  flex-shrink: 0;
++  animation: how-spin 0.9s linear infinite;
+ }
+-.ready-cta:hover {
+-  border-color: var(--accent);
+-  background: color-mix(in srgb, var(--accent) 17%, var(--bg));
++@keyframes how-spin {
++  to {
++    transform: rotate(360deg);
++  }
+ }
+-.quiet-list {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 2px;
++.how-figure .live {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  color: var(--muted);
+ }
+-.quiet-row {
+-  display: flex;
++.how-figure .badge {
++  display: inline-flex;
+   align-items: center;
+-  justify-content: space-between;
+-  gap: 10px;
+-  padding: 7px 9px;
+-  border-radius: 6px;
+-  border: 0;
+-  font-size: 13px;
+-  color: var(--body);
+-  background: transparent;
+-  text-align: left;
+-  cursor: pointer;
+-  width: 100%;
+-  transition:
+-    background 0.15s,
+-    color 0.15s;
++  gap: 5px;
++  font-size: 11px;
++  font-weight: 500;
++  line-height: 1;
++  padding: 4px 7px;
++  border-radius: 999px;
++  border: 1px solid var(--line);
++  color: var(--muted);
++  white-space: nowrap;
+ }
+-.quiet-row:hover {
+-  background: var(--surface-hover);
+-  color: var(--text);
++.how-figure .badge.warn {
++  color: var(--accent);
++  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
++  background: color-mix(in srgb, var(--accent) 8%, transparent);
+ }
+-.quiet-row-right {
+-  font-size: 12px;
+-  color: var(--muted);
++.how-figure .badge.good {
++  color: var(--ok);
++  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
++  background: color-mix(in srgb, var(--ok) 8%, transparent);
++}
++.how-figure .chip {
+   display: inline-flex;
+   align-items: center;
+-  gap: 6px;
++  gap: 5px;
++  margin-left: auto;
++  font-size: 11px;
++  font-family: var(--mono);
++  padding: 3px 7px;
++  border-radius: 5px;
++  background: var(--bg);
++  border: 1px solid var(--line);
++  color: var(--body);
+ }
+ 
+-/* Beat 3: Same-loop workflow */
+-.wf-top-bar {
++/* A bar above a figure: a label and a segmented control. */
++.how-figure .fig-bar {
+   display: flex;
+   align-items: center;
+   justify-content: space-between;
+-  gap: 12px;
+-  margin-bottom: 6px;
+   flex-wrap: wrap;
++  gap: 10px 14px;
++  margin-bottom: 14px;
+ }
+-.wf-legend {
+-  display: flex;
+-  align-items: center;
+-  gap: 14px;
++.how-figure .fig-label {
+   font-size: 12px;
+   color: var(--muted);
+ }
+-.wf-legend span {
+-  display: inline-flex;
+-  align-items: center;
+-  gap: 6px;
+-}
+-.wf-presets {
++.how-figure .seg {
+   display: inline-flex;
+   gap: 2px;
+   padding: 2px;
+@@ -800,7 +779,10 @@ footer {
+   border-radius: 6px;
+   background: var(--bg);
+ }
+-.wf-presets button {
++.how-figure .seg button {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
+   border: 0;
+   background: transparent;
+   font-size: 11.5px;
+@@ -812,173 +794,745 @@ footer {
+     color 0.15s,
+     background 0.15s;
+ }
+-.wf-presets button:hover {
++.how-figure .seg button:hover {
+   color: var(--text);
+ }
+-.wf-presets button[aria-pressed="true"] {
++.how-figure .seg button[aria-pressed="true"] {
+   color: var(--text);
+   background: var(--surface-hover);
+ }
+-.loop-wrap {
+-  position: relative;
+-  padding: 32px 0 4px;
++.how-figure .seg.small button {
++  font-size: 11px;
++  padding: 3px 7px;
+ }
+-.loop-svg {
+-  position: absolute;
+-  inset: 0;
+-  width: 100%;
+-  height: 100%;
+-  pointer-events: none;
+-  overflow: visible;
++.how-figure .action {
++  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--line));
++  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
++  color: var(--accent);
++  font-size: 12px;
++  font-weight: 500;
++  padding: 5px 11px;
++  border-radius: 6px;
++  cursor: pointer;
++  white-space: nowrap;
+ }
+-.loop-nodes {
+-  position: relative;
+-  z-index: 2;
+-  display: grid;
+-  grid-template-columns: repeat(5, minmax(0, 1fr));
+-  gap: 10px;
++.how-figure .action:hover {
++  border-color: var(--accent);
++}
++.how-figure .action[aria-disabled="true"] {
++  cursor: default;
++  opacity: 0.6;
+ }
+-.loop-btn {
++
++/* Docs and comment threads (02, 03). */
++.how-figure .doc {
++  font-size: 12.5px;
++  line-height: 1.5;
++  color: var(--body);
+   background: var(--bg);
+-  border: 1px solid var(--lane);
++  border: 1px solid var(--line);
+   border-radius: 6px;
+-  padding: 10px;
+-  text-align: left;
+-  cursor: pointer;
++  padding: 12px 14px;
++  min-width: 0;
++}
++.how-figure .doc-head,
++.how-figure .pane-head,
++.how-figure .code-head {
+   display: flex;
+-  flex-direction: column;
++  align-items: center;
+   gap: 6px;
+-  transition:
+-    border-color 0.18s,
+-    background 0.18s;
++  font-size: 12px;
++  color: var(--muted);
++  padding-bottom: 9px;
++  margin-bottom: 10px;
++  border-bottom: 1px solid var(--line);
+ }
+-.loop-btn:hover {
+-  border-color: var(--muted);
++.how-figure .pane-head b,
++.how-figure .code-head b {
++  color: var(--text);
++  font-weight: 500;
+ }
+-.loop-btn[data-mode="auto"] {
+-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
++.how-figure .code-head .muted {
++  margin-left: auto;
++  font-family: var(--mono);
++  font-size: 11px;
+ }
+-.loop-btn[data-mode="human"] {
+-  border-style: dashed;
++.how-figure .doc-title {
++  font-family: Manrope, sans-serif;
++  font-size: 14px;
++  font-weight: 600;
++  color: var(--text);
++  margin-bottom: 6px;
+ }
+-.loop-btn.pulse {
+-  border-style: solid;
+-  border-color: var(--accent);
+-  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
++.how-figure .doc-h {
++  font-size: 11px;
++  font-weight: 600;
++  color: var(--text);
++  margin-top: 9px;
++  margin-bottom: 2px;
+ }
+-.loop-btn.waiting {
+-  border-style: solid;
+-  border-color: var(--muted);
+-  background: var(--surface-hover);
++.how-figure .checklist {
++  list-style: none;
++  margin: 4px 0 0;
++  padding: 0;
++  display: grid;
++  gap: 5px;
+ }
+-.loop-btn-head {
++.how-figure .checklist li {
+   display: flex;
+-  align-items: center;
+-  justify-content: space-between;
+-  gap: 4px;
++  align-items: flex-start;
++  gap: 8px;
+ }
+-.loop-btn-name {
+-  font-size: 12.5px;
+-  font-weight: 500;
+-  color: var(--text);
++.how-figure .box {
++  width: 13px;
++  height: 13px;
++  margin-top: 2px;
++  flex-shrink: 0;
++  border: 1.5px solid var(--lane);
++  border-radius: 3px;
++  display: inline-grid;
++  place-items: center;
++  transition:
++    background 0.25s,
++    border-color 0.25s;
+ }
+-.loop-btn-mode {
+-  font-family: var(--mono);
+-  font-size: 10.5px;
++.how-figure .box .ic {
++  width: 10px;
++  height: 10px;
++  color: var(--bg);
++  opacity: 0;
++}
++.how-figure .checklist li.on .box {
++  background: var(--ok);
++  border-color: var(--ok);
++}
++.how-figure .checklist li.on .box .ic {
++  opacity: 1;
++}
++.how-figure .checklist li.on > span:last-child {
+   color: var(--muted);
++  text-decoration: line-through;
+ }
+-.loop-btn[data-mode="auto"] .loop-btn-mode {
+-  color: var(--accent);
++.how-figure .anchor {
++  border-bottom: 1.5px solid color-mix(in srgb, var(--accent) 60%, transparent);
++  background: color-mix(in srgb, var(--accent) 8%, transparent);
+ }
+-.surface-summary {
+-  margin-top: 14px;
+-  padding-top: 12px;
+-  border-top: 1px solid var(--line);
++/* Also a frame ([data-from]), so it keeps that fade. */
++.how-figure .agent-edit {
++  transition:
++    background 0.6s ease,
++    opacity 0.35s ease,
++    visibility 0.35s;
++}
++.how-figure .agent-edit.on {
++  background: color-mix(in srgb, var(--ok) 28%, transparent);
++}
++.how-figure .cmt {
+   font-size: 12.5px;
+-  color: var(--muted);
++  line-height: 1.45;
++  color: var(--body);
++  background: var(--bg);
++  border: 1px solid var(--line);
++  border-radius: 6px;
++  padding: 9px 11px;
++}
++.how-figure .cmt.agent {
++  border-left: 2px solid color-mix(in srgb, var(--accent) 60%, var(--line));
++}
++.how-figure .cmt-who {
+   display: flex;
+   align-items: center;
+-  gap: 8px;
++  gap: 6px;
++  font-size: 11.5px;
++  color: var(--muted);
++  margin-bottom: 3px;
+ }
+-.surface-summary strong {
+-  color: var(--text);
++.how-figure .cmt-who b {
+   font-weight: 500;
++  color: var(--text);
+ }
+ 
+-/* Beat 4: Post-deploy monitor */
+-.mon-head {
++/* 01 Streams: the app itself, in a window, scaled down. The stage is the
++   app's 1280 × 800 window; how-it-works.js scales it to this width. */
++.how-figure .app-window {
++  overflow: hidden;
++  border: 1px solid var(--lane);
++  border-radius: 10px;
++  background: var(--bg);
++}
++.how-figure .app-view {
++  position: relative;
++  aspect-ratio: 1280 / 800;
++  overflow: hidden;
++}
++.how-figure .app-stage {
++  position: absolute;
++  top: 0;
++  left: 0;
++  width: 1280px;
++  height: 800px;
++  transform-origin: 0 0;
++}
++.how-figure .app-stage iframe {
++  display: block;
++  border: 0;
++}
++/* On narrow screens the app isn't loaded; a note takes its place. */
++.how-figure .app-fallback {
++  position: absolute;
++  inset: 0;
++  display: none;
++  place-items: center;
++  padding: 24px;
++  text-align: center;
++  font-size: 13px;
++  line-height: 1.5;
++  color: var(--muted);
++}
++.how-figure .app-window.is-narrow .app-stage {
++  display: none;
++}
++.how-figure .app-window.is-narrow .app-fallback {
++  display: grid;
++}
++/* The window's buttons, in the sidebar's top row beside its collapse button,
++   as macOS draws them over the app (in the app's own pixels). */
++.how-figure .app-stage .lights {
++  position: absolute;
++  top: 17px;
++  left: 20px;
+   display: flex;
+-  align-items: center;
+-  justify-content: space-between;
++  gap: 8px;
++}
++.how-figure .app-stage .lights i {
++  width: 12px;
++  height: 12px;
++  border-radius: 50%;
++  background: #ff5f57;
++}
++.how-figure .app-stage .lights i:nth-child(2) {
++  background: #febc2e;
++}
++.how-figure .app-stage .lights i:nth-child(3) {
++  background: #28c840;
++}
++
++/* 02 The planning loop */
++.how-figure .plan {
++  display: grid;
++  grid-template-columns: minmax(0, 1fr) 190px;
+   gap: 12px;
+-  margin-bottom: 12px;
++  align-items: start;
+ }
+-.mon-title {
+-  font-size: 14px;
+-  font-weight: 500;
+-  color: var(--text);
++/* Level with the criterion it's about, however the doc wraps;
++   how-it-works.js measures the offset. */
++.how-figure .thread {
++  display: grid;
++  gap: 8px;
++  padding-top: var(--anchor-top, 0px);
++}
++
++/* 03 Build */
++.how-figure .build {
++  display: grid;
++  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
++  gap: 12px;
++  align-items: start;
+ }
+-.mon-toggle {
++.how-figure .session {
+   background: var(--bg);
+   border: 1px solid var(--line);
+   border-radius: 6px;
+-  padding: 4px 10px;
+-  display: inline-flex;
++  padding: 12px 14px;
++  min-width: 0;
++}
++.how-figure .pane-head .muted {
++  margin-left: auto;
++  font-size: 11px;
++}
++.how-figure .rows {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: grid;
++  gap: 8px;
++  font-size: 12px;
++  color: var(--body);
++}
++.how-figure .rows li,
++.how-figure .rows .row {
++  display: flex;
+   align-items: center;
+   gap: 7px;
+-  font-size: 12px;
+-  color: var(--ok);
+-  cursor: pointer;
++  min-width: 0;
++  white-space: nowrap;
++}
++.how-figure .rows li > span:not(.add):not(.del):not(.ok),
++.how-figure .rows .row > span:nth-child(2) {
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++.how-figure .rows .add {
++  margin-left: auto;
++}
++.how-figure .rows .ok {
++  margin-left: auto;
++  font-size: 11px;
++}
++.how-figure .rows .ic {
++  color: var(--muted);
++}
++.how-figure .build .cmt {
++  margin-top: 12px;
++}
++
++/* 04 The review loop */
++.how-figure .loop-steps {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: flex;
++  align-items: center;
++  gap: 4px;
++  font-size: 11.5px;
++  color: var(--muted);
++}
++.how-figure .loop-steps li {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++  padding: 3px 8px;
++  border: 1px solid var(--line);
++  border-radius: 999px;
+   transition:
+-    border-color 0.18s,
+-    color 0.18s,
+-    background 0.18s;
++    color 0.2s,
++    border-color 0.2s,
++    background 0.2s;
+ }
+-.mon-toggle:hover {
+-  border-color: var(--lane);
++.how-figure .loop-steps li + li::before {
++  content: "→";
++  margin: 0 6px 0 -10px;
++  color: var(--lane);
++  position: relative;
++  left: -2px;
+ }
+-.mon-toggle.alert {
++.how-figure .loop-steps li + li {
++  margin-left: 12px;
++}
++.how-figure .loop-steps li.on {
+   color: var(--accent);
+-  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+-  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
++  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
++  background: color-mix(in srgb, var(--accent) 8%, transparent);
++}
++.how-figure .round {
++  font-family: var(--mono);
++  font-size: 11.5px;
++  color: var(--muted);
++  margin-left: auto;
+ }
+-.pulse-line {
+-  height: 38px;
++.how-figure .round .ok {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++}
++.how-figure .code {
++  background: var(--bg);
++  border: 1px solid var(--line);
+   border-radius: 6px;
++  padding: 12px 14px;
++}
++.how-figure .diff {
++  font-family: var(--mono);
++  font-size: 11.5px;
++  line-height: 1.7;
++  color: var(--body);
++  border-radius: 4px;
++  overflow: hidden;
++}
++.how-figure .ln {
++  display: flex;
++  white-space: pre;
++}
++.how-figure .ln i {
++  font-style: normal;
++  width: 28px;
++  flex-shrink: 0;
++  color: var(--muted);
++  opacity: 0.7;
++}
++.how-figure .ln.add {
++  color: var(--text);
++  background: color-mix(in srgb, var(--ok) 11%, transparent);
++}
++.how-figure .finding {
++  margin: 6px 0 8px 28px;
++  padding: 8px 10px;
++  font-size: 12px;
++  line-height: 1.45;
++  color: var(--body);
++  background: var(--surface);
+   border: 1px solid var(--line);
++  border-radius: 6px;
++}
++.how-figure .finding-head {
++  display: flex;
++  align-items: center;
++  gap: 7px;
++  margin-bottom: 4px;
++  font-size: 11.5px;
++}
++.how-figure .finding-head b {
++  font-weight: 500;
++  color: var(--text);
++}
++.how-figure .loc {
++  font-family: var(--mono);
++  font-size: 11px;
++  color: var(--muted);
++}
++.how-figure .finding-head .st {
++  margin-left: auto;
++  font-size: 11px;
++  color: var(--muted);
++}
++.how-figure .st > * {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++  justify-content: flex-end;
++}
++.how-figure .sev {
++  font-size: 10.5px;
++  font-weight: 600;
++  padding: 1px 6px;
++  border-radius: 4px;
++}
++.how-figure .sev-blocking {
++  color: var(--accent);
++  background: color-mix(in srgb, var(--accent) 14%, transparent);
++}
++.how-figure .sev-nit {
++  color: var(--muted);
++  background: var(--surface-hover);
++}
++.how-figure .reply {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  margin-top: 6px;
++  padding-top: 6px;
++  border-top: 1px solid var(--line);
++  color: var(--muted);
++}
++
++/* 05 The PR loop */
++.how-figure .pr {
+   background: var(--bg);
++  border: 1px solid var(--line);
++  border-radius: 6px;
++  padding: 12px 14px;
++  font-size: 12.5px;
++  color: var(--body);
++}
++.how-figure .pr-head {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  padding-bottom: 10px;
++  border-bottom: 1px solid var(--line);
++}
++.how-figure .pr-head b {
++  font-weight: 600;
++  color: var(--text);
++  font-family: Manrope, sans-serif;
++  font-size: 13.5px;
++}
++.how-figure .pr-head .swap {
++  margin-left: auto;
++  justify-items: end;
++}
++.how-figure .pr-desc {
++  padding: 4px 0 10px;
++  border-bottom: 1px solid var(--line);
++  margin-bottom: 10px;
++}
++.how-figure .pr-desc ul {
++  margin: 0;
++  padding-left: 18px;
++  line-height: 1.55;
++}
++.how-figure .pr-create {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  font-size: 12px;
++}
++.how-figure .split {
++  display: inline-flex;
++  border-radius: 6px;
+   overflow: hidden;
++  background: var(--accent);
++  color: var(--bg);
++  font-weight: 600;
++  font-size: 12px;
++}
++.how-figure .split span {
++  padding: 6px 11px;
+ }
+-.pulse-track {
++.how-figure .split span + span {
++  padding: 6px 8px;
++  border-left: 1px solid color-mix(in srgb, var(--bg) 30%, transparent);
++}
++.how-figure .checks {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: grid;
++  gap: 6px;
++  font-family: var(--mono);
++  font-size: 12px;
++}
++.how-figure .checks > li:not(.thread-row) {
+   display: flex;
+-  width: 200%;
+-  height: 100%;
+-  animation: heartbeatScroll 4.5s linear infinite;
++  align-items: center;
++  gap: 8px;
+ }
+-.pulse-track svg {
+-  width: 50%;
+-  height: 100%;
+-  flex-shrink: 0;
++.how-figure .st-icon {
++  width: 14px;
++  place-items: center;
+ }
+-@keyframes heartbeatScroll {
+-  from {
+-    transform: translateX(0);
+-  }
+-  to {
+-    transform: translateX(-50%);
+-  }
++.how-figure .thread-row {
++  font-family: "DM Sans", sans-serif;
+ }
+-.mon-foot {
+-  margin-top: 12px;
++.how-figure .thread-row .finding {
++  margin: 4px 0 0;
++}
++.how-figure .pr-foot {
+   display: flex;
+   align-items: center;
+   justify-content: space-between;
+   gap: 12px;
++  margin-top: 12px;
++  padding-top: 10px;
++  border-top: 1px solid var(--line);
++  font-size: 12px;
++}
++.how-figure .pr-foot .ok {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++}
++.how-figure .mock-button {
++  font-size: 12px;
++  font-weight: 600;
++  padding: 6px 12px;
++  border-radius: 6px;
++  white-space: nowrap;
++  color: var(--muted);
++  background: var(--surface-hover);
++  border: 1px solid var(--line);
++  transition:
++    background 0.3s,
++    color 0.3s;
++}
++.how-figure .mock-button.on {
++  color: #fff;
++  background: var(--ok);
++  border-color: var(--ok);
++}
++
++/* 06 Workflows */
++.how-figure .legend {
++  display: flex;
++  align-items: center;
++  gap: 14px;
+   font-size: 12px;
+   color: var(--muted);
+ }
+-.how-figure.alert-active {
+-  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
++.how-figure .legend span {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++}
++.how-figure .routine {
++  display: flex;
++  align-items: stretch;
++  gap: 0;
++  margin-bottom: 14px;
++}
++.how-figure .node {
++  display: flex;
++  flex-direction: column;
++  justify-content: center;
++  gap: 5px;
++  padding: 8px 10px;
++  border: 1px solid var(--lane);
++  border-radius: 6px;
++  background: var(--bg);
++  font-size: 12.5px;
++  color: var(--text);
++  min-width: 0;
++}
++/* The routine or the teammate's pull request, whichever starts the stream. */
++.how-figure .node[hidden] {
++  display: none;
++}
++.how-figure .node > span:last-child {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++}
++.how-figure .node-kind {
++  font-family: var(--mono);
++  font-size: 10.5px;
++  color: var(--muted);
++}
++.how-figure .wf-name {
++  font-weight: 500;
++}
++.how-figure .hand {
++  flex: 1;
++  min-width: 14px;
++  align-self: center;
++  height: 1px;
++  background: var(--lane);
++  position: relative;
++}
++.how-figure .hand::after {
++  content: "";
++  position: absolute;
++  right: 0;
++  top: -3px;
++  border: 3.5px solid transparent;
++  border-left: 5px solid var(--lane);
++  border-right: 0;
++}
++.how-figure .steps {
++  display: grid;
++  grid-template-columns: repeat(5, minmax(0, 1fr));
++  gap: 0 14px;
++}
++.how-figure .step {
++  position: relative;
++  background: var(--bg);
++  border: 1px solid var(--lane);
++  border-radius: 6px;
++  padding: 9px 10px;
++  text-align: left;
++  cursor: pointer;
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  min-width: 0;
++  transition:
++    border-color 0.18s,
++    background 0.18s,
++    opacity 0.18s;
++}
++.how-figure .step + .step::before {
++  content: "";
++  position: absolute;
++  left: -14px;
++  top: 50%;
++  width: 13px;
++  height: 1px;
++  background: var(--lane);
++}
++.how-figure .step:not(:disabled):hover {
++  border-color: var(--muted);
++}
++.how-figure .step[data-mode="you"] {
++  border-style: dashed;
++}
++.how-figure .step[data-mode="agent"] {
++  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
++}
++/* Not in the workflow, so it can't be switched. */
++.how-figure .step[data-mode="off"] {
++  opacity: 0.45;
++  border-style: dotted;
++  cursor: default;
++}
++.how-figure .step.pulse {
++  border-color: var(--accent);
++  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
++}
++.how-figure .step.waiting {
++  border-style: solid;
++  border-color: var(--muted);
++  background: var(--surface-hover);
++}
++.how-figure .step-name {
++  font-size: 12.5px;
++  font-weight: 500;
++  color: var(--text);
++}
++.how-figure .step-mode {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++  font-size: 10.5px;
++  color: var(--muted);
++}
++.how-figure .step[data-mode="agent"] .step-mode {
++  color: var(--accent);
++}
++.how-figure .loop-mark {
++  grid-column: 3 / 5;
++  margin-top: 6px;
++  height: 18px;
++  border: 1px dashed var(--lane);
++  border-top: 0;
++  border-radius: 0 0 8px 8px;
++  font-family: var(--mono);
++  font-size: 10px;
++  color: var(--muted);
++  text-align: center;
++  line-height: 26px;
++}
++.how-figure .wf-summary {
++  margin-top: 10px;
++  padding-top: 12px;
++  border-top: 1px solid var(--line);
++  font-size: 12.5px;
++  color: var(--muted);
++}
++.how-figure .wf-summary strong {
++  color: var(--text);
++  font-weight: 500;
++}
++
++/* 07 Bring your own harness */
++.how-figure .harness-cards {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: grid;
++  grid-template-columns: repeat(4, minmax(0, 1fr));
++  gap: 10px;
++}
++.how-figure .harness-cards li {
++  display: flex;
++  flex-direction: column;
++  align-items: flex-start;
++  gap: 8px;
++  padding: 12px;
++  border: 1px solid var(--line);
++  border-radius: 6px;
++  background: var(--bg);
++}
++.how-figure .harness-cards b {
++  font-family: Manrope, sans-serif;
++  font-weight: 600;
++  font-size: 14px;
++  color: var(--text);
++}
++.how-figure .harness-logo {
++  height: 22px;
++  color: var(--text);
++}
++.how-figure .harness-logo svg {
++  display: block;
+ }
+ 
+ /* ---------- Release ---------- */
+@@ -1016,10 +1570,15 @@ footer {
+ }
+ 
+ @media (prefers-reduced-motion: reduce) {
+-  .pulse-track,
+-  .dot-working {
++  .how-figure .dot-working,
++  .how-figure .spin {
+     animation: none;
+   }
++  .how-figure [data-from],
++  .how-figure [data-until],
++  .how-figure .agent-edit {
++    transition: none;
++  }
+   .spine-fill {
+     transition: none;
+   }
+@@ -1032,41 +1591,56 @@ footer {
+   .spine {
+     left: 3px;
+   }
+-  .lanes-svg {
+-    display: none;
++  .beat-text {
++    padding-top: 0;
+   }
+   .node-pin {
+     left: -24px;
+-    top: 22px;
+-    transform: none;
++    top: 4px;
+   }
+   .beat {
+     grid-template-columns: 1fr;
+     gap: 18px;
+     margin-bottom: 56px;
+   }
+-  .parallel-grid {
+-    grid-template-columns: 1fr 1fr;
++}
++@media (max-width: 640px) {
++  .how-figure {
++    padding: 14px;
++  }
++  .how-figure .plan,
++  .how-figure .build {
++    grid-template-columns: minmax(0, 1fr);
++  }
++  .how-figure .thread {
++    padding-top: 0;
+   }
+-  .loop-nodes {
+-    grid-template-columns: 1fr 1fr;
++  .how-figure .steps {
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++    gap: 8px;
+   }
+-  .loop-svg {
++  .how-figure .step + .step::before,
++  .how-figure .loop-mark {
+     display: none;
+   }
+-  .loop-wrap {
+-    padding-top: 8px;
++  .how-figure .routine {
++    flex-wrap: wrap;
++    gap: 8px;
+   }
+-}
+-@media (max-width: 520px) {
+-  .ready-row {
+-    flex-direction: column;
+-    align-items: flex-start;
++  .how-figure .hand {
++    display: none;
+   }
+-  .mon-foot {
+-    flex-direction: column;
+-    align-items: flex-start;
+-    gap: 4px;
++  .how-figure .harness-cards {
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++  }
++  .how-figure .loop-steps li + li {
++    margin-left: 0;
++  }
++  .how-figure .loop-steps li + li::before {
++    display: none;
++  }
++  .how-figure .round {
++    margin-left: 0;
+   }
+ }
+ 
+diff --git a/scripts/build-website.mjs b/scripts/build-website.mjs
+index 1c6bd14..4824cbe 100644
+--- a/scripts/build-website.mjs
++++ b/scripts/build-website.mjs
+@@ -36,6 +36,24 @@ async function defaultBuildSite(output) {
+     ],
+     { stdio: "inherit" },
+   );
++  // The homepage embeds the app itself, on the in-memory browser mock, at /demo/.
++  execFileSync(
++    "pnpm",
++    [
++      "--filter",
++      "desktop",
++      "exec",
++      "vite",
++      "build",
++      "--mode",
++      "demo",
++      "--base",
++      "/demo/",
++      "--outDir",
++      fileURLToPath(new URL("demo/", output)),
++    ],
++    { stdio: "inherit" },
++  );
+   // The docs are a Starlight site built for the /docs base path (apps/docs).
+   await rm(new URL("docs/", output), { recursive: true, force: true });
+   execFileSync("pnpm", ["--filter", "docs", "build"], {
+diff --git a/scripts/third-party-licenses.test.mjs b/scripts/third-party-licenses.test.mjs
+index 7822c32..897aa94 100644
+--- a/scripts/third-party-licenses.test.mjs
++++ b/scripts/third-party-licenses.test.mjs
+@@ -139,3 +139,42 @@ test("desktop Vite production bundle excludes elkjs", async () => {
+     await rm(outDir, { recursive: true, force: true });
+   }
+ });
++
++// Vite builds one bundle per project at a time, and test files run in
++// parallel, so the bundle tests share this file and run in turn.
++
++// Only the in-memory browser mock (apps/desktop/src/api/mock.ts) says this.
++const MOCK_MARKER = "Browser preview does not validate typed results";
++
++async function buildDesktop(args) {
++  const outDir = await mkdtemp(join(tmpdir(), "mt-desktop-dist-"));
++  await execFileAsync(
++    "pnpm",
++    ["--filter", "desktop", "exec", "vite", "build", "--outDir", outDir, ...args],
++    { cwd: repoRoot },
++  );
++  const assets = join(outDir, "assets");
++  const scripts = (await readdir(assets)).filter((file) => file.endsWith(".js"));
++  const contents = await Promise.all(scripts.map((file) => readFile(join(assets, file), "utf8")));
++  const html = await readFile(join(outDir, "index.html"), "utf8");
++  return { outDir, bundle: contents.join("\n"), html };
++}
++
++test("the desktop app's production bundle never ships the browser mock", async () => {
++  const { outDir, bundle } = await buildDesktop([]);
++  try {
++    assert.ok(!bundle.includes(MOCK_MARKER), "Found the browser mock in the desktop bundle");
++  } finally {
++    await rm(outDir, { recursive: true, force: true });
++  }
++});
++
++test("the website's app demo is the desktop app on the browser mock, served from /demo/", async () => {
++  const { outDir, bundle, html } = await buildDesktop(["--mode", "demo", "--base", "/demo/"]);
++  try {
++    assert.ok(bundle.includes(MOCK_MARKER), "The demo build should run on the browser mock");
++    assert.match(html, /src="\/demo\/assets\//, "The demo should load its assets from /demo/");
++  } finally {
++    await rm(outDir, { recursive: true, force: true });
++  }
++});
+diff --git a/apps/desktop/src/api/mockCode.test.ts b/apps/desktop/src/api/mockCode.test.ts
+new file mode 100644
+index 0000000..b2451e5
+--- /dev/null
++++ b/apps/desktop/src/api/mockCode.test.ts
+@@ -0,0 +1,69 @@
++import { describe, expect, it } from "vitest";
++import { parseUnifiedDiff } from "./mockCode";
++
++const DIFF = [
++  "diff --git a/apps/website/homepage.js b/apps/website/homepage.js",
++  "index 1111111..2222222 100644",
++  "--- a/apps/website/homepage.js",
++  "+++ b/apps/website/homepage.js",
++  '@@ -45,2 +45,3 @@ const exploded = document.querySelector("#exploded");',
++  " // Framed tightly.",
++  "-const ROOM = { w: 4.6 };",
++  "+const SCALE = 0.75;",
++  "+const ROOM = { w: 4.6 / SCALE };",
++  "diff --git a/apps/desktop/src/lib/websiteDemo.ts b/apps/desktop/src/lib/websiteDemo.ts",
++  "new file mode 100644",
++  "--- /dev/null",
++  "+++ b/apps/desktop/src/lib/websiteDemo.ts",
++  "@@ -0,0 +1 @@",
++  "+export const WEBSITE_DEMO = true;",
++  "\\ No newline at end of file",
++  "",
++].join("\n");
++
++describe("parseUnifiedDiff", () => {
++  it("reads each file's hunks, line numbers and counts from git diff", () => {
++    const [changed, added] = parseUnifiedDiff(DIFF);
++    expect(changed).toMatchObject({
++      path: "apps/website/homepage.js",
++      isNew: false,
++      additions: 2,
++      deletions: 1,
++    });
++    expect(changed?.hunks).toEqual([
++      {
++        header: '@@ -45,2 +45,3 @@ const exploded = document.querySelector("#exploded");',
++        lines: [
++          { kind: "context", oldLine: 45, newLine: 45, text: "// Framed tightly." },
++          { kind: "deletion", oldLine: 46, newLine: null, text: "const ROOM = { w: 4.6 };" },
++          { kind: "addition", oldLine: null, newLine: 46, text: "const SCALE = 0.75;" },
++          {
++            kind: "addition",
++            oldLine: null,
++            newLine: 47,
++            text: "const ROOM = { w: 4.6 / SCALE };",
++          },
++        ],
++      },
++    ]);
++    expect(added).toMatchObject({
++      path: "apps/desktop/src/lib/websiteDemo.ts",
++      isNew: true,
++      additions: 1,
++      deletions: 0,
++    });
++    expect(added?.hunks[0]?.lines.at(-1)).toEqual({
++      kind: "no_newline",
++      oldLine: null,
++      newLine: null,
++      text: "No newline at end of file",
++    });
++  });
++
++  it("keeps each file's own diff text, for a session's edit rows", () => {
++    const [changed] = parseUnifiedDiff(DIFF);
++    expect(changed?.diff.startsWith("@@ -45,2 +45,3 @@")).toBe(true);
++    expect(changed?.diff).toContain("+const SCALE = 0.75;");
++    expect(changed?.diff).not.toContain("websiteDemo");
++  });
++});
+diff --git a/apps/desktop/src/lib/websiteDemo.ts b/apps/desktop/src/lib/websiteDemo.ts
+new file mode 100644
+index 0000000..1597245
+--- /dev/null
++++ b/apps/desktop/src/lib/websiteDemo.ts
+@@ -0,0 +1,10 @@
++/**
++ * `?demo`: the app embedded on the website (apps/website/how-it-works.js), on
++ * the browser mock. It's a picture of a stream at work, so it leaves out
++ * controls a viewer can't use and the browser preview's notice. Styles that
++ * only apply there hang off `.website-demo` on the root element.
++ */
++export const WEBSITE_DEMO =
++  typeof window !== "undefined" && new URLSearchParams(window.location.search).has("demo");
++
++if (WEBSITE_DEMO) document.documentElement.classList.add("website-demo");

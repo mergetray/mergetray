@@ -1,3 +1,5 @@
+import { WEBSITE_DEMO } from "./websiteDemo";
+
 import type { Attention } from "../bindings/Attention";
 
 export const MINUTE = 60_000;
@@ -5,6 +7,8 @@ export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
 
 export function relativeTime(timestamp: number): string {
+  // The website's demo shows no dates or times: they'd only date the picture.
+  if (WEBSITE_DEMO) return "";
   const delta = Date.now() - timestamp;
   const future = delta < 0;
   const abs = Math.abs(delta);
@@ -20,6 +24,7 @@ export function relativeTime(timestamp: number): string {
 }
 
 export function absoluteDate(timestamp: number): string {
+  if (WEBSITE_DEMO) return "";
   return new Date(timestamp).toLocaleString(undefined, {
     month: "short",
     day: "numeric",

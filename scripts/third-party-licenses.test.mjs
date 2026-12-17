@@ -139,3 +139,42 @@ test("desktop Vite production bundle excludes elkjs", async () => {
     await rm(outDir, { recursive: true, force: true });
   }
 });
+
+// Vite builds one bundle per project at a time, and test files run in
+// parallel, so the bundle tests share this file and run in turn.
+
+// Only the in-memory browser mock (apps/desktop/src/api/mock.ts) says this.
+const MOCK_MARKER = "Browser preview does not validate typed results";
+
+async function buildDesktop(args) {
+  const outDir = await mkdtemp(join(tmpdir(), "mt-desktop-dist-"));
+  await execFileAsync(
+    "pnpm",
+    ["--filter", "desktop", "exec", "vite", "build", "--outDir", outDir, ...args],
+    { cwd: repoRoot },
+  );
+  const assets = join(outDir, "assets");
+  const scripts = (await readdir(assets)).filter((file) => file.endsWith(".js"));
+  const contents = await Promise.all(scripts.map((file) => readFile(join(assets, file), "utf8")));
+  const html = await readFile(join(outDir, "index.html"), "utf8");
+  return { outDir, bundle: contents.join("\n"), html };
+}
+
+test("the desktop app's production bundle never ships the browser mock", async () => {
+  const { outDir, bundle } = await buildDesktop([]);
+  try {
+    assert.ok(!bundle.includes(MOCK_MARKER), "Found the browser mock in the desktop bundle");
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test("the website's app demo is the desktop app on the browser mock, served from /demo/", async () => {
+  const { outDir, bundle, html } = await buildDesktop(["--mode", "demo", "--base", "/demo/"]);
+  try {
+    assert.ok(bundle.includes(MOCK_MARKER), "The demo build should run on the browser mock");
+    assert.match(html, /src="\/demo\/assets\//, "The demo should load its assets from /demo/");
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});

@@ -7,7 +7,7 @@ import type { CodeComment } from "../bindings/CodeComment";
 import type { StreamCode } from "../bindings/StreamCode";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { stream } from "../lib/streamFixture.test-support";
-import { StreamCodeTab } from "./StreamCodeTab";
+import { commentChip, StreamCodeTab } from "./StreamCodeTab";
 
 vi.mock("../api", () => ({ apiErrorOf: vi.fn() }));
 vi.mock("../api/queries", () => ({
@@ -294,4 +294,26 @@ it("hides zero deletions on addition-only diffs and aligns Code toolbar buttons"
   expect(autoCollapse?.dataset["variant"]).toBe("ghost");
   expect(expandAll?.dataset["variant"]).toBe("ghost");
   expect(collapseAll?.dataset["variant"]).toBe("ghost");
+});
+
+it("sums up a file's comments: the open ones, or else how they ended", () => {
+  const withStatus = (id: string, status: CodeComment["status"]) => ({
+    ...comment(id, 1),
+    status,
+  });
+  expect(commentChip([withStatus("a", "open")])).toBe("1 open comment");
+  expect(
+    commentChip([withStatus("a", "open"), withStatus("b", "open"), withStatus("c", "resolved")]),
+  ).toBe("2 open comments");
+  expect(commentChip([withStatus("a", "resolved")])).toBe("1 comment resolved");
+  expect(commentChip([withStatus("a", "wont_fix"), withStatus("b", "wont_fix")])).toBe(
+    "2 comments won’t fix",
+  );
+  expect(
+    commentChip([
+      withStatus("a", "resolved"),
+      withStatus("b", "resolved"),
+      withStatus("c", "wont_fix"),
+    ]),
+  ).toBe("2 comments resolved · 1 comment won’t fix");
 });

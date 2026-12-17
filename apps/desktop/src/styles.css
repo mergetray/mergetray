@@ -3459,6 +3459,147 @@ button.action-summary:hover .action-chevron {
   color: var(--text);
 }
 
+/* The website's demo is a picture: no menu for the tabs that don't fit. */
+.website-demo .stream-tool-dock .dv-tabs-overflow-dropdown-default {
+  display: none;
+}
+
+/* The website's panel scenes leave out the footer; the review and workflow
+   scenes leave out the stream header too. */
+:is(
+    .website-demo-plan,
+    .website-demo-build,
+    .website-demo-review,
+    .website-demo-pr,
+    .website-demo-workflow
+  )
+  .stream-footer,
+.website-demo-workflow .stream-toolbar {
+  display: none;
+}
+
+/* The website's Streams scene: the sidebar is part of the picture, and the
+   stream header's one control is the workflow picker (and its menu). The
+   panels below respond as usual. */
+.website-demo-stream .sidebar-slot,
+:is(
+    .website-demo-stream,
+    .website-demo-plan,
+    .website-demo-build,
+    .website-demo-review,
+    .website-demo-pr
+  )
+  .stream-toolbar
+  * {
+  pointer-events: none;
+}
+
+:is(
+    .website-demo-stream,
+    .website-demo-plan,
+    .website-demo-build,
+    .website-demo-review,
+    .website-demo-pr
+  )
+  .stream-toolbar
+  .stream-workflow-picker,
+:is(
+    .website-demo-stream,
+    .website-demo-plan,
+    .website-demo-build,
+    .website-demo-review,
+    .website-demo-pr
+  )
+  .stream-toolbar
+  .stream-workflow-picker
+  * {
+  pointer-events: auto;
+}
+
+/* The website's demo has no block dragging in its editors (the context doc,
+   a pull request's description): inside the scaled-down frame the drag
+   preview lands in the wrong place. */
+.website-demo .grip {
+  display: none;
+}
+
+/* The website's single-panel scenes have no tab menus. */
+.website-demo .dock-tab-more {
+  display: none;
+}
+
+/* The website's workflow scene: steps light up and fade out slowly. */
+.website-demo-workflow .react-flow__node *,
+.website-demo-workflow .react-flow__edge-path {
+  transition:
+    border-color 1.2s ease,
+    background-color 1.2s ease,
+    color 1.2s ease,
+    stroke 1.2s ease,
+    opacity 1.2s ease;
+}
+
+/* The Streams scene's pointer: it glides to a row on Overview and clicks it. */
+.demo-pointer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 10000;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 3px rgb(0 0 0 / 0.4));
+}
+
+.demo-pointer.moving {
+  transition: transform 1.7s cubic-bezier(0.45, 0, 0.2, 1);
+}
+
+.demo-pointer svg {
+  display: block;
+  transition:
+    transform 0.15s ease,
+    opacity 0.6s ease;
+}
+
+.demo-pointer.pressing svg {
+  transform: scale(0.85);
+}
+
+.demo-pointer.leaving svg {
+  transform: none;
+  opacity: 0;
+}
+
+/* …and the stream it opened slides up into view. */
+.website-demo .main.demo-slide-up {
+  animation: demo-slide-up 0.7s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes demo-slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(48px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .demo-pointer.moving {
+    transition: none;
+  }
+
+  .website-demo .main.demo-slide-up {
+    animation: none;
+  }
+}
+
+/* In the website's demo an undocked panel floats over the dock, like a window. */
+.website-demo .stream-tool-dock .dv-resize-container {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 0.45);
+}
+
 .stream-tool-dock[data-dragging] .dv-tab {
   cursor: grabbing;
 }
@@ -5823,6 +5964,13 @@ button.action-summary:hover .action-chevron {
 /* A question or approval card sits right below; it supplies the separation. */
 .session-conversation .session-scroll-waiting {
   padding-bottom: 8px;
+}
+
+/* The website's demo is short: the conversation ends close to the composer,
+   and it glides (rather than jumps) to new messages. */
+.website-demo .session-conversation .session-scroll {
+  padding-bottom: 12px;
+  scroll-behavior: smooth;
 }
 
 .session-conversation :is(.session-scroll, .prose-table-wrap)::-webkit-scrollbar {
@@ -10235,6 +10383,59 @@ button.overview-context:hover {
   white-space: pre;
 }
 
+/* The website's demo keeps each file's row to one line: the path gives way
+   (cut off with an ellipsis) to the chips beside it. */
+.website-demo .dfile > summary {
+  flex-wrap: nowrap;
+}
+
+.website-demo .dfile-main {
+  flex: 1 1 40%;
+  min-width: 40%;
+}
+
+.website-demo .dfile-meta {
+  flex-wrap: nowrap;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* The website's demo shows no dates or times (lib/format.ts leaves them
+   empty); whatever held one goes too: turn dates, empty times, a comment's
+   time, and About rows with nothing to show. Nor do its messages offer Copy, or
+   a passing "Thinking…" row, which comes and goes and moves the conversation. */
+.website-demo .conversation .reply-actions,
+.website-demo .conversation .transcript-pending,
+.website-demo .conversation-turn .turn-date,
+.website-demo time:empty,
+.website-demo .cc-time:empty,
+.website-demo dd:empty,
+.website-demo dt:has(+ dd:empty) {
+  display: none;
+}
+
+/* The website's demo: an agent's reply eases in (it arrives whole). */
+.website-demo .conversation-turn > .message:not(.message-user) {
+  animation: cc-arrive 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+/* No suggested follow-up hint: it changes the composer's height as the
+   session goes idle and busy. */
+.website-demo .prompt-input .composer-hint {
+  display: none;
+}
+
+.website-demo .dfile-path {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.website-demo .dfile-path-part {
+  display: inline;
+  overflow-wrap: normal;
+}
+
 .dfile-copy {
   display: flex;
   flex: none;
@@ -13855,6 +14056,44 @@ button.cc-quote:hover:not(:disabled) {
  * no heights: the parent draws it to its first reply, and each reply but the
  * last carries it on past itself. `--av` is the avatar's size at this level.
  */
+/*
+ * On the website's demo, a comment posted while you look eases in (it fades up
+ * and settles), and a review comment's state fades in when it changes.
+ */
+.website-demo .rc-arriving,
+.website-demo .cc-arriving {
+  animation: cc-arrive 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@keyframes cc-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+}
+
+.rc-state {
+  display: contents;
+}
+
+.website-demo .rc-state > * {
+  animation: rc-state-in 0.4s ease-out;
+}
+
+@keyframes rc-state-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .website-demo .cc-arriving,
+  .website-demo .rc-arriving,
+  .website-demo .rc-state > * {
+    animation: none;
+  }
+}
+
 .cc-node {
   --av: 28px;
   --gap: 12px;

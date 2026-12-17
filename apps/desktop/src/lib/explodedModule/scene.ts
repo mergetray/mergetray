@@ -219,6 +219,8 @@ export function mountExplodedModule(
     pauseOnBlur = true,
     hoverTogether = false,
     onToggle,
+    onPart,
+    partLink,
   }: {
     /** Engraved on the top cover, under its icon. */
     label?: string | null;
@@ -240,6 +242,13 @@ export function mountExplodedModule(
     hoverTogether?: boolean;
     /** Called when the module starts coming apart or going together. */
     onToggle?: (apart: boolean) => void;
+    /**
+     * A part clicked while apart, by name. Return true if it was handled (the
+     * homepage links parts to its sections); otherwise the click toggles.
+     */
+    onPart?: (name: string) => boolean;
+    /** A line under a part's name saying where clicking it goes, if anywhere. */
+    partLink?: (name: string) => string | null;
   } = {},
 ): ExplodedModuleHandle {
   // The window the drawing is in: an undocked panel has its own, with its
@@ -263,7 +272,8 @@ export function mountExplodedModule(
   tip.setAttribute("aria-hidden", "true");
   const tipName = doc.createElement("b");
   const tipLine = doc.createElement("span");
-  tip.append(tipName, tipLine);
+  const tipLink = doc.createElement("i");
+  tip.append(tipName, tipLine, tipLink);
   // Fixed to the viewport, outside any scrolled or transformed ancestor.
   doc.body.append(tip);
 
@@ -387,7 +397,10 @@ export function mountExplodedModule(
     fillMat.color.copy(bg);
     host.style.setProperty("--exploded-bg", `#${bg.getHexString()}`);
     for (const m of lineMats) m.color.copy(ink);
-    const dim = ink.clone().lerp(bg, 0.7);
+    // Parts beside the lit one fade toward the page; on a light page less, or
+    // they all but vanish against white.
+    const lightPage = bg.getHSL({ h: 0, s: 0, l: 0 }).l > 0.5;
+    const dim = ink.clone().lerp(bg, lightPage ? 0.45 : 0.7);
     edgeDim.color.copy(dim);
     artDim.color.copy(dim);
     fillHot.color.copy(bg).lerp(accent, 0.06);
@@ -1060,9 +1073,12 @@ export function mountExplodedModule(
   const near = (event: PointerEvent, x: number, y: number, distance: number) =>
     Math.hypot(event.clientX - x, event.clientY - y) < distance;
 
+  // The part pressed while apart. A press stops the hover, so it's kept here.
+  let pressed: Pickable | null = null;
   const onDown = (event: PointerEvent) => {
     // A second finger means a gesture, not a tap.
     down = event.isPrimary ? [event.clientX, event.clientY] : null;
+    pressed = prog >= 0.97 ? hot : null;
     if (hot !== null && !pinned) requestFrame();
   };
   const onUp = (event: PointerEvent) => {
@@ -1070,6 +1086,11 @@ export function mountExplodedModule(
     if (down && near(event, down[0], down[1], touch ? 10 : 4)) {
       if (touch) tap(event);
       else if (overModel(event)) {
+        if (pressed !== null && onPart?.(pressed.info[0]) === true) {
+          down = null;
+          pressed = null;
+          return;
+        }
         // The part clicked together stays lit while it comes apart, then it's named.
         const part = lightsTogether() ? hot : null;
         toggle();
@@ -1164,6 +1185,8 @@ export function mountExplodedModule(
     if (held && target === 0) held = null;
     if (held && Math.hypot(pointer.x - heldAt[0], pointer.y - heldAt[1]) < 24) return held;
     held = null;
+    // A part pressed while apart stays lit through the press, so it doesn't dip.
+    if (down && pressed !== null && named()) return pressed;
     if (!pointer.inside || down || !(named() || lightsTogether())) return null;
     return partAt(pointer.nx, pointer.ny);
   }
@@ -1222,6 +1245,7 @@ export function mountExplodedModule(
     if (hot) {
       tipName.textContent = hot.info[0];
       if (docked) tipLine.textContent = hot.info[1];
+      tipLink.textContent = partLink?.(hot.info[0]) ?? "";
     }
   }
 

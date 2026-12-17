@@ -29,6 +29,7 @@ import type { StreamCode } from "../bindings/StreamCode";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { SessionId } from "../bindings/SessionId";
 import { diffChunks, fileContents, foldedRows, hasContents, type DiffItem } from "../lib/diffRows";
+import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import { liveFiles, phaseOf, typedLines, type LiveEdit } from "../lib/liveEdits";
 import { highlightCode } from "../lib/codeHighlight";
 import { absoluteDate, relativeTime } from "../lib/format";
@@ -600,10 +601,15 @@ function BranchLine({ detail, data }: { detail: StreamDetail; data: StreamCode }
           <span className="code-unpushed">{unpushed} not pushed</span>
         </>
       )}
-      {" · "}
-      {pullRequest === undefined
-        ? "no pull request yet"
-        : `pull request #${String(pullRequest.number)} ${pullRequest.state.toLowerCase()}`}
+      {/* The website's demo doesn't mention a pull request it hasn't got. */}
+      {!(WEBSITE_DEMO && pullRequest === undefined) && (
+        <>
+          {" · "}
+          {pullRequest === undefined
+            ? "no pull request yet"
+            : `pull request #${String(pullRequest.number)} ${pullRequest.state.toLowerCase()}`}
+        </>
+      )}
     </>
   );
 }
@@ -1351,9 +1357,7 @@ function FileDiffCard({
         </span>
         <span className="dfile-meta">
           {file.comments.length > 0 && (
-            <span className="comment-chip">
-              {plural(file.comments.filter((c) => c.status === "open").length, "open comment")}
-            </span>
+            <span className="comment-chip">{commentChip(file.comments)}</span>
           )}
           {(phase === "writing" || typing) && (
             <span className="dfile-writing">
@@ -1706,3 +1710,19 @@ const Line = memo(function Line({
     </div>
   );
 });
+
+/** A file's comments at a glance: the open ones, or else how the rest ended. */
+export function commentChip(comments: readonly CodeComment[]): string {
+  const count = (status: CodeComment["status"]) =>
+    comments.filter((comment) => comment.status === status).length;
+  const open = count("open");
+  if (open > 0) return plural(open, "open comment");
+  const resolved = count("resolved");
+  const wontFix = count("wont_fix");
+  return [
+    resolved > 0 ? `${plural(resolved, "comment")} resolved` : null,
+    wontFix > 0 ? `${plural(wontFix, "comment")} won’t fix` : null,
+  ]
+    .filter((part) => part !== null)
+    .join(" · ");
+}
