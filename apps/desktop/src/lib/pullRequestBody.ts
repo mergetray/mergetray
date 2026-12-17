@@ -86,8 +86,18 @@ function listKinds(source: readonly Line[]): (string | null)[] {
   });
 }
 
-const ITEM_MARKER = /^[ \t]*([-+*]|\d{1,9}([.)]))[ \t]+(?=\S)/;
+const ITEM_MARKER = /^([ \t]*)([-+*]|\d{1,9}([.)]))([ \t]+)(?=\S)/;
 const DELIMITER_CELL = /^(:?)-+(:?)$/;
+const BULLET_MARKERS = new Set(["-", "+", "*"]);
+
+/** Visual width of leading/gap whitespace in CommonMark (tabs advance to a 4-column stop). */
+function columnWidth(whitespace: string, startColumn = 0): number {
+  let col = startColumn;
+  for (const ch of whitespace) {
+    col = ch === "\t" ? col + (4 - (col % 4)) : col + 1;
+  }
+  return col - startColumn;
+}
 
 /** A table row's cells, trimmed, split at pipes that aren't escaped. */
 function cells(row: string): string[] {
@@ -99,27 +109,108 @@ function cells(row: string): string[] {
     .map((cell) => cell.trim());
 }
 
+interface OpenList {
+  /** Column where child content begins (parent indent + marker + gap). */
+  contentCol: number;
+  /** Marker kind: "-", "+", "*", ".", or ")". */
+  kind: string;
+}
+
 /**
- * A line with only the formatting GitHub shows the same normalized, as the
- * editor writes it: a list item's marker, number, and nesting indent, a task's
- * `[X]`, and a table row's padding and delimiter dashes. Everything else must
- * stay as written: our parser can't judge text it doesn't understand (a
- * reference link, an entity), which the editor would escape.
+ * Lines with only the formatting GitHub shows the same normalized, as the
+ * editor writes it: a list item's marker, number, and CommonMark nesting depth,
+ * a task's `[X]`, and a table row's padding and delimiter dashes. Everything
+ * else must stay as written: our parser can't judge text it doesn't understand
+ * (a reference link, an entity), which the editor would escape. Also reports
+ * whether adjacent sibling lists use different bullet markers (which GitHub
+ * renders as separate lists, while the editor writes both as `-`).
  */
-function normalized(text: string): string {
-  if (text.trimStart().startsWith("|")) {
-    const row = cells(text);
-    const delimiter = row.map((cell) => DELIMITER_CELL.exec(cell));
-    const out = delimiter.every((match) => match !== null)
-      ? delimiter.map((match) => `${match[1] ?? ""}---${match[2] ?? ""}`)
-      : row;
-    return `| ${out.join(" | ")} |`;
-  }
-  const item = ANY_BREAK.test(text) ? null : ITEM_MARKER.exec(text);
-  if (item === null) return text;
-  const indent = /^[ \t]/.test(text) ? "  " : "";
-  const marker = item[2] === undefined ? "-" : `1${item[2]}`;
-  return `${indent}${marker} ${text.slice(item[0].length).replace(/^\[X\]/, "[x]")}`;
+function normalizeLines(source: readonly Line[]): {
+  lines: string[];
+  mergedBulletLists: boolean;
+} {
+  let openFence: { char: string; length: number } | null = null;
+  const stack: OpenList[] = [];
+  let mergedBulletLists = false;
+
+  const normalizedLines = source.map(({ text }) => {
+    const fence = FENCE.exec(text)?.[1];
+    if (openFence !== null) {
+      if (
+        fence !== undefined &&
+        fence.startsWith(openFence.char) &&
+        fence.length >= openFence.length &&
+        text.trim() === fence
+      ) {
+        openFence = null;
+      }
+      return text;
+    }
+
+    const leading = /^[ \t]*/.exec(text)?.[0] ?? "";
+    const indentCol = columnWidth(leading);
+
+    if (fence !== undefined) {
+      while (stack.length > 0 && indentCol < (stack.at(-1)?.contentCol ?? 0)) {
+        stack.pop();
+      }
+      openFence = { char: fence.charAt(0), length: fence.length };
+      return text;
+    }
+
+    if (text.trimStart().startsWith("|")) {
+      while (stack.length > 0 && indentCol < (stack.at(-1)?.contentCol ?? 0)) {
+        stack.pop();
+      }
+      const row = cells(text);
+      const delimiter = row.map((cell) => DELIMITER_CELL.exec(cell));
+      const out = delimiter.every((match) => match !== null)
+        ? delimiter.map((match) => `${match[1] ?? ""}---${match[2] ?? ""}`)
+        : row;
+      return `| ${out.join(" | ")} |`;
+    }
+
+    const item = ANY_BREAK.test(text) ? null : ITEM_MARKER.exec(text);
+    if (item !== null) {
+      const marker = item[2] ?? "";
+      const orderedDelimiter = item[3];
+      const gap = item[4] ?? "";
+      const gapWidth = columnWidth(gap, indentCol + marker.length);
+
+      let closed: OpenList | null = null;
+      while (stack.length > 0 && indentCol < (stack.at(-1)?.contentCol ?? 0)) {
+        closed = stack.pop() ?? null;
+      }
+
+      const parentContentCol = stack.at(-1)?.contentCol ?? 0;
+      // In CommonMark, a list item nests only within 0..3 columns past its
+      // parent's content column, and a 5+-column gap after the marker starts an
+      // indented code block instead of plain item text.
+      if (indentCol <= parentContentCol + 3 && gapWidth <= 4) {
+        const kind = orderedDelimiter ?? marker;
+        if (
+          closed !== null &&
+          BULLET_MARKERS.has(closed.kind) &&
+          BULLET_MARKERS.has(kind) &&
+          closed.kind !== kind
+        ) {
+          mergedBulletLists = true;
+        }
+        const depth = stack.length;
+        const contentCol = indentCol + marker.length + gapWidth;
+        stack.push({ contentCol, kind });
+        const normalizedMarker = orderedDelimiter === undefined ? "-" : `1${orderedDelimiter}`;
+        return `${"  ".repeat(depth)}${normalizedMarker} ${text.slice(item[0].length).replace(/^\[X\]/, "[x]")}`;
+      }
+    }
+
+    while (stack.length > 0 && indentCol < (stack.at(-1)?.contentCol ?? 0)) {
+      stack.pop();
+    }
+    return text;
+  });
+
+  return { lines: normalizedLines, mergedBulletLists };
 }
 
 /** For each line, whether it closes a fenced code block. */
@@ -165,8 +256,11 @@ export function editsLosslessly(markdown: string): boolean {
   // which GitHub shows on two lines. Nor can other text, which the editor escapes
   // where it doesn't understand it (a reference link's brackets).
   if (before.length !== after.length) return false;
-  const sameText = before.every(
-    (line, index) => normalized(line.text) === normalized(after[index]?.text ?? ""),
+  const beforeNormalized = normalizeLines(before);
+  if (beforeNormalized.mergedBulletLists) return false;
+  const afterNormalized = normalizeLines(after);
+  const sameText = beforeNormalized.lines.every(
+    (line, index) => line === (afterNormalized.lines[index] ?? ""),
   );
   if (!sameText) return false;
   const closing = closingFences(before);

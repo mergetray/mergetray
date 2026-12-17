@@ -62,7 +62,26 @@ describe("editsLosslessly", () => {
     expect(editsLosslessly("1. One\n1. Two")).toBe(true);
     expect(editsLosslessly("| A | B |\n|---|---|\n| 1 | 2 |")).toBe(true);
     expect(editsLosslessly("- One\n    - Nested\n- Two")).toBe(true);
+    expect(editsLosslessly("- One\n    - Nested\n        - Deeper")).toBe(true);
+    expect(editsLosslessly("1. Parent\n    - Nested")).toBe(true);
+    expect(editsLosslessly("- One\n  * Child\n- Two")).toBe(true);
+    expect(editsLosslessly("* One\n\nParagraph\n\n- Two")).toBe(true);
     expect(editsLosslessly("## Files\n| A | B |\n|---|---|\n| 1 | 2 |")).toBe(true);
+  });
+
+  it("refuses list indentation changes that change nesting on GitHub", () => {
+    // 6 spaces is 4 past `- `'s content column (paragraph continuation on GitHub, nested after write-back).
+    expect(editsLosslessly("- Parent\n      - child")).toBe(false);
+    // 1 space is before `- `'s content column (sibling on GitHub, nested after write-back).
+    expect(editsLosslessly("- Parent\n - sibling")).toBe(false);
+    // 2 spaces is before `1. `'s content column (sibling on GitHub, nested after write-back).
+    expect(editsLosslessly("1. Parent\n  - sibling")).toBe(false);
+  });
+
+  it("refuses adjacent lists with different bullet markers, which write-back would merge", () => {
+    expect(editsLosslessly("- One\n\n* Two")).toBe(false);
+    expect(editsLosslessly("- One\n* Two")).toBe(false);
+    expect(editsLosslessly("- Parent\n  - A\n  * B")).toBe(false);
   });
 
   it("accepts the description an agent writes, with a compact table and nested bold bullets", () => {
