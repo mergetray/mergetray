@@ -294,6 +294,7 @@ const REACH = 120;
 
 function mountGlow(section) {
   const cards = [...section.querySelectorAll(".how-figure")];
+  const releaseCards = [...document.querySelectorAll(".release-card")];
   // The warm glow behind the cards: one layer under all the beats.
   const trace = section.querySelector(".trace");
   const backdrop = document.createElement("div");
@@ -303,27 +304,32 @@ function mountGlow(section) {
   let x = -1e4;
   let y = -1e4;
   let frame = 0;
+  const glowCard = (card) => {
+    const r = card.getBoundingClientRect();
+    if (r.bottom < -REACH || r.top > window.innerHeight + REACH) return 0;
+    const dx = Math.max(r.left - x, 0, x - r.right);
+    const dy = Math.max(r.top - y, 0, y - r.bottom);
+    const near = Math.max(0, 1 - Math.hypot(dx, dy) / REACH);
+    card.style.setProperty("--glow-x", `${Math.round(x - r.left)}px`);
+    card.style.setProperty("--glow-y", `${Math.round(y - r.top)}px`);
+    card.style.setProperty("--glow", (near * 0.85).toFixed(3));
+    return near;
+  };
   const paint = () => {
     frame = 0;
     let nearest = 0;
     for (const card of cards) {
-      const r = card.getBoundingClientRect();
-      if (r.bottom < -REACH || r.top > window.innerHeight + REACH) continue;
-      const dx = Math.max(r.left - x, 0, x - r.right);
-      const dy = Math.max(r.top - y, 0, y - r.bottom);
-      const near = Math.max(0, 1 - Math.hypot(dx, dy) / REACH);
-      card.style.setProperty("--glow-x", `${Math.round(x - r.left)}px`);
-      card.style.setProperty("--glow-y", `${Math.round(y - r.top)}px`);
-      card.style.setProperty("--glow", (near * 0.85).toFixed(3));
+      const near = glowCard(card);
       nearest = Math.max(nearest, near);
       // The window inside glows from the same point, in its own coordinates.
       const inner = card.querySelector(".app-window");
-      if (inner) {
+      if (inner && near > 0) {
         const ir = inner.getBoundingClientRect();
         inner.style.setProperty("--glow-x", `${Math.round(x - ir.left)}px`);
         inner.style.setProperty("--glow-y", `${Math.round(y - ir.top)}px`);
       }
     }
+    for (const card of releaseCards) glowCard(card);
     // The layer is fixed to the window, so the pointer's place is its own.
     backdrop.style.setProperty("--ambient-x", `${Math.round(x)}px`);
     backdrop.style.setProperty("--ambient-y", `${Math.round(y)}px`);
