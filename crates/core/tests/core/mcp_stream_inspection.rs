@@ -646,6 +646,8 @@ fn mcp_local_reviews_and_re_reviews_preserve_findings_snapshots_and_history() {
     let _outside_env = h
         .dispatch(Action::EnsureEnvironment { stream_id: outside })
         .unwrap();
+    let outside_path = PathBuf::from(h.environment(outside).path);
+    std::fs::write(outside_path.join("outside.rs"), "fn other() {}\n").unwrap();
 
     let socket = h.worktrees.path().join("signals.control.sock");
     let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
@@ -807,7 +809,11 @@ fn mcp_local_reviews_and_re_reviews_preserve_findings_snapshots_and_history() {
         "Will replace with Result."
     );
 
-    // Cross-stream MCP access is ON, yet start_local_review MUST STILL refuse streams outside the caller's tree.
+    // With cross-stream reads ON and cross-stream orchestration OFF, start_local_review MUST refuse outside streams.
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = true;
+        s.allow_cross_stream_orchestration_mcp = false;
+    });
     let outside_denied = tool(
         &socket,
         &coord_token,
@@ -818,6 +824,33 @@ fn mcp_local_reviews_and_re_reviews_preserve_findings_snapshots_and_history() {
         outside_denied["result"]["isError"], true,
         "{outside_denied}"
     );
+
+    // Turning cross-stream orchestration ON lets the coordinator launch a local review on out-of-tree streams
+    // (such as a top-level stream created in another repository), while still refusing Full access.
+    h.update_settings(|s| {
+        s.allow_cross_stream_orchestration_mcp = true;
+    });
+    let outside_full_access = tool(
+        &socket,
+        &coord_token,
+        "start_local_review",
+        &json!({"streamId": outside, "provider": "codex", "approvalLevel": "codex_full_access"}),
+    );
+    assert_eq!(
+        outside_full_access["result"]["isError"], true,
+        "{outside_full_access}"
+    );
+    let outside_review = body(&tool(
+        &socket,
+        &coord_token,
+        "start_local_review",
+        &json!({"streamId": outside, "provider": "codex"}),
+    ));
+    assert_eq!(outside_review["streamId"], outside.to_string());
+    assert_eq!(outside_review["isReReview"], false);
+    let outside_review_session_id =
+        SessionId::parse(outside_review["sessionId"].as_str().unwrap()).unwrap();
+    let _idle_outside = h.wait_for_state(outside_review_session_id, SessionState::Idle);
 
     // Explicit FullAccess MUST be refused.
     let full_access_denied = tool(
@@ -1092,6 +1125,10 @@ fn start_worktree_only_session(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies pull request re-review on child and cross-stream targets plus policy boundaries"
+)]
 fn mcp_re_review_pull_request_updates_child_pr_review_and_enforces_tree_scope() {
     let h = harness();
     h.set_cross_stream_and_automation_mcp(true);
@@ -1106,7 +1143,7 @@ fn mcp_re_review_pull_request_updates_child_pr_review_and_enforces_tree_scope() 
         setup_pr_review_session(&h, &fixture, child, "feat/review-me", "Review me");
     assert_eq!(h.session(pr_review_session_id).summary.turns, 1);
 
-    let (_other_number, outside_review_session_id) =
+    let (other_number, outside_review_session_id) =
         setup_pr_review_session(&h, &other_fixture, outside, "feat/other", "Other PR");
 
     let socket = h.worktrees.path().join("signals.control.sock");
@@ -1165,7 +1202,11 @@ fn mcp_re_review_pull_request_updates_child_pr_review_and_enforces_tree_scope() 
         "re_review_pull_request must not log a pull_latest under Actor::Automation"
     );
 
-    // Outside stream PR review session is refused even with cross-stream MCP enabled!
+    // Outside stream PR review session is refused when cross-stream orchestration is OFF (even with cross-stream reads ON).
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = true;
+        s.allow_cross_stream_orchestration_mcp = false;
+    });
     let outside_denied = tool(
         &socket,
         &token,
@@ -1176,6 +1217,31 @@ fn mcp_re_review_pull_request_updates_child_pr_review_and_enforces_tree_scope() 
         outside_denied["result"]["isError"], true,
         "{outside_denied}"
     );
+
+    // Turning cross-stream orchestration ON allows re-reviewing an out-of-tree PR review session.
+    h.update_settings(|s| {
+        s.allow_cross_stream_orchestration_mcp = true;
+    });
+    git(&other_fixture.seed, &["checkout", "-q", "feat/other"]);
+    let other_latest_sha = commit(&other_fixture.seed, "address outside PR feedback");
+    git(&other_fixture.seed, &["push", "-q", "origin", "feat/other"]);
+    h.github.update_pull_request(other_number, |pr| {
+        pr.head_sha.clone_from(&other_latest_sha);
+    });
+    let outside_rereview = body(&tool(
+        &socket,
+        &token,
+        "re_review_pull_request",
+        &json!({"sessionId": outside_review_session_id}),
+    ));
+    assert_eq!(outside_rereview["streamId"], outside.to_string());
+    assert_eq!(
+        outside_rereview["sessionId"],
+        outside_review_session_id.to_string()
+    );
+    assert_eq!(outside_rereview["pullRequestNumber"], other_number);
+    assert_eq!(outside_rereview["headSha"], other_latest_sha);
+    let _idle_outside_pr = h.wait_for_state(outside_review_session_id, SessionState::Idle);
 
     // Non-review session is refused.
     let non_review_denied = tool(
@@ -1207,4 +1273,216 @@ fn mcp_re_review_pull_request_updates_child_pr_review_and_enforces_tree_scope() 
         auto_denied.to_string().contains("automatic step"),
         "{auto_denied}"
     );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies list_streams and list_workflow_targets across permission combinations and filters"
+)]
+fn mcp_list_streams_and_workflow_targets_respect_cross_stream_reads() {
+    let h = harness();
+    h.set_cross_stream_and_automation_mcp(false);
+    let repo_a = h.register_clone("list-streams-repo-a");
+    let repo_b = h.register_clone("list-streams-repo-b");
+
+    let root = h.create("Coordinator", Some(repo_a.repository), None);
+    let child = h.create("Open child", Some(repo_a.repository), Some(root));
+    let grandchild = h.create("Open grandchild", Some(repo_a.repository), Some(child));
+    let done_child = h.create("Done child", Some(repo_a.repository), Some(root));
+    let outside = h.create("API root", Some(repo_b.repository), None);
+    let outside_child = h.create("API sub-task", Some(repo_b.repository), Some(outside));
+
+    let _done = h
+        .dispatch(Action::SetAttention {
+            stream_id: done_child,
+            change: AttentionChange::Done,
+        })
+        .unwrap();
+
+    let socket = h.worktrees.path().join("signals.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    let (coord, _) = h.start_session(root, "reply Listing").unwrap();
+    let token = read_thread_token(&sessions::thread_start_params(&coord));
+    let _idle = h.wait_for_state(coord.id, SessionState::Idle);
+
+    // A: cross_stream_reads OFF, workflow_configuration OFF.
+    let names = tool_names(&socket, &token);
+    assert!(names.contains(&"list_streams".to_owned()), "{names:?}");
+    assert!(
+        !names.contains(&"list_workflow_targets".to_owned()),
+        "{names:?}"
+    );
+
+    let tree_open = body(&tool(&socket, &token, "list_streams", &json!({})));
+    let tree_open_ids: Vec<&str> = tree_open["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert!(tree_open_ids.contains(&root.to_string().as_str()));
+    assert!(tree_open_ids.contains(&child.to_string().as_str()));
+    assert!(tree_open_ids.contains(&grandchild.to_string().as_str()));
+    assert!(!tree_open_ids.contains(&done_child.to_string().as_str()));
+    assert!(!tree_open_ids.contains(&outside.to_string().as_str()));
+    assert!(!tree_open_ids.contains(&outside_child.to_string().as_str()));
+
+    let tree_all = body(&tool(
+        &socket,
+        &token,
+        "list_streams",
+        &json!({"includeClosed": true}),
+    ));
+    let tree_all_ids: Vec<&str> = tree_all["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert!(tree_all_ids.contains(&done_child.to_string().as_str()));
+    assert!(!tree_all_ids.contains(&outside.to_string().as_str()));
+
+    let tree_done = body(&tool(
+        &socket,
+        &token,
+        "list_streams",
+        &json!({"attention": "done"}),
+    ));
+    let tree_done_ids: Vec<&str> = tree_done["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tree_done_ids, vec![done_child.to_string().as_str()]);
+
+    let outside_parent_denied = tool(
+        &socket,
+        &token,
+        "list_streams",
+        &json!({"parentStreamId": outside}),
+    );
+    assert_eq!(
+        outside_parent_denied["result"]["isError"], true,
+        "{outside_parent_denied}"
+    );
+
+    let missing_parent_denied = tool(
+        &socket,
+        &token,
+        "list_streams",
+        &json!({"parentStreamId": StreamId::generate()}),
+    );
+    assert_eq!(
+        missing_parent_denied["result"]["isError"], true,
+        "{missing_parent_denied}"
+    );
+
+    let contradictory = tool(
+        &socket,
+        &token,
+        "list_streams",
+        &json!({"parentStreamId": root, "topLevelOnly": true}),
+    );
+    assert_eq!(contradictory["result"]["isError"], true, "{contradictory}");
+
+    // B: cross_stream_reads OFF, workflow_configuration ON -> list_workflow_targets MUST NOT leak outside streams.
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = false;
+        s.allow_workflow_configuration_mcp = true;
+    });
+    let targets_scoped = body(&tool(&socket, &token, "list_workflow_targets", &json!({})));
+    let target_ids: Vec<&str> = targets_scoped["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["stream"]["id"].as_str().unwrap())
+        .collect();
+    assert!(target_ids.contains(&root.to_string().as_str()));
+    assert!(target_ids.contains(&child.to_string().as_str()));
+    assert!(target_ids.contains(&grandchild.to_string().as_str()));
+    assert!(!target_ids.contains(&outside.to_string().as_str()));
+    assert!(!target_ids.contains(&outside_child.to_string().as_str()));
+
+    // C: cross_stream_reads ON, workflow_configuration OFF -> coordinator can still discover cross-repo streams!
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = true;
+        s.allow_workflow_configuration_mcp = false;
+    });
+    let targets_denied = tool(&socket, &token, "list_workflow_targets", &json!({}));
+    assert_eq!(
+        targets_denied["result"]["isError"], true,
+        "{targets_denied}"
+    );
+
+    let cross_repo = body(&tool(&socket, &token, "list_streams", &json!({})));
+    let cross_repo_ids: Vec<&str> = cross_repo["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert!(cross_repo_ids.contains(&root.to_string().as_str()));
+    assert!(cross_repo_ids.contains(&outside.to_string().as_str()));
+    assert!(cross_repo_ids.contains(&outside_child.to_string().as_str()));
+    assert!(!cross_repo_ids.contains(&done_child.to_string().as_str()));
+
+    let repo_b_only = body(&tool(
+        &socket,
+        &token,
+        "list_streams",
+        &json!({"repositoryId": repo_b.repository}),
+    ));
+    let repo_b_ids: Vec<&str> = repo_b_only["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(repo_b_ids.len(), 2);
+    assert!(repo_b_ids.contains(&outside.to_string().as_str()));
+    assert!(repo_b_ids.contains(&outside_child.to_string().as_str()));
+
+    let repo_b_roots = body(&tool(
+        &socket,
+        &token,
+        "list_streams",
+        &json!({"repositoryId": repo_b.repository, "topLevelOnly": true}),
+    ));
+    let repo_b_root_ids: Vec<&str> = repo_b_roots["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(repo_b_root_ids, vec![outside.to_string().as_str()]);
+
+    let limited = body(&tool(&socket, &token, "list_streams", &json!({"limit": 1})));
+    assert_eq!(limited["streams"].as_array().unwrap().len(), 1);
+    assert!(limited["total"].as_u64().unwrap() > 1);
+    assert_eq!(limited["truncated"], true);
+
+    // D: cross_stream_reads ON, workflow_configuration ON -> list_workflow_targets returns all streams.
+    h.update_settings(|s| {
+        s.allow_cross_stream_reads_mcp = true;
+        s.allow_workflow_configuration_mcp = true;
+    });
+    let targets_all = body(&tool(&socket, &token, "list_workflow_targets", &json!({})));
+    let targets_all_ids: Vec<&str> = targets_all["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["stream"]["id"].as_str().unwrap())
+        .collect();
+    assert!(targets_all_ids.contains(&outside.to_string().as_str()));
+
+    // WorktreeOnly sessions cannot list streams.
+    let auto = start_worktree_only_session(&h, root);
+    let auto_token = read_thread_token(&sessions::thread_start_params(&auto));
+    let _idle_auto = h.wait_for_state(auto.id, SessionState::Idle);
+    assert!(!tool_names(&socket, &auto_token).contains(&"list_streams".to_owned()));
+    let auto_denied = tool(&socket, &auto_token, "list_streams", &json!({}));
+    assert_eq!(auto_denied["result"]["isError"], true, "{auto_denied}");
 }

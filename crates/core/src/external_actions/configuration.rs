@@ -112,9 +112,12 @@ pub(crate) fn call(
     let request: Request = super::parse_request(name, args)?;
     let action = match request {
         Request::ListWorkflowTargets {} => {
-            return Ok(
-                json!({"repositories": core.list_repositories()?, "streams": core.list_streams()?}),
-            );
+            let mut streams = core.list_streams()?;
+            if !scope.cross_stream_reads {
+                let allowed = super::streams::stream_tree_ids(&streams, root_id);
+                streams.retain(|summary| allowed.contains(&summary.stream.id));
+            }
+            return Ok(json!({"repositories": core.list_repositories()?, "streams": streams}));
         }
         Request::ListStreamWorkflows {} => {
             return Ok(serde_json::to_value(core.attached_workflows()?)?);

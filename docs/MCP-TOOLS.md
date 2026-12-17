@@ -152,29 +152,35 @@ Permanently delete an empty stream that has no intent, note, linked issue, workt
 
 ## [Streams](../crates/core/src/external_actions/streams.json)
 
+### `list_streams`
+
+**Ordinary** · read-only · `(attention?, includeClosed?, limit?, parentStreamId?, repositoryId?, topLevelOnly?)`
+
+List streams with their metadata, attention state, readiness, status, and session counts. Scoped to this session's stream tree by default (all streams across repositories when cross-stream reads MCP access is enabled in Settings → Agents). Excludes closed (done) streams unless includeClosed is true or attention is specified.
+
 ### `get_stream`
 
 **Ordinary** · read-only · `(streamId?)`
 
-Read a stream's full details: brief, metadata, status and readiness, linked sources, workflow progress, recent sessions, environment, ancestors/descendants, and pull request summary. Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents); defaults to this session's stream.
+Read a stream's full details: brief, metadata, status and readiness, linked sources, workflow progress, recent sessions, environment, ancestors/descendants, and pull request summary. Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream.
 
 ### `get_stream_git_status`
 
 **Ordinary** · read-only · `(streamId?)`
 
-Read MergeTray's tracked Git and worktree status for a stream: environment health, checked-out and recorded branch, HEAD SHA, uncommitted staged/unstaged/untracked/conflicted files, commits ahead of base, unpushed commits, merge/rebase state, local review state, and inspection timestamp. Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents); defaults to this session's stream.
+Read MergeTray's tracked Git and worktree status for a stream: environment health, checked-out and recorded branch, HEAD SHA, uncommitted staged/unstaged/untracked/conflicted files, commits ahead of base, unpushed commits, merge/rebase state, local review state, and inspection timestamp. Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream.
 
 ### `get_pull_request`
 
 **Ordinary** · read-only · `(includeResolvedThreads?, includeTimeline?, streamId?)`
 
-Read MergeTray's tracked GitHub pull request facts for a stream: metadata, head/base branches and SHA, review decision and reviewers, CI checks and runs, review threads, changed files, deployments, mergeability, and last-refreshed timestamp (fetchedAt). Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents); defaults to this session's stream. Use refresh_pull_request to sync fresh facts from GitHub.
+Read MergeTray's tracked GitHub pull request facts for a stream: metadata, head/base branches and SHA, review decision and reviewers, CI checks and runs, review threads, changed files, deployments, mergeability, and last-refreshed timestamp (fetchedAt). Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream. Use refresh_pull_request to sync fresh facts from GitHub.
 
 ### `refresh_pull_request`
 
 **Ordinary** · open world · `(streamId?)`
 
-Request a fresh GitHub pull request sync for a stream and return the refreshed pull request facts, detected changes, and updated fetchedAt timestamp. Scoped to this session's stream tree by default (any stream when cross-stream MCP access is enabled in Settings → Agents); defaults to this session's stream.
+Request a fresh GitHub pull request sync for a stream and return the refreshed pull request facts, detected changes, and updated fetchedAt timestamp. Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream.
 
 ## [Configuration](../crates/core/src/external_actions/configuration.json)
 
@@ -230,7 +236,7 @@ Archive a workflow permanently, keeping its definition and run history. In an ag
 
 **WorkflowConfiguration** · read-only · `()`
 
-List registered repositories and streams with stable IDs for workflow targets and GitHub sources.
+List registered repositories and streams with stable IDs for workflow targets and GitHub sources. Streams are scoped to this session's stream tree unless cross-stream reads MCP access is enabled in Settings → Agents.
 
 ### `list_triggers`
 
@@ -370,25 +376,25 @@ Read changes in this session's active review snapshot, including untracked files
 
 **Session** · read-only · `(streamId?)`
 
-Read all local comments on a stream, including authors, severity, status, replies, and resolution history. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream MCP access is enabled). Read before reviewing to avoid duplicate findings.
+Read all local comments on a stream, including authors, severity, status, replies, and resolution history. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents). Read before reviewing to avoid duplicate findings.
 
 ### `list_reviews`
 
 **Session** · read-only · `(streamId?)`
 
-Inspect review rounds on a stream: local code review rounds (with status, pinned Git tree snapshots, head SHAs, previousReviewId chains, reviewed files, finding counts, and verified comments), posted GitHub agent reviews, pull request review sessions, and open/resolved comment counts. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream MCP access is enabled).
+Inspect review rounds on a stream: local code review rounds (with status, pinned Git tree snapshots, head SHAs, previousReviewId chains, reviewed files, finding counts, and verified comments), posted GitHub agent reviews, pull request review sessions, and open/resolved comment counts. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).
 
 ### `start_local_review`
 
 **Ordinary** · `(approvalLevel?, effort?, model?, provider?, streamId?)`
 
-Start a local code review (or re-review if an earlier non-cleared review exists) on a stream in this session's stream tree. Pins a Git tree snapshot and preserves earlier findings, pinned snapshots, and resolution history; re-reviews automatically link previousReviewId and ask the reviewer to verify earlier findings. Explicit Full access requests are refused.
+Start a local code review (or re-review if an earlier non-cleared review exists) on a stream. Pins a Git tree snapshot and preserves earlier findings, pinned snapshots, and resolution history; re-reviews automatically link previousReviewId and ask the reviewer to verify earlier findings. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents). Explicit Full access requests are refused.
 
 ### `re_review_pull_request`
 
 **Ordinary** · open world · `(sessionId)`
 
-Initiate a pull request re-review on an existing idle pull request review session in this session's stream tree. Refreshes the pull request from GitHub, pulls the latest branch commits into its worktree, verifies HEAD matches the pull request, and sends a re-review turn preserving earlier findings and conversation history.
+Initiate a pull request re-review on an existing idle pull request review session. Refreshes the pull request from GitHub, pulls the latest branch commits into its worktree, verifies HEAD matches the pull request, and sends a re-review turn preserving earlier findings and conversation history. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
 
 ### `add_review_comment`
 
@@ -414,7 +420,7 @@ Reply to a local review comment. To update its status, provide open, resolved, o
 
 **Session** · read-only · `(streamId?)`
 
-Read a stream's current context doc: its Markdown, docs and section headings, revision, and unreviewed edits. Not a repository file; read before editing. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream MCP access is enabled).
+Read a stream's current context doc: its Markdown, docs and section headings, revision, and unreviewed edits. Not a repository file; read before editing. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).
 
 ### `edit_context`
 
@@ -432,13 +438,13 @@ Add an image (PNG, JPEG, GIF or WebP, max 20 MB, not a symlink) to this stream's
 
 **Session** · read-only · `(limit?, streamId?)`
 
-Recent versions of a stream's context doc, newest first: who wrote each, why, and the sections it changed. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream MCP access is enabled).
+Recent versions of a stream's context doc, newest first: who wrote each, why, and the sections it changed. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).
 
 ### `list_context_comments`
 
 **Session** · read-only · `(includeResolved?, streamId?)`
 
-List comment threads on a stream's context doc, oldest first (with parentId for threaded replies and author markers). Resolved threads are omitted unless includeResolved is true. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream MCP access is enabled).
+List comment threads on a stream's context doc, oldest first (with parentId for threaded replies and author markers). Resolved threads are omitted unless includeResolved is true. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).
 
 ### `add_context_comment`
 
