@@ -25,6 +25,7 @@ enum AgentScope {
     RetryStreamRun(StreamRunId),
     StopStreamRun(StreamRunId),
     OwnStream(StreamId),
+    ContextStream(StreamId),
     StreamTree(StreamId),
     CreateStream(Option<StreamId>),
     StartStreamSession(StreamId),
@@ -132,9 +133,9 @@ impl Action {
             | Action::SetRepositoryExcludedFiles { .. }
             | Action::SuggestSessionFollowUp { .. }
             | Action::CancelRefillResume { .. }
-            | Action::SteerSession { .. }
             | Action::ResolveApproval { .. }
             | Action::AnswerSessionQuestion { .. }
+            | Action::EnsureOracleStream
             | Action::RemoveWorktree { .. }
             | Action::PruneWorktrees { .. }
             | Action::CloseTerminal { .. }
@@ -146,6 +147,7 @@ impl Action {
                 ..HUMAN
             },
             Action::SendFollowUp { session_id, .. }
+            | Action::SteerSession { session_id, .. }
             | Action::RetrySession { session_id, .. }
             | Action::QueueSessionMessage { session_id, .. }
             | Action::CancelQueuedMessage { session_id, .. } => Policy {
@@ -189,7 +191,6 @@ impl Action {
             | Action::StartAgentTask { stream_id, .. }
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
-            | Action::SetSourcesRead { stream_id, .. }
             | Action::LinkPullRequest { stream_id, .. }
             | Action::CreatePullRequest { stream_id, .. }
             | Action::MergePullRequest { stream_id, .. }
@@ -285,18 +286,23 @@ impl Action {
             | Action::SetNote { stream_id, .. }
             | Action::SetWorkType { stream_id, .. }
             | Action::LinkSource { stream_id, .. }
-            | Action::UnlinkSource { stream_id, .. } => Policy {
+            | Action::UnlinkSource { stream_id, .. }
+            | Action::SetSourcesRead { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::StreamTree(*stream_id),
                 ..HUMAN
             },
-            Action::AddContextImage { stream_id, .. }
-            | Action::AddContextComment { stream_id, .. }
+            Action::AddContextImage { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::OwnStream(*stream_id),
+                ..HUMAN
+            },
+            Action::AddContextComment { stream_id, .. }
             | Action::EditContextComment { stream_id, .. }
             | Action::ReactToContextComment { stream_id, .. }
             | Action::ResolveContextThread { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
-                agent: AgentScope::OwnStream(*stream_id),
+                agent: AgentScope::ContextStream(*stream_id),
                 ..HUMAN
             },
             Action::NameStream { stream_id, .. } => Policy {
@@ -362,7 +368,7 @@ impl Action {
             },
             Action::AgentEditContext { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
-                agent: AgentScope::OwnStream(*stream_id),
+                agent: AgentScope::ContextStream(*stream_id),
                 human: false,
                 ..HUMAN
             },
@@ -523,7 +529,9 @@ impl Core {
         Ok(match scope {
             AgentScope::No => false,
             AgentScope::Config => {
-                if !crate::settings::mcp_permissions(&*self.lock()?)?.workflow_configuration {
+                if !agent_mcp_permissions_on(&*self.lock()?, session.stream_id)?
+                    .workflow_configuration
+                {
                     return Err(CoreError::invalid(
                         "Workflow and trigger configuration MCP access is off. Turn it on in Settings → Agents.",
                     ));
@@ -557,6 +565,16 @@ impl Core {
             }
             AgentScope::OwnStream(stream_id) | AgentScope::ReviewStream(stream_id) => {
                 stream_id == session.stream_id
+            }
+            AgentScope::ContextStream(stream_id) => {
+                if stream_id == session.stream_id {
+                    true
+                } else if !session.execution_policy.is_ordinary() {
+                    false
+                } else {
+                    self.agent_stream_in_scope(session.stream_id, stream_id)?;
+                    true
+                }
             }
             AgentScope::StreamTree(stream_id) => {
                 self.allows_agent_stream_tree(session.stream_id, stream_id, action)?
@@ -665,7 +683,7 @@ impl Core {
             let conn = self.lock()?;
             let pull = crate::pulls::store::load(&conn, pull_request_id)?
                 .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
-            let cross_stream = crate::settings::mcp_permissions(&conn)?.cross_stream_reads;
+            let cross_stream = agent_mcp_permissions_on(&conn, root_stream_id)?.cross_stream_reads;
             (pull.stream_id, cross_stream)
         };
         if target_stream != root_stream_id && !cross_stream {
@@ -730,17 +748,23 @@ impl Core {
         })
     }
 
-    fn agent_stream_in_scope(
+    pub(crate) fn agent_stream_in_scope(
         &self,
         root_id: StreamId,
         target_id: StreamId,
     ) -> Result<(), CoreError> {
-        let cross_stream =
-            crate::settings::mcp_permissions(&*self.lock()?)?.cross_stream_orchestration;
+        let conn = self.lock()?;
+        let target = crate::db::require_stream(&conn, target_id)?;
+        if target.origin == crate::domain::StreamOrigin::Oracle {
+            return Err(CoreError::invalid(
+                "The Oracle system stream cannot be targeted by this action.",
+            ));
+        }
+        let cross_stream = agent_mcp_permissions_on(&conn, root_id)?.cross_stream_orchestration;
         if cross_stream {
-            let _stream = crate::db::require_stream(&*self.lock()?, target_id)?;
             return Ok(());
         }
+        drop(conn);
         let _stream = self.control_parent(root_id, target_id).map_err(|error| {
             if matches!(error, CoreError::Invalid(_)) {
                 CoreError::invalid(
@@ -769,11 +793,15 @@ impl Core {
             return Ok(false);
         }
         let cross_stream =
-            crate::settings::mcp_permissions(&*self.lock()?)?.cross_stream_orchestration;
+            agent_mcp_permissions_on(&*self.lock()?, root_id)?.cross_stream_orchestration;
         if let Some(parent_id) = parent_id {
-            if cross_stream {
-                let _parent = crate::db::require_stream(&*self.lock()?, parent_id)?;
-            } else {
+            let parent = crate::db::require_stream(&*self.lock()?, parent_id)?;
+            if parent.origin == crate::domain::StreamOrigin::Oracle {
+                return Err(CoreError::invalid(
+                    "The Oracle system stream cannot have sub-streams.",
+                ));
+            }
+            if !cross_stream {
                 let _parent = self.control_parent(root_id, parent_id)?;
             }
         } else if !cross_stream {
@@ -854,7 +882,23 @@ impl Core {
             return Ok(false);
         };
         let cross_stream =
-            crate::settings::mcp_permissions(&*self.lock()?)?.cross_stream_orchestration;
+            agent_mcp_permissions_on(&*self.lock()?, root_id)?.cross_stream_orchestration;
+        if let Some(parent_id) = parent_id {
+            let parent = crate::db::require_stream(&*self.lock()?, *parent_id)?;
+            if parent.origin == crate::domain::StreamOrigin::Oracle {
+                return Err(CoreError::invalid(
+                    "The Oracle system stream cannot be a parent stream.",
+                ));
+            }
+        }
+        for &stream_id in stream_ids {
+            let stream = crate::db::require_stream(&*self.lock()?, stream_id)?;
+            if stream.origin == crate::domain::StreamOrigin::Oracle {
+                return Err(CoreError::invalid(
+                    "The Oracle system stream cannot be reparented.",
+                ));
+            }
+        }
         if !cross_stream {
             let parent_id = parent_id.ok_or_else(|| {
                 CoreError::invalid(
@@ -875,7 +919,7 @@ impl Core {
         workflow_id: WorkflowId,
     ) -> Result<bool, CoreError> {
         let conn = self.lock()?;
-        let permissions = require_workflow_runs_mcp(&conn)?;
+        let permissions = require_workflow_runs_mcp(&conn, caller_stream_id)?;
         let workflow = crate::workflows::store::require(&conn, workflow_id)?;
         if workflow.definition.attached.is_some() {
             return Err(CoreError::invalid(
@@ -916,7 +960,7 @@ impl Core {
         provider: Option<SessionProvider>,
     ) -> Result<bool, CoreError> {
         let conn = self.lock()?;
-        let permissions = require_workflow_runs_mcp(&conn)?;
+        let permissions = require_workflow_runs_mcp(&conn, caller_stream_id)?;
         require_orchestration_stream_tx(
             &conn,
             caller_stream_id,
@@ -959,7 +1003,7 @@ impl Core {
         run_id: WorkflowRunId,
     ) -> Result<bool, CoreError> {
         let conn = self.lock()?;
-        let permissions = require_workflow_runs_mcp(&conn)?;
+        let permissions = require_workflow_runs_mcp(&conn, caller_stream_id)?;
         let original = crate::workflows::runs::load(&conn, run_id)?;
         let workflow = crate::workflows::store::require(&conn, original.workflow_id)?;
         if workflow.state != WorkflowState::Enabled {
@@ -987,7 +1031,7 @@ impl Core {
         run_id: WorkflowRunId,
     ) -> Result<bool, CoreError> {
         let conn = self.lock()?;
-        let permissions = require_workflow_runs_mcp(&conn)?;
+        let permissions = require_workflow_runs_mcp(&conn, caller_stream_id)?;
         let run = crate::workflows::runs::load(&conn, run_id)?;
         if run.uses_full_access(&conn)? {
             return Err(CoreError::invalid(
@@ -1009,7 +1053,7 @@ impl Core {
         run_id: StreamRunId,
     ) -> Result<bool, CoreError> {
         let conn = self.lock()?;
-        let permissions = require_workflow_runs_mcp(&conn)?;
+        let permissions = require_workflow_runs_mcp(&conn, caller_stream_id)?;
         let run = crate::workflows::attached::load(&conn, run_id)?;
         if stream_run_uses_full_access(&conn, &run)? {
             return Err(CoreError::invalid(
@@ -1042,7 +1086,7 @@ impl Core {
             return Ok(false);
         }
         let conn = self.lock()?;
-        let permissions = require_workflow_runs_mcp(&conn)?;
+        let permissions = require_workflow_runs_mcp(&conn, caller_stream_id)?;
         let run = crate::workflows::attached::load(&conn, run_id)?;
         if stream_run_uses_full_access(&conn, &run)? {
             return Err(CoreError::invalid(
@@ -1132,10 +1176,26 @@ fn require_workflow_run_orchestration_scope(
     )
 }
 
+pub(crate) fn agent_mcp_permissions_on(
+    conn: &rusqlite::Connection,
+    caller_stream_id: StreamId,
+) -> Result<crate::settings::McpPermissions, CoreError> {
+    if crate::db::is_oracle_stream(conn, caller_stream_id)? {
+        return Ok(crate::settings::McpPermissions {
+            cross_stream_reads: true,
+            cross_stream_orchestration: true,
+            workflow_runs: true,
+            workflow_configuration: true,
+        });
+    }
+    crate::settings::mcp_permissions(conn)
+}
+
 fn require_workflow_runs_mcp(
     conn: &rusqlite::Connection,
+    caller_stream_id: StreamId,
 ) -> Result<crate::settings::McpPermissions, CoreError> {
-    let permissions = crate::settings::mcp_permissions(conn)?;
+    let permissions = agent_mcp_permissions_on(conn, caller_stream_id)?;
     if !permissions.workflow_runs {
         return Err(CoreError::invalid(
             "Running workflows via MCP is off. Turn it on in Settings → Agents.",
@@ -1152,6 +1212,11 @@ fn require_orchestration_stream_tx(
     message: &'static str,
 ) -> Result<(), CoreError> {
     let target = crate::db::require_stream(conn, target_id)?;
+    if target.origin == crate::domain::StreamOrigin::Oracle {
+        return Err(CoreError::invalid(
+            "The Oracle system stream cannot be targeted by this action.",
+        ));
+    }
     if allow_cross_stream || stream_in_tree(conn, root_id, &target)? {
         return Ok(());
     }

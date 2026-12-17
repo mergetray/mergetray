@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0007_github_review_comments.sql"),
     include_str!("migrations/0008_query_indexes.sql"),
     include_str!("migrations/0009_granular_mcp_permissions.sql"),
+    include_str!("migrations/0010_oracle.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -881,6 +882,27 @@ pub(crate) fn load_stream(conn: &Connection, id: StreamId) -> Result<Option<Stre
 
 pub(crate) fn require_stream(conn: &Connection, id: StreamId) -> Result<Stream, CoreError> {
     load_stream(conn, id)?.ok_or_else(|| CoreError::not_found("Stream", &id))
+}
+
+pub(crate) fn load_oracle_stream(conn: &Connection) -> Result<Option<Stream>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {STREAM_COLUMNS} FROM streams WHERE origin = 'oracle' LIMIT 1"),
+            [],
+            stream_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn is_oracle_stream(conn: &Connection, id: StreamId) -> Result<bool, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT origin = 'oracle' FROM streams WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// Whether anything besides its events and read marks belongs to the stream.

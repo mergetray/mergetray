@@ -1244,6 +1244,7 @@ const ORIGIN_LABEL: Record<StreamDetail["summary"]["stream"]["origin"], string> 
   user: "Created by you",
   automation: "Started by an automation run",
   pull_request_sync: "Found on GitHub: a pull request with no stream",
+  oracle: "Oracle",
 };
 
 /** What the stream is for and where it sits: its context, issues, family, and facts. */

@@ -340,6 +340,17 @@ impl Core {
         all_summaries(&conn, self.now())
     }
 
+    /// Returns the hidden singleton Oracle system stream detail, if created.
+    pub fn oracle_stream(&self) -> Result<Option<StreamDetail>, CoreError> {
+        let oracle = {
+            let conn = self.lock()?;
+            db::load_oracle_stream(&conn)?
+        };
+        oracle
+            .map(|stream| self.stream_detail(stream.id))
+            .transpose()
+    }
+
     /// Streams with an active agent session or executing workflow run.
     pub fn working_stream_count(&self) -> Result<usize, CoreError> {
         let conn = self.lock()?;
@@ -1822,7 +1833,7 @@ fn base_summaries(
             WHERE a.status = 'pending'
             GROUP BY s.stream_id
          ) pending ON pending.stream_id = streams.id
-         WHERE ?2 IS NULL OR id IN (SELECT value FROM json_each(?2))
+         WHERE (?2 IS NULL AND origin != 'oracle') OR id IN (SELECT value FROM json_each(?2))
          ORDER BY created_at, id",
         db::STREAM_COLUMNS
     ))?;
@@ -1876,6 +1887,7 @@ fn base_summaries(
                 StreamOrigin::Issue => "Imported from an issue",
                 StreamOrigin::Automation => "Automation",
                 StreamOrigin::PullRequestSync => "Found on GitHub",
+                StreamOrigin::Oracle => "Oracle",
             }
             .to_owned(),
             effective_attention: crate::snooze::effective_attention(&stream, snooze),

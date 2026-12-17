@@ -30,6 +30,7 @@ enum Request {
         stream_id: Option<StreamId>,
     },
     EditContext {
+        stream_id: Option<StreamId>,
         doc: Option<String>,
         section: Option<String>,
         replace: Option<String>,
@@ -52,23 +53,27 @@ enum Request {
         include_resolved: bool,
     },
     AddContextComment {
+        stream_id: Option<StreamId>,
         body: String,
         section: Option<String>,
         quote: Option<String>,
         reply_to: Option<ContextCommentId>,
     },
     EditContextComment {
+        stream_id: Option<StreamId>,
         comment_id: ContextCommentId,
         base: String,
         body: String,
     },
     ReactToContextComment {
+        stream_id: Option<StreamId>,
         comment_id: ContextCommentId,
         emoji: String,
         #[serde(default)]
         remove: bool,
     },
     ResolveContextThread {
+        stream_id: Option<StreamId>,
         thread_id: ContextCommentId,
         #[serde(default)]
         reopen: bool,
@@ -188,6 +193,7 @@ pub(super) fn call(
             core.read_context(target_id)
         }
         Request::EditContext {
+            stream_id: target_stream,
             doc,
             section,
             replace,
@@ -196,6 +202,7 @@ pub(super) fn call(
             reason,
             base_revision,
         } => {
+            let target_id = target_stream.unwrap_or(stream_id);
             let edit = match (replace, old_text, new_text) {
                 (Some(body), None, None) => ContextEdit::Replace { body },
                 (None, Some(old_text), Some(new_text)) => {
@@ -210,7 +217,7 @@ pub(super) fn call(
             let outcome = core.dispatch(
                 Actor::Agent { session_id },
                 Action::AgentEditContext {
-                    stream_id,
+                    stream_id: target_id,
                     doc,
                     section,
                     edit,
@@ -223,6 +230,7 @@ pub(super) fn call(
                     proposal, revision, ..
                 }) => Ok(json!({
                     "status": "applied",
+                    "streamId": target_id,
                     "editId": proposal.id,
                     "revision": revision,
                     "doc": proposal.doc,
@@ -232,7 +240,7 @@ pub(super) fn call(
                 Ok(_) => Err(CoreError::invalid("Unexpected context edit result.")),
                 // The doc moved on: hand back what it says now, to edit again.
                 Err(CoreError::Conflict { message, .. }) => {
-                    let mut current = core.read_context(stream_id)?;
+                    let mut current = core.read_context(target_id)?;
                     if let Value::Object(fields) = &mut current {
                         let _previous = fields.insert("status".to_owned(), json!("conflict"));
                         let _previous = fields.insert("message".to_owned(), json!(message));
@@ -280,6 +288,10 @@ pub(super) fn call(
 }
 
 /// The comment tools.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles all five context-comment MCP tools in one flat match"
+)]
 fn comments(
     core: &Core,
     session_id: SessionId,
@@ -309,15 +321,17 @@ fn comments(
             }))
         }
         Request::AddContextComment {
+            stream_id: target_stream,
             body,
             section,
             quote,
             reply_to,
         } => {
+            let target_id = target_stream.unwrap_or(stream_id);
             let comment_id = comment_result(core.dispatch(
                 actor,
                 Action::AddContextComment {
-                    stream_id,
+                    stream_id: target_id,
                     reply_to,
                     section,
                     quote,
@@ -325,54 +339,63 @@ fn comments(
                 },
             ))?;
             let thread = core
-                .context_threads(stream_id)?
+                .context_threads(target_id)?
                 .into_iter()
                 .find(|t| t.comments.iter().any(|c| c.id == comment_id))
                 .map_or(comment_id, |t| t.id);
-            Ok(json!({ "commentId": comment_id, "threadId": thread }))
+            Ok(json!({ "streamId": target_id, "commentId": comment_id, "threadId": thread }))
         }
         Request::EditContextComment {
+            stream_id: target_stream,
             comment_id,
             base,
             body,
         } => {
+            let target_id = target_stream.unwrap_or(stream_id);
             let comment_id = comment_result(core.dispatch(
                 actor,
                 Action::EditContextComment {
-                    stream_id,
+                    stream_id: target_id,
                     comment_id,
                     base: Some(base),
                     body,
                 },
             ))?;
-            Ok(json!({ "commentId": comment_id }))
+            Ok(json!({ "streamId": target_id, "commentId": comment_id }))
         }
         Request::ReactToContextComment {
+            stream_id: target_stream,
             comment_id,
             emoji,
             remove,
         } => {
+            let target_id = target_stream.unwrap_or(stream_id);
             let _comment = comment_result(core.dispatch(
                 actor,
                 Action::ReactToContextComment {
-                    stream_id,
+                    stream_id: target_id,
                     comment_id,
                     emoji,
                     add: !remove,
                 },
             ))?;
-            Ok(json!({ "reacted": !remove }))
+            Ok(json!({ "streamId": target_id, "reacted": !remove }))
         }
-        Request::ResolveContextThread { thread_id, reopen } => {
+        Request::ResolveContextThread {
+            stream_id: target_stream,
+            thread_id,
+            reopen,
+        } => {
+            let target_id = target_stream.unwrap_or(stream_id);
             let thread = comment_result(core.dispatch(
                 actor,
                 Action::ResolveContextThread {
-                    stream_id,
+                    stream_id: target_id,
                     thread_id,
                     resolved: !reopen,
                 },
             ))?;
-            Ok(json!({ "threadId": thread, "resolved": !reopen }))
+            Ok(json!({ "streamId": target_id, "threadId": thread, "resolved": !reopen }))
         }
         Request::ReadContext { .. }
         | Request::EditContext { .. }

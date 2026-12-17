@@ -15,6 +15,7 @@ import type { ColorVision } from "../bindings/ColorVision";
 import type { ThemeMode } from "../bindings/ThemeMode";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
+import { defaultOracleConfig, OracleSettings } from "./OracleSettings";
 import { RadioGroup } from "./RadioGroup";
 import { Switch } from "./Switch";
 import { Select } from "./Select";
@@ -34,6 +35,7 @@ const shortcuts = {
     ["Next stream that needs you", "⌘J"],
     ["Back / forward", "⌘[ / ⌘]"],
     ["Show or hide the sidebar", "⌘B"],
+    ["Toggle Dingus the Oracle (Alpha)", "⌘⇧O"],
     ["Search stream titles and intents", "/"],
     ["Open the first stream search result", "Return"],
     ["Find text in the open stream", "⌘F or ⌃F"],
@@ -330,6 +332,29 @@ function GeneralSettings() {
               <p className="text-[var(--text-muted)]">
                 Split sidebar streams into Planning and Delivery sections.
               </p>
+            </div>
+            <div className="flex flex-col gap-1">
+              <Switch
+                checked={settings.alphaFeatures.includes("oracle")}
+                onChange={(on) => {
+                  change({
+                    ...settings,
+                    alphaFeatures: toggled(settings.alphaFeatures, "oracle", on),
+                    oracle: on
+                      ? (settings.oracle ?? defaultOracleConfig(settings))
+                      : settings.oracle,
+                  });
+                }}
+                label="Dingus the Oracle"
+                disabled={busy}
+              />
+              <p className="text-[var(--text-muted)]">
+                Floating workspace overseer that can inspect and orchestrate streams, sessions, and
+                workflows from anywhere in MergeTray.
+              </p>
+              {settings.alphaFeatures.includes("oracle") && (
+                <OracleSettings settings={settings} disabled={busy} onChange={change} />
+              )}
             </div>
           </SettingsGroup>
         </>

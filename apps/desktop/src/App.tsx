@@ -43,6 +43,7 @@ import { Home, DEFAULT_OVERVIEW, type Mode as OverviewMode } from "./components/
 import { MainChrome } from "./components/MainChrome";
 import { MetricsView } from "./components/MetricsView";
 import { NewStreamDialog, type NewStreamDefaults } from "./components/NewStreamDialog";
+import { OracleOverlay } from "./components/OracleOverlay";
 import { QuickStreamDialog } from "./components/QuickStreamDialog";
 import { RegisterRepositoryDialog } from "./components/RegisterRepositoryDialog";
 import { SettingsView, type SettingsTab } from "./components/SettingsView";
@@ -844,6 +845,11 @@ export function App() {
       )}
 
       <ActionFeedback streams={streams.data ?? []} />
+      <OracleOverlay
+        onOpenSettings={() => {
+          navigate({ kind: "settings", tab: "general" });
+        }}
+      />
       <VimiumMode />
       {modal?.kind === "new-stream" && (
         <NewStreamDialog

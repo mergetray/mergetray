@@ -264,7 +264,7 @@ pub(super) fn wait_for_events(
             if session.ended_at.is_some() {
                 return Err(CoreError::invalid("This session has ended."));
             }
-            let permissions = crate::settings::mcp_permissions(&conn)?;
+            let permissions = crate::policy::agent_mcp_permissions_on(&conn, root_id)?;
             let live_scope = SessionToolScope {
                 cross_stream_reads: scope.ordinary && permissions.cross_stream_reads,
                 cross_stream_orchestration: scope.ordinary

@@ -3,4 +3,4 @@
 /**
  * An early feature a person opts into from Settings.
  */
-export type AlphaFeature = "expand_build_preview" | "split_attention_by_phase";
+export type AlphaFeature = "expand_build_preview" | "split_attention_by_phase" | "oracle";

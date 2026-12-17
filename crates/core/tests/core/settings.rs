@@ -113,6 +113,7 @@ fn settings_survive_reopening_the_database() {
             model: Some("openai/gpt-6-luna".to_owned()),
             effort: None,
         }),
+        oracle: None,
     };
     {
         let core = Core::open(&path, deps(github.clone(), clock.clone(), dir.path())).unwrap();

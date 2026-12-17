@@ -25,6 +25,7 @@ const baseSettings: Settings = {
   approvalLevels: [],
   sessionReuse: [],
   workflowClassifier: null,
+  oracle: null,
 };
 
 it("sets, updates, clears, and preserves per-agent approval level preferences", () => {

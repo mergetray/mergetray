@@ -276,14 +276,6 @@ fn only_people_edit_and_decide_and_only_open_sessions_edit_as_agents() {
             revision: 1,
             base_revision: 1,
         },
-        Action::AgentEditContext {
-            stream_id: other,
-            doc: None,
-            section: None,
-            edit: replace("Elsewhere"),
-            reason: String::new(),
-            base_revision: 0,
-        },
     ] {
         let error = h.core.dispatch(agent(&session), action).unwrap_err();
         assert!(
@@ -291,6 +283,27 @@ fn only_people_edit_and_decide_and_only_open_sessions_edit_as_agents() {
             "{error}"
         );
     }
+    h.set_cross_stream_and_automation_mcp(false);
+    let cross_stream_denied = h
+        .core
+        .dispatch(
+            agent(&session),
+            Action::AgentEditContext {
+                stream_id: other,
+                doc: None,
+                section: Some("Approach".to_owned()),
+                edit: replace("Elsewhere"),
+                reason: String::new(),
+                base_revision: 0,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        cross_stream_denied
+            .to_string()
+            .contains("must be in this session's stream tree"),
+        "{cross_stream_denied}"
+    );
     let person = h.dispatch(Action::AgentEditContext {
         stream_id: stream,
         doc: None,

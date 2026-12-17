@@ -150,6 +150,7 @@ let settings: Settings = {
   approvalLevels: [],
   sessionReuse: [],
   workflowClassifier: null,
+  oracle: null,
 };
 /** The core's shipped prompts, mirrored for the browser preview. */
 const agentPrompts: { kind: AgentTaskKind; name: string; instructions: string }[] = [
@@ -2718,6 +2719,7 @@ function summarize(stream: Stream): StreamSummary {
           issue: "Imported from an issue",
           automation: "Automation",
           pull_request_sync: "Found on GitHub",
+          oracle: "Oracle",
         }[stream.origin],
     originReference: origin
       ? sourceFacts(origin.source).reference
@@ -3440,6 +3442,45 @@ function execute(action: Action, notify = true): ActionOutcome {
           );
         }
         return { type: "stream_created", stream };
+      }
+      case "ensure_oracle_stream": {
+        const existing = streams.find((s) => s.origin === "oracle");
+        if (existing !== undefined) {
+          return { type: "oracle_stream_ready", stream: { ...existing }, created: false };
+        }
+        const stream: Stream = {
+          id: crypto.randomUUID(),
+          repositoryId: null,
+          parentId: null,
+          title: "Oracle",
+          intent: "",
+          origin: "oracle",
+          attention: "active",
+          snoozedUntil: null,
+          snoozedAt: null,
+          snoozeScope: null,
+          wokenAt: null,
+          parentRelation: "work",
+          closure: null,
+          note: null,
+          workType: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        streams.push(stream);
+        contextMock.created(stream, now);
+        emit(
+          actionId,
+          stream,
+          {
+            type: "stream_created",
+            origin: stream.origin,
+            parentId: null,
+            repositoryId: null,
+          },
+          now,
+        );
+        return { type: "oracle_stream_ready", stream: { ...stream }, created: true };
       }
       case "add_context_image": {
         const stream = findStream(action.streamId);
@@ -6122,7 +6163,11 @@ export const mockBackend: Backend = {
     }),
   listReviewers: () => delay(() => ["hubot", "mona", "octocat"]),
   listPullRequests: () => delay(() => mockPulls.map((pr) => ({ ...pr }))),
-  listStreams: () => delay(() => streams.map(summarize)),
+  listStreams: () => delay(() => streams.filter((s) => s.origin !== "oracle").map(summarize)),
+  oracleStream: () => {
+    const oracle = streams.find((s) => s.origin === "oracle");
+    return oracle === undefined ? delay(() => null) : mockBackend.streamDetail(oracle.id);
+  },
   runningTerminals: () =>
     delay(() =>
       terminals

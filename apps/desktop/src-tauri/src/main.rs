@@ -370,6 +370,7 @@ fn main() {
             commands::launch_telemetry_status,
             commands::update_status,
             commands::list_streams,
+            commands::oracle_stream,
             commands::stream_detail,
             commands::stream_code,
             commands::context_history,

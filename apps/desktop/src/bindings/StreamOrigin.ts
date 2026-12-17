@@ -3,4 +3,4 @@
 /**
  * How a stream came to exist.
  */
-export type StreamOrigin = "user" | "issue" | "pull_request_sync" | "automation";
+export type StreamOrigin = "user" | "issue" | "pull_request_sync" | "automation" | "oracle";

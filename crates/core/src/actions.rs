@@ -276,6 +276,8 @@ pub enum Action {
         /// Work in the repository's local checkout instead of a worktree of its own.
         local_checkout: bool,
     },
+    /// Idempotently create or return the hidden singleton Oracle system stream.
+    EnsureOracleStream,
     /// Change a stream's title or intent. `None` leaves a field unchanged.
     EditStream {
         stream_id: StreamId,
@@ -1193,6 +1195,7 @@ impl Action {
             | Self::SetRepositoryAgentConfigTrust { .. }
             | Self::SetRepositoryExcludedFiles { .. }
             | Self::CreateStream { .. }
+            | Self::EnsureOracleStream
             | Self::EditStream { .. }
             | Self::AddContextImage { .. }
             | Self::NameStream { .. }
@@ -1377,6 +1380,11 @@ pub enum ActionOutcome {
     },
     StreamCreated {
         stream: Stream,
+    },
+    OracleStreamReady {
+        stream: Stream,
+        /// False when the singleton Oracle stream already existed.
+        created: bool,
     },
     StreamEdited {
         stream: Stream,
@@ -1571,6 +1579,7 @@ impl ActionOutcome {
             | Self::ReviewCommentsChanged { stream, .. }
             | Self::SourcesReadChanged { stream }
             | Self::StreamCreated { stream }
+            | Self::OracleStreamReady { stream, .. }
             | Self::StreamEdited { stream }
             | Self::ContextImageAdded { stream, .. }
             | Self::StreamMoved { stream }

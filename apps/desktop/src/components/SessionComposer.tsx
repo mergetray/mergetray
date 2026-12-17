@@ -40,6 +40,8 @@ interface SessionComposerProps {
   submitting?: boolean;
   interrupting?: boolean;
   allowDefault: boolean;
+  hideOptions?: boolean;
+  hideHint?: boolean;
   modelDisabled?: boolean;
   autoFocus?: boolean;
   toolbar?: ReactNode;
@@ -68,6 +70,8 @@ export function SessionComposer({
   submitting = false,
   interrupting = false,
   allowDefault,
+  hideOptions = false,
+  hideHint = false,
   modelDisabled = false,
   autoFocus = false,
   toolbar,
@@ -179,14 +183,16 @@ export function SessionComposer({
           </Button>
           <div className="composer-pickers">
             {toolbar}
-            <SessionOptions
-              provider={provider}
-              choice={choice}
-              onChange={onChoiceChange}
-              allowDefault={allowDefault}
-              observation={observation}
-              disabled={modelDisabled || disabled}
-            />
+            {!hideOptions && (
+              <SessionOptions
+                provider={provider}
+                choice={choice}
+                onChange={onChoiceChange}
+                allowDefault={allowDefault}
+                observation={observation}
+                disabled={modelDisabled || disabled}
+              />
+            )}
           </div>
           <div className="composer-actions">
             {onInterrupt && (
@@ -231,9 +237,11 @@ export function SessionComposer({
         </div>
       </form>
       {pickFiles.isError && <ErrorNotice error={apiErrorOf(pickFiles.error)} />}
-      <p className="composer-hint">
-        {`/ commands · @ files · Enter to ${allowDefault ? "start" : "send"} · Shift+Enter for a new line`}
-      </p>
+      {!hideHint && (
+        <p className="composer-hint">
+          {`/ commands · @ files · Enter to ${allowDefault ? "start" : "send"} · Shift+Enter for a new line`}
+        </p>
+      )}
     </>
   );
 }

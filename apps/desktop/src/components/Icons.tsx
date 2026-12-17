@@ -1,4 +1,5 @@
 import { useId, type SVGProps } from "react";
+import oracleWizard from "../assets/oracle-wizard.png";
 
 type IconProps = SVGProps<SVGSVGElement>;
 
@@ -381,6 +382,25 @@ export const FitWorkflowIcon = () => (
       style={{ fill: "none", stroke: "currentColor", strokeWidth: 1.5 }}
     />
   </svg>
+);
+
+export const OracleIcon = ({ size }: { size: number }) => (
+  <img
+    src={oracleWizard}
+    alt=""
+    width={size}
+    height={size}
+    draggable={false}
+    className="shrink-0"
+  />
+);
+
+/** Microphone: voice input trigger for upcoming two-way Oracle voice. */
+export const MicrophoneIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <rect x="6" y="2" width="4" height="7" rx="2" />
+    <path d="M3.5 7.5a4.5 4.5 0 009 0M8 12v2.5M5.5 14.5h5" />
+  </Icon>
 );
 
 /**

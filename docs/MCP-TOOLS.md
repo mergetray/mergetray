@@ -66,6 +66,12 @@ Send a follow-up message to an idle, interrupted, failed, or ended session (reop
 
 Queue a follow-up message to run automatically once a busy session finishes its current turn (cannot target this session itself). Returns messageId so it can be cancelled before it runs. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
 
+### `steer_session`
+
+**Ordinary** · `(sessionId, text)`
+
+Steer an active session mid-turn by injecting additional guidance without interrupting its current turn (cannot target this session itself; unsupported on Antigravity where queue_session_message should be used instead). Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+
 ### `cancel_queued_message`
 
 **Ordinary** · `(messageId, sessionId)`
@@ -144,6 +150,12 @@ Reparent one or more streams under parentStreamId, or promote them to top-level 
 
 Change a stream's lifecycle state (streamId defaults to this session's stream): active (reopen or wake), snoozed (defer until a future timestamp in epoch milliseconds or until new activity), done (mark resolved with existing completion checks), or cancelled (archive dropped work with existing completion checks). Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
 
+### `mark_stream_read`
+
+**Ordinary** · `(read?, streamId?)`
+
+Mark a stream's unread agent output and pull request updates as read (or unread when read is false). Defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+
 ### `discard_stream`
 
 **Ordinary** · destructive · `(streamId)`
@@ -181,6 +193,12 @@ Read MergeTray's tracked GitHub pull request facts for a stream: metadata, head/
 **Ordinary** · open world · `(streamId?)`
 
 Request a fresh GitHub pull request sync for a stream and return the refreshed pull request facts, detected changes, and updated fetchedAt timestamp. Scoped to this session's stream tree by default (any stream when cross-stream reads MCP access is enabled in Settings → Agents); defaults to this session's stream.
+
+### `list_pending_approvals`
+
+**Ordinary** · read-only · `(streamId?)`
+
+List all pending human decisions across streams: session command/file/permission/question/workflow-change approvals, workflow human-review gates, and attached stream runs waiting for a person. Scoped to this session's stream tree by default (all streams when cross-stream reads MCP access is enabled or from the Oracle).
 
 ## [Configuration](../crates/core/src/external_actions/configuration.json)
 
@@ -424,9 +442,9 @@ Read a stream's current context doc: its Markdown, docs and section headings, re
 
 ### `edit_context`
 
-**Session** · `(baseRevision, doc?, newText?, oldText?, reason, replace?, section?)`
+**Session** · `(baseRevision, doc?, newText?, oldText?, reason, replace?, section?, streamId?)`
 
-Edit this stream's context doc (never write it to a repository file). Name a section heading to replace its body with `replace` (missing sections are appended), or replace an exact unique `oldText` with `newText`. Pass `baseRevision` from read_context; if stale, nothing changes and the latest text is returned. To embed images, use add_context_image first.
+Edit a stream's context doc (never write it to a repository file). Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream orchestration MCP access is enabled or from the Oracle). Name a section heading to replace its body with `replace` (missing sections are appended), or replace an exact unique `oldText` with `newText`. Pass `baseRevision` from read_context; if stale, nothing changes and the latest text is returned. To embed images, use add_context_image first.
 
 ### `add_context_image`
 
@@ -448,24 +466,24 @@ List comment threads on a stream's context doc, oldest first (with parentId for 
 
 ### `add_context_comment`
 
-**Session** · `(body, quote?, replyTo?, section?)`
+**Session** · `(body, quote?, replyTo?, section?, streamId?)`
 
-Post a comment or reply on this stream's context doc. Pass replyTo to answer a specific comment (reopens resolved threads); otherwise starts a new thread, optionally anchored to a section heading and quote. Use edit_context to change the doc itself.
+Post a comment or reply on a stream's context doc (defaults to this session's stream; ordinary sessions can pass streamId within scope). Pass replyTo to answer a specific comment (reopens resolved threads); otherwise starts a new thread, optionally anchored to a section heading and quote. Use edit_context to change the doc itself.
 
 ### `edit_context_comment`
 
-**Session** · `(base, body, commentId)`
+**Session** · `(base, body, commentId, streamId?)`
 
-Edit the full body of one of your own context comments (author "you" in list_context_comments). Pass its current body as base to avoid overwriting concurrent edits.
+Edit the full body of one of your own context comments (author "you" in list_context_comments). Pass its current body as base to avoid overwriting concurrent edits. Defaults to this session's stream; ordinary sessions can pass streamId within scope.
 
 ### `react_to_context_comment`
 
-**Session** · `(commentId, emoji, remove?)`
+**Session** · `(commentId, emoji, remove?, streamId?)`
 
-React to a comment on the context doc with one of 👍 👎 👀 ✅ 🎉: for example 👀 when you've seen a request and are on it, ✅ when it's done. Set remove to take your reaction back.
+React to a comment on a stream's context doc with one of 👍 👎 👀 ✅ 🎉: for example 👀 when you've seen a request and are on it, ✅ when it's done. Set remove to take your reaction back. Defaults to this session's stream; ordinary sessions can pass streamId within scope.
 
 ### `resolve_context_thread`
 
-**Session** · `(reopen?, threadId)`
+**Session** · `(reopen?, streamId?, threadId)`
 
-Resolve a comment thread on the context doc once its question is answered or its request is done; it folds away in the Context tab. Set reopen to open it again.
+Resolve a comment thread on a stream's context doc once its question is answered or its request is done; it folds away in the Context tab. Set reopen to open it again. Defaults to this session's stream; ordinary sessions can pass streamId within scope.

@@ -51,6 +51,7 @@ export const queryKeys = {
   settings: ["settings"] as const,
   pullRequests: ["pull-requests"] as const,
   streams: ["streams"] as const,
+  oracleStream: ["oracle-stream"] as const,
   stream: (id: StreamId) => ["stream", id] as const,
   contextHistory: (id: StreamId) => ["context-history", id] as const,
   environment: (id: StreamId) => ["environment", id] as const,
@@ -106,6 +107,15 @@ export function useStreams() {
     queryKey: queryKeys.streams,
     queryFn: () => backend.listStreams(),
     select: (streams) => (actions.length === 0 ? streams : optimisticStreams(streams, actions)),
+  });
+}
+
+export function useOracleStream(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.oracleStream,
+    queryFn: () => backend.oracleStream(),
+    enabled,
+    refetchOnWindowFocus: "always",
   });
 }
 

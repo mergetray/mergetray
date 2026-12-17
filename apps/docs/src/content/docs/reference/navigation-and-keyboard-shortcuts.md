@@ -23,6 +23,7 @@ To reach a control without a mouse, press **⌘;** and type the label beside it.
 | Next stream that needs you | ⌘J |
 | Back / forward | ⌘[ / ⌘] |
 | Show or hide the sidebar | ⌘B |
+| Toggle Dingus the Oracle (Alpha) | ⌘⇧O |
 | Search stream titles and intents | / |
 | Open the first stream search result | Return |
 | Find text in the open stream | ⌘F or ⌃F |
