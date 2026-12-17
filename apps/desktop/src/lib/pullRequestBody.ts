@@ -111,7 +111,7 @@ function normalized(text: string): string {
     const row = cells(text);
     const delimiter = row.map((cell) => DELIMITER_CELL.exec(cell));
     const out = delimiter.every((match) => match !== null)
-      ? delimiter.map((match) => `${match?.[1] ?? ""}---${match?.[2] ?? ""}`)
+      ? delimiter.map((match) => `${match[1] ?? ""}---${match[2] ?? ""}`)
       : row;
     return `| ${out.join(" | ")} |`;
   }
