@@ -1288,6 +1288,7 @@ fn mcp_list_streams_and_workflow_targets_respect_cross_stream_reads() {
 
     let root = h.create("Coordinator", Some(repo_a.repository), None);
     let child = h.create("Open child", Some(repo_a.repository), Some(root));
+    let grandchild = h.create("Open grandchild", Some(repo_a.repository), Some(child));
     let done_child = h.create("Done child", Some(repo_a.repository), Some(root));
     let outside = h.create("API root", Some(repo_b.repository), None);
     let outside_child = h.create("API sub-task", Some(repo_b.repository), Some(outside));
@@ -1323,6 +1324,7 @@ fn mcp_list_streams_and_workflow_targets_respect_cross_stream_reads() {
         .collect();
     assert!(tree_open_ids.contains(&root.to_string().as_str()));
     assert!(tree_open_ids.contains(&child.to_string().as_str()));
+    assert!(tree_open_ids.contains(&grandchild.to_string().as_str()));
     assert!(!tree_open_ids.contains(&done_child.to_string().as_str()));
     assert!(!tree_open_ids.contains(&outside.to_string().as_str()));
     assert!(!tree_open_ids.contains(&outside_child.to_string().as_str()));
@@ -1367,6 +1369,17 @@ fn mcp_list_streams_and_workflow_targets_respect_cross_stream_reads() {
         "{outside_parent_denied}"
     );
 
+    let missing_parent_denied = tool(
+        &socket,
+        &token,
+        "list_streams",
+        &json!({"parentStreamId": StreamId::generate()}),
+    );
+    assert_eq!(
+        missing_parent_denied["result"]["isError"], true,
+        "{missing_parent_denied}"
+    );
+
     let contradictory = tool(
         &socket,
         &token,
@@ -1389,6 +1402,7 @@ fn mcp_list_streams_and_workflow_targets_respect_cross_stream_reads() {
         .collect();
     assert!(target_ids.contains(&root.to_string().as_str()));
     assert!(target_ids.contains(&child.to_string().as_str()));
+    assert!(target_ids.contains(&grandchild.to_string().as_str()));
     assert!(!target_ids.contains(&outside.to_string().as_str()));
     assert!(!target_ids.contains(&outside_child.to_string().as_str()));
 

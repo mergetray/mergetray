@@ -114,12 +114,7 @@ pub(crate) fn call(
         Request::ListWorkflowTargets {} => {
             let mut streams = core.list_streams()?;
             if !scope.cross_stream_reads {
-                let conn = core.lock()?;
-                let mut allowed = std::collections::HashSet::new();
-                let _inserted = allowed.insert(root_id);
-                for descendant in crate::db::stream_descendants(&conn, root_id)? {
-                    let _inserted = allowed.insert(descendant.id);
-                }
+                let allowed = super::streams::stream_tree_ids(&streams, root_id);
                 streams.retain(|summary| allowed.contains(&summary.stream.id));
             }
             return Ok(json!({"repositories": core.list_repositories()?, "streams": streams}));

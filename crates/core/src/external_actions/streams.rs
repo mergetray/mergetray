@@ -7,12 +7,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::actions::{Action, ActionOutcome, Actor};
-use crate::db;
 use crate::domain::{Attention, EnvironmentKind};
 use crate::environments::EnvironmentHealth;
 use crate::error::CoreError;
 use crate::ids::{RepositoryId, SessionId, StreamId};
 use crate::pulls::PullRequest;
+use crate::queries::StreamSummary;
 use crate::readiness;
 use crate::service::Core;
 use crate::time::Timestamp;
@@ -116,6 +116,32 @@ pub(super) fn call(
     }
 }
 
+/// Compute the caller's stream tree (`root_id` and every descendant) directly
+/// from one summary snapshot so membership and metadata never diverge across locks.
+pub(super) fn stream_tree_ids(streams: &[StreamSummary], root_id: StreamId) -> HashSet<StreamId> {
+    let mut children: HashMap<StreamId, Vec<StreamId>> = HashMap::new();
+    for summary in streams {
+        if let Some(parent_id) = summary.stream.parent_id {
+            children
+                .entry(parent_id)
+                .or_default()
+                .push(summary.stream.id);
+        }
+    }
+    let mut allowed = HashSet::from([root_id]);
+    let mut stack = vec![root_id];
+    while let Some(current) = stack.pop() {
+        if let Some(kids) = children.get(&current) {
+            for &kid in kids {
+                if allowed.insert(kid) {
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+    allowed
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors the filter parameters of the list_streams MCP tool"
@@ -136,22 +162,21 @@ fn list_streams(
             "Pass either parentStreamId or topLevelOnly, not both.",
         ));
     }
+    let all_streams = core.list_streams()?;
+    let allowed_tree = (!scope.cross_stream_reads).then(|| stream_tree_ids(&all_streams, root_id));
     if let Some(parent_id) = parent_stream_id {
-        let _parent = super::resolve_read_stream(core, root_id, scope, Some(parent_id))?;
-    }
-    let allowed_tree: Option<HashSet<StreamId>> = if scope.cross_stream_reads {
-        None
-    } else {
-        let conn = core.lock()?;
-        let mut ids = HashSet::new();
-        let _inserted = ids.insert(root_id);
-        for descendant in db::stream_descendants(&conn, root_id)? {
-            let _inserted = ids.insert(descendant.id);
+        if !all_streams.iter().any(|s| s.stream.id == parent_id) {
+            return Err(CoreError::not_found("Stream", &parent_id));
         }
-        Some(ids)
-    };
-    let filtered: Vec<_> = core
-        .list_streams()?
+        if let Some(allowed) = &allowed_tree
+            && !allowed.contains(&parent_id)
+        {
+            return Err(CoreError::invalid(
+                "This session can only read streams in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
+            ));
+        }
+    }
+    let filtered: Vec<_> = all_streams
         .into_iter()
         .filter(|summary| {
             allowed_tree
