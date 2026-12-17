@@ -17,7 +17,7 @@ export type Inline =
   | { kind: "link"; text: string; href: string; external: boolean };
 
 export type Block =
-  | { kind: "code"; text: string; language: string }
+  | { kind: "code"; text: string; language: string; unclosed?: true }
   | { kind: "paragraph"; parts: Inline[] }
   | { kind: "heading"; level: number; parts: Inline[] }
   | { kind: "list"; ordered: boolean; start: number; items: ListItem[] }
@@ -265,19 +265,26 @@ function parseBlocks(lines: readonly string[]): Block[] {
       const indent = (fence[1] ?? "").length;
       const marker = fence[2] ?? "```";
       const body: string[] = [];
+      let closed = false;
       at += 1;
       while (at < lines.length) {
         const next = lines[at] ?? "";
         const trimmed = next.trim();
         at += 1;
-        if (trimmed.length >= marker.length && trimmed === marker.charAt(0).repeat(trimmed.length))
+        if (
+          trimmed.length >= marker.length &&
+          trimmed === marker.charAt(0).repeat(trimmed.length)
+        ) {
+          closed = true;
           break;
+        }
         body.push(next.slice(Math.min(indent, indentOf(next))));
       }
       blocks.push({
         kind: "code",
         text: body.join("\n"),
         language: line.slice(fence[0].length).trim().split(/\s+/)[0]?.toLowerCase() ?? "",
+        ...(closed ? {} : { unclosed: true as const }),
       });
       continue;
     }

@@ -413,17 +413,22 @@ export function StreamView({
   // being written, once: leaving it stays your choice until they've stopped
   // and their edits are shown. A stream opened at a destination keeps it
   // while the agents already at work carry on.
-  const live = useLiveEdits(streamId, detail.data?.sessions);
-  const writing = live.edits.length > 0;
   const [codeShown, setCodeShown] = useState(destination !== undefined);
   const [codeShownTimes, setCodeShownTimes] = useState(0);
+  const sessionsPanel = dock && findPanel(dock, "sessions");
+  const codePanel = dock && findPanel(dock, "code");
+  const codeGroup = codePanel?.group ?? dock?.activeGroup ?? dock?.groups[0];
+  const codeVisible = dock ? codePanel?.api.isVisible === true : tab === "code";
+  const canRevealCode =
+    !codeShown &&
+    tab !== "workflow" &&
+    !(sessionsPanel?.api.isVisible && sessionsPanel.group === codeGroup);
+  const live = useLiveEdits(streamId, detail.data?.sessions, codeVisible || canRevealCode);
+  const writing = live.edits.length > 0;
   if (codeShown && detail.data !== undefined && !live.active && !writing) setCodeShown(false);
   if (writing && !codeShown) {
     setCodeShown(true);
-    const sessions = dock && findPanel(dock, "sessions");
-    const codeGroup =
-      (dock && findPanel(dock, "code"))?.group ?? dock?.activeGroup ?? dock?.groups[0];
-    if (tab !== "workflow" && !(sessions?.api.isVisible && sessions.group === codeGroup)) {
+    if (canRevealCode) {
       setTabState("code");
       setCodeShownTimes((times) => times + 1);
     }

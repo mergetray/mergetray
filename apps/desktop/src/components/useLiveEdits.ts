@@ -54,6 +54,7 @@ const nothing = () => undefined;
 export function useLiveEdits(
   streamId: StreamId,
   sessions: readonly SessionSummary[] | undefined,
+  enabled = true,
 ): { edits: LiveEdit[]; now: number; active: boolean } {
   const client = useQueryClient();
   const [edits, setEdits] = useState<LiveEdit[]>([]);
@@ -70,6 +71,7 @@ export function useLiveEdits(
     [sessions],
   );
   const active = working !== "";
+  const observing = active && enabled;
 
   // A session that stopped working leaves its in-progress marks behind.
   const [watched, setWatched] = useState(working);
@@ -92,7 +94,7 @@ export function useLiveEdits(
   const polling = useRef(busy !== "");
 
   useEffect(() => {
-    if (!active) return;
+    if (!observing) return;
     // Once the sessions stop, no more looks are scheduled; one already asked
     // for (the turn ending) still happens.
     let stopped = false;
@@ -103,10 +105,11 @@ export function useLiveEdits(
     let delay: number | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const branch = streamCodeQuery(streamId, { type: "branch" });
+    const isHidden = () => typeof document !== "undefined" && document.hidden;
     const schedule = (changed: boolean) => {
       clearTimeout(timer);
       delay = nextLookDelay(delay, changed);
-      if (!stopped && polling.current) timer = setTimeout(() => void look(), delay);
+      if (!stopped && polling.current && !isHidden()) timer = setTimeout(() => void look(), delay);
     };
     const look = async () => {
       if (looking) {
@@ -133,23 +136,41 @@ export function useLiveEdits(
         // No worktree yet, or git is busy: the next look tries again.
       } finally {
         looking = false;
-        if (again && mounted.current) {
+        if (again && mounted.current && !isHidden()) {
           again = false;
           void look();
-        } else schedule(changed);
+        } else {
+          again = false;
+          schedule(changed);
+        }
+      }
+    };
+    const onVisibilityChange = () => {
+      if (isHidden()) {
+        clearTimeout(timer);
+      } else if (!stopped && polling.current) {
+        delay = null;
+        void look();
       }
     };
     lookNow.current = () => {
+      if (isHidden()) return;
       delay = null;
       void look();
     };
-    void look();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (!isHidden()) void look();
     return () => {
       stopped = true;
       clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       lookNow.current = nothing;
     };
-  }, [active, streamId, client]);
+  }, [observing, streamId, client]);
 
   // An agent starting to write again reads the worktree right away.
   useEffect(() => {
@@ -162,7 +183,7 @@ export function useLiveEdits(
   const attached = useRef(new Map<string, Attachment>());
   useEffect(() => {
     const map = attached.current;
-    const ids = new Set(working === "" ? [] : working.split("\n"));
+    const ids = new Set(!observing || working === "" ? [] : working.split("\n"));
     for (const [sessionId, attachment] of map) {
       if (ids.has(sessionId)) continue;
       map.delete(sessionId);
@@ -193,7 +214,7 @@ export function useLiveEdits(
         // A session that ended between listing and attaching has nothing to show.
         .catch(nothing);
     }
-  }, [working]);
+  }, [observing, working]);
   useEffect(() => {
     const map = attached.current;
     return () => {
