@@ -32,6 +32,7 @@ import { diffChunks, fileContents, foldedRows, hasContents, type DiffItem } from
 import { liveFiles, phaseOf, typedLines, type LiveEdit } from "../lib/liveEdits";
 import { highlightCode } from "../lib/codeHighlight";
 import { absoluteDate, relativeTime } from "../lib/format";
+import { commentChipLabel } from "../lib/commentChip";
 import { plainText } from "../lib/markdown";
 import { readStored, writeStored } from "../lib/storage";
 import { Button } from "./Button";
@@ -1379,9 +1380,7 @@ function FileDiffCard({
         </span>
         <span className="dfile-meta">
           {file.comments.length > 0 && (
-            <span className="comment-chip">
-              {plural(file.comments.filter((c) => c.status === "open").length, "open comment")}
-            </span>
+            <span className="comment-chip">{commentChipLabel(file.comments)}</span>
           )}
           {(phase === "writing" || typing) && (
             <span className="dfile-writing">

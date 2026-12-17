@@ -254,13 +254,12 @@ fn a_chat_plan_continued_can_still_build_without_a_run() {
     assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
 }
 
-fn has_pull_request(h: &Harness, name: &str) -> (StreamId, CloneFixture) {
+fn has_pull_request(h: &Harness, name: &str) -> (CloneFixture, StreamId) {
     let fixture = h.register_clone(name);
     let branch = format!("{name}-branch");
-    git(
-        &fixture.seed,
-        &["push", "-q", "origin", &format!("main:{branch}")],
-    );
+    git(&fixture.seed, &["checkout", "-q", "-b", &branch]);
+    let _sha = commit(&fixture.seed, "Open PR");
+    git(&fixture.seed, &["push", "-q", "origin", &branch]);
     let number = h.github.add_pull_request(&branch, "main", "Open PR", false);
     let _report = h.core.sync_pull_requests();
     let stream = h.create("With a PR", Some(fixture.repository), None);
@@ -270,7 +269,7 @@ fn has_pull_request(h: &Harness, name: &str) -> (StreamId, CloneFixture) {
             number,
         })
         .unwrap();
-    (stream, fixture)
+    (fixture, stream)
 }
 
 fn ended_planning(h: &Harness, stream: StreamId) -> bool {
@@ -288,7 +287,7 @@ fn ended_planning(h: &Harness, stream: StreamId) -> bool {
 #[test]
 fn a_stream_with_a_pull_request_is_left_alone() {
     let h = harness();
-    let (stream, _fixture) = has_pull_request(&h, "pr-guard");
+    let (_fixture, stream) = has_pull_request(&h, "pr-guard");
     let (session, _) = h.start_session(stream, "reply Looking").unwrap();
     let _idle = h.wait_for_state(session.id, SessionState::Idle);
 
@@ -346,6 +345,34 @@ fn start_building_over_mcp_is_only_for_ordinary_sessions() {
         "{again}"
     );
 
+    let limited_stream = h.create("Limited", None, None);
+    let ActionOutcome::SessionStarted {
+        session: limited, ..
+    } = h
+        .dispatch(Action::StartSession {
+            approval_level: None,
+            execution_policy: mergetray_core::sessions::ExecutionPolicy::WorktreeOnly,
+            provider: SessionProvider::Codex,
+            stream_id: limited_stream,
+            prompt: "hang".to_owned(),
+            files: Vec::new(),
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    else {
+        panic!("WorktreeOnly starts a session");
+    };
+    let limited_token = read_thread_token(&sessions::thread_start_params(&limited));
+    assert!(
+        !listed(&limited_token)
+            .iter()
+            .any(|name| name == "start_building")
+    );
+    let refused = tool(&socket, &limited_token, "start_building", &json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+
+    // A local review runs with ordinary permissions but only reads the change.
     let fixture = h.register_clone("start-building-review");
     let target = h.create("Reviewed", Some(fixture.repository), None);
     let (builder, _) = h.start_session(target, "edit feature.txt").unwrap();
@@ -372,6 +399,8 @@ fn start_building_over_mcp_is_only_for_ordinary_sessions() {
     );
     let refused = tool(&socket, &review_token, "start_building", &json!({}));
     assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let direct = start_building(&h, agent(&reviewer), target);
+    assert!(direct.is_err(), "{direct:?}");
 }
 
 #[test]
