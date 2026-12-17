@@ -196,6 +196,9 @@ fn run_script(
                 "params":{"sessionId":fake.active,"toolCall":tool,"options":options}
             }))?;
         }
+        line if line.starts_with("ask-cmd ") => {
+            ask_command(send, fake, line.trim_start_matches("ask-cmd ").trim())?;
+        }
         line if line.starts_with("ask-mcp ") => {
             ask_mcp(send, fake, line.trim_start_matches("ask-mcp ").trim())?;
         }
@@ -244,6 +247,36 @@ fn run_script(
         _ => return Err(format!("unexpected prompt {prompt:?}").into()),
     }
     Ok(())
+}
+
+/// Sends a command execution permission request matching `agy acp`'s shape.
+fn ask_command(
+    send: &mut impl FnMut(Value) -> io::Result<()>,
+    fake: &mut Fake,
+    command: &str,
+) -> io::Result<()> {
+    "cmd".clone_into(&mut fake.pending_tool_call_id);
+    let tool = json!({
+        "sessionUpdate":"tool_call",
+        "toolCallId":"cmd",
+        "name":"run_command",
+        "title":command,
+        "kind":"execute",
+        "status":"pending",
+        "rawInput":{"CommandLine":command}
+    });
+    update(send, &fake.active, &tool)?;
+    send(json!({
+        "jsonrpc":"2.0","id":"permission","method":"session/request_permission",
+        "params":{
+            "sessionId":fake.active,
+            "toolCall":tool,
+            "options":[
+                {"optionId":"allow","kind":"allow_once","name":"Allow"},
+                {"optionId":"deny","kind":"reject_once","name":"Deny"}
+            ]
+        }
+    }))
 }
 
 /// Sends an MCP tool call permission request matching `agy acp`'s shape.

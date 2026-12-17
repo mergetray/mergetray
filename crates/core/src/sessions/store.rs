@@ -566,6 +566,26 @@ pub(crate) fn pending_approval_count(
         .query_row(params![session_id], |row| row.get(0))?)
 }
 
+/// Whether the person already approved a matching request for the rest of this session.
+pub(crate) fn session_has_approval_key(
+    conn: &Connection,
+    session_id: SessionId,
+    key: &str,
+) -> Result<bool, CoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM approvals \
+             WHERE session_id = ?1 \
+               AND status = 'accepted' \
+               AND decision = 'accept_for_session' \
+               AND json_extract(request_json, '$.sessionApprovalKey') = ?2 \
+             LIMIT 1",
+        )?
+        .query_row(params![session_id, key], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
 /// The pending approval for a provider request id on a given connection.
 pub(crate) fn pending_approval_by_request(
     conn: &Connection,
