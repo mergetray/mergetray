@@ -370,8 +370,10 @@ export function StreamView({
       if (structureChanged || selectionChanged || reasons.has("geometry"))
         saveToolLayout(api, "workflow");
     });
-    // Undocked windows are saved with the layout too.
+    // Undocked windows are saved with the layout too; tab changes there can
+    // show or hide panels like Code without changing the main window's tab.
     const stopWindowWatch = onWindowLayoutChange(api, () => {
+      refreshTools();
       saveToolLayout(api, "workflow");
     });
     layoutWatch.current = {

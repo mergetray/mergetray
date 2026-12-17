@@ -901,7 +901,6 @@ const STATE_REFRESH_SKIP = new Set<string>([
   queryKeys.mergeMethods("")[0],
   queryKeys.reviewers("")[0],
   queryKeys.promptCommands("", "codex")[0],
-  queryKeys.promptFiles("", "codex", null)[0],
   "workflow-validation",
   "metrics",
 ]);

@@ -620,7 +620,7 @@ it("scopes environment and stream-code invalidation to affected actions and stre
   }
 });
 
-it("skips diagrams, suggestions, drafts, telemetry, and prompt autocomplete on state refresh", async () => {
+it("skips diagrams, suggestions, drafts, telemetry, and prompt commands on state refresh while refreshing open file autocomplete", async () => {
   vi.useFakeTimers();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const watched = {
@@ -636,12 +636,12 @@ it("skips diagrams, suggestions, drafts, telemetry, and prompt autocomplete on s
     requestStateRefresh(client);
     await vi.advanceTimersByTimeAsync(2000);
     expect(watched.streams.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.promptFiles.fetcher).toHaveBeenCalledTimes(1);
     expect(watched.mermaid.fetcher).not.toHaveBeenCalled();
     expect(watched.suggestion.fetcher).not.toHaveBeenCalled();
     expect(watched.telemetry.fetcher).not.toHaveBeenCalled();
     expect(watched.draft.fetcher).not.toHaveBeenCalled();
     expect(watched.promptCommands.fetcher).not.toHaveBeenCalled();
-    expect(watched.promptFiles.fetcher).not.toHaveBeenCalled();
   } finally {
     for (const entry of Object.values(watched)) entry.stop();
     client.clear();

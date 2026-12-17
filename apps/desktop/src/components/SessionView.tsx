@@ -148,6 +148,13 @@ function createLiveStore(): LiveStore {
   };
 }
 
+/** No-op store for settled turns so their component type never changes on settlement. */
+const EMPTY_LIVE_STORE: LiveStore = {
+  subscribe: () => () => undefined,
+  snapshot: () => EMPTY_LIVE,
+  update: () => undefined,
+};
+
 function useLiveTranscriptStore(sessionId: string): LiveStore {
   const client = useQueryClient();
   // One store per sessionId so streaming updates only re-render subscribed turns.
@@ -750,16 +757,12 @@ function SessionContent({
               };
               return (
                 <li key={turn.turnId} id={`turn-${turn.turnId}`}>
-                  {isCurrent ? (
-                    <LiveConversationTurn
-                      {...turnProps}
-                      liveStore={liveStore}
-                      following={following}
-                      onPinBottom={pinToBottom}
-                    />
-                  ) : (
-                    <ConversationTurn {...turnProps} live={EMPTY_LIVE} />
-                  )}
+                  <LiveConversationTurn
+                    {...turnProps}
+                    liveStore={isCurrent ? liveStore : EMPTY_LIVE_STORE}
+                    following={isCurrent && following}
+                    onPinBottom={pinToBottom}
+                  />
                 </li>
               );
             })}
@@ -947,8 +950,8 @@ const LiveConversationTurn = memo(function LiveConversationTurn({
 }) {
   const live = useSyncExternalStore(liveStore.subscribe, liveStore.snapshot, () => EMPTY_LIVE);
   useEffect(() => {
-    if (following) onPinBottom();
-  }, [live, following, onPinBottom]);
+    if (liveStore !== EMPTY_LIVE_STORE && following) onPinBottom();
+  }, [liveStore, live, following, onPinBottom]);
   return <ConversationTurn {...props} live={live} />;
 });
 

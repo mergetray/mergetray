@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { backend } from "../api";
@@ -73,11 +73,12 @@ export function useLiveEdits(
   const active = working !== "";
   const observing = active && enabled;
 
-  // A session that stopped working leaves its in-progress marks behind.
-  const [watched, setWatched] = useState(working);
-  if (watched !== working) {
-    setWatched(working);
-    const ids = new Set(working.split("\n"));
+  // A session that stopped working or detached leaves its in-progress marks behind.
+  const observedWorking = observing ? working : "";
+  const [watched, setWatched] = useState(observedWorking);
+  if (watched !== observedWorking) {
+    setWatched(observedWorking);
+    const ids = new Set(observedWorking === "" ? [] : observedWorking.split("\n"));
     setEdits((current) => editsEnded(current, ids));
   }
 
@@ -92,6 +93,72 @@ export function useLiveEdits(
   // Reads the worktree now, while sessions work.
   const lookNow = useRef<() => void>(nothing);
   const polling = useRef(busy !== "");
+  const observingRef = useRef(observing);
+  useEffect(() => {
+    observingRef.current = observing;
+  }, [observing]);
+  // Baseline files and monotonic generation shared across observation cycles so
+  // retired polls cannot overwrite newer snapshots and deferred reads keep their baseline.
+  const seenRef = useRef<{ streamId: StreamId; files: CodeFile[] | null }>({
+    streamId,
+    files: null,
+  });
+  const lookGenRef = useRef(0);
+  const pendingLookRef = useRef(false);
+
+  const readWorktree = useCallback(async () => {
+    const gen = ++lookGenRef.current;
+    const branch = streamCodeQuery(streamId, { type: "branch" });
+    const code = await backend.streamCode(streamId, { type: "branch" });
+    // A look started before the turn ended still counts; unmount, stream switch,
+    // or a superseded observation does not.
+    if (!mounted.current || gen !== lookGenRef.current) return false;
+    const after = code?.files ?? [];
+    const previous = seenRef.current.streamId === streamId ? seenRef.current.files : null;
+    seenRef.current = { streamId, files: after };
+    if (previous === null || !worktreeChanged(previous, after)) return false;
+    const at = Date.now();
+    setEdits((current) => worktreeEdits(current, previous, after, at));
+    setNow(at);
+    // The list catches up; changed files show their turn as they type.
+    client.setQueryData(branch.queryKey, code);
+    return true;
+  }, [streamId, client]);
+
+  // Reset baseline and invalidate retired polls when observation is disabled or
+  // the stream changes; flush any completion-triggered read once visible again.
+  useEffect(() => {
+    if (!enabled) {
+      lookGenRef.current += 1;
+      pendingLookRef.current = false;
+      seenRef.current = { streamId, files: null };
+      return;
+    }
+    if (seenRef.current.streamId !== streamId) {
+      lookGenRef.current += 1;
+      pendingLookRef.current = false;
+      seenRef.current = { streamId, files: null };
+    }
+    const onVisibilityChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        !document.hidden &&
+        pendingLookRef.current &&
+        !observingRef.current
+      ) {
+        pendingLookRef.current = false;
+        void readWorktree().catch(nothing);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [enabled, streamId, readWorktree]);
 
   useEffect(() => {
     if (!observing) return;
@@ -100,11 +167,8 @@ export function useLiveEdits(
     let stopped = false;
     let looking = false;
     let again = false;
-    // The worktree's files at the last look: the first look is where things stand.
-    let seen: CodeFile[] | null = null;
     let delay: number | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const branch = streamCodeQuery(streamId, { type: "branch" });
     const isHidden = () => typeof document !== "undefined" && document.hidden;
     const schedule = (changed: boolean) => {
       clearTimeout(timer);
@@ -119,24 +183,12 @@ export function useLiveEdits(
       looking = true;
       let changed = false;
       try {
-        const code = await backend.streamCode(streamId, { type: "branch" });
-        // A look started before the turn ended still counts; leaving the stream doesn't.
-        if (!mounted.current) return;
-        const after = code?.files ?? [];
-        const previous = seen;
-        seen = after;
-        if (previous === null || !worktreeChanged(previous, after)) return;
-        changed = true;
-        const at = Date.now();
-        setEdits((current) => worktreeEdits(current, previous, after, at));
-        setNow(at);
-        // The list catches up; changed files show their turn as they type.
-        client.setQueryData(branch.queryKey, code);
+        changed = await readWorktree();
       } catch {
         // No worktree yet, or git is busy: the next look tries again.
       } finally {
         looking = false;
-        if (again && mounted.current && !isHidden()) {
+        if (again && mounted.current && !stopped && !isHidden()) {
           again = false;
           void look();
         } else {
@@ -148,20 +200,28 @@ export function useLiveEdits(
     const onVisibilityChange = () => {
       if (isHidden()) {
         clearTimeout(timer);
-      } else if (!stopped && polling.current) {
+      } else if (!stopped && (polling.current || pendingLookRef.current)) {
+        pendingLookRef.current = false;
         delay = null;
         void look();
       }
     };
     lookNow.current = () => {
-      if (isHidden()) return;
+      if (isHidden()) {
+        pendingLookRef.current = true;
+        return;
+      }
+      pendingLookRef.current = false;
       delay = null;
       void look();
     };
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibilityChange);
     }
-    if (!isHidden()) void look();
+    if (!isHidden()) {
+      pendingLookRef.current = false;
+      void look();
+    }
     return () => {
       stopped = true;
       clearTimeout(timer);
@@ -170,7 +230,7 @@ export function useLiveEdits(
       }
       lookNow.current = nothing;
     };
-  }, [observing, streamId, client]);
+  }, [observing, readWorktree]);
 
   // An agent starting to write again reads the worktree right away.
   useEffect(() => {

@@ -312,3 +312,64 @@ it("does not re-render the composer when streaming tokens arrive", async () => {
   expect(scroller.querySelector(".message-streaming")?.textContent).toContain("const x = 1;");
   expect(composerRender).toHaveBeenCalledTimes(rendersAfterMount);
 });
+
+it("keeps the turn subtree mounted when the active turn finishes", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.items = [
+    {
+      itemId: "answer",
+      turnId: "turn",
+      completedAt: 2,
+      item: {
+        type: "agent_message",
+        text: "```mermaid\ngraph TD;\nA-->B;\n```",
+        finalAnswer: true,
+      },
+    },
+  ];
+  detail.summary.session.currentTurnId = "turn";
+  detail.summary.session.state = "working";
+
+  const client = new QueryClient();
+  root = createRoot(host);
+  const renderView = () => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <SessionView
+          sessionId="session"
+          sessions={[detail.summary.session]}
+          reviewCode={null}
+          onShowComment={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+  };
+  await update(renderView);
+
+  const toggleButton = () =>
+    [...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Source" || button.textContent === "Diagram",
+    );
+  expect(toggleButton()?.textContent).toBe("Source");
+
+  await update(() => {
+    toggleButton()?.click();
+  });
+  expect(toggleButton()?.textContent).toBe("Diagram");
+
+  // Turn settles: currentTurnId becomes null while the same turn stays in the list.
+  detail.turns = [
+    { turnId: "turn", status: "completed", startedAt: 1, completedAt: 3, error: null },
+  ];
+  detail.summary.session.currentTurnId = null;
+  detail.summary.session.state = "idle";
+  await update(renderView);
+
+  expect(toggleButton()?.textContent).toBe("Diagram");
+  client.clear();
+});
