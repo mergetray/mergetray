@@ -120,6 +120,8 @@ text_enum!(
         PullRequestSync => "pull_request_sync",
         /// Started by a run of an automation.
         Automation => "automation",
+        /// Singleton hidden system stream backing the workspace-wide Oracle.
+        Oracle => "oracle",
     }
 );
 

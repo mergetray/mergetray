@@ -231,7 +231,7 @@ impl Core {
                 let (execution_policy, worktree) = {
                     let conn = self.lock()?;
                     let session = sessions::require_session(&conn, session_id)?;
-                    let env = db::environment_for_stream(&conn, stream_id)?
+                    let env = db::environment_for_stream(&conn, session.stream_id)?
                         .filter(|env| {
                             env.id == session.environment_id
                                 && env.state == EnvironmentState::Active
@@ -288,27 +288,33 @@ impl Core {
             return Err(CoreError::invalid("Pass the image's absolute path."));
         }
         let _extension = validate_image_extension(source)?;
-        let turn_id = {
-            let conn = self.lock()?;
-            let session = sessions::require_session(&conn, session_id)?;
-            if session.stream_id != stream_id {
-                return Err(CoreError::invalid(
-                    "An agent can only add context images to its own stream.",
-                ));
-            }
-            if !session.execution_policy.is_ordinary() {
-                return Err(CoreError::invalid(
-                    "Automatic steps can only attach context images from their own worktree.",
-                ));
-            }
-            session.current_turn_id.ok_or_else(|| {
-                CoreError::invalid("Ask again in an active session to request approval.")
-            })?
+        let (turn_id, reason) = {
+            let (session_stream_id, turn_id, target_title) = {
+                let conn = self.lock()?;
+                let session = sessions::require_session(&conn, session_id)?;
+                if !session.execution_policy.is_ordinary() {
+                    return Err(CoreError::invalid(
+                        "Automatic steps can only attach context images from their own worktree.",
+                    ));
+                }
+                let turn_id = session.current_turn_id.ok_or_else(|| {
+                    CoreError::invalid("Ask again in an active session to request approval.")
+                })?;
+                let target = db::require_stream(&conn, stream_id)?;
+                (session.stream_id, turn_id, target.title)
+            };
+            let reason = if session_stream_id == stream_id {
+                "Copy an image outside the worktree into this stream's context?".to_owned()
+            } else {
+                self.agent_stream_in_scope(session_stream_id, stream_id)?;
+                format!("Copy an image outside the worktree into \"{target_title}\"'s context?")
+            };
+            (turn_id, reason)
         };
         let request_id = json!({ "streamId": stream_id, "path": path });
         let request = json!({
             "async": true,
-            "reason": "Copy an image outside the worktree into this stream's context?",
+            "reason": reason,
             "path": path,
         });
         self.sessions
@@ -415,9 +421,7 @@ impl Core {
             let session_stream =
                 sessions::require_session(&*self.lock()?, approval.session_id)?.stream_id;
             if proposal.stream_id != session_stream {
-                return Err(CoreError::invalid(
-                    "This image request does not belong to the session's stream.",
-                ));
+                self.agent_stream_in_scope(session_stream, proposal.stream_id)?;
             }
             let source = Path::new(&proposal.path);
             let extension = validate_image_extension(source)?;

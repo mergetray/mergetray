@@ -609,6 +609,33 @@ fn antigravity_rpc_and_process_errors_map_to_tool_api_error_kind() {
 }
 
 #[test]
+fn antigravity_full_access_auto_approves_acp_permission_requests() {
+    let h = harness();
+    let (_fixture, stream) = antigravity_stream(&h, "Full access auto approve");
+    let session = h
+        .start_antigravity(
+            stream,
+            "ask-mcp mcp_mergetray_list_streams",
+            Some(ApprovalLevel::AntigravityFullAccess),
+        )
+        .unwrap();
+    let detail = h.wait_for_antigravity_turns(session.id, 1);
+    assert_eq!(detail.summary.session.state, SessionState::Idle);
+    assert!(
+        detail.approvals.is_empty(),
+        "Full access should auto-approve ACP permission prompts without creating approval cards: {:?}",
+        detail.approvals
+    );
+    assert!(
+        answers(&detail)
+            .iter()
+            .any(|text| text.contains("Approved")),
+        "expected approved completion, got {:?}",
+        answers(&detail)
+    );
+}
+
+#[test]
 fn antigravity_emulates_approve_for_session_for_commands_and_tools() {
     let h = harness();
     let (_fixture, stream) = antigravity_stream(&h, "Session approval");

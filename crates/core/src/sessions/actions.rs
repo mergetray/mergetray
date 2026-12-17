@@ -384,6 +384,39 @@ impl Core {
         environment: &Environment,
         kind: super::brief::BriefKind,
     ) -> Result<String, CoreError> {
+        if stream.origin == crate::domain::StreamOrigin::Oracle {
+            let repositories: Vec<String> =
+                self.list_repositories()?
+                    .into_iter()
+                    .map(|view| {
+                        let name = view.repository.repo.as_ref().map_or_else(
+                            || view.repository.clone_path.clone(),
+                            ToString::to_string,
+                        );
+                        format!("{name} ({})", view.repository.id)
+                    })
+                    .collect();
+            let open_streams: Vec<String> = self
+                .list_streams()?
+                .into_iter()
+                .filter(|summary| summary.effective_attention != crate::domain::Attention::Done)
+                .take(25)
+                .map(|summary| {
+                    format!(
+                        "\"{}\" ({:?}, {})",
+                        summary.stream.title,
+                        summary.effective_attention,
+                        summary.readiness.next_action
+                    )
+                })
+                .collect();
+            return Ok(super::brief::build_oracle(
+                stream,
+                environment,
+                &repositories,
+                &open_streams,
+            ));
+        }
         let conn = self.lock()?;
         let mut ancestors = Vec::new();
         let mut cursor = stream.parent_id;
@@ -538,7 +571,8 @@ impl Core {
         session_id: SessionId,
         brief: &str,
     ) -> Result<(String, Value), CoreError> {
-        let permissions = crate::settings::mcp_permissions(&*self.lock()?)?;
+        let permissions =
+            crate::policy::agent_mcp_permissions_on(&*self.lock()?, launch.stream_id)?;
         let mut settings = self.session_settings(
             rpc,
             &launch.execution_policy,

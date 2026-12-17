@@ -103,6 +103,7 @@ const settings: Settings = {
   allowAutomaticFullAccess: false,
   sessionReuse: [],
   workflowClassifier: null,
+  oracle: null,
 };
 
 it("coalesces agent notifications and delivers changes arriving during a slow refresh", async () => {

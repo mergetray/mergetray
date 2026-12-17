@@ -142,6 +142,27 @@
         "destructiveHint": false,
         "openWorldHint": true
       }
+    },
+    {
+      "name": "list_pending_approvals",
+      "description": "List all pending human decisions across streams: session command/file/permission/question/workflow-change approvals, workflow human-review gates, and attached stream runs waiting for a person. Scoped to this session's stream tree by default (all streams when cross-stream reads MCP access is enabled or from the Oracle).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "streamId": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "Optional stream ID to filter pending approvals to one stream."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
     }
   ]
 }

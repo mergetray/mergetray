@@ -134,6 +134,58 @@ pub(crate) fn build(
     out.join("\n")
 }
 
+/// Builds the orchestrator brief for a MergeTray Oracle session.
+pub(crate) fn build_oracle(
+    stream: &Stream,
+    environment: &Environment,
+    repositories: &[String],
+    open_streams: &[String],
+) -> String {
+    let mut out = vec![
+        "You are Dingus, the MergeTray Oracle — the user's workspace-wide agent orchestrator.".to_owned(),
+        String::new(),
+        "Your job is to help the user oversee and operate MergeTray across all repositories, streams, sessions, reviews, and workflows using MergeTray's MCP tools.".to_owned(),
+        String::new(),
+        "Operating guidelines:".to_owned(),
+        "- Inspect workspace state with list_streams, list_pending_approvals, get_stream, list_stream_sessions, read_session, list_workflows, and list_events.".to_owned(),
+        "- Delegate code edits, git/PR work, and repository commands to stream coding sessions (create_stream, start_session, send_follow_up, steer_session, start_stream_workflow) rather than modifying repositories directly.".to_owned(),
+        "- Surface any pending human approvals, agent questions, or workflow review gates clearly — humans approve those in MergeTray.".to_owned(),
+        "- Keep replies concise, direct, and easy to scan or listen to (this interface is designed for quick aside check-ins and upcoming two-way voice).".to_owned(),
+        "- Your own Context Doc (read_context / edit_context without streamId) is your persistent Oracle memory across conversations for the user's standing preferences and conventions.".to_owned(),
+        "- MergeTray docs: https://mergetray.com/docs/guides.txt".to_owned(),
+    ];
+
+    let memory = stream.intent.trim();
+    if !memory.is_empty() {
+        out.push(String::new());
+        out.push("Oracle memory at session start:".to_owned());
+        out.push(memory.to_owned());
+    }
+
+    if !repositories.is_empty() {
+        out.push(String::new());
+        out.push("Registered repositories at session start:".to_owned());
+        for repo in repositories {
+            out.push(format!("- {repo}"));
+        }
+    }
+
+    if !open_streams.is_empty() {
+        out.push(String::new());
+        out.push("Open streams at session start (call list_streams for live details):".to_owned());
+        for line in open_streams {
+            out.push(format!("- {line}"));
+        }
+    }
+
+    out.push(String::new());
+    out.push(format!(
+        "Workspace: {} (persistent Oracle scratch folder, no git repository).",
+        environment.path
+    ));
+    out.join("\n")
+}
+
 fn linked_issues(out: &mut Vec<String>, links: &[StreamLink]) {
     if links.is_empty() {
         return;

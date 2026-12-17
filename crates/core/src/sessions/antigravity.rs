@@ -1235,7 +1235,14 @@ impl SessionRuntime {
             process.respond(request_id, &decision)?;
             return Ok(true);
         }
-        if approved_for_session {
+        if (session.execution_policy.is_ordinary()
+            && session.approval_level == Some(ApprovalLevel::AntigravityFullAccess))
+            || approved_for_session
+        {
+            // Antigravity ACP can still send session/request_permission (e.g. for MCP tools)
+            // even with --dangerously-skip-permissions; honor explicit Full access and
+            // per-session approvals here while MergeTray's own MCP policy and human
+            // workflow approval gates remain enforced.
             let decision = select_permission(params, &["allow_always", "allow_once"]);
             process.respond(request_id, &decision)?;
             return Ok(true);

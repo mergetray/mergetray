@@ -138,7 +138,7 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session.id)?;
-        let permissions = crate::settings::mcp_permissions(&conn)?;
+        let permissions = crate::policy::agent_mcp_permissions_on(&conn, session.stream_id)?;
         Ok(SessionToolScope {
             ordinary,
             preview_setup,
@@ -167,7 +167,7 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session_id)?;
-        let permissions = crate::settings::mcp_permissions(&conn)?;
+        let permissions = crate::policy::agent_mcp_permissions_on(&conn, session.stream_id)?;
         Ok(Some(SessionToolScope {
             ordinary,
             preview_setup,
@@ -252,7 +252,7 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session_id)?;
-        let permissions = crate::settings::mcp_permissions(&conn)?;
+        let permissions = crate::policy::agent_mcp_permissions_on(&conn, session.stream_id)?;
         Ok((
             session_id,
             session.stream_id,
@@ -963,7 +963,12 @@ pub(super) fn resolve_read_stream(
         ));
     }
     if scope.cross_stream_reads {
-        let _stream = db::require_stream(&*core.lock()?, target_id)?;
+        let stream = db::require_stream(&*core.lock()?, target_id)?;
+        if stream.origin == crate::domain::StreamOrigin::Oracle {
+            return Err(CoreError::invalid(
+                "The Oracle system stream cannot be read by another session.",
+            ));
+        }
         return Ok(target_id);
     }
     let _stream = core.control_parent(root_id, target_id).map_err(|error| {

@@ -253,6 +253,10 @@ export function SessionView({
   reviewCode,
   onShowComment,
   onShowInCode,
+  hideOptions = false,
+  hideHint = false,
+  configuredChoice,
+  agentLabel,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
@@ -261,6 +265,14 @@ export function SessionView({
   targetTurn?: { turnId?: string } | undefined;
   /** Opens the stream's Code tab, at a file when given. */
   onShowInCode?: ((path?: string) => void) | undefined;
+  /** Hide model, effort, and approval pickers (e.g. Oracle flyout configured in Settings). */
+  hideOptions?: boolean;
+  /** Hide the composer keyboard/command hint line at the bottom. */
+  hideHint?: boolean;
+  /** External model/effort/approval defaults (e.g. from Oracle settings) applied on the next turn. */
+  configuredChoice?: SessionChoice | undefined;
+  /** Override the agent name shown in composer placeholders (e.g. "Oracle"). */
+  agentLabel?: string;
 }) {
   return (
     <ImageSession value={sessionId}>
@@ -271,6 +283,10 @@ export function SessionView({
         reviewCode={reviewCode}
         onShowComment={onShowComment}
         onShowInCode={onShowInCode}
+        hideOptions={hideOptions}
+        hideHint={hideHint}
+        configuredChoice={configuredChoice}
+        agentLabel={agentLabel}
       />
     </ImageSession>
   );
@@ -283,6 +299,10 @@ function SessionContent({
   reviewCode,
   onShowComment,
   onShowInCode,
+  hideOptions,
+  hideHint,
+  configuredChoice,
+  agentLabel,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
@@ -290,6 +310,10 @@ function SessionContent({
   onShowComment: (id: string) => void;
   targetTurn: { turnId?: string } | undefined;
   onShowInCode: ((path?: string) => void) | undefined;
+  hideOptions: boolean;
+  hideHint: boolean;
+  configuredChoice: SessionChoice | undefined;
+  agentLabel: string | undefined;
 }) {
   const detail = useSessionDetail(sessionId);
   const [replyToSend, setReplyToSend] = useState<string | null>(null);
@@ -548,7 +572,15 @@ function SessionContent({
     effort: session.reasoningEffort,
     approvalLevel: session.approvalLevel ?? defaultApproval[session.provider],
   };
-  const picked = choice ?? current;
+  const external: SessionChoice | null =
+    configuredChoice === undefined
+      ? null
+      : {
+          model: configuredChoice.model ?? current.model,
+          effort: configuredChoice.effort ?? current.effort,
+          approvalLevel: configuredChoice.approvalLevel ?? current.approvalLevel,
+        };
+  const picked = choice ?? external ?? current;
   const approvalLevel =
     picked.approvalLevel !== current.approvalLevel ? picked.approvalLevel : undefined;
   const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
@@ -834,16 +866,26 @@ function SessionContent({
           placeholder={
             active
               ? steerable
-                ? `Steer ${agent} while it works…`
-                : `Queue a message for ${agent}…`
-              : `Send a follow-up to ${agent}…`
+                ? `Steer ${agentLabel ?? agent}…`
+                : `Queue for ${agentLabel ?? agent}…`
+              : agentLabel !== undefined
+                ? `Ask ${agentLabel}…`
+                : `Send a follow-up to ${agent}…`
           }
           label="Follow-up"
-          action={active ? (steerable ? `Steer ${agent}` : `Queue for ${agent}`) : "Send follow-up"}
+          action={
+            active
+              ? steerable
+                ? `Steer ${agentLabel ?? agent}`
+                : `Queue for ${agentLabel ?? agent}`
+              : "Send follow-up"
+          }
           disabled={dispatch.isPending}
           submitting={dispatch.isPending && dispatch.variables.type !== "interrupt_session"}
           interrupting={dispatch.isPending && dispatch.variables.type === "interrupt_session"}
           allowDefault={false}
+          hideOptions={hideOptions}
+          hideHint={hideHint}
           modelDisabled={active}
           onInterrupt={
             active && session.state !== "starting" && session.endedAt === null

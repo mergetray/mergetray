@@ -115,6 +115,8 @@ pub struct Settings {
     #[serde(default)]
     pub workflow_classifier: Option<WorkflowClassifier>,
     #[serde(default)]
+    pub oracle: Option<OracleConfig>,
+    #[serde(default)]
     pub hidden_models: Vec<HiddenModel>,
     #[serde(default)]
     pub model_selections: Vec<ModelSelection>,
@@ -146,6 +148,49 @@ pub(crate) fn workflow_classifier(
     )?)
 }
 
+text_enum!(
+    /// How two-way voice interacts with the Oracle (reserved for the upcoming voice transport).
+    #[derive(Default)]
+    OracleVoiceMode {
+        #[default]
+        Off => "off",
+        PushToTalk => "push_to_talk",
+        HandsFree => "hands_free",
+    }
+);
+
+/// Voice settings for the Oracle, persisted alongside its agent config so
+/// two-way voice plugs in cleanly without another settings schema rewrite.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OracleVoiceConfig {
+    #[serde(default)]
+    pub mode: OracleVoiceMode,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub voice: Option<String>,
+}
+
+/// Agent and voice configuration for the alpha Oracle orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OracleConfig {
+    pub provider: SessionProvider,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub approval_level: Option<crate::sessions::ApprovalLevel>,
+    #[serde(default)]
+    pub voice: Option<OracleVoiceConfig>,
+}
+
 /// An early feature a person opts into from Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -155,6 +200,8 @@ pub enum AlphaFeature {
     ExpandBuildPreview,
     /// Split sidebar streams into Planning and Delivery sections.
     SplitAttentionByPhase,
+    /// Workspace-wide Oracle agent orchestrator overlay.
+    Oracle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -220,7 +267,7 @@ impl Core {
                     automatic_step_limit, approval_levels,
                     allow_cross_stream_reads_mcp, allow_cross_stream_orchestration_mcp,
                     allow_workflow_runs_mcp, allow_workflow_configuration_mcp,
-                    allow_automatic_full_access
+                    allow_automatic_full_access, oracle
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -242,6 +289,7 @@ impl Core {
                     allow_automatic_full_access: row.get(20)?,
                     alpha_features: crate::db::json_column(row, 10)?,
                     workflow_classifier: crate::db::optional_json_column(row, 11)?,
+                    oracle: crate::db::optional_json_column(row, 21)?,
                     hidden_models: crate::db::json_column(row, 5)?,
                     session_reuse: crate::db::json_column(row, 7)?,
                     model_selections: crate::db::json_column(row, 8)?,
@@ -307,44 +355,7 @@ impl Core {
         action_id: ActionId,
         settings: &Settings,
     ) -> Result<ActionOutcome, CoreError> {
-        if settings
-            .workflow_classifier
-            .as_ref()
-            .is_some_and(|choice| choice.provider == SessionProvider::Antigravity)
-        {
-            return Err(CoreError::invalid(
-                "Antigravity runs interactive sessions. Choose another agent for workflow suggestions.",
-            ));
-        }
-        if settings.workflow_classifier.as_ref().is_some_and(|choice| {
-            choice
-                .model
-                .as_deref()
-                .is_some_and(|model| model.trim().is_empty())
-                || choice
-                    .effort
-                    .as_deref()
-                    .is_some_and(|effort| effort.trim().is_empty())
-        }) {
-            return Err(CoreError::invalid(
-                "Choose a valid Workflow model and effort.",
-            ));
-        }
-        if !(1..=365).contains(&settings.activity_snooze_days) {
-            return Err(CoreError::invalid(
-                "Choose a snooze expiration from 1 to 365 days.",
-            ));
-        }
-        if !(4..=11).contains(&settings.snooze_morning_hour) {
-            return Err(CoreError::invalid(
-                "Choose a morning time from 4 AM to 11 AM.",
-            ));
-        }
-        if !(1..=20).contains(&settings.automatic_step_limit) {
-            return Err(CoreError::invalid(
-                "Choose from 1 to 20 automatic steps at once.",
-            ));
-        }
+        validate_settings(settings)?;
         self.commit(action_id, |tx| {
             let _rows = tx.execute(
                 "UPDATE settings SET theme = ?1, notifications_enabled = ?2,
@@ -357,7 +368,8 @@ impl Core {
                  allow_cross_stream_orchestration_mcp = ?14,
                  allow_workflow_runs_mcp = ?15,
                  allow_workflow_configuration_mcp = ?16,
-                 allow_automatic_full_access = ?17 WHERE id = 1",
+                 allow_automatic_full_access = ?17,
+                 oracle = ?18 WHERE id = 1",
                 params![
                     settings.theme,
                     settings.notifications_enabled,
@@ -380,6 +392,11 @@ impl Core {
                     settings.allow_workflow_runs_mcp,
                     settings.allow_workflow_configuration_mcp,
                     settings.allow_automatic_full_access,
+                    settings
+                        .oracle
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
                 ],
             )?;
             Ok(ActionOutcome::SettingsSaved {
@@ -387,6 +404,68 @@ impl Core {
             })
         })
     }
+}
+
+fn validate_settings(settings: &Settings) -> Result<(), CoreError> {
+    if settings
+        .workflow_classifier
+        .as_ref()
+        .is_some_and(|choice| choice.provider == SessionProvider::Antigravity)
+    {
+        return Err(CoreError::invalid(
+            "Antigravity runs interactive sessions. Choose another agent for workflow suggestions.",
+        ));
+    }
+    if settings.workflow_classifier.as_ref().is_some_and(|choice| {
+        choice
+            .model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+            || choice
+                .effort
+                .as_deref()
+                .is_some_and(|effort| effort.trim().is_empty())
+    }) {
+        return Err(CoreError::invalid(
+            "Choose a valid Workflow model and effort.",
+        ));
+    }
+    if let Some(choice) = settings.oracle.as_ref() {
+        if choice
+            .model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+            || choice
+                .effort
+                .as_deref()
+                .is_some_and(|effort| effort.trim().is_empty())
+        {
+            return Err(CoreError::invalid(
+                "Choose a valid Oracle model and effort.",
+            ));
+        }
+        crate::sessions::ApprovalLevel::validate(
+            choice.approval_level,
+            choice.provider,
+            &crate::sessions::ExecutionPolicy::Ordinary,
+        )?;
+    }
+    if !(1..=365).contains(&settings.activity_snooze_days) {
+        return Err(CoreError::invalid(
+            "Choose a snooze expiration from 1 to 365 days.",
+        ));
+    }
+    if !(4..=11).contains(&settings.snooze_morning_hour) {
+        return Err(CoreError::invalid(
+            "Choose a morning time from 4 AM to 11 AM.",
+        ));
+    }
+    if !(1..=20).contains(&settings.automatic_step_limit) {
+        return Err(CoreError::invalid(
+            "Choose from 1 to 20 automatic steps at once.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn default_agent(conn: &rusqlite::Connection) -> Result<SessionProvider, CoreError> {
@@ -449,4 +528,13 @@ pub(crate) fn allow_automatic_full_access(conn: &rusqlite::Connection) -> Result
         [],
         |row| row.get(0),
     )?)
+}
+
+pub(crate) fn oracle_enabled(conn: &rusqlite::Connection) -> Result<bool, CoreError> {
+    let alpha_features: Vec<AlphaFeature> = conn.query_row(
+        "SELECT alpha_features FROM settings WHERE id = 1",
+        [],
+        |row| crate::db::json_column(row, 0),
+    )?;
+    Ok(alpha_features.contains(&AlphaFeature::Oracle))
 }
