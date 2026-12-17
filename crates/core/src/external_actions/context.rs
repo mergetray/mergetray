@@ -40,6 +40,7 @@ enum Request {
         base_revision: u32,
     },
     AddContextImage {
+        stream_id: Option<StreamId>,
         path: String,
     },
     ContextHistory {
@@ -176,6 +177,34 @@ fn add_context_image_tool(
     }
 }
 
+fn context_history_tool(
+    core: &Core,
+    stream_id: StreamId,
+    scope: SessionToolScope,
+    target_stream: Option<StreamId>,
+    limit: usize,
+) -> Result<Value, CoreError> {
+    let target_id = super::resolve_read_stream(core, stream_id, scope, target_stream)?;
+    let versions: Vec<Value> = core
+        .context_history(target_id)?
+        .into_iter()
+        .take(limit)
+        .map(|version| {
+            json!({
+                "revision": version.revision,
+                "actor": version.actor,
+                "sessionId": version.session_id,
+                "review": version.review,
+                "sections": version.sections,
+                "reason": version.reason,
+                "restoredFrom": version.restored_from,
+                "createdAt": version.created_at,
+            })
+        })
+        .collect();
+    Ok(json!({ "versions": versions }))
+}
+
 pub(super) fn call(
     core: &Core,
     session_id: SessionId,
@@ -250,33 +279,17 @@ pub(super) fn call(
                 Err(error) => Err(error),
             }
         }
-        Request::AddContextImage { path } => {
-            add_context_image_tool(core, session_id, stream_id, &path)
+        Request::AddContextImage {
+            stream_id: target_stream,
+            path,
+        } => {
+            let target_id = target_stream.unwrap_or(stream_id);
+            add_context_image_tool(core, session_id, target_id, &path)
         }
         Request::ContextHistory {
             stream_id: target_stream,
             limit,
-        } => {
-            let target_id = super::resolve_read_stream(core, stream_id, scope, target_stream)?;
-            let versions: Vec<Value> = core
-                .context_history(target_id)?
-                .into_iter()
-                .take(limit)
-                .map(|version| {
-                    json!({
-                        "revision": version.revision,
-                        "actor": version.actor,
-                        "sessionId": version.session_id,
-                        "review": version.review,
-                        "sections": version.sections,
-                        "reason": version.reason,
-                        "restoredFrom": version.restored_from,
-                        "createdAt": version.created_at,
-                    })
-                })
-                .collect();
-            Ok(json!({ "versions": versions }))
-        }
+        } => context_history_tool(core, stream_id, scope, target_stream, limit),
         request @ (Request::ListContextComments { .. }
         | Request::AddContextComment { .. }
         | Request::EditContextComment { .. }

@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type PointerEvent,
+} from "react";
 
 import { apiErrorOf } from "../api";
 import { useDispatch, useOracleStream, useSettings } from "../api/queries";
@@ -42,11 +49,35 @@ import { isActive, SessionView } from "./SessionView";
 import { Spinner } from "./Spinner";
 import { StatusDot } from "./StatusDot";
 import { TextArea } from "./TextArea";
-import type { SessionChoice } from "./useSessionDraft";
+import { useSessionDraft, type SessionChoice } from "./useSessionDraft";
 
 const FAB_POS_KEY = "mergetray.oracleFabPos";
 const FLYOUT_SIZE_KEY = "mergetray.oracleFlyoutSize";
 const DRAG_THRESHOLD_PX = 5;
+const ORACLE_NEW_CHAT_DRAFT_KEY = "oracle:new";
+
+interface OracleMemoryDraft {
+  text: string;
+  baseRevision: number;
+}
+
+// Stored outside the flyout so unsaved Memory edits survive tab switches and close/reopen.
+let oracleMemoryDraft: OracleMemoryDraft | null = null;
+const memoryDraftListeners = new Set<() => void>();
+const subscribeMemoryDraft = (listener: () => void) => {
+  memoryDraftListeners.add(listener);
+  return () => {
+    memoryDraftListeners.delete(listener);
+  };
+};
+function setOracleMemoryDraft(next: OracleMemoryDraft | null) {
+  oracleMemoryDraft = next;
+  for (const listener of memoryDraftListeners) listener();
+}
+function useOracleMemoryDraft() {
+  const draft = useSyncExternalStore(subscribeMemoryDraft, () => oracleMemoryDraft);
+  return [draft, setOracleMemoryDraft] as const;
+}
 
 function loadFlyoutSize(): Size {
   const raw = readStored(FLYOUT_SIZE_KEY);
@@ -527,6 +558,7 @@ function OracleFlyout({
         ) : activeSession !== null ? (
           <div className="oracle-session-host">
             <SessionView
+              key={activeSession.id}
               sessionId={activeSession.id}
               sessions={sessions.map(({ session }) => session)}
               reviewCode={null}
@@ -589,8 +621,20 @@ function OracleNewConversation({
   onStarted: (sessionId: SessionId) => void;
 }) {
   const start = useDispatch();
-  const [text, setText] = useState("");
-  const [files, setFiles] = useState<string[]>([]);
+  const [draftState, updateDraft] = useSessionDraft(ORACLE_NEW_CHAT_DRAFT_KEY);
+  const text = draftState.draft;
+  const files = draftState.files;
+
+  const setText = (next: string) => {
+    updateDraft((current) => ({ ...current, draft: next }));
+  };
+
+  const setFiles = (next: string[] | ((current: string[]) => string[])) => {
+    updateDraft((current) => ({
+      ...current,
+      files: typeof next === "function" ? next(current.files) : next,
+    }));
+  };
 
   const submit = () => {
     const prompt = text.trim();
@@ -609,8 +653,7 @@ function OracleNewConversation({
       },
       {
         onSuccess: (outcome) => {
-          setText("");
-          setFiles([]);
+          updateDraft((current) => ({ ...current, draft: "", files: [] }));
           if (outcome.type === "session_started") {
             onStarted(outcome.session.id);
           }
@@ -654,39 +697,105 @@ function OracleMemoryPanel({ detail }: { detail: StreamDetail }) {
   const save = useDispatch();
   const savedText = detail.summary.stream.intent;
   const revision = detail.context.revision;
-  const [draft, setDraft] = useState(savedText);
-  const [syncedRevision, setSyncedRevision] = useState(revision);
+  const [draft, setDraft] = useOracleMemoryDraft();
 
-  if (syncedRevision !== revision) {
-    setSyncedRevision(revision);
-    setDraft(savedText);
-  }
+  const value = draft === null ? savedText : draft.text;
+  const dirty = draft !== null;
+  const remoteChanged = draft !== null && draft.baseRevision !== revision;
 
-  const dirty = draft !== savedText;
+  const onTextChange = (next: string) => {
+    if (draft === null) {
+      if (next !== savedText) {
+        setDraft({ text: next, baseRevision: revision });
+      }
+      return;
+    }
+    if (next === savedText && draft.baseRevision === revision) {
+      setDraft(null);
+      return;
+    }
+    setDraft({ text: next, baseRevision: draft.baseRevision });
+  };
 
   return (
     <form
-      className="flex flex-1 flex-col gap-3 p-3"
+      className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3"
       onSubmit={(event) => {
         event.preventDefault();
-        save.mutate({
-          type: "edit_context",
-          streamId: detail.summary.stream.id,
-          baseRevision: revision,
-          markdown: draft,
-          reason: "Update Oracle memory",
-        });
+        if (draft === null) return;
+        save.mutate(
+          {
+            type: "edit_context",
+            streamId: detail.summary.stream.id,
+            baseRevision: draft.baseRevision,
+            markdown: draft.text,
+            reason: "Update Oracle memory",
+          },
+          {
+            onSuccess: () => {
+              setDraft(null);
+            },
+          },
+        );
       }}
     >
       <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
         Memory
       </h3>
+      {remoteChanged && (
+        <div className="flex flex-col gap-2 rounded-[var(--radius)] border border-[var(--border-strong)] bg-[var(--surface-muted)] p-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>Memory changed while you were editing.</span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="ghost"
+                size="compact"
+                disabled={save.isPending}
+                onClick={() => {
+                  setDraft(null);
+                }}
+              >
+                Load latest
+              </Button>
+              <Button
+                variant="outline"
+                size="compact"
+                disabled={save.isPending}
+                onClick={() => {
+                  save.mutate(
+                    {
+                      type: "edit_context",
+                      streamId: detail.summary.stream.id,
+                      baseRevision: revision,
+                      markdown: value,
+                      reason: "Update Oracle memory",
+                    },
+                    {
+                      onSuccess: () => {
+                        setDraft(null);
+                      },
+                    },
+                  );
+                }}
+              >
+                Overwrite
+              </Button>
+            </div>
+          </div>
+          <details>
+            <summary className="cursor-pointer text-[var(--text-muted)]">Latest saved</summary>
+            <pre className="mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-[var(--surface)] p-2 font-sans text-xs text-[var(--text)]">
+              {savedText || "(empty)"}
+            </pre>
+          </details>
+        </div>
+      )}
       {save.isError && <ErrorNotice error={apiErrorOf(save.error)} />}
       <div className="flex flex-1 flex-col">
         <TextArea
           label="Oracle memory"
-          value={draft}
-          onChange={setDraft}
+          value={value}
+          onChange={onTextChange}
           placeholder="Notes and preferences…"
           rows={14}
           disabled={save.isPending}
@@ -698,7 +807,7 @@ function OracleMemoryPanel({ detail }: { detail: StreamDetail }) {
             variant="ghost"
             disabled={save.isPending}
             onClick={() => {
-              setDraft(savedText);
+              setDraft(null);
             }}
           >
             Reset

@@ -5014,12 +5014,20 @@ function execute(action: Action, notify = true): ActionOutcome {
       }
       case "set_sources_read": {
         const stream = findStream(action.streamId);
+        let updated = 0;
         for (const source of action.sources) {
-          if (action.read) readMarks.add(JSON.stringify(source));
-          else readMarks.delete(JSON.stringify(source));
+          const key = JSON.stringify(source);
+          if (action.read) {
+            if (!readMarks.has(key)) {
+              readMarks.add(key);
+              updated += 1;
+            }
+          } else if (readMarks.delete(key)) {
+            updated += 1;
+          }
         }
         for (const m of mockSessions.filter((m) => m.session.streamId === stream.id)) changed(m);
-        return { type: "sources_read_changed", stream: { ...stream } };
+        return { type: "sources_read_changed", stream: { ...stream }, updated };
       }
       case "mark_session_reviewed": {
         const m = findMockSession(action.sessionId);

@@ -207,6 +207,21 @@ fn ensure_oracle_stream_is_singleton_hidden_and_protected() {
     );
 }
 
+fn set_oracle_enabled(h: &Harness, enabled: bool) {
+    let mut settings = h.core.settings().unwrap();
+    settings
+        .alpha_features
+        .retain(|feature| *feature != AlphaFeature::Oracle);
+    if enabled {
+        settings.alpha_features.push(AlphaFeature::Oracle);
+    }
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+}
+
+fn enable_oracle(h: &Harness) {
+    set_oracle_enabled(h, true);
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -214,6 +229,7 @@ fn ensure_oracle_stream_is_singleton_hidden_and_protected() {
 )]
 fn oracle_session_gets_workspace_mcp_scope_without_loosening_regular_agents() {
     let h = harness();
+    enable_oracle(&h);
     // Turn OFF all global MCP toggles so regular sessions stay restricted.
     h.set_cross_stream_and_automation_mcp(false);
     let fixture = h.register_clone("oracle-scope");
@@ -466,6 +482,7 @@ fn oracle_session_gets_workspace_mcp_scope_without_loosening_regular_agents() {
 #[test]
 fn oracle_wait_for_events_and_codex_scope_work_with_global_toggles_off() {
     let h = harness();
+    enable_oracle(&h);
     h.set_cross_stream_and_automation_mcp(false);
     let fixture = h.register_clone("oracle-events");
     let regular = h.create("Regular stream", Some(fixture.repository), None);
@@ -519,6 +536,7 @@ fn oracle_wait_for_events_and_codex_scope_work_with_global_toggles_off() {
 #[test]
 fn oracle_turns_usage_and_approvals_are_excluded_from_metrics() {
     let h = harness();
+    enable_oracle(&h);
     let fixture = h.register_clone("oracle-metrics");
     let _regular = h.create("Regular work", Some(fixture.repository), None);
 
@@ -575,6 +593,7 @@ fn oracle_turns_usage_and_approvals_are_excluded_from_metrics() {
 #[test]
 fn list_pending_approvals_scopes_workflow_reviews_by_cross_stream_reads() {
     let h = harness();
+    enable_oracle(&h);
     h.set_cross_stream_and_automation_mcp(false);
     let fixture = h.register_clone("oracle-wf-review");
     let regular = h.create("Regular work", Some(fixture.repository), None);
@@ -654,4 +673,249 @@ fn list_pending_approvals_scopes_workflow_reviews_by_cross_stream_reads() {
     let reviews = oracle_pending["workflowReviews"].as_array().unwrap();
     assert_eq!(reviews.len(), 1, "{oracle_pending}");
     assert_eq!(reviews[0]["workflowName"], "Workspace gate");
+}
+
+#[test]
+fn oracle_mcp_access_is_revoked_when_oracle_feature_is_turned_off() {
+    let h = harness();
+    enable_oracle(&h);
+    h.set_cross_stream_and_automation_mcp(false);
+    let fixture = h.register_clone("oracle-revoke");
+    let regular = h.create("Regular work", Some(fixture.repository), None);
+
+    let (worker, _) = h.start_session(regular, "reply worker").unwrap();
+    let _worker_idle = h.wait_for_state(worker.id, SessionState::Idle);
+    let worker_token = read_thread_token(&sessions::thread_start_params(&worker));
+
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let (oracle, _) = h.start_session(oracle_id, "reply oracle").unwrap();
+    let _oracle_idle = h.wait_for_state(oracle.id, SessionState::Idle);
+    let oracle_token = read_thread_token(&sessions::thread_start_params(&oracle));
+
+    let socket = h.worktrees.path().join("oracle-revoke.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    // While enabled, Oracle can read workspace-wide events and streams.
+    let initial = tool(&socket, &oracle_token, "list_streams", &json!({}));
+    assert_ne!(initial["result"]["isError"], true, "{initial}");
+
+    // Turn Oracle off in Settings; existing session stays intact, but MCP access is revoked immediately.
+    set_oracle_enabled(&h, false);
+
+    let listed = mcp_request(
+        &socket,
+        &oracle_token,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    );
+    assert!(
+        listed.get("error").is_some(),
+        "disabled Oracle should not list MCP tools: {listed}"
+    );
+
+    let denied_streams = tool(&socket, &oracle_token, "list_streams", &json!({}));
+    assert_eq!(
+        denied_streams["result"]["isError"], true,
+        "{denied_streams}"
+    );
+
+    let denied_events = tool(
+        &socket,
+        &oracle_token,
+        "wait_for_events",
+        &json!({"scope": "all", "timeoutSeconds": 1}),
+    );
+    assert_eq!(denied_events["result"]["isError"], true, "{denied_events}");
+
+    let denied_memory = tool(
+        &socket,
+        &oracle_token,
+        "edit_context",
+        &json!({
+            "section": "Notes",
+            "replace": "Should be blocked",
+            "reason": "Blocked while disabled",
+            "baseRevision": 0,
+        }),
+    );
+    assert_eq!(denied_memory["result"]["isError"], true, "{denied_memory}");
+
+    // Direct dispatch as the disabled Oracle session is also denied.
+    assert!(
+        h.core
+            .dispatch(
+                Actor::Agent {
+                    session_id: oracle.id,
+                },
+                Action::AgentEditContext {
+                    stream_id: oracle_id,
+                    doc: None,
+                    section: Some("Notes".to_owned()),
+                    edit: mergetray_core::context::ContextEdit::Replace {
+                        body: "Blocked".to_owned(),
+                    },
+                    reason: "Blocked while disabled".to_owned(),
+                    base_revision: 0,
+                },
+            )
+            .is_err()
+    );
+
+    // Conversation history is preserved and regular agents keep their own permissions.
+    let history = h.core.oracle_stream().unwrap().unwrap();
+    assert_eq!(history.sessions.len(), 1);
+    assert_eq!(history.sessions[0].session.id, oracle.id);
+
+    let worker_read = tool(&socket, &worker_token, "read_context", &json!({}));
+    assert_ne!(worker_read["result"]["isError"], true, "{worker_read}");
+
+    // Re-enabling Oracle restores MCP access for the session.
+    set_oracle_enabled(&h, true);
+    let restored = tool(&socket, &oracle_token, "list_streams", &json!({}));
+    assert_ne!(restored["result"]["isError"], true, "{restored}");
+}
+
+#[test]
+fn mark_stream_read_reports_only_changed_sources() {
+    let h = harness();
+    enable_oracle(&h);
+    let fixture = h.register_clone("mark-read-count");
+    let target = h.create("Target stream", Some(fixture.repository), None);
+
+    let (worker, _) = h.start_session(target, "reply done").unwrap();
+    let _worker_idle = h.wait_for_state(worker.id, SessionState::Idle);
+
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let (oracle, _) = h.start_session(oracle_id, "reply oracle").unwrap();
+    let _oracle_idle = h.wait_for_state(oracle.id, SessionState::Idle);
+    let oracle_token = read_thread_token(&sessions::thread_start_params(&oracle));
+
+    let socket = h.worktrees.path().join("mark-read-count.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    // Source is already unread: marking unread changes nothing.
+    let unread_noop = body(&tool(
+        &socket,
+        &oracle_token,
+        "mark_stream_read",
+        &json!({"streamId": target, "read": false}),
+    ));
+    assert_eq!(unread_noop["updatedSources"], 0, "{unread_noop}");
+
+    // Marking read transitions the single unread source.
+    let read_once = body(&tool(
+        &socket,
+        &oracle_token,
+        "mark_stream_read",
+        &json!({"streamId": target, "read": true}),
+    ));
+    assert_eq!(read_once["updatedSources"], 1, "{read_once}");
+
+    // Repeating mark read changes nothing.
+    let read_again = body(&tool(
+        &socket,
+        &oracle_token,
+        "mark_stream_read",
+        &json!({"streamId": target, "read": true}),
+    ));
+    assert_eq!(read_again["updatedSources"], 0, "{read_again}");
+
+    // Marking unread transitions it back once, then repeating is a no-op.
+    let unread_once = body(&tool(
+        &socket,
+        &oracle_token,
+        "mark_stream_read",
+        &json!({"streamId": target, "read": false}),
+    ));
+    assert_eq!(unread_once["updatedSources"], 1, "{unread_once}");
+
+    let unread_again = body(&tool(
+        &socket,
+        &oracle_token,
+        "mark_stream_read",
+        &json!({"streamId": target, "read": false}),
+    ));
+    assert_eq!(unread_again["updatedSources"], 0, "{unread_again}");
+}
+
+#[test]
+fn list_pending_approvals_excludes_oracle_workflow_reviews() {
+    let h = harness();
+    enable_oracle(&h);
+    h.set_cross_stream_and_automation_mcp(true);
+    let fixture = h.register_clone("oracle-wf-exclude");
+    let regular = h.create("Regular work", Some(fixture.repository), None);
+
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let (oracle, _) = h.start_session(oracle_id, "reply oracle finished").unwrap();
+    let _oracle_idle = h.wait_for_state(oracle.id, SessionState::Idle);
+
+    // Create a no-repository workflow with a PersonStarted(SessionFinished) trigger and HumanReview gate.
+    let workflow = h.create_workflow(None);
+    let mut definition = connected(&workflow);
+    "Oracle review gate".clone_into(&mut definition.name);
+    definition.target = WorkflowTarget::TriggerStream;
+    definition.nodes.first_mut().unwrap().body = NodeBody::Trigger {
+        source: WorkflowTriggerSource::PersonStarted {
+            rule: mergetray_core::readiness::RuleId::SessionFinished,
+        },
+        bindings: vec![],
+    };
+    definition.nodes.push(WorkflowNode {
+        id: "gate".to_owned(),
+        label: "Secret Oracle gate".to_owned(),
+        max_iterations: None,
+        shared: None,
+        body: NodeBody::HumanReview {
+            question: "Sensitive Oracle question?".to_owned(),
+            choices: vec![ReviewChoice {
+                id: "yes".to_owned(),
+                label: "Yes".to_owned(),
+            }],
+            answer_variable: None,
+        },
+    });
+    definition.edges = vec![edge("trigger", "next", "gate"), edge("gate", "yes", "end")];
+    let workflow_id = definition.id;
+    h.edit_current(definition);
+    let _enabled = h.dispatch(Action::EnableWorkflow { workflow_id }).unwrap();
+    let _started = h
+        .dispatch(Action::StartWorkflowInStream {
+            stream_id: oracle_id,
+            workflow_id,
+            provider: SessionProvider::Codex,
+            comment_ids: None,
+        })
+        .unwrap();
+    let _pass = h.core.run_workflows();
+
+    let (worker, _) = h.start_session(regular, "reply worker").unwrap();
+    let _worker_idle = h.wait_for_state(worker.id, SessionState::Idle);
+    let worker_token = read_thread_token(&sessions::thread_start_params(&worker));
+
+    let socket = h.worktrees.path().join("oracle-wf-exclude.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    // Ordinary session with cross-stream reads ON must NOT see Oracle-bound workflow reviews.
+    let worker_pending = body(&tool(
+        &socket,
+        &worker_token,
+        "list_pending_approvals",
+        &json!({}),
+    ));
+    assert!(
+        worker_pending["workflowReviews"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "ordinary session must not see Oracle-bound workflow reviews: {worker_pending}"
+    );
 }

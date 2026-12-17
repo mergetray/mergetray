@@ -1355,6 +1355,7 @@ pub enum ActionOutcome {
     },
     SourcesReadChanged {
         stream: Stream,
+        updated: u32,
     },
     UpdateStatusChanged {
         status: crate::updates::UpdateStatus,
@@ -1588,7 +1589,7 @@ impl ActionOutcome {
         match self {
             Self::ReviewHistoryChanged { stream }
             | Self::ReviewCommentsChanged { stream, .. }
-            | Self::SourcesReadChanged { stream }
+            | Self::SourcesReadChanged { stream, .. }
             | Self::StreamCreated { stream }
             | Self::OracleStreamReady { stream, .. }
             | Self::StreamEdited { stream }

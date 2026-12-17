@@ -157,10 +157,12 @@ Provider permission to invoke a tool cannot approve the proposed change.
   proposal during an active turn. Acceptance checks the saved prior state
   and applies the action as a human. If stale, decline and request a fresh
   proposal. Saving setup does not launch the preview.
-- [Context images](../crates/core/src/context_images.rs) inside the worktree
-  can copy directly. For an outside image, after approval call
-  `add_context_image` again with the same path to collect the Markdown link.
-  Insert it with `edit_context`.
+- [Context images](../crates/core/src/context_images.rs) inside the session's
+  own worktree can copy directly (including into another stream in scope via
+  `streamId`, preserving per-stream image storage). For an outside image, after
+  approval call `add_context_image` again with the same path (and `streamId`,
+  when targeting another stream) to collect the Markdown link. Insert it with
+  `edit_context`.
 - Some operations are refused outright. Agents cannot change workflow kind,
   edit a workflow whose current or proposed definition uses Full access,
   or enable one with Full access. Create HTTP and link source secrets in

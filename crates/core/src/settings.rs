@@ -529,3 +529,12 @@ pub(crate) fn allow_automatic_full_access(conn: &rusqlite::Connection) -> Result
         |row| row.get(0),
     )?)
 }
+
+pub(crate) fn oracle_enabled(conn: &rusqlite::Connection) -> Result<bool, CoreError> {
+    let alpha_features: Vec<AlphaFeature> = conn.query_row(
+        "SELECT alpha_features FROM settings WHERE id = 1",
+        [],
+        |row| crate::db::json_column(row, 0),
+    )?;
+    Ok(alpha_features.contains(&AlphaFeature::Oracle))
+}

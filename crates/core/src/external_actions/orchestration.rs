@@ -517,7 +517,6 @@ pub(super) fn call(
             let target_id = stream_id.unwrap_or(root_id);
             core.agent_stream_in_scope(root_id, target_id)?;
             let sources = crate::reading::sources(&*core.lock()?, target_id, read)?;
-            let updated_sources = sources.len();
             let outcome = core.dispatch(
                 actor,
                 Action::SetSourcesRead {
@@ -526,13 +525,13 @@ pub(super) fn call(
                     read,
                 },
             )?;
-            let ActionOutcome::SourcesReadChanged { stream } = outcome else {
+            let ActionOutcome::SourcesReadChanged { stream, updated } = outcome else {
                 return Err(CoreError::invalid("Unexpected mark stream read result."));
             };
             Ok(json!({
                 "streamId": stream.id,
                 "read": read,
-                "updatedSources": updated_sources,
+                "updatedSources": updated,
             }))
         }
         Request::DiscardStream { stream_id } => {

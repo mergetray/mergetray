@@ -637,7 +637,7 @@ fn pull_request_detail_json(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "collects pending session approvals, workflow human-review gates, and waiting stream runs in one read"
+    reason = "collects pending session approvals, workflow human-review gates, and waiting stream runs under one connection guard"
 )]
 fn list_pending_approvals(
     core: &Core,
@@ -645,23 +645,97 @@ fn list_pending_approvals(
     scope: SessionToolScope,
     stream_id: Option<StreamId>,
 ) -> Result<Value, CoreError> {
-    let target_filter = stream_id
-        .map(|id| super::resolve_read_stream(core, root_id, scope, Some(id)))
-        .transpose()?;
-    let all_streams = core.list_streams()?;
-    let allowed_tree = (!scope.cross_stream_reads).then(|| stream_tree_ids(&all_streams, root_id));
-    let stream_titles: HashMap<StreamId, String> = all_streams
-        .iter()
-        .map(|summary| (summary.stream.id, summary.stream.title.clone()))
-        .collect();
+    let conn = core.lock()?;
+
+    // Snapshot stream hierarchy, titles, and origins under the same connection
+    // guard as the pending-decision reads so stream moves cannot widen scope.
+    let mut stream_stmt = conn.prepare("SELECT id, parent_id, title, origin FROM streams")?;
+    let stream_rows = stream_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, StreamId>(0)?,
+                row.get::<_, Option<StreamId>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, crate::domain::StreamOrigin>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stream_stmt);
+
+    let mut parents: HashMap<StreamId, Option<StreamId>> =
+        HashMap::with_capacity(stream_rows.len());
+    let mut stream_titles: HashMap<StreamId, String> = HashMap::with_capacity(stream_rows.len());
+    let mut oracle_streams: HashSet<StreamId> = HashSet::new();
+    for (id, parent_id, title, origin) in stream_rows {
+        let _prev_parent = parents.insert(id, parent_id);
+        let _prev_title = stream_titles.insert(id, title);
+        if origin == crate::domain::StreamOrigin::Oracle {
+            let _inserted = oracle_streams.insert(id);
+        }
+    }
+
+    let in_caller_tree = |candidate: StreamId| -> bool {
+        let mut cursor = Some(candidate);
+        let mut depth = 0_usize;
+        while let Some(id) = cursor {
+            if id == root_id {
+                return true;
+            }
+            depth += 1;
+            if depth > parents.len() {
+                return false;
+            }
+            cursor = parents.get(&id).copied().flatten();
+        }
+        false
+    };
+
+    let target_filter = match stream_id {
+        Some(target_id) if target_id == root_id => Some(target_id),
+        Some(_) if !scope.ordinary => {
+            return Err(CoreError::invalid(
+                "An automatic step can only read its own stream.",
+            ));
+        }
+        Some(target_id) if scope.cross_stream_reads => {
+            if !parents.contains_key(&target_id) {
+                return Err(CoreError::not_found("Stream", &target_id));
+            }
+            if oracle_streams.contains(&target_id) {
+                return Err(CoreError::invalid(
+                    "The Oracle system stream cannot be read by another session.",
+                ));
+            }
+            Some(target_id)
+        }
+        Some(target_id) => {
+            if !parents.contains_key(&target_id) {
+                return Err(CoreError::not_found("Stream", &target_id));
+            }
+            if !in_caller_tree(target_id) {
+                return Err(CoreError::invalid(
+                    "This session can only read streams in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
+                ));
+            }
+            Some(target_id)
+        }
+        None => None,
+    };
+
+    let allowed_tree = (!scope.cross_stream_reads).then(|| {
+        parents
+            .keys()
+            .copied()
+            .filter(|&id| in_caller_tree(id))
+            .collect::<HashSet<_>>()
+    });
     let stream_allowed = |id: StreamId| -> bool {
-        target_filter.is_none_or(|filter| filter == id)
+        !oracle_streams.contains(&id)
+            && target_filter.is_none_or(|filter| filter == id)
             && allowed_tree
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&id))
     };
-
-    let conn = core.lock()?;
 
     // 1. Pending session approvals (command, file change, permissions, question, workflow change, context image).
     let session_approvals: Vec<Value> = crate::sessions::store::pending_approvals(&conn)?
@@ -686,11 +760,14 @@ fn list_pending_approvals(
         })
         .collect();
 
-    // 2. Active workflow runs paused at a HumanReview gate.
+    // 2. Active workflow runs paused at a HumanReview gate (excluding Oracle-bound runs).
     let mut wf_stmt = conn.prepare(
-        "SELECT run_json FROM workflow_runs
-         WHERE status = 'review'
-         ORDER BY queued_at ASC, id ASC",
+        "SELECT wr.run_json
+         FROM workflow_runs wr
+         LEFT JOIN streams st ON st.id = wr.stream_id
+         WHERE wr.status = 'review'
+           AND (st.origin IS NULL OR st.origin != 'oracle')
+         ORDER BY wr.queued_at ASC, wr.id ASC",
     )?;
     let wf_runs = wf_stmt
         .query_map([], |row| {

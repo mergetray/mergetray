@@ -454,9 +454,9 @@ Edit a stream's context doc (never write it to a repository file). Defaults to t
 
 ### `add_context_image`
 
-**Session** · `(path)`
+**Session** · `(path, streamId?)`
 
-Add an image (PNG, JPEG, GIF or WebP, max 20 MB, not a symlink) to this stream's context and return a Markdown line to paste via edit_context. Images inside the stream's own worktree copy directly; images outside require human approval (returns status approval_required).
+Add an image (PNG, JPEG, GIF or WebP, max 20 MB, not a symlink) to a stream's context and return a Markdown line to paste via edit_context. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream orchestration MCP access is enabled or from the Oracle). Images inside this session's own worktree copy directly; images outside require human approval (returns status approval_required).
 
 ### `context_history`
 

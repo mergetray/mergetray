@@ -231,6 +231,7 @@ impl Core {
                     changed.push(source.clone());
                 }
             }
+            let updated = u32::try_from(changed.len()).unwrap_or(u32::MAX);
             if !changed.is_empty() {
                 db::insert_event(
                     tx,
@@ -245,7 +246,7 @@ impl Core {
                     ),
                 )?;
             }
-            Ok(ActionOutcome::SourcesReadChanged { stream })
+            Ok(ActionOutcome::SourcesReadChanged { stream, updated })
         })
     }
 }
