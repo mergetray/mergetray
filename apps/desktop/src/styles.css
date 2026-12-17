@@ -4384,6 +4384,14 @@ button.action-summary:hover .action-chevron {
   background: var(--surface-hover);
 }
 
+.session-picker-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+}
+
 .session-picker-dot {
   flex: none;
   width: 7px;
