@@ -963,6 +963,7 @@ const ConversationTurn = memo(function ConversationTurn({
     };
   }, [readable, unread, hasOutput, scroller, streamId, sessionId, turn.turnId, read]);
   const prompts: SessionItemRecord[] = [];
+  const images: SessionItemRecord[] = [];
   const output: SessionItemRecord[] = [];
   const warnings: SessionItemRecord[] = [];
   const changes: SessionItemRecord[] = [];
@@ -975,8 +976,9 @@ const ConversationTurn = memo(function ConversationTurn({
       if (prompts.length === 0) prompts.push(record);
       else activity.push(record);
     } else if (item.type === "warning") warnings.push(record);
-    else if (item.type === "tool_image" || (item.type === "agent_message" && item.finalAnswer))
-      output.push(record);
+    // Images sit above the work so live activity streams below them.
+    else if (item.type === "tool_image") images.push(record);
+    else if (item.type === "agent_message" && item.finalAnswer) output.push(record);
     else if (item.type === "file_change" || item.type === "turn_diff") changes.push(record);
     else activity.push(record);
   }
@@ -1060,6 +1062,9 @@ const ConversationTurn = memo(function ConversationTurn({
       ))}
       {attached}
       {warnings.map((record) => (
+        <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
+      ))}
+      {images.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
       ))}
       <Disclosure
