@@ -51,6 +51,7 @@ mod setup;
 mod shared_nodes;
 mod snoozes;
 mod sources;
+mod start_building;
 mod stream_code;
 mod streams;
 mod suggestions;

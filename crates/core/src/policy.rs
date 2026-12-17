@@ -38,6 +38,7 @@ enum AgentScope {
     ReviewComment(ReviewCommentId),
     ReviewSession(SessionId),
     WorkflowMemory(SessionId),
+    StartBuilding(StreamId),
     Preview,
 }
 
@@ -261,6 +262,13 @@ impl Action {
                 agent: AgentScope::WorkflowMemory(*session_id),
                 automation: true,
                 human: false,
+                ..HUMAN
+            },
+            Action::StartBuilding { stream_id } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::StartBuilding(*stream_id),
+                human: false,
+                denial: "Only an agent working in this stream can start building it.",
                 ..HUMAN
             },
             Action::SetParent { parent_id, .. } => Policy {
@@ -585,6 +593,9 @@ impl Core {
             }
             AgentScope::RefreshPullRequest(pull_request_id) => {
                 self.allows_agent_refresh_pull_request(session.stream_id, pull_request_id)?
+            }
+            AgentScope::StartBuilding(stream_id) => {
+                stream_id == session.stream_id && self.may_start_building(stream_id, session_id)?
             }
             AgentScope::ReviewComment(comment_id) => {
                 self.allow_agent_review_comment(session.stream_id, comment_id, action)?
@@ -1174,6 +1185,32 @@ pub(crate) fn stream_in_tree(
             .transpose()?;
     }
     Ok(false)
+}
+
+impl Core {
+    /// Plan's own session writes the plan and a local review reads the
+    /// change, so neither can start building.
+    fn may_start_building(
+        &self,
+        stream_id: StreamId,
+        session_id: SessionId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        if matches!(
+            session_store::require_session(&conn, session_id)?.task,
+            Some(crate::prompts::AgentTask::LocalReview { .. })
+        ) {
+            return Err(CoreError::invalid(
+                "A local review reads the change; it can't start building.",
+            ));
+        }
+        if crate::workflows::attached::is_planning_session(&conn, stream_id, session_id)? {
+            return Err(CoreError::invalid(
+                "Planning's session writes the plan; it can't start building.",
+            ));
+        }
+        Ok(true)
+    }
 }
 
 fn check_agent_execution_policy(

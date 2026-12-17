@@ -295,6 +295,7 @@ impl Core {
                 execution_policy: crate::sessions::ExecutionPolicy::Ordinary,
                 preview_setup: true,
                 workflow_memory: false,
+                purpose: crate::sessions::LaunchPurpose::Chat,
             },
         )
     }

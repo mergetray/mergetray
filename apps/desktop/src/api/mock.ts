@@ -5304,6 +5304,11 @@ function execute(action: Action, notify = true): ActionOutcome {
         });
       case "save_workflow_memory":
         return fail({ kind: "invalid", message: "Only a workflow session can save memory." });
+      case "start_building":
+        return fail({
+          kind: "invalid",
+          message: "Only an agent working in this stream can start building it.",
+        });
       case "set_attention": {
         const stream = findStream(action.streamId);
         const from = stream.attention;
