@@ -81,6 +81,7 @@ async function mount({
   onClose = vi.fn(),
   onChange = vi.fn(),
   replacement = "Replaced",
+  initial = TABLE,
 } = {}) {
   const handle = createRef<DescriptionEditorHandle>();
   const host = document.body.appendChild(document.createElement("div"));
@@ -100,7 +101,7 @@ async function mount({
         }
       >
         <Description
-          initial={TABLE}
+          initial={initial}
           handle={handle}
           replacement={replacement}
           onChange={onChange}
@@ -227,5 +228,20 @@ it("drops an edit the Preview hasn't reported when the replacement makes it read
   expect(document.querySelector(".description-frame .ed")).toBeNull();
   expect(onChange).not.toHaveBeenCalled();
   expect(handle.current?.current()).toBe(LOOSE);
+  cleanup();
+});
+
+it("edits a compact table in Preview, and the Markdown tab shows what it wrote", async () => {
+  const compact = "| A | B |\n|---|---|\n| 1 | 2 |";
+  const { onChange, cleanup } = await mount({ initial: compact });
+  expect(document.querySelector(".description-frame .ed")).not.toBeNull();
+  editCell();
+  await waitPastDebounce();
+  expect(onChange).toHaveBeenLastCalledWith(EDITED);
+  act(() => {
+    tab("Markdown")?.click();
+  });
+  await settle();
+  expect(document.querySelector("textarea")?.value).toBe(EDITED);
   cleanup();
 });

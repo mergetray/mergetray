@@ -1,9 +1,9 @@
 /**
  * A pull request description is edited as formatted text in the context
  * doc's block editor, which reads Markdown into blocks and writes them back.
- * That is only safe when writing back keeps what was written: otherwise an
- * edit in the Preview would quietly rewrite parts of the description the
- * person never touched.
+ * That is only safe when writing back shows the same on GitHub: otherwise an
+ * edit in the Preview would quietly change parts of the description the
+ * person never touched. Formatting may be normalized.
  */
 import { fromMarkdown, toMarkdown } from "./contextDoc";
 import { parseMarkdown } from "./markdown";
@@ -86,6 +86,42 @@ function listKinds(source: readonly Line[]): (string | null)[] {
   });
 }
 
+const ITEM_MARKER = /^[ \t]*([-+*]|\d{1,9}([.)]))[ \t]+(?=\S)/;
+const DELIMITER_CELL = /^(:?)-+(:?)$/;
+
+/** A table row's cells, trimmed, split at pipes that aren't escaped. */
+function cells(row: string): string[] {
+  return row
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/(?<!\\)\|$/, "")
+    .split(/(?<!\\)\|/)
+    .map((cell) => cell.trim());
+}
+
+/**
+ * A line with only the formatting GitHub shows the same normalized, as the
+ * editor writes it: a list item's marker, number, and nesting indent, a task's
+ * `[X]`, and a table row's padding and delimiter dashes. Everything else must
+ * stay as written: our parser can't judge text it doesn't understand (a
+ * reference link, an entity), which the editor would escape.
+ */
+function normalized(text: string): string {
+  if (text.trimStart().startsWith("|")) {
+    const row = cells(text);
+    const delimiter = row.map((cell) => DELIMITER_CELL.exec(cell));
+    const out = delimiter.every((match) => match !== null)
+      ? delimiter.map((match) => `${match?.[1] ?? ""}---${match?.[2] ?? ""}`)
+      : row;
+    return `| ${out.join(" | ")} |`;
+  }
+  const item = ANY_BREAK.test(text) ? null : ITEM_MARKER.exec(text);
+  if (item === null) return text;
+  const indent = /^[ \t]/.test(text) ? "  " : "";
+  const marker = item[2] === undefined ? "-" : `1${item[2]}`;
+  return `${indent}${marker} ${text.slice(item[0].length).replace(/^\[X\]/, "[x]")}`;
+}
+
 /** For each line, whether it closes a fenced code block. */
 function closingFences(source: readonly Line[]): boolean[] {
   let open: { char: string; length: number } | null = null;
@@ -105,9 +141,11 @@ function closingFences(source: readonly Line[]): boolean[] {
 }
 
 /**
- * Whether the block editor can edit this Markdown without rewriting it: once
- * read and written back, it has the same lines and reads as the same
- * document. Blank lines between blocks may change only where GitHub can't
+ * Whether the block editor can edit this Markdown without changing what GitHub
+ * shows: once read and written back, it has the same lines and reads as the
+ * same document. Only formatting GitHub shows the same may be normalized (as on
+ * the pull request page): list markers, numbers and indents, and table padding.
+ * Blank lines between blocks may change only where GitHub can't
  * tell the difference; our own parser can't be the judge of that, since it
  * doesn't know every way GitHub joins adjacent lines (a setext heading's
  * underline, a quote's lazy continuation, a table's extra row) or that a
@@ -122,12 +160,15 @@ export function editsLosslessly(markdown: string): boolean {
   const written = toMarkdown(blocks);
   const before = lines(markdown);
   const after = lines(written);
-  if (
-    before.length !== after.length ||
-    !before.every((line, index) => line.text === after[index]?.text)
-  ) {
-    return false;
-  }
+  // Formatting may change (`*` bullets, `|---|` delimiters, renumbered lists): GitHub
+  // shows it the same. A lost line can't: the editor joins a soft-wrapped paragraph,
+  // which GitHub shows on two lines. Nor can other text, which the editor escapes
+  // where it doesn't understand it (a reference link's brackets).
+  if (before.length !== after.length) return false;
+  const sameText = before.every(
+    (line, index) => normalized(line.text) === normalized(after[index]?.text ?? ""),
+  );
+  if (!sameText) return false;
   const closing = closingFences(before);
   const lists = listKinds(before);
   const spacingKept = before.every((line, index) => {

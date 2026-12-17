@@ -56,11 +56,39 @@ describe("editsLosslessly", () => {
     expect(roundTrip(body).replace(/\n\n/g, "\n")).toBe(body.replace(/\n\n/g, "\n"));
   });
 
-  it("refuses Markdown the editor would rewrite", () => {
-    // Other bullet markers, soft-wrapped paragraphs, and renumbered lists all change the source.
-    expect(editsLosslessly("* One\n* Two")).toBe(false);
+  it("accepts Markdown the editor would only reformat, which GitHub shows the same", () => {
+    // Other bullet markers, repeated numbers, compact table delimiters, and 4-space nesting.
+    expect(editsLosslessly("* One\n* Two")).toBe(true);
+    expect(editsLosslessly("1. One\n1. Two")).toBe(true);
+    expect(editsLosslessly("| A | B |\n|---|---|\n| 1 | 2 |")).toBe(true);
+    expect(editsLosslessly("- One\n    - Nested\n- Two")).toBe(true);
+    expect(editsLosslessly("## Files\n| A | B |\n|---|---|\n| 1 | 2 |")).toBe(true);
+  });
+
+  it("accepts the description an agent writes, with a compact table and nested bold bullets", () => {
+    const body = [
+      "## Summary",
+      "",
+      "Lets the Create PR dialog edit descriptions in Preview.",
+      "",
+      "| Area | Change |",
+      "|---|---|",
+      "| `pullRequestBody.ts` | Compares rendered structure |",
+      "| `DescriptionEditor.tsx` | No change |",
+      "",
+      "## Changes",
+      "",
+      "- **Guard**",
+      "    - **Line count:** still catches wrapped paragraphs",
+      "    - **Spacing:** still catches loose lists",
+      "- **Tests**",
+      "    - Runs `pnpm vitest run`",
+    ].join("\n");
+    expect(editsLosslessly(body)).toBe(true);
+  });
+
+  it("refuses a soft-wrapped paragraph, which GitHub shows on two lines and the editor joins", () => {
     expect(editsLosslessly("A paragraph that\nwraps onto a second line.")).toBe(false);
-    expect(editsLosslessly("1. One\n1. Two")).toBe(false);
   });
 
   it("refuses a setext heading, which a blank line would split into a paragraph and a rule", () => {
@@ -74,6 +102,11 @@ describe("editsLosslessly", () => {
     // A lazy continuation of the quote, and an extra row of the table.
     expect(editsLosslessly("> A quoted note\nCloses #21")).toBe(false);
     expect(editsLosslessly("| A | B |\n| --- | --- |\n| 1 | 2 |\nCloses #21")).toBe(false);
+  });
+
+  it("refuses text the editor would escape, which GitHub shows differently", () => {
+    // A reference link: the editor doesn't know it, and writes its brackets back escaped.
+    expect(editsLosslessly("See [the design][1].\n\n[1]: https://example.com/design")).toBe(false);
   });
 
   it("refuses a loose list, which the editor would write tight", () => {

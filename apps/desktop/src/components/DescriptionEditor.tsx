@@ -30,8 +30,9 @@ const VIEWS = [
 
 /**
  * A Markdown description, edited as formatted text (Preview) or as its source
- * (Markdown). Both edit the same text. Markdown the Preview's editor would
- * rewrite is shown formatted but read-only, and edited in the Markdown tab.
+ * (Markdown). Both edit the same text; an edit in the Preview normalizes the
+ * Markdown's formatting. Markdown it would show differently on GitHub is shown
+ * formatted but read-only, and edited in the Markdown tab.
  * While `typed` is set, the Preview shows that text typing out instead.
  */
 export function DescriptionEditor({
