@@ -12,6 +12,23 @@ const PULL_REQUEST_FROM_BRANCH: &str = "If you open a pull request, open it from
 
 const CONTEXT_DOC: &str = "This stream has a context doc (not a repo file) managed with MergeTray's context tools. Read it with read_context before editing with edit_context.";
 
+const PLAN_OR_BUILD: &str = "Decide from the person's message whether they want a plan or a change. If you're going to change code, call start_building before your first edit. If they asked for research or a plan, write it to the context doc and don't edit repository files.";
+
+const KEEP_CONTEXT_CURRENT: &str = "Keep the context doc current with edit_context as scope, decisions, or the plan change; keep it short, not a log.";
+
+/// What a session was started for, which decides what the brief asks of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BriefKind {
+    /// A person's own message: the agent decides whether to plan or build.
+    Chat,
+    /// Plan's session, whose prompt says what to write.
+    Planning,
+    /// Started to build the stream's intent.
+    Build,
+    /// A review, workflow step, or other task with its own instructions.
+    Task,
+}
+
 /// The first `max` characters of `text`, with `marker` after them if it was longer.
 pub(crate) fn clip_with(text: &str, max: usize, marker: &str) -> String {
     let mut chars = text.chars();
@@ -33,6 +50,7 @@ pub(crate) fn build(
     children: &[Stream],
     links: &[StreamLink],
     environment: &Environment,
+    kind: BriefKind,
 ) -> String {
     let mut out = vec![
         format!(
@@ -51,6 +69,14 @@ pub(crate) fn build(
     out.push("MergeTray docs: https://mergetray.com/docs/guides.txt".to_owned());
     out.push(String::new());
     out.push(CONTEXT_DOC.to_owned());
+    match kind {
+        BriefKind::Chat => {
+            out.push(PLAN_OR_BUILD.to_owned());
+            out.push(KEEP_CONTEXT_CURRENT.to_owned());
+        }
+        BriefKind::Build => out.push(KEEP_CONTEXT_CURRENT.to_owned()),
+        BriefKind::Planning | BriefKind::Task => {}
+    }
     if !intent.is_empty() {
         out.push(String::new());
         out.push("Context doc at session start:".to_owned());

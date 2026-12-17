@@ -74,6 +74,31 @@ pub(crate) fn insert_session(conn: &Connection, session: &Session) -> Result<(),
     Ok(())
 }
 
+/// Marks a session Plan started. One it only continued isn't marked, so a
+/// person's own chat keeps building normally.
+pub(crate) fn mark_planning_session(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "INSERT OR IGNORE INTO planning_sessions (session_id) VALUES (?1)",
+        [session_id],
+    )?;
+    Ok(())
+}
+
+/// Whether Plan started this session.
+pub(crate) fn is_planning_session(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM planning_sessions WHERE session_id = ?1)",
+        [session_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Records a person's review and end marks.
 pub(crate) fn save_session_marks(conn: &Connection, session: &Session) -> Result<(), CoreError> {
     let _rows = conn.execute(

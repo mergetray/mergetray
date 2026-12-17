@@ -173,7 +173,7 @@ fn session_tool_scope(group: Group, name: &str) -> ToolScope {
         }
         (_, "save_workflow_memory") => ToolScope::WorkflowMemory,
         (Group::Configuration, _) => ToolScope::CrossStreamAndAutomation,
-        (Group::History, _) => ToolScope::Ordinary,
+        (Group::History, _) | (_, "start_building") => ToolScope::Ordinary,
         _ => ToolScope::Session,
     }
 }

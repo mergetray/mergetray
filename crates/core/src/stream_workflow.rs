@@ -220,10 +220,12 @@ pub(crate) fn start_in_planning(conn: &Connection, stream_id: StreamId) -> Resul
     Ok(())
 }
 
-/// Leaves Planning after a session is observed changing code or completing a build.
+/// Leaves Planning when an agent starts building, or a session is observed
+/// changing code or completing a build. `action_id` is the agent's request.
 pub(crate) fn observe_build_started(
     conn: &Connection,
     stream_id: StreamId,
+    action_id: Option<ActionId>,
     now: Timestamp,
 ) -> Result<(), CoreError> {
     if !is_planning(conn, stream_id)? {
@@ -241,7 +243,7 @@ pub(crate) fn observe_build_started(
             id: EventId::generate(),
             stream_id: Some(stream.id),
             repository_id: stream.repository_id,
-            action_id: None,
+            action_id,
             payload: EventPayload::StreamWorkflowChanged {
                 template: Template::Deliver,
                 stage: Stage::Implement,
@@ -594,6 +596,30 @@ impl Core {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// An agent says it's building: ends Planning and moves an attached run
+    /// from Planning to Build. Outside Planning it changes nothing.
+    pub(crate) fn start_building(
+        &self,
+        id: ActionId,
+        session_id: crate::ids::SessionId,
+        stream_id: StreamId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let now = self.now();
+        self.commit(id, |tx| {
+            let started = crate::workflows::attached::start_building(
+                tx,
+                stream_id,
+                session_id,
+                Some(id),
+                now,
+            )?;
+            Ok(ActionOutcome::BuildingStarted {
+                stream: db::require_stream(tx, stream_id)?,
+                started,
+            })
+        })
     }
 
     /// Saves a choice a person made in their attached workflow, where the

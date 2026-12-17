@@ -1,0 +1,482 @@
+//! An agent says it's building with `start_building`, which ends Planning and
+//! moves an attached run to Build. A code change does the same when the agent
+//! didn't call it, with or without an attached run.
+
+use mergetray_core::actions::ActionStatus;
+use mergetray_core::events::EventPayload;
+use mergetray_core::sessions::{SessionProvider, SessionState};
+use mergetray_core::stream_workflow::StreamWorkflowStage;
+
+use super::*;
+
+const PLAN_OR_BUILD: &str = "call start_building before your first edit";
+const KEEP_CONTEXT: &str = "Keep the context doc current with edit_context";
+
+fn stage(h: &Harness, stream: StreamId) -> Option<StreamWorkflowStage> {
+    h.detail(stream).stream_workflow.current
+}
+
+fn cursor(h: &Harness, stream: StreamId) -> Option<String> {
+    h.detail(stream).attached_workflow.run.unwrap().cursor
+}
+
+fn start_building(
+    h: &Harness,
+    actor: Actor,
+    stream_id: StreamId,
+) -> Result<ActionOutcome, CoreError> {
+    h.core.dispatch(actor, Action::StartBuilding { stream_id })
+}
+
+fn agent(session: &mergetray_core::sessions::Session) -> Actor {
+    Actor::Agent {
+        session_id: session.id,
+    }
+}
+
+#[test]
+fn start_building_moves_planning_to_build() {
+    let h = harness();
+    let fixture = h.register_clone("start-building");
+    let stream = h.create("Build from chat", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "reply Building it").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+    assert_eq!(cursor(&h, stream).as_deref(), Some("planning"));
+
+    let outcome = start_building(&h, agent(&session), stream).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            ActionOutcome::BuildingStarted { started: true, .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
+    let run = h.detail(stream).attached_workflow.run.unwrap();
+    assert_eq!(run.cursor.as_deref(), Some("build"));
+    let build_step = run
+        .steps
+        .iter()
+        .rev()
+        .find(|step| step.node_id == "build")
+        .unwrap();
+    assert_eq!(build_step.session_id, Some(session.id));
+
+    let record = h.log("start_building").remove(0);
+    assert_eq!(record.status, ActionStatus::Succeeded);
+    assert_eq!(record.actor_session_id, Some(session.id));
+    assert_eq!(record.stream_id, Some(stream));
+    assert!(h.detail(stream).events.iter().any(|event| {
+        event.action_id == Some(record.id)
+            && matches!(
+                event.payload,
+                EventPayload::StreamWorkflowChanged {
+                    stage: StreamWorkflowStage::Implement,
+                    ..
+                }
+            )
+    }));
+
+    // Outside Planning it does nothing, and says so.
+    let again = start_building(&h, agent(&session), stream).unwrap();
+    assert!(
+        matches!(again, ActionOutcome::BuildingStarted { started: false, .. }),
+        "{again:?}"
+    );
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
+    assert_eq!(cursor(&h, stream).as_deref(), Some("build"));
+}
+
+#[test]
+fn start_building_without_an_attached_run_ends_planning() {
+    let h = harness();
+    let stream = h.create("Loose folder", None, None);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+    let (session, _) = h.start_session(stream, "reply Building it").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+
+    let outcome = start_building(&h, agent(&session), stream).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            ActionOutcome::BuildingStarted { started: true, .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
+}
+
+#[test]
+fn start_building_is_refused_from_a_person_another_stream_and_planning() {
+    let h = harness();
+    let fixture = h.register_clone("start-building-refused");
+    let stream = h.create("Planned", Some(fixture.repository), None);
+    let other = h.create("Other", Some(fixture.repository), None);
+
+    let by_person = h.dispatch(Action::StartBuilding { stream_id: stream });
+    assert!(by_person.is_err());
+    assert_eq!(h.log("start_building")[0].status, ActionStatus::Failed);
+
+    let (elsewhere, _) = h.start_session(other, "reply Other work").unwrap();
+    let _idle = h.wait_for_state(elsewhere.id, SessionState::Idle);
+    assert!(start_building(&h, agent(&elsewhere), stream).is_err());
+
+    let ActionOutcome::SessionStarted {
+        session: planner, ..
+    } = h
+        .dispatch(Action::StartPlanning {
+            approval_level: None,
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    else {
+        panic!("Plan starts a session");
+    };
+    let _idle = h.wait_for_state(planner.id, SessionState::Idle);
+    let error = start_building(&h, agent(&planner), stream).unwrap_err();
+    assert!(error.to_string().contains("Planning"), "{error}");
+
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+    assert_eq!(stage(&h, other), Some(StreamWorkflowStage::Planning));
+    assert_eq!(cursor(&h, stream).as_deref(), Some("planning"));
+}
+
+#[test]
+fn a_code_change_without_an_attached_run_ends_planning() {
+    let h = harness();
+    let stream = h.create("Loose folder", None, None);
+    let (session, _) = h.start_session(stream, "reply Thinking").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+
+    let _edited = h.follow_up(session.id, "edit feature.txt").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
+}
+
+#[test]
+fn a_code_change_with_a_stopped_run_ends_planning() {
+    let h = harness();
+    let fixture = h.register_clone("stopped-run-edit");
+    let stream = h.create("Stopped", Some(fixture.repository), None);
+    let run_id = h.detail(stream).attached_workflow.run.unwrap().id;
+    let _stopped = h.dispatch(Action::StopStreamRun { run_id }).unwrap();
+
+    let (session, _) = h.start_session(stream, "edit feature.txt").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
+    // The stopped run doesn't move: only a run waiting at Planning does.
+    assert_eq!(cursor(&h, stream).as_deref(), Some("planning"));
+}
+
+fn start_planning(h: &Harness, stream_id: StreamId) -> mergetray_core::sessions::Session {
+    let ActionOutcome::SessionStarted { session, .. } = h
+        .dispatch(Action::StartPlanning {
+            approval_level: None,
+            stream_id,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    else {
+        panic!("Plan starts a session");
+    };
+    session
+}
+
+#[test]
+fn plans_own_session_never_ends_planning_without_a_run() {
+    let h = harness();
+    let stream = h.create("Loose folder", None, None);
+    assert!(h.detail(stream).attached_workflow.run.is_none());
+    let planner = start_planning(&h, stream);
+    let _idle = h.wait_for_state(planner.id, SessionState::Idle);
+
+    let error = start_building(&h, agent(&planner), stream).unwrap_err();
+    assert!(error.to_string().contains("Planning"), "{error}");
+
+    let _edited = h.follow_up(planner.id, "edit feature.txt").unwrap();
+    let _idle = h.wait_for_state(planner.id, SessionState::Idle);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+}
+
+#[test]
+fn a_chat_plan_continued_can_still_build_without_a_run() {
+    use mergetray_core::settings::{SessionAction, SessionReuse, Settings};
+
+    let h = harness();
+    let _saved = h
+        .dispatch(Action::SetSettings {
+            settings: Settings {
+                session_reuse: vec![SessionReuse {
+                    repository_id: None,
+                    action: SessionAction::StreamWork,
+                }],
+                ..h.core.settings().unwrap()
+            },
+        })
+        .unwrap();
+    let stream = h.create("Loose folder", None, None);
+    let (chat, _) = h.start_session(stream, "reply Hello").unwrap();
+    let _idle = h.wait_for_state(chat.id, SessionState::Idle);
+
+    // Plan continues the person's chat instead of starting a session.
+    let outcome = h
+        .dispatch(Action::StartPlanning {
+            approval_level: None,
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+        })
+        .unwrap();
+    assert!(
+        matches!(&outcome, ActionOutcome::SessionUpdated { session, .. } if session.id == chat.id),
+        "{outcome:?}"
+    );
+    let _idle = h.wait_for_state(chat.id, SessionState::Idle);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+
+    // It's still the person's chat, so it can build.
+    let started = start_building(&h, agent(&chat), stream).unwrap();
+    assert!(
+        matches!(started, ActionOutcome::BuildingStarted { started: true, .. }),
+        "{started:?}"
+    );
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
+}
+
+fn has_pull_request(h: &Harness, name: &str) -> StreamId {
+    let fixture = h.register_clone(name);
+    let number = h
+        .github
+        .add_pull_request(&format!("{name}-branch"), "main", "Open PR", false);
+    let _report = h.core.sync_pull_requests();
+    let stream = h.create("With a PR", Some(fixture.repository), None);
+    let _linked = h
+        .dispatch(Action::LinkPullRequest {
+            stream_id: stream,
+            number,
+        })
+        .unwrap();
+    stream
+}
+
+fn ended_planning(h: &Harness, stream: StreamId) -> bool {
+    h.detail(stream).events.iter().any(|event| {
+        matches!(
+            event.payload,
+            EventPayload::StreamWorkflowChanged {
+                stage: StreamWorkflowStage::Implement,
+                ..
+            }
+        )
+    })
+}
+
+#[test]
+fn a_stream_with_a_pull_request_is_left_alone() {
+    let h = harness();
+    let stream = has_pull_request(&h, "pr-guard");
+    let (session, _) = h.start_session(stream, "reply Looking").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+
+    let outcome = start_building(&h, agent(&session), stream).unwrap();
+    assert!(
+        matches!(outcome, ActionOutcome::BuildingStarted { started: false, .. }),
+        "{outcome:?}"
+    );
+
+    let _edited = h.follow_up(session.id, "edit feature.txt").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert!(!ended_planning(&h, stream));
+}
+
+#[test]
+fn start_building_over_mcp_is_only_for_ordinary_sessions() {
+    use super::external_actions::{body, mcp_request, read_thread_token, tool};
+    use mergetray_core::external_actions::ControlServer;
+    use serde_json::json;
+
+    let h = harness();
+    let socket = h.worktrees.path().join("signals.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+    let listed = |token: &str| -> Vec<String> {
+        mcp_request(
+            &socket,
+            token,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(ToOwned::to_owned))
+            .collect()
+    };
+
+    let stream = h.create("Loose folder", None, None);
+    let (session, _) = h.start_session(stream, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let token = read_thread_token(&super::sessions::thread_start_params(&session));
+    assert!(listed(&token).iter().any(|name| name == "start_building"));
+
+    let started = body(&tool(&socket, &token, "start_building", &json!({})));
+    assert_eq!(started, json!({ "started": true, "stage": "build" }));
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
+    let again = body(&tool(&socket, &token, "start_building", &json!({})));
+    assert_eq!(again["started"], false);
+    assert!(
+        again["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("Nothing changed")),
+        "{again}"
+    );
+
+    let fixture = h.register_clone("start-building-review");
+    let reviewed = h.create("Reviewed", Some(fixture.repository), None);
+    let (builder, _) = h.start_session(reviewed, "edit feature.txt").unwrap();
+    let _idle = h.wait_for_state(builder.id, SessionState::Idle);
+    let ActionOutcome::SessionStarted {
+        session: reviewer, ..
+    } = h
+        .dispatch(Action::StartLocalReview {
+            stream_id: reviewed,
+            provider: SessionProvider::Codex,
+        })
+        .unwrap()
+    else {
+        panic!("Local review starts a session");
+    };
+    let review_token = read_thread_token(&super::sessions::thread_start_params(&reviewer));
+    assert!(!listed(&review_token).iter().any(|name| name == "start_building"));
+    let refused = tool(&socket, &review_token, "start_building", &json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+}
+
+#[test]
+fn a_reply_leaves_the_stream_in_planning() {
+    let h = harness();
+    let stream = h.create("Loose folder", None, None);
+    let (session, _) = h.start_session(stream, "reply Here's a plan").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+}
+
+#[test]
+fn ordinary_sessions_decide_and_keep_the_context_current() {
+    let h = harness();
+    let fixture = h.register_clone("brief-kinds");
+    let stream = h.create("Briefed", Some(fixture.repository), None);
+
+    let (chat, _) = h.start_session(stream, "reply Hello").unwrap();
+    assert!(chat.brief.contains(PLAN_OR_BUILD), "{}", chat.brief);
+    assert!(chat.brief.contains(KEEP_CONTEXT), "{}", chat.brief);
+    let _idle = h.wait_for_state(chat.id, SessionState::Idle);
+
+    let ActionOutcome::SessionStarted {
+        session: planner, ..
+    } = h
+        .dispatch(Action::StartPlanning {
+            approval_level: None,
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    else {
+        panic!("Plan starts a session");
+    };
+    assert!(!planner.brief.contains(PLAN_OR_BUILD), "{}", planner.brief);
+    let _idle = h.wait_for_state(planner.id, SessionState::Idle);
+
+    let ActionOutcome::SessionStarted {
+        session: builder, ..
+    } = h
+        .dispatch(Action::StartStreamWork {
+            approval_level: None,
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+            rows: 0,
+            cols: 0,
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    else {
+        panic!("Build it starts a session");
+    };
+    // The workflow's build step, which a person started.
+    assert!(
+        matches!(
+            builder.task,
+            Some(mergetray_core::prompts::AgentTask::AutomationTask {
+                person_started_build: true,
+                ..
+            })
+        ),
+        "{:?}",
+        builder.task
+    );
+    assert!(!builder.brief.contains(PLAN_OR_BUILD), "{}", builder.brief);
+    assert!(builder.brief.contains(KEEP_CONTEXT), "{}", builder.brief);
+    let _idle = h.wait_for_state(builder.id, SessionState::Idle);
+
+    let _edited = h.follow_up(chat.id, "edit feature.txt").unwrap();
+    let _idle = h.wait_for_state(chat.id, SessionState::Idle);
+    let ActionOutcome::SessionStarted {
+        session: reviewer, ..
+    } = h
+        .dispatch(Action::StartLocalReview {
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+        })
+        .unwrap()
+    else {
+        panic!("Local review starts a session");
+    };
+    assert!(
+        !reviewer.brief.contains(PLAN_OR_BUILD),
+        "{}",
+        reviewer.brief
+    );
+    assert!(!reviewer.brief.contains(KEEP_CONTEXT), "{}", reviewer.brief);
+}
+
+#[test]
+fn build_it_without_a_workflow_asks_to_keep_the_context_current() {
+    let h = harness();
+    let stream = h.create("Loose folder", None, None);
+    let ActionOutcome::SessionStarted { session, .. } = h
+        .dispatch(Action::StartStreamWork {
+            approval_level: None,
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+            rows: 0,
+            cols: 0,
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    else {
+        panic!("Build it starts a session");
+    };
+    assert!(session.brief.contains(KEEP_CONTEXT), "{}", session.brief);
+    assert!(!session.brief.contains(PLAN_OR_BUILD), "{}", session.brief);
+    let detail = h.wait_for_state(session.id, SessionState::Idle);
+    let prompt = detail
+        .items
+        .iter()
+        .find_map(|record| match &record.item {
+            mergetray_core::sessions::SessionItem::UserMessage { text } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    // The brief says it once; the prompt doesn't repeat it.
+    assert!(!prompt.contains(KEEP_CONTEXT), "{prompt}");
+}

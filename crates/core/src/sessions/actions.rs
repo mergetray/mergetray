@@ -381,6 +381,7 @@ impl Core {
         &self,
         stream: &Stream,
         environment: &Environment,
+        kind: super::brief::BriefKind,
     ) -> Result<String, CoreError> {
         let conn = self.lock()?;
         let mut ancestors = Vec::new();
@@ -410,6 +411,7 @@ impl Core {
             &children,
             &links,
             environment,
+            kind,
         ))
     }
 
@@ -590,7 +592,7 @@ impl Core {
         let (prompt, files) = prompt_with_files(prompt, files)?;
         let (environment, environment_created) = self.ensure_environment(id, stream_id)?;
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
-        let brief = self.brief_for(&stream, &environment)?;
+        let brief = self.brief_for(&stream, &environment, launch.brief_kind())?;
         let rpc = self.codex.connection()?;
         let session_id = SessionId::generate();
         let (thread_id, started) =
@@ -628,7 +630,7 @@ impl Core {
         };
         // Recorded before the first turn starts, so Codex's notifications for it
         // always find their session.
-        self.record_new_session(id, &session, stream.repository_id, preview_setup)?;
+        self.record_new_session(id, &session, stream.repository_id, launch)?;
 
         self.sessions
             .begin_turn_diff(&session, &environment, TurnPurpose::Task)?;
@@ -670,17 +672,22 @@ impl Core {
     }
 
     /// Records a session that is starting, linked to its automation run if
-    /// it does one's work.
+    /// it does one's work. Plan's session is marked before its first turn, so
+    /// an edit it makes never ends Planning.
     pub(super) fn record_new_session(
         &self,
         id: ActionId,
         session: &Session,
         repository_id: Option<crate::ids::RepositoryId>,
-        preview_setup: bool,
+        launch: &SessionLaunch<'_>,
     ) -> Result<(), CoreError> {
+        let preview_setup = launch.preview_setup;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         store::insert_session(&tx, session)?;
+        if launch.purpose == LaunchPurpose::Planning {
+            store::mark_planning_session(&tx, session.id)?;
+        }
         crate::workflows::runs::link_session(&tx, id, session)?;
         crate::workflows::attached::link_session(&tx, id, session.id)?;
         db::insert_event(
@@ -1499,9 +1506,45 @@ pub(crate) struct SessionLaunch<'a> {
     pub preview_setup: bool,
     /// Whether this session belongs to a workflow run with memory enabled.
     pub workflow_memory: bool,
+    /// What the session is for, when it has no task: a person's message,
+    /// Plan, or Build it.
+    pub purpose: LaunchPurpose,
+}
+
+/// Why a session without an agent task was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchPurpose {
+    /// A person's own message.
+    Chat,
+    Planning,
+    Build,
 }
 
 impl SessionLaunch<'_> {
+    /// Tasks and limited sessions have their own instructions; only a
+    /// person's ordinary session decides between planning and building.
+    pub(super) fn brief_kind(&self) -> super::brief::BriefKind {
+        use super::brief::BriefKind;
+        let build_step = matches!(
+            self.task,
+            Some(AgentTask::AutomationTask {
+                person_started_build: true,
+                ..
+            })
+        );
+        if self.preview_setup {
+            BriefKind::Task
+        } else if build_step || self.purpose == LaunchPurpose::Build {
+            BriefKind::Build
+        } else if self.task.is_some() || !self.execution_policy.is_ordinary() {
+            BriefKind::Task
+        } else if self.purpose == LaunchPurpose::Planning {
+            BriefKind::Planning
+        } else {
+            BriefKind::Chat
+        }
+    }
+
     pub(super) const fn tool_scope(
         &self,
         allow_cross_stream_and_automation_mcp: bool,
@@ -1720,5 +1763,98 @@ fn approval_response(kind: ApprovalKind, decision: ApprovalDecision, request: &V
         ApprovalKind::Question | ApprovalKind::WorkflowChange | ApprovalKind::ContextImage => {
             json!({})
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::brief::BriefKind;
+    use super::super::ExecutionPolicy;
+    use super::*;
+    use crate::tasks::{TaskDefinition, TaskSnapshot};
+
+    fn snapshot() -> Box<TaskSnapshot> {
+        Box::new(TaskSnapshot {
+            definition: TaskDefinition {
+                execution_policy: ExecutionPolicy::Ordinary,
+                id: crate::ids::TaskDefinitionId::generate(),
+                revision: 1,
+                name: "Step".to_owned(),
+                template: "Do the step.".to_owned(),
+                plain_text: true,
+                parameters: Vec::new(),
+                result_schema: None,
+            },
+            prompt: "Do the step.".to_owned(),
+        })
+    }
+
+    fn launch(
+        task: Option<AgentTask>,
+        execution_policy: ExecutionPolicy,
+        purpose: LaunchPurpose,
+    ) -> SessionLaunch<'static> {
+        SessionLaunch {
+            execution_policy,
+            provider: SessionProvider::Codex,
+            stream_id: StreamId::generate(),
+            prompt: "",
+            files: &[],
+            model: None,
+            effort: None,
+            approval_level: None,
+            task,
+            preview_setup: false,
+            workflow_memory: false,
+            purpose,
+        }
+    }
+
+    #[test]
+    fn brief_kind_follows_what_the_session_is_for() {
+        let ordinary = ExecutionPolicy::Ordinary;
+        let chat = launch(None, ordinary.clone(), LaunchPurpose::Chat);
+        assert_eq!(chat.brief_kind(), BriefKind::Chat);
+        let plan = launch(None, ordinary.clone(), LaunchPurpose::Planning);
+        assert_eq!(plan.brief_kind(), BriefKind::Planning);
+        let build = launch(None, ordinary.clone(), LaunchPurpose::Build);
+        assert_eq!(build.brief_kind(), BriefKind::Build);
+
+        // A build step a person started keeps the context doc current, even
+        // when the step runs as a limited session.
+        let person_build = launch(
+            Some(AgentTask::AutomationTask {
+                snapshot: snapshot(),
+                person_started_build: true,
+            }),
+            ExecutionPolicy::WorktreeOnly,
+            LaunchPurpose::Chat,
+        );
+        assert_eq!(person_build.brief_kind(), BriefKind::Build);
+
+        // Any other workflow step, review, or limited session has its own instructions.
+        let automatic_step = launch(
+            Some(AgentTask::AutomationTask {
+                snapshot: snapshot(),
+                person_started_build: false,
+            }),
+            ordinary.clone(),
+            LaunchPurpose::Chat,
+        );
+        assert_eq!(automatic_step.brief_kind(), BriefKind::Task);
+        let review = launch(
+            Some(AgentTask::LocalReview {
+                snapshot: snapshot(),
+                previous_review_id: None,
+            }),
+            ordinary.clone(),
+            LaunchPurpose::Chat,
+        );
+        assert_eq!(review.brief_kind(), BriefKind::Task);
+        let limited = launch(None, ExecutionPolicy::WorktreeOnly, LaunchPurpose::Chat);
+        assert_eq!(limited.brief_kind(), BriefKind::Task);
+        let mut preview = launch(None, ordinary, LaunchPurpose::Build);
+        preview.preview_setup = true;
+        assert_eq!(preview.brief_kind(), BriefKind::Task);
     }
 }

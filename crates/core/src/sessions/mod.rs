@@ -39,7 +39,7 @@ use crate::ids::{ApprovalId, EnvironmentId, SessionId, StreamId};
 use crate::prompts::AgentTask;
 use crate::time::Timestamp;
 
-pub(crate) use actions::SessionLaunch;
+pub(crate) use actions::{LaunchPurpose, SessionLaunch};
 pub use headless_provider::HEADLESS_IDLE_TIMEOUT_MILLIS;
 pub use runtime::{SessionSink, ViewerGone};
 

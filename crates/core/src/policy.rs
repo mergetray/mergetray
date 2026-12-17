@@ -17,6 +17,7 @@ enum AgentScope {
     ReviewComment(ReviewCommentId),
     ReviewSession(SessionId),
     WorkflowMemory(SessionId),
+    StartBuilding(StreamId),
     Preview,
 }
 
@@ -202,6 +203,13 @@ impl Action {
                 agent: AgentScope::WorkflowMemory(*session_id),
                 automation: true,
                 human: false,
+                ..HUMAN
+            },
+            Action::StartBuilding { stream_id } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::StartBuilding(*stream_id),
+                human: false,
+                denial: "Only an agent working in this stream can start building it.",
                 ..HUMAN
             },
             Action::SetParent { parent_id, .. } => Policy {
@@ -482,6 +490,9 @@ impl Core {
                 )
             }
             AgentScope::ReviewStream(stream_id) => stream_id == session.stream_id,
+            AgentScope::StartBuilding(stream_id) => {
+                stream_id == session.stream_id && self.may_start_building(stream_id, session_id)?
+            }
             AgentScope::ReviewComment(comment_id) => {
                 let conn = self.lock()?;
                 let target = crate::review_comments::comment_stream(&conn, comment_id)?;
@@ -521,6 +532,22 @@ impl Core {
                 }
             }
         })
+    }
+}
+
+impl Core {
+    /// Plan's own session writes the plan, so it can't start building.
+    fn may_start_building(
+        &self,
+        stream_id: StreamId,
+        session_id: SessionId,
+    ) -> Result<bool, CoreError> {
+        if crate::workflows::attached::is_planning_session(&*self.lock()?, stream_id, session_id)? {
+            return Err(CoreError::invalid(
+                "Planning's session writes the plan; it can't start building.",
+            ));
+        }
+        Ok(true)
     }
 }
 

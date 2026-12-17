@@ -902,6 +902,7 @@ impl Core {
                     execution_policy,
                     preview_setup: false,
                     workflow_memory: false,
+                    purpose: crate::sessions::LaunchPurpose::Chat,
                 },
             ),
             Action::SuggestSessionFollowUp {
@@ -989,6 +990,9 @@ impl Core {
                 stream_id,
                 provider,
             } => self.start_local_review(id, stream_id, provider),
+            Action::StartBuilding { stream_id } => {
+                self.start_building(id, crate::policy::agent_session(actor)?, stream_id)
+            }
             Action::StartPlanning {
                 approval_level,
                 stream_id,

@@ -1234,6 +1234,7 @@ impl Core {
             task: Some(agent_task),
             preview_setup: false,
             workflow_memory,
+            purpose: crate::sessions::LaunchPurpose::Chat,
         };
         let local_review = *purpose == Some(AgentTaskKind::LocalReview);
         let reusable = if let Some(source_id) = session_from.as_deref() {

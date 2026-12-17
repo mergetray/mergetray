@@ -70,6 +70,7 @@ struct CreateChildRequest {
 )]
 enum SessionRequest {
     ResolveStream {},
+    StartBuilding {},
     SavePreviewCommand {
         command: Option<String>,
         unavailable_reason: Option<String>,
@@ -328,6 +329,7 @@ impl Core {
                 )?;
                 Ok(json!({ "resolved": true, "streamId": root_id }))
             }
+            SessionRequest::StartBuilding {} => self.start_building_tool(session_id, root_id),
             SessionRequest::SavePreviewCommand {
                 command,
                 unavailable_reason,
@@ -410,6 +412,28 @@ impl Core {
                 Ok(json!({ "saved": true }))
             }
         }
+    }
+
+    fn start_building_tool(
+        &self,
+        session_id: SessionId,
+        root_id: StreamId,
+    ) -> Result<Value, CoreError> {
+        let outcome = self.dispatch(
+            Actor::Agent { session_id },
+            Action::StartBuilding { stream_id: root_id },
+        )?;
+        let ActionOutcome::BuildingStarted { started, .. } = outcome else {
+            return Err(CoreError::invalid("Unexpected start building result."));
+        };
+        Ok(if started {
+            json!({ "started": true, "stage": "build" })
+        } else {
+            json!({
+                "started": false,
+                "detail": "Nothing changed: this stream isn't in Planning or already has a pull request. Carry on; there's no need to call this again.",
+            })
+        })
     }
 
     fn create_child_stream(

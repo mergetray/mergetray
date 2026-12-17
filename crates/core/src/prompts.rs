@@ -405,6 +405,7 @@ impl Core {
                 }),
                 preview_setup: false,
                 workflow_memory: false,
+                purpose: crate::sessions::LaunchPurpose::Chat,
             },
         )
     }
@@ -424,6 +425,7 @@ impl Core {
             id,
             &stream,
             instructions,
+            crate::sessions::LaunchPurpose::Planning,
             provider,
             (model, effort, approval_level),
         )?;
@@ -450,6 +452,7 @@ impl Core {
             .map(|repository_id| db::load_repository(&*self.lock()?, repository_id))
             .transpose()?
             .flatten();
+        // The Build brief asks the agent to keep the context doc current.
         let instructions = if repository
             .as_ref()
             .is_some_and(|repository| repository.repo.is_some())
@@ -473,6 +476,7 @@ impl Core {
             id,
             &stream,
             instructions,
+            crate::sessions::LaunchPurpose::Build,
             provider,
             (model, effort, approval_level),
         )?;
@@ -493,6 +497,7 @@ impl Core {
         id: ActionId,
         stream: &crate::domain::Stream,
         instructions: &str,
+        purpose: crate::sessions::LaunchPurpose,
         provider: SessionProvider,
         selection: (
             Option<&str>,
@@ -517,6 +522,7 @@ impl Core {
                 execution_policy: crate::sessions::ExecutionPolicy::Ordinary,
                 preview_setup: false,
                 workflow_memory: false,
+                purpose,
             },
         )
     }
@@ -575,6 +581,7 @@ impl Core {
                 execution_policy: crate::sessions::ExecutionPolicy::Ordinary,
                 preview_setup: false,
                 workflow_memory: false,
+                purpose: crate::sessions::LaunchPurpose::Build,
             },
         )?;
         self.end_planning_after_start(id, stream_id);
@@ -641,6 +648,7 @@ impl Core {
                 execution_policy: crate::sessions::ExecutionPolicy::Ordinary,
                 preview_setup: false,
                 workflow_memory: false,
+                purpose: crate::sessions::LaunchPurpose::Chat,
             },
         )
     }
@@ -939,6 +947,7 @@ impl Core {
                 execution_policy,
                 preview_setup: false,
                 workflow_memory: false,
+                purpose: crate::sessions::LaunchPurpose::Chat,
             },
         )?;
         self.take_agent_reviews(id, reviews)?;
