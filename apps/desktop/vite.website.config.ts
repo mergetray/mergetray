@@ -29,10 +29,33 @@ function docsInDevelopment(): Plugin {
   };
 }
 
+/**
+ * The homepage embeds the app on its browser mock at /demo/ (built with
+ * `--mode demo` by scripts/build-website.mjs). In development, run
+ * `pnpm dev:web` too; /demo links go to its server.
+ */
+function demoInDevelopment(): Plugin {
+  return {
+    name: "mergetray-demo-redirect",
+    configureServer(server) {
+      server.middlewares.use((request, response, next) => {
+        const url = request.url ?? "";
+        if (url !== "/demo" && !url.startsWith("/demo/") && !url.startsWith("/demo?")) {
+          next();
+          return;
+        }
+        response.statusCode = 302;
+        response.setHeader("Location", `http://localhost:1420/${url.replace(/^\/demo\/?/, "")}`);
+        response.end();
+      });
+    },
+  };
+}
+
 export default mergeConfig(
   app,
   defineConfig({
-    plugins: [docsInDevelopment()],
+    plugins: [docsInDevelopment(), demoInDevelopment()],
     root: site(""),
     server: {
       // The docs link here, and this redirects to them, by IPv4 address

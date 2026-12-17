@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { CodeReview } from "../bindings/CodeReview";
 import type { StreamCode } from "../bindings/StreamCode";
@@ -192,8 +193,10 @@ export function CommentRow({
   tabIndex?: number | undefined;
 }) {
   const done = comment.status !== "open";
+  // A comment posted just now eases in, rather than popping into the list.
+  const [arriving] = useState(() => Date.now() - comment.createdAt < 4000);
   return (
-    <li className={done ? "rc-row done" : "rc-row"}>
+    <li className={["rc-row", done ? "done" : "", arriving ? "rc-arriving" : ""].join(" ")}>
       <button
         type="button"
         className="rc-link"
@@ -223,7 +226,10 @@ export function CommentRow({
           </span>
         )}
       </button>
-      <CommentState comment={comment} />
+      {/* Its state cross-fades when it changes (Open, Fixing, Fixed). */}
+      <span key={`${comment.status}-${String(comment.fixingBy !== null)}`} className="rc-state">
+        <CommentState comment={comment} />
+      </span>
     </li>
   );
 }

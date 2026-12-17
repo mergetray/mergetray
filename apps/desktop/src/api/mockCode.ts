@@ -11,6 +11,118 @@ import type { CodeComment } from "../bindings/CodeComment";
 
 const states = new Map<string, { files: CodeFile[]; commits: StreamCode["commits"] }>();
 
+/** A file from a real `git diff`, with its own diff text for a session's edit rows. */
+export type DiffFile = CodeFile & { diff: string };
+
+/** Files from a unified diff (`git diff`), so a stream can show real changes. */
+export function parseUnifiedDiff(text: string): DiffFile[] {
+  const files: DiffFile[] = [];
+  let file: DiffFile | null = null;
+  let hunk: CodeFile["hunks"][number] | null = null;
+  let oldLine = 0;
+  let newLine = 0;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      file = {
+        path: / b\/(.+)$/.exec(line)?.[1] ?? "",
+        oldPath: null,
+        isNew: false,
+        staging: "unstaged",
+        binary: false,
+        conflicted: false,
+        comments: [],
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+        diff: "",
+      };
+      files.push(file);
+      hunk = null;
+      continue;
+    }
+    if (file === null) continue;
+    if (line.startsWith("new file mode")) file.isNew = true;
+    const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (header) {
+      oldLine = Number(header[1]);
+      newLine = Number(header[2]);
+      hunk = { header: line, lines: [] };
+      file.hunks.push(hunk);
+      file.diff += `${line}\n`;
+      continue;
+    }
+    if (hunk === null) continue;
+    if (line.startsWith("+")) {
+      hunk.lines.push({ kind: "addition", oldLine: null, newLine: newLine++, text: line.slice(1) });
+      file.additions += 1;
+    } else if (line.startsWith("-")) {
+      hunk.lines.push({ kind: "deletion", oldLine: oldLine++, newLine: null, text: line.slice(1) });
+      file.deletions += 1;
+    } else if (line.startsWith(" ")) {
+      hunk.lines.push({
+        kind: "context",
+        oldLine: oldLine++,
+        newLine: newLine++,
+        text: line.slice(1),
+      });
+    } else if (line.startsWith("\\ ")) {
+      hunk.lines.push({ kind: "no_newline", oldLine: null, newLine: null, text: line.slice(2) });
+    } else {
+      continue;
+    }
+    file.diff += `${line}\n`;
+  }
+  return files;
+}
+
+/** Streams that show real, uncommitted changes instead of the sample checkout. */
+const realChanges = new Map<string, CodeFile[]>();
+
+export function setMockCodeChanges(streamId: string, files: CodeFile[]) {
+  realChanges.set(streamId, files);
+}
+
+function realCode(
+  environment: Environment,
+  scope: CodeScope,
+  session: { id: string; title: string } | null,
+  files: CodeFile[],
+): StreamCode {
+  const comments = mockComments(environment.streamId);
+  const shown =
+    scope.type === "staged" || (scope.type === "last_turn" && session === null) ? [] : files;
+  return {
+    branch: environment.branch,
+    baseBranch: environment.baseRef,
+    baseCommit: environment.baseCommit,
+    commits: [],
+    uncommittedFiles: files.length,
+    stagedFiles: 0,
+    unstagedFiles: files.length,
+    untrackedFiles: files.filter((file) => file.isNew).length,
+    files: shown.map((file) => ({
+      ...file,
+      comments: comments
+        .filter((comment) => comment.path === file.path)
+        .map((comment) => ({
+          ...comment,
+          anchor:
+            file.hunks
+              .flatMap((hunk) => hunk.lines)
+              .find((line) => line.text === comment.lineText && line.newLine !== null)?.newLine ??
+            null,
+        })),
+    })),
+    excludedPaths: [],
+    lastTurn: null,
+    reviews: mockReviews(environment.streamId),
+    openComments: comments.filter((comment) => comment.status === "open").length,
+    unlistedComments: comments.filter(
+      (comment) => !shown.some((file) => file.path === comment.path),
+    ),
+  };
+}
+
 const sha = "a13bc902d3e43de86f556b60897aadc672168a44";
 
 export function mockCode(
@@ -19,6 +131,8 @@ export function mockCode(
   /** A session on the stream, for the last turn to come from. */
   session: { id: string; title: string } | null,
 ): StreamCode {
+  const real = realChanges.get(environment.streamId);
+  if (real !== undefined) return realCode(environment, scope, session, real);
   const lines: CodeLine[] = [];
   const source = [
     'import { buildOrder, pay, validate } from "./orders";',

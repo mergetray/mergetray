@@ -19,7 +19,7 @@ import {
   rememberedToolLayout,
   TOOL_LAYOUT_KEY,
 } from "../lib/toolLayouts";
-import { closePanelWindows, watchDockTabOverflow } from "./StreamToolDock";
+import { applyBuiltInToolLayout, closePanelWindows, watchDockTabOverflow } from "./StreamToolDock";
 import { StreamView } from "./StreamView";
 
 beforeEach(() => {
@@ -1361,4 +1361,63 @@ it("resyncs clipped dock tabs on scroll events from an undocked window's realm",
     stop();
     void other.happyDOM.close();
   }
+});
+
+/** The grid's top-level groups after the built-in layout: their ids, sizes and views. */
+function builtInLayout(items: string[], active: string, sessionsOnRight = false, share = 0.5) {
+  const layouts: Parameters<DockviewApi["fromJSON"]>[0][] = [];
+  applyBuiltInToolLayout(
+    {
+      width: 1000,
+      height: 600,
+      fromJSON: (data) => {
+        layouts.push(data);
+      },
+    },
+    items.map((value) => ({ value, label: value })),
+    active,
+    sessionsOnRight,
+    share,
+  );
+  const [layout] = layouts;
+  if (!layout) throw new Error("Expected a layout");
+  const nodes = layout.grid.root.data;
+  if (!Array.isArray(nodes)) throw new Error("Expected a branch");
+  return {
+    activeGroup: layout.activeGroup,
+    groups: nodes.map(({ data, size }) => {
+      if (Array.isArray(data)) throw new Error("Expected a leaf");
+      return { id: data.id, size, views: data.views };
+    }),
+  };
+}
+
+it("lays out Sessions beside the tools, on the side asked for", () => {
+  expect(builtInLayout(["sessions", "context", "code"], "context", false, 0.6)).toEqual({
+    activeGroup: "tools",
+    groups: [
+      { id: "sessions", size: 400, views: ["sessions"] },
+      { id: "tools", size: 600, views: ["context", "code"] },
+    ],
+  });
+  const onRight = builtInLayout(["sessions", "context"], "sessions", true);
+  expect(onRight.groups.map((group) => group.id)).toEqual(["tools", "sessions"]);
+  expect(onRight.activeGroup).toBe("sessions");
+});
+
+it("gives the tools the full width when there's no Sessions tool", () => {
+  expect(builtInLayout(["workflow"], "workflow")).toEqual({
+    activeGroup: "tools",
+    groups: [{ id: "tools", size: 1000, views: ["workflow"] }],
+  });
+  expect(builtInLayout(["code", "context"], "code")).toEqual({
+    activeGroup: "tools",
+    groups: [
+      { id: "tools", size: 500, views: ["code"] },
+      { id: "tools-context", size: 500, views: ["context"] },
+    ],
+  });
+  expect(builtInLayout(["context", "code", "terminal"], "code").groups).toEqual([
+    { id: "tools", size: 1000, views: ["context", "code", "terminal"] },
+  ]);
 });

@@ -1,5 +1,5 @@
 // The homepage's module. Apart, it's everything one piece of work needs, from
-// planning at the top to monitoring. Together, it's MergeTray.
+// planning at the top to the pull request. Together, it's MergeTray.
 import { ICONS, PLATES } from "../desktop/src/lib/explodedModule/pen";
 
 /** Cap height for every name but MergeTray's on the lid, which is 0.14. */
@@ -18,17 +18,6 @@ const stage = (name, icon, draw) => (p, w, h) => {
   draw(p, w, { top: h / 2 - 0.16, bottom: edge + 0.1 });
 };
 
-/** A heartbeat, for watching a release. */
-const pulse = (p) => {
-  p.poly([
-    [-0.5, 0],
-    [-0.2, 0],
-    [-0.08, 0.3],
-    [0.08, -0.3],
-    [0.2, 0],
-    [0.5, 0],
-  ]);
-};
 /** A pointer, for starting something by hand. */
 const pointer = (p) => {
   p.poly(
@@ -103,22 +92,22 @@ const review = stage("REVIEW", ICONS.comment, (p, w, { bottom }) => {
   p.at(1, bottom + 0.46, 0.65, ICONS.check);
 });
 
-/** Errors spike at the release, then settle. */
-const monitor = stage("MONITOR", pulse, (p, w, { top, bottom }) => {
+/** A branch leaves the main line, gathers commits and checks, and merges back. */
+const pullRequestStage = stage("PULL REQUEST", ICONS.pullRequest, (p, w, { bottom }) => {
   const [x0, x1] = [-w / 2 + 0.3, w / 2 - 0.3];
-  p.line(x0, top, x0, bottom).line(x0, bottom, x1, bottom);
-  for (const y of [0.35, 0.7]) p.dash(x0, bottom + y, x1, bottom + y, 0.03, 0.07);
+  const main = bottom + 0.2;
+  const branch = bottom + 0.62;
+  p.line(x0, main, x1 - 0.5, main);
   p.poly([
-    [x0, bottom + 0.2],
-    [x0 + 0.35, bottom + 0.24],
-    [x0 + 0.55, bottom + 0.82],
-    [x0 + 0.72, bottom + 0.5],
-    [x0 + 0.86, bottom + 0.62],
-    [x0 + 1.1, bottom + 0.12],
-    [x1 - 0.4, bottom + 0.1],
+    [x0 + 0.3, main],
+    [x0 + 0.6, branch],
+    [x1 - 1.0, branch],
+    [x1 - 0.7, main],
   ]);
-  p.circle(x1 - 0.24, bottom + 0.16, 0.13, 22);
-  p.at(x1 - 0.24, bottom + 0.16, 0.5, ICONS.check);
+  for (const x of [x0 + 0.95, x0 + 1.45, x0 + 1.95]) p.circle(x, branch, 0.07, 16);
+  p.circle(x1 - 0.7, main, 0.09, 18);
+  p.circle(x1 - 0.24, branch, 0.13, 22);
+  p.at(x1 - 0.24, branch, 0.5, ICONS.check);
 });
 
 /** Steps branching out from the chip and joining again. */
@@ -155,7 +144,7 @@ const front = (p) => {
 export const STORY = {
   top: ICONS.logo,
   panel: plan,
-  stack: [build, review, monitor],
+  stack: [build, review, pullRequestStage],
   core: next,
   brace: ICONS.branch,
   port: PLATES.ports([ICONS.play, stop, ICONS.check, pullRequest], 0.42),
@@ -179,7 +168,7 @@ export const STORY = {
     panel: ["Plan", "Docs, issues and discussion, together."],
     stack0: ["Build", "Agents write the code."],
     stack1: ["Review", "Send it back, or send it on."],
-    stack2: ["Monitor", "It shipped. Check that it worked."],
+    stack2: ["Pull request", "Opened for you. Checks and comments come back to the stream."],
     core: ["Next step", "Every stream shows what to do next."],
     brace: ["Worktree", "Keeps each stream's changes separate."],
     port: ["Controls", "Start it, stop it, approve it, merge it."],

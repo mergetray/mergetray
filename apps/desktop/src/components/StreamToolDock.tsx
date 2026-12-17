@@ -58,6 +58,7 @@ import {
 import { clippedTabIndices, snapTabScrollLeft } from "../lib/dockTabs";
 import { isNode, isPointerEvent, windowOf } from "../lib/realms";
 import { addToolMenuOwner, syncActiveToolMenu, type ToolMenuOwner } from "../lib/toolMenuSync";
+import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import {
   MAIN_WINDOW,
   newPanelWindowId,
@@ -575,6 +576,17 @@ function undockPanel(from: DockviewApi, panelId: string, at?: { x: number; y: nu
   const panel = from.getPanel(panelId);
   if (!panel) return;
   const box = panel.group.element.getBoundingClientRect();
+  // The website's demo has no windows to open: the panel floats over the dock.
+  if (WEBSITE_DEMO) {
+    const dock = panel.group.element.closest(".dv-dockview")?.getBoundingClientRect() ?? box;
+    from.addFloatingGroup(panel, {
+      x: Math.max(0, (at?.x ?? box.left + 48) - dock.left),
+      y: Math.max(0, (at?.y ?? box.top + 48) - dock.top),
+      width: Math.round(box.width * 0.8),
+      height: Math.round(box.height * 0.8),
+    });
+    return;
+  }
   // Where the window opens: over the panel, or where it was dropped.
   openPanelWindow(
     { first: panelId, from },
@@ -650,6 +662,13 @@ function openPanelWindow(
 const panelWindowActions: PanelWindowActions = {
   undock: undockPanel,
   dock(from, panelId) {
+    const panel = from.getPanel(panelId);
+    // A floating panel (the website's demo) goes back into the dock's grid.
+    if (panel?.group.api.location.type === "floating") {
+      const grid = from.groups.find((group) => group.api.location.type === "grid");
+      if (grid) panel.api.moveTo({ group: grid, position: "center" });
+      return;
+    }
     movePanel(from, mainDockOf(from), panelId);
   },
 };
@@ -754,7 +773,8 @@ function ToolTab({ api, containerApi }: IDockviewPanelHeaderProps) {
   const [more, setMore] = useState<HTMLButtonElement | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; host: Document } | null>(null);
   const title = item?.label ?? api.title ?? api.id;
-  const undocked = !sameDock(mainDockOf(containerApi), containerApi);
+  const undocked =
+    api.group.api.location.type === "floating" || !sameDock(mainDockOf(containerApi), containerApi);
   const items = [
     {
       label: "Hide panel",
@@ -1052,38 +1072,54 @@ function toolPanel(item: TabsItem<string>) {
 }
 
 export function applyBuiltInToolLayout(
-  api: DockviewApi,
+  api: Pick<DockviewApi, "width" | "height" | "fromJSON">,
   items: TabsItem<string>[],
   active: string,
   sessionsOnRight: boolean,
   tabsShare: number,
 ) {
   const { width, height } = api;
-  const sessionsWidth = Math.round(width * (tabsShare > 0 && tabsShare < 1 ? 1 - tabsShare : 0.5));
+  // Without a Sessions tool (as in the website's single-panel scenes), the tools take the width.
+  const hasSessions = items.some((item) => item.value === "sessions");
+  const sessionsWidth = hasSessions
+    ? Math.round(width * (tabsShare > 0 && tabsShare < 1 ? 1 - tabsShare : 0.5))
+    : 0;
   const sessions = {
     type: "leaf" as const,
     size: sessionsWidth,
     data: { id: "sessions", views: ["sessions"], activeView: "sessions" },
   };
+  const toolIds = items.map((item) => item.value).filter((id) => id !== "sessions");
   const tools = {
     type: "leaf" as const,
     size: width - sessionsWidth,
-    data: {
-      id: "tools",
-      views: items.map((item) => item.value).filter((id) => id !== "sessions"),
-      activeView: active,
-    },
+    data: { id: "tools", views: toolIds, activeView: active },
   };
+  // Just two tools and no Sessions (the website's build scene): side by side,
+  // in their order, from the start.
+  const pair =
+    !hasSessions && toolIds.length === 2
+      ? toolIds.map((id, i) => ({
+          type: "leaf" as const,
+          size: i === 0 ? Math.round(width / 2) : width - Math.round(width / 2),
+          data: { id: i === 0 ? "tools" : `tools-${id}`, views: [id], activeView: id },
+        }))
+      : null;
   api.fromJSON(
     {
       grid: {
         width,
         height,
         orientation: Orientation.HORIZONTAL,
-        root: { type: "branch", data: sessionsOnRight ? [tools, sessions] : [sessions, tools] },
+        root: {
+          type: "branch",
+          data:
+            pair ??
+            (!hasSessions ? [tools] : sessionsOnRight ? [tools, sessions] : [sessions, tools]),
+        },
       },
       panels: Object.fromEntries(items.map((item) => [item.value, toolPanel(item)])),
-      activeGroup: active === "sessions" ? "sessions" : "tools",
+      activeGroup: active === "sessions" && hasSessions ? "sessions" : "tools",
     },
     { reuseExistingPanels: true },
   );

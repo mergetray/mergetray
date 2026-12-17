@@ -8,6 +8,7 @@ import type { AgentTask } from "../bindings/AgentTask";
 import type { AgentTaskKind } from "../bindings/AgentTaskKind";
 import type { CodeFile } from "../bindings/CodeFile";
 import type { CodeLine } from "../bindings/CodeLine";
+import { WEBSITE_DEMO } from "./websiteDemo";
 
 export interface LiveEdit {
   key: string;
@@ -38,9 +39,10 @@ type LivePhase = "writing" | "typing" | "done";
 
 /** Files with more diff lines than this show at once, without typing. */
 const MAX_LINES = 1500;
-const MS_PER_CHAR = 6;
+// The website's demo types slower, so a visitor can read along.
+const MS_PER_CHAR = WEBSITE_DEMO ? 14 : 6;
 const MIN_TYPING_MS = 400;
-const MAX_TYPING_MS = 2400;
+const MAX_TYPING_MS = WEBSITE_DEMO ? 4000 : 2400;
 const NOTHING_SETTLED: ReadonlySet<number> = new Set();
 /** The most line pairs compared to match a file's lines with its last look's. */
 const MAX_MATCH_CELLS = MAX_LINES * MAX_LINES;

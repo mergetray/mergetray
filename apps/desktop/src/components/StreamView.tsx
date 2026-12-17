@@ -48,6 +48,7 @@ import type { StreamLink } from "../bindings/StreamLink";
 import { absoluteDate, actionLabel, relativeTime } from "../lib/format";
 import type { ReadSource } from "../bindings/ReadSource";
 import { rememberedTab, rememberTab } from "../lib/streamTabs";
+import { DEMO_SCENE, WEBSITE_DEMO } from "../lib/websiteDemo";
 import { readStored } from "../lib/storage";
 import { AttentionMenu } from "./AttentionMenu";
 import { ErrorNotice } from "./ErrorNotice";
@@ -487,10 +488,11 @@ export function StreamView({
   const activity = streamActivity(data.actions, data.events);
   const comments = commentEntries(data.links, data.commentStates);
   const uncommittedFiles = inspection?.changedPaths ?? 0;
-  const tabItems: TabsItem<Tab>[] = [
+  const allTabItems: TabsItem<Tab>[] = [
     SESSIONS_TOOL,
     { value: "context", label: "Context" },
-    { value: "design", label: "Build & Preview" },
+    // The website's demo has nothing to preview.
+    ...(WEBSITE_DEMO ? [] : [{ value: "design" as const, label: "Build & Preview" }]),
     {
       value: "code",
       label: "Code",
@@ -525,6 +527,20 @@ export function StreamView({
       ),
     },
   ];
+  // The website's planning scene shows only Sessions and Context; its
+  // workflow scene, only Workflow.
+  const sceneTabs: Partial<Record<typeof DEMO_SCENE, readonly string[]>> = {
+    plan: ["sessions", "context"],
+    build: ["code", "context"],
+    review: ["sessions", "code"],
+    pr: ["sessions", "pull-request"],
+    workflow: ["workflow"],
+  };
+  const shown = WEBSITE_DEMO ? sceneTabs[DEMO_SCENE] : undefined;
+  const tabItems =
+    shown === undefined
+      ? allTabItems
+      : shown.flatMap((value) => allTabItems.filter((item) => item.value === value));
   const showSection = (id: string, on: Tab) => {
     setTab(on);
     requestAnimationFrame(() => {

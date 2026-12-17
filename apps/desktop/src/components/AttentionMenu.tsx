@@ -7,7 +7,9 @@ import { useState } from "react";
 
 import { hoursFromNow, morningAfter, nextMonday } from "../lib/format";
 import { snoozeLabel } from "../lib/snooze";
+import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import { Button } from "./Button";
+import { IconButton } from "./IconButton";
 import { ArchiveIcon, SnoozeIcon } from "./Icons";
 import { Menu, type MenuEntry } from "./Menu";
 import { Modal } from "./Modal";
@@ -169,7 +171,7 @@ export function AttentionMenu({
           title={snoozeNote ?? "Snooze"}
         />
       )}
-      {archivable && (
+      {archivable && !WEBSITE_DEMO && (
         <span className="attention-archive">
           <Button
             variant="outline"
@@ -181,6 +183,17 @@ export function AttentionMenu({
             Archive
           </Button>
         </span>
+      )}
+      {archivable && WEBSITE_DEMO && (
+        <IconButton
+          size="standard"
+          label="Archive"
+          title="Archive"
+          disabled={disabled}
+          onClick={onArchive}
+        >
+          <ArchiveIcon />
+        </IconButton>
       )}
       {noting && note !== undefined && (
         <SnoozeNoteDialog

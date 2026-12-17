@@ -4,13 +4,14 @@ import { tauriBackend } from "./tauri";
 
 /**
  * Inside the desktop app this is the Rust core. In a plain browser during
- * development (`pnpm dev:web`) it lazily loads an in-memory mock so production
- * desktop bundles never ship or eagerly seed the mock backend.
+ * development (`pnpm dev:web`), and in the website's demo (`--mode demo`), it
+ * lazily loads an in-memory mock, so production desktop bundles never ship or
+ * eagerly seed the mock backend.
  */
 const driver: Backend =
   "__TAURI_INTERNALS__" in window
     ? tauriBackend
-    : import.meta.env.DEV
+    : import.meta.env.DEV || import.meta.env.MODE === "demo"
       ? (await import("./mock")).mockBackend
       : tauriBackend;
 

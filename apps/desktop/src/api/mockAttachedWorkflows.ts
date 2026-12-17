@@ -27,8 +27,22 @@ import { validate } from "./mockWorkflows";
 
 const MANUAL = "00000000-0000-7002-8000-000000000001";
 const SEMI = "00000000-0000-7002-8000-000000000002";
+/** The shipped Semi-automatic workflow, for seeding streams that use it. */
+export const SEMI_AUTOMATIC_WORKFLOW = SEMI;
 const TEAMMATE_PR = "00000000-0000-7002-8000-000000000003";
-const STEP_MILLIS = 2500;
+/** How long a simulated step runs; the website's workflow scene slows it down. */
+let STEP_MILLIS = 2500;
+/** A check settles at once, unless the scene wants each step seen. */
+let CHECK_MILLIS = 0;
+/** The website's Streams scene switches workflows at once instead of after the running step. */
+let SWITCH_AT_ONCE = false;
+export function setMockSwitchAtOnce(atOnce: boolean) {
+  SWITCH_AT_ONCE = atOnce;
+}
+export function setMockStepMillis(millis: number) {
+  STEP_MILLIS = millis;
+  CHECK_MILLIS = Math.round(millis / 2);
+}
 
 function agent(purpose?: AgentTaskKind, instructions = "Carry out this step."): NodeBody {
   return {
@@ -309,6 +323,8 @@ export function createAttachedWorkflowsMock(
   /** The pull request's state, which moves a run as it does in the core. */
   pullState: (streamId: string) => "open" | "closed" | "merged" | null,
   isRevising: (streamId: string) => boolean,
+  /** Whether an agent is working in the stream; a running step waits for it, as in the core. */
+  isWorking: (streamId: string) => boolean,
 ) {
   const runs = new Map<string, StreamRun>();
   const defaults = new Map<string, string>();
@@ -404,24 +420,27 @@ export function createAttachedWorkflowsMock(
     record(run, cursor, "running", automatic);
     const { visit } = run;
     const check = body(run)?.kind === "check";
-    setTimeout(
-      () => {
-        if (run.state !== "running" || run.visit !== visit) return;
-        const step = run.steps.at(-1);
-        if (step !== undefined) {
-          step.status = "succeeded";
-          step.finishedAt = Date.now();
-        }
-        const current = body(run);
-        if (current?.kind === "agent_task" && current.purpose === "local_review")
-          reviewed.set(run.streamId, (reviewed.get(run.streamId) ?? 0) + 1);
-        if (check) follow(run, (reviewed.get(run.streamId) ?? 0) % 2 === 1 ? "findings" : "clean");
-        else follow(run, "next");
-        if (run.switchTo !== null) replace(run, run.switchTo.definition);
-        changed();
-      },
-      check ? 0 : STEP_MILLIS,
-    );
+    const settle = () => {
+      if (run.state !== "running" || run.visit !== visit) return;
+      // The core settles a step from its session, so it runs while the agent works.
+      if (!check && isWorking(run.streamId)) {
+        setTimeout(settle, STEP_MILLIS);
+        return;
+      }
+      const step = run.steps.at(-1);
+      if (step !== undefined) {
+        step.status = "succeeded";
+        step.finishedAt = Date.now();
+      }
+      const current = body(run);
+      if (current?.kind === "agent_task" && current.purpose === "local_review")
+        reviewed.set(run.streamId, (reviewed.get(run.streamId) ?? 0) + 1);
+      if (check) follow(run, (reviewed.get(run.streamId) ?? 0) % 2 === 1 ? "findings" : "clean");
+      else follow(run, "next");
+      if (run.switchTo !== null) replace(run, run.switchTo.definition);
+      changed();
+    };
+    setTimeout(settle, check ? CHECK_MILLIS : STEP_MILLIS);
   }
 
   function startStateAction(run: StreamRun, rule: StateActionRule, automatic: boolean) {
@@ -599,8 +618,22 @@ export function createAttachedWorkflowsMock(
         unavailable: null,
         provider: null,
       });
-      const firstAvailable = actions.find((item) => item.unavailable === null);
-      if (firstAvailable !== undefined) firstAvailable.primary = true;
+      // As in the core (attached_view.rs): Take over switches to Manual, and
+      // neither interrupt is the main action.
+      if (run.workflowId !== MANUAL && run.switchTo === null)
+        actions.push({
+          id: `interrupt:take_over:${run.id}`,
+          label: "Take over",
+          source: { kind: "interrupt" },
+          action: runCta("Take over", {
+            type: "attach_workflow",
+            streamId: run.streamId,
+            workflowId: MANUAL,
+          }),
+          primary: false,
+          unavailable: null,
+          provider: null,
+        });
       return actions;
     }
 
@@ -1049,7 +1082,7 @@ export function createAttachedWorkflowsMock(
             : (definition.attached?.start ?? null)
           : null;
         create(streamId, definition, startNode);
-      } else if (run.state === "running") {
+      } else if (run.state === "running" && !SWITCH_AT_ONCE) {
         run.switchTo = { revision: 1, definition };
       } else {
         replace(run, definition);
@@ -1058,6 +1091,14 @@ export function createAttachedWorkflowsMock(
       if (next === undefined) throw new Error("This workflow can't be attached.");
       if (next.workflowId === workflowId && next.switchTo === null) next.origin = "person";
       return structuredClone(next);
+    },
+    /** Starts a stream's workflow over from its first step (the website's workflow scene). */
+    restart(streamId: string, workflowId: string) {
+      const run = runs.get(streamId);
+      if (run !== undefined) run.state = "replaced";
+      const definition = definitionOf(workflowId);
+      create(streamId, definition, definition.attached?.start ?? null);
+      changed();
     },
     /** Build it, as the workflow's build step. False if it isn't planning. */
     build(streamId: string): boolean {

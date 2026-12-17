@@ -21,6 +21,7 @@
   --link: #ffc699;
   --link-hover: #fbf8f3;
   --ok: #6ea685;
+  --glow-color: #ffb27a;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
 }
 @media (prefers-color-scheme: light) {
@@ -40,7 +41,13 @@
     --link: var(--accent);
     --link-hover: #1a1715;
     --ok: #2d7a52;
+    --glow-color: #f08a3c;
   }
+}
+/* The hero's glow color, under a name the cards' pointer glow (--glow, a
+   number there) doesn't shadow. */
+:root {
+  --ambient: var(--glow);
 }
 * {
   box-sizing: border-box;
@@ -69,10 +76,10 @@ a:focus-visible {
 a:hover {
   color: var(--accent);
 }
+/* The header spans the window, like the docs'. Each section sets its own
+   width inside the page's gutters. */
 .page {
-  max-width: 1100px;
   min-height: 100svh;
-  margin: auto;
   padding: 0 6vw 24px;
   display: flex;
   flex-direction: column;
@@ -112,10 +119,9 @@ header nav {
   border-bottom-color: var(--line);
 }
 .site-header-inner {
-  max-width: 1100px;
   height: var(--header-h);
-  margin: 0 auto;
-  padding: 0 6vw;
+  /* Starlight's header padding, so the docs and the site line up. */
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -189,6 +195,11 @@ header nav {
   flex-shrink: 0;
   border-radius: 9px;
 }
+@media (min-width: 800px) {
+  .site-header-inner {
+    padding: 0 24px;
+  }
+}
 @media (max-width: 520px) {
   :root {
     --header-h: 60px;
@@ -252,9 +263,19 @@ footer {
   color: var(--muted);
   font-size: 12px;
 }
+/* The updates page: the content and the footer share one width, so the
+   footer's border ends where the content does. */
+.update-content,
+.page > footer {
+  width: 100%;
+  max-width: 1100px;
+  margin-inline: auto;
+}
 .update-content {
   flex: 1;
   padding: 100px 0;
+}
+.update-content > * {
   max-width: 700px;
 }
 .update-content h1 {
@@ -310,6 +331,16 @@ footer {
   margin-right: 8px;
   vertical-align: middle;
 }
+/* Sections share one width, so their dividers line up. The intro is
+   narrower: the module sizes itself from its width. */
+.landing > section {
+  width: 100%;
+  max-width: 1280px;
+  margin-inline: auto;
+}
+.landing > .intro {
+  max-width: 1100px;
+}
 .intro {
   text-align: center;
 }
@@ -323,11 +354,14 @@ footer {
 #module {
   --closed: max(
     260px,
-    min(calc(100svh - var(--above, 160px) - var(--below, 140px)), var(--closed-cap, 828px))
+    min(calc(100svh - var(--above, 160px) - var(--below, 140px)), var(--closed-cap, 828px)) *
+      var(--closed-scale, 1)
   );
+  /* Apart, it fills the window below where it starts (the headline and
+     tagline stay put), with a little room at the bottom. */
   --open: max(
     var(--closed),
-    min(calc(100svh - 32px), var(--open-cap, 1200px))
+    min(calc(100svh - var(--above, 160px) - 24px), var(--open-cap, 1200px))
   );
   width: 100%;
   height: calc(
@@ -413,6 +447,16 @@ footer {
 .exploded-tip b {
   display: block;
 }
+/* Where clicking the part goes, when it links to a section below. */
+.exploded-tip i {
+  display: block;
+  margin-top: 4px;
+  font-style: normal;
+  color: var(--accent);
+}
+.exploded-tip i:empty {
+  display: none;
+}
 /* ---------- Supported harnesses ---------- */
 .harnesses {
   border-top: 1px solid var(--line);
@@ -451,7 +495,7 @@ footer {
   opacity: 0.85;
 }
 
-/* ---------- How MergeTray works (parallel streams) ---------- */
+/* ---------- How it works ---------- */
 .how-it-works {
   border-top: 1px solid var(--line);
   padding-top: 32px;
@@ -464,9 +508,144 @@ footer {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* The heading and its tabs stick under the site header while the section
+   scrolls by. */
 .how-intro {
-  padding-bottom: 44px;
-  max-width: 800px;
+  position: sticky;
+  top: var(--header-h);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 12px 32px;
+  margin-bottom: 44px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+.how-tabs {
+  position: relative;
+  display: flex;
+  gap: 4px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.how-tabs a {
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--muted);
+  transition: color 0.2s ease;
+}
+.how-tabs a:hover,
+.how-tabs a[aria-current="true"] {
+  color: var(--text);
+}
+/* The color-blind switch, at the right of the sticky bar, in the app's own
+   diff colors: green and red additions and deletions on one side, the
+   red-green safe blue and orange on the other. */
+.vision-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  cursor: pointer;
+}
+.vision-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.vision-swatch {
+  display: inline-flex;
+}
+.vision-swatch i {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.5px solid var(--surface);
+}
+.vision-swatch i + i {
+  margin-left: -4px;
+}
+/* The green or blue dot sits on top of the orange one. */
+.vision-swatch i:first-child {
+  position: relative;
+  z-index: 1;
+}
+/* The diff rows' tints (additions, deletions), as the app draws them. */
+.vision-switch {
+  --vs-green: color-mix(in srgb, #2ea043 60%, var(--surface));
+  --vs-red: color-mix(in srgb, #f85149 60%, var(--surface));
+  --vs-blue: color-mix(in srgb, #388bfd 60%, var(--surface));
+  --vs-orange: color-mix(in srgb, #db6d28 60%, var(--surface));
+}
+/* On a light page, blending washes them out: full strength instead. */
+@media (prefers-color-scheme: light) {
+  .vision-switch {
+    --vs-green: #2ea043;
+    --vs-red: #f85149;
+    --vs-blue: #388bfd;
+    --vs-orange: #db6d28;
+  }
+}
+.vs-green {
+  background: var(--vs-green);
+}
+.vs-red {
+  background: var(--vs-red);
+}
+.vs-blue {
+  background: var(--vs-blue);
+}
+.vs-orange {
+  background: var(--vs-orange);
+}
+.vision-track {
+  position: relative;
+  width: 30px;
+  height: 18px;
+  border-radius: 999px;
+  /* Green while off (left), blue when on (right). */
+  background: var(--vs-green);
+  transition: background 0.2s ease;
+}
+.vision-knob {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.vision-switch[aria-checked="true"] .vision-track {
+  background: var(--vs-blue);
+}
+.vision-switch[aria-checked="true"] .vision-knob {
+  transform: translateX(12px);
+}
+/* The line under the current tab; how-it-works.js moves it. */
+.how-tabs-line {
+  position: absolute;
+  left: 0;
+  bottom: -15px;
+  height: 2px;
+  width: 0;
+  border-radius: 1px;
+  background: var(--accent);
+  transition:
+    transform 0.45s cubic-bezier(0.2, 0.8, 0.2, 1),
+    width 0.45s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* Links to a beat land below the sticky heading. */
+.beat {
+  scroll-margin-top: calc(var(--header-h) + 96px);
 }
 .how-intro h2 {
   font-family: Manrope, sans-serif;
@@ -508,24 +687,20 @@ footer {
   border-radius: 50%;
   background: var(--accent);
 }
-.lanes-svg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  overflow: visible;
-  z-index: 1;
-}
 
 .beat {
   position: relative;
   z-index: 2;
   display: grid;
-  grid-template-columns: minmax(210px, 272px) minmax(0, 1fr);
-  gap: 44px;
-  align-items: center;
+  grid-template-columns: minmax(190px, 230px) minmax(0, 1fr);
+  gap: 40px;
+  align-items: start;
   margin-bottom: 84px;
+}
+/* The text starts level with the mockup's content, inside the figure's
+   border and padding. */
+.beat-text {
+  padding-top: 19px;
 }
 .beat > * {
   min-width: 0;
@@ -536,8 +711,8 @@ footer {
 .node-pin {
   position: absolute;
   left: -33px;
-  top: 50%;
-  transform: translateY(-50%);
+  /* Beside the eyebrow. */
+  top: 23px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -551,6 +726,17 @@ footer {
 .beat.reached .node-pin {
   border-color: var(--accent);
   background: var(--accent);
+}
+.beat-text .eyebrow {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.eyebrow span {
+  color: var(--accent);
 }
 .beat-text h3 {
   font-family: Manrope, sans-serif;
@@ -570,415 +756,248 @@ footer {
 .how-figure {
   position: relative;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 18px 20px;
+  /* The window inside (10px) plus the 19px between them (18px padding and
+     the 1px border), so the corners nest. */
+  border-radius: 29px;
+  padding: 18px;
   background: var(--surface);
   transition: border-color 0.25s;
+}
+/* The border lights up around the pointer when it's on or near the card;
+   how-it-works.js sets where (--glow-x, --glow-y) and how much (--glow). */
+.how-figure::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: 1;
+  padding: 1px;
+  border-radius: inherit;
+  background: radial-gradient(
+    400px circle at var(--glow-x, 50%) var(--glow-y, 50%),
+    var(--glow-color),
+    color-mix(in srgb, var(--glow-color) 40%, transparent) 30%,
+    transparent 75%
+  );
+  /* Only the 1px ring shows: the content box is cut out of the gradient. */
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: var(--glow, 0);
+  transition: opacity 0.3s ease;
+  pointer-events: none;
+}
+/* Behind the beats, the hero's warm glow and its dots, around the pointer
+   while it's near a card. One layer the size of the window, under every beat
+   (they're z-index 2), so it never covers a card and has no edges to clip. It
+   fades out above the sticky heading's bottom edge (--ambient-top), so the
+   heading's solid bar never cuts a rectangle out of it. how-it-works.js sets
+   --ambient-x/-y, --ambient-top and --ambient-on. */
+.how-glow {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  /* Faded out above the sticky heading and below the last beat, so it stays
+     within How it works. */
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent var(--ambient-top, 0px),
+    #000 calc(var(--ambient-top, 0px) + 160px),
+    #000 calc(var(--ambient-bottom, 100vh) - 160px),
+    transparent var(--ambient-bottom, 100vh)
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent var(--ambient-top, 0px),
+    #000 calc(var(--ambient-top, 0px) + 160px),
+    #000 calc(var(--ambient-bottom, 100vh) - 160px),
+    transparent var(--ambient-bottom, 100vh)
+  );
+  background:
+    radial-gradient(circle, var(--bg) 1.25px, transparent 1.75px) 0 0 / 16px 16px,
+    radial-gradient(
+      320px circle at var(--ambient-x, -999px) var(--ambient-y, -999px),
+      var(--ambient),
+      transparent
+    );
+  opacity: var(--ambient-on, 0);
+  transition: opacity 0.4s ease;
+}
+/* Each card fades up into place as it scrolls into the window, and again
+   each time it comes back. how-it-works.js sets .js-reveal on the section and
+   .in-view on the cards, so without the script every card simply shows. */
+.how-it-works.js-reveal .how-figure {
+  opacity: 0;
+  translate: 0 24px;
+  transition:
+    opacity 0.7s ease,
+    translate 0.7s cubic-bezier(0.2, 0.8, 0.2, 1),
+    border-color 0.25s;
+}
+.how-it-works.js-reveal .how-figure.in-view {
+  opacity: 1;
+  translate: 0 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .how-it-works.js-reveal .how-figure {
+    opacity: 1;
+    translate: none;
+    transition: none;
+  }
 }
 .beat.reached .how-figure {
   border-color: var(--lane);
 }
 
-/* Status dots — flat, crisp, matching .status::before */
-.dot-auto,
-.dot-human,
-.dot-ok,
-.dot-working {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  display: inline-block;
-  flex-shrink: 0;
+/* 01 Streams: the app itself, in a window, scaled down. The stage is the
+   app's 1280 × 800 window; how-it-works.js scales it to this width. */
+.how-figure .app-window {
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  /* Its border is the line color with the card's glow over it, around the
+     pointer (how-it-works.js sets --glow-x/-y on it too). */
+  background:
+    linear-gradient(var(--bg), var(--bg)) padding-box,
+    radial-gradient(
+        400px circle at var(--glow-x, 50%) var(--glow-y, 50%),
+        color-mix(in srgb, var(--glow-color) calc(var(--glow, 0) * 100%), transparent),
+        color-mix(in srgb, var(--glow-color) calc(var(--glow, 0) * 40%), transparent) 30%,
+        transparent 75%
+      )
+      border-box,
+    linear-gradient(var(--lane), var(--lane)) border-box;
 }
-.dot-auto {
-  background: var(--accent);
-}
-.dot-human {
-  border: 1.5px solid var(--muted);
-  background: transparent;
-}
-.dot-ok {
-  background: var(--ok);
-}
-.dot-working {
-  background: var(--muted);
-  animation: gentlePulse 2.4s ease-in-out infinite;
-}
-@keyframes gentlePulse {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 0.9;
-  }
-}
-
-/* Beat 1: Parallel streams */
-.parallel-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-.lane-card {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 13px 12px 12px;
-  text-align: left;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  transition:
-    border-color 0.18s,
-    background 0.18s;
-}
-.lane-card:hover {
-  border-color: var(--lane);
-  background: var(--surface-hover);
-}
-.lane-card.needs-you {
-  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
-  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
-}
-.lane-source {
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--muted);
-}
-.lane-name {
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--text);
-  line-height: 1.25;
-}
-.lane-state {
-  font-size: 11.5px;
-  color: var(--muted);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: auto;
-  padding-top: 2px;
-}
-.lane-card.needs-you .lane-state {
-  color: var(--accent);
-}
-.lane-card.healthy .lane-state {
-  color: var(--ok);
-}
-
-/* Beat 2: Know what's ready */
-.queue-group + .queue-group {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
-}
-.queue-label {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-  margin-bottom: 9px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.queue-label.ready-lbl {
-  color: var(--accent);
-}
-.queue-count {
-  font-family: var(--mono);
-  font-size: 11px;
-  opacity: 0.85;
-}
-.ready-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 11px 13px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
-  background: color-mix(in srgb, var(--accent) 5%, var(--bg));
-}
-.ready-row-left {
-  min-width: 0;
-}
-.ready-row-title {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.ready-row-why {
-  font-size: 12.5px;
-  color: var(--body);
-  margin-top: 3px;
-}
-.ready-cta {
-  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--line));
-  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
-  color: var(--accent);
-  font-size: 12.5px;
-  font-weight: 500;
-  padding: 6px 12px;
-  border-radius: 6px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background 0.15s,
-    border-color 0.15s;
-}
-.ready-cta:hover {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 17%, var(--bg));
-}
-.quiet-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.quiet-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 7px 9px;
-  border-radius: 6px;
-  border: 0;
-  font-size: 13px;
-  color: var(--body);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  width: 100%;
-  transition:
-    background 0.15s,
-    color 0.15s;
-}
-.quiet-row:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-.quiet-row-right {
-  font-size: 12px;
-  color: var(--muted);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-/* Beat 3: Same-loop workflow */
-.wf-top-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 6px;
-  flex-wrap: wrap;
-}
-.wf-legend {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.wf-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.wf-presets {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg);
-}
-.wf-presets button {
-  border: 0;
-  background: transparent;
-  font-size: 11.5px;
-  color: var(--muted);
-  padding: 4px 9px;
-  border-radius: 4px;
-  cursor: pointer;
-  transition:
-    color 0.15s,
-    background 0.15s;
-}
-.wf-presets button:hover {
-  color: var(--text);
-}
-.wf-presets button[aria-pressed="true"] {
-  color: var(--text);
-  background: var(--surface-hover);
-}
-.loop-wrap {
+.how-figure .app-view {
   position: relative;
-  padding: 32px 0 4px;
-}
-.loop-svg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  overflow: visible;
-}
-.loop-nodes {
-  position: relative;
-  z-index: 2;
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-}
-.loop-btn {
-  background: var(--bg);
-  border: 1px solid var(--lane);
-  border-radius: 6px;
-  padding: 10px;
-  text-align: left;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  transition:
-    border-color 0.18s,
-    background 0.18s;
-}
-.loop-btn:hover {
-  border-color: var(--muted);
-}
-.loop-btn[data-mode="auto"] {
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
-}
-.loop-btn[data-mode="human"] {
-  border-style: dashed;
-}
-.loop-btn.pulse {
-  border-style: solid;
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
-}
-.loop-btn.waiting {
-  border-style: solid;
-  border-color: var(--muted);
-  background: var(--surface-hover);
-}
-.loop-btn-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-}
-.loop-btn-name {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text);
-}
-.loop-btn-mode {
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--muted);
-}
-.loop-btn[data-mode="auto"] .loop-btn-mode {
-  color: var(--accent);
-}
-.surface-summary {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-  font-size: 12.5px;
-  color: var(--muted);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.surface-summary strong {
-  color: var(--text);
-  font-weight: 500;
-}
-
-/* Beat 4: Post-deploy monitor */
-.mon-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-.mon-title {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text);
-}
-.mon-toggle {
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 4px 10px;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--ok);
-  cursor: pointer;
-  transition:
-    border-color 0.18s,
-    color 0.18s,
-    background 0.18s;
-}
-.mon-toggle:hover {
-  border-color: var(--lane);
-}
-.mon-toggle.alert {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
-}
-.pulse-line {
-  height: 38px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--bg);
+  aspect-ratio: 1280 / 800;
   overflow: hidden;
 }
-.pulse-track {
-  display: flex;
-  width: 200%;
-  height: 100%;
-  animation: heartbeatScroll 4.5s linear infinite;
+.how-figure .app-stage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1280px;
+  height: 800px;
+  transform-origin: 0 0;
 }
-.pulse-track svg {
-  width: 50%;
-  height: 100%;
-  flex-shrink: 0;
+.how-figure .app-stage iframe {
+  display: block;
+  border: 0;
+  opacity: 0;
+  transition: opacity 0.7s ease;
 }
-@keyframes heartbeatScroll {
-  from {
-    transform: translateX(0);
-  }
-  to {
-    transform: translateX(-50%);
-  }
+/* Shown once the app has drawn; how-it-works.js sets it. */
+.how-figure .app-stage iframe.is-shown {
+  opacity: 1;
 }
-.mon-foot {
-  margin-top: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 12px;
+/* On narrow screens the app isn't loaded; a note takes its place. */
+.how-figure .app-fallback {
+  position: absolute;
+  inset: 0;
+  display: none;
+  place-items: center;
+  padding: 24px;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.5;
   color: var(--muted);
 }
-.how-figure.alert-active {
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+.how-figure .app-window.is-narrow .app-stage {
+  display: none;
+}
+.how-figure .app-window.is-narrow .app-fallback {
+  display: grid;
+}
+/* The window's buttons, in the sidebar's top row beside its collapse button,
+   as macOS draws them over the app (in the app's own pixels). */
+.how-figure .app-stage .lights {
+  position: absolute;
+  top: 17px;
+  left: 20px;
+  display: flex;
+  gap: 8px;
+}
+.how-figure .app-stage .lights i {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ff5f57;
+}
+.how-figure .app-stage .lights i:nth-child(2) {
+  background: #febc2e;
+}
+.how-figure .app-stage .lights i:nth-child(3) {
+  background: #28c840;
+}
+
+/* 07 Privacy: the one payload MergeTray sends. */
+.how-figure .privacy {
+  display: grid;
+  gap: 14px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--body);
+}
+.privacy-label {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+.privacy-payload {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 8px;
+  background: var(--surface);
+  font: 12.5px/1.6 var(--mono);
+  color: var(--text);
+  overflow-x: auto;
+}
+.pp-muted {
+  color: var(--muted);
+}
+.pp-key {
+  color: var(--link);
+}
+.pp-str {
+  color: var(--ok);
+}
+.privacy-facts {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+}
+.privacy code,
+.beat-text code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+}
+.privacy-link {
+  color: var(--link);
+  text-decoration: underline;
+  justify-self: start;
+}
+.privacy-link:hover {
+  color: var(--link-hover);
+}
+
+/* Red-green safe colors (the switch in How it works): green becomes blue. */
+:root[data-vision="red_green"] {
+  --ok: #58a6ff;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-vision="red_green"] {
+    --ok: #075fc7;
+  }
 }
 
 /* ---------- Release ---------- */
@@ -1016,11 +1035,8 @@ footer {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pulse-track,
-  .dot-working {
-    animation: none;
-  }
-  .spine-fill {
+  .spine-fill,
+  .how-tabs-line {
     transition: none;
   }
 }
@@ -1032,41 +1048,24 @@ footer {
   .spine {
     left: 3px;
   }
-  .lanes-svg {
-    display: none;
+  .beat-text {
+    padding-top: 0;
   }
   .node-pin {
     left: -24px;
-    top: 22px;
-    transform: none;
+    top: 4px;
   }
   .beat {
     grid-template-columns: 1fr;
     gap: 18px;
     margin-bottom: 56px;
   }
-  .parallel-grid {
-    grid-template-columns: 1fr 1fr;
-  }
-  .loop-nodes {
-    grid-template-columns: 1fr 1fr;
-  }
-  .loop-svg {
-    display: none;
-  }
-  .loop-wrap {
-    padding-top: 8px;
-  }
 }
-@media (max-width: 520px) {
-  .ready-row {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-  .mon-foot {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
+@media (max-width: 640px) {
+  .how-figure {
+    /* 10px inside, plus 14px padding and the border. */
+    border-radius: 25px;
+    padding: 14px;
   }
 }
 
@@ -1128,4 +1127,7 @@ footer {
   margin: 14px 0 0;
   color: var(--body);
   font-size: clamp(17px, 1.8vw, 20px);
+}
+.tagline-free {
+  color: var(--accent);
 }

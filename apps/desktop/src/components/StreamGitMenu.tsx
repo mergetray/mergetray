@@ -6,6 +6,7 @@ import type { Action } from "../bindings/Action";
 import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { mergeButtonState } from "../lib/mergeButton";
+import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import { Button } from "./Button";
 import { BranchIcon, PullRequestIcon } from "./Icons";
 import { Menu, type MenuEntry } from "./Menu";
@@ -157,7 +158,7 @@ export function StreamGitMenu({
         label={pr !== null ? `PR #${String(pr.number)}` : "Git"}
         title={pr !== null ? `Git and pull request #${String(pr.number)}` : "Git and pull request"}
         icon={pr !== null ? <PullRequestIcon /> : <BranchIcon />}
-        variant="outline"
+        variant={WEBSITE_DEMO ? "ghost" : "outline"}
         size="standard"
         align="end"
         disabled={dispatch.isPending}
