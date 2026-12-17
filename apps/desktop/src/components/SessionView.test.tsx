@@ -233,3 +233,52 @@ it("follows content growth until the reader scrolls up and resumes at the bottom
   });
   expect(top).toBe(1200);
 });
+
+it.each([
+  ["an active", "in_progress", null],
+  ["a completed", "completed", 5],
+] as const)("shows images above the work in %s turn", async (_label, status, completedAt) => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [{ turnId: "turn", status, startedAt: 1, completedAt, error: null }];
+  detail.summary.session.currentTurnId = status === "in_progress" ? "turn" : null;
+  detail.summary.session.state = status === "in_progress" ? "working" : "idle";
+  detail.items = [
+    {
+      itemId: "prompt",
+      turnId: "turn",
+      completedAt: 1,
+      item: { type: "user_message", text: "Look at this" },
+    },
+    {
+      itemId: "thinking",
+      turnId: "turn",
+      completedAt: 2,
+      item: { type: "reasoning", summary: "Reading the screenshot" },
+    },
+    {
+      itemId: "image",
+      turnId: "turn",
+      completedAt: 3,
+      item: { type: "tool_image", source: "/tmp/shot.png" },
+    },
+    {
+      itemId: "answer",
+      turnId: "turn",
+      completedAt: 4,
+      item: { type: "agent_message", text: "Done looking", finalAnswer: true },
+    },
+  ];
+  await mountSession();
+  const turn = host.querySelector(".conversation-turn");
+  const image = turn?.querySelector('[alt="Tool image"], [title="/tmp/shot.png"]');
+  const work = turn?.querySelector(".turn-work");
+  const answer = [...(turn?.querySelectorAll(".message") ?? [])].find((node) =>
+    node.textContent.includes("Done looking"),
+  );
+  if (!image || !work || !answer) throw new Error("Missing turn parts");
+  expect(work.contains(image)).toBe(false);
+  expect(image.compareDocumentPosition(work) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(work.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});

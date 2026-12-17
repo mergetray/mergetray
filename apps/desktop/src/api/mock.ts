@@ -1292,6 +1292,22 @@ function runTurn(m: MockSession, text: string) {
       changed(m);
       return;
     }
+    if (text.startsWith("image")) {
+      // Reads an image mid-turn, then keeps working so the image stays above live activity.
+      addItem(m, turnId, { type: "reasoning", summary: "Opening the screenshot." });
+      addItem(m, turnId, { type: "tool_image", source: "/tmp/mergetray-preview.png" });
+      changed(m);
+      setTimeout(() => {
+        if (m.session.currentTurnId !== turnId) return;
+        addItem(m, turnId, { type: "reasoning", summary: "Comparing it with the layout." });
+        changed(m);
+        setTimeout(() => {
+          if (m.session.currentTurnId !== turnId) return;
+          finishTurn(m, turnId, "The image sits above the work.");
+        }, 1500);
+      }, 1500);
+      return;
+    }
     if (streamWorkflows.get(m.session.streamId)?.stage === "planning") {
       finishTurn(
         m,
