@@ -14,6 +14,34 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { fetchReleaseNotes, findUpdateBuild } from "./update-build.mjs";
 import { publishUpdate } from "./publish-update.mjs";
 
+export async function writeSitemap(output, origin = "https://mergetray.com") {
+  const urls = [];
+  for await (const rawPath of glob("**/*.html", { cwd: output })) {
+    const normalized = rawPath.replaceAll("\\", "/");
+    if (
+      normalized === "404.html" ||
+      normalized.endsWith("/404.html") ||
+      normalized === "demo" ||
+      normalized.startsWith("demo/")
+    ) {
+      continue;
+    }
+    const route =
+      normalized === "index.html"
+        ? "/"
+        : normalized.endsWith("/index.html")
+          ? `/${normalized.slice(0, -"index.html".length)}`
+          : `/${normalized}`;
+    urls.push(`${origin}${route}`);
+  }
+  urls.sort();
+  const entries = urls
+    .map((loc) => `  <url>\n    <loc>${loc}</loc>\n  </url>`)
+    .join("\n");
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`;
+  await writeFile(new URL("sitemap.xml", output), xml);
+}
+
 async function defaultBuildSite(output) {
   await cp(new URL("../apps/website/", import.meta.url), output, {
     recursive: true,
@@ -80,8 +108,12 @@ async function defaultBuildSite(output) {
   for await (const path of glob("**/*.html", { cwd: output })) {
     const page = new URL(path, output);
     const html = await readFile(page, "utf8");
-    await writeFile(page, html.replace("</head>", `${analytics}\n</head>`));
+    const extra = path.replaceAll("\\", "/").startsWith("demo/")
+      ? `<meta name="robots" content="noindex" />\n${analytics}`
+      : analytics;
+    await writeFile(page, html.replace("</head>", `${extra}\n</head>`));
   }
+  await writeSitemap(output);
 }
 
 export async function buildWebsite({

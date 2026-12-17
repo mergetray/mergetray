@@ -1,2 +1,5 @@
 User-agent: *
 Allow: /
+
+Sitemap: https://mergetray.com/sitemap.xml
+
