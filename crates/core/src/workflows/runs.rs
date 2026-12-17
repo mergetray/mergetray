@@ -523,6 +523,9 @@ pub(super) fn admit(
         result: None,
         needs_attention: false,
         reviewed_at: None,
+        forbid_full_access: false,
+        started_by_stream_id: None,
+        batch_run_ids: Vec::new(),
     };
     if run.definition.target == WorkflowTarget::TriggerStream
         && let Err(error) = super::conditions::event_stream(conn, &run)
@@ -593,6 +596,7 @@ impl Core {
         workflow_id: WorkflowId,
         provider: SessionProvider,
         comment_ids: &[crate::ids::ReviewCommentId],
+        agent_stream: Option<StreamId>,
     ) -> Result<ActionOutcome, CoreError> {
         self.commit(id, |tx| {
             let workflow = store::require(tx, workflow_id)?;
@@ -652,6 +656,8 @@ impl Core {
                 ));
             }
             run.provider = provider;
+            run.forbid_full_access = agent_stream.is_some();
+            run.started_by_stream_id = agent_stream;
             insert(tx, &mut run, None, id)?;
             Ok(updated(run))
         })
@@ -662,11 +668,17 @@ impl Core {
         id: ActionId,
         workflow_id: WorkflowId,
         request_id: &str,
+        agent_stream: Option<StreamId>,
     ) -> Result<ActionOutcome, CoreError> {
         let request_id = crate::workflows::helpers::check_request_id(request_id)?;
         self.commit(id, |tx| {
             let workflow = store::require(tx, workflow_id)?;
             if let Some(existing) = for_request(tx, workflow_id, request_id)? {
+                if existing.trigger != RunTrigger::Manual || existing.retry_of.is_some() {
+                    return Err(CoreError::invalid(
+                        "This requestId was already used for a different workflow operation.",
+                    ));
+                }
                 return Ok(updated(existing));
             }
             if !matches!(
@@ -678,7 +690,9 @@ impl Core {
                 ));
             }
             if super::control::expired(&workflow, self.now()) {
-                return Err(CoreError::invalid("This workflow reached its overall deadline."));
+                return Err(CoreError::invalid(
+                    "This workflow reached its overall deadline.",
+                ));
             }
             super::actions::runnable(tx, &workflow.definition)?;
             if workflow.definition.target == WorkflowTarget::TriggerStream {
@@ -686,17 +700,39 @@ impl Core {
                     "This workflow runs in the stream its trigger came from, so it can't be run by hand.",
                 ));
             }
-            let mut first = None;
             let now = self.now();
+            let mut queued = Vec::with_capacity(workflow.definition.repository_ids.len());
             for &repository_id in &workflow.definition.repository_ids {
-                let mut run = admit(tx, &workflow, Admission {
-                    repository_id: Some(repository_id),
-                    ..Admission::default()
-                }, now)?;
+                let mut run = admit(
+                    tx,
+                    &workflow,
+                    Admission {
+                        repository_id: Some(repository_id),
+                        ..Admission::default()
+                    },
+                    now,
+                )?;
+                run.forbid_full_access = agent_stream.is_some();
+                run.started_by_stream_id = agent_stream;
+                queued.push(run);
+            }
+            if queued.is_empty() {
+                return Err(CoreError::invalid("Choose a repository."));
+            }
+            if queued.len() > 1 {
+                let ids: Vec<WorkflowRunId> = queued.iter().map(|run| run.id).collect();
+                if let Some(first) = queued.first_mut() {
+                    first.batch_run_ids = ids;
+                }
+            }
+            let mut first = None;
+            for mut run in queued {
                 insert(tx, &mut run, first.is_none().then_some(request_id), id)?;
                 let _first = first.get_or_insert(run);
             }
-            first.map(updated).ok_or_else(|| CoreError::invalid("Choose a repository."))
+            first
+                .map(updated)
+                .ok_or_else(|| CoreError::invalid("Choose a repository."))
         })
     }
 
@@ -705,12 +741,18 @@ impl Core {
         id: ActionId,
         run_id: WorkflowRunId,
         request_id: &str,
+        agent_stream: Option<StreamId>,
     ) -> Result<ActionOutcome, CoreError> {
         let request_id = crate::workflows::helpers::check_request_id(request_id)?;
         self.commit(id, |tx| {
             let original = load(tx, run_id)?;
             let workflow = store::require(tx, original.workflow_id)?;
             if let Some(existing) = for_request(tx, original.workflow_id, request_id)? {
+                if existing.trigger != RunTrigger::Retry || existing.retry_of != Some(original.id) {
+                    return Err(CoreError::invalid(
+                        "This requestId was already used for a different workflow run.",
+                    ));
+                }
                 return Ok(updated(existing));
             }
             if workflow.state == super::WorkflowState::Archived
@@ -770,6 +812,9 @@ impl Core {
                 needs_attention: false,
                 reviewed_at: None,
                 wait_event_cursor: None,
+                forbid_full_access: agent_stream.is_some(),
+                started_by_stream_id: agent_stream.or(original.started_by_stream_id),
+                batch_run_ids: Vec::new(),
                 ..original
             };
             insert(tx, &mut run, Some(request_id), id)?;
@@ -1071,7 +1116,7 @@ impl Core {
                 handoff,
             } => {
                 if let Some(handoff) = handoff {
-                    self.handoff_workflow(id, stream_id, handoff)?;
+                    self.handoff_workflow(id, stream_id, handoff, run.forbid_full_access)?;
                 }
                 if *resolve_stream {
                     let _outcome = self.dispatch(
@@ -1222,6 +1267,13 @@ impl Core {
             &policy,
             allow_automatic_full_access,
         );
+        if run.forbid_full_access
+            && resolved_approval.is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+        {
+            return Err(CoreError::invalid(
+                "Only a person can run a workflow with Full access.",
+            ));
+        }
         let launch = SessionLaunch {
             approval_level: resolved_approval,
             provider: resolved_provider,
@@ -1409,6 +1461,7 @@ impl Core {
                 definition_id: snapshot.definition.id,
                 purpose,
                 snapshot: Some(snapshot),
+                comment_ids: Vec::new(),
             },
             _ => AgentTask::AutomationTask {
                 snapshot,
@@ -1440,6 +1493,16 @@ impl Core {
         launch: &SessionLaunch<'_>,
         session: &Session,
     ) -> Result<ActionOutcome, CoreError> {
+        if run.forbid_full_access
+            && launch
+                .approval_level
+                .or(session.approval_level)
+                .is_some_and(crate::sessions::ApprovalLevel::is_full_access)
+        {
+            return Err(CoreError::invalid(
+                "Only a person can run a workflow with Full access.",
+            ));
+        }
         crate::sessions::ApprovalLevel::validate(
             launch.approval_level,
             session.provider,

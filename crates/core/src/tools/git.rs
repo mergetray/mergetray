@@ -569,6 +569,22 @@ impl Git<'_> {
         )
     }
 
+    /// Categorized uncommitted paths in a worktree (staged, unstaged, untracked, conflicted).
+    pub fn worktree_status(&self, worktree: &Path) -> Result<WorktreeStatus, ToolError> {
+        let output = self
+            .command(worktree)
+            .args([
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ])
+            .run()?;
+        Ok(parse_worktree_status(&output.stdout))
+    }
+
     /// These index flags can hide edits from `git status`, so a clean status
     /// cannot establish that removing the worktree preserves its files.
     pub fn has_hidden_index_entries(&self, worktree: &Path) -> Result<bool, ToolError> {
@@ -663,6 +679,65 @@ pub(crate) fn check_branch_arg(branch: &str) -> Result<&str, ToolError> {
         });
     }
     Ok(branch)
+}
+
+/// Categorized uncommitted file paths in a Git worktree.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WorktreeStatus {
+    pub staged: Vec<String>,
+    pub unstaged: Vec<String>,
+    pub untracked: Vec<String>,
+    pub conflicted: Vec<String>,
+}
+
+impl WorktreeStatus {
+    pub fn is_dirty(&self) -> bool {
+        !self.staged.is_empty()
+            || !self.unstaged.is_empty()
+            || !self.untracked.is_empty()
+            || !self.conflicted.is_empty()
+    }
+}
+
+/// Parses `git status --porcelain=v1 -z` output into sorted path lists.
+pub(crate) fn parse_worktree_status(raw: &str) -> WorktreeStatus {
+    let mut status = WorktreeStatus::default();
+    let mut entries = raw.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let Some(code) = entry.get(..2) else {
+            continue;
+        };
+        let Some(path) = entry.get(3..) else {
+            continue;
+        };
+        let mut chars = code.chars();
+        let index = chars.next().unwrap_or(' ');
+        let worktree = chars.next().unwrap_or(' ');
+        // Renames and copies emit the original path as a second NUL-terminated entry.
+        if matches!(index, 'R' | 'C') {
+            let _origin = entries.next();
+        }
+        if matches!(code, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU") {
+            status.conflicted.push(path.to_owned());
+        } else if code == "??" {
+            status.untracked.push(path.to_owned());
+        } else if code != "!!" {
+            if index != ' ' {
+                status.staged.push(path.to_owned());
+            }
+            if worktree != ' ' {
+                status.unstaged.push(path.to_owned());
+            }
+        }
+    }
+    status.staged.sort();
+    status.unstaged.sort();
+    status.untracked.sort();
+    status.conflicted.sort();
+    status
 }
 
 /// One entry of `git worktree list --porcelain`.
@@ -1318,5 +1393,37 @@ mod tests {
             use_config_only.stdout
         );
         Ok(())
+    }
+
+    #[test]
+    fn parse_worktree_status_categorizes_porcelain_z_entries_and_renames() {
+        let raw = concat!(
+            "M  staged only.rs\0",
+            " M unstaged.rs\0",
+            "MM both.rs\0",
+            "R  new name.rs\0old name.rs\0",
+            "C  copied.rs\0source.rs\0",
+            "?? untracked dir/file.txt\0",
+            "UU conflict.rs\0",
+            "AA added_both.rs\0",
+        );
+        let status = parse_worktree_status(raw);
+        assert_eq!(
+            status,
+            WorktreeStatus {
+                staged: vec![
+                    "both.rs".to_owned(),
+                    "copied.rs".to_owned(),
+                    "new name.rs".to_owned(),
+                    "staged only.rs".to_owned(),
+                ],
+                unstaged: vec!["both.rs".to_owned(), "unstaged.rs".to_owned()],
+                untracked: vec!["untracked dir/file.txt".to_owned()],
+                conflicted: vec!["added_both.rs".to_owned(), "conflict.rs".to_owned()],
+            }
+        );
+        assert!(status.is_dirty());
+        assert_eq!(parse_worktree_status(""), WorktreeStatus::default());
+        assert!(!WorktreeStatus::default().is_dirty());
     }
 }

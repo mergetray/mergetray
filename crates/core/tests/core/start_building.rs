@@ -186,7 +186,7 @@ fn start_planning(h: &Harness, stream_id: StreamId) -> mergetray_core::sessions:
     else {
         panic!("Plan starts a session");
     };
-    session
+    *session
 }
 
 #[test]
@@ -245,17 +245,23 @@ fn a_chat_plan_continued_can_still_build_without_a_run() {
     // It's still the person's chat, so it can build.
     let started = start_building(&h, agent(&chat), stream).unwrap();
     assert!(
-        matches!(started, ActionOutcome::BuildingStarted { started: true, .. }),
+        matches!(
+            started,
+            ActionOutcome::BuildingStarted { started: true, .. }
+        ),
         "{started:?}"
     );
     assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Implement));
 }
 
-fn has_pull_request(h: &Harness, name: &str) -> StreamId {
+fn has_pull_request(h: &Harness, name: &str) -> (StreamId, CloneFixture) {
     let fixture = h.register_clone(name);
-    let number = h
-        .github
-        .add_pull_request(&format!("{name}-branch"), "main", "Open PR", false);
+    let branch = format!("{name}-branch");
+    git(
+        &fixture.seed,
+        &["push", "-q", "origin", &format!("main:{branch}")],
+    );
+    let number = h.github.add_pull_request(&branch, "main", "Open PR", false);
     let _report = h.core.sync_pull_requests();
     let stream = h.create("With a PR", Some(fixture.repository), None);
     let _linked = h
@@ -264,7 +270,7 @@ fn has_pull_request(h: &Harness, name: &str) -> StreamId {
             number,
         })
         .unwrap();
-    stream
+    (stream, fixture)
 }
 
 fn ended_planning(h: &Harness, stream: StreamId) -> bool {
@@ -282,13 +288,16 @@ fn ended_planning(h: &Harness, stream: StreamId) -> bool {
 #[test]
 fn a_stream_with_a_pull_request_is_left_alone() {
     let h = harness();
-    let stream = has_pull_request(&h, "pr-guard");
+    let (stream, _fixture) = has_pull_request(&h, "pr-guard");
     let (session, _) = h.start_session(stream, "reply Looking").unwrap();
     let _idle = h.wait_for_state(session.id, SessionState::Idle);
 
     let outcome = start_building(&h, agent(&session), stream).unwrap();
     assert!(
-        matches!(outcome, ActionOutcome::BuildingStarted { started: false, .. }),
+        matches!(
+            outcome,
+            ActionOutcome::BuildingStarted { started: false, .. }
+        ),
         "{outcome:?}"
     );
 
@@ -322,7 +331,7 @@ fn start_building_over_mcp_is_only_for_ordinary_sessions() {
     let stream = h.create("Loose folder", None, None);
     let (session, _) = h.start_session(stream, "hang").unwrap();
     let _working = h.wait_for_state(session.id, SessionState::Working);
-    let token = read_thread_token(&super::sessions::thread_start_params(&session));
+    let token = read_thread_token(&sessions::thread_start_params(&session));
     assert!(listed(&token).iter().any(|name| name == "start_building"));
 
     let started = body(&tool(&socket, &token, "start_building", &json!({})));
@@ -338,22 +347,29 @@ fn start_building_over_mcp_is_only_for_ordinary_sessions() {
     );
 
     let fixture = h.register_clone("start-building-review");
-    let reviewed = h.create("Reviewed", Some(fixture.repository), None);
-    let (builder, _) = h.start_session(reviewed, "edit feature.txt").unwrap();
+    let target = h.create("Reviewed", Some(fixture.repository), None);
+    let (builder, _) = h.start_session(target, "edit feature.txt").unwrap();
     let _idle = h.wait_for_state(builder.id, SessionState::Idle);
     let ActionOutcome::SessionStarted {
         session: reviewer, ..
     } = h
         .dispatch(Action::StartLocalReview {
-            stream_id: reviewed,
+            stream_id: target,
             provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            approval_level: None,
         })
         .unwrap()
     else {
         panic!("Local review starts a session");
     };
-    let review_token = read_thread_token(&super::sessions::thread_start_params(&reviewer));
-    assert!(!listed(&review_token).iter().any(|name| name == "start_building"));
+    let review_token = read_thread_token(&sessions::thread_start_params(&reviewer));
+    assert!(
+        !listed(&review_token)
+            .iter()
+            .any(|name| name == "start_building")
+    );
     let refused = tool(&socket, &review_token, "start_building", &json!({}));
     assert_eq!(refused["result"]["isError"], true, "{refused}");
 }
@@ -435,6 +451,9 @@ fn ordinary_sessions_decide_and_keep_the_context_current() {
         .dispatch(Action::StartLocalReview {
             stream_id: stream,
             provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            approval_level: None,
         })
         .unwrap()
     else {

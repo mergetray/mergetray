@@ -1,10 +1,19 @@
 {"tools": [
   {
     "name": "read_context",
-    "description": "Read this stream's current context doc: its Markdown, docs and section headings, revision, and unreviewed edits. Not a repository file; read before editing.",
+    "description": "Read a stream's current context doc: its Markdown, docs and section headings, revision, and unreviewed edits. Not a repository file; read before editing. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "streamId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream reads MCP access is enabled in Settings → Agents."
+        }
+      },
       "additionalProperties": false
     },
     "annotations": {
@@ -86,10 +95,18 @@
   },
   {
     "name": "context_history",
-    "description": "Recent versions of this stream's context doc, newest first: who wrote each, why, and the sections it changed. Use it to see what changed since you last read the doc.",
+    "description": "Recent versions of a stream's context doc, newest first: who wrote each, why, and the sections it changed. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).",
     "inputSchema": {
       "type": "object",
       "properties": {
+        "streamId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream reads MCP access is enabled in Settings → Agents."
+        },
         "limit": {
           "type": "integer",
           "minimum": 1,
@@ -107,10 +124,18 @@
   },
   {
     "name": "list_context_comments",
-    "description": "List comment threads on this stream's context doc, oldest first (with parentId for threaded replies and author markers). Resolved threads are omitted unless includeResolved is true.",
+    "description": "List comment threads on a stream's context doc, oldest first (with parentId for threaded replies and author markers). Resolved threads are omitted unless includeResolved is true. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream reads MCP access is enabled in Settings → Agents).",
     "inputSchema": {
       "type": "object",
       "properties": {
+        "streamId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "description": "Defaults to this session's stream. Ordinary sessions can read streams in their stream tree, or any stream when cross-stream reads MCP access is enabled in Settings → Agents."
+        },
         "includeResolved": {
           "type": "boolean",
           "default": false

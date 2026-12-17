@@ -87,6 +87,7 @@ describe("showing the file list while edits type out", () => {
           fixingBy: null,
           createdAt: 0,
           replies: [],
+          github: null,
         },
       ],
     };

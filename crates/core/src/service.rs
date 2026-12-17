@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -47,7 +47,12 @@ const SCROLLBACK_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 /// through [`Core::dispatch_with_observation`] so the action records them
 /// without a redundant second fetch. Never part of the public `Action` API.
 pub(crate) enum CoreObservation {
-    PullRequest(Box<crate::pulls::PullRequestSnapshot>),
+    /// A snapshot with the observation ticket taken before it was fetched
+    /// (see `pulls::order`), so a newer refresh saved meanwhile wins.
+    PullRequest {
+        snapshot: Box<crate::pulls::PullRequestSnapshot>,
+        ticket: u64,
+    },
     Issue(Box<crate::domain::IssueSnapshot>),
 }
 
@@ -118,6 +123,39 @@ impl CoreDeps {
 
 type SharedConnection = Arc<Mutex<Connection>>;
 
+/// Broadcasts committed `events` inserts to waiting MCP long-poll callers.
+#[derive(Debug, Default)]
+pub(crate) struct EventSignal {
+    version: Mutex<u64>,
+    wake: Condvar,
+}
+
+impl EventSignal {
+    pub(crate) fn version(&self) -> u64 {
+        self.version.lock().map_or(0, |version| *version)
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Ok(mut version) = self.version.lock() {
+            *version = version.wrapping_add(1);
+            self.wake.notify_all();
+        }
+    }
+
+    pub(crate) fn wait_for_change(&self, observed: u64, timeout: Duration) -> u64 {
+        let Ok(version) = self.version.lock() else {
+            return observed;
+        };
+        match self
+            .wake
+            .wait_timeout_while(version, timeout, |current| *current == observed)
+        {
+            Ok((guard, _timed_out)) => *guard,
+            Err(_) => observed,
+        }
+    }
+}
+
 /// The application core. Cheap to share behind an `Arc`; internally serialized.
 #[derive(Debug)]
 pub struct Core {
@@ -143,6 +181,13 @@ pub struct Core {
     pub(crate) viewer: Mutex<Option<crate::pulls::Viewer>>,
     /// Pull request polling bookkeeping for this run.
     pub(crate) sync_schedule: Mutex<crate::pulls::SyncSchedule>,
+    /// Serializes outbound review comment syncs, including inline and batch requests.
+    pub(crate) review_comment_sync: Mutex<()>,
+    pub(crate) syncing_replies:
+        Mutex<HashMap<crate::ids::ReviewReplyId, crate::ids::ReviewCommentId>>,
+    /// Which pull request observation is newest, so overlapping refreshes
+    /// never save an older one over a newer one.
+    pub(crate) pull_observations: crate::pulls::ObservationOrder,
     /// Cached per-stream local git probe results for fast `stream_detail` refreshes.
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
     /// GitHub avatars fetched this run, for the pull request page.
@@ -155,6 +200,8 @@ pub struct Core {
     pub(crate) runner_signal: Arc<RunnerSignal>,
     /// Wakes pull request sync when a stream is focused or a session changes.
     pub(crate) sync_signal: Arc<RunnerSignal>,
+    /// Wakes MCP event waiters whenever an event transaction commits or shutdown begins.
+    pub(crate) event_signal: Arc<EventSignal>,
     /// What the automation runner's last pass found.
     pub(crate) runner_health: Mutex<SchedulerHealth>,
     /// Streams waiting for a generated title.
@@ -169,6 +216,32 @@ pub struct Core {
     /// directory lock last: a restarting engine that wins the directory finds
     /// the database free.
     pub(crate) directory_owner: Option<std::fs::File>,
+}
+
+fn install_event_hooks(
+    conn: &mut Connection,
+    event_signal: &Arc<EventSignal>,
+) -> Result<(), CoreError> {
+    let event_inserted = Arc::new(AtomicBool::new(false));
+    let inserted = Arc::clone(&event_inserted);
+    conn.update_hook(Some(move |action, _db: &str, table: &str, _rowid: i64| {
+        if action == rusqlite::hooks::Action::SQLITE_INSERT && table == "events" {
+            inserted.store(true, Ordering::Release);
+        }
+    }))?;
+    let inserted = Arc::clone(&event_inserted);
+    let signal = Arc::clone(event_signal);
+    conn.commit_hook(Some(move || {
+        if inserted.swap(false, Ordering::AcqRel) {
+            signal.notify();
+        }
+        false
+    }))?;
+    let inserted = Arc::clone(&event_inserted);
+    conn.rollback_hook(Some(move || {
+        inserted.store(false, Ordering::Release);
+    }))?;
+    Ok(())
 }
 
 fn prepare_private_folders(deps: &CoreDeps, owned: bool) {
@@ -261,6 +334,8 @@ impl Core {
 
         prepare_private_folders(&deps, owner.is_some());
         crate::worktrees::empty_trash_on_start(&deps.worktrees_root);
+        let event_signal = Arc::new(EventSignal::default());
+        install_event_hooks(&mut conn, &event_signal)?;
         let conn = Arc::new(Mutex::new(conn));
         let runner_signal = Arc::new(RunnerSignal::default());
         let sync_signal = Arc::new(RunnerSignal::default());
@@ -306,10 +381,14 @@ impl Core {
             starting: Mutex::new(HashSet::new()),
             viewer: Mutex::new(None),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
+            review_comment_sync: Mutex::new(()),
+            syncing_replies: Mutex::default(),
+            pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             runner_signal,
             sync_signal,
+            event_signal,
             runner_health: Mutex::new(SchedulerHealth::default()),
             naming: crate::stream_title::NamingQueue::default(),
             http_address: Mutex::new(None),
@@ -344,6 +423,7 @@ impl Core {
         }
         self.runner_signal.notify();
         self.sync_signal.notify();
+        self.event_signal.notify();
         self.naming.notify();
         // Agent processes belong to the app too. Record why sessions stopped
         // before the process goes, so the closing connection isn't a "failure".
@@ -388,6 +468,10 @@ impl Core {
         if let Some(notify) = &self.deps.on_change {
             (notify.0)();
         }
+    }
+
+    pub(crate) fn notify_events(&self) {
+        self.event_signal.notify();
     }
 
     /// Whether `shutdown` has started; background loops should stop.
@@ -486,13 +570,28 @@ impl Core {
                 tracing::error!(%id, %log_error, "could not record action failure");
             }
         }
-        if let (Ok(_), Some(stream_id)) = (&result, done)
-            && let Some(detail) = self.retire_when_done(actor, stream_id)
-        {
-            if let Actor::Agent { session_id } = actor {
-                self.defer_retirement(stream_id, session_id);
+        if let (Ok(_), Some(stream_id)) = (&result, done) {
+            let retire_actor = if matches!(actor, Actor::Agent { .. }) {
+                Actor::Automation
+            } else {
+                actor
+            };
+            if let Some(detail) = self.retire_when_done(retire_actor, stream_id) {
+                if let Actor::Agent { session_id } = actor
+                    && self
+                        .lock()
+                        .ok()
+                        .and_then(|conn| {
+                            crate::sessions::store::load_session(&conn, session_id)
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some_and(|session| session.stream_id == stream_id)
+                {
+                    self.defer_retirement(stream_id, session_id);
+                }
+                tracing::info!(%stream_id, %detail, "done stream worktree retained");
             }
-            tracing::info!(%stream_id, %detail, "done stream worktree retained");
         }
         if result.is_ok() && policy.wakes_runner {
             self.runner_signal.notify();
@@ -677,6 +776,10 @@ impl Core {
                 }
             }
             Action::ClearReviewComments { stream_id } => self.clear_review_comments(id, stream_id),
+            Action::SyncReviewCommentsToGithub {
+                stream_id,
+                comment_ids,
+            } => self.sync_review_comments_to_github(id, stream_id, &comment_ids),
             Action::AddReviewComment {
                 stream_id,
                 path,
@@ -888,23 +991,30 @@ impl Core {
                 files,
                 model,
                 effort,
-            } => self.start_session(
-                id,
-                &crate::sessions::SessionLaunch {
-                    provider,
-                    stream_id,
-                    prompt: &prompt,
-                    files: &files,
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    task: None,
-                    approval_level,
-                    execution_policy,
-                    preview_setup: false,
-                    workflow_memory: false,
-                    purpose: crate::sessions::LaunchPurpose::Chat,
-                },
-            ),
+            } => {
+                if matches!(actor, Actor::Agent { .. }) {
+                    self.validate_agent_model(provider, model.as_deref())?;
+                }
+                let approval_level =
+                    self.resolve_agent_approval_level(actor, provider, approval_level)?;
+                self.start_session(
+                    id,
+                    &crate::sessions::SessionLaunch {
+                        provider,
+                        stream_id,
+                        prompt: &prompt,
+                        files: &files,
+                        model: model.as_deref(),
+                        effort: effort.as_deref(),
+                        task: None,
+                        approval_level,
+                        execution_policy,
+                        preview_setup: false,
+                        workflow_memory: false,
+                        purpose: crate::sessions::LaunchPurpose::Chat,
+                    },
+                )
+            }
             Action::SuggestSessionFollowUp {
                 session_id,
                 turn_id,
@@ -916,35 +1026,51 @@ impl Core {
                 files,
                 model,
                 effort,
-            } => self.send_follow_up(
-                id,
-                session_id,
-                &text,
-                &files,
-                crate::sessions::TurnOptions {
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    purpose: crate::sessions::TurnPurpose::Message,
-                    approval_level,
-                },
-            ),
+            } => {
+                if matches!(actor, Actor::Agent { .. }) && model.is_some() {
+                    let provider =
+                        crate::sessions::store::require_session(&*self.lock()?, session_id)?
+                            .provider;
+                    self.validate_agent_model(provider, model.as_deref())?;
+                }
+                self.send_follow_up(
+                    id,
+                    session_id,
+                    &text,
+                    &files,
+                    crate::sessions::TurnOptions {
+                        model: model.as_deref(),
+                        effort: effort.as_deref(),
+                        purpose: crate::sessions::TurnPurpose::Message,
+                        approval_level,
+                    },
+                )
+            }
             Action::RetrySession {
                 approval_level,
                 session_id,
                 model,
                 effort,
-            } => self.send_follow_up(
-                id,
-                session_id,
-                "Continue where you left off.",
-                &[],
-                crate::sessions::TurnOptions {
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    purpose: crate::sessions::TurnPurpose::Message,
-                    approval_level,
-                },
-            ),
+            } => {
+                if matches!(actor, Actor::Agent { .. }) && model.is_some() {
+                    let provider =
+                        crate::sessions::store::require_session(&*self.lock()?, session_id)?
+                            .provider;
+                    self.validate_agent_model(provider, model.as_deref())?;
+                }
+                self.send_follow_up(
+                    id,
+                    session_id,
+                    "Continue where you left off.",
+                    &[],
+                    crate::sessions::TurnOptions {
+                        model: model.as_deref(),
+                        effort: effort.as_deref(),
+                        purpose: crate::sessions::TurnPurpose::Message,
+                        approval_level,
+                    },
+                )
+            }
             Action::CancelRefillResume { session_id } => self.cancel_refill_resume(id, session_id),
             Action::ResumeAfterRefill { session_id } => self.resume_after_refill(id, session_id),
             Action::SteerSession {
@@ -989,7 +1115,35 @@ impl Core {
             Action::StartLocalReview {
                 stream_id,
                 provider,
-            } => self.start_local_review(id, stream_id, provider),
+                model,
+                effort,
+                approval_level,
+            } => {
+                if matches!(actor, Actor::Agent { .. })
+                    && let Some(model) = &model
+                {
+                    let models = self.list_models(provider)?;
+                    if !models.iter().any(|option| option.id == *model) {
+                        let available = models
+                            .into_iter()
+                            .map(|option| option.id)
+                            .collect::<Vec<_>>();
+                        return Err(CoreError::invalid(format!(
+                            "Unknown model '{model}'. Available models: {}",
+                            available.join(", ")
+                        )));
+                    }
+                }
+                self.start_local_review(
+                    id,
+                    actor,
+                    stream_id,
+                    provider,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    approval_level,
+                )
+            }
             Action::StartBuilding { stream_id } => {
                 self.start_building(id, crate::policy::agent_session(actor)?, stream_id)
             }
@@ -1016,38 +1170,11 @@ impl Core {
                 effort,
                 approval_level,
             } => {
-                if matches!(actor, Actor::Agent { .. })
-                    && let Some(model) = &model
-                {
-                    let models = self.list_models(provider)?;
-                    if !models.iter().any(|option| option.id == *model) {
-                        let available = models
-                            .into_iter()
-                            .map(|option| option.id)
-                            .collect::<Vec<_>>();
-                        return Err(CoreError::invalid(format!(
-                            "Unknown model '{model}'. Available models: {}",
-                            available.join(", ")
-                        )));
-                    }
+                if matches!(actor, Actor::Agent { .. }) {
+                    self.validate_agent_model(provider, model.as_deref())?;
                 }
-                let approval_level = if let Actor::Agent { session_id } = actor {
-                    let level = if let Some(level) = approval_level {
-                        level
-                    } else {
-                        let parent =
-                            crate::sessions::store::require_session(&*self.lock()?, session_id)?;
-                        if parent.provider == provider {
-                            parent.approval_level
-                        } else {
-                            None
-                        }
-                        .unwrap_or_else(|| crate::sessions::ApprovalLevel::default_for(provider))
-                    };
-                    Some(level)
-                } else {
-                    approval_level
-                };
+                let approval_level =
+                    self.resolve_agent_approval_level(actor, provider, approval_level)?;
                 self.start_stream_work(
                     id,
                     stream_id,
@@ -1055,6 +1182,7 @@ impl Core {
                     model.as_deref(),
                     effort.as_deref(),
                     approval_level,
+                    matches!(actor, Actor::Human),
                 )
             }
             Action::StartIssueWork {
@@ -1194,19 +1322,27 @@ impl Core {
                 workflow_id,
                 provider,
                 comment_ids,
-            } => self.start_workflow_in_stream(
-                id,
-                stream_id,
-                workflow_id,
-                provider,
-                comment_ids.as_deref().unwrap_or_default(),
-            ),
+            } => {
+                let agent_stream = self.actor_agent_stream(actor)?;
+                self.start_workflow_in_stream(
+                    id,
+                    stream_id,
+                    workflow_id,
+                    provider,
+                    comment_ids.as_deref().unwrap_or_default(),
+                    agent_stream,
+                )
+            }
             Action::RunWorkflowNow {
                 workflow_id,
                 request_id,
-            } => self.run_workflow_now(id, workflow_id, &request_id),
+            } => {
+                let agent_stream = self.actor_agent_stream(actor)?;
+                self.run_workflow_now(id, workflow_id, &request_id, agent_stream)
+            }
             Action::RetryWorkflowRun { run_id, request_id } => {
-                self.retry_workflow_run(id, run_id, &request_id)
+                let agent_stream = self.actor_agent_stream(actor)?;
+                self.retry_workflow_run(id, run_id, &request_id, agent_stream)
             }
             Action::AdmitWorkflowRun { workflow_id } => self.admit_workflow_run(id, workflow_id),
             Action::AdvanceWorkflowRun { run_id } => self.advance_workflow_run(id, run_id),
@@ -1217,7 +1353,12 @@ impl Core {
             Action::AttachWorkflow {
                 stream_id,
                 workflow_id,
-            } => self.attach_workflow(id, stream_id, workflow_id),
+            } => self.attach_workflow(
+                id,
+                stream_id,
+                workflow_id,
+                matches!(actor, Actor::Agent { .. }),
+            ),
             Action::SetRepositoryWorkflow {
                 repository_id,
                 workflow_id,
@@ -1227,7 +1368,13 @@ impl Core {
                 run_id,
                 visit,
                 choice,
-            } => self.continue_stream_run(id, run_id, visit, choice),
+            } => self.continue_stream_run(
+                id,
+                run_id,
+                visit,
+                choice,
+                matches!(actor, Actor::Agent { .. }),
+            ),
             Action::StopStreamRun { run_id } => self.stop_stream_run(id, run_id),
             Action::AdvanceStreamRun { run_id } => self.advance_stream_run(id, run_id),
             Action::SaveSharedNode {
@@ -1314,6 +1461,20 @@ impl Core {
         }
     }
 
+    fn actor_agent_stream(&self, actor: Actor) -> Result<Option<StreamId>, CoreError> {
+        match actor {
+            Actor::Agent { session_id } => Ok(Some(
+                session_store::require_session(&*self.lock()?, session_id)?.stream_id,
+            )),
+            Actor::Human
+            | Actor::Hook
+            | Actor::Sync
+            | Actor::Automation
+            | Actor::Source { .. }
+            | Actor::External { .. } => Ok(None),
+        }
+    }
+
     /// Runs `write` in a transaction and completes the action log entry in it.
     pub(crate) fn commit<F>(&self, id: ActionId, write: F) -> Result<ActionOutcome, CoreError>
     where
@@ -1342,6 +1503,51 @@ impl Core {
             payload,
             occurred_at: self.now(),
         }
+    }
+
+    fn validate_agent_model(
+        &self,
+        provider: crate::sessions::SessionProvider,
+        model: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let Some(model) = model else {
+            return Ok(());
+        };
+        let models = self.list_models(provider)?;
+        if !models.iter().any(|option| option.id == model) {
+            let available = models
+                .into_iter()
+                .map(|option| option.id)
+                .collect::<Vec<_>>();
+            return Err(CoreError::invalid(format!(
+                "Unknown model '{model}'. Available models: {}",
+                available.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    fn resolve_agent_approval_level(
+        &self,
+        actor: Actor,
+        provider: crate::sessions::SessionProvider,
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+    ) -> Result<Option<crate::sessions::ApprovalLevel>, CoreError> {
+        let Actor::Agent { session_id } = actor else {
+            return Ok(approval_level);
+        };
+        let level = if let Some(level) = approval_level {
+            level
+        } else {
+            let parent = crate::sessions::store::require_session(&*self.lock()?, session_id)?;
+            if parent.provider == provider {
+                parent.approval_level
+            } else {
+                None
+            }
+            .unwrap_or_else(|| crate::sessions::ApprovalLevel::default_for(provider))
+        };
+        Ok(Some(level))
     }
 
     fn register_repository(&self, id: ActionId, path: &str) -> Result<ActionOutcome, CoreError> {
@@ -1609,7 +1815,7 @@ impl Core {
                         .snapshot
                         .apply_file_exclusions(&repository.excluded_files)?;
                 }
-                crate::pulls::store::save_snapshot(tx, &pull_request)?;
+                crate::pulls::store::save_stored_snapshot(tx, &pull_request)?;
             }
             db::insert_event(
                 tx,

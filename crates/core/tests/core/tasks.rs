@@ -41,6 +41,7 @@ fn start_typed(
                 definition_id: definition.id,
                 purpose: mergetray_core::prompts::AgentTaskKind::AddressReview,
                 snapshot: None,
+                comment_ids: Vec::new(),
             },
             provider: mergetray_core::sessions::SessionProvider::Codex,
             rows: 24,
@@ -185,6 +186,10 @@ pub(super) fn reopen(h: &mut Harness, database: &Path) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises typed contract lifecycle and restart persistence in one fixture"
+)]
 fn task_edits_and_restart_preserve_results_and_interrupt_pending_contracts() {
     use mergetray_core::sessions::{SessionProvider, TaskResultStatus};
     let mut h = harness();
@@ -207,6 +212,7 @@ fn task_edits_and_restart_preserve_results_and_interrupt_pending_contracts() {
                 definition_id: definition.id,
                 purpose: mergetray_core::prompts::AgentTaskKind::AddressReview,
                 snapshot: None,
+                comment_ids: Vec::new(),
             },
             provider: SessionProvider::Pi,
             rows: 24,
@@ -280,6 +286,7 @@ fn task_edits_and_restart_preserve_results_and_interrupt_pending_contracts() {
             definition_id: definition.id,
             purpose: mergetray_core::prompts::AgentTaskKind::AddressReview,
             snapshot: None,
+            comment_ids: Vec::new(),
         },
         provider: SessionProvider::ClaudeCode,
         rows: 24,

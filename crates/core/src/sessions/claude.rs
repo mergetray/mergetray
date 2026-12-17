@@ -185,7 +185,7 @@ mod tests {
             "claude",
             &format!(
                 r#"#!/bin/sh
-mode=$(stat -f '%Lp' "$PWD" 2>/dev/null || stat -c '%a' "$PWD")
+mode=$(stat -c '%a' "$PWD" 2>/dev/null || stat -f '%Lp' "$PWD")
 printf 'CWD=%s MODE=%s ARGS=%s\n' "$PWD" "$mode" "$*" >> '{}'
 cat > '{}'
 printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"mergetray-models","response":{{"models":[{{"value":"default","resolvedModel":"claude-opus-9-1[1m]","displayName":"Default (recommended)"}},{{"value":"opus","resolvedModel":"claude-opus-9-1","displayName":"Opus 9.1"}},{{"value":"fable","resolvedModel":"claude-fable-9-2","displayName":"Fable 9.2"}},{{"value":"sonnet","resolvedModel":"claude-sonnet-9-1","displayName":"Sonnet 9.1"}},{{"value":"haiku","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Haiku 4.5"}},{{"value":"claude-opus-4-6","resolvedModel":"claude-opus-4-6","displayName":"Opus 4.6","overflow":true}}]}}}}}}\n'

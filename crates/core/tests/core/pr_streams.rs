@@ -313,7 +313,7 @@ fn re_review_after_push(
             .contains("Commit or discard changes")
     );
     assert_eq!(
-        h.core.action_log(1).unwrap().first().unwrap().status,
+        h.log("re_review_pull_request").first().unwrap().status,
         ActionStatus::Failed
     );
     std::fs::remove_file(path.join("uncommitted.txt")).unwrap();

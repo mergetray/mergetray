@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{PullRequest, PullRequestState};
+use super::PullRequest;
 use crate::domain::RepoRef;
 use crate::error::CoreError;
 use crate::ids::{PullRequestId, StreamId};
@@ -40,12 +40,19 @@ pub(crate) fn insert(conn: &Connection, pull_request: &PullRequest) -> Result<()
         ],
     )?;
     remember_engagement(conn, pull_request)?;
+    crate::review_comments::sync_github_threads(
+        conn,
+        pull_request.stream_id,
+        &pull_request.snapshot,
+        pull_request.fetched_at,
+    )?;
     Ok(())
 }
 
 /// Drops a pull request, when a new one takes the place of one closed without merging.
-pub(crate) fn delete(conn: &Connection, id: PullRequestId) -> Result<(), CoreError> {
-    let _rows = conn.execute("DELETE FROM pull_requests WHERE id = ?1", params![id])?;
+pub(crate) fn delete(conn: &Connection, pull: &PullRequest) -> Result<(), CoreError> {
+    crate::review_comments::prune_github_threads(conn, pull.stream_id, &[])?;
+    let _rows = conn.execute("DELETE FROM pull_requests WHERE id = ?1", [pull.id])?;
     Ok(())
 }
 
@@ -54,14 +61,45 @@ pub(crate) fn move_to_stream(
     id: PullRequestId,
     stream_id: StreamId,
 ) -> Result<(), CoreError> {
+    let previous = load(conn, id)?;
+    if let Some(pull) = &previous
+        && pull.stream_id != stream_id
+        && crate::review_comments::github_threads_selected(conn, pull.stream_id)?
+    {
+        return Err(CoreError::invalid(
+            "Wait for the review or addressing run on this pull request's comments to finish before moving it.",
+        ));
+    }
     let _rows = conn.execute(
         "UPDATE pull_requests SET stream_id = ?2 WHERE id = ?1",
         params![id, stream_id],
     )?;
+    if let Some(pull) = previous {
+        // The rows move as they are: the stored snapshot is not a fresh
+        // observation, so replaying it could undo a confirmed change.
+        crate::review_comments::move_github_threads(conn, pull.stream_id, stream_id)?;
+    }
     Ok(())
 }
 
+/// Records a freshly observed snapshot and projects its review threads.
 pub(crate) fn save_snapshot(
+    conn: &Connection,
+    pull_request: &PullRequest,
+) -> Result<(), CoreError> {
+    save_stored_snapshot(conn, pull_request)?;
+    crate::review_comments::sync_github_threads(
+        conn,
+        pull_request.stream_id,
+        &pull_request.snapshot,
+        pull_request.fetched_at,
+    )?;
+    Ok(())
+}
+
+/// Rewrites a snapshot derived from the stored one (such as recomputed
+/// filtered counts) without treating its review threads as new observations.
+pub(crate) fn save_stored_snapshot(
     conn: &Connection,
     pull_request: &PullRequest,
 ) -> Result<(), CoreError> {
@@ -166,11 +204,12 @@ pub(crate) fn stack_base(
 }
 
 pub(crate) fn open(conn: &Connection) -> Result<Vec<PullRequest>, CoreError> {
-    let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM pull_requests WHERE state = ?1 ORDER BY created_at, id"
+    // Literal `'open'` lets SQLite use the `pull_requests_open` partial index.
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM pull_requests WHERE state = 'open' ORDER BY created_at, id"
     ))?;
     Ok(statement
-        .query_map(params![PullRequestState::Open], from_row)?
+        .query_map([], from_row)?
         .collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -182,4 +221,58 @@ fn remember_engagement(conn: &Connection, pull: &PullRequest) -> Result<(), Core
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_skips_historical_closed_and_merged_pull_requests() {
+        let mut conn = crate::db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(
+            r#"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+               INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
+                                          snapshot_json, fetched_at, created_at)
+               SELECT printf('00000000-0000-7000-c000-%012d', i),
+                      printf('00000000-0000-7000-8000-%012d', i),
+                      'acme', 'widgets', i,
+                      CASE WHEN i IN (500, 1500) THEN 'open'
+                           WHEN i % 2 = 0 THEN 'merged' ELSE 'closed' END,
+                      json_set('{"title":"PR","url":"","isDraft":false,"viewerIsAuthor":true,
+                                 "reviewRequestedFromViewer":false,"approvedBy":[],"changesRequestedBy":[],
+                                 "reviewRequestedFrom":[],"checks":{"state":"none","passed":0,"failed":0,
+                                 "pending":0,"failing":[]},"mergeable":"unknown","mergeState":"",
+                                 "autoMerge":false,"additions":0,"deletions":0,"changedFiles":0,"updatedAt":""}',
+                               '$.number', i,
+                               '$.state', CASE WHEN i IN (500, 1500) THEN 'open'
+                                               WHEN i % 2 = 0 THEN 'merged' ELSE 'closed' END,
+                               '$.headBranch', 'branch-' || i, '$.baseBranch', 'main', '$.headSha', 'sha'),
+                      1000, i
+               FROM n;"#,
+        )
+        .unwrap();
+
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = std::sync::Arc::clone(&steps);
+        conn.progress_handler(
+            100,
+            Some(move || {
+                let _previous = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let pulls = open(&conn).unwrap();
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+
+        let numbers: Vec<u32> = pulls.iter().map(|pull| pull.snapshot.number).collect();
+        assert_eq!(numbers, vec![500, 1500]);
+        let hundreds = steps.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            hundreds < 10,
+            "open() took {hundreds} hundred VM steps instead of using a partial open index"
+        );
+    }
 }

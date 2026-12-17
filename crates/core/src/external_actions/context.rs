@@ -15,6 +15,8 @@ use crate::context_comments::ContextThread;
 use crate::error::CoreError;
 use crate::ids::{ContextCommentId, SessionId, StreamId};
 
+use super::SessionToolScope;
+
 #[derive(Deserialize)]
 #[serde(
     tag = "tool",
@@ -24,7 +26,9 @@ use crate::ids::{ContextCommentId, SessionId, StreamId};
     deny_unknown_fields
 )]
 enum Request {
-    ReadContext {},
+    ReadContext {
+        stream_id: Option<StreamId>,
+    },
     EditContext {
         doc: Option<String>,
         section: Option<String>,
@@ -38,10 +42,12 @@ enum Request {
         path: String,
     },
     ContextHistory {
+        stream_id: Option<StreamId>,
         #[serde(default = "default_versions")]
         limit: usize,
     },
     ListContextComments {
+        stream_id: Option<StreamId>,
         #[serde(default)]
         include_resolved: bool,
     },
@@ -169,12 +175,18 @@ pub(super) fn call(
     core: &Core,
     session_id: SessionId,
     stream_id: StreamId,
+    scope: SessionToolScope,
     name: &str,
     args: &Value,
 ) -> Result<Value, CoreError> {
     let request: Request = super::parse_request(name, args)?;
     match request {
-        Request::ReadContext {} => core.read_context(stream_id),
+        Request::ReadContext {
+            stream_id: target_stream,
+        } => {
+            let target_id = super::resolve_read_stream(core, stream_id, scope, target_stream)?;
+            core.read_context(target_id)
+        }
         Request::EditContext {
             doc,
             section,
@@ -233,9 +245,13 @@ pub(super) fn call(
         Request::AddContextImage { path } => {
             add_context_image_tool(core, session_id, stream_id, &path)
         }
-        Request::ContextHistory { limit } => {
+        Request::ContextHistory {
+            stream_id: target_stream,
+            limit,
+        } => {
+            let target_id = super::resolve_read_stream(core, stream_id, scope, target_stream)?;
             let versions: Vec<Value> = core
-                .context_history(stream_id)?
+                .context_history(target_id)?
                 .into_iter()
                 .take(limit)
                 .map(|version| {
@@ -257,7 +273,9 @@ pub(super) fn call(
         | Request::AddContextComment { .. }
         | Request::EditContextComment { .. }
         | Request::ReactToContextComment { .. }
-        | Request::ResolveContextThread { .. }) => comments(core, session_id, stream_id, request),
+        | Request::ResolveContextThread { .. }) => {
+            comments(core, session_id, stream_id, scope, request)
+        }
     }
 }
 
@@ -266,19 +284,24 @@ fn comments(
     core: &Core,
     session_id: SessionId,
     stream_id: StreamId,
+    scope: SessionToolScope,
     request: Request,
 ) -> Result<Value, CoreError> {
     let actor = Actor::Agent { session_id };
     match request {
-        Request::ListContextComments { include_resolved } => {
-            let threads = core.context_threads(stream_id)?;
+        Request::ListContextComments {
+            stream_id: target_stream,
+            include_resolved,
+        } => {
+            let target_id = super::resolve_read_stream(core, stream_id, scope, target_stream)?;
+            let threads = core.context_threads(target_id)?;
             let resolved = threads.iter().filter(|t| t.resolved_at.is_some()).count();
             let shown: Vec<Value> = threads
                 .iter()
                 .filter(|t| include_resolved || t.resolved_at.is_none())
                 .map(|t| thread_json(t, session_id))
                 .collect();
-            let revision = core.read_context(stream_id)?.get("revision").cloned();
+            let revision = core.read_context(target_id)?.get("revision").cloned();
             Ok(json!({
                 "revision": revision,
                 "threads": shown,
@@ -351,7 +374,7 @@ fn comments(
             ))?;
             Ok(json!({ "threadId": thread, "resolved": !reopen }))
         }
-        Request::ReadContext {}
+        Request::ReadContext { .. }
         | Request::EditContext { .. }
         | Request::AddContextImage { .. }
         | Request::ContextHistory { .. } => Err(CoreError::invalid("Not a comment tool.")),

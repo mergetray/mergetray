@@ -791,11 +791,8 @@ fn select_permission(request: &Value, kinds: &[&str]) -> Value {
 /// unavailable to this session type.
 fn is_mergetray_mcp_tool(tool: &Value, task: Option<&AgentTask>) -> bool {
     let scope = crate::external_actions::SessionToolScope {
-        ordinary: false,
-        preview_setup: false,
         active_review: matches!(task, Some(AgentTask::LocalReview { .. })),
-        workflow_memory: false,
-        cross_stream_and_automation: false,
+        ..crate::external_actions::SessionToolScope::default()
     };
     field(tool, "kind").as_str() == Some("other")
         && field(tool, "name")
