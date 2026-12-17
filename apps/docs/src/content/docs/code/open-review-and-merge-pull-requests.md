@@ -5,7 +5,7 @@ sidebar:
   order: 6
 ---
 
-Open the stream’s **Pull Request** tab and choose **Create PR**. MergeTray drafts a title and description using the repository’s pull request template when one is present, or a standard summary otherwise. Read the proposed title and description and edit them for the reviewer. The description opens in **Preview**, formatted as it will look on GitHub, and you can edit it there; the **Markdown** tab shows and edits the same text as Markdown. If editing in Preview would change Markdown you didn’t touch, Preview is read-only and you edit in **Markdown** instead. Choose **Write it myself** if you want to start writing while the agent is drafting.
+Open the stream’s **Pull Request** tab and choose **Create PR**. MergeTray drafts a title and description using the repository’s pull request template when one is present, or a standard summary otherwise. Read the proposed title and description and edit them for the reviewer. The description opens in **Preview**, formatted as it will look on GitHub, and you can edit it there; the **Markdown** tab shows and edits the same text as Markdown. An edit in Preview may tidy the Markdown’s formatting, such as bullet markers or table spacing, without changing how it looks. If it would change how parts you didn’t touch look on GitHub, such as lines wrapped within a paragraph, Preview is read-only and you edit in **Markdown** instead. Choose **Write it myself** if you want to start writing while the agent is drafting.
 
 ## Choose what to publish
 
