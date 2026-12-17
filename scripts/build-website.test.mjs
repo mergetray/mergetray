@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { buildWebsite } from "./build-website.mjs";
+import { buildWebsite, writeSitemap } from "./build-website.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -74,4 +74,36 @@ test("website build fails fast when PUBLISH_UPDATES=true without GH_TOKEN and GI
     }),
     /GH_TOKEN and GITHUB_REPOSITORY/,
   );
+});
+
+test("writeSitemap indexes site and docs pages while excluding demo and 404 pages", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "mergetray-sitemap-test-"));
+  try {
+    const output = pathToFileURL(`${tempDir}/`);
+    await mkdir(join(tempDir, "updates"), { recursive: true });
+    await mkdir(join(tempDir, "docs", "installation"), { recursive: true });
+    await mkdir(join(tempDir, "demo"), { recursive: true });
+    await writeFile(join(tempDir, "index.html"), "<!doctype html>");
+    await writeFile(join(tempDir, "updates", "index.html"), "<!doctype html>");
+    await writeFile(join(tempDir, "docs", "index.html"), "<!doctype html>");
+    await writeFile(
+      join(tempDir, "docs", "installation", "index.html"),
+      "<!doctype html>",
+    );
+    await writeFile(join(tempDir, "docs", "404.html"), "<!doctype html>");
+    await writeFile(join(tempDir, "demo", "index.html"), "<!doctype html>");
+
+    await writeSitemap(output);
+
+    const xml = await readFile(join(tempDir, "sitemap.xml"), "utf8");
+    const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+    assert.deepEqual(locs, [
+      "https://mergetray.com/",
+      "https://mergetray.com/docs/",
+      "https://mergetray.com/docs/installation/",
+      "https://mergetray.com/updates/",
+    ]);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });
