@@ -17,6 +17,7 @@ import {
   queryKeys,
   requestStateRefresh,
   useDispatch,
+  useSnoozeWakeups,
   useStateChangeSubscription,
   useStreamDetail,
 } from "./queries";
@@ -477,6 +478,223 @@ it("refreshes environment inspection immediately when active stream work finishe
     expect(inspect).toHaveBeenCalledTimes(1);
   } finally {
     stopEnv();
+    client.clear();
+  }
+});
+
+function watchQuery(client: QueryClient, queryKey: readonly unknown[]) {
+  const fetcher = vi.fn(() => Promise.resolve("fresh"));
+  client.setQueryData(queryKey, "before");
+  const stop = new QueryObserver(client, {
+    queryKey,
+    queryFn: fetcher,
+    staleTime: Infinity,
+  }).subscribe(() => undefined);
+  return { fetcher, stop };
+}
+
+it("does not invalidate static, tool, or unrelated git queries on non-git actions", async () => {
+  vi.useFakeTimers();
+  dispatch.mockResolvedValueOnce({ type: "sources_read_changed", stream });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const watched = {
+    streams: watchQuery(client, queryKeys.streams),
+    stream: watchQuery(client, queryKeys.stream("a")),
+    image: watchQuery(client, queryKeys.sessionImage("s", "a.png")),
+    avatar: watchQuery(client, queryKeys.pullRequestAvatar("https://example.com/a.png")),
+    mermaid: watchQuery(client, ["mermaid", "graph TD; A-->B"]),
+    telemetry: watchQuery(client, queryKeys.launchTelemetryStatus),
+    suggestion: watchQuery(client, queryKeys.sessionSuggestion("s", "t1")),
+    draft: watchQuery(client, queryKeys.pullRequestDraft("a")),
+    models: watchQuery(client, queryKeys.models("codex")),
+    agentTools: watchQuery(client, queryKeys.agentTools),
+    observationTools: watchQuery(client, queryKeys.observationTools),
+    diagnostics: watchQuery(client, queryKeys.diagnostics),
+    updates: watchQuery(client, queryKeys.appUpdateStatus),
+    promptCommands: watchQuery(client, queryKeys.promptCommands("a", "codex")),
+    promptFiles: watchQuery(client, queryKeys.promptFiles("a", "codex", "")),
+    environment: watchQuery(client, queryKeys.environment("a")),
+    streamCode: watchQuery(client, queryKeys.streamCode("a", { type: "branch" })),
+  };
+  try {
+    const mutation = new MutationObserver(client, dispatchOptions(client));
+    await mutation.mutate({
+      type: "set_sources_read",
+      streamId: "a",
+      sources: [],
+      read: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(watched.streams.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.stream.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.image.fetcher).not.toHaveBeenCalled();
+    expect(watched.avatar.fetcher).not.toHaveBeenCalled();
+    expect(watched.mermaid.fetcher).not.toHaveBeenCalled();
+    expect(watched.telemetry.fetcher).not.toHaveBeenCalled();
+    expect(watched.suggestion.fetcher).not.toHaveBeenCalled();
+    expect(watched.draft.fetcher).not.toHaveBeenCalled();
+    expect(watched.models.fetcher).not.toHaveBeenCalled();
+    expect(watched.agentTools.fetcher).not.toHaveBeenCalled();
+    expect(watched.observationTools.fetcher).not.toHaveBeenCalled();
+    expect(watched.diagnostics.fetcher).not.toHaveBeenCalled();
+    expect(watched.updates.fetcher).not.toHaveBeenCalled();
+    expect(watched.promptCommands.fetcher).not.toHaveBeenCalled();
+    expect(watched.promptFiles.fetcher).not.toHaveBeenCalled();
+    expect(watched.environment.fetcher).not.toHaveBeenCalled();
+    expect(watched.streamCode.fetcher).not.toHaveBeenCalled();
+  } finally {
+    for (const entry of Object.values(watched)) entry.stop();
+    client.clear();
+  }
+});
+
+it("scopes environment and stream-code invalidation to affected actions and streams", async () => {
+  vi.useFakeTimers();
+  dispatch
+    .mockResolvedValueOnce({ type: "changes_committed", stream, sha: "abc123" })
+    .mockResolvedValueOnce({ type: "review_comments_changed", stream, commentId: "c1" })
+    .mockResolvedValueOnce({
+      type: "update_status_changed",
+      status: {
+        configured: true,
+        currentVersion: "1.0.0",
+        phase: "up_to_date",
+        update: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        error: null,
+        runningTerminals: 0,
+        runningStreams: 0,
+      },
+    })
+    .mockResolvedValueOnce({ type: "setup_terminal_closed", terminalId: "term-1" });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const watched = {
+    envA: watchQuery(client, queryKeys.environment("a")),
+    envB: watchQuery(client, queryKeys.environment("b")),
+    codeA: watchQuery(client, queryKeys.streamCode("a", { type: "branch" })),
+    codeB: watchQuery(client, queryKeys.streamCode("b", { type: "branch" })),
+    updates: watchQuery(client, queryKeys.appUpdateStatus),
+    agentTools: watchQuery(client, queryKeys.agentTools),
+  };
+  try {
+    const mutation = new MutationObserver(client, dispatchOptions(client));
+    await mutation.mutate({
+      type: "commit_changes",
+      streamId: "a",
+      paths: ["src/a.ts"],
+      title: "Commit",
+      body: "",
+      staged: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(watched.envA.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.codeA.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.envB.fetcher).not.toHaveBeenCalled();
+    expect(watched.codeB.fetcher).not.toHaveBeenCalled();
+
+    await mutation.mutate({
+      type: "add_review_comment",
+      streamId: "a",
+      path: "src/a.ts",
+      side: "new",
+      line: 1,
+      lineText: "const a = 1;",
+      body: "Nice",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(watched.envA.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.codeA.fetcher).toHaveBeenCalledTimes(2);
+    expect(watched.codeB.fetcher).not.toHaveBeenCalled();
+
+    await mutation.mutate({ type: "check_for_updates" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(watched.updates.fetcher).toHaveBeenCalledTimes(1);
+
+    await mutation.mutate({ type: "close_setup_terminal", terminalId: "term-1" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(watched.agentTools.fetcher).toHaveBeenCalledTimes(1);
+  } finally {
+    for (const entry of Object.values(watched)) entry.stop();
+    client.clear();
+  }
+});
+
+it("skips diagrams, suggestions, drafts, telemetry, and prompt commands on state refresh while refreshing open file autocomplete", async () => {
+  vi.useFakeTimers();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const watched = {
+    streams: watchQuery(client, queryKeys.streams),
+    mermaid: watchQuery(client, ["mermaid", "graph TD; A-->B"]),
+    suggestion: watchQuery(client, queryKeys.sessionSuggestion("s", "t1")),
+    telemetry: watchQuery(client, queryKeys.launchTelemetryStatus),
+    draft: watchQuery(client, queryKeys.pullRequestDraft("a")),
+    promptCommands: watchQuery(client, queryKeys.promptCommands("a", "codex")),
+    promptFiles: watchQuery(client, queryKeys.promptFiles("a", "codex", "")),
+  };
+  try {
+    requestStateRefresh(client);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(watched.streams.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.promptFiles.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.mermaid.fetcher).not.toHaveBeenCalled();
+    expect(watched.suggestion.fetcher).not.toHaveBeenCalled();
+    expect(watched.telemetry.fetcher).not.toHaveBeenCalled();
+    expect(watched.draft.fetcher).not.toHaveBeenCalled();
+    expect(watched.promptCommands.fetcher).not.toHaveBeenCalled();
+  } finally {
+    for (const entry of Object.values(watched)) entry.stop();
+    client.clear();
+  }
+});
+
+it("only invalidates stream and pull request queries when a snooze wakes", async () => {
+  const { mockBackend } = await import("./mock");
+  const sample = (await mockBackend.listStreams())[0];
+  expect(sample).toBeDefined();
+  if (sample === undefined) return;
+  vi.useFakeTimers();
+  vi.setSystemTime(10_000);
+  const waking = {
+    ...sample,
+    status: {
+      ...sample.status,
+      snooze: {
+        ...sample.status.snooze,
+        effective: {
+          source: { id: sample.stream.id, title: sample.stream.title },
+          scope: "stream" as const,
+          snoozedAt: 0,
+          wake: { kind: "time" as const, at: 15_000 },
+        },
+      },
+    },
+  };
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const watched = {
+    streams: watchQuery(client, queryKeys.streams),
+    stream: watchQuery(client, queryKeys.stream(sample.stream.id)),
+    pulls: watchQuery(client, queryKeys.pullRequests),
+    image: watchQuery(client, queryKeys.sessionImage("s", "a.png")),
+    mermaid: watchQuery(client, ["mermaid", "graph TD; A-->B"]),
+    environment: watchQuery(client, queryKeys.environment(sample.stream.id)),
+  };
+  function Probe() {
+    useSnoozeWakeups([waking]);
+    return null;
+  }
+  mount(client, Probe);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(6_500));
+    expect(watched.streams.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.stream.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.pulls.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.image.fetcher).not.toHaveBeenCalled();
+    expect(watched.mermaid.fetcher).not.toHaveBeenCalled();
+    expect(watched.environment.fetcher).not.toHaveBeenCalled();
+  } finally {
+    for (const entry of Object.values(watched)) entry.stop();
     client.clear();
   }
 });

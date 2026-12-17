@@ -24,8 +24,9 @@ vi.mock("../api/queries", async (original) => ({
   useSessionDetail: () => ({ data: detail, isSuccess: true, isPending: false, isError: false }),
   useDispatch: () => ({ mutate, isPending: false }),
 }));
+const composerRender = vi.fn(() => null);
 vi.mock("./SessionComposer", () => ({
-  SessionComposer: () => null,
+  SessionComposer: () => composerRender(),
 }));
 
 const detail: SessionDetail = {
@@ -153,6 +154,7 @@ afterEach(async () => {
   detail.summary.session.state = "working";
   detail.summary.session.currentTurnId = null;
   mutate.mockReset();
+  composerRender.mockClear();
   onSessionEvent = undefined;
   localStorage.clear();
   vi.restoreAllMocks();
@@ -281,4 +283,93 @@ it.each([
   expect(work.contains(image)).toBe(false);
   expect(image.compareDocumentPosition(work) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(work.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("does not re-render the composer when streaming tokens arrive", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.summary.session.currentTurnId = "turn";
+  let frame: FrameRequestCallback | undefined;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frame = callback;
+    return 1;
+  });
+  vi.stubGlobal("cancelAnimationFrame", () => {
+    frame = undefined;
+  });
+  await mountSession();
+  const rendersAfterMount = composerRender.mock.calls.length;
+
+  for (const chunk of ["Hello ", "world", "\n```js\n", "const x = 1;"]) {
+    await update(() => onSessionEvent?.({ type: "agent_delta", itemId: "message", delta: chunk }));
+    await update(() => frame?.(16));
+  }
+
+  expect(scroller.querySelector(".message-streaming")?.textContent).toContain("const x = 1;");
+  expect(composerRender).toHaveBeenCalledTimes(rendersAfterMount);
+});
+
+it("keeps the turn subtree mounted when the active turn finishes", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.items = [
+    {
+      itemId: "answer",
+      turnId: "turn",
+      completedAt: 2,
+      item: {
+        type: "agent_message",
+        text: "```mermaid\ngraph TD;\nA-->B;\n```",
+        finalAnswer: true,
+      },
+    },
+  ];
+  detail.summary.session.currentTurnId = "turn";
+  detail.summary.session.state = "working";
+
+  const client = new QueryClient();
+  root = createRoot(host);
+  const renderView = () => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <SessionView
+          sessionId="session"
+          sessions={[detail.summary.session]}
+          reviewCode={null}
+          onShowComment={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+  };
+  await update(renderView);
+
+  const toggleButton = () =>
+    [...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Source" || button.textContent === "Diagram",
+    );
+  expect(toggleButton()?.textContent).toBe("Source");
+
+  await update(() => {
+    toggleButton()?.click();
+  });
+  expect(toggleButton()?.textContent).toBe("Diagram");
+
+  // Turn settles: currentTurnId becomes null while the same turn stays in the list.
+  detail.turns = [
+    { turnId: "turn", status: "completed", startedAt: 1, completedAt: 3, error: null },
+  ];
+  detail.summary.session.currentTurnId = null;
+  detail.summary.session.state = "idle";
+  await update(renderView);
+
+  expect(toggleButton()?.textContent).toBe("Diagram");
+  client.clear();
 });

@@ -1190,6 +1190,130 @@ it("remembers undocked windows with the layout, through the app closing, and ope
   }
 });
 
+it("enables live edit observation when an undocked window switches to Code", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const baseDetail = await backend.streamDetail(one);
+  const workingSession = {
+    lastMessage: null,
+    changedFiles: [],
+    commandsRun: 0,
+    turns: 1,
+    pendingApprovals: 0,
+    reviewed: false,
+    session: {
+      id: "undocked-live-session",
+      streamId: one,
+      environmentId: baseDetail.environment?.environment.id ?? "env-live",
+      provider: "codex" as const,
+      executionPolicy: { kind: "ordinary" as const },
+      providerThreadId: "thread-live",
+      title: "Build",
+      brief: "",
+      state: "working" as const,
+      stateDetail: null,
+      currentTurnId: "turn-1",
+      model: null,
+      reasoningEffort: null,
+      approvalLevel: null,
+      reviewedTurnId: null,
+      endedAt: null,
+      task: null,
+      createdAt: 0,
+      updatedAt: 0,
+    },
+  };
+  const detailSpy = vi.spyOn(backend, "streamDetail").mockResolvedValue({
+    ...baseDetail,
+    sessions: [workingSession],
+    summary: { ...baseDetail.summary, workingSessions: 1 },
+  });
+  const attachSpy = vi.spyOn(backend, "attachSession").mockResolvedValue(1);
+  const detachSpy = vi.spyOn(backend, "detachSession").mockResolvedValue(undefined);
+  const { panelWindow } = fakePanelWindow();
+  // Seed a layout with Workflow active in the main window and Context/Code in an undocked window (Context active).
+  rememberToolLayout("workflow", {
+    grid: {
+      root: {
+        type: "branch",
+        data: [
+          {
+            type: "leaf",
+            data: { views: ["workflow"], activeView: "workflow", id: "main" },
+            size: 1000,
+          },
+        ],
+      },
+      width: 1000,
+      height: 600,
+      orientation: "HORIZONTAL",
+    },
+    panels: {
+      workflow: { id: "workflow", contentComponent: "tool", title: "Workflow" },
+    },
+    activeGroup: "main",
+    windows: [
+      {
+        left: 100,
+        top: 100,
+        width: 600,
+        height: 500,
+        layout: {
+          grid: {
+            root: {
+              type: "branch",
+              data: [
+                {
+                  type: "leaf",
+                  data: { views: ["context", "code"], activeView: "context", id: "undocked" },
+                  size: 600,
+                },
+              ],
+            },
+            width: 600,
+            height: 500,
+            orientation: "HORIZONTAL",
+          },
+          panels: {
+            context: { id: "context", contentComponent: "tool", title: "Context" },
+            code: { id: "code", contentComponent: "tool", title: "Code" },
+          },
+          activeGroup: "undocked",
+        },
+      },
+    ],
+  });
+  const stream = await open(one);
+  try {
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    pressTab(stream.host, "Workflow");
+    await settle();
+    expect(tabsIn(panelWindow.document)).toEqual(["Context", "Code"]);
+    // Main window is on Workflow and undocked window shows Context, so live edits are gated off.
+    attachSpy.mockClear();
+
+    // Switching the undocked window from Context to Code must refresh StreamView's codeVisible gate.
+    const undockedCodeTab = [...panelWindow.document.querySelectorAll(".dv-tab[role='tab']")].find(
+      (tab) => label(tab) === "Code",
+    );
+    expect(undockedCodeTab).toBeDefined();
+    act(() => {
+      undockedCodeTab?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    });
+    await settle();
+
+    expect(attachSpy).toHaveBeenCalledWith("undocked-live-session", expect.any(Function));
+  } finally {
+    detailSpy.mockRestore();
+    attachSpy.mockRestore();
+    detachSpy.mockRestore();
+    stream.close();
+  }
+});
+
 it("saves undocked windows in the default, and opens them for streams that follow it", async () => {
   await setAlpha([]);
   const [one, two] = await streamIds();
