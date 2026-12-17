@@ -7,6 +7,9 @@
 //! worktree outside MergeTray's own folder, and only through actions.
 
 use std::collections::HashSet;
+use std::fs::Permissions;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -87,6 +90,297 @@ pub struct WorktreesView {
 /// moving one there is a rename on the same disk.
 const TRASH_DIR: &str = ".trash";
 
+#[cfg(target_os = "macos")]
+const UF_IMMUTABLE: u32 = 0x0000_0002;
+#[cfg(target_os = "macos")]
+const UF_APPEND: u32 = 0x0000_0004;
+#[cfg(target_os = "macos")]
+const UNLOCK_BATCH_MAX_PATHS: usize = 256;
+#[cfg(target_os = "macos")]
+const UNLOCK_BATCH_MAX_BYTES: usize = 64 * 1024;
+
+struct BlockedPath {
+    path: PathBuf,
+    is_dir: bool,
+    mode: u32,
+    #[cfg(target_os = "macos")]
+    is_symlink: bool,
+    #[cfg(target_os = "macos")]
+    has_restrictive_flags: bool,
+}
+
+impl BlockedPath {
+    fn from_metadata(path: PathBuf, metadata: &std::fs::Metadata) -> Self {
+        let file_type = metadata.file_type();
+        Self {
+            path,
+            is_dir: file_type.is_dir(),
+            mode: metadata.permissions().mode(),
+            #[cfg(target_os = "macos")]
+            is_symlink: file_type.is_symlink(),
+            #[cfg(target_os = "macos")]
+            has_restrictive_flags: std::os::macos::fs::MetadataExt::st_flags(metadata)
+                & (UF_IMMUTABLE | UF_APPEND)
+                != 0,
+        }
+    }
+}
+
+fn ignore_not_found(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn record_error(slot: &mut Option<io::Error>, error: io::Error) {
+    if slot.is_none() {
+        *slot = Some(error);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn chunk_paths<'a>(
+    mut remaining: &'a [&'a str],
+    max_count: usize,
+    max_bytes: usize,
+) -> Vec<&'a [&'a str]> {
+    let max_count = max_count.max(1);
+    let mut chunks = Vec::new();
+    while !remaining.is_empty() {
+        let mut count = 0_usize;
+        let mut bytes = 0_usize;
+        for path in remaining {
+            let added = path.len();
+            if count > 0 && (count >= max_count || bytes.saturating_add(added) > max_bytes) {
+                break;
+            }
+            count = count.saturating_add(1);
+            bytes = bytes.saturating_add(added);
+        }
+        if let Some((chunk, rest)) = remaining.split_at_checked(count) {
+            chunks.push(chunk);
+            remaining = rest;
+        } else {
+            break;
+        }
+    }
+    chunks
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_unlock(program: &str, prefix_args: &[&str], paths: &[&str]) {
+    for batch in chunk_paths(paths, UNLOCK_BATCH_MAX_PATHS, UNLOCK_BATCH_MAX_BYTES) {
+        let result = crate::tools::process::Invocation::new(Path::new(program), "/usr/bin:/bin")
+            .args(prefix_args.iter().copied())
+            .args(batch.iter().copied())
+            .output();
+        match result {
+            Ok(output) if output.success => {}
+            Ok(output) => {
+                tracing::debug!(
+                    program,
+                    code = ?output.code,
+                    stderr = output.stderr.trim(),
+                    "unlock helper reported an error while emptying worktree trash"
+                );
+            }
+            Err(error) => {
+                tracing::debug!(
+                    program,
+                    %error,
+                    "couldn't run unlock helper while emptying worktree trash"
+                );
+            }
+        }
+    }
+}
+
+/// Clears protections that prevent deleting entries inside `.trash` without
+/// ever following symlinks:
+/// - On macOS, clears `uchg`/`uappnd` flags (`chflags -h`) and strips ACLs
+///   (using `chmod -N` for non-symlinks so even `000` / `deny list` folders can
+///   be unlocked, and `chmod -h -N` for symlinks so their targets are untouched).
+/// - On all Unix platforms, ensures directories grant owner `rwx`.
+fn unlock_paths(items: &[BlockedPath]) {
+    #[cfg(target_os = "macos")]
+    {
+        let flagged: Vec<&str> = items
+            .iter()
+            .filter(|item| item.has_restrictive_flags)
+            .filter_map(|item| item.path.to_str())
+            .collect();
+        if !flagged.is_empty() {
+            run_macos_unlock("/usr/bin/chflags", &["-h", "nouchg,nouappnd"], &flagged);
+        }
+
+        let non_symlinks: Vec<&str> = items
+            .iter()
+            .filter(|item| !item.is_symlink)
+            .filter_map(|item| item.path.to_str())
+            .collect();
+        if !non_symlinks.is_empty() {
+            run_macos_unlock("/bin/chmod", &["-N"], &non_symlinks);
+        }
+
+        let symlinks: Vec<&str> = items
+            .iter()
+            .filter(|item| item.is_symlink)
+            .filter_map(|item| item.path.to_str())
+            .collect();
+        if !symlinks.is_empty() {
+            run_macos_unlock("/bin/chmod", &["-h", "-N"], &symlinks);
+        }
+    }
+
+    for item in items {
+        if item.is_dir && item.mode & 0o700 != 0o700 {
+            let new_mode = (item.mode & 0o777) | 0o700;
+            let _permissions =
+                std::fs::set_permissions(&item.path, Permissions::from_mode(new_mode));
+        }
+    }
+}
+
+fn remove_dir_force(root: &Path, root_metadata: &std::fs::Metadata) -> io::Result<()> {
+    unlock_paths(&[BlockedPath::from_metadata(
+        root.to_path_buf(),
+        root_metadata,
+    )]);
+    match std::fs::remove_dir_all(root) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut first_error: Option<io::Error> = None;
+    let mut current_dirs = vec![root.to_path_buf()];
+    let mut dirs_to_rmdir = Vec::new();
+
+    while !current_dirs.is_empty() {
+        let mut blocked_files = Vec::new();
+        let mut blocked_dirs = Vec::new();
+
+        for dir in current_dirs {
+            dirs_to_rmdir.push(dir.clone());
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    record_error(&mut first_error, error);
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        record_error(&mut first_error, error);
+                        continue;
+                    }
+                };
+                let entry_path = entry.path();
+                let metadata = match std::fs::symlink_metadata(&entry_path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        record_error(&mut first_error, error);
+                        continue;
+                    }
+                };
+                if metadata.file_type().is_dir() {
+                    match std::fs::remove_dir_all(&entry_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                            blocked_dirs.push(BlockedPath::from_metadata(entry_path, &metadata));
+                        }
+                        Err(error) => record_error(&mut first_error, error),
+                    }
+                } else {
+                    match std::fs::remove_file(&entry_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                            blocked_files.push(BlockedPath::from_metadata(entry_path, &metadata));
+                        }
+                        Err(error) => record_error(&mut first_error, error),
+                    }
+                }
+            }
+        }
+
+        if !blocked_files.is_empty() {
+            unlock_paths(&blocked_files);
+            for item in blocked_files {
+                if let Err(error) = ignore_not_found(std::fs::remove_file(&item.path)) {
+                    record_error(&mut first_error, error);
+                }
+            }
+        }
+
+        let mut next_dirs = Vec::new();
+        if !blocked_dirs.is_empty() {
+            unlock_paths(&blocked_dirs);
+            for item in blocked_dirs {
+                match std::fs::remove_dir_all(&item.path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        next_dirs.push(item.path);
+                    }
+                    Err(error) => record_error(&mut first_error, error),
+                }
+            }
+        }
+
+        current_dirs = next_dirs;
+    }
+
+    for dir in dirs_to_rmdir.into_iter().rev() {
+        if let Err(error) = ignore_not_found(std::fs::remove_dir(&dir)) {
+            record_error(&mut first_error, error);
+        }
+    }
+
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Deletes a single entry inside `.trash`, even when files or directories carry
+/// restrictive permissions, macOS ACLs (such as `deny delete` on `node_modules`),
+/// or user immutable/append flags. Never follows symlinks.
+fn remove_trash_entry(path: &Path) -> io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+
+    if !metadata.file_type().is_dir() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                unlock_paths(&[BlockedPath::from_metadata(path.to_path_buf(), &metadata)]);
+                ignore_not_found(std::fs::remove_file(path))
+            }
+            Err(error) => Err(error),
+        };
+    }
+
+    // Fast path: most worktrees have no restrictive permissions or ACLs.
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(error),
+    }
+
+    remove_dir_force(path, &metadata)
+}
+
 /// Deletes discarded worktrees' files, off the caller's thread.
 fn empty_trash_later(folders: Vec<PathBuf>) {
     if folders.is_empty() {
@@ -96,7 +390,7 @@ fn empty_trash_later(folders: Vec<PathBuf>) {
         .name("worktree-trash".to_owned())
         .spawn(move || {
             for folder in folders {
-                if let Err(error) = std::fs::remove_dir_all(&folder) {
+                if let Err(error) = remove_trash_entry(&folder) {
                     tracing::warn!(%error, folder = %folder.display(), "couldn't delete a discarded worktree");
                 }
             }
@@ -774,5 +1068,273 @@ impl Core {
         }
 
         self.commit(id, |_tx| Ok(ActionOutcome::WorktreesCleanedUp { cleaned }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    fn current_user_name() -> String {
+        nix::unistd::User::from_uid(nix::unistd::Uid::current())
+            .unwrap()
+            .unwrap()
+            .name
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_tool(program: &str, args: &[&str]) {
+        let _output = crate::tools::process::Invocation::new(Path::new(program), "/usr/bin:/bin")
+            .args(args.iter().copied())
+            .run()
+            .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_acl(path: &Path) -> bool {
+        let output = crate::tools::process::Invocation::new(Path::new("/bin/ls"), "/usr/bin:/bin")
+            .args(["-lde", path.to_str().unwrap()])
+            .run()
+            .unwrap();
+        output.stdout.contains("deny delete")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_protected_trash_fixture(
+        root: &Path,
+        outside_file: &Path,
+        user: &str,
+    ) -> (PathBuf, Vec<PathBuf>, PathBuf, PathBuf) {
+        let entry = root.join("discarded-wt");
+        let node_modules = entry.join("node_modules");
+        let pkg = node_modules.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("index.js"), "module.exports = {}").unwrap();
+
+        let inherited = node_modules.join("inherited");
+        std::fs::create_dir(&inherited).unwrap();
+        run_tool(
+            "/bin/chmod",
+            &[
+                "+a",
+                &format!("{user} deny delete,file_inherit,directory_inherit"),
+                inherited.to_str().unwrap(),
+            ],
+        );
+        let inherited_sub = inherited.join("deep");
+        std::fs::create_dir(&inherited_sub).unwrap();
+        let inherited_file = inherited_sub.join("leaf.txt");
+        std::fs::write(&inherited_file, "inherited").unwrap();
+
+        let fortress = entry.join("fortress");
+        std::fs::create_dir(&fortress).unwrap();
+        std::fs::write(fortress.join("inside.txt"), "inside").unwrap();
+        run_tool(
+            "/bin/chmod",
+            &[
+                "+a",
+                &format!("{user} deny list,search,delete,delete_child"),
+                fortress.to_str().unwrap(),
+            ],
+        );
+        std::fs::set_permissions(&fortress, Permissions::from_mode(0o000)).unwrap();
+        run_tool("/usr/bin/chflags", &["uchg", fortress.to_str().unwrap()]);
+
+        let ext_link = node_modules.join("ext-link");
+        std::os::unix::fs::symlink(outside_file, &ext_link).unwrap();
+        run_tool(
+            "/bin/chmod",
+            &[
+                "-h",
+                "+a",
+                &format!("{user} deny delete"),
+                ext_link.to_str().unwrap(),
+            ],
+        );
+        run_tool(
+            "/usr/bin/chflags",
+            &["-h", "uchg", ext_link.to_str().unwrap()],
+        );
+
+        run_tool(
+            "/bin/chmod",
+            &[
+                "+a",
+                &format!("{user} deny delete"),
+                node_modules.to_str().unwrap(),
+            ],
+        );
+
+        (
+            entry,
+            vec![node_modules, inherited, inherited_sub, inherited_file],
+            fortress,
+            ext_link,
+        )
+    }
+
+    #[test]
+    fn chunk_paths_respects_count_and_byte_limits() {
+        let items = ["aaaa", "bbbb", "cccc", "dddd", "eeee"];
+        let by_count = chunk_paths(&items, 2, 1024);
+        assert_eq!(by_count, vec![&items[0..2], &items[2..4], &items[4..5]]);
+
+        let by_bytes = chunk_paths(&items, 10, 9);
+        assert_eq!(by_bytes, vec![&items[0..2], &items[2..4], &items[4..5]]);
+
+        // A single entry exceeding max_bytes still makes forward progress.
+        let oversized = ["0123456789", "ab"];
+        let single = chunk_paths(&oversized, 10, 5);
+        assert_eq!(single, vec![&oversized[0..1], &oversized[1..2]]);
+
+        assert!(chunk_paths(&[], 10, 10).is_empty());
+    }
+
+    #[test]
+    fn remove_trash_entry_handles_missing_and_non_dir_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        remove_trash_entry(&missing).unwrap();
+
+        let file = dir.path().join("stray.txt");
+        std::fs::write(&file, "hello").unwrap();
+        remove_trash_entry(&file).unwrap();
+        assert!(!file.exists());
+
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        std::fs::write(&outside_file, "keep").unwrap();
+        let link = dir.path().join("link-to-outside");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        remove_trash_entry(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(outside_file.exists());
+    }
+
+    #[test]
+    fn remove_trash_entry_removes_read_only_nested_directories_without_touching_symlink_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        std::fs::write(&outside_file, "keep").unwrap();
+        std::fs::set_permissions(&outside_file, Permissions::from_mode(0o400)).unwrap();
+
+        let entry = dir.path().join("discarded-wt");
+        let nested = entry.join("node_modules/pkg/sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let nested_file = nested.join("index.js");
+        std::fs::write(&nested_file, "export {}").unwrap();
+        std::fs::set_permissions(&nested_file, Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink(&outside_file, entry.join("node_modules/ext-file")).unwrap();
+        std::os::unix::fs::symlink(&outside, entry.join("node_modules/ext-dir")).unwrap();
+
+        let unreadable = entry.join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::write(unreadable.join("secret.txt"), "x").unwrap();
+
+        std::fs::set_permissions(&nested, Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(
+            entry.join("node_modules/pkg"),
+            Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        std::fs::set_permissions(entry.join("node_modules"), Permissions::from_mode(0o555))
+            .unwrap();
+        std::fs::set_permissions(&unreadable, Permissions::from_mode(0o000)).unwrap();
+
+        let result = remove_trash_entry(&entry);
+
+        // Restore permissions on failure so tempdir cleanup succeeds cleanly.
+        if entry.exists() {
+            let _restored = std::fs::set_permissions(&unreadable, Permissions::from_mode(0o700));
+            let _restored =
+                std::fs::set_permissions(entry.join("node_modules"), Permissions::from_mode(0o700));
+            let _restored = std::fs::set_permissions(
+                entry.join("node_modules/pkg"),
+                Permissions::from_mode(0o700),
+            );
+            let _restored = std::fs::set_permissions(&nested, Permissions::from_mode(0o700));
+        }
+        result.unwrap();
+
+        assert!(!entry.exists());
+        assert!(outside_file.exists());
+        assert_eq!(
+            std::fs::symlink_metadata(&outside_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remove_trash_entry_clears_acls_and_immutable_flags_without_following_symlinks() {
+        let user = current_user_name();
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("protected.txt");
+        std::fs::write(&outside_file, "do not touch").unwrap();
+        run_tool(
+            "/bin/chmod",
+            &[
+                "+a",
+                &format!("{user} deny delete"),
+                outside_file.to_str().unwrap(),
+            ],
+        );
+        run_tool(
+            "/usr/bin/chflags",
+            &["uchg", outside_file.to_str().unwrap()],
+        );
+
+        let (entry, acl_paths, fortress, ext_link) =
+            create_protected_trash_fixture(dir.path(), &outside_file, &user);
+
+        let result = remove_trash_entry(&entry);
+
+        // Always unlock outside_file before asserting so tempdir drops cleanly.
+        let outside_still_exists = outside_file.exists();
+        let outside_still_has_acl = has_acl(&outside_file);
+        let outside_flags = std::os::macos::fs::MetadataExt::st_flags(
+            &std::fs::symlink_metadata(&outside_file).unwrap(),
+        );
+        run_tool(
+            "/usr/bin/chflags",
+            &["nouchg", outside_file.to_str().unwrap()],
+        );
+        run_tool("/bin/chmod", &["-N", outside_file.to_str().unwrap()]);
+
+        if entry.exists() {
+            let paths: Vec<&str> = acl_paths.iter().filter_map(|p| p.to_str()).collect();
+            run_macos_unlock(
+                "/usr/bin/chflags",
+                &["-h", "nouchg"],
+                &[ext_link.to_str().unwrap(), fortress.to_str().unwrap()],
+            );
+            run_macos_unlock("/bin/chmod", &["-h", "-N"], &[ext_link.to_str().unwrap()]);
+            run_macos_unlock("/bin/chmod", &["-N"], &[fortress.to_str().unwrap()]);
+            let _cleared = std::fs::set_permissions(&fortress, Permissions::from_mode(0o700));
+            run_macos_unlock("/bin/chmod", &["-N"], &paths);
+        }
+
+        result.unwrap();
+        assert!(!entry.exists());
+        assert!(outside_still_exists);
+        assert!(
+            outside_still_has_acl,
+            "symlink target ACL must be untouched"
+        );
+        assert_ne!(
+            outside_flags & UF_IMMUTABLE,
+            0,
+            "symlink target uchg flag must be untouched"
+        );
     }
 }

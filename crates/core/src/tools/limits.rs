@@ -5,8 +5,11 @@
 //! loaded thread; at the limit, every command it runs fails with "Too many
 //! open files".
 
+#[cfg(target_os = "macos")]
 use libproc::bsd_info::BSDInfo;
+#[cfg(target_os = "macos")]
 use libproc::file_info::ListFDs;
+#[cfg(target_os = "macos")]
 use libproc::proc_pid::{listpidinfo, pidinfo};
 use rlimit::Resource;
 
@@ -34,9 +37,32 @@ pub fn open_file_limit() -> Option<u32> {
 /// How many files, pipes, and sockets a process has open, when the system says.
 #[must_use]
 pub fn open_files(pid: u32) -> Option<u32> {
-    let pid = i32::try_from(pid).ok()?;
-    let info = pidinfo::<BSDInfo>(pid, 0).ok()?;
-    let table = usize::try_from(info.pbi_nfiles).ok()?;
-    let files = listpidinfo::<ListFDs>(pid, table).ok()?;
-    u32::try_from(files.len()).ok()
+    #[cfg(target_os = "macos")]
+    {
+        let pid = i32::try_from(pid).ok()?;
+        let info = pidinfo::<BSDInfo>(pid, 0).ok()?;
+        let table = usize::try_from(info.pbi_nfiles).ok()?;
+        let files = listpidinfo::<ListFDs>(pid, table).ok()?;
+        u32::try_from(files.len()).ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        let count = entries.filter_map(Result::ok).count();
+        u32::try_from(count).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_file_limit_and_count_report_current_process() {
+        let limit = open_file_limit().unwrap();
+        assert!(limit > 0);
+        let count = open_files(std::process::id()).unwrap();
+        assert!(count > 0);
+        assert_eq!(open_files(u32::MAX), None);
+    }
 }

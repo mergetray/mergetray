@@ -381,6 +381,13 @@ pub enum Action {
     ClearReviewComments {
         stream_id: StreamId,
     },
+    /// Publish pending local replies and resolve/reopen changes on GitHub-linked
+    /// review comments back to the stream's open pull request. Empty `comment_ids`
+    /// syncs all comments with pending changes.
+    SyncReviewCommentsToGithub {
+        stream_id: StreamId,
+        comment_ids: Vec<crate::ids::ReviewCommentId>,
+    },
     /// Delete your own comment and its replies, or just your reply.
     DeleteReviewComment {
         comment_id: crate::ids::ReviewCommentId,
@@ -713,6 +720,15 @@ pub enum Action {
     },
     /// Review committed and uncommitted local work before opening a pull request.
     StartLocalReview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        effort: Option<String>,
         stream_id: StreamId,
         provider: SessionProvider,
     },
@@ -1192,6 +1208,7 @@ impl Action {
             | Self::ReplyToReviewComment { .. }
             | Self::EditReviewComment { .. }
             | Self::ClearReviewComments { .. }
+            | Self::SyncReviewCommentsToGithub { .. }
             | Self::DeleteReviewComment { .. }
             | Self::SetReviewCommentStatus { .. }
             | Self::StageFiles { .. }
@@ -1477,6 +1494,11 @@ pub enum ActionOutcome {
         stream: Stream,
         session: Box<Session>,
     },
+    SessionMessageQueued {
+        stream: Stream,
+        session: Box<Session>,
+        message_id: String,
+    },
     SessionSuggestion {
         session_id: SessionId,
         turn_id: String,
@@ -1573,6 +1595,7 @@ impl ActionOutcome {
             | Self::PreviewStopped { stream }
             | Self::SessionStarted { stream, .. }
             | Self::SessionUpdated { stream, .. }
+            | Self::SessionMessageQueued { stream, .. }
             | Self::PullRequestRecorded { stream, .. } => (Some(stream), None),
             Self::ParentSet { streams } => (streams.first(), None),
             Self::RepositoryRegistered { repository }

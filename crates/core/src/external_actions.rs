@@ -4,11 +4,12 @@
 //! (`crate::links`), which need no session: they open a view or deliver
 //! through a trigger's link source, which checks its token.
 
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -17,14 +18,18 @@ use crate::Core;
 use crate::actions::{Action, ActionOutcome, Actor, SourceInput};
 use crate::db;
 use crate::error::CoreError;
-use crate::ids::{SessionId, StreamId};
+use crate::ids::{RepositoryId, SessionId, StreamId};
 use crate::sessions::{ExecutionPolicy, SessionProvider, store};
 
 mod catalog;
 mod configuration;
 mod context;
+mod events;
 pub(crate) mod history;
+mod orchestration;
 mod reviews;
+mod streams;
+mod workflow_runs;
 
 pub(crate) use catalog::SessionToolScope;
 
@@ -35,6 +40,8 @@ const MAX_TOOL_REQUEST: usize = 64 * 1024;
 const MAX_REQUEST: usize = crate::triggers::MAX_BODY_BYTES * 6 + MAX_TOOL_REQUEST;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+const MAX_CONCURRENT_EVENT_WAITS: usize = 16;
+const MAX_WAITS_PER_SESSION: usize = 2;
 const BUSY_REPLY: &[u8] = br#"{"error":"MergeTray is busy handling other requests. Try again."}"#;
 const SOCKET_ENV: &str = "MERGETRAY_CONTROL_SOCKET";
 const TOKEN_FILE_ENV: &str = "MERGETRAY_CONTROL_TOKEN_FILE";
@@ -51,6 +58,7 @@ struct ControlCaller {
 struct CreateChildRequest {
     title: String,
     intent: String,
+    repository_id: Option<RepositoryId>,
     #[serde(default)]
     start_work: bool,
     provider: Option<SessionProvider>,
@@ -76,9 +84,11 @@ enum SessionRequest {
         teardown_command: Option<String>,
     },
     RenameStream {
+        stream_id: Option<StreamId>,
         title: String,
     },
     AttachIssue {
+        stream_id: Option<StreamId>,
         reference: String,
     },
     CreateChildStream(CreateChildRequest),
@@ -127,14 +137,16 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session.id)?;
-        let cross_stream_and_automation =
-            ordinary && crate::settings::allow_cross_stream_and_automation_mcp(&conn)?;
+        let permissions = crate::settings::mcp_permissions(&conn)?;
         Ok(SessionToolScope {
             ordinary,
             preview_setup,
             active_review,
             workflow_memory,
-            cross_stream_and_automation,
+            cross_stream_reads: ordinary && permissions.cross_stream_reads,
+            cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+            workflow_runs: ordinary && permissions.workflow_runs,
+            workflow_configuration: ordinary && permissions.workflow_configuration,
         })
     }
 
@@ -154,14 +166,16 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session_id)?;
-        let cross_stream_and_automation =
-            ordinary && crate::settings::allow_cross_stream_and_automation_mcp(&conn)?;
+        let permissions = crate::settings::mcp_permissions(&conn)?;
         Ok(Some(SessionToolScope {
             ordinary,
             preview_setup,
             active_review,
             workflow_memory,
-            cross_stream_and_automation,
+            cross_stream_reads: ordinary && permissions.cross_stream_reads,
+            cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+            workflow_runs: ordinary && permissions.workflow_runs,
+            workflow_configuration: ordinary && permissions.workflow_configuration,
         }))
     }
 
@@ -237,8 +251,7 @@ impl Core {
         let ordinary = session.execution_policy.is_ordinary();
         let workflow_memory =
             ordinary && crate::workflows::memory::session_supports_memory(&conn, session_id)?;
-        let cross_stream_and_automation =
-            ordinary && crate::settings::allow_cross_stream_and_automation_mcp(&conn)?;
+        let permissions = crate::settings::mcp_permissions(&conn)?;
         Ok((
             session_id,
             session.stream_id,
@@ -247,7 +260,10 @@ impl Core {
                 preview_setup,
                 active_review,
                 workflow_memory,
-                cross_stream_and_automation,
+                cross_stream_reads: ordinary && permissions.cross_stream_reads,
+                cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+                workflow_runs: ordinary && permissions.workflow_runs,
+                workflow_configuration: ordinary && permissions.workflow_configuration,
             },
         ))
     }
@@ -289,23 +305,44 @@ impl Core {
         Ok(json!(tools))
     }
 
-    fn control_call(&self, token: &str, name: &str, args: &Value) -> Result<Value, CoreError> {
+    fn control_call(
+        &self,
+        caller: &ControlCaller,
+        name: &str,
+        args: &Value,
+        stopping: &AtomicBool,
+    ) -> Result<Value, CoreError> {
         let ControlCaller {
             session_id,
             root_id,
             scope,
-        } = self.resolve_caller(token)?;
+        } = *caller;
         let group = catalog::get()?.validate(scope, name, args)?;
         match group {
-            catalog::Group::Session => self.session_tool(session_id, root_id, name, args),
-            catalog::Group::Reviews => reviews::call(self, session_id, root_id, name, args),
+            catalog::Group::Session => self.session_tool(session_id, root_id, scope, name, args),
+            catalog::Group::Orchestration => {
+                orchestration::call(self, session_id, root_id, name, args)
+            }
+            catalog::Group::Streams => streams::call(self, session_id, root_id, scope, name, args),
+            catalog::Group::Reviews => reviews::call(self, session_id, root_id, scope, name, args),
             catalog::Group::History => {
-                history::call(self, root_id, scope.cross_stream_and_automation, name, args)
+                history::call(self, root_id, scope.cross_stream_reads, name, args)
             }
-            catalog::Group::Context => context::call(self, session_id, root_id, name, args),
-            catalog::Group::Configuration => {
-                configuration::call(self, Actor::Agent { session_id }, name, args)
+            catalog::Group::Events => {
+                events::call(self, session_id, root_id, scope, name, args, stopping)
             }
+            catalog::Group::WorkflowRuns => {
+                workflow_runs::call(self, session_id, root_id, scope, name, args)
+            }
+            catalog::Group::Context => context::call(self, session_id, root_id, scope, name, args),
+            catalog::Group::Configuration => configuration::call(
+                self,
+                Actor::Agent { session_id },
+                root_id,
+                scope,
+                name,
+                args,
+            ),
         }
     }
 
@@ -313,6 +350,7 @@ impl Core {
         &self,
         session_id: SessionId,
         root_id: StreamId,
+        scope: SessionToolScope,
         name: &str,
         args: &Value,
     ) -> Result<Value, CoreError> {
@@ -339,11 +377,12 @@ impl Core {
                 unavailable_reason,
                 teardown_command,
             ),
-            SessionRequest::RenameStream { title } => {
+            SessionRequest::RenameStream { stream_id, title } => {
+                let target_id = stream_id.unwrap_or(root_id);
                 let outcome = self.dispatch(
                     Actor::Agent { session_id },
                     Action::EditStream {
-                        stream_id: root_id,
+                        stream_id: target_id,
                         title: Some(title),
                         intent: None,
                     },
@@ -353,13 +392,29 @@ impl Core {
                 };
                 Ok(json!({ "id": stream.id, "title": stream.title }))
             }
-            SessionRequest::AttachIssue { reference } => {
-                let stream = db::require_stream(&*self.lock()?, root_id)?;
+            SessionRequest::AttachIssue {
+                stream_id,
+                reference,
+            } => {
+                let target_id = stream_id.unwrap_or(root_id);
+                let stream = if scope.cross_stream_orchestration {
+                    db::require_stream(&*self.lock()?, target_id)?
+                } else {
+                    self.control_parent(root_id, target_id).map_err(|error| {
+                        if matches!(error, CoreError::Invalid(_)) {
+                            CoreError::invalid(
+                                "The target stream must be in this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to act on other streams.",
+                            )
+                        } else {
+                            error
+                        }
+                    })?
+                };
                 let issue = self.parse_source_reference(&reference, stream.repository_id)?;
                 let outcome = self.dispatch(
                     Actor::Agent { session_id },
                     Action::LinkSource {
-                        stream_id: root_id,
+                        stream_id: target_id,
                         source: SourceInput::GithubIssue { issue },
                     },
                 )?;
@@ -372,24 +427,7 @@ impl Core {
                 self.create_child_stream(session_id, root_id, request)
             }
             SessionRequest::ListChildStreams { parent_stream_id } => {
-                let parent_id = parent_stream_id.unwrap_or(root_id);
-                let _parent = self.control_parent(root_id, parent_id)?;
-                let streams: Vec<Value> = self
-                    .list_streams()?
-                    .into_iter()
-                    .filter(|summary| summary.stream.parent_id == Some(parent_id))
-                    .map(|summary| {
-                        json!({
-                            "id": summary.stream.id,
-                            "title": summary.stream.title,
-                            "intent": summary.stream.intent,
-                            "attention": summary.effective_attention,
-                            "readiness": summary.readiness,
-                            "status": summary.status,
-                        })
-                    })
-                    .collect();
-                Ok(json!({ "parentStreamId": parent_id, "children": streams }))
+                self.list_child_streams_tool(root_id, scope.cross_stream_reads, parent_stream_id)
             }
             SessionRequest::SaveWorkflowMemory {
                 did,
@@ -412,6 +450,37 @@ impl Core {
         }
     }
 
+    fn list_child_streams_tool(
+        &self,
+        root_id: StreamId,
+        cross_stream: bool,
+        parent_stream_id: Option<StreamId>,
+    ) -> Result<Value, CoreError> {
+        let parent_id = parent_stream_id.unwrap_or(root_id);
+        if cross_stream {
+            let _parent = db::require_stream(&*self.lock()?, parent_id)?;
+        } else {
+            let _parent = self.control_parent(root_id, parent_id)?;
+        }
+        let streams: Vec<Value> = self
+            .list_streams()?
+            .into_iter()
+            .filter(|summary| summary.stream.parent_id == Some(parent_id))
+            .map(|summary| {
+                json!({
+                    "id": summary.stream.id,
+                    "title": summary.stream.title,
+                    "intent": summary.stream.intent,
+                    "repositoryId": summary.stream.repository_id,
+                    "attention": summary.effective_attention,
+                    "readiness": summary.readiness,
+                    "status": summary.status,
+                })
+            })
+            .collect();
+        Ok(json!({ "parentStreamId": parent_id, "children": streams }))
+    }
+
     fn create_child_stream(
         &self,
         session_id: SessionId,
@@ -421,6 +490,7 @@ impl Core {
         let CreateChildRequest {
             title,
             intent,
+            repository_id,
             start_work,
             provider,
             model,
@@ -444,7 +514,7 @@ impl Core {
         let action = Action::CreateStream {
             title,
             intent,
-            repository_id: parent.repository_id,
+            repository_id: repository_id.or(parent.repository_id),
             parent_id: Some(parent_id),
             source: None,
             local_checkout: false,
@@ -474,8 +544,12 @@ impl Core {
             (None, None)
         };
         Ok(json!({
-            "id": stream.id, "title": stream.title, "parentStreamId": parent_id,
-            "sessionId": started_session_id, "startError": start_error,
+            "id": stream.id,
+            "title": stream.title,
+            "parentStreamId": parent_id,
+            "repositoryId": stream.repository_id,
+            "sessionId": started_session_id,
+            "startError": start_error,
         }))
     }
 
@@ -520,8 +594,47 @@ impl Core {
     }
 }
 
+#[derive(Clone, Default)]
+struct SessionWaitTracker {
+    active: Arc<Mutex<HashMap<SessionId, usize>>>,
+}
+
+impl SessionWaitTracker {
+    fn try_acquire(&self, session_id: SessionId) -> Option<SessionWaitGuard> {
+        let mut active = self.active.lock().ok()?;
+        let count = active.entry(session_id).or_default();
+        if *count >= MAX_WAITS_PER_SESSION {
+            return None;
+        }
+        *count += 1;
+        Some(SessionWaitGuard {
+            active: Arc::clone(&self.active),
+            session_id,
+        })
+    }
+}
+
+struct SessionWaitGuard {
+    active: Arc<Mutex<HashMap<SessionId, usize>>>,
+    session_id: SessionId,
+}
+
+impl Drop for SessionWaitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock()
+            && let Some(count) = active.get_mut(&self.session_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                let _removed = active.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ControlServer {
+    core: Arc<Core>,
     guard: crate::local_socket::SocketGuard,
     stopping: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -533,7 +646,10 @@ impl ControlServer {
         let guard = listener.socket_guard();
         let stopping = Arc::new(AtomicBool::new(false));
         let limiter = crate::local_socket::ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+        let wait_limiter = crate::local_socket::ConnectionLimiter::new(MAX_CONCURRENT_EVENT_WAITS);
+        let session_waits = SessionWaitTracker::default();
         let mut server = Self {
+            core: Arc::clone(&core),
             guard,
             stopping: Arc::clone(&stopping),
             thread: None,
@@ -562,12 +678,21 @@ impl ControlServer {
                                 continue;
                             };
                             let core = Arc::clone(&core);
+                            let wait_limiter = wait_limiter.clone();
+                            let session_waits = session_waits.clone();
+                            let worker_stopping = Arc::clone(&stopping);
                             let spawned = stream.try_clone().and_then(|connection| {
                                 std::thread::Builder::new()
                                     .name("agent-request".to_owned())
                                     .spawn(move || {
-                                        let _permit = permit;
-                                        serve(stream, &core);
+                                        serve(
+                                            stream,
+                                            &core,
+                                            Some(permit),
+                                            &wait_limiter,
+                                            &session_waits,
+                                            &worker_stopping,
+                                        );
                                     })
                                     .map(|worker| (connection, worker))
                             });
@@ -592,6 +717,7 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.core.notify_events();
         let _woken = UnixStream::connect(self.guard.path());
         if let Some(thread) = self.thread.take() {
             let _joined = thread.join();
@@ -600,11 +726,19 @@ impl Drop for ControlServer {
     }
 }
 
-fn serve(mut stream: UnixStream, core: &Core) {
+fn serve(
+    mut stream: UnixStream,
+    core: &Core,
+    mut permit: Option<crate::local_socket::ConnectionPermit>,
+    wait_limiter: &crate::local_socket::ConnectionLimiter,
+    session_waits: &SessionWaitTracker,
+    stopping: &AtomicBool,
+) {
     let _timeout = stream.set_read_timeout(Some(TIMEOUT));
     let _timeout = stream.set_write_timeout(Some(TIMEOUT));
     let mut body = Vec::new();
     let limit = u64::try_from(MAX_REQUEST).unwrap_or(u64::MAX) + 1;
+    let mut wait_guards = None;
     let response = Read::by_ref(&mut stream)
         .take(limit)
         .read_to_end(&mut body)
@@ -640,7 +774,39 @@ fn serve(mut stream: UnixStream, core: &Core) {
                 None | Some(Value::Null) => &json!({}),
                 Some(arguments) => arguments,
             };
-            core.control_call(token, name, arguments)
+            let caller = core
+                .resolve_caller(token)
+                .map_err(|error| error.to_string())?;
+            if name == "wait_for_events" {
+                let _group = catalog::get()
+                    .and_then(|catalog| catalog.validate(caller.scope, name, arguments))
+                    .map_err(|error| error.to_string())?;
+                let wait_args =
+                    events::parse_wait_args(arguments).map_err(|error| error.to_string())?;
+                let session_guard =
+                    session_waits
+                        .try_acquire(caller.session_id)
+                        .ok_or_else(|| {
+                            "This session already has too many active event waits.".to_owned()
+                        })?;
+                let wait_permit = wait_limiter.try_acquire().ok_or_else(|| {
+                    "Too many concurrent event waits are active. Try again shortly.".to_owned()
+                })?;
+                wait_guards = Some((session_guard, wait_permit));
+                // Release the general control socket slot before blocking so long-poll
+                // waits cannot starve fast MCP calls, hooks, or links.
+                drop(permit.take());
+                return events::wait_for_events(
+                    core,
+                    caller.session_id,
+                    caller.root_id,
+                    caller.scope,
+                    wait_args,
+                    stopping,
+                )
+                .map_err(|error| error.to_string());
+            }
+            core.control_call(&caller, name, arguments, stopping)
                 .map_err(|error| error.to_string())
         });
     let reply = match response {
@@ -650,6 +816,8 @@ fn serve(mut stream: UnixStream, core: &Core) {
     let _written = stream.write_all(reply.to_string().as_bytes());
     // Close the response even while the listener retains its cancellation handle.
     let _closed = stream.shutdown(std::net::Shutdown::Write);
+    drop(wait_guards);
+    drop(permit);
 }
 
 fn too_large(limit: usize) -> String {
@@ -749,6 +917,43 @@ pub fn forward_mcp_from_env() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Resolves an optional read target stream against the caller's visibility scope.
+///
+/// - The caller's own stream is always readable.
+/// - Restricted (`WorktreeOnly`) sessions can only read their own stream.
+/// - Ordinary sessions can read their own stream tree by default, or any existing
+///   stream when cross-stream MCP access is enabled in Settings → Agents.
+pub(super) fn resolve_read_stream(
+    core: &Core,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    stream_id: Option<StreamId>,
+) -> Result<StreamId, CoreError> {
+    let target_id = stream_id.unwrap_or(root_id);
+    if target_id == root_id {
+        return Ok(target_id);
+    }
+    if !scope.ordinary {
+        return Err(CoreError::invalid(
+            "An automatic step can only read its own stream.",
+        ));
+    }
+    if scope.cross_stream_reads {
+        let _stream = db::require_stream(&*core.lock()?, target_id)?;
+        return Ok(target_id);
+    }
+    let _stream = core.control_parent(root_id, target_id).map_err(|error| {
+        if matches!(error, CoreError::Invalid(_)) {
+            CoreError::invalid(
+                "This session can only read streams in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
+            )
+        } else {
+            error
+        }
+    })?;
+    Ok(target_id)
+}
+
 /// Parse a tool call into its typed request. The schema has already passed, so a
 /// failure here (a malformed id, say) is the caller's error, not an encoding one.
 pub(crate) fn parse_request<T: serde::de::DeserializeOwned>(
@@ -830,6 +1035,20 @@ mod tests {
             enum_values(&properties["approvalLevel"]).filter(|value| !value.is_null()),
         );
 
+        let list_streams = input_schema(catalog, SessionToolScope::ALL, "list_streams");
+        check_variants::<crate::domain::Attention>(
+            enum_values(&list_streams["properties"]["attention"]).filter(|value| !value.is_null()),
+        );
+
+        let local_review = input_schema(catalog, SessionToolScope::ALL, "start_local_review");
+        let review_properties = &local_review["properties"];
+        check_variants::<SessionProvider>(
+            enum_values(&review_properties["provider"]).filter(|value| !value.is_null()),
+        );
+        check_variants::<ApprovalLevel>(
+            enum_values(&review_properties["approvalLevel"]).filter(|value| !value.is_null()),
+        );
+
         let workflow = input_schema(catalog, SessionToolScope::ALL, "edit_workflow");
         let defs = &workflow["$defs"];
         check_variants::<ApprovalLevel>(enum_values(&defs["ApprovalLevel"]));
@@ -863,6 +1082,28 @@ mod tests {
                 .iter()
                 .map(|handoff| handoff["properties"]["kind"]["const"].clone()),
         );
+
+        let start = input_schema(catalog, SessionToolScope::ALL, "start_session");
+        check_variants::<SessionProvider>(enum_values(&start["$defs"]["SessionProvider"]));
+        check_variants::<ApprovalLevel>(enum_values(&start["$defs"]["ApprovalLevel"]));
+        let involvement = input_schema(catalog, SessionToolScope::ALL, "set_stream_involvement");
+        check_variants::<crate::status::Involvement>(enum_values(
+            &involvement["$defs"]["Involvement"],
+        ));
+        let attention = input_schema(catalog, SessionToolScope::ALL, "set_stream_attention");
+        check_variants::<crate::domain::SnoozeScope>(enum_values(
+            &attention["$defs"]["SnoozeScope"],
+        ));
+        let attention_states: std::collections::BTreeSet<_> =
+            enum_values(&attention["$defs"]["AttentionState"])
+                .map(|value| value.to_string())
+                .collect();
+        let expected_states: std::collections::BTreeSet<_> =
+            ["\"active\"", "\"snoozed\"", "\"done\"", "\"cancelled\""]
+                .into_iter()
+                .map(ToOwned::to_owned)
+                .collect();
+        assert_eq!(attention_states, expected_states);
     }
 
     fn enum_values(schema: &Value) -> impl Iterator<Item = Value> + '_ {

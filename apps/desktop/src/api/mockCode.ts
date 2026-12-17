@@ -511,5 +511,6 @@ export function seedMockReview(streamId: string, sessionId: string) {
     fixingBy: null,
     createdAt: now - 1000,
     replies: [],
+    github: null,
   });
 }

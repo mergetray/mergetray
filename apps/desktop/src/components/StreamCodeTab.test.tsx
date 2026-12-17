@@ -7,15 +7,19 @@ import type { CodeComment } from "../bindings/CodeComment";
 import type { StreamCode } from "../bindings/StreamCode";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { stream } from "../lib/streamFixture.test-support";
-import { commentChip, StreamCodeTab } from "./StreamCodeTab";
+import { StreamCodeTab } from "./StreamCodeTab";
 
-vi.mock("../api", () => ({ apiErrorOf: vi.fn() }));
+const dispatchMutate = vi.fn();
+vi.mock("../api", () => ({
+  apiErrorOf: vi.fn(),
+  backend: { openUrl: vi.fn() },
+}));
 vi.mock("../api/queries", () => ({
   GIT_REFRESH_MS: 15_000,
   streamCodeQuery: vi.fn(),
   useStreamCode: () => ({ data: code, isPending: false, isError: false, isPlaceholderData: false }),
   useEnvironmentInspection: () => ({}),
-  useDispatch: () => ({ mutate: vi.fn(), isPending: false }),
+  useDispatch: () => ({ mutate: dispatchMutate, isPending: false }),
 }));
 
 const comment = (id: string, line: number): CodeComment => ({
@@ -41,8 +45,12 @@ const comment = (id: string, line: number): CodeComment => ({
       body: "Saved reply",
       edited: false,
       createdAt: 0,
+      githubCommentId: null,
+      githubUrl: null,
+      pendingSync: false,
     },
   ],
+  github: null,
 });
 const code: StreamCode = {
   branch: "review",
@@ -296,24 +304,80 @@ it("hides zero deletions on addition-only diffs and aligns Code toolbar buttons"
   expect(collapseAll?.dataset["variant"]).toBe("ghost");
 });
 
-it("sums up a file's comments: the open ones, or else how they ended", () => {
-  const withStatus = (id: string, status: CodeComment["status"]) => ({
-    ...comment(id, 1),
-    status,
+it("renders GitHub review threads with pending sync badges and dispatches GitHub sync", async () => {
+  dispatchMutate.mockReset();
+  const ghComment: CodeComment = {
+    ...comment("gh-thread", 280),
+    author: { type: "github", login: "mona", isBot: false },
+    body: "Guard against null here.",
+    status: "resolved",
+    resolvedBy: { type: "person" },
+    replies: [
+      {
+        id: "gh-reply-local",
+        author: { type: "person" },
+        body: "Added null guard.",
+        edited: false,
+        createdAt: 0,
+        githubCommentId: null,
+        githubUrl: null,
+        pendingSync: true,
+      },
+    ],
+    github: {
+      threadId: "PRRT_1",
+      url: "https://github.com/acme/widgets/pull/1#r1",
+      resolved: false,
+      outdated: false,
+      pendingSync: true,
+      pendingStatus: "resolve",
+    },
+  };
+  const firstFile = code.files[0];
+  const baseFile = code.files[1];
+  if (firstFile === undefined || baseFile === undefined) throw new Error("Missing a.ts fixture");
+  const needsNote: CodeComment = {
+    ...ghComment,
+    id: "needs-note",
+    status: "wont_fix",
+    replies: comment("needs-note", 281).replies,
+    github: {
+      threadId: "PRRT_2",
+      url: null,
+      resolved: false,
+      outdated: false,
+      pendingSync: true,
+      pendingStatus: "needs_wont_fix_note",
+    },
+  };
+  code.files = [firstFile, { ...baseFile, comments: [ghComment, needsNote] }];
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={detail} onOpenSession={() => undefined} />
+      </QueryClientProvider>,
+    );
   });
-  expect(commentChip([withStatus("a", "open")])).toBe("1 open comment");
-  expect(
-    commentChip([withStatus("a", "open"), withStatus("b", "open"), withStatus("c", "resolved")]),
-  ).toBe("2 open comments");
-  expect(commentChip([withStatus("a", "resolved")])).toBe("1 comment resolved");
-  expect(commentChip([withStatus("a", "wont_fix"), withStatus("b", "wont_fix")])).toBe(
-    "2 comments won’t fix",
+
+  // Header shows batch Sync to GitHub action for pending GitHub comments.
+  const buttons = [...host.querySelectorAll<HTMLButtonElement>("button")];
+  const batchSync = buttons.find((b) => b.textContent.includes("Sync 1 to GitHub"));
+  expect(batchSync).toBeDefined();
+  expect(host.textContent).toContain("@mona");
+  expect(host.textContent).toContain("Pending GitHub sync");
+  // GitHub-authored root comment cannot be edited/deleted.
+  const rootMeta = host.querySelector('[data-comment-id="gh-thread"] .ct-meta');
+  expect(rootMeta?.textContent).not.toContain("Delete");
+
+  await interact(() => {
+    batchSync?.click();
+  });
+  expect(dispatchMutate).toHaveBeenCalledWith(
+    {
+      type: "sync_review_comments_to_github",
+      streamId: "review",
+      commentIds: [],
+    },
+    expect.anything(),
   );
-  expect(
-    commentChip([
-      withStatus("a", "resolved"),
-      withStatus("b", "resolved"),
-      withStatus("c", "wont_fix"),
-    ]),
-  ).toBe("2 comments resolved · 1 comment won’t fix");
 });

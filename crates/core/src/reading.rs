@@ -41,6 +41,44 @@ pub(crate) fn sources(
         .unwrap_or_default())
 }
 
+/// All and unread `SessionOutput` sources for one session, in history order,
+/// without scanning other sessions or pull request events.
+pub(crate) fn session_sources(
+    conn: &Connection,
+    stream_id: StreamId,
+    session_id: SessionId,
+) -> Result<(Vec<ReadSource>, Vec<ReadSource>), CoreError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT t.turn_id,
+                EXISTS (SELECT 1 FROM read_marks m WHERE m.stream_id = s.stream_id
+                    AND m.source = json_object('type', 'session_output', 'sessionId', t.session_id, 'turnId', t.turn_id))
+         FROM session_turns t
+         JOIN sessions s ON s.id = t.session_id
+         WHERE t.session_id = ?1 AND s.stream_id = ?2 AND t.status != 'in_progress'
+           AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
+               AND json_extract(i.item_json, '$.type') = 'agent_message'
+               AND json_extract(i.item_json, '$.finalAnswer') = 1
+               AND NOT {WORKFLOW_OWNED_TURN_SQL})
+         ORDER BY t.completed_at, t.rowid"
+    ))?;
+    let mut all = Vec::new();
+    let mut unread = Vec::new();
+    for row in statement.query_map(params![session_id, stream_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })? {
+        let (turn_id, read) = row?;
+        let source = ReadSource::SessionOutput {
+            session_id,
+            turn_id,
+        };
+        if !read {
+            unread.push(source.clone());
+        }
+        all.push(source);
+    }
+    Ok((all, unread))
+}
+
 /// SQL predicate matching turns still owned by a workflow run (in flight,
 /// non-succeeded, awaiting/dismissed workflow-result review, or on a Done
 /// stream). A succeeded routine that left its stream open without requesting

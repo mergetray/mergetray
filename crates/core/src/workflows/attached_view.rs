@@ -582,7 +582,10 @@ fn push_state_action_items(
         return Ok(());
     };
     let open_comments: u32 = conn.query_row(
-        "SELECT COUNT(*) FROM review_comments WHERE stream_id = ?1 AND status = 'open'",
+        &format!(
+            "SELECT COUNT(*) FROM review_comments WHERE stream_id = ?1 AND {}",
+            crate::review_comments::OPEN_HERE
+        ),
         [summary.stream.id],
         |row| row.get(0),
     )?;
@@ -761,15 +764,13 @@ pub(crate) fn actions_for_rule(
     conn: &Connection,
     summary: &StreamSummary,
     pull: Option<&PullRequest>,
+    active_run: Option<&StreamRun>,
     rule: RuleId,
 ) -> Result<Vec<CallToAction>, CoreError> {
-    if !crate::queries::supplemental_rule_holds(conn, summary, pull, rule)? {
-        return Ok(Vec::new());
-    }
-    let Some(run) = attached::active(conn, summary.stream.id)? else {
+    let Some(run) = active_run.filter(|run| run.state == StreamRunState::NeedsYou) else {
         return Ok(Vec::new());
     };
-    if run.state != StreamRunState::NeedsYou {
+    if !crate::queries::supplemental_rule_holds(conn, summary, pull, rule)? {
         return Ok(Vec::new());
     }
     let mut actions = Vec::new();
@@ -844,9 +845,9 @@ pub(crate) fn view(
     pull: Option<&PullRequest>,
     sessions: &[SessionSummary],
     activity: Option<WorkflowSessionActivity>,
+    run: Option<StreamRun>,
 ) -> Result<AttachedWorkflowView, CoreError> {
     let stream = &summary.stream;
-    let run = attached::latest(conn, stream.id)?;
     let current = run.as_ref().filter(|run| run.is_active());
     let stage = current.and_then(StreamRun::stage);
     let choices = approved_choices(conn, stream.repository_id)?

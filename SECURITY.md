@@ -49,16 +49,18 @@ MergeTray is designed as a local-first macOS application:
   owner-only (`0700`/`0600`) application directories outside `$TMPDIR`.
 - **Agent execution, MCP defaults, and repository trust:** MergeTray delegates
   to your installed agent CLIs using your own sign-in and prompts before
-  trusting repository-local agent configuration. In **Settings → Agents**, two
-  convenience defaults are enabled out of the box and can be turned off anytime:
-  **Allow cross-stream reads and workflow configuration**
-  (`allow_cross_stream_and_automation_mcp`), which lets ordinary agent sessions
-  read other streams and inspect or configure workflows and triggers via
-  MergeTray's local MCP server (automatic and observation sessions never gain
-  these tools), and **Allow Full access in automatic steps**
-  (`allow_automatic_full_access`), which runs automatic Google Antigravity steps
-  without a per-step approval level with `agy acp --dangerously-skip-permissions`
-  in trusted repositories.
+  trusting repository-local agent configuration. In **Settings → Agents**,
+  ordinary-session MCP capabilities are controlled by four independent toggles:
+  **Allow cross-stream reads** (`allow_cross_stream_reads_mcp`, on by default),
+  **Allow cross-stream orchestration** (`allow_cross_stream_orchestration_mcp`,
+  on by default), **Allow running workflows** (`allow_workflow_runs_mcp`, on
+  by default; human review decisions and Full-access workflows stay human-only),
+  and **Allow workflow and trigger configuration**
+  (`allow_workflow_configuration_mcp`, on by default). Automatic and
+  observation sessions never gain these capabilities. Separately, **Allow Full
+  access in automatic steps** (`allow_automatic_full_access`, on by default)
+  runs automatic Google Antigravity steps without a per-step approval level
+  with `agy acp --dangerously-skip-permissions` in trusted repositories.
 
 ## Threat model and provider confinement limits
 

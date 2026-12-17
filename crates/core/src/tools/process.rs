@@ -463,7 +463,9 @@ mod tests {
         for script in [
             "sleep 2 2>/dev/null &",
             "sleep 2 >/dev/null &",
-            "sleep 2 <&0 >/dev/null 2>&1 &",
+            // Save stdin on fd 3 before `&`: POSIX sh (dash on Linux) redirects
+            // fd 0 of background jobs to /dev/null before per-command redirects.
+            "exec 3<&0; sleep 2 <&3 >/dev/null 2>&1 &",
         ] {
             let started = std::time::Instant::now();
             let result = Invocation::new(std::path::Path::new("/bin/sh"), "/usr/bin:/bin")

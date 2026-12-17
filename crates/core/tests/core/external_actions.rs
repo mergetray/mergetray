@@ -77,12 +77,19 @@ pub(super) fn body(response: &Value) -> Value {
     .unwrap()
 }
 
+fn subtree_harness() -> Harness {
+    let h = harness();
+    h.set_cross_stream_and_automation_mcp(false);
+    h
+}
+
 #[test]
 fn session_mcp_resolves_its_own_stream_with_completion_guards_and_action_history() {
-    let h = harness();
+    let h = subtree_harness();
     let fixture = h.register_clone("widgets");
     let root = h.create("Check", Some(fixture.repository), None);
     let child = h.create("Required work", Some(fixture.repository), Some(root));
+    let outside = h.create("Outside", Some(fixture.repository), None);
     let (session, _) = h.start_session(root, "hang").unwrap();
     let _working = h.wait_for_state(session.id, SessionState::Working);
     let params = sessions::thread_start_params(&session);
@@ -111,23 +118,22 @@ fn session_mcp_resolves_its_own_stream_with_completion_guards_and_action_history
     let actor = Actor::Agent {
         session_id: session.id,
     };
-    for (stream_id, change) in [
-        (child, AttentionChange::Done),
-        (root, AttentionChange::Active),
-        (root, AttentionChange::Cancelled),
-        (
-            root,
-            AttentionChange::Snoozed {
-                until: None,
-                scope: None,
-            },
-        ),
+    let snooze = AttentionChange::Snoozed {
+        until: None,
+        scope: None,
+    };
+    for change in [
+        AttentionChange::Done,
+        AttentionChange::Active,
+        AttentionChange::Cancelled,
+        snooze,
     ] {
-        let error = h
-            .core
-            .dispatch(actor, Action::SetAttention { stream_id, change })
-            .unwrap_err();
-        assert!(error.to_string().contains("cannot take this action"));
+        let action = Action::SetAttention {
+            stream_id: outside,
+            change,
+        };
+        let error = h.core.dispatch(actor, action).unwrap_err();
+        assert!(error.to_string().contains("stream tree"), "{error}");
     }
     assert_eq!(
         body(&tool(&socket, token, "resolve_stream", &json!({}))),
@@ -250,7 +256,7 @@ fn resolving_a_stream_keeps_pending_questions_and_approvals_visible() {
 
 #[test]
 fn session_mcp_creates_only_its_child_streams_and_logs_the_session() {
-    let h = harness();
+    let h = subtree_harness();
     let fixture = h.register_clone("widgets");
     let root = h.create("Upgrade", Some(fixture.repository), None);
     let outside = h.create("Other", Some(fixture.repository), None);
@@ -613,7 +619,7 @@ fn agent_child_stream_inherits_parent_approval_level_when_omitted() {
 
 #[test]
 fn agent_dispatch_enforces_scope_and_logs_denied_requests() {
-    let h = harness();
+    let h = subtree_harness();
     let fixture = h.register_clone("widgets");
     let root = h.create("Root", Some(fixture.repository), None);
     let outside = h.create("Outside", Some(fixture.repository), None);

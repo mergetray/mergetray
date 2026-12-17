@@ -161,7 +161,8 @@ fn agent_configures_and_inspects_a_workflow_through_mcp() {
         "admit_workflow_run",
         "advance_workflow_run",
         "expire_workflow_run",
-        "cancel_workflow_run",
+        "answer_workflow_review",
+        "review_workflow_run",
     ] {
         assert!(!tools.iter().any(|t| t["name"] == name));
         assert_eq!(

@@ -90,9 +90,20 @@ export function commentRounds(
     ),
   );
   const ids = new Set(reviews.map((review) => review.id));
-  const other = comments.filter(
+  const ungrouped = comments.filter(
     (comment) => comment.reviewId === null || !ids.has(comment.reviewId),
   );
+  const github = ungrouped.filter((comment) => comment.github !== null);
+  const other = ungrouped.filter((comment) => comment.github === null);
+  if (github.length > 0)
+    rounds.push(
+      round(
+        "github",
+        "Pull request",
+        Math.max(...github.map((comment) => comment.createdAt)),
+        github,
+      ),
+    );
   if (other.length > 0)
     rounds.push(
       round(

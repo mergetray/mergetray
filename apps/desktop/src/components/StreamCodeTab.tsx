@@ -33,6 +33,7 @@ import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import { liveFiles, phaseOf, typedLines, type LiveEdit } from "../lib/liveEdits";
 import { highlightCode } from "../lib/codeHighlight";
 import { absoluteDate, relativeTime } from "../lib/format";
+import { commentChipLabel } from "../lib/commentChip";
 import { plainText } from "../lib/markdown";
 import { readStored, writeStored } from "../lib/storage";
 import { Button } from "./Button";
@@ -114,6 +115,7 @@ export function StreamCodeTab({
   );
   const [clearing, setClearing] = useState(false);
   const clear = useDispatch();
+  const syncGithub = useDispatch();
   const [foldRequest, setFoldRequest] = useState<FileFoldRequest | null>(null);
   const foldFiles = (paths: string[], open: boolean) => {
     for (const path of paths) {
@@ -213,6 +215,13 @@ export function StreamCodeTab({
   const additions = files.reduce((n, file) => n + file.additions, 0);
   const deletions = files.reduce((n, file) => n + file.deletions, 0);
   const included = files.filter((file) => !data.excludedPaths.includes(file.path));
+  const allComments = [...data.files.flatMap((file) => file.comments), ...data.unlistedComments];
+  const readyToSyncGithub = allComments.filter(
+    (c) => c.github?.pendingSync === true && c.github.pendingStatus !== "needs_wont_fix_note",
+  ).length;
+  const hasLocalComments =
+    data.reviews.some((review) => review.commentsClearedAt === null) ||
+    allComments.some((c) => c.github === null);
   return (
     <CommentStream key={streamId} streamId={streamId}>
       <OpenCommentSession.Provider value={onOpenSession}>
@@ -293,10 +302,29 @@ export function StreamCodeTab({
                     </Button>
                   </>
                 )}
-                {(data.openComments > 0 ||
-                  data.reviews.some((review) => review.commentsClearedAt === null) ||
-                  data.files.some((file) => file.comments.length > 0) ||
-                  data.unlistedComments.length > 0) && (
+                {readyToSyncGithub > 0 && (
+                  <Button
+                    size="compact"
+                    variant="solid"
+                    loading={syncGithub.isPending}
+                    disabled={syncGithub.isPending || code.isPlaceholderData}
+                    onClick={() => {
+                      syncGithub.mutate(
+                        {
+                          type: "sync_review_comments_to_github",
+                          streamId,
+                          commentIds: [],
+                        },
+                        {},
+                      );
+                    }}
+                  >
+                    {syncGithub.isPending
+                      ? "Syncing…"
+                      : `Sync ${String(readyToSyncGithub)} to GitHub`}
+                  </Button>
+                )}
+                {hasLocalComments && (
                   <Button
                     size="compact"
                     variant="ghost"
@@ -370,6 +398,7 @@ export function StreamCodeTab({
               busy={staging.isPending || code.isPlaceholderData}
             />
             {staging.isError && <ErrorNotice error={apiErrorOf(staging.error)} />}
+            {syncGithub.isError && <ErrorNotice error={apiErrorOf(syncGithub.error)} />}
             {committing !== null && (
               <CommitDialog
                 detail={detail}
@@ -1357,7 +1386,7 @@ function FileDiffCard({
         </span>
         <span className="dfile-meta">
           {file.comments.length > 0 && (
-            <span className="comment-chip">{commentChip(file.comments)}</span>
+            <span className="comment-chip">{commentChipLabel(file.comments)}</span>
           )}
           {(phase === "writing" || typing) && (
             <span className="dfile-writing">
@@ -1710,19 +1739,3 @@ const Line = memo(function Line({
     </div>
   );
 });
-
-/** A file's comments at a glance: the open ones, or else how the rest ended. */
-export function commentChip(comments: readonly CodeComment[]): string {
-  const count = (status: CodeComment["status"]) =>
-    comments.filter((comment) => comment.status === status).length;
-  const open = count("open");
-  if (open > 0) return plural(open, "open comment");
-  const resolved = count("resolved");
-  const wontFix = count("wont_fix");
-  return [
-    resolved > 0 ? `${plural(resolved, "comment")} resolved` : null,
-    wontFix > 0 ? `${plural(wontFix, "comment")} won’t fix` : null,
-  ]
-    .filter((part) => part !== null)
-    .join(" · ");
-}

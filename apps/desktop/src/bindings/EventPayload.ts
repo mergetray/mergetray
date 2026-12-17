@@ -45,7 +45,7 @@ import type { JsonValue } from "./serde_json/JsonValue";
 /**
  * What happened. Stored as JSON with `type` as its tag.
  */
-export type EventPayload = { "type": "code_review_changed", reviewId: CodeReviewId, status: ReviewStatus, } | { "type": "review_comments_cleared", count: number, } | { "type": "agent_review_posted", reviewId: CodeReviewId, number: number, 
+export type EventPayload = { "type": "code_review_changed", reviewId: CodeReviewId, status: ReviewStatus, } | { "type": "review_comments_cleared", count: number, } | { "type": "review_comments_synced_to_github", count: number, } | { "type": "agent_review_posted", reviewId: CodeReviewId, number: number, 
 /**
  * The head it reviewed. A push past it asks for a re-review.
  */

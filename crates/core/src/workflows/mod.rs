@@ -571,9 +571,31 @@ impl WorkflowDefinition {
         &self,
         conn: &rusqlite::Connection,
     ) -> Result<bool, crate::error::CoreError> {
+        self.uses_full_access_for_provider(conn, None)
+    }
+
+    /// Whether any agent step in this definition uses Full access (explicitly or
+    /// through Settings defaults). When `run_provider` is `Some`, steps without
+    /// a pinned provider are checked against that provider instead of all four.
+    pub(crate) fn uses_full_access_for_provider(
+        &self,
+        conn: &rusqlite::Connection,
+        run_provider: Option<crate::sessions::SessionProvider>,
+    ) -> Result<bool, crate::error::CoreError> {
+        let tasks = crate::tasks::load(conn)?.definitions;
+        self.uses_full_access_for_provider_with_tasks(conn, run_provider, &tasks)
+    }
+
+    /// Same as [`Self::uses_full_access_for_provider`], resolving referenced task
+    /// definitions from `tasks` (e.g. a saved run's admitted task snapshots).
+    pub(crate) fn uses_full_access_for_provider_with_tasks(
+        &self,
+        conn: &rusqlite::Connection,
+        run_provider: Option<crate::sessions::SessionProvider>,
+        tasks: &[crate::tasks::TaskDefinition],
+    ) -> Result<bool, crate::error::CoreError> {
         use crate::sessions::SessionProvider;
 
-        let tasks = crate::tasks::load(conn)?.definitions;
         let allow_automatic_full_access = crate::settings::allow_automatic_full_access(conn)?;
         let all_providers = [
             SessionProvider::Codex,
@@ -604,7 +626,7 @@ impl WorkflowDefinition {
                     .find(|task| Some(task.id) == *task_definition_id)
                     .map_or(execution_policy, |task| &task.execution_policy)
             };
-            let candidates: &[SessionProvider] = match provider {
+            let candidates: &[SessionProvider] = match provider.as_ref().or(run_provider.as_ref()) {
                 Some(provider) => std::slice::from_ref(provider),
                 None => &all_providers,
             };
@@ -806,12 +828,36 @@ pub struct WorkflowRun {
     pub needs_attention: bool,
     #[serde(default)]
     pub reviewed_at: Option<Timestamp>,
+    /// Set on runs started or retried by an agent so later step launches cannot
+    /// escalate to Full access even if Settings change after admission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(skip)]
+    pub(crate) forbid_full_access: bool,
+    /// Calling agent's stream when an agent started or retried this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub(crate) started_by_stream_id: Option<StreamId>,
+    /// All run IDs queued together by a multi-repository manual start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(skip)]
+    pub(crate) batch_run_ids: Vec<crate::ids::WorkflowRunId>,
 }
 
 impl WorkflowRun {
     pub(crate) fn repository(&self) -> Option<RepositoryId> {
         self.repository_id
             .or_else(|| self.definition.single_repository())
+    }
+
+    pub(crate) fn uses_full_access(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<bool, crate::error::CoreError> {
+        self.definition.uses_full_access_for_provider_with_tasks(
+            conn,
+            Some(self.provider),
+            &self.tasks,
+        )
     }
 }
 

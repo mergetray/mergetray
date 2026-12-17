@@ -192,13 +192,30 @@ pub(crate) fn is_planning(conn: &Connection, stream_id: StreamId) -> Result<bool
     Ok(stored_decision(conn, stream_id)? == Some(Stage::Planning))
 }
 
-/// Every stream whose Workflow is at Planning, for readiness.
+/// Every stream (or only `scope`) whose Workflow is at Planning, for readiness.
 pub(crate) fn planning(
     conn: &Connection,
+    scope: Option<&[StreamId]>,
 ) -> Result<std::collections::HashSet<StreamId>, CoreError> {
-    let mut statement = conn.prepare("SELECT stream_id FROM stream_workflows WHERE stage = ?1")?;
-    let rows = statement.query_map([Stage::Planning], |row| row.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?2))"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT stream_id FROM stream_workflows WHERE stage = ?1 {filter}"
+    ))?;
+    let rows = if let Some(scope) = scope {
+        statement
+            .query_map(params![Stage::Planning, scope], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    } else {
+        statement
+            .query_map([Stage::Planning], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    Ok(rows)
 }
 
 /// Whether the stream's latest local review is still running.
@@ -266,7 +283,10 @@ fn effective_instance(
 
 fn has_open_local_comments(conn: &Connection, stream_id: StreamId) -> Result<bool, CoreError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM review_comments WHERE stream_id = ?1 AND status = 'open')",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM review_comments WHERE stream_id = ?1 AND {})",
+            crate::review_comments::OPEN_HERE
+        ),
         [stream_id],
         |row| row.get(0),
     )?)

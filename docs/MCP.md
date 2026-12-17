@@ -1,0 +1,191 @@
+# MergeTray MCP for contributors
+
+The [tool catalog](MCP-TOOLS.md) lists every MergeTray tool, its visibility
+scope, top-level arguments and enabled annotation hints. Follow a group heading
+to the JSON for types, nested definitions, limits and defaults. The signatures
+summarize named arguments. Clients send a JSON object.
+
+## From provider launch to tool result
+
+1. [Runtime](../crates/core/src/runtime.rs) starts a Unix control socket beside
+   the database and shuts it down with the engine. The listener checks that
+   the peer runs as the same OS user. The socket also handles
+   separate CLI link requests. MCP uses the session-authenticated path.
+2. On provider setup, [Core::control_server](../crates/core/src/external_actions.rs)
+   replaces any prior token for that session. It skips observation sessions and
+   hosts without `AgentSignals`. The in-memory entry binds the token to the
+   session, provider, process generation and launch scope.
+3. [AgentSignals](../crates/core/src/signals.rs) supplies the forwarder with the
+   `mcp` argument, `MERGETRAY_CONTROL_SOCKET` and `MERGETRAY_CONTROL_TOKEN_FILE`.
+   The temporary file is private (0600) in a per-socket directory (0700).
+   Codex receives thread config, Claude Code receives MCP config, Pi loads it
+   through its extension and Antigravity receives an ACP server entry.
+4. `forward_mcp_from_env` reads the token once and handles newline-delimited
+   JSON-RPC over stdio. It answers `initialize` (2025-06-18) and `ping` locally,
+   ignores notifications and forwards `tools/list` and `tools/call` to the core.
+   The socket accepts up to 32 concurrent general requests. Tool requests
+   including the envelope are limited to 64 KiB, with a 60-second I/O timeout.
+   Long-poll `wait_for_events` calls release their general socket permit before
+   blocking and use a separate bounded wait pool (up to 16 concurrent waits, 2
+   per session, max 30 seconds per call) woken by SQLite commit hooks on
+   `events` and on shutdown so they never busy-poll or starve normal requests.
+5. Listing uses live scope when a session row exists. Codex can list during
+   startup before that row exists, so listing falls back to launch scope.
+   Calls always require a recorded, unended session. `control_call` derives the
+   stream and current scope from the session, validates the tool and arguments,
+   then routes by group. Omitted or null arguments become `{}`.
+6. A successful call returns JSON serialized into a text content item.
+   Call failures set `isError` with a message. Listing failures use JSON-RPC
+   error `-32000`. A timeout alone cannot tell you whether a write committed.
+7. Session revocation removes its token and child counters. Process cleanup
+   revokes tokens by provider and generation. Dropping the token entry removes
+   its file. A bridge holding an old token must be replaced.
+
+## Visibility and authorization
+
+[Catalog::list and validate](../crates/core/src/external_actions/catalog.rs)
+use the same scope predicate. A direct call outside scope returns “Unknown
+MergeTray tool.” Capabilities can overlap, so a preview setup session can
+also have ordinary tools.
+
+| Catalog scope | When it applies |
+| --- | --- |
+| Session | Every session with the bridge, including worktree-only sessions. Read-only context and review tools (`read_context`, `context_history`, `list_context_comments`, `list_review_comments`, `list_reviews`) accept an optional `streamId`: worktree-only sessions can read only their own stream, while ordinary sessions can read their stream tree (or any stream when `allow_cross_stream_reads_mcp` is on). |
+| Ordinary | Ordinary execution policy. Covers stream discovery and inspection, Git/worktree and pull request facts, pull request sync (`list_streams`, `get_stream`, `get_stream_git_status`, `get_pull_request`, `refresh_pull_request`), session history (`list_stream_sessions`, `read_session`), event feed and waits (`list_events`, `wait_for_events`), session/stream orchestration, and initiating local/PR reviews (`start_local_review`, `re_review_pull_request`). Reads and `refresh_pull_request` cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_reads_mcp` is on); session/stream orchestration and review initiation cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_orchestration_mcp` is on). |
+| CrossStreamOrchestration | Ordinary policy plus cross-stream orchestration MCP access (`allow_cross_stream_orchestration_mcp`) in Settings → Agents. Gates top-level stream creation (`create_stream`). |
+| WorkflowInspect | Ordinary policy plus either running workflows (`allow_workflow_runs_mcp`) or workflow configuration (`allow_workflow_configuration_mcp`) in Settings → Agents. Covers read-only workflow and run inspection (`list_workflows`, `list_stream_workflows`, `get_workflow`, `list_workflow_runs`, `get_workflow_run`). |
+| WorkflowRuns | Ordinary policy plus running workflows (`allow_workflow_runs_mcp`) in Settings → Agents. Covers starting enabled routines and stream workflows (`run_workflow`, `start_stream_workflow`), retrying runs (`retry_workflow_run`), and cancelling or stopping runs (`cancel_workflow_run`). |
+| WorkflowConfiguration | Ordinary policy plus workflow and trigger configuration (`allow_workflow_configuration_mcp`) in Settings → Agents. Covers `list_workflow_targets`, workflow authoring/lifecycle edits, and all trigger tools. |
+| PreviewSetup | The session registered for repository preview setup. |
+| ActiveReview | The session carries a `LocalReview` task. Listing and updating existing comments and listing review rounds remain session tools. |
+| WorkflowMemory | An ordinary session associated with a memory-enabled run or eligible follow-up. Saving requires a running task or active follow-up in the same session. |
+
+Read handlers enforce their own target boundaries. For example,
+[history](../crates/core/src/external_actions/history.rs) checks the transcript's
+stream before reading, surfaces pending/recent approvals and queued messages
+so coordinators can report what awaits a person, and leaves read markers alone;
+`resolve_read_stream` gates stream details, Git/PR facts, context reads, and
+review reads; `list_streams` and `list_workflow_targets` filter streams to the
+caller's stream tree unless `allow_cross_stream_reads_mcp` is on; [events](../crates/core/src/external_actions/events.rs)
+enforces stream-tree scoping (honoring explicit `scope: "tree"` even with target
+filters) and hides `external_event_received` payloads unless workflow
+configuration access is on; and `get_workflow` strips webhook `triggeringEvent`
+payloads unless workflow configuration access is on. Cross-stream reads
+(`allow_cross_stream_reads_mcp`) expand history, stream discovery and inspection,
+event reads, workflow run details (including mutation responses), and
+`refresh_pull_request`, without widening write targets; standalone `NewStream`
+routine runs remain visible whenever workflow inspection is enabled (either
+`allow_workflow_runs_mcp` or `allow_workflow_configuration_mcp`).
+Cross-stream orchestration (`allow_cross_stream_orchestration_mcp`) expands
+session orchestration, stream management, top-level stream creation, review
+initiation (`start_local_review` and `re_review_pull_request`), and workflow
+run control targets outside the caller's stream tree (including `NewStream`
+runs started elsewhere once they own an out-of-tree stream), while direct
+context edits and review comment writes stay on the caller's own stream.
+
+Writes go through `Core::dispatch` as `Actor::Agent { session_id }`.
+[Action policy](../crates/core/src/policy.rs) checks execution policy, actor
+and target. The action log records dispatched requests, including denials.
+Schema and scope failures before dispatch never reach that log. The read-only,
+destructive and open-world hints describe tools to clients and grant no rights.
+
+- Worktree-only sessions can submit review changes, edit context, add images
+  and add or edit context comments. Dispatch refuses other writes, including
+  reactions, thread resolution and `resolve_stream`, even when listed.
+- `resolve_stream` requests Done on the caller's stream. Pending input, other
+  active sessions and required open children can block it. It leaves the
+  session and workflow running. `set_stream_attention` exposes active/reopen,
+  snooze, done, and cancel/archive on any stream in scope with the same
+  completion checks.
+- Stream creation (`create_child_stream`, `create_stream`) is capped at 25 per
+  turn across both child and top-level streams. Child creation can select any
+  registered repository from `list_repositories` (inheriting the parent's
+  repository when omitted) and is limited to the caller's subtree unless
+  `allow_cross_stream_orchestration_mcp` is enabled. Top-level stream creation
+  requires `allow_cross_stream_orchestration_mcp`. Starting work is a second
+  action; an explicit Full access request is refused, and callers should check
+  `startError` before retrying because the stream can already exist.
+- Session orchestration (`start_session`, `send_follow_up`,
+  `queue_session_message`, `cancel_queued_message`, `retry_session`,
+  `interrupt_session`, `end_session`) is scoped to the caller's stream tree by
+  default (expanding to any stream when `allow_cross_stream_orchestration_mcp`
+  is enabled). A session cannot target itself, start a second session in its
+  own stream, control observation sessions, resolve approvals or answer
+  questions, or request Full access explicitly.
+- Stream metadata and organization (`rename_stream`, `set_stream_note`,
+  `set_stream_work_type`, `set_stream_involvement`, `attach_issue`,
+  `unlink_issue`, `move_stream`, `set_stream_parent`, `discard_stream`) route
+  through core actions with the same subtree-by-default scoping. Reparenting
+  to top-level requires `allow_cross_stream_orchestration_mcp`, a session
+  cannot discard its own stream, and `Action::EditStream { intent: Some(_) }`
+  remains human-only so context edits stay on `edit_context`.
+- Workflow runs via MCP require `allow_workflow_runs_mcp`. Agents can start
+  only enabled/approved routines and stream workflows, cannot start, retry, or
+  cancel workflows that use Full access, and cannot answer human review gates
+  (`Action::AnswerWorkflowReview` stays human-only). Targeting an existing
+  stream outside the caller's stream tree also requires
+  `allow_cross_stream_orchestration_mcp`.
+- `start_local_review` and `re_review_pull_request` are limited to ordinary
+  sessions and scoped to the caller's stream tree by default (expanding to any
+  stream when `allow_cross_stream_orchestration_mcp` is enabled).
+  `start_local_review` refuses explicit Full access requests and links
+  re-reviews to the previous non-cleared review so pinned snapshots, earlier
+  findings, and resolution history are preserved. `refresh_pull_request` is
+  limited to ordinary sessions and follows the stream-tree or cross-stream read
+  boundary (`allow_cross_stream_reads_mcp`).
+
+## Human decisions
+
+A result with `status: "approval_required"` and an `approvalId` means the
+change is pending. A person resolves the individual request in MergeTray.
+Provider permission to invoke a tool cannot approve the proposed change.
+
+- [Workflow changes](../crates/core/src/workflows/person.rs) require approval
+  to enable or resume a workflow, edit an enabled workflow, archive a stream
+  workflow, or change what starts an enabled workflow. That last case covers
+  editing its trigger and adding, editing or resuming a trigger source.
+  Saving preview setup (including an unavailable reason)
+  uses the same path. The handler turns `WorkflowApprovalRequired` into a
+  proposal during an active turn. Acceptance checks the saved prior state
+  and applies the action as a human. If stale, decline and request a fresh
+  proposal. Saving setup does not launch the preview.
+- [Context images](../crates/core/src/context_images.rs) inside the worktree
+  can copy directly. For an outside image, after approval call
+  `add_context_image` again with the same path to collect the Markdown link.
+  Insert it with `edit_context`.
+- Some operations are refused outright. Agents cannot change workflow kind,
+  edit a workflow whose current or proposed definition uses Full access,
+  or enable one with Full access. Create HTTP and link source secrets in
+  the app. MCP reads omit stored secrets.
+
+## Add or change a tool
+
+1. Start with a failing test in [core tests](../crates/core/tests/core/).
+   Use `external_actions.rs` for startup listing, live scope changes, direct
+   calls and action history. See `automation_configuration.rs` for approval
+   decisions and `default_workflow_review.rs` for task-specific tools.
+   Exercise a valid call, invalid arguments and a caller outside the intended
+   boundary. Check that a pending change stays unapplied until acceptance.
+2. Add the descriptor to the matching [group JSON](../crates/core/src/external_actions/).
+   Include all three annotation flags and a closed object input schema.
+   `Catalog::load` attaches reachable local `$defs` and compiles validators.
+   Check `session_tool_scope` explicitly. Outside configuration and history,
+   unmatched names default to Session.
+3. Extend the group's tagged request enum and handler. Session tools live in
+   `external_actions.rs`. Keep snake_case names and camelCase arguments in
+   sync with Serde. Scope reads to the authenticated caller. For writes,
+   follow [state ownership](STATE-AND-EVENTS.md), including action, outcome,
+   policy and any human decision. Check provider filters if exposure changes.
+4. Regenerate the catalog and review its diff. The normal unit test
+   `catalog_is_current` checks the rendered output without writing files.
+
+From the repository root, run the generator and focused checks, then the
+full gate before committing.
+
+```sh
+cargo test -p mergetray-core --lib regenerate_mcp_catalog -- --ignored
+cargo test -p mergetray-core --lib external_actions
+cargo test -p mergetray-core --test core -- external_actions:: automation_configuration:: session_mcp setting_up_the_preview \
+  workflow_memory_uses_the_session_bridge workflow_review_preserves_findings
+./scripts/check.sh
+```

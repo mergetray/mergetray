@@ -16,7 +16,10 @@ pub(crate) struct SessionToolScope {
     pub(crate) preview_setup: bool,
     pub(crate) active_review: bool,
     pub(crate) workflow_memory: bool,
-    pub(crate) cross_stream_and_automation: bool,
+    pub(crate) cross_stream_reads: bool,
+    pub(crate) cross_stream_orchestration: bool,
+    pub(crate) workflow_runs: bool,
+    pub(crate) workflow_configuration: bool,
 }
 
 impl SessionToolScope {
@@ -26,18 +29,24 @@ impl SessionToolScope {
         preview_setup: true,
         active_review: true,
         workflow_memory: true,
-        cross_stream_and_automation: true,
+        cross_stream_reads: true,
+        cross_stream_orchestration: true,
+        workflow_runs: true,
+        workflow_configuration: true,
     };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolScope {
     Session,
     Ordinary,
     PreviewSetup,
     ActiveReview,
     WorkflowMemory,
-    CrossStreamAndAutomation,
+    CrossStreamOrchestration,
+    WorkflowInspect,
+    WorkflowRuns,
+    WorkflowConfiguration,
 }
 
 impl ToolScope {
@@ -48,18 +57,57 @@ impl ToolScope {
             Self::PreviewSetup => scope.preview_setup,
             Self::ActiveReview => scope.active_review,
             Self::WorkflowMemory => scope.workflow_memory,
-            Self::CrossStreamAndAutomation => scope.cross_stream_and_automation,
+            Self::CrossStreamOrchestration => scope.cross_stream_orchestration,
+            Self::WorkflowInspect => scope.workflow_runs || scope.workflow_configuration,
+            Self::WorkflowRuns => scope.workflow_runs,
+            Self::WorkflowConfiguration => scope.workflow_configuration,
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
     Session,
+    Orchestration,
+    Streams,
     Configuration,
+    WorkflowRuns,
+    Events,
     History,
     Reviews,
     Context,
+}
+
+impl Group {
+    #[cfg(test)]
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Session => "Session",
+            Self::Orchestration => "Orchestration",
+            Self::Streams => "Streams",
+            Self::Configuration => "Configuration",
+            Self::WorkflowRuns => "WorkflowRuns",
+            Self::Events => "Events",
+            Self::History => "History",
+            Self::Reviews => "Reviews",
+            Self::Context => "Context",
+        }
+    }
+
+    #[cfg(test)]
+    const fn file_stem(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Orchestration => "orchestration",
+            Self::Streams => "streams",
+            Self::Configuration => "configuration",
+            Self::WorkflowRuns => "workflow_runs",
+            Self::Events => "events",
+            Self::History => "history",
+            Self::Reviews => "reviews",
+            Self::Context => "context",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -100,7 +148,11 @@ impl Catalog {
         let mut tools = Vec::new();
         let groups: &[(Group, &str)] = &[
             (Group::Session, include_str!("session.json")),
+            (Group::Orchestration, include_str!("orchestration.json")),
+            (Group::Streams, include_str!("streams.json")),
             (Group::Configuration, include_str!("configuration.json")),
+            (Group::WorkflowRuns, include_str!("workflow_runs.json")),
+            (Group::Events, include_str!("events.json")),
             (Group::History, include_str!("history.json")),
             (Group::Reviews, include_str!("reviews.json")),
             (Group::Context, include_str!("context.json")),
@@ -171,9 +223,18 @@ fn session_tool_scope(group: Group, name: &str) -> ToolScope {
         (_, "read_review_diff" | "add_review_comment" | "report_review_coverage") => {
             ToolScope::ActiveReview
         }
+        (_, "start_local_review" | "re_review_pull_request") => ToolScope::Ordinary,
         (_, "save_workflow_memory") => ToolScope::WorkflowMemory,
-        (Group::Configuration, _) => ToolScope::CrossStreamAndAutomation,
-        (Group::History, _) => ToolScope::Ordinary,
+        (Group::Orchestration, "create_stream") => ToolScope::CrossStreamOrchestration,
+        (Group::Configuration, "list_stream_workflows" | "list_workflows" | "get_workflow")
+        | (Group::WorkflowRuns, "list_workflow_runs" | "get_workflow_run") => {
+            ToolScope::WorkflowInspect
+        }
+        (Group::Configuration, _) => ToolScope::WorkflowConfiguration,
+        (Group::WorkflowRuns, _) => ToolScope::WorkflowRuns,
+        (Group::Orchestration | Group::Events | Group::History | Group::Streams, _) => {
+            ToolScope::Ordinary
+        }
         _ => ToolScope::Session,
     }
 }
@@ -213,5 +274,81 @@ fn referenced_definitions(
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod docs {
+    use std::fmt::Write;
+
+    fn render() -> String {
+        let mut doc = String::from(
+            "# MergeTray MCP tools\n\nGenerated from the runtime catalog. See [MCP](MCP.md) for scopes, authorization and regeneration. \
+             A trailing `?` marks an optional argument. Each group links to its full input schemas.\n",
+        );
+        let mut group = None;
+        for tool in &super::get().unwrap().0 {
+            if group != Some(tool.group) {
+                group = Some(tool.group);
+                writeln!(
+                    doc,
+                    "\n## [{}](../crates/core/src/external_actions/{}.json)",
+                    tool.group.title(),
+                    tool.group.file_stem()
+                )
+                .unwrap();
+            }
+            let descriptor = &tool.descriptor;
+            let schema = &descriptor.input_schema;
+            let required = schema.get("required").and_then(serde_json::Value::as_array);
+            let args = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|name| {
+                    if required.is_some_and(|keys| keys.iter().any(|key| key == name)) {
+                        name.clone()
+                    } else {
+                        format!("{name}?")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let hints = descriptor.annotations;
+            let mut labels = format!("**{:?}**", tool.scope);
+            if hints.read_only_hint {
+                labels.push_str(" · read-only");
+            }
+            if hints.destructive_hint {
+                labels.push_str(" · destructive");
+            }
+            if hints.open_world_hint {
+                labels.push_str(" · open world");
+            }
+            writeln!(
+                doc,
+                "\n### `{}`\n\n{labels} · `({args})`\n\n{}",
+                descriptor.name, descriptor.description
+            )
+            .unwrap();
+        }
+        doc
+    }
+
+    const PATH: &str = "../../docs/MCP-TOOLS.md";
+
+    #[test]
+    fn catalog_is_current() {
+        let actual = std::fs::read_to_string(PATH).expect("read docs/MCP-TOOLS.md");
+        assert!(
+            actual == render(),
+            "Run cargo test -p mergetray-core --lib regenerate_mcp_catalog -- --ignored"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes docs/MCP-TOOLS.md"]
+    fn regenerate_mcp_catalog() {
+        std::fs::write(PATH, render()).unwrap();
     }
 }

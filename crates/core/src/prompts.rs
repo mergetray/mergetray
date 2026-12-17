@@ -128,6 +128,8 @@ pub enum AgentTask {
         definition_id: crate::ids::TaskDefinitionId,
         purpose: AgentTaskKind,
         snapshot: Option<Box<crate::tasks::TaskSnapshot>>,
+        #[serde(default)]
+        comment_ids: Vec<crate::ids::ReviewCommentId>,
     },
     MergeBaseBranch {
         number: u32,
@@ -140,6 +142,8 @@ pub enum AgentTask {
     },
     AddressReview {
         number: u32,
+        #[serde(default)]
+        comment_ids: Vec<crate::ids::ReviewCommentId>,
     },
     FixFailingChecks {
         number: u32,
@@ -208,6 +212,27 @@ impl AgentTask {
         }
     }
 
+    /// Unified review comments this task is addressing, if any.
+    pub(crate) fn address_comment_ids(&self) -> &[crate::ids::ReviewCommentId] {
+        match self {
+            Self::AddressComments { comment_ids, .. }
+            | Self::AddressReview { comment_ids, .. }
+            | Self::Definition {
+                purpose: AgentTaskKind::AddressReview | AgentTaskKind::AddressComments,
+                comment_ids,
+                ..
+            } => comment_ids,
+            Self::LocalReview { .. }
+            | Self::AutomationTask { .. }
+            | Self::Definition { .. }
+            | Self::MergeBaseBranch { .. }
+            | Self::RebaseBranch { .. }
+            | Self::ResolveMergeConflicts { .. }
+            | Self::FixFailingChecks { .. }
+            | Self::ReviewPullRequest { .. } => &[],
+        }
+    }
+
     /// The pull request (in the stream) the task is about.
     pub(crate) fn pull_request(&self) -> Result<u32, CoreError> {
         match self {
@@ -221,7 +246,7 @@ impl AgentTask {
             | Self::MergeBaseBranch { number }
             | Self::RebaseBranch { number }
             | Self::ResolveMergeConflicts { number }
-            | Self::AddressReview { number }
+            | Self::AddressReview { number, .. }
             | Self::FixFailingChecks { number }
             | Self::ReviewPullRequest { number } => Ok(*number),
         }
@@ -290,12 +315,7 @@ impl Core {
                 "The review session's worktree is not on this pull request's branch.",
             ));
         }
-        let _pulled = self.dispatch(
-            actor,
-            Action::PullLatest {
-                stream_id: session.stream_id,
-            },
-        )?;
+        self.pull_latest_for_action(id, session.stream_id)?;
         let git = self.git()?;
         if git
             .resolve_commit(Path::new(&environment.path), "HEAD")?
@@ -359,11 +379,19 @@ impl Core {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Action::StartLocalReview launch parameters plus actor"
+    )]
     pub(crate) fn start_local_review(
         &self,
         id: ActionId,
+        actor: Actor,
         stream_id: StreamId,
         provider: SessionProvider,
+        model: Option<&str>,
+        effort: Option<&str>,
+        approval_level: Option<crate::sessions::ApprovalLevel>,
     ) -> Result<ActionOutcome, CoreError> {
         let (stream, definition) = {
             let conn = self.lock()?;
@@ -378,6 +406,22 @@ impl Core {
             )?;
             (stream, definition)
         };
+        let approval_level = match (actor, approval_level) {
+            (Actor::Agent { session_id }, None)
+                if definition.execution_policy == crate::sessions::ExecutionPolicy::Ordinary =>
+            {
+                let parent = session_store::require_session(&*self.lock()?, session_id)?;
+                Some(
+                    if parent.provider == provider {
+                        parent.approval_level
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| crate::sessions::ApprovalLevel::default_for(provider)),
+                )
+            }
+            (_, level) => level,
+        };
         let mut prompt = crate::tasks::resolve(&definition, &stream, None)?;
         let previous_review_id = if definition.result_schema.is_none() {
             crate::code_reviews::review_context(&*self.lock()?, stream_id, &mut prompt)?
@@ -388,13 +432,13 @@ impl Core {
             id,
             SessionAction::LocalReview,
             &SessionLaunch {
-                approval_level: None,
+                approval_level,
                 provider,
                 stream_id,
                 prompt: &prompt,
                 files: &[],
-                model: None,
-                effort: None,
+                model,
+                effort,
                 execution_policy: definition.execution_policy.clone(),
                 task: Some(AgentTask::LocalReview {
                     previous_review_id,
@@ -435,6 +479,10 @@ impl Core {
         Ok(outcome)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors StartStreamWork action fields plus human-actor flag"
+    )]
     pub(crate) fn start_stream_work(
         &self,
         id: ActionId,
@@ -443,6 +491,7 @@ impl Core {
         model: Option<&str>,
         effort: Option<&str>,
         approval_level: Option<crate::sessions::ApprovalLevel>,
+        human_started: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
         let repository = stream
@@ -466,7 +515,7 @@ impl Core {
             effort: effort.map(str::to_owned),
             approval_level,
         };
-        if let Some(outcome) = self.start_build_step(id, stream_id, agent)? {
+        if let Some(outcome) = self.start_build_step(id, stream_id, agent, human_started)? {
             return Ok(outcome);
         }
         let outcome = self.start_intent_session(
@@ -552,7 +601,7 @@ impl Core {
             effort: effort.map(str::to_owned),
             approval_level,
         };
-        if let Some(outcome) = self.start_build_step(id, stream_id, agent)? {
+        if let Some(outcome) = self.start_build_step(id, stream_id, agent, true)? {
             return Ok(outcome);
         }
         let reference = link.source.reference();
@@ -665,8 +714,13 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         if self.task_session_reuse(launch.stream_id, action)?
             && let Some(session) = self.reusable_task_session(launch)?
+            && same_selection(session.task.as_ref(), launch.task.as_ref())
         {
-            return self.send_follow_up(
+            let updated_task = launch
+                .task
+                .as_ref()
+                .filter(|task| matches!(task, AgentTask::LocalReview { .. }));
+            return self.send_follow_up_with_task(
                 id,
                 session.id,
                 launch.prompt,
@@ -677,6 +731,7 @@ impl Core {
                     effort: launch.effort,
                     purpose: crate::sessions::TurnPurpose::Task,
                 },
+                updated_task,
             );
         }
         self.start_session(id, launch)
@@ -833,12 +888,16 @@ impl Core {
                 let _written = write!(kept, " {url}");
             }
         }
+        let unified =
+            crate::review_comments::open_by_github_threads(&*self.lock()?, stream_id, thread_ids)?;
+        let comment_ids = crate::review_comments::append_address_instructions(&unified, &mut kept)?;
         self.start_agent_task_with(
             id,
             actor,
             stream_id,
             &AgentTask::AddressReview {
                 number: pull_request.snapshot.number,
+                comment_ids,
             },
             provider,
             &kept,
@@ -918,6 +977,7 @@ impl Core {
                 definition,
                 prompt: prompt.clone(),
             })),
+            comment_ids: task.address_comment_ids().to_vec(),
         };
         let action = task
             .kind()
@@ -974,6 +1034,17 @@ fn compatible_task(previous: Option<&AgentTask>, next: Option<&AgentTask>) -> bo
         _ => previous
             .is_none_or(|task| !review(task) && task.kind() != AgentTaskKind::AutomationTask),
     }
+}
+
+/// A session reused here keeps its original task, and each turn's addressing
+/// round takes its comments from that task. So a launch can only reuse a
+/// session that selected the same comments, or none when it selects none:
+/// otherwise planning or building would inherit an earlier addressing scope.
+/// (The workflow runner installs the new task when it reuses a session, so it
+/// needs no such check.)
+fn same_selection(previous: Option<&AgentTask>, next: Option<&AgentTask>) -> bool {
+    previous.map_or(&[][..], AgentTask::address_comment_ids)
+        == next.map_or(&[][..], AgentTask::address_comment_ids)
 }
 
 fn shared_definition_for(

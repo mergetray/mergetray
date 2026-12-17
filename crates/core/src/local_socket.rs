@@ -72,8 +72,18 @@ fn check_uid_match(peer_uid: u32, expected_uid: u32) -> io::Result<()> {
 }
 
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    let (uid, _gid) = nix::unistd::getpeereid(stream).map_err(io::Error::from)?;
-    Ok(uid.as_raw())
+    #[cfg(target_os = "macos")]
+    {
+        let (uid, _gid) = nix::unistd::getpeereid(stream).map_err(io::Error::from)?;
+        Ok(uid.as_raw())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let creds =
+            nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
+                .map_err(io::Error::from)?;
+        Ok(creds.uid())
+    }
 }
 
 /// Identity of a bound socket file so teardown only unlinks what this instance created.
@@ -300,10 +310,13 @@ mod tests {
         );
         drop(first);
 
-        // Simulate a replacement socket at the same path.
-        std::fs::remove_file(&path).unwrap();
+        // Simulate a replacement socket at the same path. Keep the old socket
+        // entry allocated (via rename) so Linux filesystems cannot immediately
+        // recycle its freed inode number for the replacement socket.
+        std::fs::rename(&path, dir.path().join("replaced.sock")).unwrap();
         let second = BoundUnixListener::bind(path.clone()).unwrap();
         let second_guard = second.socket_guard();
+        assert_ne!((guard.dev, guard.ino), (second_guard.dev, second_guard.ino));
 
         // The first guard must not remove the second listener's socket.
         guard.remove_if_owned();

@@ -208,9 +208,10 @@ impl Core {
             }
             store::enqueue_message(tx, session_id, &message_id, trimmed, &files, now)?;
             let stream = db::require_stream(tx, session.stream_id)?;
-            Ok(ActionOutcome::SessionUpdated {
+            Ok(ActionOutcome::SessionMessageQueued {
                 stream,
                 session: Box::new(session),
+                message_id: message_id.clone(),
             })
         })?;
         self.sessions.changed(session_id);
@@ -535,15 +536,14 @@ impl Core {
         session_id: SessionId,
         brief: &str,
     ) -> Result<(String, Value), CoreError> {
-        let allow_cross_stream =
-            crate::settings::allow_cross_stream_and_automation_mcp(&*self.lock()?)?;
+        let permissions = crate::settings::mcp_permissions(&*self.lock()?)?;
         let mut settings = self.session_settings(
             rpc,
             &launch.execution_policy,
             environment,
             session_id,
             brief,
-            launch.tool_scope(allow_cross_stream),
+            launch.tool_scope(permissions),
         )?;
         if let Some(level) = launch.approval_level {
             level.apply_codex_thread(&mut settings);
@@ -759,9 +759,44 @@ impl Core {
         files: &[String],
         options: TurnOptions<'_>,
     ) -> Result<ActionOutcome, CoreError> {
+        self.send_follow_up_with_task(id, session_id, text, files, options, None)
+    }
+
+    pub(crate) fn send_follow_up_with_task(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        text: &str,
+        files: &[String],
+        options: TurnOptions<'_>,
+        updated_task: Option<&AgentTask>,
+    ) -> Result<ActionOutcome, CoreError> {
         let admission = self.sessions.follow_up_admission(session_id)?;
         let _admission = admission.lock()?;
-        self.send_follow_up_admitted(id, session_id, text, files, options)
+        let previous_task = if let Some(task) = updated_task {
+            let conn = self.lock()?;
+            let session = store::require_session(&conn, session_id)?;
+            validate_follow_up(&session)?;
+            let _updated = conn.execute(
+                "UPDATE sessions SET task = ?2 WHERE id = ?1",
+                rusqlite::params![session_id, serde_json::to_string(&Some(task))?],
+            )?;
+            Some(session.task)
+        } else {
+            None
+        };
+        let outcome = self.send_follow_up_admitted(id, session_id, text, files, options);
+        if outcome.is_err()
+            && let Some(previous) = previous_task
+            && let Ok(conn) = self.lock()
+            && let Ok(previous_json) = serde_json::to_string(&previous)
+        {
+            let _restored = conn.execute(
+                "UPDATE sessions SET task = ?2 WHERE id = ?1",
+                rusqlite::params![session_id, previous_json],
+            );
+        }
+        outcome
     }
 
     fn send_follow_up_admitted(
@@ -1504,15 +1539,18 @@ pub(crate) struct SessionLaunch<'a> {
 impl SessionLaunch<'_> {
     pub(super) const fn tool_scope(
         &self,
-        allow_cross_stream_and_automation_mcp: bool,
+        permissions: crate::settings::McpPermissions,
     ) -> crate::external_actions::SessionToolScope {
+        let ordinary = self.execution_policy.is_ordinary();
         crate::external_actions::SessionToolScope {
-            ordinary: self.execution_policy.is_ordinary(),
+            ordinary,
             preview_setup: self.preview_setup,
             active_review: matches!(self.task, Some(AgentTask::LocalReview { .. })),
             workflow_memory: self.workflow_memory,
-            cross_stream_and_automation: self.execution_policy.is_ordinary()
-                && allow_cross_stream_and_automation_mcp,
+            cross_stream_reads: ordinary && permissions.cross_stream_reads,
+            cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+            workflow_runs: ordinary && permissions.workflow_runs,
+            workflow_configuration: ordinary && permissions.workflow_configuration,
         }
     }
 }
