@@ -332,4 +332,46 @@ describe("OracleOverlay", () => {
       host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Oracle memory"]')?.value,
     ).toBe("Remote update from Dingus");
   });
+
+  it("moves focus into the flyout on open and restores focus on close", () => {
+    const outsideButton = document.createElement("button");
+    outsideButton.textContent = "Main action";
+    document.body.appendChild(outsideButton);
+    try {
+      renderOverlay();
+      outsideButton.focus();
+      expect(document.activeElement).toBe(outsideButton);
+
+      // Open via Ctrl+Shift+O with an existing conversation -> focus moves into the flyout.
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "O", ctrlKey: true, shiftKey: true, bubbles: true }),
+        );
+      });
+      const flyout = host.querySelector('aside[aria-label="Dingus the Oracle"]');
+      expect(flyout).not.toBeNull();
+      expect(flyout?.contains(document.activeElement)).toBe(true);
+
+      // Closing via Close button restores focus to the previously focused control.
+      click(host.querySelector('button[aria-label="Close Oracle"]'));
+      expect(document.activeElement).toBe(outsideButton);
+
+      // Opening from the FAB and closing via Escape restores focus to the FAB.
+      const fab = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Open Dingus the Oracle"]',
+      );
+      expect(fab).not.toBeNull();
+      fab?.focus();
+      click(fab);
+      const reopenedFlyout = host.querySelector('aside[aria-label="Dingus the Oracle"]');
+      expect(reopenedFlyout?.contains(document.activeElement)).toBe(true);
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(document.activeElement).toBe(fab);
+    } finally {
+      outsideButton.remove();
+    }
+  });
 });

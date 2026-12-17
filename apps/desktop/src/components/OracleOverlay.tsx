@@ -174,6 +174,34 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const ensureOracle = useDispatch(undefined, { quiet: true, optimistic: false });
   const ensuredRef = useRef(false);
   const suppressClickRef = useRef(false);
+  const fabRef = useRef<HTMLButtonElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(true);
+  const wasOpenRef = useRef(false);
+
+  const openFlyout = () => {
+    returnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    restoreFocusOnCloseRef.current = true;
+    setOpen(true);
+  };
+
+  const closeFlyout = (restoreFocus = true) => {
+    restoreFocusOnCloseRef.current = restoreFocus;
+    setOpen(false);
+  };
+
+  useEffect(() => {
+    if (wasOpenRef.current && !open) {
+      if (restoreFocusOnCloseRef.current) {
+        const target =
+          returnFocusRef.current?.isConnected === true ? returnFocusRef.current : fabRef.current;
+        target?.focus();
+      }
+      returnFocusRef.current = null;
+    }
+    wasOpenRef.current = open;
+  }, [open]);
 
   // Lazily create the hidden singleton Oracle stream the first time the flyout opens.
   useEffect(() => {
@@ -210,12 +238,13 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       event.key.toLowerCase() === "o"
     ) {
       event.preventDefault();
-      setOpen((current) => !current);
+      if (open) closeFlyout(true);
+      else openFlyout();
       return;
     }
     if (event.key === "Escape" && open && !openDialog()) {
       event.preventDefault();
-      setOpen(false);
+      closeFlyout(true);
     }
   });
 
@@ -274,7 +303,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       suppressClickRef.current = false;
       return;
     }
-    setOpen((current) => !current);
+    if (open) closeFlyout(true);
+    else openFlyout();
   };
 
   const flyout = flyoutGeometry(fabPos, viewport, flyoutSize);
@@ -300,15 +330,16 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
             if (commit) saveFlyoutSize(next);
           }}
           onClose={() => {
-            setOpen(false);
+            closeFlyout(true);
           }}
           onOpenSettings={() => {
-            setOpen(false);
+            closeFlyout(false);
             onOpenSettings();
           }}
         />
       )}
       <button
+        ref={fabRef}
         type="button"
         className={`oracle-fab${open ? " oracle-fab-open" : ""}${dragging ? " oracle-fab-dragging" : ""}`}
         style={{
@@ -367,6 +398,16 @@ function OracleFlyout({
   const [selection, setSelection] = useState<
     { kind: "latest" } | { kind: "new" } | { kind: "session"; id: SessionId }
   >({ kind: "latest" });
+  const flyoutRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const flyout = flyoutRef.current;
+    if (flyout === null || flyout.contains(document.activeElement)) return;
+    const focusable =
+      flyout.querySelector<HTMLElement>("textarea:not([disabled]), input:not([disabled])") ??
+      flyout;
+    focusable.focus();
+  }, []);
   const resizeRef = useRef<{
     pointerId: number;
     handle: ResizeHandle;
@@ -443,6 +484,8 @@ function OracleFlyout({
 
   return (
     <aside
+      ref={flyoutRef}
+      tabIndex={-1}
       className="oracle-flyout"
       aria-label="Dingus the Oracle"
       style={{

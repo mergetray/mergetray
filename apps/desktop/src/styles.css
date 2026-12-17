@@ -14726,6 +14726,10 @@ button.cc-quote:hover:not(:disabled) {
     0 20px 48px rgb(0 0 0 / 0.18);
 }
 
+.oracle-flyout:focus {
+  outline: none;
+}
+
 .oracle-flyout-header {
   display: flex;
   align-items: center;

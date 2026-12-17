@@ -613,7 +613,11 @@ fn antigravity_full_access_auto_approves_acp_permission_requests() {
     let h = harness();
     let (_fixture, stream) = antigravity_stream(&h, "Full access auto approve");
     let session = h
-        .start_antigravity(stream, "ask", Some(ApprovalLevel::AntigravityFullAccess))
+        .start_antigravity(
+            stream,
+            "ask-mcp mcp_mergetray_list_streams",
+            Some(ApprovalLevel::AntigravityFullAccess),
+        )
         .unwrap();
     let detail = h.wait_for_antigravity_turns(session.id, 1);
     assert_eq!(detail.summary.session.state, SessionState::Idle);
