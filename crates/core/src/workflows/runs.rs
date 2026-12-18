@@ -305,10 +305,14 @@ pub(crate) fn observe_events(conn: &Connection) -> Result<(), CoreError> {
 }
 
 pub(crate) fn due(conn: &Connection, now: Timestamp) -> Result<Vec<WorkflowId>, CoreError> {
-    let mut statement = conn.prepare(&format!("SELECT w.id FROM workflows w WHERE w.state = 'enabled' AND (EXISTS (SELECT 1 FROM json_each(w.definition_json, '$.nodes') t WHERE json_extract(t.value, '$.body.source.kind') = 'pr_condition') OR w.next_due_at <= ?1 OR EXISTS (SELECT 1 FROM events e WHERE e.recorded_sequence > w.event_cursor AND {MATCHING_TRIGGER})) ORDER BY w.created_at, w.id"))?;
-    Ok(statement
-        .query_map([now], |row| row.get(0))?
-        .collect::<Result<_, _>>()?)
+    let mut statement = conn.prepare(&format!("SELECT w.created_at, w.id FROM workflows w WHERE w.state = 'enabled' AND (w.next_due_at <= ?1 OR EXISTS (SELECT 1 FROM events e WHERE e.recorded_sequence > w.event_cursor AND {MATCHING_TRIGGER})) ORDER BY w.created_at, w.id"))?;
+    let mut entries: Vec<(Timestamp, WorkflowId)> = statement
+        .query_map([now], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    entries.extend(super::conditions::observe_due(conn, now)?);
+    entries.sort();
+    entries.dedup_by_key(|(_, id)| *id);
+    Ok(entries.into_iter().map(|(_, id)| id).collect())
 }
 
 fn pending_events(conn: &Connection, id: WorkflowId) -> Result<Vec<(Event, i64)>, CoreError> {
