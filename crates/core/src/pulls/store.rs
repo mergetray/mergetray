@@ -156,6 +156,17 @@ pub(crate) fn for_stream(
         .optional()?)
 }
 
+/// Just the state of a stream's pull request, without deserializing its snapshot.
+pub(crate) fn state_for_stream(
+    conn: &Connection,
+    stream_id: StreamId,
+) -> Result<Option<super::PullRequestState>, CoreError> {
+    Ok(conn
+        .prepare_cached("SELECT state FROM pull_requests WHERE stream_id = ?1")?
+        .query_row(params![stream_id], |row| row.get(0))
+        .optional()?)
+}
+
 pub(crate) fn all(conn: &Connection) -> Result<Vec<PullRequest>, CoreError> {
     let mut statement = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM pull_requests ORDER BY created_at, id"

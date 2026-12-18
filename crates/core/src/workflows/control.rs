@@ -183,10 +183,10 @@ impl Core {
     }
 
     pub(crate) fn expire_bounded_workflows(&self) -> Result<u32, CoreError> {
-        let workflows = store::all(&*self.lock()?)?;
+        let workflows = store::bounded_active(&*self.lock()?)?;
         let mut count = 0_u32;
         for workflow in workflows {
-            if workflow.state != WorkflowState::Archived && expired(&workflow, self.now()) {
+            if expired(&workflow, self.now()) {
                 let _outcome = self.dispatch(
                     Actor::Automation,
                     Action::ExpireWorkflow {
@@ -342,5 +342,48 @@ impl Core {
             runs::save(tx, &mut run, Some(id))?;
             Ok(ActionOutcome::WorkflowRunUpdated { run: Box::new(run) })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::env::ToolPaths;
+
+    #[test]
+    fn expire_bounded_workflows_skips_unbounded_and_archived_workflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        {
+            let conn = core.lock().unwrap();
+            let manual_def: String = conn
+                .query_row(
+                    "SELECT definition_json FROM workflows WHERE id = '00000000-0000-7002-8000-000000000001'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let escaped = manual_def.replace('\'', "''");
+            conn.execute_batch(&format!(
+                r#"
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+                INSERT INTO workflows (id, revision, state, definition_json, created_at, updated_at)
+                SELECT printf('00000000-0000-7002-9000-%012d', i), 1,
+                       CASE WHEN i % 2 = 0 THEN 'archived' ELSE 'enabled' END,
+                       CASE WHEN i % 2 = 0 THEN '{{"id":"archived-not-deserialized"}}'
+                            ELSE json_set('{escaped}', '$.id', printf('00000000-0000-7002-9000-%012d', i)) END,
+                       i, i
+                FROM n;
+                "#
+            ))
+            .unwrap();
+        }
+
+        // Archived workflows have invalid full-definition JSON so we prove
+        // expire_bounded_workflows filters them out in SQL instead of calling store::all.
+        let expired = core.expire_bounded_workflows().unwrap();
+        assert_eq!(expired, 0);
     }
 }

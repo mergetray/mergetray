@@ -60,27 +60,42 @@ pub(crate) struct SyncSchedule {
     pub issue_probes: HashMap<crate::ids::LinkId, crate::tools::github::IssueProbe>,
 }
 
-/// When each pull request last changed, from recorded events.
+/// When each open pull request last changed, from recorded events.
 fn last_pull_request_changes(
     conn: &rusqlite::Connection,
+    stream_ids: &[StreamId],
 ) -> Result<HashMap<PullRequestId, Timestamp>, CoreError> {
-    let mut statement = conn.prepare(
-        "SELECT json_extract(payload_json, '$.pullRequestId'), MAX(occurred_at) FROM events
-         WHERE kind IN ('pull_request_attached', 'pull_request_changed') GROUP BY 1",
+    if stream_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT json_extract(payload_json, '$.pullRequestId'), MAX(occurred_at)
+         FROM events
+         WHERE stream_id IN (SELECT value FROM json_each(?1))
+           AND kind IN ('pull_request_attached', 'pull_request_changed')
+         GROUP BY 1",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map([serde_json::to_string(stream_ids)?], |row| {
         Ok((row.get::<_, PullRequestId>(0)?, row.get::<_, Timestamp>(1)?))
     })?;
     Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
 }
 
-/// When each stream's sessions last did something (an agent may open a PR).
+/// When each discoverable stream's sessions last did something (an agent may open a PR).
 fn last_session_activity(
     conn: &rusqlite::Connection,
+    stream_ids: &[StreamId],
 ) -> Result<HashMap<StreamId, Timestamp>, CoreError> {
-    let mut statement =
-        conn.prepare("SELECT stream_id, MAX(updated_at) FROM sessions GROUP BY stream_id")?;
-    let rows = statement.query_map([], |row| {
+    if stream_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT stream_id, MAX(updated_at)
+         FROM sessions
+         WHERE stream_id IN (SELECT value FROM json_each(?1))
+         GROUP BY stream_id",
+    )?;
+    let rows = statement.query_map([serde_json::to_string(stream_ids)?], |row| {
         Ok((row.get::<_, StreamId>(0)?, row.get::<_, Timestamp>(1)?))
     })?;
     Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
@@ -1216,46 +1231,7 @@ impl Core {
         if self.is_stopping() {
             return;
         }
-        let moves = match self.lock().and_then(|conn| {
-            let pulls = store::all(&conn)?;
-            let mut moves = Vec::new();
-            for pr in pulls
-                .iter()
-                .filter(|pr| pr.snapshot.state == PullRequestState::Open)
-            {
-                let stream = db::require_stream(&conn, pr.stream_id)?;
-                // Its predecessor merged or closed and this PR was retargeted:
-                // move it up beside that stream.
-                if let Some(parent_id) = stream.parent_id
-                    && let Some(predecessor) = pulls.iter().find(|other| {
-                        other.stream_id == parent_id
-                            && other.snapshot.state != PullRequestState::Open
-                            && other.snapshot.head_branch != pr.snapshot.base_branch
-                    })
-                {
-                    let parent = db::require_stream(&conn, predecessor.stream_id)?;
-                    moves.push((stream.id, parent.parent_id));
-                    continue;
-                }
-                let Some(base) = pulls.iter().find(|other| {
-                    other.stream_id != pr.stream_id
-                        && other.repo == pr.repo
-                        && other.snapshot.state != PullRequestState::Closed
-                        && other.snapshot.head_branch == pr.snapshot.base_branch
-                }) else {
-                    continue;
-                };
-                let below = db::require_stream(&conn, base.stream_id)?;
-                let beside = stream.parent_id.is_none() || stream.parent_id == below.parent_id;
-                // Already under it, perhaps by hand: record that it's stacked.
-                let unclassified = stream.parent_id == Some(below.id)
-                    && stream.parent_relation != ParentRelation::Stack;
-                if (stream.parent_id != Some(below.id) && beside) || unclassified {
-                    moves.push((stream.id, Some(below.id)));
-                }
-            }
-            Ok::<_, CoreError>(moves)
-        }) {
+        let moves = match self.lock().and_then(|conn| stack_moves(&conn)) {
             Ok(moves) => moves,
             Err(error) => {
                 report.errors.push(error.to_string());
@@ -1286,39 +1262,10 @@ impl Core {
             Ok(schedule) => (schedule.focused, schedule.issue_checked.clone()),
             Err(_poisoned) => return,
         };
-        let due = match self.lock().and_then(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT l.id, l.stream_id, l.source_json, l.fetched_at FROM stream_links l
-                 JOIN streams s ON s.id = l.stream_id
-                 WHERE s.attention = 'active' AND l.kind = 'github_issue'",
-            )?;
-            let rows = statement.query_map([], |row| {
-                let link_id: crate::ids::LinkId = row.get(0)?;
-                let stream_id: StreamId = row.get(1)?;
-                let json: String = row.get(2)?;
-                let fetched_at: Timestamp = row.get(3)?;
-                let interval = if focused == Some(stream_id) {
-                    schedule::WARM
-                } else {
-                    schedule::ISSUE
-                };
-                let last = checked
-                    .get(&link_id)
-                    .copied()
-                    .unwrap_or(fetched_at)
-                    .max(fetched_at);
-                if now.as_millis() - last.as_millis() < interval {
-                    return Ok(None);
-                }
-                match db::parse_json(2, &json) {
-                    Ok(crate::domain::LinkedSource::GithubIssue { issue, snapshot }) => {
-                        Ok(Some((link_id, stream_id, issue, snapshot)))
-                    }
-                    Ok(crate::domain::LinkedSource::LinearIssue { .. }) | Err(_) => Ok(None),
-                }
-            })?;
-            Ok::<_, CoreError>(rows.collect::<Result<Vec<_>, _>>()?)
-        }) {
+        let due = match self
+            .lock()
+            .and_then(|conn| due_linked_issues(&conn, now, focused, &checked))
+        {
             Ok(due) => due,
             Err(error) => {
                 report.errors.push(error.to_string());
@@ -1335,7 +1282,7 @@ impl Core {
                 crate::domain::IssueSnapshot,
             )>,
         > = HashMap::new();
-        for item in due.into_iter().flatten() {
+        for item in due {
             let key = item.2.repo.key();
             if !by_repo.contains_key(&key) {
                 repo_order.push(key.clone());
@@ -1972,25 +1919,12 @@ impl Core {
 
     /// What to check this pass: everything, or only what the schedule says is due.
     fn sync_plan(&self, only_due: bool, now: Timestamp) -> Result<SyncPlan, CoreError> {
-        let (repositories, open, branches, pr_changes, session_activity, turn_completions) = {
-            let conn = self.lock()?;
-            (
-                db::all_repositories(&conn)?,
-                store::open(&conn)?,
-                discoverable_branches(&conn)?,
-                last_pull_request_changes(&conn)?,
-                last_session_activity(&conn)?,
-                last_turn_completions(
-                    &conn,
-                    Timestamp::from_millis(now.as_millis() - schedule::SESSION_EVIDENCE),
-                )?,
-            )
-        };
+        let inputs = load_sync_plan_inputs(&*self.lock()?, only_due, now)?;
         if !only_due {
             return Ok(SyncPlan {
-                repositories,
-                pull_requests: open,
-                branches,
+                repositories: inputs.repositories,
+                pull_requests: inputs.open,
+                branches: inputs.branches,
             });
         }
         let (focused, focus_pending, pr_checked, discovery_checked, repository_listed) = {
@@ -2018,7 +1952,7 @@ impl Core {
             schedule::with_budget(interval, remaining)
         };
         let mut due_repositories = Vec::new();
-        for repository in repositories {
+        for repository in inputs.repositories {
             if is_due(repository_listed.get(&repository.id), schedule::LISTING) {
                 let interval = budget_for(schedule::LISTING);
                 if is_due(repository_listed.get(&repository.id), interval) {
@@ -2027,10 +1961,10 @@ impl Core {
             }
         }
         let mut pull_requests = Vec::new();
-        for pull_request in open {
+        for pull_request in inputs.open {
             let heat = schedule::Heat {
                 focused: focused == Some(pull_request.stream_id),
-                last_change: pr_changes.get(&pull_request.id).copied(),
+                last_change: inputs.pr_changes.get(&pull_request.id).copied(),
             };
             let interval = schedule::pull_request_interval(&pull_request.snapshot, heat, now);
             let just_focused = focus_pending == Some(pull_request.stream_id);
@@ -2042,10 +1976,11 @@ impl Core {
             }
         }
         let mut due_branches = Vec::new();
-        for (stream_id, repo, branch) in branches {
-            let last_session = session_activity.get(&stream_id).copied();
+        for (stream_id, repo, branch) in inputs.branches {
+            let last_session = inputs.session_activity.get(&stream_id).copied();
             let last_checked = discovery_checked.get(&stream_id);
-            let turn_completed_since = turn_completions
+            let turn_completed_since = inputs
+                .turn_completions
                 .get(&stream_id)
                 .is_some_and(|completed| last_checked.is_some_and(|checked| completed > checked));
             let heat = schedule::Heat {
@@ -2071,6 +2006,272 @@ impl Core {
             branches: due_branches,
         })
     }
+}
+
+struct SyncPlanInputs {
+    repositories: Vec<Repository>,
+    open: Vec<PullRequest>,
+    branches: Vec<(StreamId, RepoRef, String)>,
+    pr_changes: HashMap<PullRequestId, Timestamp>,
+    session_activity: HashMap<StreamId, Timestamp>,
+    turn_completions: HashMap<StreamId, Timestamp>,
+}
+
+fn load_sync_plan_inputs(
+    conn: &rusqlite::Connection,
+    only_due: bool,
+    now: Timestamp,
+) -> Result<SyncPlanInputs, CoreError> {
+    let repositories = db::all_repositories(conn)?;
+    let open = store::open(conn)?;
+    let branches = discoverable_branches(conn)?;
+    if !only_due {
+        return Ok(SyncPlanInputs {
+            repositories,
+            open,
+            branches,
+            pr_changes: HashMap::new(),
+            session_activity: HashMap::new(),
+            turn_completions: HashMap::new(),
+        });
+    }
+    let open_streams: Vec<StreamId> = open.iter().map(|pr| pr.stream_id).collect();
+    let branch_streams: Vec<StreamId> = branches.iter().map(|(id, _, _)| *id).collect();
+    let pr_changes = last_pull_request_changes(conn, &open_streams)?;
+    let session_activity = last_session_activity(conn, &branch_streams)?;
+    let turn_completions = if branch_streams.is_empty() {
+        HashMap::new()
+    } else {
+        last_turn_completions(
+            conn,
+            Timestamp::from_millis(now.as_millis() - schedule::SESSION_EVIDENCE),
+        )?
+    };
+    Ok(SyncPlanInputs {
+        repositories,
+        open,
+        branches,
+        pr_changes,
+        session_activity,
+        turn_completions,
+    })
+}
+
+/// Open pull request metadata needed to compute stack nesting moves.
+struct OpenStackEntry {
+    stream_id: StreamId,
+    repo_owner: String,
+    repo_name: String,
+    base_branch: String,
+    parent_id: Option<StreamId>,
+    parent_relation: ParentRelation,
+}
+
+type DueLinkedIssue = (
+    crate::ids::LinkId,
+    StreamId,
+    crate::domain::IssueRef,
+    crate::domain::IssueSnapshot,
+);
+
+type StackBaseCandidates = Vec<(StreamId, Option<StreamId>)>;
+type StackBaseCache = HashMap<(String, String, String), StackBaseCandidates>;
+
+fn open_stack_entries(conn: &rusqlite::Connection) -> Result<Vec<OpenStackEntry>, CoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT pr.stream_id, pr.repo_owner, pr.repo_name,
+                json_extract(pr.snapshot_json, '$.baseBranch'),
+                s.parent_id, s.parent_relation
+         FROM pull_requests pr
+         JOIN streams s ON s.id = pr.stream_id
+         WHERE pr.state = 'open'
+         ORDER BY pr.created_at, pr.id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(OpenStackEntry {
+            stream_id: row.get(0)?,
+            repo_owner: row.get(1)?,
+            repo_name: row.get(2)?,
+            base_branch: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            parent_id: row.get(4)?,
+            parent_relation: row.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn stack_predecessors(
+    conn: &rusqlite::Connection,
+    open: &[OpenStackEntry],
+) -> Result<HashMap<StreamId, (String, Option<StreamId>)>, CoreError> {
+    let mut parent_ids: Vec<StreamId> = Vec::new();
+    for pr in open {
+        if let Some(parent_id) = pr.parent_id
+            && !parent_ids.contains(&parent_id)
+        {
+            parent_ids.push(parent_id);
+        }
+    }
+    if parent_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT pr.stream_id, json_extract(pr.snapshot_json, '$.headBranch'), s.parent_id
+         FROM pull_requests pr
+         JOIN streams s ON s.id = pr.stream_id
+         WHERE pr.stream_id IN (SELECT value FROM json_each(?1))
+           AND pr.state != 'open'",
+    )?;
+    let rows = statement.query_map([serde_json::to_string(&parent_ids)?], |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            (
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<StreamId>>(2)?,
+            ),
+        ))
+    })?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+}
+
+/// Computes stack nesting moves from open pull requests and indexed base/predecessor
+/// lookups, avoiding full historical PR scans, JSON snapshot deserialization, and
+/// N+1 stream queries.
+fn stack_moves(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(StreamId, Option<StreamId>)>, CoreError> {
+    let open = open_stack_entries(conn)?;
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let predecessors = stack_predecessors(conn, &open)?;
+    let mut base_stmt = conn.prepare_cached(
+        "SELECT pr.stream_id, s.parent_id
+         FROM pull_requests pr
+         JOIN streams s ON s.id = pr.stream_id
+         WHERE pr.repo_owner = ?1
+           AND pr.repo_name = ?2
+           AND json_extract(pr.snapshot_json, '$.headBranch') = ?3
+           AND pr.state != 'closed'
+         ORDER BY pr.created_at ASC, pr.id ASC
+         LIMIT 2",
+    )?;
+    let mut base_cache: StackBaseCache = HashMap::new();
+    let mut moves = Vec::new();
+    for pr in &open {
+        // Its predecessor merged or closed and this PR was retargeted:
+        // move it up beside that stream.
+        if let Some(parent_id) = pr.parent_id
+            && let Some((pred_head, pred_parent)) = predecessors.get(&parent_id)
+            && pred_head != &pr.base_branch
+        {
+            moves.push((pr.stream_id, *pred_parent));
+            continue;
+        }
+        let key = (
+            pr.repo_owner.clone(),
+            pr.repo_name.clone(),
+            pr.base_branch.clone(),
+        );
+        let candidates = match base_cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let rows = base_stmt
+                    .query_map(
+                        params![&pr.repo_owner, &pr.repo_name, &pr.base_branch],
+                        |row| {
+                            Ok((
+                                row.get::<_, StreamId>(0)?,
+                                row.get::<_, Option<StreamId>>(1)?,
+                            ))
+                        },
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                entry.insert(rows)
+            }
+        };
+        let Some(&(below_id, below_parent_id)) = candidates
+            .iter()
+            .find(|(stream_id, _)| *stream_id != pr.stream_id)
+        else {
+            continue;
+        };
+        let beside = pr.parent_id.is_none() || pr.parent_id == below_parent_id;
+        // Already under it, perhaps by hand: record that it's stacked.
+        let unclassified =
+            pr.parent_id == Some(below_id) && pr.parent_relation != ParentRelation::Stack;
+        if (pr.parent_id != Some(below_id) && beside) || unclassified {
+            moves.push((pr.stream_id, Some(below_id)));
+        }
+    }
+    Ok(moves)
+}
+
+/// Returns only the linked GitHub issues that are due for refresh, deferring
+/// `source_json` reads and JSON parsing until after the schedule filter.
+fn due_linked_issues(
+    conn: &rusqlite::Connection,
+    now: Timestamp,
+    focused: Option<StreamId>,
+    checked: &HashMap<crate::ids::LinkId, Timestamp>,
+) -> Result<Vec<DueLinkedIssue>, CoreError> {
+    let due_ids: Vec<crate::ids::LinkId> = {
+        let mut statement = conn.prepare_cached(
+            "SELECT l.id, l.stream_id, l.fetched_at
+             FROM stream_links l
+             JOIN streams s ON s.id = l.stream_id
+             WHERE s.attention = 'active' AND l.kind = 'github_issue'",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let link_id: crate::ids::LinkId = row.get(0)?;
+            let stream_id: StreamId = row.get(1)?;
+            let fetched_at: Timestamp = row.get(2)?;
+            let interval = if focused == Some(stream_id) {
+                schedule::WARM
+            } else {
+                schedule::ISSUE
+            };
+            let last = checked
+                .get(&link_id)
+                .copied()
+                .unwrap_or(fetched_at)
+                .max(fetched_at);
+            Ok((now.as_millis() - last.as_millis() >= interval).then_some(link_id))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    if due_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT id, stream_id, source_json
+         FROM stream_links
+         WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut by_id: HashMap<crate::ids::LinkId, DueLinkedIssue> = HashMap::new();
+    let rows = statement.query_map([serde_json::to_string(&due_ids)?], |row| {
+        let link_id: crate::ids::LinkId = row.get(0)?;
+        let stream_id: StreamId = row.get(1)?;
+        let json: String = row.get(2)?;
+        match db::parse_json(2, &json) {
+            Ok(crate::domain::LinkedSource::GithubIssue { issue, snapshot }) => {
+                Ok(Some((link_id, stream_id, issue, snapshot)))
+            }
+            Ok(crate::domain::LinkedSource::LinearIssue { .. }) | Err(_) => Ok(None),
+        }
+    })?;
+    for row in rows {
+        if let Some(item) = row? {
+            let _previous = by_id.insert(item.0, item);
+        }
+    }
+    Ok(due_ids
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect())
 }
 
 /// Branches of streams that aren't done and have no pull request yet, where
@@ -2230,5 +2431,221 @@ fn already_attached(existing: &PullRequest) -> CoreError {
         ),
         stream_id: Some(existing.stream_id),
         repository_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::tools::env::ToolPaths;
+
+    fn measure_steps<T>(core: &Core, run: impl FnOnce() -> T) -> (T, u64) {
+        let steps = Arc::new(AtomicU64::new(0));
+        {
+            let mut conn = core.lock().unwrap();
+            let counter = Arc::clone(&steps);
+            conn.progress_handler(
+                1000,
+                Some(move || {
+                    let _previous = counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        }
+        let result = run();
+        {
+            let mut conn = core.lock().unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        }
+        (result, steps.load(Ordering::Relaxed))
+    }
+
+    fn open_memory_core() -> (tempfile::TempDir, Core) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        (dir, core)
+    }
+
+    #[test]
+    fn nest_stacks_skips_historical_pull_requests_and_avoids_n_plus_one() {
+        let (_dir, core) = open_memory_core();
+        {
+            let conn = core.lock().unwrap();
+            conn.execute_batch(
+                r#"
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+                INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                SELECT printf('00000000-0000-7000-8000-%012d', i), 'Stream ' || i, '', 'user',
+                       CASE WHEN i >= 1497 THEN 'active' ELSE 'done' END, i, i
+                FROM n;
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+                INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
+                                           snapshot_json, fetched_at, created_at)
+                SELECT printf('00000000-0000-7000-c000-%012d', i),
+                       printf('00000000-0000-7000-8000-%012d', i),
+                       'acme', 'widgets', i,
+                       CASE WHEN i IN (1498, 1499, 1500) THEN 'open'
+                            WHEN i % 2 = 0 THEN 'merged' ELSE 'closed' END,
+                       json_set('{"title":"PR","url":"","isDraft":false,"viewerIsAuthor":true,
+                                  "reviewRequestedFromViewer":false,"approvedBy":[],"changesRequestedBy":[],
+                                  "reviewRequestedFrom":[],"checks":{"state":"none","passed":0,"failed":0,
+                                  "pending":0,"failing":[]},"mergeable":"unknown","mergeState":"",
+                                  "autoMerge":false,"additions":0,"deletions":0,"changedFiles":0,"updatedAt":""}',
+                                '$.number', i,
+                                '$.state', CASE WHEN i IN (1498, 1499, 1500) THEN 'open'
+                                                WHEN i % 2 = 0 THEN 'merged' ELSE 'closed' END,
+                                '$.headBranch', 'branch-' || i,
+                                '$.baseBranch', CASE WHEN i = 1499 THEN 'branch-1498' ELSE 'main' END,
+                                '$.headSha', 'sha-' || i),
+                       1000, i
+                FROM n;
+                UPDATE streams
+                   SET parent_id = '00000000-0000-7000-8000-000000001496',
+                       parent_relation = 'stack'
+                 WHERE id = '00000000-0000-7000-8000-000000001500';
+                "#,
+            )
+            .unwrap();
+        }
+
+        let mut report = SyncReport::default();
+        let ((), steps) = measure_steps(&core, || core.nest_stacks(&mut report));
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.updated, 2);
+
+        let conn = core.lock().unwrap();
+        let stacked_parent: Option<String> = conn
+            .query_row(
+                "SELECT parent_id FROM streams WHERE id = '00000000-0000-7000-8000-000000001499'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stacked_parent.as_deref(),
+            Some("00000000-0000-7000-8000-000000001498")
+        );
+        let retargeted_parent: Option<String> = conn
+            .query_row(
+                "SELECT parent_id FROM streams WHERE id = '00000000-0000-7000-8000-000000001500'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retargeted_parent, None);
+        drop(conn);
+
+        // Steady-state tick with no moves must stay tiny even with 1,500 historical PRs.
+        let mut quiet = SyncReport::default();
+        let ((), quiet_steps) = measure_steps(&core, || core.nest_stacks(&mut quiet));
+        assert!(quiet.errors.is_empty(), "{quiet:?}");
+        assert_eq!(quiet.updated, 0);
+        assert!(
+            steps < 40 && quiet_steps < 10,
+            "nest_stacks took {steps}k (moving) / {quiet_steps}k (quiet) VM steps with 1,500 historical PRs"
+        );
+    }
+
+    #[test]
+    fn sync_linked_issues_skips_reading_source_json_when_not_due() {
+        let (_dir, core) = open_memory_core();
+        let now = core.now();
+        {
+            let conn = core.lock().unwrap();
+            let big_body = "x".repeat(8_000);
+            conn.execute_batch(&format!(
+                r#"
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                SELECT printf('00000000-0000-7000-8000-%012d', i), 'Stream ' || i, '', 'user',
+                       'active', i, i
+                FROM n;
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                INSERT INTO stream_links (id, stream_id, role, kind, external_id, url, source_json, fetched_at, created_at)
+                SELECT printf('00000000-0000-7000-e000-%012d', i),
+                       printf('00000000-0000-7000-8000-%012d', i),
+                       'origin', 'github_issue', 'acme/widgets#' || i,
+                       'https://github.com/acme/widgets/issues/' || i,
+                       '{{"kind":"github_issue","issue":{{"repo":{{"owner":"acme","name":"widgets"}},"number":1}},"snapshot":{{"title":"Issue","body":"{big_body}","state":"open","url":"","labels":[],"updatedAt":"","fetchedAt":1,"comments":[]}}}}',
+                       {}, i
+                FROM n;
+                "#,
+                now.as_millis()
+            ))
+            .unwrap();
+        }
+
+        let mut report = SyncReport::default();
+        let ((), steps) = measure_steps(&core, || core.sync_linked_issues(&mut report));
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert!(
+            steps < 10,
+            "sync_linked_issues took {steps}k VM steps when 0 of 300 issues were due"
+        );
+    }
+
+    #[test]
+    fn sync_plan_scopes_pr_change_and_session_activity_queries() {
+        let (_dir, core) = open_memory_core();
+        let now = core.now();
+        {
+            let conn = core.lock().unwrap();
+            conn.execute_batch(
+                r#"
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+                INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                SELECT printf('00000000-0000-7000-8000-%012d', i), 'Stream ' || i, '', 'user',
+                       CASE WHEN i = 1500 THEN 'active' ELSE 'done' END, i, i
+                FROM n;
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                SELECT printf('00000000-0000-7000-d000-%012d', i),
+                       printf('00000000-0000-7000-8000-%012d', i),
+                       'standalone', '/nonexistent/' || i, '', '', '', 'active', i
+                FROM n;
+                INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
+                                           snapshot_json, fetched_at, created_at)
+                VALUES ('00000000-0000-7000-c000-000000001500',
+                        '00000000-0000-7000-8000-000000001500',
+                        'acme', 'widgets', 1500, 'open',
+                        '{"number":1500,"state":"open","headBranch":"feat","baseBranch":"main","headSha":"sha",
+                          "title":"PR","url":"","isDraft":false,"viewerIsAuthor":true,
+                          "reviewRequestedFromViewer":false,"approvedBy":[],"changesRequestedBy":[],
+                          "reviewRequestedFrom":[],"checks":{"state":"none","passed":0,"failed":0,
+                          "pending":0,"failing":[]},"mergeable":"unknown","mergeState":"",
+                          "autoMerge":false,"additions":0,"deletions":0,"changedFiles":0,"updatedAt":""}',
+                        1000, 1500);
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+                SELECT printf('00000000-0000-7000-9000-%012d', i),
+                       printf('00000000-0000-7000-8000-%012d', ((i - 1) % 1499) + 1),
+                       'pull_request_changed',
+                       printf('{"type":"pull_request_changed","pullRequestId":"00000000-0000-7000-c000-%012d","number":%d,"changes":[]}', ((i - 1) % 1499) + 1, i),
+                       i, i
+                FROM n;
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                INSERT INTO sessions (id, stream_id, environment_id, title, brief, provider, provider_thread_id, state, created_at, updated_at, ended_at)
+                SELECT printf('00000000-0000-7000-b000-%012d', i),
+                       printf('00000000-0000-7000-8000-%012d', i),
+                       printf('00000000-0000-7000-d000-%012d', i),
+                       'Session ' || i, '', 'codex', 'thread-' || i, 'idle', i, i, i
+                FROM n;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let (plan, steps) = measure_steps(&core, || core.sync_plan(true, now).unwrap());
+        assert_eq!(plan.pull_requests.len(), 1);
+        assert!(
+            steps < 10,
+            "sync_plan took {steps}k VM steps with 2,000 historical PR events and 1,000 historical sessions"
+        );
     }
 }

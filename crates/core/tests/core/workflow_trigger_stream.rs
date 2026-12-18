@@ -391,3 +391,77 @@ fn rejected_workflow_follow_ups_do_not_reach_their_successor() {
         assert!(h.log("set_attention").is_empty());
     }
 }
+
+#[test]
+fn pr_condition_workflow_does_not_dispatch_admit_when_idle_and_still_rearms() {
+    let h = harness();
+    let fixture = h.register_clone("condition-quiet");
+    let repo = fixture.repository;
+    let stream = h.create("Checks", Some(repo), None);
+    let pull = h.open_pr(stream, "Checks").unwrap();
+    let id = event_workflow(
+        &h,
+        repo,
+        WorkflowTriggerSource::PrCondition {
+            rule: RuleId::PrChecksFailing,
+        },
+        vec![task_node("task", "reply fixed".to_owned())],
+    );
+
+    // Condition does not hold: repeated runner passes must not dispatch AdmitWorkflowRun.
+    for _ in 0..3 {
+        let pass = h.core.run_workflows();
+        assert_eq!(pass.admitted, 0);
+    }
+    assert!(
+        h.log("admit_workflow_run").is_empty(),
+        "idle PrCondition workflow should not log admit_workflow_run actions"
+    );
+
+    // Condition holds: exactly one AdmitWorkflowRun is dispatched.
+    h.github.update_pull_request(pull.snapshot.number, |pr| {
+        pr.checks.state = ChecksState::Failing;
+        pr.viewer_is_author = true;
+    });
+    refresh(&h, &pull);
+    wait_until("first condition run finishes", || {
+        let _pass = h.core.run_workflows();
+        h.core
+            .workflow(id)
+            .unwrap()
+            .runs
+            .first()
+            .is_some_and(|run| run.status == WorkflowRunStatus::Succeeded)
+    });
+    assert_eq!(h.core.workflow(id).unwrap().runs.len(), 1);
+    let admits_after_first = h.log("admit_workflow_run").len();
+    assert_eq!(admits_after_first, 1);
+
+    // Already consumed occurrence: further passes must not dispatch AdmitWorkflowRun.
+    for _ in 0..3 {
+        let pass = h.core.run_workflows();
+        assert_eq!(pass.admitted, 0);
+    }
+    assert_eq!(h.log("admit_workflow_run").len(), admits_after_first);
+
+    // Condition clears: observer rearms without dispatching AdmitWorkflowRun.
+    h.github.update_pull_request(pull.snapshot.number, |pr| {
+        pr.checks.state = ChecksState::Passing;
+    });
+    refresh(&h, &pull);
+    let pass = h.core.run_workflows();
+    assert_eq!(pass.admitted, 0);
+    assert_eq!(h.log("admit_workflow_run").len(), admits_after_first);
+
+    // Condition holds again: rearms and admits a second run.
+    h.github.update_pull_request(pull.snapshot.number, |pr| {
+        pr.checks.state = ChecksState::Failing;
+    });
+    refresh(&h, &pull);
+    wait_until("rearmed condition run finishes", || {
+        let _pass = h.core.run_workflows();
+        h.core.workflow(id).unwrap().runs.len() == 2
+            && h.core.workflow(id).unwrap().runs[0].status == WorkflowRunStatus::Succeeded
+    });
+    assert_eq!(h.log("admit_workflow_run").len(), 2);
+}

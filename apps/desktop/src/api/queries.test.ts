@@ -495,7 +495,7 @@ function watchQuery(client: QueryClient, queryKey: readonly unknown[]) {
 
 it("does not invalidate static, tool, or unrelated git queries on non-git actions", async () => {
   vi.useFakeTimers();
-  dispatch.mockResolvedValueOnce({ type: "sources_read_changed", stream });
+  dispatch.mockResolvedValueOnce({ type: "sources_read_changed", stream, updated: 1 });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const watched = {
     streams: watchQuery(client, queryKeys.streams),
