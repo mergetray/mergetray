@@ -732,7 +732,7 @@ pub struct WorkflowProblem {
 }
 
 /// A saved workflow and what's left to fix before it could run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorkflowView {

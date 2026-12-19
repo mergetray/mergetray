@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{Environment, EnvironmentKind, EnvironmentState, Repository, Stream};
@@ -14,7 +14,7 @@ const BRANCH_PREFIX: &str = "mergetray/";
 const MAX_SLUG_CHARS: usize = 40;
 
 /// Health of an environment's worktree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "state",
     rename_all = "snake_case",
