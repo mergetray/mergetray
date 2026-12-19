@@ -5,14 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use mergetray_core::actions::{Action, Actor};
 use mergetray_core::error::{ApiError, CoreError};
-use mergetray_core::ids::{SessionId, StreamId};
+use mergetray_core::ids::SessionId;
 use mergetray_core::runtime::Runtime;
 use mergetray_core::sessions::ViewerGone;
 use mergetray_core::signals::AgentSignals;
 use mergetray_core::tools::env::ToolPaths;
-use mergetray_core::{ChangeNotifier, Core, CoreDeps};
+use mergetray_core::{ChangeNotifier, Core, CoreDeps, Request};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::signal::unix::{SignalKind, signal};
@@ -22,13 +21,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str = "Usage: mergetray-headless --data-dir DIR\n       mergetray-headless --data-dir DIR hook <trigger id> --token <token> [key=value ...] [--body <json> | --body -]\n\nRuns in the foreground. Send JSON requests, one per stdin line.\nEOF, SIGINT or SIGTERM stops the engine. The hook command delivers to a\ntrigger of the engine running in DIR. See https://mergetray.com/docs/integrations/run-the-headless-engine/.";
 
-#[derive(Deserialize)]
-struct Request {
-    id: u64,
-    #[serde(flatten)]
-    method: Method,
-}
-
+/// Requests that attach live stdio event streams rather than returning a single
+/// [`Core::handle`] reply.
 #[derive(Deserialize)]
 #[serde(
     tag = "method",
@@ -36,16 +30,29 @@ struct Request {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-enum Method {
-    ListStreams,
-    ListTriggers,
-    StreamDetail { stream_id: StreamId },
-    StreamSessions { stream_id: StreamId, limit: u32 },
-    SessionDetail { session_id: SessionId },
-    ActionLog { limit: u32 },
-    Dispatch { action: Box<Action> },
+enum TransportRequest {
     AttachSession { session_id: SessionId },
-    DetachSession { session_id: SessionId, token: u64 },
+}
+
+enum HeadlessRequest {
+    Core(Request),
+    Transport(TransportRequest),
+}
+
+fn parse_headless_request(value: Value) -> Result<(u64, HeadlessRequest), serde_json::Error> {
+    let mut object = serde_json::from_value::<serde_json::Map<String, Value>>(value)?;
+    let id = match object.remove("id") {
+        Some(raw) => serde_json::from_value::<u64>(raw)?,
+        None => return Err(serde::de::Error::missing_field("id")),
+    };
+    let is_attach_session = object.get("method").and_then(Value::as_str) == Some("attach_session");
+    let body = Value::Object(object);
+    let request = if is_attach_session {
+        HeadlessRequest::Transport(serde_json::from_value(body)?)
+    } else {
+        HeadlessRequest::Core(serde_json::from_value(body)?)
+    };
+    Ok((id, request))
 }
 
 /// Session sinks must not block an agent on a slow client. A full queue or
@@ -241,19 +248,19 @@ async fn serve(
             .ok()
             .and_then(|value| value.get("id"))
             .cloned();
-        let request = value.and_then(serde_json::from_value::<Request>);
+        let request = value.and_then(parse_headless_request);
         let response = match request {
-            Ok(request) => {
+            Ok((request_id, request)) => {
                 let core = Arc::clone(&core);
                 let events = output.clone();
                 let task = active_request.insert(tokio::task::spawn_blocking(move || {
-                    execute(&core, request.method, &events)
+                    execute(&core, request, &events)
                 }));
                 let result = task.await?;
                 let _finished = active_request.take();
                 match result {
-                    Ok(result) => json!({"id": request.id, "result": result}),
-                    Err(error) => json!({"id": request.id, "error": ApiError::from(error)}),
+                    Ok(result) => json!({"id": request_id, "result": result}),
+                    Err(error) => json!({"id": request_id, "error": ApiError::from(error)}),
                 }
             }
             Err(error) => {
@@ -265,20 +272,10 @@ async fn serve(
     Ok(())
 }
 
-fn execute(core: &Core, method: Method, output: &Output) -> Result<Value, CoreError> {
-    Ok(match method {
-        Method::ListStreams => serde_json::to_value(core.list_streams()?)?,
-        Method::ListTriggers => serde_json::to_value(core.list_triggers()?)?,
-        Method::StreamDetail { stream_id } => serde_json::to_value(core.stream_detail(stream_id)?)?,
-        Method::StreamSessions { stream_id, limit } => {
-            serde_json::to_value(core.stream_sessions(stream_id, limit)?)?
-        }
-        Method::SessionDetail { session_id } => {
-            serde_json::to_value(core.session_detail(session_id)?)?
-        }
-        Method::ActionLog { limit } => serde_json::to_value(core.action_log(limit)?)?,
-        Method::Dispatch { action } => serde_json::to_value(core.dispatch(Actor::Human, *action)?)?,
-        Method::AttachSession { session_id } => {
+fn execute(core: &Core, request: HeadlessRequest, output: &Output) -> Result<Value, CoreError> {
+    match request {
+        HeadlessRequest::Core(request) => Ok(core.handle(request)?.to_result_value()?),
+        HeadlessRequest::Transport(TransportRequest::AttachSession { session_id }) => {
             let output = output.clone();
             let token = core.attach_session(
                 session_id,
@@ -288,11 +285,7 @@ fn execute(core: &Core, method: Method, output: &Output) -> Result<Value, CoreEr
                         .map_err(|_closed| ViewerGone)
                 }),
             )?;
-            json!(token)
+            Ok(json!(token))
         }
-        Method::DetachSession { session_id, token } => {
-            core.detach_session(session_id, token)?;
-            Value::Null
-        }
-    })
+    }
 }

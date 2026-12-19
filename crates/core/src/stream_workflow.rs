@@ -2,7 +2,7 @@
 //! projected from the same PR, worktree, and review records as the other tabs.
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::actions::ActionOutcome;
@@ -105,7 +105,7 @@ pub(crate) struct Tracking {
 use StreamWorkflowStage as Stage;
 use StreamWorkflowTemplate as Template;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StreamWorkflowInstance {
@@ -113,7 +113,7 @@ pub struct StreamWorkflowInstance {
     pub stage: Stage,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StreamWorkflowView {

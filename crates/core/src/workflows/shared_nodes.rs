@@ -77,7 +77,7 @@ pub struct SharedNode {
 }
 
 /// A workflow that uses a node, and what it overrides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SharedNodeUse {
@@ -88,7 +88,7 @@ pub struct SharedNodeUse {
     pub overrides: Vec<NodeSetting>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SharedNodeView {

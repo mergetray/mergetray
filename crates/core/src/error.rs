@@ -1,6 +1,6 @@
 //! Error types: [`CoreError`] inside the core, [`ApiError`] across the UI boundary.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::ids::{RepositoryId, StreamId};
@@ -63,7 +63,7 @@ impl CoreError {
 }
 
 /// Broad category of an [`ApiError`], for the interface to choose a presentation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum ApiErrorKind {
@@ -76,7 +76,7 @@ pub enum ApiErrorKind {
 }
 
 /// An error as the interface receives it.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ApiError {

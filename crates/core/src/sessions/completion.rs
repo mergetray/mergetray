@@ -15,7 +15,7 @@ use crate::ids::StreamId;
 use crate::service::Core;
 use crate::tools::process::Invocation;
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PromptCommand {
@@ -25,7 +25,7 @@ pub struct PromptCommand {
     pub invocation: String,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PromptFile {

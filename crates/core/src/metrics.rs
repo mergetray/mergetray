@@ -41,7 +41,7 @@ pub struct MetricsQuery {
 }
 
 /// Token counts. Input includes cached input; output includes reasoning.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Tokens {
@@ -69,7 +69,7 @@ impl Tokens {
 }
 
 /// Counts for one stretch of time. Durations are milliseconds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PeriodTotals {
@@ -88,7 +88,7 @@ pub struct PeriodTotals {
     pub median_time_to_finish: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct MetricsBucket {
@@ -105,7 +105,7 @@ pub struct MetricsBucket {
 }
 
 /// One model's share of the work in the period.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ModelUsage {
@@ -119,7 +119,7 @@ pub struct ModelUsage {
 }
 
 /// Where time went in the period. Durations are milliseconds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct MetricsFlow {
@@ -150,7 +150,7 @@ pub struct MetricsFlow {
 }
 
 /// Something worth noticing in the numbers, in plain words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Insight {
@@ -159,7 +159,7 @@ pub struct Insight {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Metrics {
