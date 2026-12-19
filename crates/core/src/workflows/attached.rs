@@ -1598,10 +1598,12 @@ fn complete(
 
 /// Links a session to the step whose action started it. A step stopped while
 /// its session was starting keeps the link, so the session can be stopped too.
+/// A session started outside the workflow supersedes any earlier stopped error
+/// on the stream's run.
 pub(crate) fn link_session(
     conn: &Connection,
     action: ActionId,
-    session_id: SessionId,
+    session: &Session,
 ) -> Result<(), CoreError> {
     let run: Option<StreamRun> = conn
         .query_row(
@@ -1613,25 +1615,43 @@ pub(crate) fn link_session(
     if let Some(mut run) = run
         && let Some(step) = run.steps.last_mut()
     {
-        step.previous_turn_id = crate::sessions::store::latest_turn(conn, session_id)?;
-        step.session_id = Some(session_id);
+        step.previous_turn_id = crate::sessions::store::latest_turn(conn, session.id)?;
+        step.session_id = Some(session.id);
         let now = step.started_at;
-        save(conn, &run, None, now)?;
+        return save(conn, &run, None, now);
     }
-    Ok(())
+    clear_stopped_detail(conn, session.stream_id, session.updated_at)
+}
+
+/// Resuming or starting an agent in the stream supersedes a previous step's
+/// stopped error detail, while keeping any closed-PR gate intact.
+fn clear_stopped_detail(
+    conn: &Connection,
+    stream_id: StreamId,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    let Some(mut run) = active(conn, stream_id)? else {
+        return Ok(());
+    };
+    if run.state != StreamRunState::NeedsYou || run.detail.is_none() || run.asked_about_close {
+        return Ok(());
+    }
+    run.detail = None;
+    save(conn, &run, None, now)
 }
 
 /// Observes the session doing a run's current step. Later turns in that
 /// session, once the step has ended, belong to the person.
 pub(crate) fn settle_for_session(
     conn: &Connection,
+    stream_id: StreamId,
     session_id: SessionId,
     state: SessionState,
     detail: Option<&str>,
     now: Timestamp,
 ) -> Result<(), CoreError> {
     if state.is_active() {
-        return Ok(());
+        return clear_stopped_detail(conn, stream_id, now);
     }
     let run: Option<StreamRun> = conn
         .query_row(
@@ -3118,7 +3138,7 @@ impl Core {
         )?;
         {
             let conn = self.lock()?;
-            link_session(&conn, id, session.id)?;
+            link_session(&conn, id, session)?;
             let _updated = conn.execute(
                 "UPDATE sessions SET task = ?2 WHERE id = ?1",
                 params![session.id, serde_json::to_string(&launch.task)?],
@@ -3146,6 +3166,7 @@ impl Core {
             let session = crate::sessions::store::require_session(tx, session.id)?;
             settle_for_session(
                 tx,
+                session.stream_id,
                 session.id,
                 session.state,
                 session.state_detail.as_deref(),

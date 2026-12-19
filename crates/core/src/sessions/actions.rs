@@ -723,7 +723,7 @@ impl Core {
             store::mark_planning_session(&tx, session.id)?;
         }
         crate::workflows::runs::link_session(&tx, id, session)?;
-        crate::workflows::attached::link_session(&tx, id, session.id)?;
+        crate::workflows::attached::link_session(&tx, id, session)?;
         db::insert_event(
             &tx,
             &self.event(
