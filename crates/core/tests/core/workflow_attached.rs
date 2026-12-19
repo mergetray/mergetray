@@ -1681,6 +1681,113 @@ fn automatic_routine_uses_antigravity_full_access_only_when_allowed() {
     assert_eq!(reply, "Approved");
 }
 
+#[test]
+fn resuming_or_starting_a_session_clears_a_stopped_step_error() {
+    let h = harness();
+    let fixture = h.register_clone("attached-clear-error-on-resume");
+    let repo = fixture.repository;
+
+    // A local review step that finishes without calling report_review_coverage.
+    let mut review_node = task_node("review", "reply looks good".to_owned());
+    if let NodeBody::AgentTask { purpose, .. } = &mut review_node.body {
+        *purpose = Some(mergetray_core::prompts::AgentTaskKind::LocalReview);
+    }
+    let review_workflow = approved(
+        &h,
+        repo,
+        line(vec![
+            agent("build", "edit feature.txt", Stage::Build, true, true),
+            placed(review_node, Stage::LocalReview, true, true),
+        ]),
+    );
+
+    // 1. Resuming the incomplete review session with a follow-up clears the error.
+    let stream = h.create("Resume review follow-up", Some(repo), None);
+    attach(&h, stream, review_workflow).unwrap();
+    build(&h, stream);
+    until(&h, stream, "the incomplete review to stop the run", |run| {
+        run.cursor.as_deref() == Some("review") && run.state == State::NeedsYou
+    });
+    let stopped = run(&h, stream);
+    assert_eq!(
+        stopped.detail.as_deref(),
+        Some("The agent finished without reporting review completion.")
+    );
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+    let review_session = stopped.steps.last().unwrap().session_id.unwrap();
+
+    let _resumed = h.follow_up(review_session, "reply finished").unwrap();
+    let _idle = h.wait_for_state(review_session, SessionState::Idle);
+    let after_follow_up = run(&h, stream);
+    assert_eq!(after_follow_up.detail, None);
+    assert_eq!(after_follow_up.visit, stopped.visit);
+    assert_eq!(
+        after_follow_up.steps.last().unwrap().detail.as_deref(),
+        Some("The agent finished without reporting review completion.")
+    );
+    assert_ne!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+
+    // 2. Retrying a failed step's session clears the error.
+    let failing_workflow = approved(
+        &h,
+        repo,
+        line(vec![agent("build", "fail", Stage::Build, true, true)]),
+    );
+    let retry_stream = h.create("Retry failed session", Some(repo), None);
+    attach(&h, retry_stream, failing_workflow).unwrap();
+    build(&h, retry_stream);
+    until(&h, retry_stream, "the build step to fail", |run| {
+        run.cursor.as_deref() == Some("build") && run.state == State::NeedsYou
+    });
+    let failed = run(&h, retry_stream);
+    assert!(failed.detail.is_some());
+    assert_eq!(
+        h.detail(retry_stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+    let failed_session = failed.steps.last().unwrap().session_id.unwrap();
+    let _retried = h
+        .dispatch(Action::RetrySession {
+            approval_level: None,
+            session_id: failed_session,
+            model: None,
+            effort: None,
+        })
+        .unwrap();
+    let _idle = h.wait_for_state(failed_session, SessionState::Idle);
+    assert_eq!(run(&h, retry_stream).detail, None);
+    assert_ne!(
+        h.detail(retry_stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+
+    // 3. Starting a new session manually in the stream clears the error.
+    let manual_stream = h.create("Start manual session", Some(repo), None);
+    attach(&h, manual_stream, failing_workflow).unwrap();
+    build(&h, manual_stream);
+    until(&h, manual_stream, "the build step to fail", |run| {
+        run.cursor.as_deref() == Some("build") && run.state == State::NeedsYou
+    });
+    assert!(run(&h, manual_stream).detail.is_some());
+    assert_eq!(
+        h.detail(manual_stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+    let (manual_session, _) = h.start_session(manual_stream, "reply manual fix").unwrap();
+    let _idle = h.wait_for_state(manual_session.id, SessionState::Idle);
+    assert_eq!(run(&h, manual_stream).detail, None);
+    assert_ne!(
+        h.detail(manual_stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+}
+
 #[path = "workflow_attached_loops.rs"]
 mod loops;
 
