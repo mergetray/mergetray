@@ -941,6 +941,7 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
     tools.claude = Some(env!("CARGO_BIN_EXE_fake-claude").into());
     tools.agy = Some(env!("CARGO_BIN_EXE_fake-agy").into());
     tools.pi = Some(env!("CARGO_BIN_EXE_fake-pi").into());
+    tools.tailscale = None;
     CoreDeps {
         tools,
         github,

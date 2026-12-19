@@ -5,3 +5,4 @@ pub mod git;
 pub mod github;
 pub mod limits;
 pub mod process;
+pub mod tailscale;
