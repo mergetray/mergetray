@@ -1382,7 +1382,10 @@ impl Core {
                 node_id,
                 expected_revision,
                 settings,
-            } => self.save_shared_node(id, node_id, expected_revision, settings),
+            } => write_configuration(&|tx| {
+                self.save_shared_node(tx, id, node_id, expected_revision, settings.clone())
+            }),
+            Action::ArchiveSharedNode { node_id } => self.archive_shared_node(id, node_id),
             Action::CancelWorkflowRun { run_id } => {
                 self.stop_workflow_run(id, run_id, StopRequest::Cancel)
             }

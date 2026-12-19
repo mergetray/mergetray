@@ -604,12 +604,13 @@ export function mockWorkflows({ fail, repositoryExists }: WorkflowHost) {
         sharedNodes.map((node) => ({
           node,
           usedBy: workflows.flatMap(({ definition, state }) =>
-            definition.nodes.flatMap(({ shared }) =>
+            definition.nodes.flatMap(({ id, shared }) =>
               shared?.nodeId === node.id
                 ? [
                     {
                       workflowId: definition.id,
                       workflowName: definition.name,
+                      stepId: id,
                       state,
                       overrides: shared.overrides,
                     },
@@ -644,6 +645,13 @@ export function mockWorkflows({ fail, repositoryExists }: WorkflowHost) {
         });
       existing.settings = settings;
       existing.revision += 1;
+      existing.updatedAt = at;
+      return structuredClone(existing);
+    },
+    archiveSharedNode(id: string, at: number): SharedNode {
+      const existing = sharedNodes.find((node) => node.id === id);
+      if (!existing) throw new Error("Shared node not found.");
+      existing.archivedAt = at;
       existing.updatedAt = at;
       return structuredClone(existing);
     },

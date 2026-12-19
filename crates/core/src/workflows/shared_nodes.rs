@@ -71,6 +71,9 @@ pub struct SharedNode {
     pub settings: SharedNodeSettings,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub archived_at: Option<Timestamp>,
 }
 
 /// A workflow that uses a node, and what it overrides.
@@ -80,6 +83,7 @@ pub struct SharedNode {
 pub struct SharedNodeUse {
     pub workflow_id: WorkflowId,
     pub workflow_name: String,
+    pub step_id: String,
     pub state: WorkflowState,
     pub overrides: Vec<NodeSetting>,
 }
@@ -92,7 +96,7 @@ pub struct SharedNodeView {
     pub used_by: Vec<SharedNodeUse>,
 }
 
-const COLUMNS: &str = "id, revision, settings_json, created_at, updated_at";
+const COLUMNS: &str = "id, revision, settings_json, created_at, updated_at, archived_at";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<SharedNode> {
     Ok(SharedNode {
@@ -101,6 +105,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<SharedNode> {
         settings: db::json_column(row, 2)?,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
+        archived_at: row.get(5)?,
     })
 }
 
@@ -124,7 +129,7 @@ pub(crate) fn load(conn: &Connection, id: SharedNodeId) -> Result<Option<SharedN
 }
 
 /// Fills in a step's settings from its shared node, except what it overrides.
-fn fill(node: &mut WorkflowNode, shared: &SharedNode) {
+pub(crate) fn fill(node: &mut WorkflowNode, shared: &SharedNode) {
     let Some(link) = &mut node.shared else {
         return;
     };
@@ -208,6 +213,12 @@ pub(super) fn check_links(
         };
         let shared = load(conn, link.node_id)?
             .ok_or_else(|| CoreError::not_found("Shared node", &link.node_id))?;
+        if shared.archived_at.is_some() {
+            return Err(CoreError::invalid(format!(
+                "“{}” is archived and cannot be used.",
+                shared.settings.name
+            )));
+        }
         if link.revision != shared.revision {
             return Err(CoreError::invalid(format!(
                 "“{}” changed since you opened this workflow. Reload it, then try again.",
@@ -370,39 +381,97 @@ fn update_uses(
     Ok(updated)
 }
 
+pub(super) fn uses_of(workflows: &[Workflow], node_id: SharedNodeId) -> Vec<SharedNodeUse> {
+    workflows
+        .iter()
+        .flat_map(|workflow| {
+            workflow.definition.all_nodes().filter_map(|step| {
+                step.shared
+                    .as_ref()
+                    .filter(|link| link.node_id == node_id)
+                    .map(|link| SharedNodeUse {
+                        workflow_id: workflow.definition.id,
+                        workflow_name: workflow.definition.name.clone(),
+                        step_id: step.id.clone(),
+                        state: workflow.state,
+                        overrides: link.overrides.clone(),
+                    })
+            })
+        })
+        .collect()
+}
+
 impl Core {
-    /// Every shared node once, with the workflows that use it.
+    /// Every non-archived shared node once, with the workflows that use it.
     pub fn shared_nodes(&self) -> Result<Vec<SharedNodeView>, CoreError> {
         let conn = self.lock()?;
         let workflows = store::all(&conn)?;
         Ok(all(&conn)?
             .into_iter()
-            .map(|node| SharedNodeView {
-                used_by: workflows
-                    .iter()
-                    .flat_map(|workflow| {
-                        workflow
-                            .definition
-                            .all_nodes()
-                            .filter_map(|step| step.shared.as_ref())
-                            .filter(|link| link.node_id == node.id)
-                            .map(|link| SharedNodeUse {
-                                workflow_id: workflow.definition.id,
-                                workflow_name: workflow.definition.name.clone(),
-                                state: workflow.state,
-                                overrides: link.overrides.clone(),
-                            })
-                    })
-                    .collect(),
-                node,
+            .filter(|node| node.archived_at.is_none())
+            .map(|node| {
+                let used_by = uses_of(&workflows, node.id);
+                SharedNodeView { node, used_by }
             })
             .collect())
+    }
+
+    /// Inspects a single shared node (including archived ones) and its referencing workflows.
+    pub fn shared_node(&self, node_id: SharedNodeId) -> Result<SharedNodeView, CoreError> {
+        let conn = self.lock()?;
+        let node =
+            load(&conn, node_id)?.ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
+        let workflows = store::all(&conn)?;
+        let used_by = uses_of(&workflows, node.id);
+        Ok(SharedNodeView { node, used_by })
+    }
+
+    /// Previews the impact of editing a shared node without writing anything.
+    pub(crate) fn preview_shared_node_edit(
+        &self,
+        node_id: SharedNodeId,
+        expected_revision: u32,
+        mut settings: SharedNodeSettings,
+    ) -> Result<serde_json::Value, CoreError> {
+        check_settings(&mut settings)?;
+        let conn = self.lock()?;
+        let node =
+            load(&conn, node_id)?.ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
+        if node.archived_at.is_some() {
+            return Err(CoreError::invalid(
+                "Archived shared nodes cannot be edited.",
+            ));
+        }
+        if expected_revision != node.revision {
+            return Err(CoreError::invalid(
+                "This node changed since you opened it. Reload it, then try again.",
+            ));
+        }
+        let workflows = store::all(&conn)?;
+        let used_by = uses_of(&workflows, node.id);
+        let requires_approval = used_by
+            .iter()
+            .any(|usage| usage.state == WorkflowState::Enabled);
+        let diff = super::person::changes(
+            &serde_json::to_value(&node.settings)?,
+            &serde_json::to_value(&settings)?,
+        );
+        Ok(serde_json::json!({
+            "dryRun": true,
+            "nodeId": node.id,
+            "currentRevision": node.revision,
+            "nextRevision": node.revision.saturating_add(1),
+            "requiresApproval": requires_approval,
+            "changes": diff,
+            "affectedWorkflows": used_by,
+        }))
     }
 
     /// Creates a shared node, or changes it everywhere it's used. Steps that
     /// are already running keep what they started with.
     pub(crate) fn save_shared_node(
         &self,
+        tx: &rusqlite::Transaction<'_>,
         id: ActionId,
         node_id: Option<SharedNodeId>,
         expected_revision: Option<u32>,
@@ -410,48 +479,106 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         check_settings(&mut settings)?;
         let now = self.now();
-        self.commit(id, |tx| {
-            let node = match node_id {
-                None => SharedNode {
-                    id: SharedNodeId::generate(),
-                    revision: 1,
-                    settings,
-                    created_at: now,
-                    updated_at: now,
-                },
-                Some(node_id) => {
-                    let node = load(tx, node_id)?
-                        .ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
-                    if expected_revision != Some(node.revision) {
-                        return Err(CoreError::invalid(
-                            "This node changed since you opened it. Reload it, then try again.",
-                        ));
-                    }
-                    SharedNode {
-                        revision: node.revision.saturating_add(1),
-                        settings,
-                        updated_at: now,
-                        ..node
-                    }
+        let node = match node_id {
+            None => SharedNode {
+                id: SharedNodeId::generate(),
+                revision: 1,
+                settings,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            },
+            Some(node_id) => {
+                let node = load(tx, node_id)?
+                    .ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
+                if node.archived_at.is_some() {
+                    return Err(CoreError::invalid(
+                        "Archived shared nodes cannot be edited.",
+                    ));
                 }
+                if expected_revision != Some(node.revision) {
+                    return Err(CoreError::invalid(
+                        "This node changed since you opened it. Reload it, then try again.",
+                    ));
+                }
+                let used_by_enabled = store::all(tx)?.into_iter().any(|workflow| {
+                    workflow.state == WorkflowState::Enabled
+                        && workflow.definition.all_nodes().any(|step| {
+                            step.shared
+                                .as_ref()
+                                .is_some_and(|link| link.node_id == node_id)
+                        })
+                });
+                if used_by_enabled {
+                    super::person::require(
+                        tx,
+                        id,
+                        "edit a shared node used by an enabled workflow",
+                    )?;
+                }
+                SharedNode {
+                    revision: node.revision.saturating_add(1),
+                    settings,
+                    updated_at: now,
+                    ..node
+                }
+            }
+        };
+        let _rows = tx.execute(
+            "INSERT INTO shared_nodes (id, revision, settings_json, created_at, updated_at, archived_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+                settings_json = excluded.settings_json, updated_at = excluded.updated_at,
+                archived_at = excluded.archived_at",
+            params![
+                node.id,
+                node.revision,
+                serde_json::to_string(&node.settings)?,
+                node.created_at,
+                node.updated_at,
+                node.archived_at,
+            ],
+        )?;
+        let updated_workflows = update_uses(tx, node.id, now)?;
+        Ok(ActionOutcome::SharedNodeSaved {
+            node: Box::new(node),
+            updated_workflows,
+        })
+    }
+
+    /// Archives an unused shared node permanently.
+    pub(crate) fn archive_shared_node(
+        &self,
+        id: ActionId,
+        node_id: SharedNodeId,
+    ) -> Result<ActionOutcome, CoreError> {
+        let now = self.now();
+        self.commit(id, |tx| {
+            let node = load(tx, node_id)?
+                .ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
+            if node.archived_at.is_some() {
+                return Err(CoreError::invalid("This shared node is already archived."));
+            }
+            let workflows = store::all(tx)?;
+            if uses_of(&workflows, node_id)
+                .iter()
+                .any(|usage| usage.state != WorkflowState::Archived)
+            {
+                return Err(CoreError::invalid(
+                    "This shared node is still used by an unarchived workflow. Unlink or archive those workflows first.",
+                ));
+            }
+            let archived = SharedNode {
+                updated_at: now,
+                archived_at: Some(now),
+                ..node
             };
             let _rows = tx.execute(
-                "INSERT INTO shared_nodes (id, revision, settings_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
-                    settings_json = excluded.settings_json, updated_at = excluded.updated_at",
-                params![
-                    node.id,
-                    node.revision,
-                    serde_json::to_string(&node.settings)?,
-                    node.created_at,
-                    node.updated_at
-                ],
+                "UPDATE shared_nodes SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
+                params![archived.id, archived.archived_at, archived.updated_at],
             )?;
-            let updated_workflows = update_uses(tx, node.id, now)?;
-            Ok(ActionOutcome::SharedNodeSaved {
-                node: Box::new(node),
-                updated_workflows,
+            Ok(ActionOutcome::SharedNodeArchived {
+                node: Box::new(archived),
             })
         })
     }

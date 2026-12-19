@@ -5195,6 +5195,11 @@ function execute(action: Action, notify = true): ActionOutcome {
           ),
           updatedWorkflows: [],
         };
+      case "archive_shared_node":
+        return {
+          type: "shared_node_archived",
+          node: workflowsMock.archiveSharedNode(action.nodeId, now),
+        };
       case "create_trigger":
       case "edit_trigger":
       case "delete_trigger":

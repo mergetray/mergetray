@@ -608,6 +608,7 @@ const WORKFLOW_VALIDATION_ACTIONS = new Set<Action["type"]>([
   "archive_workflow",
   "approve_workflow",
   "save_shared_node",
+  "archive_shared_node",
   "set_settings",
 ]);
 

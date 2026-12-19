@@ -223,6 +223,11 @@ impl Change {
                     preview: json!(workflow.definition),
                 })
             }
+            Action::SaveSharedNode {
+                node_id: Some(node_id),
+                settings,
+                ..
+            } => Self::shared_node(conn, *node_id, settings),
             Action::SavePreviewSetup { stream_id, setup } => {
                 Self::preview_setup(conn, *stream_id, setup)
             }
@@ -278,6 +283,26 @@ impl Change {
             }
             _ => Err(CoreError::invalid("This change cannot be approved here.")),
         }
+    }
+
+    fn shared_node(
+        conn: &Connection,
+        node_id: crate::ids::SharedNodeId,
+        settings: &super::SharedNodeSettings,
+    ) -> Result<Self, CoreError> {
+        let node = super::shared_nodes::load(conn, node_id)?
+            .ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
+        let workflows = store::all(conn)?;
+        let affected = super::shared_nodes::uses_of(&workflows, node_id);
+        Ok(Self {
+            reason: format!("Edit shared node {}?", node.settings.name),
+            command: None,
+            before: json!({"node": node, "workflows": affected}),
+            preview: json!({
+                "change": changes(&json!(node.settings), &json!(settings)),
+                "affectedWorkflows": affected,
+            }),
+        })
     }
 
     fn preview_setup(
@@ -382,7 +407,7 @@ impl Change {
     }
 }
 
-fn changes(before: &Value, after: &Value) -> Value {
+pub(super) fn changes(before: &Value, after: &Value) -> Value {
     let mut changed = serde_json::Map::new();
     if let (Some(before), Some(after)) = (before.as_object(), after.as_object()) {
         for key in before.keys().chain(after.keys()) {
