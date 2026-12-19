@@ -39,7 +39,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0010_planning_sessions.sql"),
     include_str!("migrations/0011_oracle.sql"),
     include_str!("migrations/0012_shared_node_archive.sql"),
-    include_str!("migrations/0013_device_identity.sql"),
+    include_str!("migrations/0013_semi_automatic_archives_merged.sql"),
+    include_str!("migrations/0014_device_identity.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -1654,16 +1655,159 @@ mod tests {
         }
     }
 
-    #[test]
-    fn migration_0013_adds_device_identity_and_nullable_provenance_columns() {
+    /// Whether a definition's `merged` step marks the stream Done.
+    fn merged_resolves(definition: &serde_json::Value) -> Option<bool> {
+        definition["nodes"]
+            .as_array()?
+            .iter()
+            .find(|node| node["id"] == "merged")?["body"]["resolveStream"]
+            .as_bool()
+    }
+
+    /// The JSON column `sql` reads for `id`.
+    fn json_row(conn: &Connection, sql: &str, id: &str) -> serde_json::Value {
+        let json: String = conn.query_row(sql, [id], |row| row.get(0)).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// A foreign-key-free in-memory database migrated to `version`.
+    fn connection_at_version(version: usize) -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", false).unwrap();
-        for (version, sql) in (1_i64..=12).zip(MIGRATIONS.iter().take(12)) {
+        for (number, sql) in (1_i64..).zip(MIGRATIONS.iter().take(version)) {
             let tx = conn.transaction().unwrap();
             tx.execute_batch(sql).unwrap();
-            tx.pragma_update(None, "user_version", version).unwrap();
+            tx.pragma_update(None, "user_version", number).unwrap();
             tx.commit().unwrap();
         }
+        conn
+    }
+
+    /// A stream named `id` with one run of `workflow` holding `run`.
+    fn insert_stream_run(
+        conn: &Connection,
+        id: &str,
+        workflow: &str,
+        active: bool,
+        run: &serde_json::Value,
+    ) {
+        let _stream = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                [id],
+            )
+            .unwrap();
+        let _run = conn
+            .execute(
+                "INSERT INTO stream_runs (id, stream_id, workflow_id, active, started_at, run_json)
+                 VALUES (?1, ?1, ?2, ?3, 0, ?4)",
+                params![id, workflow, active, run.to_string()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn migration_0013_makes_semi_automatic_archive_merged_streams() {
+        const MANUAL: &str = "00000000-0000-7002-8000-000000000001";
+        const SEMI: &str = "00000000-0000-7002-8000-000000000002";
+        const SAVED: &str = "SELECT definition_json FROM workflows WHERE id = ?1";
+        const APPROVED: &str =
+            "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
+        const RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
+        let mut conn = connection_at_version(12);
+        let semi = json_row(&conn, SAVED, SEMI);
+        let manual = json_row(&conn, SAVED, MANUAL);
+        assert_eq!(merged_resolves(&semi), Some(false));
+        assert_eq!(merged_resolves(&manual), Some(false));
+        // A person renamed the shipped step, so it isn't the shipped one.
+        let mut renamed = semi.clone();
+        for node in renamed["nodes"].as_array_mut().unwrap() {
+            if node["id"] == "merged" {
+                node["id"] = "landed".into();
+            }
+        }
+        // Manual, with a switch to Semi-automatic queued.
+        let switching = serde_json::json!({
+            "definition": manual,
+            "switchTo": { "revision": 1, "definition": semi },
+        });
+        // (stream, workflow, active, run)
+        let runs = [
+            (
+                "active-semi",
+                SEMI,
+                true,
+                serde_json::json!({ "definition": semi }),
+            ),
+            (
+                "ended-semi",
+                SEMI,
+                false,
+                serde_json::json!({ "definition": semi }),
+            ),
+            (
+                "manual",
+                MANUAL,
+                true,
+                serde_json::json!({ "definition": manual }),
+            ),
+            (
+                "renamed",
+                SEMI,
+                true,
+                serde_json::json!({ "definition": renamed }),
+            ),
+            ("switching", MANUAL, true, switching.clone()),
+            ("ended-switching", MANUAL, false, switching),
+        ];
+        for (stream, workflow, active, json) in &runs {
+            insert_stream_run(&conn, stream, workflow, *active, json);
+        }
+
+        migrate(&mut conn).unwrap();
+
+        assert_eq!(merged_resolves(&json_row(&conn, SAVED, SEMI)), Some(true));
+        assert_eq!(
+            merged_resolves(&json_row(&conn, SAVED, MANUAL)),
+            Some(false)
+        );
+        assert_eq!(
+            merged_resolves(&json_row(&conn, APPROVED, SEMI)),
+            Some(true)
+        );
+        assert_eq!(
+            merged_resolves(&json_row(&conn, APPROVED, MANUAL)),
+            Some(false)
+        );
+        // Ended runs, Manual, and a renamed step are left alone.
+        for (stream, _, _, json) in &runs {
+            if matches!(
+                *stream,
+                "ended-semi" | "manual" | "renamed" | "ended-switching"
+            ) {
+                assert_eq!(json_row(&conn, RUN, stream), *json, "{stream}");
+            }
+        }
+        let switched = json_row(&conn, RUN, "switching");
+        assert_eq!(merged_resolves(&switched["definition"]), Some(false));
+        assert_eq!(
+            merged_resolves(&switched["switchTo"]["definition"]),
+            Some(true)
+        );
+        // Nothing else in a rewritten run changes.
+        let mut expected = runs[0].3.clone();
+        for node in expected["definition"]["nodes"].as_array_mut().unwrap() {
+            if node["id"] == "merged" {
+                node["body"]["resolveStream"] = true.into();
+            }
+        }
+        assert_eq!(json_row(&conn, RUN, "active-semi"), expected);
+    }
+
+    #[test]
+    fn migration_0014_adds_device_identity_and_nullable_provenance_columns() {
+        let mut conn = connection_at_version(13);
         let stream_id = StreamId::generate();
         let action_id = ActionId::generate();
         let _rows = conn

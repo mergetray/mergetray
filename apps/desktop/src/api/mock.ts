@@ -1,5 +1,6 @@
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import type { AttachedWorkflowView } from "../bindings/AttachedWorkflowView";
+import type { WorkflowDefinition } from "../bindings/WorkflowDefinition";
 import type { ApprovalLevel } from "../bindings/ApprovalLevel";
 import type { StreamWorkflowInstance } from "../bindings/StreamWorkflowInstance";
 import type { StreamWorkflowView } from "../bindings/StreamWorkflowView";
@@ -5210,6 +5211,55 @@ function execute(action: Action, notify = true): ActionOutcome {
         return { type: "workflow_saved", workflow: attachedMock.copy(action.workflowId) };
       case "create_attached_workflow":
         return { type: "workflow_saved", workflow: attachedMock.create() };
+      case "import_workflow": {
+        const text = action.yaml.trim();
+        if (text === "")
+          return fail({ kind: "invalid", message: "Paste or choose workflow YAML to import." });
+        const exported = mockExportedWorkflows.get(text);
+        if (exported !== undefined) {
+          const definition: WorkflowDefinition = {
+            ...structuredClone(exported),
+            id: crypto.randomUUID(),
+            repositoryIds: [],
+          };
+          const workflow =
+            definition.attached !== undefined
+              ? attachedMock.importDraft(definition)
+              : workflowsMock.importDraft(definition, now);
+          return { type: "workflow_saved", workflow };
+        }
+        const nameMatch = /^name:\s*(.+)$/m.exec(text);
+        const name = nameMatch?.[1]?.trim().replace(/^["']|["']$/g, "") ?? "";
+        if (!/^version:\s*1\b/m.test(text) || name === "") {
+          return fail({ kind: "invalid", message: "Invalid workflow YAML." });
+        }
+        const workflow = attachedMock.importDraft({
+          id: crypto.randomUUID(),
+          name,
+          repositoryIds: [],
+          target: { kind: "trigger_stream" },
+          failurePolicy: "keep_enabled",
+          memoryEnabled: false,
+          requiresReview: false,
+          attached: {
+            start: "planning",
+            nodes: {
+              planning: {
+                stage: "planning",
+                startsStage: true,
+                automatic: false,
+                whileChanged: false,
+                timeLimitMinutes: null,
+              },
+            },
+            loops: {},
+            stateActions: [],
+          },
+          nodes: [{ id: "planning", label: "Planning", body: { kind: "planning" } }],
+          edges: [],
+        });
+        return { type: "workflow_saved", workflow };
+      }
       case "save_shared_node":
         return {
           type: "shared_node_saved",
@@ -7354,6 +7404,82 @@ function mockDescendants(root: string, depth = 1): DescendantStream[] {
     ]);
 }
 
+const mockExportedWorkflows = new Map<string, WorkflowDefinition>();
+
+function toMockYaml(value: unknown, indent = 0): string {
+  const pad = "  ".repeat(indent);
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number") return String(value);
+  if (typeof value === "string") {
+    if (value.includes("\n")) {
+      const lines = value
+        .split("\n")
+        .map((line) => `${pad}  ${line}`)
+        .join("\n");
+      return `|\n${lines}`;
+    }
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    return value
+      .map((item) => {
+        const rendered = toMockYaml(item, indent + 1);
+        if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+          return `${pad}- ${rendered.trimStart()}`;
+        }
+        return `${pad}- ${rendered}`;
+      })
+      .join("\n");
+  }
+  if (typeof value === "object") {
+    const entries: [string, unknown][] = [];
+    for (const key of Object.keys(value)) {
+      const entry: unknown = Reflect.get(value, key);
+      if (entry !== undefined) entries.push([key, entry]);
+    }
+    if (entries.length === 0) return "{}";
+    return entries
+      .map(([key, entry]) => {
+        if (
+          typeof entry === "object" &&
+          entry !== null &&
+          (Array.isArray(entry) ? entry.length > 0 : Object.keys(entry).length > 0)
+        ) {
+          return `${pad}${key}:\n${toMockYaml(entry, indent + 1)}`;
+        }
+        return `${pad}${key}: ${toMockYaml(entry, indent)}`;
+      })
+      .join("\n");
+  }
+  return "null";
+}
+
+function exportMockWorkflow(workflowId: string): string {
+  const view = attachedMock.has(workflowId)
+    ? attachedMock.get(workflowId)
+    : workflowsMock.get(workflowId);
+  const definition = structuredClone(view.workflow.definition);
+  definition.repositoryIds = [];
+  if (definition.target.kind === "stream") {
+    definition.target = { kind: "new_stream" };
+  }
+  for (const node of definition.nodes) {
+    delete node.shared;
+  }
+  if (definition.attached !== undefined) {
+    for (const rule of definition.attached.stateActions) {
+      delete rule.node.shared;
+    }
+  }
+  const portable: Record<string, unknown> = { version: 1, ...definition };
+  delete portable["id"];
+  delete portable["repositoryIds"];
+  const yaml = `${toMockYaml(portable)}\n`;
+  mockExportedWorkflows.set(yaml.trim(), definition);
+  return yaml;
+}
+
 const delay = <T>(value: () => T): Promise<T> =>
   new Promise((resolve, reject) => {
     setTimeout(() => {
@@ -7418,6 +7544,46 @@ export const mockBackend: Backend = {
   listTriggers: () => delay(() => triggersMock.list()),
   // The preview doesn't check workflows attached to streams. The core does.
   validateWorkflow: (definition) => delay(() => validate(definition)),
+  exportWorkflow: (workflowId) => delay(() => exportMockWorkflow(workflowId)),
+  saveWorkflowYaml: async (workflowId) => {
+    const view = attachedMock.has(workflowId)
+      ? attachedMock.get(workflowId)
+      : workflowsMock.get(workflowId);
+    const yaml = exportMockWorkflow(workflowId);
+    const slug =
+      view.workflow.definition.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "workflow";
+    const blob = new Blob([yaml], { type: "application/x-yaml" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${slug}.yaml`;
+    link.click();
+    URL.revokeObjectURL(url);
+    return Promise.resolve(true);
+  },
+  pickWorkflowYaml: () =>
+    new Promise((resolve) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".yaml,.yml,text/yaml,application/x-yaml";
+      input.onchange = () => {
+        const file = input.files?.[0];
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        void file.text().then(resolve, () => {
+          resolve(null);
+        });
+      };
+      input.oncancel = () => {
+        resolve(null);
+      };
+      input.click();
+    }),
   attachedWorkflows: () =>
     delay(() =>
       attachedMock.list(

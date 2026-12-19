@@ -1013,6 +1013,10 @@ pub enum Action {
     CopyWorkflow {
         workflow_id: WorkflowId,
     },
+    /// Import a portable workflow YAML document as a new draft workflow.
+    ImportWorkflow {
+        yaml: String,
+    },
     /// Save a new revision of a workflow, named by the definition's id. A
     /// draft or paused one may be incomplete; an enabled one must stay runnable.
     /// The expected revision prevents an old editor from overwriting a newer save.
@@ -1314,6 +1318,7 @@ impl Action {
             | Self::CreateWorkflow { .. }
             | Self::CreateAttachedWorkflow
             | Self::CopyWorkflow { .. }
+            | Self::ImportWorkflow { .. }
             | Self::EditWorkflow { .. }
             | Self::EnableWorkflow { .. }
             | Self::PauseWorkflow { .. }

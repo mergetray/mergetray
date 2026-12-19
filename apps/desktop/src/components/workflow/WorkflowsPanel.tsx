@@ -24,6 +24,7 @@ import { Button } from "../Button";
 import { EmptyState } from "../EmptyState";
 import { MoreIcon, PlusIcon } from "../Icons";
 import { WorkflowRuns } from "./WorkflowRuns";
+import { ExportWorkflowDialog, ImportWorkflowDialog } from "./WorkflowExchangeDialogs";
 import { Notice } from "../Notice";
 import type { StreamId } from "../../bindings/StreamId";
 import { automateTab, type AutomateTab } from "../../lib/workflow/automate";
@@ -50,6 +51,8 @@ export function WorkflowsPanel({
 }) {
   const [tab, setTab] = useState<"enabled" | "inactive" | "archived">("enabled");
   const [runsId, setRunsId] = useState<WorkflowId | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState<{ id: WorkflowId; name: string } | null>(null);
   const [search, setSearch] = useState("");
   const [repository, setRepository] = useState("");
   const [descending, setDescending] = useState(false);
@@ -115,29 +118,40 @@ export function WorkflowsPanel({
       <header className="automate-panel-head">
         <p className="m-0 text-[var(--text-muted)]">{description}</p>
         {area === "routines" && (
-          <Button
-            loading={dispatch.isPending && dispatch.variables.type === "create_workflow"}
-            variant="solid"
-            size="standard"
-            iconLeft={<PlusIcon />}
-            disabled={dispatch.isPending}
-            onClick={() => {
-              dispatch.mutate(
-                {
-                  type: "create_workflow",
-                  repositoryId: firstRepository,
-                  timeZone: localTimeZone(),
-                },
-                {
-                  onSuccess: (outcome) => {
-                    if (outcome.type === "workflow_saved") onOpen(outcome.workflow.definition.id);
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button
+              size="standard"
+              disabled={dispatch.isPending}
+              onClick={() => {
+                setImporting(true);
+              }}
+            >
+              Import
+            </Button>
+            <Button
+              loading={dispatch.isPending && dispatch.variables.type === "create_workflow"}
+              variant="solid"
+              size="standard"
+              iconLeft={<PlusIcon />}
+              disabled={dispatch.isPending}
+              onClick={() => {
+                dispatch.mutate(
+                  {
+                    type: "create_workflow",
+                    repositoryId: firstRepository,
+                    timeZone: localTimeZone(),
                   },
-                },
-              );
-            }}
-          >
-            New routine
-          </Button>
+                  {
+                    onSuccess: (outcome) => {
+                      if (outcome.type === "workflow_saved") onOpen(outcome.workflow.definition.id);
+                    },
+                  },
+                );
+              }}
+            >
+              New routine
+            </Button>
+          </div>
         )}
       </header>
       <div className="automate-filter-bar">
@@ -236,7 +250,14 @@ export function WorkflowsPanel({
                     trigger?.body.kind === "trigger" && trigger.body.source.kind === "schedule"
                       ? trigger.body.source.timeZone
                       : undefined;
-                  const overflowItems: MenuEntry[] = [];
+                  const overflowItems: MenuEntry[] = [
+                    {
+                      label: "Export YAML",
+                      onSelect: () => {
+                        setExporting({ id: workflow.id, name: displayName });
+                      },
+                    },
+                  ];
                   if (record.state === "draft" && canRunNow) {
                     overflowItems.push({
                       label: runNowLabel,
@@ -428,6 +449,20 @@ export function WorkflowsPanel({
           />
         )}
       </Modal>
+      <ImportWorkflowDialog
+        open={importing}
+        onClose={() => {
+          setImporting(false);
+        }}
+        onImported={onOpen}
+      />
+      <ExportWorkflowDialog
+        workflowId={exporting?.id ?? null}
+        workflowName={exporting?.name ?? ""}
+        onClose={() => {
+          setExporting(null);
+        }}
+      />
     </div>
   );
 }

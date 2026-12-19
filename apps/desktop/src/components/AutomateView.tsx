@@ -51,6 +51,9 @@ export function AutomateHome({
     saved
       .filter(({ workflow }) => automateTab(workflow.definition) === area)
       .reduce((count, view) => count + view.attentionCount, 0);
+  const hasTriggeredStreamWorkflows = saved.some(
+    ({ workflow }) => automateTab(workflow.definition) === "workflows",
+  );
   const panel =
     tab === "routines" ? (
       <WorkflowsPanel
@@ -83,7 +86,17 @@ export function AutomateHome({
       </div>
       <Suspense fallback={<Spinner label="Loading" />}>
         {tab === "workflows" ? (
-          <AttachedWorkflows description={descriptions.workflows} onOpen={onOpenWorkflow} />
+          <>
+            <AttachedWorkflows description={descriptions.workflows} onOpen={onOpenWorkflow} />
+            {hasTriggeredStreamWorkflows && (
+              <WorkflowsPanel
+                area="workflows"
+                description="Triggered workflows that run inside a stream."
+                onOpen={onOpenWorkflow}
+                onSelectStream={onSelectStream}
+              />
+            )}
+          </>
         ) : tab === "routines" ? (
           panel
         ) : (

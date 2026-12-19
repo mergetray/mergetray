@@ -96,6 +96,10 @@ impl Action {
                 denial: "Only a person can create a workflow for streams.",
                 ..HUMAN
             },
+            Action::ImportWorkflow { .. } => Policy {
+                denial: "Only a person can import a workflow.",
+                ..HUMAN
+            },
             Action::AttachWorkflow {
                 stream_id,
                 workflow_id,

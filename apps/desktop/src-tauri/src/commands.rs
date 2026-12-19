@@ -37,6 +37,7 @@ use mergetray_core::workflows::{
 use mergetray_core::worktrees::WorktreesView;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_dialog::DialogExt;
 
 type SharedCore = Arc<Core>;
 
@@ -216,6 +217,107 @@ pub(crate) async fn validate_workflow(
     definition: WorkflowDefinition,
 ) -> Result<Vec<WorkflowProblem>, ApiError> {
     blocking(&core, move |core| core.validate_workflow(&definition)).await
+}
+
+#[tauri::command]
+pub(crate) async fn export_workflow(
+    core: State<'_, SharedCore>,
+    workflow_id: WorkflowId,
+) -> Result<String, ApiError> {
+    blocking(&core, move |core| core.export_workflow(workflow_id)).await
+}
+
+fn workflow_yaml_file_name(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "workflow.yaml".to_owned()
+    } else {
+        format!("{slug}.yaml")
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn save_workflow_yaml(
+    app: AppHandle,
+    core: State<'_, SharedCore>,
+    workflow_id: WorkflowId,
+) -> Result<bool, ApiError> {
+    let (name, yaml) = blocking(&core, move |core| {
+        let name = core.workflow(workflow_id)?.workflow.definition.name;
+        let yaml = core.export_workflow(workflow_id)?;
+        Ok((name, yaml))
+    })
+    .await?;
+    let file_name = workflow_yaml_file_name(&name);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selected) = app
+            .dialog()
+            .file()
+            .set_title("Export workflow")
+            .set_file_name(&file_name)
+            .add_filter("YAML", &["yaml", "yml"])
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = selected.into_path().map_err(|error| {
+            ApiError::from(CoreError::Invalid(format!("Invalid file path: {error}")))
+        })?;
+        std::fs::write(&path, yaml).map_err(|error| {
+            ApiError::internal(format!("Could not write workflow file: {error}"))
+        })?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("background task failed: {error}")))?
+}
+
+#[tauri::command]
+pub(crate) async fn pick_workflow_yaml(app: AppHandle) -> Result<Option<String>, ApiError> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selected) = app
+            .dialog()
+            .file()
+            .set_title("Import workflow")
+            .add_filter("YAML", &["yaml", "yml"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = selected.into_path().map_err(|error| {
+            ApiError::from(CoreError::Invalid(format!("Invalid file path: {error}")))
+        })?;
+        let metadata = std::fs::metadata(&path).map_err(|error| {
+            ApiError::from(CoreError::Invalid(format!(
+                "Could not read workflow file: {error}"
+            )))
+        })?;
+        if metadata.len() > MAX_BYTES {
+            return Err(ApiError::from(CoreError::Invalid(
+                "Workflow YAML file is too large to import.".to_owned(),
+            )));
+        }
+        let contents = std::fs::read_to_string(&path).map_err(|error| {
+            ApiError::from(CoreError::Invalid(format!(
+                "Could not read workflow file: {error}"
+            )))
+        })?;
+        Ok(Some(contents))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("background task failed: {error}")))?
 }
 
 #[tauri::command]

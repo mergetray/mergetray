@@ -876,14 +876,19 @@ impl Core {
     }
 
     /// Remember to retry retirement once when an agent resolved its own
-    /// stream while still working in the worktree.
+    /// stream while still working in the worktree (or retry immediately if
+    /// it finished between the initial retirement attempt and this call).
     pub(crate) fn defer_retirement(&self, stream_id: StreamId, session_id: SessionId) {
         let working = self
             .lock()
             .and_then(|conn| crate::sessions::store::require_session(&conn, session_id))
             .is_ok_and(|session| session.state.is_active());
-        if working && let Ok(mut deferred) = self.deferred_retirements.lock() {
-            let _previous = deferred.insert(stream_id, session_id);
+        if working {
+            if let Ok(mut deferred) = self.deferred_retirements.lock() {
+                let _previous = deferred.insert(stream_id, session_id);
+            }
+        } else if let Some(detail) = self.retire_when_done(Actor::Automation, None, stream_id) {
+            tracing::info!(%stream_id, %detail, "resolved stream worktree retained");
         }
     }
 
