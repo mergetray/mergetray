@@ -224,12 +224,94 @@ it("converts many unclosed tags in linear time", () => {
     '<b x="<b "',
     '<code "',
     '<img "',
+    "**<img ",
   ];
   for (const tag of unclosed) {
     const started = performance.now();
     githubMarkdown(tag.repeat(50_000));
     expect(performance.now() - started, tag).toBeLessThan(1_500);
   }
+});
+
+it("cleans CodeRabbit inline review comments with picture icons inside bold", () => {
+  const input = [
+    "<!-- coderabbit-ai-generated:v1 -->",
+    "",
+    '**<picture><img src="https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1/amber-16.svg" width="16" height="16" align="absmiddle" alt=""></picture> Minor** · **Data Integrity & Integration** · **Quick win**',
+    "",
+    "**Do not advance the resume cursor past unscanned events on shutdown.**",
+    "",
+    "Return `scan_after` as the resume cursor.",
+    "",
+    "<!-- fingerprinting:phantom:medusa:wombat62 -->",
+    "",
+    "<!-- This is an auto-generated comment by CodeRabbit -->",
+  ].join("\n");
+  const rendered = githubMarkdown(input);
+  expect(rendered).not.toContain("<!--");
+  expect(rendered).not.toContain("<picture");
+  expect(rendered).not.toContain("<img");
+  expect(rendered).toContain("**Minor** · **Data Integrity & Integration** · **Quick win**");
+  const blocks = parseMarkdown(rendered);
+  expect(blocks[0]).toMatchObject({
+    kind: "paragraph",
+    parts: [
+      { kind: "strong", parts: [{ kind: "text", text: "Minor" }] },
+      { kind: "text", text: " · " },
+      { kind: "strong", parts: [{ kind: "text", text: "Data Integrity & Integration" }] },
+      { kind: "text", text: " · " },
+      { kind: "strong", parts: [{ kind: "text", text: "Quick win" }] },
+    ],
+  });
+});
+
+it("preserves HTML comments inside inline code while stripping comments outside code", () => {
+  expect(githubMarkdown("Preserve `<!-- sentry -->` <!-- drop me --> end")).toBe(
+    "Preserve `<!-- sentry -->`  end",
+  );
+  expect(githubMarkdown("Preserve <code><!-- sentry --></code> <!-- with `code` --> end")).toBe(
+    "Preserve `<!-- sentry -->`  end",
+  );
+});
+
+it("handles 4-backtick, tilde, and indented fences without leaking following HTML comments", () => {
+  const nested = [
+    "````markdown",
+    "```rust",
+    "let x = 1;",
+    "```",
+    "````",
+    "",
+    "<!-- cr-comment:v1:abc -->",
+  ].join("\n");
+  expect(githubMarkdown(nested)).not.toContain("cr-comment");
+
+  const tilde = [
+    "~~~html",
+    "<div>expected</div>",
+    "<!-- keep -->",
+    "~~~",
+    "",
+    "<!-- drop -->",
+  ].join("\n");
+  const renderedTilde = githubMarkdown(tilde);
+  expect(renderedTilde).toContain("<div>expected</div>");
+  expect(renderedTilde).toContain("<!-- keep -->");
+  expect(renderedTilde).not.toContain("<!-- drop -->");
+
+  const indented = [
+    "- Example:",
+    "  ```rust",
+    "  let x = 1;",
+    "  ```",
+    "",
+    "```",
+    "plain",
+    "```",
+    "",
+    "<!-- trailing -->",
+  ].join("\n");
+  expect(githubMarkdown(indented)).not.toContain("trailing");
 });
 
 it("still converts tags whose content holds other tags", () => {

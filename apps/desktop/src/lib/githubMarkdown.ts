@@ -4,13 +4,41 @@
  * our renderer reads, and drops what GitHub doesn't show as text: link
  * definitions, comments and images. Code is left alone.
  */
+const FENCE_OPEN = /^( *)(`{3,}(?!`)(?=[^`]*$)|~{3,})/;
+
 export function githubMarkdown(text: string): string {
   // Fenced blocks are kept as they are; everything between them is cleaned.
-  const parts = text.split(/(^```[^\n]*\n[\s\S]*?^```[^\n]*$)/m);
-  return parts
-    .map((part, index) => (index % 2 === 1 ? part : clean(part)))
-    .join("")
-    .replace(/^\n+/, "");
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let prose: string[] = [];
+  let fence: { char: string; length: number; lines: string[] } | null = null;
+  const flushProse = () => {
+    if (prose.length === 0) return;
+    out.push(clean(prose.join("\n")));
+    prose = [];
+  };
+  for (const line of lines) {
+    if (fence !== null) {
+      fence.lines.push(line);
+      const trimmed = line.trim();
+      if (trimmed.length >= fence.length && trimmed === fence.char.repeat(trimmed.length)) {
+        out.push(fence.lines.join("\n"));
+        fence = null;
+      }
+      continue;
+    }
+    const open = FENCE_OPEN.exec(line);
+    if (open !== null) {
+      flushProse();
+      const marker = open[2] ?? "```";
+      fence = { char: marker.charAt(0), length: marker.length, lines: [line] };
+      continue;
+    }
+    prose.push(line);
+  }
+  if (fence !== null) out.push(fence.lines.join("\n"));
+  flushProse();
+  return out.join("\n").replace(/^\n+/, "");
 }
 
 /*
@@ -125,17 +153,60 @@ function cleanTableCell(cell: string): string {
   );
 }
 
-/** Drops `<!-- … -->` comments. An unclosed one stays text, as it did as a regex. */
+const CODE_OPEN_AT = tag(String.raw`<code\bATTRS>`, "iy");
+const CODE_CLOSE = /<\/code>/gi;
+
+/** Drops `<!-- … -->` comments outside inline code spans. An unclosed comment stays text. */
 function stripComments(text: string): string {
   let out = "";
   let from = 0;
-  for (;;) {
-    const open = text.indexOf("<!--", from);
-    if (open < 0) break;
-    const close = text.indexOf("-->", open + 4);
-    if (close < 0) break;
-    out += text.slice(from, open);
-    from = close + 3;
+  let i = 0;
+  let noMoreCodeClose = false;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "`") {
+      let ticks = 1;
+      while (text[i + ticks] === "`") ticks += 1;
+      const lineEnd = text.indexOf("\n", i + ticks);
+      const limit = lineEnd < 0 ? text.length : lineEnd;
+      const needle = "`".repeat(ticks);
+      let search = i + ticks;
+      let close = -1;
+      while (search < limit) {
+        const found = text.indexOf(needle, search);
+        if (found < 0 || found >= limit) break;
+        if (text[found - 1] !== "`" && text[found + ticks] !== "`") {
+          close = found + ticks;
+          break;
+        }
+        search = found + 1;
+      }
+      i = close < 0 ? i + ticks : close;
+      continue;
+    }
+    if (ch === "<") {
+      if (text.startsWith("<!--", i)) {
+        const close = text.indexOf("-->", i + 4);
+        if (close < 0) break;
+        out += text.slice(from, i);
+        i = close + 3;
+        from = i;
+        continue;
+      }
+      if (!noMoreCodeClose) {
+        CODE_OPEN_AT.lastIndex = i;
+        if (CODE_OPEN_AT.exec(text) !== null) {
+          CODE_CLOSE.lastIndex = CODE_OPEN_AT.lastIndex;
+          const closeMatch = CODE_CLOSE.exec(text);
+          if (closeMatch !== null) {
+            i = CODE_CLOSE.lastIndex;
+            continue;
+          }
+          noMoreCodeClose = true;
+        }
+      }
+    }
+    i += 1;
   }
   return out + text.slice(from);
 }
@@ -154,6 +225,11 @@ const IMAGE_TAG = tag(String.raw`<img\bATTRS>`);
 const RELATIVE_TIME = tag(String.raw`<relative-time\bATTRS>([^<]*)<\/relative-time>`);
 const DROPPED_TAG = tag(
   String.raw`<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\bATTRS>`,
+);
+const INLINE_ICON_TAG = String.raw`(?:<img\bATTRS>|<\/?(?:picture|source|span)\bATTRS>)`;
+const MARKDOWN_BOLD_OPEN_ICON = tag(String.raw`(^|[\s(>\[])\*\*${INLINE_ICON_TAG}+[ \t]+(?=\S)`);
+const MARKDOWN_BOLD_CLOSE_ICON = tag(
+  String.raw`(?<=\S)[ \t]+${INLINE_ICON_TAG}+\*\*(?=$|[\s.,;:!?)\]'"])`,
 );
 const EMPHASIS = tag(String.raw`<(b|strong|i|em)\bATTRS>([^<]*?)<\/\1>`);
 const BOLD_TAG = tag(String.raw`<\/?(?:b|strong)\bATTRS>`);
@@ -189,6 +265,8 @@ function inlineHtml(text: string): string {
     .replace(/<\/h[1-6]>/gi, "\n\n")
     .replace(/<\/(?:dt|dd)>/gi, "\n\n")
     .replace(LIST_TAG, "")
+    .replace(MARKDOWN_BOLD_OPEN_ICON, "$1**")
+    .replace(MARKDOWN_BOLD_CLOSE_ICON, "**")
     .replace(IMAGE_TAG, "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(RELATIVE_TIME, "$1")

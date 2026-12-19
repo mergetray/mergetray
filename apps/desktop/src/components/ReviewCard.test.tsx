@@ -1,7 +1,8 @@
+import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { CodeReview } from "../bindings/CodeReview";
-import { commentRounds } from "./ReviewCard";
+import { CommentRow, commentRounds } from "./ReviewCard";
 
 const review: CodeReview = {
   id: "review",
@@ -114,4 +115,31 @@ it("groups GitHub pull request comments into their own Pull request round", () =
     ["github", "Pull request"],
     ["other", "Your comments"],
   ]);
+});
+
+it("renders cleaned plain text in CommentRow for CodeRabbit GitHub comments", () => {
+  const ghComment: CodeComment = {
+    ...finding,
+    id: "cr-row",
+    reviewId: null,
+    severity: null,
+    author: { type: "github", login: "coderabbitai", isBot: true },
+    body: [
+      "<!-- coderabbit-ai-generated:v1 -->",
+      "",
+      '**<picture><img src="https://example.com/icon.svg" alt=""></picture> Minor**',
+      "",
+      "Return `scan_after`.",
+      "",
+      "<!-- This is an auto-generated comment by CodeRabbit -->",
+    ].join("\n"),
+  };
+  const markup = renderToStaticMarkup(
+    <CommentRow comment={ghComment} onShowComment={() => undefined} />,
+  );
+  expect(markup).not.toContain("&lt;!--");
+  expect(markup).not.toContain("coderabbit-ai-generated");
+  expect(markup).not.toContain("picture");
+  expect(markup).toContain("Minor");
+  expect(markup).toContain("Return scan_after.");
 });

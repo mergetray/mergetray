@@ -381,3 +381,68 @@ it("renders GitHub review threads with pending sync badges and dispatches GitHub
     expect.anything(),
   );
 });
+
+it("renders CodeRabbit review comments as cleaned Markdown in open and collapsed threads", async () => {
+  const coderabbitBody = [
+    "<!-- coderabbit-ai-generated:v1 -->",
+    "",
+    '**<picture><img src="https://example.com/amber-16.svg" alt=""></picture> Minor** · **Quick win**',
+    "",
+    "Return `scan_after` as the resume cursor.",
+    "",
+    "<!-- This is an auto-generated comment by CodeRabbit -->",
+  ].join("\n");
+  const openComment: CodeComment = {
+    ...comment("cr-open", 280),
+    author: { type: "github", login: "coderabbitai", isBot: true },
+    body: coderabbitBody,
+    status: "open",
+    github: {
+      threadId: "PRRT_cr_open",
+      url: "https://github.com/acme/widgets/pull/1#r10",
+      resolved: false,
+      outdated: false,
+      pendingSync: false,
+      pendingStatus: null,
+    },
+  };
+  const resolvedComment: CodeComment = {
+    ...openComment,
+    id: "cr-resolved",
+    line: 281,
+    anchor: 281,
+    status: "resolved",
+    resolvedBy: { type: "person" },
+    github: {
+      threadId: "PRRT_cr_resolved",
+      url: "https://github.com/acme/widgets/pull/1#r11",
+      resolved: true,
+      outdated: false,
+      pendingSync: false,
+      pendingStatus: null,
+    },
+  };
+  const firstFile = code.files[0];
+  const baseFile = code.files[1];
+  if (firstFile === undefined || baseFile === undefined) throw new Error("Missing a.ts fixture");
+  code.files = [firstFile, { ...baseFile, comments: [openComment, resolvedComment] }];
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={detail} onOpenSession={() => undefined} />
+      </QueryClientProvider>,
+    );
+  });
+
+  const openThread = host.querySelector('[data-comment-id="cr-open"] .ct-body');
+  expect(openThread?.textContent).not.toContain("<!--");
+  expect(openThread?.textContent).not.toContain("<picture");
+  expect(openThread?.querySelector("strong")?.textContent).toBe("Minor");
+  expect(openThread?.querySelector("code")?.textContent).toBe("scan_after");
+
+  const collapsedSummary = host.querySelector('[data-comment-id="cr-resolved"] .ct-sum');
+  expect(collapsedSummary?.textContent).not.toContain("<!--");
+  expect(collapsedSummary?.textContent).not.toContain("<picture");
+  expect(collapsedSummary?.textContent).toContain("Minor");
+  expect(collapsedSummary?.textContent).toContain("Return scan_after");
+});

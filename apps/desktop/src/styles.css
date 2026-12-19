@@ -11324,6 +11324,11 @@ button.overview-context:hover {
   white-space: pre-wrap;
 }
 
+.ct-body .prose {
+  font-size: inherit;
+  line-height: inherit;
+}
+
 .ct-edited {
   color: var(--text-faint);
   font-size: 11.5px;

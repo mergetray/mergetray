@@ -1,6 +1,7 @@
 import { backend } from "../api";
 import type { ReviewThread } from "../bindings/ReviewThread";
 import { absoluteDate, relativeTime } from "../lib/format";
+import { githubMarkdown } from "../lib/githubMarkdown";
 import { Badge } from "./Badge";
 import { Expandable } from "./Expandable";
 import { Button } from "./Button";
@@ -44,9 +45,7 @@ export function ReviewThreadsEntry({
                 {thread.line === null ? "" : `:${String(thread.line)}`}
               </p>
             )}
-            <Expandable className="review-body">
-              {thread.body.replace(/\n\n<!-- mergetray-review-comment:[0-9a-f-]{36} -->$/, "")}
-            </Expandable>
+            <Expandable className="review-body">{githubMarkdown(thread.body)}</Expandable>
             <div className="review-thread-footer">
               {thread.comments > 1 && (
                 <span className="text-[var(--text-muted)]">
