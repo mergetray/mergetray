@@ -82,7 +82,14 @@ impl Action {
     pub(crate) const fn policy(&self) -> Policy {
         match self {
             Action::SaveSharedNode { .. } => Policy {
-                denial: "Only a person can change a shared node.",
+                agent: AgentScope::Config,
+                wakes_runner: true,
+                denial: "Only a person or an agent with workflow configuration access can change a shared node.",
+                ..HUMAN
+            },
+            Action::ArchiveSharedNode { .. } => Policy {
+                agent: AgentScope::Config,
+                denial: "Only a person or an agent with workflow configuration access can archive a shared node.",
                 ..HUMAN
             },
             Action::CreateAttachedWorkflow => Policy {

@@ -5,11 +5,13 @@ use serde_json::{Value, json};
 
 use crate::actions::{Action, Actor};
 use crate::error::CoreError;
-use crate::ids::{RepositoryId, StreamId, TriggerId, TriggerSourceId, WorkflowId};
+use crate::ids::{RepositoryId, SharedNodeId, StreamId, TriggerId, TriggerSourceId, WorkflowId};
 use crate::service::Core;
 use crate::triggers::TriggerDefinition;
 use crate::triggers::sources::{SourceDefinition, TriggerSourceInput};
-use crate::workflows::WorkflowDefinition;
+use crate::workflows::{
+    NodeBody, NodeSetting, SharedNodeSettings, SharedUse, WorkflowDefinition, shared_nodes,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -61,6 +63,31 @@ enum Request {
     ArchiveWorkflow {
         workflow_id: WorkflowId,
     },
+    ListSharedNodes {},
+    GetSharedNode {
+        node_id: SharedNodeId,
+    },
+    CreateSharedNode {
+        settings: SharedNodeSettings,
+    },
+    EditSharedNode {
+        node_id: SharedNodeId,
+        expected_revision: u32,
+        settings: SharedNodeSettings,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    ArchiveSharedNode {
+        node_id: SharedNodeId,
+    },
+    LinkWorkflowStepToSharedNode {
+        workflow_id: WorkflowId,
+        expected_revision: u32,
+        step_id: String,
+        shared_node_id: SharedNodeId,
+        #[serde(default)]
+        preserve_overrides: Vec<NodeSetting>,
+    },
     ListTriggers {},
     GetTrigger {
         trigger_id: TriggerId,
@@ -101,6 +128,10 @@ const fn default_limit() -> u32 {
     20
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive dispatch covers every configuration MCP tool"
+)]
 pub(crate) fn call(
     core: &Core,
     actor: Actor,
@@ -150,6 +181,45 @@ pub(crate) fn call(
         Request::EnableWorkflow { workflow_id } => Action::EnableWorkflow { workflow_id },
         Request::PauseWorkflow { workflow_id } => Action::PauseWorkflow { workflow_id },
         Request::ArchiveWorkflow { workflow_id } => Action::ArchiveWorkflow { workflow_id },
+        Request::ListSharedNodes {} => return Ok(serde_json::to_value(core.shared_nodes()?)?),
+        Request::GetSharedNode { node_id } => {
+            return Ok(serde_json::to_value(core.shared_node(node_id)?)?);
+        }
+        Request::CreateSharedNode { settings } => Action::SaveSharedNode {
+            node_id: None,
+            expected_revision: None,
+            settings,
+        },
+        Request::EditSharedNode {
+            node_id,
+            expected_revision,
+            settings,
+            dry_run,
+        } => {
+            if dry_run {
+                return core.preview_shared_node_edit(node_id, expected_revision, settings);
+            }
+            Action::SaveSharedNode {
+                node_id: Some(node_id),
+                expected_revision: Some(expected_revision),
+                settings,
+            }
+        }
+        Request::ArchiveSharedNode { node_id } => Action::ArchiveSharedNode { node_id },
+        Request::LinkWorkflowStepToSharedNode {
+            workflow_id,
+            expected_revision,
+            step_id,
+            shared_node_id,
+            preserve_overrides,
+        } => link_workflow_step_to_shared_node(
+            core,
+            workflow_id,
+            expected_revision,
+            &step_id,
+            shared_node_id,
+            preserve_overrides,
+        )?,
         Request::ListTriggers {} => return Ok(serde_json::to_value(core.list_triggers()?)?),
         Request::GetTrigger { trigger_id } => {
             let trigger = core
@@ -190,6 +260,49 @@ pub(crate) fn call(
         Request::DeleteTriggerSource { source_id } => Action::DeleteTriggerSource { source_id },
     };
     dispatch_action(core, actor, action)
+}
+
+fn link_workflow_step_to_shared_node(
+    core: &Core,
+    workflow_id: WorkflowId,
+    expected_revision: u32,
+    step_id: &str,
+    shared_node_id: SharedNodeId,
+    preserve_overrides: Vec<NodeSetting>,
+) -> Result<Action, CoreError> {
+    let mut definition = core.workflow(workflow_id)?.workflow.definition;
+    let shared = core.shared_node(shared_node_id)?.node;
+    if shared.archived_at.is_some() {
+        return Err(CoreError::invalid(format!(
+            "“{}” is archived and cannot be used.",
+            shared.settings.name
+        )));
+    }
+    let step = definition
+        .all_nodes_mut()
+        .find(|node| node.id == step_id)
+        .ok_or_else(|| CoreError::not_found("Workflow step", &step_id))?;
+    if !matches!(step.body, NodeBody::AgentTask { .. }) {
+        return Err(CoreError::invalid(
+            "Only an agent step can be linked to a shared node.",
+        ));
+    }
+    let mut overrides = Vec::new();
+    for setting in preserve_overrides {
+        if !overrides.contains(&setting) {
+            overrides.push(setting);
+        }
+    }
+    step.shared = Some(SharedUse {
+        node_id: shared_node_id,
+        revision: shared.revision,
+        overrides,
+    });
+    shared_nodes::fill(step, &shared);
+    Ok(Action::EditWorkflow {
+        expected_revision,
+        definition,
+    })
 }
 
 fn dispatch_action(core: &Core, actor: Actor, action: Action) -> Result<Value, CoreError> {

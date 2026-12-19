@@ -37,6 +37,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0009_granular_mcp_permissions.sql"),
     include_str!("migrations/0010_planning_sessions.sql"),
     include_str!("migrations/0011_oracle.sql"),
+    include_str!("migrations/0012_shared_node_archive.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a

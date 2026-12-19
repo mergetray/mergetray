@@ -468,6 +468,26 @@ function starter(repositoryId: RepositoryId | null, timeZone: string): WorkflowD
 export function mockWorkflows({ fail, repositoryExists }: WorkflowHost) {
   const workflows: Workflow[] = [];
   const sharedNodes: SharedNode[] = [];
+  const usesOf = (nodeId: string): SharedNodeView["usedBy"] =>
+    workflows.flatMap(({ definition, state }) => {
+      const steps = [
+        ...definition.nodes,
+        ...(definition.attached?.stateActions.map((rule) => rule.node) ?? []),
+      ];
+      return steps.flatMap(({ id, shared }) =>
+        shared?.nodeId === nodeId
+          ? [
+              {
+                workflowId: definition.id,
+                workflowName: definition.name,
+                stepId: id,
+                state,
+                overrides: shared.overrides,
+              },
+            ]
+          : [],
+      );
+    });
   const fillStep = (step: WorkflowDefinition["nodes"][number]) => {
     const node = sharedNodes.find(({ id }) => id === step.shared?.nodeId);
     return node === undefined ? step : fillShared(step, node);
@@ -601,23 +621,9 @@ export function mockWorkflows({ fail, repositoryExists }: WorkflowHost) {
     },
     sharedNodes: (): SharedNodeView[] =>
       structuredClone(
-        sharedNodes.map((node) => ({
-          node,
-          usedBy: workflows.flatMap(({ definition, state }) =>
-            definition.nodes.flatMap(({ shared }) =>
-              shared?.nodeId === node.id
-                ? [
-                    {
-                      workflowId: definition.id,
-                      workflowName: definition.name,
-                      state,
-                      overrides: shared.overrides,
-                    },
-                  ]
-                : [],
-            ),
-          ),
-        })),
+        sharedNodes
+          .filter((node) => node.archivedAt === undefined)
+          .map((node) => ({ node, usedBy: usesOf(node.id) })),
       ),
     saveSharedNode(
       id: string | null,
@@ -637,6 +643,8 @@ export function mockWorkflows({ fail, repositoryExists }: WorkflowHost) {
         sharedNodes.push(node);
         return structuredClone(node);
       }
+      if (existing.archivedAt !== undefined)
+        fail({ kind: "invalid", message: "Archived shared nodes cannot be edited." });
       if (existing.revision !== expectedRevision)
         fail({
           kind: "invalid",
@@ -644,6 +652,21 @@ export function mockWorkflows({ fail, repositoryExists }: WorkflowHost) {
         });
       existing.settings = settings;
       existing.revision += 1;
+      existing.updatedAt = at;
+      return structuredClone(existing);
+    },
+    archiveSharedNode(id: string, at: number): SharedNode {
+      const existing = sharedNodes.find((node) => node.id === id);
+      if (!existing) return fail({ kind: "not_found", message: "Shared node not found." });
+      if (existing.archivedAt !== undefined)
+        fail({ kind: "invalid", message: "This shared node is already archived." });
+      if (usesOf(id).some(({ state }) => state !== "archived"))
+        fail({
+          kind: "invalid",
+          message:
+            "This shared node is still used by an unarchived workflow. Unlink or archive those workflows first.",
+        });
+      existing.archivedAt = at;
       existing.updatedAt = at;
       return structuredClone(existing);
     },

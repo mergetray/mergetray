@@ -150,6 +150,7 @@ const labels: Record<Action["type"], string> = {
   stop_stream_run: "Stop workflow",
   advance_stream_run: "Advance workflow",
   save_shared_node: "Save node",
+  archive_shared_node: "Archive node",
 };
 
 const completedLabels: Record<Action["type"], string> = {
@@ -299,6 +300,7 @@ const completedLabels: Record<Action["type"], string> = {
   stop_stream_run: "Workflow stopped",
   advance_stream_run: "Workflow advanced",
   save_shared_node: "Node saved",
+  archive_shared_node: "Node archived",
 };
 
 // Actions whose result is immediately visible inline; stay quiet unless they fail.
@@ -375,6 +377,7 @@ const quiet = new Set<Action["type"]>([
   "attach_workflow",
   "set_repository_workflow",
   "save_shared_node",
+  "archive_shared_node",
   "receive_external_event",
   "admit_workflow_run",
   "expire_workflow",

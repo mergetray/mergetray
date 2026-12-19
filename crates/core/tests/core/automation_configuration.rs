@@ -1114,3 +1114,248 @@ fn workflow_full_access_checks_catch_inherited_global_defaults() {
     )
     .unwrap();
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end MCP test exercises list, inspect, create, dry-run preview, edit approval, link with overrides, and archive"
+)]
+fn agent_manages_shared_nodes_through_mcp() {
+    let h = harness();
+    h.enable_cross_stream_and_automation_mcp();
+    let fixture = h.register_clone("shared-nodes-mcp");
+    let root = h.create("Oracle", Some(fixture.repository), None);
+    let (session, _) = h.start_session(root, "hang").unwrap();
+    let params = sessions::thread_start_params(&session);
+    let token = &external_actions::read_thread_token(&params);
+    let socket = h.worktrees.path().join("shared-nodes.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+    let call = |name, args: Value| body(&tool(&socket, token, name, &args));
+
+    // 1. List and inspect existing seeded shared nodes (with workflow & step references).
+    let initial = call("list_shared_nodes", json!({}));
+    let initial_nodes = initial.as_array().unwrap();
+    assert!(!initial_nodes.is_empty());
+    let first_id = initial_nodes[0]["node"]["id"].clone();
+    let inspected = call("get_shared_node", json!({"nodeId": first_id}));
+    assert_eq!(inspected["node"]["id"], first_id);
+    if let Some(usage) = inspected["usedBy"].as_array().and_then(|u| u.first()) {
+        assert!(usage["stepId"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    // 2. Create a new shared node directly (no approval needed).
+    let settings = json!({
+        "name": "Shared Open PR",
+        "provider": "codex",
+        "model": "gpt-5",
+        "effort": "medium",
+        "instructions": "Open a pull request with a clear summary.",
+        "executionPolicy": {"kind": "worktree_only"},
+        "outputs": []
+    });
+    let created = call("create_shared_node", json!({"settings": settings}));
+    let node_id = created["node"]["id"].clone();
+    assert_eq!(created["node"]["revision"], 1);
+
+    // 3. Dry-run preview on an unused shared node does not persist changes.
+    let mut updated_settings = settings.clone();
+    updated_settings["instructions"] = json!("Open a pull request with a concise summary.");
+    let preview = call(
+        "edit_shared_node",
+        json!({
+            "nodeId": node_id,
+            "expectedRevision": 1,
+            "settings": updated_settings,
+            "dryRun": true
+        }),
+    );
+    assert_eq!(preview["dryRun"], true);
+    assert_eq!(preview["currentRevision"], 1);
+    assert_eq!(preview["nextRevision"], 2);
+    assert_eq!(preview["requiresApproval"], false);
+    assert!(preview["changes"]["instructions"].is_object());
+    assert_eq!(
+        call("get_shared_node", json!({"nodeId": node_id}))["node"]["revision"],
+        1
+    );
+
+    // 4. Editing an unused shared node applies immediately.
+    let edited = call(
+        "edit_shared_node",
+        json!({
+            "nodeId": node_id,
+            "expectedRevision": 1,
+            "settings": updated_settings
+        }),
+    );
+    assert_eq!(edited["node"]["revision"], 2);
+
+    // 5. Link a standalone agent step in a draft workflow, preserving agent & model overrides.
+    let draft = call(
+        "create_workflow",
+        json!({"repositoryId": fixture.repository, "timeZone": "UTC"}),
+    );
+    let wf_id = draft["workflow"]["definition"]["id"].clone();
+    let mut wf_def = draft["workflow"]["definition"].clone();
+    wf_def["name"] = json!("Standalone routine");
+    wf_def["nodes"][0]["body"]["source"] = json!({
+        "kind": "schedule",
+        "schedule": {"kind": "interval", "minutes": 15},
+        "timeZone": "UTC"
+    });
+    wf_def["nodes"].as_array_mut().unwrap().push(json!({
+        "id": "open_pr",
+        "label": "Local Open PR",
+        "body": {
+            "kind": "agent_task",
+            "instructions": "Old local instructions",
+            "provider": "claude_code",
+            "model": "sonnet",
+            "effort": "high",
+            "executionPolicy": {"kind": "worktree_only"},
+            "outputs": []
+        }
+    }));
+    wf_def["edges"] = json!([
+        {"id": "e1", "from": "trigger", "port": "next", "to": "open_pr"},
+        {"id": "e2", "from": "open_pr", "port": "next", "to": "end"}
+    ]);
+    let _saved_wf = call(
+        "edit_workflow",
+        json!({"expectedRevision": 1, "definition": wf_def}),
+    );
+    let linked = call(
+        "link_workflow_step_to_shared_node",
+        json!({
+            "workflowId": wf_id,
+            "expectedRevision": 2,
+            "stepId": "open_pr",
+            "sharedNodeId": node_id,
+            "preserveOverrides": ["agent", "model"]
+        }),
+    );
+    assert_eq!(linked["workflow"]["revision"], 3);
+    // Edges are preserved.
+    assert_eq!(
+        linked["workflow"]["definition"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let step = linked["workflow"]["definition"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "open_pr")
+        .unwrap();
+    assert_eq!(step["shared"]["nodeId"], node_id);
+    assert_eq!(step["shared"]["overrides"], json!(["agent", "model"]));
+    assert_eq!(step["label"], "Shared Open PR");
+    assert_eq!(
+        step["body"]["instructions"],
+        "Open a pull request with a concise summary."
+    );
+    assert_eq!(step["body"]["provider"], "claude_code");
+    assert_eq!(step["body"]["model"], "sonnet");
+
+    let original = &linked["workflow"]["definition"];
+    let mut full_access = original.clone();
+    let agent = &mut full_access["nodes"][2]["body"];
+    agent["provider"] = json!("codex");
+    agent["model"] = json!("gpt-5");
+    agent["approvalLevel"] = json!("codex_full_access");
+    let edit_draft = |expected_revision, definition: &Value| {
+        h.dispatch(Action::EditWorkflow {
+            expected_revision,
+            definition: serde_json::from_value(definition.clone()).unwrap(),
+        })
+        .unwrap()
+    };
+    let _changed = edit_draft(3, &full_access);
+    let denied = tool(
+        &socket,
+        token,
+        "edit_shared_node",
+        &json!({"nodeId": node_id, "expectedRevision": 2, "settings": settings}),
+    );
+    assert!(
+        denied
+            .to_string()
+            .contains("Only a person can edit a workflow with Full access"),
+        "{denied}"
+    );
+    let _restored = edit_draft(4, original);
+
+    // 6. Archiving is refused while the unarchived workflow references the node.
+    let archive_refused = tool(
+        &socket,
+        token,
+        "archive_shared_node",
+        &json!({"nodeId": node_id}),
+    );
+    assert_eq!(archive_refused["result"]["isError"], true);
+
+    // 7. Enable the workflow (via human approval), then edit the shared node -> requires approval!
+    let enable_req = call("enable_workflow", json!({"workflowId": wf_id}));
+    assert_eq!(enable_req["status"], "approval_required");
+    let enable_approval_id = serde_json::from_value(enable_req["approvalId"].clone()).unwrap();
+    let _enabled = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: enable_approval_id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+
+    updated_settings["instructions"] = json!("Open a pull request and list tests run.");
+    let enabled_preview = call(
+        "edit_shared_node",
+        json!({
+            "nodeId": node_id,
+            "expectedRevision": 2,
+            "settings": updated_settings,
+            "dryRun": true
+        }),
+    );
+    assert_eq!(enabled_preview["requiresApproval"], true);
+    assert_eq!(enabled_preview["affectedWorkflows"][0]["stepId"], "open_pr");
+
+    let edit_req = call(
+        "edit_shared_node",
+        json!({
+            "nodeId": node_id,
+            "expectedRevision": 2,
+            "settings": updated_settings
+        }),
+    );
+    assert_eq!(edit_req["status"], "approval_required");
+    let edit_approval_id = serde_json::from_value(edit_req["approvalId"].clone()).unwrap();
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: edit_approval_id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let after_edit = call("get_shared_node", json!({"nodeId": node_id}));
+    assert_eq!(after_edit["node"]["revision"], 3);
+    assert_eq!(
+        after_edit["node"]["settings"]["instructions"],
+        "Open a pull request and list tests run."
+    );
+
+    // 8. Archive the workflow, then archive the shared node.
+    let _archived_wf = call("archive_workflow", json!({"workflowId": wf_id}));
+    let archived = call("archive_shared_node", json!({"nodeId": node_id}));
+    assert!(archived["node"]["archivedAt"].is_number());
+    // Active list omits archived node, while get_shared_node still returns it.
+    let active_list = call("list_shared_nodes", json!({}));
+    assert!(
+        !active_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["node"]["id"] == node_id)
+    );
+    let inspected_archived = call("get_shared_node", json!({"nodeId": node_id}));
+    assert!(inspected_archived["node"]["archivedAt"].is_number());
+}

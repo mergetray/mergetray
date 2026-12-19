@@ -256,6 +256,42 @@ Pause an enabled routine or one-step workflow through the existing core lifecycl
 
 Archive a workflow permanently, keeping its definition and run history. In an agent session, archiving a stream workflow requests human approval.
 
+### `list_shared_nodes`
+
+**WorkflowInspect** · read-only · `()`
+
+List all active shared agent nodes with their revisions, settings, instructions, and which workflows and steps reference each node (including per-step overrides).
+
+### `get_shared_node`
+
+**WorkflowInspect** · read-only · `(nodeId)`
+
+Inspect a single shared agent node by ID (including archived ones): its full settings, revision, and every referencing workflow step and override. Read before editing.
+
+### `create_shared_node`
+
+**WorkflowConfiguration** · `(settings)`
+
+Create a new shared agent node that workflows can link to.
+
+### `edit_shared_node`
+
+**WorkflowConfiguration** · `(dryRun?, expectedRevision, nodeId, settings)`
+
+Update a shared agent node and propagate changes to referencing workflows. Pass its current revision as expectedRevision; stale edits are refused. Set dryRun: true to preview the diff, affected workflows, and whether human approval is required without applying changes. Editing a node used by an enabled workflow requests human approval in an agent session.
+
+### `archive_shared_node`
+
+**WorkflowConfiguration** · destructive · `(nodeId)`
+
+Archive an unused shared agent node permanently. Refused while any unarchived workflow references it.
+
+### `link_workflow_step_to_shared_node`
+
+**WorkflowConfiguration** · `(expectedRevision, preserveOverrides?, sharedNodeId, stepId, workflowId)`
+
+Replace a standalone agent step in a workflow with an existing shared node while preserving all workflow connections, step ID, and session continuation settings. Optionally retain existing agent, model, effort, or approval settings as per-workflow overrides. Editing an enabled workflow requests human approval in an agent session.
+
 ### `list_workflow_targets`
 
 **WorkflowConfiguration** · read-only · `()`

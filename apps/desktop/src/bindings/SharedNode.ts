@@ -3,4 +3,4 @@ import type { SharedNodeId } from "./SharedNodeId";
 import type { SharedNodeSettings } from "./SharedNodeSettings";
 import type { Timestamp } from "./Timestamp";
 
-export type SharedNode = { id: SharedNodeId, revision: number, settings: SharedNodeSettings, createdAt: Timestamp, updatedAt: Timestamp, };
+export type SharedNode = { id: SharedNodeId, revision: number, settings: SharedNodeSettings, createdAt: Timestamp, updatedAt: Timestamp, archivedAt?: Timestamp, };
