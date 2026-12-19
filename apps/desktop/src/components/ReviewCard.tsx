@@ -3,6 +3,8 @@ import type { CodeComment } from "../bindings/CodeComment";
 import type { CodeReview } from "../bindings/CodeReview";
 import type { StreamCode } from "../bindings/StreamCode";
 import { COMMENT_SEVERITY } from "../lib/commentSeverity";
+import { githubMarkdown } from "../lib/githubMarkdown";
+import { plainText } from "../lib/markdown";
 
 import { ReviewCommentIcon } from "./Icons";
 
@@ -193,6 +195,7 @@ export function CommentRow({
   tabIndex?: number | undefined;
 }) {
   const done = comment.status !== "open";
+  const summary = plainText(githubMarkdown(comment.body)).replace(/\s+/g, " ").trim();
   // A comment posted just now eases in, rather than popping into the list.
   const [arriving] = useState(() => Date.now() - comment.createdAt < 4000);
   return (
@@ -217,8 +220,8 @@ export function CommentRow({
         >
           {fileName(comment.path)}:{comment.anchor ?? comment.line}
         </span>
-        <span className="rc-body" title={comment.body}>
-          {comment.body}
+        <span className="rc-body" title={summary}>
+          {summary}
         </span>
         {comment.replies.length > 0 && (
           <span className="rc-rep" title={plural(comment.replies.length, "reply")}>
