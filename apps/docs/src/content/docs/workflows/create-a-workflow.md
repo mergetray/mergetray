@@ -33,4 +33,10 @@ Workflow memory keeps up to ten notes per repository. A run sees the notes from 
 
 While **Allow workflow and trigger configuration** is on in **Settings → Agents** (the default), an ordinary agent session can prepare a routine draft, edit an existing stream workflow draft, or pause or archive a routine (stream workflows can’t be paused). If an agent asks to turn on or resume a routine, edit a workflow that is on, change what starts it, or archive a stream workflow, review the request in the agent session. Choose **Approve** to apply that change or **Decline** to dismiss it. While **Allow running workflows** is on, an ordinary agent session can also start enabled non-Full-access routines and stream workflows, inspect run progress and pending review gates, and retry or cancel runs, while human review decisions stay human-only.
 
+## Share a workflow
+
+To share a stream workflow or routine with teammates, export it as YAML from **Automate → Workflows** (**Export**), **Automate → Routines** (**More actions → Export YAML**), or the editor’s **More actions → Export YAML** menu. You can copy the YAML or save it as a `.yaml` file. Shared steps are embedded directly in the export with their current settings and overrides, and machine-local references (repositories, webhook triggers, specific streams, and specific workflow handoffs) are omitted.
+
+To import a workflow, choose **Import** in **Automate → Workflows** or **Automate → Routines**, then pick a `.yaml` file or paste the YAML. Imported workflows open as drafts so you can review them, choose local repositories or triggers if needed, and turn them on.
+
 To guide a change from Planning through a pull request, choose a preset in the stream. [Run a workflow in a stream](/docs/workflows/run-a-workflow-in-a-stream/)

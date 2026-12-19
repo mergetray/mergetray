@@ -589,6 +589,19 @@ export function mockWorkflows({ fail, repositoryExists }: WorkflowHost) {
   };
 
   return {
+    importDraft(definition: WorkflowDefinition, at: number): Workflow {
+      const workflow: Workflow = {
+        definition: structuredClone(definition),
+        revision: 1,
+        state: "draft",
+        stateReason: null,
+        startedAt: null,
+        createdAt: at,
+        updatedAt: at,
+      };
+      workflows.push(workflow);
+      return structuredClone(workflow);
+    },
     actions(
       streamId: StreamId,
       repositoryId: RepositoryId | null,

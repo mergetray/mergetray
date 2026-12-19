@@ -161,6 +161,9 @@ export interface Backend {
   streamWorkflowRuns(streamId: StreamId): Promise<import("../bindings/WorkflowRun").WorkflowRun[]>;
   workflow(workflowId: WorkflowId): Promise<WorkflowView>;
   validateWorkflow(definition: WorkflowDefinition): Promise<WorkflowProblem[]>;
+  exportWorkflow(workflowId: WorkflowId): Promise<string>;
+  saveWorkflowYaml(workflowId: WorkflowId): Promise<boolean>;
+  pickWorkflowYaml(): Promise<string | null>;
   actionLog(limit: number): Promise<ActionRecord[]>;
   /** Counts over a period, where work waits now, and what the agents used. */
   metrics(query: MetricsQuery): Promise<Metrics>;
