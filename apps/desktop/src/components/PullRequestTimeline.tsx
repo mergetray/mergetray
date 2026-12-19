@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 
 import { apiErrorOf, backend } from "../api";
 import { useDispatch, usePullRequestAvatar } from "../api/queries";
+import type { CheckRun } from "../bindings/CheckRun";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { ChecksState } from "../bindings/ChecksState";
 import type { Deployment } from "../bindings/Deployment";
@@ -18,11 +19,14 @@ import {
   CommitIcon,
   ChatIcon,
   CheckIcon,
+  ChevronIcon,
   CloseIcon,
   LinkIcon,
   MergeIcon,
+  MoreIcon,
   PullRequestIcon,
 } from "./Icons";
+import { Menu } from "./Menu";
 import { Prose } from "./Prose";
 import { githubMarkdown } from "../lib/githubMarkdown";
 import { StatusSpinner } from "./StatusDot";
@@ -667,13 +671,6 @@ const CHECK_ROW: Record<ChecksState, RowState> = {
   passing: "ok",
 };
 
-const CHECK_LABEL: Record<ChecksState, string> = {
-  none: "No result",
-  pending: "In progress",
-  failing: "Failed",
-  passing: "Passed",
-};
-
 function RowIcon({ state }: { state: RowState }) {
   return (
     <span className="pr-st" data-state={state}>
@@ -843,6 +840,91 @@ function Row({
   );
 }
 
+/** Worst first, like GitHub's checks list. */
+const CHECK_SECTIONS: readonly { state: ChecksState; one: string; many: string }[] = [
+  { state: "failing", one: "failing check", many: "failing checks" },
+  { state: "none", one: "check with no result", many: "checks with no result" },
+  { state: "pending", one: "in progress check", many: "in progress checks" },
+  { state: "passing", one: "successful check", many: "successful checks" },
+];
+
+/** Each check under its outcome. Successful checks fold away while others
+ *  need a look; details live in each check's menu. */
+function CheckSections({ runs }: { runs: readonly CheckRun[] }) {
+  const sections = CHECK_SECTIONS.map((section) => ({
+    ...section,
+    runs: runs.filter((run) => run.state === section.state),
+  })).filter((section) => section.runs.length > 0);
+  return (
+    <div className="prp-checks">
+      {sections.map((section) => (
+        <CheckSection
+          key={section.state}
+          label={section.runs.length === 1 ? section.one : section.many}
+          runs={section.runs}
+          defaultOpen={section.state !== "passing" || sections.length === 1}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** One outcome's checks. Whether it starts open is decided when the section
+ *  appears; after that only the user opens or closes it, so refreshes that
+ *  add or remove other sections never override their choice. */
+function CheckSection({
+  label,
+  runs,
+  defaultOpen,
+}: {
+  label: string;
+  runs: readonly CheckRun[];
+  defaultOpen: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <details
+      className="prp-checks-sec"
+      open={open}
+      onToggle={(event) => {
+        setOpen(event.currentTarget.open);
+      }}
+    >
+      <summary>
+        {String(runs.length)} {label}
+        <ChevronIcon className="prp-checks-chev" />
+      </summary>
+      <ul>
+        {runs.map((run) => (
+          <li key={run.name}>
+            <RowIcon state={CHECK_ROW[run.state]} />
+            <span className="prp-check-name" title={run.name}>
+              {run.name}
+            </span>
+            <span className="prp-check-menu">
+              {run.url !== null && <CheckMenu url={run.url} name={run.name} />}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+function CheckMenu({ url, name }: { url: string; name: string }) {
+  return (
+    <Menu
+      label={`More for ${name}`}
+      title="More"
+      icon={<MoreIcon className="size-3.5" />}
+      items={[{ label: "View details", onSelect: () => void backend.openUrl(url) }]}
+      variant="ghost"
+      size="micro"
+      align="end"
+    />
+  );
+}
+
 /** Reviews, checks, and whether it can merge, like GitHub's merge box. */
 export function MergeBox({
   pr,
@@ -885,24 +967,8 @@ export function MergeBox({
             )}
             {children}
           </Row>
-          <Row state={checkState} title={checkTitle} sub={counts}>
-            {s.checks.runs.length > 0 && (
-              <ul className="prp-checks">
-                {s.checks.runs.map((run) => (
-                  <li key={run.name}>
-                    <RowIcon state={CHECK_ROW[run.state]} />
-                    <span className="prp-check-name" title={run.name}>
-                      {run.name}
-                    </span>
-                    <span className="prp-check-st" data-state={CHECK_ROW[run.state]}>
-                      {CHECK_LABEL[run.state]}
-                    </span>
-                    {run.url !== null && <OpenLink url={run.url} label="Details" />}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Row>
+          <Row state={checkState} title={checkTitle} sub={counts} />
+          {s.checks.runs.length > 0 && <CheckSections runs={s.checks.runs} />}
         </>
       )}
       <Row state={mergeState} title={mergeTitle} sub={mergeSub} />
