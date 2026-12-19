@@ -7,6 +7,7 @@ import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
 import type { ContextVersion } from "../bindings/ContextVersion";
+import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { ApiError } from "../bindings/ApiError";
 import type { AgentTools } from "../bindings/AgentTools";
 import type { Diagnostics } from "../bindings/Diagnostics";
@@ -130,6 +131,7 @@ export interface Backend {
   /** The only way to change state. Logged in Rust with actor `human`. */
   dispatch(action: Action): Promise<ActionOutcome>;
   settings(): Promise<Settings>;
+  deviceIdentity(): Promise<DeviceIdentity>;
   launchTelemetryStatus(): Promise<LaunchTelemetryStatus>;
   updateStatus(): Promise<import("../bindings/UpdateStatus").UpdateStatus>;
   listRepositories(): Promise<RepositoryView[]>;

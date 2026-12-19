@@ -78,6 +78,7 @@ const stream: Stream = {
   closure: null,
   note: null,
   workType: null,
+  deviceId: "mock-device",
   createdAt: 0,
   updatedAt: 0,
 };

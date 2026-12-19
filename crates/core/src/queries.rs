@@ -18,7 +18,7 @@ use crate::domain::{
 use crate::environments::{self, EnvironmentHealth};
 use crate::error::CoreError;
 use crate::events::Event;
-use crate::ids::{RepositoryId, SessionId, StreamId};
+use crate::ids::{DeviceId, RepositoryId, SessionId, StreamId};
 use crate::pulls::PullRequest;
 use crate::pulls::store as pull_store;
 use crate::readiness::{self, Facts, Readiness, ReadinessCounts, SessionFact, StreamRef};
@@ -59,6 +59,10 @@ pub struct RepositoryView {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StreamSummary {
+    /// The device that owns this stream (filled from the local device for older rows).
+    pub device_id: DeviceId,
+    /// The display name of the device that owns this stream.
+    pub device_name: String,
     /// Exact unread sources owned by this stream, including ended sessions.
     pub unread_sources: Vec<crate::reading::ReadSource>,
     /// Independent own facts and distinct descendant signals beside legacy readiness.
@@ -1893,6 +1897,7 @@ fn base_summaries(
     scope: Option<&[StreamId]>,
     snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
 ) -> Result<Vec<StreamSummary>, CoreError> {
+    let local_device = crate::device::require_identity(conn)?;
     let origin_references = origin_references(conn, scope)?;
     let mut unread_sources = crate::reading::sources_by_stream(conn, scope, true)?;
     let scope = scope.map(serde_json::to_string).transpose()?;
@@ -1955,6 +1960,8 @@ fn base_summaries(
             agent_review: None,
         };
         summaries.push(StreamSummary {
+            device_id: stream.device_id.unwrap_or(local_device.id),
+            device_name: local_device.name.clone(),
             unread_sources: unread_sources.remove(&stream.id).unwrap_or_default(),
             status: crate::status::StreamStatus {
                 snooze: snooze.cloned().unwrap_or_default(),
@@ -3522,7 +3529,7 @@ mod tests {
             Some("acme/widgets#10")
         );
         assert!(
-            steps < 90,
+            steps < 95,
             "all_summaries over 400 streams and 5,000 PR review threads took {steps} thousand VM steps"
         );
     }

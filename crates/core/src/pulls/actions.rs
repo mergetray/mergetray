@@ -584,6 +584,7 @@ impl Core {
                 woken_at: None,
                 note: None,
                 work_type: None,
+                device_id: Some(self.device_id),
                 created_at: now,
                 updated_at: now,
             };

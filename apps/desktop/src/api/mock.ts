@@ -35,6 +35,7 @@ import type { SessionDetail } from "../bindings/SessionDetail";
 import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
+import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { Event } from "../bindings/Event";
 import type { EventPayload } from "../bindings/EventPayload";
 import type { GithubWatch } from "../bindings/GithubWatch";
@@ -154,6 +155,10 @@ let updateStatus: UpdateStatus = {
   downloadedBytes: 0,
   totalBytes: null,
   error: null,
+};
+let deviceIdentity: DeviceIdentity = {
+  id: "00000000-0000-7000-8000-000000000001",
+  name: "This Mac",
 };
 let settings: Settings = {
   defaultAgent: null,
@@ -2283,6 +2288,7 @@ function seedTheirPullRequest(
     closure: null,
     note: null,
     workType: null,
+    deviceId: deviceIdentity.id,
     createdAt: now,
     updatedAt: now,
   };
@@ -2852,6 +2858,8 @@ function summarize(stream: Stream): StreamSummary {
     .filter((event) => event.streamId === stream.id)
     .reduce((latest, event) => Math.max(latest, event.occurredAt), stream.updatedAt);
   return {
+    deviceId: stream.deviceId ?? deviceIdentity.id,
+    deviceName: deviceIdentity.name,
     unreadSources: unreadSources(stream.id),
     stream,
     effectiveAttention:
@@ -2904,6 +2912,7 @@ function record(
     actorSessionId: null,
     actorTriggerId: null,
     actorSourceId: null,
+    actorDeviceId: null,
     kind: action.type,
     arguments: structuredClone(action),
     status: "running",
@@ -3349,6 +3358,21 @@ function execute(action: Action, notify = true): ActionOutcome {
       case "set_agent_preference":
         settings = applyAgentPreference(settings, action.preference);
         return { type: "settings_saved", settings };
+      case "rename_device": {
+        const trimmed = action.name.trim();
+        if (trimmed.length === 0) fail({ kind: "invalid", message: "A device needs a name." });
+        if (
+          Array.from(trimmed).some((ch) => {
+            const code = ch.codePointAt(0) ?? 0;
+            return code < 0x20 || code === 0x7f;
+          })
+        )
+          fail({ kind: "invalid", message: "Device names must be a single line." });
+        if (Array.from(trimmed).length > 80)
+          fail({ kind: "invalid", message: "Device names are limited to 80 characters." });
+        deviceIdentity = { ...deviceIdentity, name: trimmed };
+        return { type: "device_renamed", device: { ...deviceIdentity } };
+      }
       case "register_repository": {
         if (!action.path.startsWith("/"))
           fail({ kind: "invalid", message: "Choose a folder by its full path." });
@@ -3557,6 +3581,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           closure: null,
           note: null,
           workType: null,
+          deviceId: deviceIdentity.id,
           createdAt: now,
           updatedAt: now,
         };
@@ -3614,6 +3639,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           closure: null,
           note: null,
           workType: null,
+          deviceId: deviceIdentity.id,
           createdAt: now,
           updatedAt: now,
         };
@@ -7469,6 +7495,7 @@ export const mockBackend: Backend = {
   kind: "mock",
   dispatch: (action) => delay(() => execute(action, false)),
   settings: () => delay(() => settings),
+  deviceIdentity: () => delay(() => ({ ...deviceIdentity })),
   launchTelemetryStatus: () =>
     delay(() => ({
       state: { type: "local_build" as const },

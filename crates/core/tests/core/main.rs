@@ -18,6 +18,7 @@ mod commits;
 mod completion;
 mod context;
 mod context_comments;
+mod device;
 mod discard;
 mod environments;
 mod external_actions;
@@ -972,6 +973,7 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
             pi: "echo \"pi-$((40 + 2))\"".to_owned(),
         },
         codex_home: Some(worktrees_root.join(".codex-home")),
+        default_device_name: None,
     }
 }
 

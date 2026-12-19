@@ -2,6 +2,7 @@
 import type { ActionId } from "./ActionId";
 import type { ActionStatus } from "./ActionStatus";
 import type { ActorKind } from "./ActorKind";
+import type { DeviceId } from "./DeviceId";
 import type { RepositoryId } from "./RepositoryId";
 import type { SessionId } from "./SessionId";
 import type { StreamId } from "./StreamId";
@@ -25,4 +26,8 @@ actorTriggerId: TriggerId | null,
 /**
  * The source it delivered through.
  */
-actorSourceId: TriggerSourceId | null, kind: string, arguments: JsonValue, status: ActionStatus, outcome: JsonValue | null, error: string | null, streamId: StreamId | null, repositoryId: RepositoryId | null, startedAt: Timestamp, finishedAt: Timestamp | null, };
+actorSourceId: TriggerSourceId | null, 
+/**
+ * The remote device that requested this action, if not invoked locally.
+ */
+actorDeviceId: DeviceId | null, kind: string, arguments: JsonValue, status: ActionStatus, outcome: JsonValue | null, error: string | null, streamId: StreamId | null, repositoryId: RepositoryId | null, startedAt: Timestamp, finishedAt: Timestamp | null, };
