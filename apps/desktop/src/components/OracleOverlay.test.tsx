@@ -3,7 +3,9 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Action } from "../bindings/Action";
+import type { ReadSource } from "../bindings/ReadSource";
 import type { Session } from "../bindings/Session";
+import type { SessionState } from "../bindings/SessionState";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { mockBackend } from "../api/mock";
@@ -32,7 +34,11 @@ vi.mock("../api/queries", () => ({
 }));
 
 vi.mock("./SessionView", () => ({
-  isActive: () => false,
+  isActive: (state: SessionState) =>
+    state === "starting" ||
+    state === "working" ||
+    state === "waiting_for_approval" ||
+    state === "waiting_for_input",
   SessionView: ({ sessionId }: { sessionId: string }) => {
     const [initialId] = useState(() => {
       sessionViewMounts.push(sessionId);
@@ -75,7 +81,7 @@ vi.mock("./SessionComposer", () => ({
   ),
 }));
 
-function makeSession(id: string, title: string): Session {
+function makeSession(id: string, title: string, state: SessionState = "idle"): Session {
   return {
     id,
     streamId: "oracle-stream",
@@ -85,7 +91,7 @@ function makeSession(id: string, title: string): Session {
     providerThreadId: `thread-${id}`,
     title,
     brief: "",
-    state: "idle",
+    state,
     stateDetail: null,
     currentTurnId: null,
     model: null,
@@ -104,11 +110,17 @@ function makeDetail(
   sessions: Session[],
   intent: string,
   revision: number,
+  unreadSources: ReadSource[] = [],
 ): StreamDetail {
   return {
     ...base,
     summary: {
       ...base.summary,
+      unreadSources,
+      status: {
+        ...base.summary.status,
+        unreadSources,
+      },
       stream: {
         ...base.summary.stream,
         intent,
@@ -373,5 +385,83 @@ describe("OracleOverlay", () => {
     } finally {
       outsideButton.remove();
     }
+  });
+
+  it("indicates working, waiting, and unread completed turns on the Oracle FAB", () => {
+    // Idle: no active session and no unread turns.
+    mockDetail = makeDetail(baseDetail, [makeSession("sess-a", "Chat", "idle")], "Memory", 1, []);
+    renderOverlay();
+    const fab = () => host.querySelector<HTMLButtonElement>("button.oracle-fab");
+    expect(fab()?.getAttribute("data-status")).toBe("idle");
+    expect(fab()?.classList.contains("oracle-fab-working")).toBe(false);
+    expect(fab()?.classList.contains("oracle-fab-needs-you")).toBe(false);
+    expect(fab()?.querySelector(".oracle-fab-aura")).toBeNull();
+
+    // Working: animated working aura and descriptive label.
+    mockDetail = makeDetail(
+      baseDetail,
+      [makeSession("sess-a", "Chat", "working")],
+      "Memory",
+      1,
+      [],
+    );
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("working");
+    expect(fab()?.classList.contains("oracle-fab-working")).toBe(true);
+    expect(fab()?.classList.contains("oracle-fab-needs-you")).toBe(false);
+    expect(fab()?.querySelector(".oracle-fab-aura")).not.toBeNull();
+    expect(fab()?.title).toContain("working");
+
+    // Done with a turn (idle + unread output): orange needs-you aura.
+    const unreadTurn: ReadSource[] = [
+      { type: "session_output", sessionId: "sess-a", turnId: "turn-1" },
+    ];
+    mockDetail = makeDetail(
+      baseDetail,
+      [makeSession("sess-a", "Chat", "idle")],
+      "Memory",
+      1,
+      unreadTurn,
+    );
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("unread");
+    expect(fab()?.classList.contains("oracle-fab-needs-you")).toBe(true);
+    expect(fab()?.classList.contains("oracle-fab-working")).toBe(false);
+    expect(fab()?.querySelector(".oracle-fab-aura")).not.toBeNull();
+    expect(fab()?.title).toContain("reply");
+
+    // Waiting for approval/input takes precedence over another working session.
+    mockDetail = makeDetail(
+      baseDetail,
+      [
+        makeSession("sess-a", "Chat A", "working"),
+        makeSession("sess-b", "Chat B", "waiting_for_approval"),
+      ],
+      "Memory",
+      1,
+      [],
+    );
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("waiting");
+    expect(fab()?.classList.contains("oracle-fab-needs-you")).toBe(true);
+    expect(fab()?.title).toContain("waiting for you");
+
+    // Actively working takes precedence over an older unread turn.
+    mockDetail = makeDetail(
+      baseDetail,
+      [makeSession("sess-a", "Chat A", "working"), makeSession("sess-b", "Chat B", "idle")],
+      "Memory",
+      1,
+      [{ type: "session_output", sessionId: "sess-b", turnId: "turn-old" }],
+    );
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("working");
+    expect(fab()?.classList.contains("oracle-fab-working")).toBe(true);
+
+    // Clearing unread returns to idle.
+    mockDetail = makeDetail(baseDetail, [makeSession("sess-a", "Chat A", "idle")], "Memory", 1, []);
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("idle");
+    expect(fab()?.querySelector(".oracle-fab-aura")).toBeNull();
   });
 });

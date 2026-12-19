@@ -146,6 +146,30 @@ function saveFabPosition(pos: Point) {
 }
 
 type FlyoutTab = "chat" | "memory";
+type OracleFabStatus = "idle" | "working" | "waiting" | "unread";
+
+function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
+  if (detail === null) return "idle";
+  if (
+    detail.sessions.some(
+      ({ session }) =>
+        session.state === "waiting_for_approval" || session.state === "waiting_for_input",
+    )
+  ) {
+    return "waiting";
+  }
+  if (
+    detail.sessions.some(
+      ({ session }) => session.state === "starting" || session.state === "working",
+    )
+  ) {
+    return "working";
+  }
+  if (detail.summary.unreadSources.length > 0) {
+    return "unread";
+  }
+  return "idle";
+}
 
 /**
  * Floating Oracle button (draggable, starts bottom-left) and anchored flyout overlay.
@@ -251,11 +275,26 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   if (settings === undefined || !enabled) return null;
 
   const detail = oracleQuery.data ?? null;
-  const activeSession = detail?.sessions.find(({ session }) => isActive(session.state));
-  const waiting =
-    activeSession?.session.state === "waiting_for_approval" ||
-    activeSession?.session.state === "waiting_for_input";
-  const working = activeSession !== undefined && !waiting;
+  const fabStatus = oracleFabStatus(detail);
+  const working = fabStatus === "working";
+  const needsYou = fabStatus === "waiting" || fabStatus === "unread";
+  const fabLabelBase = open ? "Close Dingus the Oracle" : "Open Dingus the Oracle";
+  const fabAriaLabel =
+    fabStatus === "working"
+      ? `${fabLabelBase} (working)`
+      : fabStatus === "waiting"
+        ? `${fabLabelBase} (waiting for you)`
+        : fabStatus === "unread"
+          ? `${fabLabelBase} (new reply)`
+          : fabLabelBase;
+  const fabTitle =
+    fabStatus === "working"
+      ? "Dingus is working (⌘⇧O · drag to move)"
+      : fabStatus === "waiting"
+        ? "Dingus is waiting for you (⌘⇧O · drag to move)"
+        : fabStatus === "unread"
+          ? "Dingus has a reply for you (⌘⇧O · drag to move)"
+          : "Dingus the Oracle (⌘⇧O · drag to move)";
 
   const onPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return;
@@ -341,16 +380,17 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       <button
         ref={fabRef}
         type="button"
-        className={`oracle-fab${open ? " oracle-fab-open" : ""}${dragging ? " oracle-fab-dragging" : ""}`}
+        className={`oracle-fab${open ? " oracle-fab-open" : ""}${dragging ? " oracle-fab-dragging" : ""}${working ? " oracle-fab-working" : ""}${needsYou ? " oracle-fab-needs-you" : ""}`}
+        data-status={fabStatus}
         style={{
           left: `${String(fabPos.x)}px`,
           top: `${String(fabPos.y)}px`,
           width: `${String(FAB_SIZE)}px`,
           height: `${String(FAB_SIZE)}px`,
         }}
-        aria-label={open ? "Close Dingus the Oracle" : "Open Dingus the Oracle"}
+        aria-label={fabAriaLabel}
         aria-expanded={open}
-        title="Dingus the Oracle (⌘⇧O · drag to move)"
+        title={fabTitle}
         onClick={onFabClick}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -361,12 +401,10 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
           finishDrag(event, true);
         }}
       >
-        <OracleIcon size={FAB_SIZE} />
-        {(working || waiting) && (
-          <span className="oracle-fab-indicator">
-            <StatusDot tone={waiting ? "warning" : "accent"} pulse={working} />
-          </span>
-        )}
+        {(working || needsYou) && <span className="oracle-fab-aura" aria-hidden="true" />}
+        <span className="oracle-fab-icon">
+          <OracleIcon size={FAB_SIZE} />
+        </span>
       </button>
     </>
   );
@@ -478,9 +516,10 @@ function OracleFlyout({
           null);
 
   const providerName = SESSION_PROVIDERS[activeSession?.provider ?? config.provider].name;
-  const working = activeSession !== null && isActive(activeSession.state);
   const waiting =
     activeSession?.state === "waiting_for_approval" || activeSession?.state === "waiting_for_input";
+  const working = activeSession !== null && isActive(activeSession.state) && !waiting;
+  const unread = (detail?.summary.unreadSources.length ?? 0) > 0;
 
   return (
     <aside
@@ -500,8 +539,11 @@ function OracleFlyout({
           <OracleIcon size={22} />
           <div className="flex min-w-0 items-center gap-1.5">
             <h2 className="truncate text-sm font-semibold">Dingus the Oracle</h2>
-            {(working || waiting) && (
-              <StatusDot tone={waiting ? "warning" : "accent"} pulse={working && !waiting} />
+            {(working || waiting || unread) && (
+              <StatusDot
+                tone={waiting || (!working && unread) ? "warning" : "accent"}
+                pulse={working}
+              />
             )}
             <span className="truncate text-xs text-[var(--text-muted)]" title={providerName}>
               · {providerName}
