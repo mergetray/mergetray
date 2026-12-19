@@ -1771,3 +1771,150 @@ fn semi_automatic_waits_for_the_person_when_a_pull_request_appears_during_build(
         Some(AgentTaskKind::LocalReview)
     );
 }
+
+/// Out of the box, Semi-automatic archives its stream when the pull request
+/// merges; Manual leaves that to the person.
+#[test]
+fn shipped_semi_automatic_archives_the_stream_when_its_pull_request_merges() {
+    let h = harness();
+    let fixture = h.register_clone("semi-merged");
+    for (name, archives) in [("Semi-automatic", true), ("Manual", false)] {
+        let stream = h.create(name, Some(fixture.repository), None);
+        let choices = h.detail(stream).attached_workflow.choices;
+        let shipped = choices.iter().find(|choice| choice.name == name).unwrap();
+        attach(&h, stream, shipped.workflow_id).unwrap();
+        let pull = h.open_pr(stream, name).unwrap();
+        pass(&h);
+        assert_eq!(run(&h, stream).cursor.as_deref(), Some("respond"), "{name}");
+
+        set_pr(&h, &pull, PullRequestState::Merged);
+        pass(&h);
+        let merged = run(&h, stream);
+        assert_eq!(merged.cursor.as_deref(), Some("merged"), "{name}");
+        assert_eq!(merged.state, State::Finished, "{name}");
+        let attention = h.detail(stream).summary.stream.attention;
+        assert_eq!(
+            attention == Attention::Done,
+            archives,
+            "{name}: {attention:?}"
+        );
+    }
+    let archived = h.log("set_attention");
+    assert_eq!(archived.len(), 1, "{archived:?}");
+    assert_eq!(archived[0].actor, ActorKind::Automation);
+    assert_eq!(archived[0].status, ActionStatus::Succeeded);
+}
+
+/// A merge that lands while one of Semi-automatic's own steps is mid-turn
+/// stops that step and still archives the stream: the stopped agent winding
+/// its turn down, working or waiting for an approval the stop expired,
+/// doesn't hold the stream open.
+#[test]
+fn semi_automatic_archives_a_merged_stream_while_its_own_step_is_mid_turn() {
+    let h = harness();
+    let fixture = h.register_clone("semi-merged-working");
+    for (archived, (script, state)) in [
+        ("hang", SessionState::Working),
+        ("run true", SessionState::WaitingForApproval),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        merge_mid_turn(&h, fixture.repository, script, state);
+        let archives = h.log("set_attention");
+        assert_eq!(archives.len(), archived + 1, "{state:?}: {archives:?}");
+        assert!(
+            archives
+                .iter()
+                .all(|record| record.actor == ActorKind::Automation
+                    && record.status == ActionStatus::Succeeded),
+            "{state:?}: {archives:?}"
+        );
+    }
+}
+
+/// Merges the pull request while Semi-automatic's failing-checks fix, running
+/// `script`, is in `state`.
+fn merge_mid_turn(h: &Harness, repo: RepositoryId, script: &str, state: SessionState) {
+    let stream = h.create(&format!("Merged while {state:?}"), Some(repo), None);
+    let workflow = scripted_semi_automatic(h, repo, stream);
+    let mut definition = h.core.workflow(workflow).unwrap().workflow.definition;
+    for rule in &mut definition.attached.as_mut().unwrap().state_actions {
+        if let NodeBody::AgentTask { instructions, .. } = &mut rule.node.body {
+            script.clone_into(instructions);
+        }
+    }
+    h.edit_current(definition);
+    approve(h, workflow);
+    attach(h, stream, workflow).unwrap();
+    let pull = h.open_pr(stream, "Merged mid-fix").unwrap();
+    until(h, stream, "the pull request stage", |run| {
+        run.cursor.as_deref() == Some("respond")
+    });
+    choose(
+        h,
+        &run(h, stream),
+        Choice::StartStateAction {
+            rule_id: "pr-failing-checks".to_owned(),
+            agent: None,
+            comment_ids: None,
+        },
+    )
+    .unwrap();
+    until(h, stream, "the fix to start", |run| {
+        run.active_state_action.as_deref() == Some("pr-failing-checks")
+            && run.state == State::Running
+            && run.steps.last().unwrap().session_id.is_some()
+    });
+    let fixer = run(h, stream).steps.last().unwrap().session_id.unwrap();
+    let _mid_turn = h.wait_for_state(fixer, state);
+
+    set_pr(h, &pull, PullRequestState::Merged);
+    pass(h);
+    let merged = run(h, stream);
+    assert_eq!(
+        (merged.cursor.as_deref(), merged.state),
+        (Some("merged"), State::Finished),
+        "{state:?}: {:?}",
+        merged.detail
+    );
+    assert_eq!(
+        h.detail(stream).summary.stream.attention,
+        Attention::Done,
+        "{state:?}"
+    );
+    let _interrupted = h.wait_for_state(fixer, SessionState::Interrupted);
+}
+
+/// A merge still ends Semi-automatic's run when the stream can't be archived
+/// yet. The refused archive is logged and the person archives it later.
+#[test]
+fn semi_automatic_leaves_a_merged_stream_open_while_a_session_waits_for_input() {
+    let h = harness();
+    let fixture = h.register_clone("semi-merged-asking");
+    let stream = h.create("Merged while asking", Some(fixture.repository), None);
+    h.attach_semi_automatic(stream);
+    let pull = h.open_pr(stream, "Merged while asking").unwrap();
+    pass(&h);
+    assert_eq!(run(&h, stream).cursor.as_deref(), Some("respond"));
+    let (session, _created) = h.start_session(stream, ASK).unwrap();
+    let _asking = h.wait_for_state(session.id, SessionState::WaitingForInput);
+
+    set_pr(&h, &pull, PullRequestState::Merged);
+    pass(&h);
+    let merged = run(&h, stream);
+    assert_eq!(
+        (merged.cursor.as_deref(), merged.state),
+        (Some("merged"), State::Finished)
+    );
+    assert_eq!(h.detail(stream).summary.stream.attention, Attention::Active);
+    let refused = h.log("set_attention");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].actor, ActorKind::Automation);
+    assert_eq!(refused[0].status, ActionStatus::Failed);
+    assert!(
+        h.log("advance_stream_run")
+            .iter()
+            .all(|record| record.status == ActionStatus::Succeeded)
+    );
+}

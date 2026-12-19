@@ -131,7 +131,8 @@ function shipped(id: string, name: string, automatic: boolean): WorkflowDefiniti
       { id: "findings", label: "Address findings", fact: "findings_open" },
     ],
   };
-  const end: NodeBody = { kind: "end", outcome: "succeeded", resolveStream: false };
+  // Semi-automatic archives the stream when its pull request merges.
+  const end: NodeBody = { kind: "end", outcome: "succeeded", resolveStream: automatic };
   const steps: [string, string, NodeBody, WorkflowStage, boolean, boolean][] = [
     ["planning", "Planning", { kind: "planning" }, "planning", true, false],
     ["build", "Build", agent(), "build", true, automatic],
