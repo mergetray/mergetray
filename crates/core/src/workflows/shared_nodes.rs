@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::{NodeBody, Workflow, WorkflowDefinition, WorkflowNode, WorkflowState, store};
-use crate::actions::ActionOutcome;
+use crate::actions::{ActionOutcome, Actor};
 use crate::db;
 use crate::error::CoreError;
 use crate::ids::{ActionId, SharedNodeId, TaskDefinitionId, WorkflowId};
@@ -473,6 +473,7 @@ impl Core {
         &self,
         tx: &rusqlite::Transaction<'_>,
         id: ActionId,
+        actor: Actor,
         node_id: Option<SharedNodeId>,
         expected_revision: Option<u32>,
         mut settings: SharedNodeSettings,
@@ -501,14 +502,32 @@ impl Core {
                         "This node changed since you opened it. Reload it, then try again.",
                     ));
                 }
-                let used_by_enabled = store::all(tx)?.into_iter().any(|workflow| {
-                    workflow.state == WorkflowState::Enabled
-                        && workflow.definition.all_nodes().any(|step| {
-                            step.shared
-                                .as_ref()
-                                .is_some_and(|link| link.node_id == node_id)
-                        })
-                });
+                let proposed = SharedNode {
+                    revision: node.revision.saturating_add(1),
+                    settings,
+                    updated_at: now,
+                    ..node
+                };
+                let mut used_by_enabled = false;
+                for workflow in store::all(tx)? {
+                    let current = workflow.definition;
+                    let linked = |step: &WorkflowNode| {
+                        step.shared
+                            .as_ref()
+                            .is_some_and(|link| link.node_id == node_id)
+                    };
+                    if !current.all_nodes().any(linked) {
+                        continue;
+                    }
+                    used_by_enabled |= workflow.state == WorkflowState::Enabled;
+                    if actor != Actor::Human {
+                        let mut next = current.clone();
+                        for step in next.all_nodes_mut().filter(|step| linked(step)) {
+                            fill(step, &proposed);
+                        }
+                        crate::policy::require_workflow_edit_access(tx, actor, &current, &next)?;
+                    }
+                }
                 if used_by_enabled {
                     super::person::require(
                         tx,
@@ -516,12 +535,7 @@ impl Core {
                         "edit a shared node used by an enabled workflow",
                     )?;
                 }
-                SharedNode {
-                    revision: node.revision.saturating_add(1),
-                    settings,
-                    updated_at: now,
-                    ..node
-                }
+                proposed
             }
         };
         let _rows = tx.execute(

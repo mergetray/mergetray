@@ -1259,6 +1259,34 @@ fn agent_manages_shared_nodes_through_mcp() {
     assert_eq!(step["body"]["provider"], "claude_code");
     assert_eq!(step["body"]["model"], "sonnet");
 
+    let original = &linked["workflow"]["definition"];
+    let mut full_access = original.clone();
+    let agent = &mut full_access["nodes"][2]["body"];
+    agent["provider"] = json!("codex");
+    agent["model"] = json!("gpt-5");
+    agent["approvalLevel"] = json!("codex_full_access");
+    let edit_draft = |expected_revision, definition: &Value| {
+        h.dispatch(Action::EditWorkflow {
+            expected_revision,
+            definition: serde_json::from_value(definition.clone()).unwrap(),
+        })
+        .unwrap()
+    };
+    let _changed = edit_draft(3, &full_access);
+    let denied = tool(
+        &socket,
+        token,
+        "edit_shared_node",
+        &json!({"nodeId": node_id, "expectedRevision": 2, "settings": settings}),
+    );
+    assert!(
+        denied
+            .to_string()
+            .contains("Only a person can edit a workflow with Full access"),
+        "{denied}"
+    );
+    let _restored = edit_draft(4, original);
+
     // 6. Archiving is refused while the unarchived workflow references the node.
     let archive_refused = tool(
         &socket,

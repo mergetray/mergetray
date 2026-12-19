@@ -593,6 +593,15 @@ impl Core {
                 tracing::info!(%stream_id, %detail, "done stream worktree retained");
             }
         }
+        if matches!(actor, Actor::Agent { .. })
+            && matches!(
+                &result,
+                Ok(ActionOutcome::SharedNodeSaved { .. }
+                    | ActionOutcome::SharedNodeArchived { .. })
+            )
+        {
+            self.notify_change();
+        }
         if result.is_ok() && policy.wakes_runner {
             self.runner_signal.notify();
         }
@@ -1383,7 +1392,7 @@ impl Core {
                 expected_revision,
                 settings,
             } => write_configuration(&|tx| {
-                self.save_shared_node(tx, id, node_id, expected_revision, settings.clone())
+                self.save_shared_node(tx, id, actor, node_id, expected_revision, settings.clone())
             }),
             Action::ArchiveSharedNode { node_id } => self.archive_shared_node(id, node_id),
             Action::CancelWorkflowRun { run_id } => {

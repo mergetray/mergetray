@@ -493,3 +493,29 @@ fn shared_node_approval_level_propagates_and_supports_step_override() {
         other => panic!("unexpected body {other:?}"),
     }
 }
+
+#[test]
+fn copying_an_archived_workflow_cannot_revive_an_archived_node() {
+    let h = harness();
+    let review = node(&h, "Agent review", "");
+    let ActionOutcome::WorkflowSaved { workflow } = h
+        .dispatch(Action::CopyWorkflow {
+            workflow_id: review.used_by.first().unwrap().workflow_id,
+        })
+        .unwrap()
+    else {
+        panic!("expected a copy");
+    };
+    let workflow_id = workflow.definition.id;
+    let _archived = h.dispatch(Action::ArchiveWorkflow { workflow_id }).unwrap();
+    unlink_shared_node_from_attached(&h, review.node.id);
+    let _node = h
+        .dispatch(Action::ArchiveSharedNode {
+            node_id: review.node.id,
+        })
+        .unwrap();
+    let error = h
+        .dispatch(Action::CopyWorkflow { workflow_id })
+        .unwrap_err();
+    assert!(error.to_string().contains("is archived"), "{error}");
+}

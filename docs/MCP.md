@@ -165,7 +165,8 @@ Provider permission to invoke a tool cannot approve the proposed change.
   `edit_context`.
 - Some operations are refused outright. Agents cannot change workflow kind,
   edit a workflow whose current or proposed definition uses Full access,
-  or enable one with Full access. Create HTTP and link source secrets in
+  or enable one with Full access. The edit restriction also applies to every
+  workflow affected by a shared node edit. Create HTTP and link source secrets in
   the app. MCP reads omit stored secrets.
 
 ## Add or change a tool

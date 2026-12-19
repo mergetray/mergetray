@@ -1986,7 +1986,7 @@ impl Core {
         revision: u32,
     ) -> Result<ActionOutcome, CoreError> {
         self.commit(id, |tx| {
-            let workflow = store::require(tx, workflow_id)?;
+            let mut workflow = store::require(tx, workflow_id)?;
             if workflow.state == WorkflowState::Archived {
                 return Err(CoreError::invalid("This workflow is archived."));
             }
@@ -2000,6 +2000,7 @@ impl Core {
                     "This workflow changed since you opened it. Review it again before turning it on.",
                 ));
             }
+            super::shared_nodes::check_links(tx, &mut workflow.definition)?;
             super::actions::runnable(tx, &workflow.definition)?;
             save_approval(tx, &workflow, self.now())?;
             self.change_workflow_state(tx, id, workflow, WorkflowState::Enabled)
