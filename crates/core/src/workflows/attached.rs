@@ -1598,10 +1598,12 @@ fn complete(
 
 /// Links a session to the step whose action started it. A step stopped while
 /// its session was starting keeps the link, so the session can be stopped too.
+/// A session started outside the workflow supersedes any earlier stopped error
+/// on the stream's run.
 pub(crate) fn link_session(
     conn: &Connection,
     action: ActionId,
-    session_id: SessionId,
+    session: &Session,
 ) -> Result<(), CoreError> {
     let run: Option<StreamRun> = conn
         .query_row(
@@ -1613,25 +1615,43 @@ pub(crate) fn link_session(
     if let Some(mut run) = run
         && let Some(step) = run.steps.last_mut()
     {
-        step.previous_turn_id = crate::sessions::store::latest_turn(conn, session_id)?;
-        step.session_id = Some(session_id);
+        step.previous_turn_id = crate::sessions::store::latest_turn(conn, session.id)?;
+        step.session_id = Some(session.id);
         let now = step.started_at;
-        save(conn, &run, None, now)?;
+        return save(conn, &run, None, now);
     }
-    Ok(())
+    clear_stopped_detail(conn, session.stream_id, session.updated_at)
+}
+
+/// Resuming or starting an agent in the stream supersedes a previous step's
+/// stopped error detail, while keeping any closed-PR gate intact.
+fn clear_stopped_detail(
+    conn: &Connection,
+    stream_id: StreamId,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    let Some(mut run) = active(conn, stream_id)? else {
+        return Ok(());
+    };
+    if run.state != StreamRunState::NeedsYou || run.detail.is_none() || run.asked_about_close {
+        return Ok(());
+    }
+    run.detail = None;
+    save(conn, &run, None, now)
 }
 
 /// Observes the session doing a run's current step. Later turns in that
 /// session, once the step has ended, belong to the person.
 pub(crate) fn settle_for_session(
     conn: &Connection,
+    stream_id: StreamId,
     session_id: SessionId,
     state: SessionState,
     detail: Option<&str>,
     now: Timestamp,
 ) -> Result<(), CoreError> {
     if state.is_active() {
-        return Ok(());
+        return clear_stopped_detail(conn, stream_id, now);
     }
     let run: Option<StreamRun> = conn
         .query_row(
@@ -1974,11 +1994,11 @@ impl Core {
         }
     }
 
-    /// The tracked facts that could move this run. Only a pull request can,
-    /// so without one there's no need to check the worktree.
+    /// The tracked facts that could move this run. Only an open pull request
+    /// while no step or state action is running can move a run based on stage,
+    /// so otherwise a lightweight PR state lookup suffices.
     fn run_tracking(&self, run: &StreamRun) -> Result<Tracking, CoreError> {
-        let pull = crate::pulls::store::for_stream(&*self.lock()?, run.stream_id)?
-            .map(|pull| pull.snapshot.state);
+        let pull = crate::pulls::store::state_for_stream(&*self.lock()?, run.stream_id)?;
         let waits_for_update = run.state == StreamRunState::NeedsYou
             && run
                 .cursor
@@ -1986,10 +2006,11 @@ impl Core {
                 .and_then(|cursor| place(&run.definition, cursor))
                 .is_some_and(|place| place.while_changed);
         if pull == Some(PullRequestState::Open)
-            && (run
-                .stage()
-                .is_some_and(|stage| stage != WorkflowStage::PullRequest)
-                || waits_for_update)
+            && run.state != StreamRunState::Running
+            && run.active_state_action.is_none()
+            && (run.stage().is_some_and(|stage| {
+                !matches!(stage, WorkflowStage::PullRequest | WorkflowStage::Done)
+            }) || waits_for_update)
         {
             return self.workflow_tracking(run.stream_id);
         }
@@ -2008,7 +2029,7 @@ impl Core {
         revision: u32,
     ) -> Result<ActionOutcome, CoreError> {
         self.commit(id, |tx| {
-            let workflow = store::require(tx, workflow_id)?;
+            let mut workflow = store::require(tx, workflow_id)?;
             if workflow.state == WorkflowState::Archived {
                 return Err(CoreError::invalid("This workflow is archived."));
             }
@@ -2022,6 +2043,7 @@ impl Core {
                     "This workflow changed since you opened it. Review it again before turning it on.",
                 ));
             }
+            super::shared_nodes::check_links(tx, &mut workflow.definition)?;
             super::actions::runnable(tx, &workflow.definition)?;
             save_approval(tx, &workflow, self.now())?;
             self.change_workflow_state(tx, id, workflow, WorkflowState::Enabled)
@@ -2447,16 +2469,24 @@ impl Core {
             let run_id = observed.id;
             // Clear fingerprints for state-action rules whose condition cleared,
             // so they re-arm before we decide whether anything can advance.
-            if let Err(error) = self.rearm_cleared_state_actions(run_id) {
-                errors.push(error.to_string());
-            }
+            let mut cached_context = if observed.state_action_fingerprints.is_empty() {
+                None
+            } else {
+                match self.rearm_cleared_state_actions(run_id) {
+                    Ok(context) => context,
+                    Err(error) => {
+                        errors.push(error.to_string());
+                        None
+                    }
+                }
+            };
             // A run can pass through several steps that need no agent. Each
             // turn moves it, so this ends; the bound guards against surprises.
             for _ in 0..16 {
                 if self.is_stopping() {
                     return Ok(());
                 }
-                match self.can_advance(run_id) {
+                match self.can_advance(run_id, cached_context.take().as_ref()) {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(error) => {
@@ -2476,23 +2506,27 @@ impl Core {
         Ok(())
     }
 
-    fn rearm_cleared_state_actions(&self, run_id: StreamRunId) -> Result<(), CoreError> {
+    fn rearm_cleared_state_actions(
+        &self,
+        run_id: StreamRunId,
+    ) -> Result<Option<crate::queries::StreamRuleContext>, CoreError> {
         let now = self.now();
         let conn = self.lock()?;
         let mut run = load(&conn, run_id)?;
         if !run.is_active() || run.state_action_fingerprints.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(attached) = run.definition.attached.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
+        let context = crate::queries::StreamRuleContext::load(&conn, run.stream_id, now)?;
         let mut cleared = Vec::new();
         for rule_id in run.state_action_fingerprints.keys() {
             let holds = attached
                 .state_actions
                 .iter()
                 .find(|rule| &rule.id == rule_id)
-                .map(|rule| state_action_holds_for_stream(&conn, run.stream_id, rule.state, now))
+                .map(|rule| context.automatic_rule_holds(&conn, rule.state))
                 .transpose()?
                 .unwrap_or(false);
             if !holds {
@@ -2505,10 +2539,14 @@ impl Core {
             }
             save(&conn, &run, None, now)?;
         }
-        Ok(())
+        Ok(Some(context))
     }
 
-    fn can_advance(&self, run_id: StreamRunId) -> Result<bool, CoreError> {
+    fn can_advance(
+        &self,
+        run_id: StreamRunId,
+        cached_context: Option<&crate::queries::StreamRuleContext>,
+    ) -> Result<bool, CoreError> {
         let run = load(&*self.lock()?, run_id)?;
         let now = self.now();
         if run.destination(self.run_tracking(&run)?, now)? != Destination::Stay {
@@ -2516,7 +2554,10 @@ impl Core {
         }
         if run.state == StreamRunState::NeedsYou {
             let conn = self.lock()?;
-            return Ok(next_automatic_state_action(&conn, &run, now)?.is_some());
+            return Ok(
+                next_automatic_state_action_with_context(&conn, &run, now, cached_context)?
+                    .is_some(),
+            );
         }
         if run.state != StreamRunState::Ready || waiting_reason(&*self.lock()?, &run)?.is_some() {
             return Ok(false);
@@ -3161,7 +3202,7 @@ impl Core {
         )?;
         {
             let conn = self.lock()?;
-            link_session(&conn, id, session.id)?;
+            link_session(&conn, id, session)?;
             let _updated = conn.execute(
                 "UPDATE sessions SET task = ?2 WHERE id = ?1",
                 params![session.id, serde_json::to_string(&launch.task)?],
@@ -3189,6 +3230,7 @@ impl Core {
             let session = crate::sessions::store::require_session(tx, session.id)?;
             settle_for_session(
                 tx,
+                session.stream_id,
                 session.id,
                 session.state,
                 session.state_detail.as_deref(),
@@ -3273,32 +3315,21 @@ fn settle_unless_running(
     }
 }
 
-/// Evaluates whether an automatic State → Action condition currently holds on
-/// a stream. This is narrower than the person-started offer for some rules.
-pub(super) fn state_action_holds_for_stream(
-    conn: &Connection,
-    stream_id: StreamId,
-    rule: crate::readiness::RuleId,
-    now: Timestamp,
-) -> Result<bool, CoreError> {
-    crate::queries::automatic_rule_holds(conn, stream_id, rule, now)
-}
-
 /// Stable occurrence fingerprint for an automatic State → Action rule so it
 /// runs once per occurrence and re-arms once the condition clears or changes.
-fn state_action_fingerprint(
+fn state_action_fingerprint_with_pull(
     conn: &Connection,
     stream_id: StreamId,
     rule: crate::readiness::RuleId,
+    pull: Option<&crate::pulls::PullRequest>,
 ) -> Result<String, CoreError> {
     use crate::readiness::RuleId;
-    let pull = crate::pulls::store::for_stream(conn, stream_id)?;
-    if let Some(pull) = pull.as_ref()
+    if let Some(pull) = pull
         && crate::readiness::PR_CONDITIONS.contains(&rule)
     {
         return super::helpers::condition_key(conn, pull, rule);
     }
-    match (rule, pull.as_ref()) {
+    match (rule, pull) {
         (RuleId::PrReviewCommentsOpen, Some(pull)) => {
             let mut threads: Vec<_> = pull
                 .snapshot
@@ -3362,6 +3393,15 @@ fn next_automatic_state_action(
     run: &StreamRun,
     now: Timestamp,
 ) -> Result<Option<(String, String)>, CoreError> {
+    next_automatic_state_action_with_context(conn, run, now, None)
+}
+
+fn next_automatic_state_action_with_context(
+    conn: &Connection,
+    run: &StreamRun,
+    now: Timestamp,
+    cached_context: Option<&crate::queries::StreamRuleContext>,
+) -> Result<Option<(String, String)>, CoreError> {
     if !run.is_active()
         || run.state != StreamRunState::NeedsYou
         || run.held
@@ -3389,14 +3429,22 @@ fn next_automatic_state_action(
     if waiting_reason_busy_or_limited(conn, run.stream_id)? {
         return Ok(None);
     }
+    let loaded_context;
+    let context = if let Some(context) = cached_context {
+        context
+    } else {
+        loaded_context = crate::queries::StreamRuleContext::load(conn, run.stream_id, now)?;
+        &loaded_context
+    };
     for rule in &attached.state_actions {
         if !rule.automatic {
             continue;
         }
-        if !state_action_holds_for_stream(conn, run.stream_id, rule.state, now)? {
+        if !context.automatic_rule_holds(conn, rule.state)? {
             continue;
         }
-        let fingerprint = state_action_fingerprint(conn, run.stream_id, rule.state)?;
+        let fingerprint =
+            state_action_fingerprint_with_pull(conn, run.stream_id, rule.state, context.pull())?;
         if run.state_action_fingerprints.get(&rule.id) == Some(&fingerprint) {
             continue;
         }
@@ -3420,4 +3468,116 @@ fn waiting_reason_busy_or_limited(
         |row| row.get(0),
     )?;
     Ok(busy || super::limit::reached(conn)?.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::tools::env::ToolPaths;
+
+    #[test]
+    fn advance_stream_runs_evaluates_stream_once_across_state_action_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let stream_id = StreamId::generate();
+        let run_id = StreamRunId::generate();
+        {
+            let conn = core.lock().unwrap();
+            // Seed 800 unrelated streams so repeated tree_summaries calls show up clearly.
+            conn.execute_batch(
+                r"
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 800)
+                INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                SELECT printf('00000000-0000-7000-8000-%012d', i), 'Other ' || i, '', 'user', 'active', i, i
+                FROM n;
+                ",
+            )
+            .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, 'Target', 'Intent', 'user', 'active', 900, 900)",
+                    params![stream_id],
+                )
+                .unwrap();
+            // Load the seeded Semi-automatic workflow and mark all its state-action
+            // rules automatic so we exercise multi-rule evaluation on one stream.
+            let mut workflow = store::require(
+                &conn,
+                WorkflowId::parse("00000000-0000-7002-8000-000000000002").unwrap(),
+            )
+            .unwrap();
+            for rule in &mut workflow.definition.attached.as_mut().unwrap().state_actions {
+                rule.automatic = true;
+            }
+            let auto_rules: Vec<String> = workflow
+                .definition
+                .attached
+                .as_ref()
+                .unwrap()
+                .state_actions
+                .iter()
+                .filter(|rule| rule.automatic)
+                .map(|rule| rule.id.clone())
+                .collect();
+            assert!(
+                auto_rules.len() >= 3,
+                "expected Semi-automatic workflow to have >= 3 state-action rules"
+            );
+            let mut fingerprints = BTreeMap::new();
+            for rule_id in auto_rules.iter().take(3) {
+                let _previous = fingerprints.insert(rule_id.clone(), "stale-fp".to_owned());
+            }
+            let mut run = StreamRun::new(
+                stream_id,
+                ApprovedWorkflow {
+                    revision: workflow.revision,
+                    definition: workflow.definition,
+                },
+                Some("pull_request"),
+                Timestamp::from_millis(900),
+            );
+            run.id = run_id;
+            run.state = StreamRunState::NeedsYou;
+            run.state_action_fingerprints = fingerprints;
+            insert(&conn, &run, None, Timestamp::from_millis(900)).unwrap();
+        }
+
+        let steps = Arc::new(AtomicU64::new(0));
+        {
+            let mut conn = core.lock().unwrap();
+            let counter = Arc::clone(&steps);
+            conn.progress_handler(
+                1000,
+                Some(move || {
+                    let _previous = counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        }
+        let mut pass = super::super::runner::RunnerPass::default();
+        let mut errors = Vec::new();
+        core.advance_stream_runs(&mut pass, &mut errors).unwrap();
+        {
+            let mut conn = core.lock().unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+        // Stale fingerprints should have been cleared.
+        let reloaded = load(&core.lock().unwrap(), run_id).unwrap();
+        assert!(reloaded.state_action_fingerprints.is_empty());
+
+        let taken = steps.load(Ordering::Relaxed);
+        assert!(
+            taken < 40,
+            "advance_stream_runs took {taken}k VM steps for 1 active run with multiple state-action rules"
+        );
+    }
 }

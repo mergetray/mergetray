@@ -51,11 +51,11 @@ also have ordinary tools.
 | Catalog scope | When it applies |
 | --- | --- |
 | Session | Every session with the bridge, including worktree-only sessions. Read-only context and review tools (`read_context`, `context_history`, `list_context_comments`, `list_review_comments`, `list_reviews`) accept an optional `streamId`: worktree-only sessions can read only their own stream, while ordinary sessions can read their stream tree (or any stream when `allow_cross_stream_reads_mcp` is on). |
-| Ordinary | Ordinary execution policy. Covers stream discovery and inspection, Git/worktree and pull request facts, pull request sync (`list_streams`, `get_stream`, `get_stream_git_status`, `get_pull_request`, `refresh_pull_request`), session history (`list_stream_sessions`, `read_session`), event feed and waits (`list_events`, `wait_for_events`), session/stream orchestration, and initiating local/PR reviews (`start_local_review`, `re_review_pull_request`). Reads and `refresh_pull_request` cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_reads_mcp` is on); session/stream orchestration and review initiation cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_orchestration_mcp` is on). |
+| Ordinary | Ordinary execution policy. Covers stream discovery and inspection, pending approval inspection, Git/worktree and pull request facts, pull request sync (`list_streams`, `get_stream`, `get_stream_git_status`, `get_pull_request`, `refresh_pull_request`, `list_pending_approvals`), session history (`list_stream_sessions`, `read_session`), event feed and waits (`list_events`, `wait_for_events`), session/stream orchestration (including `steer_session` and `mark_stream_read`), and initiating local/PR reviews (`start_local_review`, `re_review_pull_request`). Reads, `list_pending_approvals`, and `refresh_pull_request` cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_reads_mcp` is on or from the Oracle); session/stream orchestration, cross-stream context writes, and review initiation cover the caller's stream tree by default (expanding to any stream when `allow_cross_stream_orchestration_mcp` is on or from the Oracle). |
 | CrossStreamOrchestration | Ordinary policy plus cross-stream orchestration MCP access (`allow_cross_stream_orchestration_mcp`) in Settings → Agents. Gates top-level stream creation (`create_stream`). |
-| WorkflowInspect | Ordinary policy plus either running workflows (`allow_workflow_runs_mcp`) or workflow configuration (`allow_workflow_configuration_mcp`) in Settings → Agents. Covers read-only workflow and run inspection (`list_workflows`, `list_stream_workflows`, `get_workflow`, `list_workflow_runs`, `get_workflow_run`). |
+| WorkflowInspect | Ordinary policy plus either running workflows (`allow_workflow_runs_mcp`) or workflow configuration (`allow_workflow_configuration_mcp`) in Settings → Agents. Covers read-only workflow, shared node, and run inspection (`list_workflows`, `list_stream_workflows`, `get_workflow`, `list_shared_nodes`, `get_shared_node`, `list_workflow_runs`, `get_workflow_run`). |
 | WorkflowRuns | Ordinary policy plus running workflows (`allow_workflow_runs_mcp`) in Settings → Agents. Covers starting enabled routines and stream workflows (`run_workflow`, `start_stream_workflow`), retrying runs (`retry_workflow_run`), and cancelling or stopping runs (`cancel_workflow_run`). |
-| WorkflowConfiguration | Ordinary policy plus workflow and trigger configuration (`allow_workflow_configuration_mcp`) in Settings → Agents. Covers `list_workflow_targets`, workflow authoring/lifecycle edits, and all trigger tools. |
+| WorkflowConfiguration | Ordinary policy plus workflow and trigger configuration (`allow_workflow_configuration_mcp`) in Settings → Agents. Covers `list_workflow_targets`, workflow authoring/lifecycle edits, shared node management (`create_shared_node`, `edit_shared_node`, `archive_shared_node`, `link_workflow_step_to_shared_node`), and all trigger tools. |
 | PreviewSetup | The session registered for repository preview setup. |
 | ActiveReview | The session carries a `LocalReview` task. Listing and updating existing comments and listing review rounds remain session tools. |
 | WorkflowMemory | An ordinary session associated with a memory-enabled run or eligible follow-up. Saving requires a running task or active follow-up in the same session. |
@@ -77,11 +77,17 @@ event reads, workflow run details (including mutation responses), and
 routine runs remain visible whenever workflow inspection is enabled (either
 `allow_workflow_runs_mcp` or `allow_workflow_configuration_mcp`).
 Cross-stream orchestration (`allow_cross_stream_orchestration_mcp`) expands
-session orchestration, stream management, top-level stream creation, review
-initiation (`start_local_review` and `re_review_pull_request`), and workflow
-run control targets outside the caller's stream tree (including `NewStream`
-runs started elsewhere once they own an out-of-tree stream), while direct
-context edits and review comment writes stay on the caller's own stream.
+session orchestration, stream management, top-level stream creation, context doc
+and comment writes (`edit_context`, `add_context_comment`,
+`edit_context_comment`, `react_to_context_comment`, `resolve_context_thread`),
+review initiation (`start_local_review` and `re_review_pull_request`), and
+workflow run control targets outside the caller's stream tree (including
+`NewStream` runs started elsewhere once they own an out-of-tree stream), while
+direct review comment writes stay on the caller's own stream. Sessions belonging
+to the hidden singleton Oracle system stream (`StreamOrigin::Oracle`) receive
+full cross-stream reads, cross-stream orchestration, workflow runs, and workflow
+configuration scopes automatically without loosening global toggles for regular
+coding sessions; the Oracle stream itself cannot be targeted by other agents.
 
 Writes go through `Core::dispatch` as `Actor::Agent { session_id }`.
 [Action policy](../crates/core/src/policy.rs) checks execution policy, actor
@@ -106,19 +112,21 @@ destructive and open-world hints describe tools to clients and grant no rights.
   action; an explicit Full access request is refused, and callers should check
   `startError` before retrying because the stream can already exist.
 - Session orchestration (`start_session`, `send_follow_up`,
-  `queue_session_message`, `cancel_queued_message`, `retry_session`,
-  `interrupt_session`, `end_session`) is scoped to the caller's stream tree by
-  default (expanding to any stream when `allow_cross_stream_orchestration_mcp`
-  is enabled). A session cannot target itself, start a second session in its
-  own stream, control observation sessions, resolve approvals or answer
-  questions, or request Full access explicitly.
+  `queue_session_message`, `steer_session`, `cancel_queued_message`,
+  `retry_session`, `interrupt_session`, `end_session`) is scoped to the caller's
+  stream tree by default (expanding to any stream when
+  `allow_cross_stream_orchestration_mcp` is enabled or from the Oracle). A
+  session cannot target itself, start a second session in its own stream,
+  control observation sessions, resolve approvals or answer questions, or
+  request Full access explicitly.
 - Stream metadata and organization (`rename_stream`, `set_stream_note`,
   `set_stream_work_type`, `set_stream_involvement`, `attach_issue`,
-  `unlink_issue`, `move_stream`, `set_stream_parent`, `discard_stream`) route
-  through core actions with the same subtree-by-default scoping. Reparenting
-  to top-level requires `allow_cross_stream_orchestration_mcp`, a session
-  cannot discard its own stream, and `Action::EditStream { intent: Some(_) }`
-  remains human-only so context edits stay on `edit_context`.
+  `unlink_issue`, `move_stream`, `set_stream_parent`, `set_stream_attention`,
+  `mark_stream_read`, `discard_stream`) route through core actions with the same
+  subtree-by-default scoping. Reparenting to top-level requires
+  `allow_cross_stream_orchestration_mcp`, a session cannot discard its own
+  stream, and `Action::EditStream { intent: Some(_) }` remains human-only so
+  context edits stay on `edit_context`.
 - Workflow runs via MCP require `allow_workflow_runs_mcp`. Agents can start
   only enabled/approved routines and stream workflows, cannot start, retry, or
   cancel workflows that use Full access, and cannot answer human review gates
@@ -149,13 +157,16 @@ Provider permission to invoke a tool cannot approve the proposed change.
   proposal during an active turn. Acceptance checks the saved prior state
   and applies the action as a human. If stale, decline and request a fresh
   proposal. Saving setup does not launch the preview.
-- [Context images](../crates/core/src/context_images.rs) inside the worktree
-  can copy directly. For an outside image, after approval call
-  `add_context_image` again with the same path to collect the Markdown link.
-  Insert it with `edit_context`.
+- [Context images](../crates/core/src/context_images.rs) inside the session's
+  own worktree can copy directly (including into another stream in scope via
+  `streamId`, preserving per-stream image storage). For an outside image, after
+  approval call `add_context_image` again with the same path (and `streamId`,
+  when targeting another stream) to collect the Markdown link. Insert it with
+  `edit_context`.
 - Some operations are refused outright. Agents cannot change workflow kind,
   edit a workflow whose current or proposed definition uses Full access,
-  or enable one with Full access. Create HTTP and link source secrets in
+  or enable one with Full access. The edit restriction also applies to every
+  workflow affected by a shared node edit. Create HTTP and link source secrets in
   the app. MCP reads omit stored secrets.
 
 ## Add or change a tool

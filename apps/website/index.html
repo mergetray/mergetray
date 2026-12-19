@@ -13,20 +13,84 @@
       media="(prefers-color-scheme: dark)"
       content="#121110"
     />
-    <title>MergeTray</title>
+    <title>MergeTray — Harness Orchestrator for Coding Agents</title>
     <meta
       name="description"
-      content="A harness orchestrator for coding agents."
-    />
-    <meta property="og:title" content="MergeTray" />
-    <meta
-      property="og:description"
-      content="A harness orchestrator for coding agents."
+      content="Open-source macOS orchestrator for coding agents. Run Claude Code, Codex, Antigravity, and Pi in streams with shared context, code review, and PR workflows."
     />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="MergeTray" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content="https://mergetray.com/" />
+    <meta
+      property="og:title"
+      content="MergeTray — Harness Orchestrator for Coding Agents"
+    />
+    <meta
+      property="og:description"
+      content="Open-source macOS orchestrator for coding agents. Run Claude Code, Codex, Antigravity, and Pi in streams with shared context, code review, and PR workflows."
+    />
+    <meta property="og:image" content="https://mergetray.com/og.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="MergeTray — open-source macOS harness orchestrator for coding agents, showing a stream with Claude Code and a shared context doc."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="MergeTray — Harness Orchestrator for Coding Agents"
+    />
+    <meta
+      name="twitter:description"
+      content="Open-source macOS orchestrator for coding agents. Run Claude Code, Codex, Antigravity, and Pi in streams with shared context, code review, and PR workflows."
+    />
+    <meta name="twitter:image" content="https://mergetray.com/og.png" />
+    <meta
+      name="twitter:image:alt"
+      content="MergeTray — open-source macOS harness orchestrator for coding agents, showing a stream with Claude Code and a shared context doc."
+    />
     <link rel="canonical" href="https://mergetray.com/" />
-    <link rel="icon" href="/icon.png" />
+    <link rel="icon" type="image/png" sizes="128x128" href="/icon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link rel="stylesheet" href="/style.css" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "name": "MergeTray",
+            "url": "https://mergetray.com/",
+            "description": "Open-source macOS orchestrator for coding agents. Run Claude Code, Codex, Antigravity, and Pi in streams with shared context, code review, and PR workflows."
+          },
+          {
+            "@type": "SoftwareApplication",
+            "name": "MergeTray",
+            "url": "https://mergetray.com/",
+            "description": "Open-source macOS orchestrator for coding agents. Run Claude Code, Codex, Antigravity, and Pi in streams with shared context, code review, and PR workflows.",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "macOS 14+",
+            "softwareRequirements": "Apple Silicon Mac running macOS 14 or later",
+            "isAccessibleForFree": true,
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "image": "https://mergetray.com/og.png",
+            "screenshot": "https://mergetray.com/shots/streams-dark-standard.webp",
+            "downloadUrl": "https://mergetray.com/updates/",
+            "license": "https://github.com/mergetray/mergetray/blob/main/LICENSE",
+            "sameAs": ["https://github.com/mergetray/mergetray"]
+          }
+        ]
+      }
+    </script>
   </head>
   <body>
     <main class="page landing">
@@ -144,6 +208,16 @@
             <a href="#how-privacy">Privacy</a>
             <span class="how-tabs-line" aria-hidden="true"></span>
           </nav>
+          <div class="how-picker">
+            <button class="how-picker-button" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="how-picker-menu">
+              <span class="visually-hidden">Section:</span>
+              <span class="how-picker-dot" aria-hidden="true"></span>
+              <span class="how-picker-title">Streams</span>
+              <span class="how-picker-count" aria-hidden="true"></span>
+              <svg class="how-picker-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg>
+            </button>
+            <ul class="how-picker-menu" id="how-picker-menu" role="listbox" aria-label="How it works" tabindex="-1" hidden></ul>
+          </div>
           <button class="vision-switch" type="button" role="switch" aria-checked="false" title="Red-green safe colors">
             <span class="vision-swatch" aria-hidden="true"><i class="vs-green"></i><i class="vs-red"></i></span>
             <span class="vision-track" aria-hidden="true"><span class="vision-knob"></span></span>
@@ -162,8 +236,7 @@
           <article class="beat reached" id="how-streams">
             <div class="node-pin" aria-hidden="true"></div>
             <div class="beat-text">
-              <p class="eyebrow"><span>01</span>Streams</p>
-              <h3>Every piece of work, in one place.</h3>
+              <h3>Streams</h3>
               <p>
                 A stream holds the plan, agent sessions, code, review, and pull request for one change. Arrange its panels however you like, side by side or across screens.
               </p>
@@ -174,8 +247,7 @@
           <article class="beat" id="how-plan">
             <div class="node-pin" aria-hidden="true"></div>
             <div class="beat-text">
-              <p class="eyebrow"><span>02</span>The planning loop</p>
-              <h3>Plan with your agent, in a doc you both edit.</h3>
+              <h3>The planning loop</h3>
               <p>
                 Each stream has a context doc: rich Markdown that you and your agents write together. Pull in an issue from GitHub or Linear, discuss any passage in a thread, and settle the approach before any code is written.
               </p>
@@ -186,8 +258,7 @@
           <article class="beat" id="how-build">
             <div class="node-pin" aria-hidden="true"></div>
             <div class="beat-text">
-              <p class="eyebrow"><span>03</span>Build</p>
-              <h3>Agents build from the plan, and keep it current.</h3>
+              <h3>Build</h3>
               <p>
                 A builder agent works from the context doc, or writes it as it goes. It leaves notes on its approach and keeps a checklist of what’s left, so the next session, or you, can pick up where it stopped.
               </p>
@@ -198,8 +269,7 @@
           <article class="beat" id="how-review">
             <div class="node-pin" aria-hidden="true"></div>
             <div class="beat-text">
-              <p class="eyebrow"><span>04</span>The review loop</p>
-              <h3>Reviewed before it’s a pull request.</h3>
+              <h3>The review loop</h3>
               <p>
                 A second agent reviews the work and leaves findings on the code. Fix them yourself, or hand them to another agent. Then review again, yourself or with the reviewer, until it’s clean.
               </p>
@@ -210,8 +280,7 @@
           <article class="beat" id="how-pull-request">
             <div class="node-pin" aria-hidden="true"></div>
             <div class="beat-text">
-              <p class="eyebrow"><span>05</span>The PR loop</p>
-              <h3>Manage the pull request without leaving MergeTray.</h3>
+              <h3>The PR loop</h3>
               <p>
                 MergeTray writes the title and description and opens it as a draft or ready for review. Checks, reviews and comments from people and bots show up in the stream, an agent fixes what fails, and you merge from here.
               </p>
@@ -222,8 +291,7 @@
           <article class="beat" id="how-workflows">
             <div class="node-pin" aria-hidden="true"></div>
             <div class="beat-text">
-              <p class="eyebrow"><span>06</span>Workflows</p>
-              <h3>Automate as much as you want, and no more.</h3>
+              <h3>Workflows</h3>
               <p>
                 A workflow decides which steps run on their own and which wait for you. Start with Manual, Semi-automatic, or Teammate PR, or build your own. Routines create streams on a schedule or from new issues and webhooks, then hand them to a workflow.
               </p>
@@ -234,8 +302,7 @@
           <article class="beat" id="how-privacy">
             <div class="node-pin" aria-hidden="true"></div>
             <div class="beat-text">
-              <p class="eyebrow"><span>07</span>Privacy</p>
-              <h3>One anonymous ping, and nothing else.</h3>
+              <h3>Privacy</h3>
               <p>
                 Official builds send a single launch count to Plausible: the version number, with no account, ID, cookie or code. Set <code>DO_NOT_TRACK=1</code> before you open it, or switch it off in Settings. The README has the details.
               </p>
@@ -260,13 +327,53 @@
           </article>
         </div>
       </section>
-      <section class="release" aria-label="Alpha release">
-        <span class="status">Alpha Release</span>
-        <h2>Try MergeTray on your Mac.</h2>
-        <p>
-          <a href="/updates/" data-download>Download the alpha</a> for Apple silicon or
-          <a href="https://github.com/mergetray/mergetray">view the source on GitHub</a>.
-        </p>
+      <section class="release" aria-label="Download MergeTray">
+        <div class="release-card">
+          <img
+            class="release-icon"
+            src="/icon.png"
+            width="56"
+            height="56"
+            alt=""
+          />
+          <span class="status">Alpha release</span>
+          <h2>Try MergeTray on your Mac.</h2>
+          <p class="release-sub">
+            For Apple Silicon Macs running macOS 14 or later.
+          </p>
+          <a class="release-cta" href="/updates/" data-download>
+            <svg
+              viewBox="0 0 16 16"
+              width="18"
+              height="18"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M8 2.5v8M4.5 7l3.5 3.5L11.5 7M3 13.5h10" />
+            </svg>
+            <span>Download for Mac</span>
+          </a>
+          <p class="release-meta">
+            <span>Free, no signup needed</span>
+            <span class="release-sep" aria-hidden="true">·</span>
+            <a
+              class="release-github"
+              href="https://github.com/mergetray/mergetray"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"
+                />
+              </svg>
+              <span>Open source on GitHub</span>
+            </a>
+          </p>
+        </div>
       </section>
     </main>
     <script type="module" src="./homepage.js"></script>

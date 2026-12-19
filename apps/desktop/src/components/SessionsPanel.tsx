@@ -182,6 +182,7 @@ export function SessionsPanel({
       detail: SESSION_PROVIDERS[session.provider].name,
       group: "Open",
       tone: sessionTone(session.state),
+      working: session.state === "starting" || session.state === "working",
       pending: pendingApprovals,
     })),
     ...ended.map(({ session }) => ({

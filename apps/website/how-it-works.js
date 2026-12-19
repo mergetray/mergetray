@@ -9,7 +9,8 @@
 // a desktop window's size, scaled to fit, and loaded only while the beat is
 // close to the screen. The app follows the visitor's reduced-motion setting.
 const APP_SIZE = { width: 1280, height: 800 };
-// Narrower than this, the app is drawn too small to read, so it isn't loaded.
+// Narrower than this, the app is drawn too small to read, so it isn't loaded;
+// a still of the scene takes its place.
 const MIN_APP_WIDTH = 560;
 // How far ahead of the screen an app loads. Each one is a whole copy of the
 // app, so only the beats near the screen have one running.
@@ -17,7 +18,7 @@ const LOAD_MARGIN = "300px 0px";
 
 function mountAppDemo(
   figure,
-  { url, title, lights, onVisible, startAtMiddle = false, replay = false },
+  { url, shot, title, lights, onVisible, startAtMiddle = false, replay = false },
 ) {
   // The app starts inert, so tabbing and screen readers pass over it (the text
   // below says what it shows). A pointer on the card turns it on; see
@@ -29,14 +30,18 @@ function mountAppDemo(
           <iframe title="${title}" width="${APP_SIZE.width}" height="${APP_SIZE.height}" inert></iframe>
           ${lights ? '<span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>' : ""}
         </div>
-        <p class="app-fallback">Open this page on a wider screen to see the app at work.</p>
+        <picture class="app-shot" data-shot="${shot}">
+          <source media="(prefers-color-scheme: light)" />
+          <img alt="${title}" width="${APP_SIZE.width}" height="${APP_SIZE.height}" decoding="async" />
+        </picture>
       </div>
-      <p class="visually-hidden">Animated demo: ${title}.</p>
+      <p class="visually-hidden app-description">Animated demo: ${title}.</p>
     </div>`;
   const appWindow = figure.querySelector(".app-window");
   const view = figure.querySelector(".app-view");
   const stage = figure.querySelector(".app-stage");
   const frame = figure.querySelector("iframe");
+  const still = figure.querySelector(".app-shot");
   // Any pointer movement or press on the card (not only entering it), so a
   // card that went inert on a Tab while the pointer rested on it comes back on.
   // While the app is on, the pointer's events go to the frame, not here.
@@ -75,7 +80,13 @@ function mountAppDemo(
       hide();
       frame.src = "about:blank";
     }
-    appWindow.classList.toggle("is-narrow", !loaded && !wide);
+    const narrow = !loaded && !wide;
+    appWindow.classList.toggle("is-narrow", narrow);
+    // The still loads only once it's needed: narrow, and close to the screen.
+    if (narrow && near && !still.dataset.shown) {
+      still.dataset.shown = "true";
+      showShot(still);
+    }
   };
   new ResizeObserver(update).observe(view);
   update();
@@ -106,11 +117,23 @@ function mountAppDemo(
   });
 }
 
+// The stills are captured by scripts/capture-website-shots.mjs, in dark and
+// light, and in standard and red-green safe colors. The page's color scheme
+// picks between dark and light; the switch in the bar picks the colors. Like
+// the site, dark is the default and light only when the visitor asks for it.
+function showShot(picture) {
+  const vision = document.documentElement.dataset.vision === "red_green" ? "red-green" : "standard";
+  const src = (theme) => `/shots/${picture.dataset.shot}-${theme}-${vision}.webp`;
+  picture.querySelector("source").srcset = src("light");
+  picture.querySelector("img").src = src("dark");
+}
+
 // 01: the app on Overview. In view, a pointer clicks the Homepage stream and it
 // slides up: Sessions beside Context (`demo` in the mock).
 function mountStreams(figure) {
   mountAppDemo(figure, {
     url: "/demo/?demo",
+    shot: "streams",
     title: "MergeTray, opening one stream from Overview",
     lights: false,
     replay: true,
@@ -124,6 +147,7 @@ function mountStreams(figure) {
 function mountPlan(figure) {
   mountAppDemo(figure, {
     url: "/demo/?demo=plan",
+    shot: "plan",
     title: "MergeTray, planning in a session and its context doc",
     lights: false,
     replay: true,
@@ -140,6 +164,7 @@ function mountPlan(figure) {
 function mountBuild(figure) {
   mountAppDemo(figure, {
     url: "/demo/?demo=build",
+    shot: "build",
     title: "MergeTray, an agent building from the plan and keeping it current",
     lights: false,
     replay: true,
@@ -155,6 +180,7 @@ function mountBuild(figure) {
 function mountReview(figure) {
   mountAppDemo(figure, {
     url: "/demo/?demo=review",
+    shot: "review",
     title: "MergeTray, an agent review and its comments being addressed",
     lights: false,
     replay: true,
@@ -170,6 +196,7 @@ function mountReview(figure) {
 function mountPullRequest(figure) {
   mountAppDemo(figure, {
     url: "/demo/?demo=pr",
+    shot: "pull-request",
     title: "MergeTray, a pull request from draft to ready to merge",
     lights: false,
     replay: true,
@@ -184,6 +211,7 @@ function mountPullRequest(figure) {
 function mountWorkflows(figure) {
   mountAppDemo(figure, {
     url: "/demo/?demo=workflow",
+    shot: "workflows",
     title: "MergeTray, a Semi-automatic workflow running",
     lights: false,
     replay: true,
@@ -266,6 +294,7 @@ const REACH = 120;
 
 function mountGlow(section) {
   const cards = [...section.querySelectorAll(".how-figure")];
+  const releaseCards = [...document.querySelectorAll(".release-card")];
   // The warm glow behind the cards: one layer under all the beats.
   const trace = section.querySelector(".trace");
   const backdrop = document.createElement("div");
@@ -275,27 +304,32 @@ function mountGlow(section) {
   let x = -1e4;
   let y = -1e4;
   let frame = 0;
+  const glowCard = (card) => {
+    const r = card.getBoundingClientRect();
+    if (r.bottom < -REACH || r.top > window.innerHeight + REACH) return 0;
+    const dx = Math.max(r.left - x, 0, x - r.right);
+    const dy = Math.max(r.top - y, 0, y - r.bottom);
+    const near = Math.max(0, 1 - Math.hypot(dx, dy) / REACH);
+    card.style.setProperty("--glow-x", `${Math.round(x - r.left)}px`);
+    card.style.setProperty("--glow-y", `${Math.round(y - r.top)}px`);
+    card.style.setProperty("--glow", (near * 0.85).toFixed(3));
+    return near;
+  };
   const paint = () => {
     frame = 0;
     let nearest = 0;
     for (const card of cards) {
-      const r = card.getBoundingClientRect();
-      if (r.bottom < -REACH || r.top > window.innerHeight + REACH) continue;
-      const dx = Math.max(r.left - x, 0, x - r.right);
-      const dy = Math.max(r.top - y, 0, y - r.bottom);
-      const near = Math.max(0, 1 - Math.hypot(dx, dy) / REACH);
-      card.style.setProperty("--glow-x", `${Math.round(x - r.left)}px`);
-      card.style.setProperty("--glow-y", `${Math.round(y - r.top)}px`);
-      card.style.setProperty("--glow", (near * 0.85).toFixed(3));
+      const near = glowCard(card);
       nearest = Math.max(nearest, near);
       // The window inside glows from the same point, in its own coordinates.
       const inner = card.querySelector(".app-window");
-      if (inner) {
+      if (inner && near > 0) {
         const ir = inner.getBoundingClientRect();
         inner.style.setProperty("--glow-x", `${Math.round(x - ir.left)}px`);
         inner.style.setProperty("--glow-y", `${Math.round(y - ir.top)}px`);
       }
     }
+    for (const card of releaseCards) glowCard(card);
     // The layer is fixed to the window, so the pointer's place is its own.
     backdrop.style.setProperty("--ambient-x", `${Math.round(x)}px`);
     backdrop.style.setProperty("--ambient-y", `${Math.round(y)}px`);
@@ -338,7 +372,8 @@ function mountGlow(section) {
 /* ---------- Tabs ---------- */
 
 // The tabs beside the heading stick under the site header with it. The one
-// for the beat being read is marked, and the line under it slides along.
+// for the beat being read is marked, and the line under it slides along. On
+// narrow screens a picker takes their place (see mountPicker).
 function mountTabs(section) {
   const nav = section.querySelector(".how-tabs");
   if (!nav) return () => {};
@@ -355,7 +390,17 @@ function mountTabs(section) {
     });
     line.style.width = `${tab.offsetWidth}px`;
     line.style.transform = `translateX(${tab.offsetLeft}px)`;
+    picker.mark(index);
   };
+  const go = (index) => {
+    const beat = beats[index];
+    const tab = tabs[index];
+    if (!beat || !tab) return;
+    const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    beat.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+    history.replaceState(null, "", tab.getAttribute("href"));
+  };
+  const picker = mountPicker(section, tabs, go);
   const update = () => {
     // A beat counts as reached once its top passes the middle of the window.
     const middle = window.innerHeight / 2;
@@ -373,12 +418,10 @@ function mountTabs(section) {
   };
   nav.addEventListener("click", (event) => {
     const tab = event.target.closest("a");
-    const beat = tab && beats[tabs.indexOf(tab)];
-    if (!beat) return;
+    const index = tabs.indexOf(tab);
+    if (index === -1) return;
     event.preventDefault();
-    const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    beat.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
-    history.replaceState(null, "", tab.getAttribute("href"));
+    go(index);
   });
   window.addEventListener("scroll", update, { passive: true });
   window.addEventListener("resize", relayout);
@@ -387,10 +430,107 @@ function mountTabs(section) {
   return update;
 }
 
+// The tabs as one picker, like the app's session picker: the beat being read
+// and how far along it is, and a menu of every beat. A listbox that pops up
+// from its button: arrows move, Enter or a tap picks, Escape closes.
+function mountPicker(section, tabs, go) {
+  const root = section.querySelector(".how-picker");
+  if (!root) return { mark() {} };
+  const button = root.querySelector(".how-picker-button");
+  const title = root.querySelector(".how-picker-title");
+  const count = root.querySelector(".how-picker-count");
+  const menu = root.querySelector(".how-picker-menu");
+  const options = tabs.map((tab, i) => {
+    const option = document.createElement("li");
+    option.id = `how-picker-${i}`;
+    option.className = "how-picker-option";
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", "false");
+    option.textContent = tab.textContent;
+    menu.append(option);
+    return option;
+  });
+  let current = 0;
+  let active = 0;
+  const activate = (index) => {
+    active = Math.max(0, Math.min(options.length - 1, index));
+    options.forEach((option, i) => option.classList.toggle("is-active", i === active));
+    menu.setAttribute("aria-activedescendant", options[active].id);
+    options[active].scrollIntoView({ block: "nearest" });
+  };
+  const isOpen = () => !menu.hidden;
+  const open = () => {
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    activate(current);
+    menu.focus({ preventScroll: true });
+  };
+  const close = ({ refocus = true } = {}) => {
+    if (!isOpen()) return;
+    menu.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    if (refocus) button.focus({ preventScroll: true });
+  };
+  const pick = (index) => {
+    close();
+    go(index);
+  };
+  button.addEventListener("click", () => {
+    if (isOpen()) close();
+    else open();
+  });
+  button.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    open();
+  });
+  menu.addEventListener("keydown", (event) => {
+    const moves = { ArrowDown: active + 1, ArrowUp: active - 1, Home: 0, End: options.length - 1 };
+    if (event.key in moves) {
+      event.preventDefault();
+      activate(moves[event.key]);
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      pick(active);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    } else if (event.key === "Tab") {
+      close({ refocus: false });
+    }
+  });
+  menu.addEventListener("pointermove", (event) => {
+    const index = options.indexOf(event.target.closest(".how-picker-option"));
+    if (index !== -1 && index !== active) activate(index);
+  });
+  menu.addEventListener("click", (event) => {
+    const index = options.indexOf(event.target.closest(".how-picker-option"));
+    if (index !== -1) pick(index);
+  });
+  // A press anywhere else, or focus moving away, closes it.
+  document.addEventListener("pointerdown", (event) => {
+    if (isOpen() && !root.contains(event.target)) close({ refocus: false });
+  });
+  menu.addEventListener("focusout", (event) => {
+    if (!root.contains(event.relatedTarget)) close({ refocus: false });
+  });
+  return {
+    mark(index) {
+      const option = options[index];
+      if (!option) return;
+      current = index;
+      options.forEach((other, i) => other.setAttribute("aria-selected", String(i === index)));
+      title.textContent = option.textContent;
+      count.textContent = `${index + 1} / ${options.length}`;
+    },
+  };
+}
+
 /* ---------- Color vision ---------- */
 
-// A switch for red-green safe colors: the site's greens turn blue, and every
-// embedded app switches to its own red-green safe mode. It's remembered.
+// A switch for red-green safe colors: the site's greens turn blue, every
+// embedded app switches to its own red-green safe mode, and the stills shown
+// on narrow screens swap to their red-green safe captures. It's remembered.
 const VISION_KEY = "mergetray.site.vision";
 
 function mountVision(section) {
@@ -404,6 +544,7 @@ function mountVision(section) {
     document.documentElement.dataset.vision = value;
     toggle.setAttribute("aria-checked", String(value === "red_green"));
     for (const frame of frames()) tell(frame);
+    for (const still of section.querySelectorAll(".app-shot[data-shown]")) showShot(still);
   };
   let saved = null;
   try {

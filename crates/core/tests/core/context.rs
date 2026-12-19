@@ -276,14 +276,6 @@ fn only_people_edit_and_decide_and_only_open_sessions_edit_as_agents() {
             revision: 1,
             base_revision: 1,
         },
-        Action::AgentEditContext {
-            stream_id: other,
-            doc: None,
-            section: None,
-            edit: replace("Elsewhere"),
-            reason: String::new(),
-            base_revision: 0,
-        },
     ] {
         let error = h.core.dispatch(agent(&session), action).unwrap_err();
         assert!(
@@ -291,6 +283,27 @@ fn only_people_edit_and_decide_and_only_open_sessions_edit_as_agents() {
             "{error}"
         );
     }
+    h.set_cross_stream_and_automation_mcp(false);
+    let cross_stream_denied = h
+        .core
+        .dispatch(
+            agent(&session),
+            Action::AgentEditContext {
+                stream_id: other,
+                doc: None,
+                section: Some("Approach".to_owned()),
+                edit: replace("Elsewhere"),
+                reason: String::new(),
+                base_revision: 0,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        cross_stream_denied
+            .to_string()
+            .contains("must be in this session's stream tree"),
+        "{cross_stream_denied}"
+    );
     let person = h.dispatch(Action::AgentEditContext {
         stream_id: stream,
         doc: None,
@@ -404,7 +417,8 @@ fn an_agent_adds_an_image_to_its_own_streams_context() {
         "data:image/png;base64,cG5n"
     );
 
-    // Not another stream's doc.
+    // Not another stream's doc outside the session's stream tree when cross-stream orchestration is off.
+    h.set_cross_stream_and_automation_mcp(false);
     let elsewhere = add(other, &shot).unwrap_err();
     assert!(
         !matches!(elsewhere, CoreError::NotFound { .. }),
@@ -742,4 +756,112 @@ fn automatic_steps_add_context_images_and_observation_sessions_cannot() {
     assert_eq!(record.kind, "add_context_image");
     assert_eq!(record.status, ActionStatus::Failed);
     assert_eq!(record.actor_session_id, Some(observing.id));
+}
+
+#[test]
+fn session_mcp_adds_context_image_for_another_stream_in_scope() {
+    let h = harness();
+    h.set_cross_stream_and_automation_mcp(false);
+    let fixture = h.register_clone("widgets");
+    let parent = h.create("Parent stream", Some(fixture.repository), None);
+    let child = h.create("Child stream", Some(fixture.repository), Some(parent));
+    let unrelated = h.create("Unrelated stream", Some(fixture.repository), None);
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+
+    let (session, _) = h.start_session(parent, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let token = external_actions::read_thread_token(&sessions::thread_start_params(&session));
+    let socket = h.worktrees.path().join("context-image-scope.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    // Worktree image copied into child stream is readable under child, not parent.
+    let worktree = PathBuf::from(&h.detail(parent).environment.unwrap().environment.path);
+    let shot = worktree.join("child-shot.png");
+    std::fs::write(&shot, b"png-child").unwrap();
+
+    let added = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({
+            "streamId": child,
+            "path": shot.to_str().unwrap(),
+        }),
+    ));
+    let stored = added["path"].as_str().unwrap();
+    assert_eq!(added["markdown"], format!("![]({stored})"));
+    assert_eq!(
+        h.core.context_image(child, stored).unwrap(),
+        "data:image/png;base64,cG5nLWNoaWxk"
+    );
+    assert!(
+        h.core.context_image(parent, stored).is_err(),
+        "image-serving boundary must reject reading child's image under parent"
+    );
+
+    // Outside-worktree image targeting child requires human approval, then copies into child.
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("external.png");
+    std::fs::write(&external, b"png-ext").unwrap();
+    let pending = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({
+            "streamId": child,
+            "path": external.to_str().unwrap(),
+        }),
+    ));
+    assert_eq!(pending["status"], "approval_required", "{pending}");
+    let approval_id =
+        mergetray_core::ids::ApprovalId::parse(pending["approvalId"].as_str().unwrap()).unwrap();
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id,
+            decision: mergetray_core::sessions::ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let claimed = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({
+            "streamId": child,
+            "path": external.to_str().unwrap(),
+        }),
+    ));
+    let claimed_path = claimed["path"].as_str().unwrap();
+    assert_eq!(
+        h.core.context_image(child, claimed_path).unwrap(),
+        "data:image/png;base64,cG5nLWV4dA=="
+    );
+    assert!(h.core.context_image(parent, claimed_path).is_err());
+
+    // Unrelated stream is refused when cross-stream orchestration is off, and Oracle is always refused.
+    let denied_unrelated = tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({
+            "streamId": unrelated,
+            "path": shot.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(
+        denied_unrelated["result"]["isError"], true,
+        "{denied_unrelated}"
+    );
+    let denied_oracle = tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({
+            "streamId": oracle_id,
+            "path": shot.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(denied_oracle["result"]["isError"], true, "{denied_oracle}");
 }

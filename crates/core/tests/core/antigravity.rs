@@ -607,3 +607,113 @@ fn antigravity_rpc_and_process_errors_map_to_tool_api_error_kind() {
     );
     assert_eq!(ApiError::from(mode_error).kind, ApiErrorKind::Invalid);
 }
+
+#[test]
+fn antigravity_full_access_auto_approves_acp_permission_requests() {
+    let h = harness();
+    let (_fixture, stream) = antigravity_stream(&h, "Full access auto approve");
+    let session = h
+        .start_antigravity(
+            stream,
+            "ask-mcp mcp_mergetray_list_streams",
+            Some(ApprovalLevel::AntigravityFullAccess),
+        )
+        .unwrap();
+    let detail = h.wait_for_antigravity_turns(session.id, 1);
+    assert_eq!(detail.summary.session.state, SessionState::Idle);
+    assert!(
+        detail.approvals.is_empty(),
+        "Full access should auto-approve ACP permission prompts without creating approval cards: {:?}",
+        detail.approvals
+    );
+    assert!(
+        answers(&detail)
+            .iter()
+            .any(|text| text.contains("Approved")),
+        "expected approved completion, got {:?}",
+        answers(&detail)
+    );
+}
+
+#[test]
+fn antigravity_emulates_approve_for_session_for_commands_and_tools() {
+    let h = harness();
+    let (_fixture, stream) = antigravity_stream(&h, "Session approval");
+
+    // Approve once does NOT suppress the next matching request.
+    let session = h
+        .start_antigravity(stream, "ask-cmd git status", None)
+        .unwrap();
+    let first = h.resolve_pending_antigravity_approval(session.id, ApprovalDecision::Accept);
+    assert_eq!(first.request.command.as_deref(), Some("git status"));
+    let _first_turn = h.wait_for_antigravity_turns(session.id, 1);
+
+    let _sent = h.follow_up(session.id, "ask-cmd git status").unwrap();
+    let second =
+        h.resolve_pending_antigravity_approval(session.id, ApprovalDecision::AcceptForSession);
+    assert_eq!(second.request.command.as_deref(), Some("git status"));
+    let _second_turn = h.wait_for_antigravity_turns(session.id, 2);
+
+    // Matching command prefix is now auto-approved without prompting.
+    let _sent = h.follow_up(session.id, "ask-cmd git status -s").unwrap();
+    let third = h.wait_for_antigravity_turns(session.id, 3);
+    assert_eq!(third.summary.session.state, SessionState::Idle);
+    assert_eq!(third.approvals.len(), 2);
+    assert_eq!(answers(&third)[2], "Approved");
+
+    // Different subcommand and chained shell command STILL prompt.
+    let _sent = h.follow_up(session.id, "ask-cmd git push --force").unwrap();
+    let push = h.resolve_pending_antigravity_approval(session.id, ApprovalDecision::Decline);
+    assert_eq!(push.request.command.as_deref(), Some("git push --force"));
+    let _fourth_turn = h.wait_for_antigravity_turns(session.id, 4);
+
+    let _sent = h
+        .follow_up(session.id, "ask-cmd git status && rm -rf /")
+        .unwrap();
+    let chained = h.resolve_pending_antigravity_approval(session.id, ApprovalDecision::Decline);
+    assert_eq!(
+        chained.request.command.as_deref(),
+        Some("git status && rm -rf /")
+    );
+    let _fifth_turn = h.wait_for_antigravity_turns(session.id, 5);
+
+    // Non-command tools match by tool name and do not approve other tools.
+    let _sent = h
+        .follow_up(session.id, "ask-mcp mcp_mergetray_read_context")
+        .unwrap();
+    let _mcp_read =
+        h.resolve_pending_antigravity_approval(session.id, ApprovalDecision::AcceptForSession);
+    let _sixth_turn = h.wait_for_antigravity_turns(session.id, 6);
+
+    let _sent = h
+        .follow_up(session.id, "ask-mcp mcp_mergetray_read_context")
+        .unwrap();
+    let seventh = h.wait_for_antigravity_turns(session.id, 7);
+    assert_eq!(seventh.approvals.len(), 5);
+    assert_eq!(answers(&seventh)[6], "Approved");
+
+    let _sent = h
+        .follow_up(session.id, "ask-mcp mcp_mergetray_edit_context")
+        .unwrap();
+    let _mcp_edit = h.resolve_pending_antigravity_approval(session.id, ApprovalDecision::Decline);
+    let _eighth_turn = h.wait_for_antigravity_turns(session.id, 8);
+
+    // Session approvals survive an `agy` process restart on resume.
+    let _ended = h
+        .dispatch(Action::EndSession {
+            session_id: session.id,
+        })
+        .unwrap();
+    let _sent = h.follow_up(session.id, "ask-cmd git status -s").unwrap();
+    let resumed = h.wait_for_antigravity_turns(session.id, 9);
+    assert_eq!(resumed.summary.session.state, SessionState::Idle);
+    assert_eq!(resumed.approvals.len(), 6);
+    assert_eq!(answers(&resumed)[8], "Approved");
+
+    // A separate session does not inherit the first session's approvals.
+    let other = h
+        .start_antigravity(stream, "ask-cmd git status -s", None)
+        .unwrap();
+    let _other_prompt = h.resolve_pending_antigravity_approval(other.id, ApprovalDecision::Decline);
+    let _other_turn = h.wait_for_antigravity_turns(other.id, 1);
+}

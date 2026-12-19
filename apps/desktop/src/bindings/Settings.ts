@@ -5,6 +5,7 @@ import type { ColorVision } from "./ColorVision";
 import type { HiddenModel } from "./HiddenModel";
 import type { LaunchTelemetry } from "./LaunchTelemetry";
 import type { ModelSelection } from "./ModelSelection";
+import type { OracleConfig } from "./OracleConfig";
 import type { SessionProvider } from "./SessionProvider";
 import type { SessionReuse } from "./SessionReuse";
 import type { ThemeMode } from "./ThemeMode";
@@ -46,4 +47,4 @@ allowAutomaticFullAccess: boolean,
 /**
  * Alpha features the person turned on. Each is off until then.
  */
-alphaFeatures: Array<AlphaFeature>, workflowClassifier: WorkflowClassifier | null, hiddenModels: Array<HiddenModel>, modelSelections: Array<ModelSelection>, approvalLevels: Array<AgentApprovalLevel>, sessionReuse: Array<SessionReuse>, launchTelemetry: LaunchTelemetry, };
+alphaFeatures: Array<AlphaFeature>, workflowClassifier: WorkflowClassifier | null, oracle: OracleConfig | null, hiddenModels: Array<HiddenModel>, modelSelections: Array<ModelSelection>, approvalLevels: Array<AgentApprovalLevel>, sessionReuse: Array<SessionReuse>, launchTelemetry: LaunchTelemetry, };

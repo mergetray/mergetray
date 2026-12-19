@@ -801,6 +801,269 @@ fn is_mergetray_mcp_tool(tool: &Value, task: Option<&AgentTask>) -> bool {
             .is_some_and(|name| crate::external_actions::is_session_tool(name, scope))
 }
 
+/// Stable key for emulating "Approve for session" when `agy acp` only offers
+/// `allow_once`. Commands match a safe program (or subcommand) prefix for
+/// simple single commands and fall back to exact command text for compound,
+/// shell-wrapper, or destructive commands. Non-command tools match by
+/// `(kind, name)`, falling back to `(kind, title)`.
+fn session_approval_key(tool: &Value) -> Option<String> {
+    if field(tool, "kind") == "execute" {
+        let command = command_text(tool).as_str()?.trim();
+        if command.is_empty() {
+            return None;
+        }
+        return Some(command_approval_key(command));
+    }
+    let kind = field(tool, "kind").as_str().unwrap_or_default();
+    if let Some(name) = field(tool, "name")
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return Some(format!("tool:name:{kind}\0{name}"));
+    }
+    field(tool, "title")
+        .as_str()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(|title| format!("tool:title:{kind}\0{title}"))
+}
+
+fn command_approval_key(command: &str) -> String {
+    let exact = || format!("cmd:exact:{command}");
+    let Some(words) = split_simple_command(command) else {
+        return exact();
+    };
+    let Some(program) = words.first() else {
+        return exact();
+    };
+    if program.contains('=') {
+        return exact();
+    }
+    let basename = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    if is_exact_only_command(basename) {
+        return exact();
+    }
+    if basename == "gh" {
+        let Some(sub) = words.get(1).filter(|arg| !arg.starts_with('-')) else {
+            return exact();
+        };
+        if sub == "api" {
+            return exact();
+        }
+        if words.len() == 2 {
+            return format!("cmd:prefix2:{program}\0{sub}");
+        }
+        if let Some(action) = words.get(2).filter(|arg| !arg.starts_with('-')) {
+            return format!("cmd:prefix3:{program}\0{sub}\0{action}");
+        }
+        return exact();
+    }
+    if is_subcommand_cli(basename) {
+        let Some(sub) = words.get(1).filter(|arg| !arg.starts_with('-')) else {
+            return exact();
+        };
+        if is_exact_only_subcommand(basename, sub) {
+            return exact();
+        }
+        if is_script_runner_subcommand(basename, sub) {
+            return words
+                .get(2)
+                .filter(|arg| !arg.starts_with('-'))
+                .map_or_else(exact, |script| {
+                    format!("cmd:prefix3:{program}\0{sub}\0{script}")
+                });
+        }
+        return format!("cmd:prefix2:{program}\0{sub}");
+    }
+    format!("cmd:prefix1:{program}")
+}
+
+fn is_exact_only_command(basename: &str) -> bool {
+    matches!(
+        basename,
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "eval"
+            | "exec"
+            | "source"
+            | "."
+            | "command"
+            | "env"
+            | "sudo"
+            | "su"
+            | "doas"
+            | "xargs"
+            | "nohup"
+            | "timeout"
+            | "time"
+            | "nice"
+            | "caffeinate"
+            | "watch"
+            | "npx"
+            | "pnpx"
+            | "bunx"
+            | "make"
+            | "just"
+            | "tee"
+            | "python"
+            | "python3"
+            | "node"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "osascript"
+            | "awk"
+            | "sed"
+            | "find"
+            | "rm"
+            | "rmdir"
+            | "mv"
+            | "chmod"
+            | "chown"
+            | "kill"
+            | "killall"
+            | "pkill"
+            | "dd"
+            | "mkfs"
+            | "curl"
+            | "wget"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "nc"
+            | "ncat"
+    )
+}
+
+fn is_exact_only_subcommand(basename: &str, sub: &str) -> bool {
+    matches!(
+        (basename, sub),
+        ("uv" | "poetry" | "docker" | "kubectl", "run")
+            | (
+                "npm" | "pnpm" | "yarn" | "bun" | "mise" | "docker" | "kubectl",
+                "exec"
+            )
+            | ("pnpm" | "yarn", "dlx")
+            | ("bun", "x")
+    )
+}
+
+fn is_script_runner_subcommand(basename: &str, sub: &str) -> bool {
+    matches!(
+        (basename, sub),
+        ("npm" | "pnpm" | "yarn" | "bun" | "mise", "run")
+    )
+}
+
+fn is_subcommand_cli(basename: &str) -> bool {
+    matches!(
+        basename,
+        "git"
+            | "cargo"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "docker"
+            | "kubectl"
+            | "brew"
+            | "rustup"
+            | "go"
+            | "uv"
+            | "pip"
+            | "pip3"
+            | "poetry"
+            | "mise"
+            | "asdf"
+            | "jj"
+            | "hg"
+            | "systemctl"
+            | "launchctl"
+            | "diskutil"
+            | "defaults"
+            | "xcodebuild"
+            | "xcrun"
+            | "swift"
+            | "tauri"
+            | "agy"
+            | "codex"
+            | "claude"
+            | "pi"
+    )
+}
+
+/// Splits a simple single shell command into words, returning `None` if it uses
+/// chaining, redirection, command substitution, escapes, or unclosed quotes.
+fn split_simple_command(command: &str) -> Option<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote = Quote::None;
+
+    for ch in command.chars() {
+        match quote {
+            Quote::Single => {
+                if ch == '\'' {
+                    quote = Quote::None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Quote::Double => match ch {
+                '"' => quote = Quote::None,
+                '`' | '$' | '\\' | '\n' | '\r' => return None,
+                _ => current.push(ch),
+            },
+            Quote::None => match ch {
+                '\'' => {
+                    quote = Quote::Single;
+                    in_word = true;
+                }
+                '"' => {
+                    quote = Quote::Double;
+                    in_word = true;
+                }
+                '|' | '&' | ';' | '>' | '<' | '`' | '(' | ')' | '{' | '}' | '\\' | '$' | '\n'
+                | '\r' => return None,
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    in_word = true;
+                }
+            },
+        }
+    }
+
+    if quote != Quote::None {
+        return None;
+    }
+    if in_word {
+        words.push(current);
+    }
+    (!words.is_empty()).then_some(words)
+}
+
 impl SessionRuntime {
     fn on_antigravity(&self, process: &Antigravity, incoming: Incoming) {
         let id = process.session_id;
@@ -939,11 +1202,21 @@ impl SessionRuntime {
         {
             return Ok(false);
         }
-        let session = {
+        let tool = field(params, "toolCall");
+        let session_key = session_approval_key(tool);
+        let (session, approved_for_session) = {
             let Some(conn) = self.writable()? else {
                 return Ok(false);
             };
-            store::require_session(&conn, process.session_id)?
+            let session = store::require_session(&conn, process.session_id)?;
+            let approved = if session.execution_policy.is_ordinary()
+                && let Some(key) = session_key.as_deref()
+            {
+                store::session_has_approval_key(&conn, process.session_id, key)?
+            } else {
+                false
+            };
+            (session, approved)
         };
         let Some(turn_id) = session.current_turn_id else {
             return Ok(false);
@@ -952,7 +1225,6 @@ impl SessionRuntime {
             // Automatic steps run unattended: allow MergeTray's own session MCP tools
             // (MergeTray checks the session's policy on every MCP call) and decline all
             // other permission escalation prompts.
-            let tool = field(params, "toolCall");
             let decision = if process.has_control_server
                 && is_mergetray_mcp_tool(tool, session.task.as_ref())
             {
@@ -963,7 +1235,18 @@ impl SessionRuntime {
             process.respond(request_id, &decision)?;
             return Ok(true);
         }
-        let tool = field(params, "toolCall");
+        if (session.execution_policy.is_ordinary()
+            && session.approval_level == Some(ApprovalLevel::AntigravityFullAccess))
+            || approved_for_session
+        {
+            // Antigravity ACP can still send session/request_permission (e.g. for MCP tools)
+            // even with --dangerously-skip-permissions; honor explicit Full access and
+            // per-session approvals here while MergeTray's own MCP policy and human
+            // workflow approval gates remain enforced.
+            let decision = select_permission(params, &["allow_always", "allow_once"]);
+            process.respond(request_id, &decision)?;
+            return Ok(true);
+        }
         let command = field(tool, "kind") == "execute";
         self.record_approval(&store::NewApproval {
             id: ApprovalId::generate(),
@@ -982,6 +1265,9 @@ impl SessionRuntime {
                 "reason":(!command).then(|| field(tool, "title")),
                 "permissions":(!command).then(|| field(tool, "rawInput")),
                 "options":field(params, "options"),
+                "toolKind":field(tool, "kind"),
+                "toolName":field(tool, "name"),
+                "sessionApprovalKey":session_key,
             }),
             created_at: self.clock.now(),
         })
@@ -1275,5 +1561,203 @@ mod tests {
             let api = ApiError::from(CoreError::from(error));
             assert_eq!(api.kind, ApiErrorKind::Tool);
         }
+    }
+
+    fn command_tool(line: &str) -> serde_json::Value {
+        json!({
+            "kind": "execute",
+            "name": "run_command",
+            "title": line,
+            "rawInput": { "CommandLine": line },
+        })
+    }
+
+    #[test]
+    fn session_approval_key_matches_safe_command_prefixes_and_isolates_risky_ones() {
+        use super::session_approval_key;
+
+        // Simple single-purpose commands match by program name, including quoted args.
+        assert_eq!(
+            session_approval_key(&command_tool("ls -la")),
+            session_approval_key(&command_tool("ls src/"))
+        );
+        assert_eq!(
+            session_approval_key(&command_tool("rg -n \"foo bar\" crates/")),
+            session_approval_key(&command_tool("rg -n 'baz' apps/"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("ls -la")),
+            session_approval_key(&command_tool("cat README.md"))
+        );
+
+        // Multi-subcommand CLIs match on (program, subcommand), not across subcommands.
+        assert_eq!(
+            session_approval_key(&command_tool("git status")),
+            session_approval_key(&command_tool("git status -s"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("git status")),
+            session_approval_key(&command_tool("git push --force"))
+        );
+        assert_eq!(
+            session_approval_key(&command_tool("cargo test -p mergetray-core")),
+            session_approval_key(&command_tool("cargo test --lib"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("cargo test")),
+            session_approval_key(&command_tool("cargo publish"))
+        );
+        assert_eq!(
+            session_approval_key(&command_tool("gh pr view 123")),
+            session_approval_key(&command_tool("gh pr view 456"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("gh pr view 123")),
+            session_approval_key(&command_tool("gh pr merge 123"))
+        );
+
+        // Shell chaining, redirection, substitution, and wrappers only match the exact command.
+        assert_ne!(
+            session_approval_key(&command_tool("ls -la")),
+            session_approval_key(&command_tool("ls && rm -rf /"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("ls -la")),
+            session_approval_key(&command_tool("ls; rm -rf /"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("ls -la")),
+            session_approval_key(&command_tool("ls | sh"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("ls -la")),
+            session_approval_key(&command_tool("ls \"$(rm -rf /)\""))
+        );
+        assert_eq!(
+            session_approval_key(&command_tool("ls && pwd")),
+            session_approval_key(&command_tool("ls && pwd"))
+        );
+
+        // Denylisted wrappers and destructive commands only match exact text (including by path).
+        assert_ne!(
+            session_approval_key(&command_tool("rm foo.txt")),
+            session_approval_key(&command_tool("rm -rf /"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("/bin/sh -c 'echo hi'")),
+            session_approval_key(&command_tool("/bin/sh -c 'rm -rf /'"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("python3 -c 'print(1)'")),
+            session_approval_key(&command_tool("python3 -c 'import os'"))
+        );
+        assert_eq!(
+            session_approval_key(&command_tool("rm foo.txt")),
+            session_approval_key(&command_tool("rm foo.txt"))
+        );
+        assert_eq!(session_approval_key(&command_tool("   ")), None);
+    }
+
+    #[test]
+    fn session_approval_key_isolates_gh_flags_and_api() {
+        use super::session_approval_key;
+
+        // `gh` commands with flags before the action and `gh api` must not collapse to `prefix2`.
+        assert_ne!(
+            session_approval_key(&command_tool("gh pr -R owner/repo view 123")),
+            session_approval_key(&command_tool("gh pr -R owner/repo merge 123"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("gh pr --help")),
+            session_approval_key(&command_tool("gh pr -R owner/repo merge 123"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("gh api -X GET /repos/owner/repo")),
+            session_approval_key(&command_tool("gh api -X DELETE /repos/owner/repo"))
+        );
+        assert_ne!(
+            session_approval_key(&command_tool("gh api /repos/owner/repo")),
+            session_approval_key(&command_tool("gh api /repos/owner/repo -X DELETE"))
+        );
+        assert_eq!(
+            session_approval_key(&command_tool("gh status")),
+            session_approval_key(&command_tool("gh status"))
+        );
+    }
+
+    #[test]
+    fn session_approval_key_isolates_wrapper_and_runner_commands() {
+        use super::session_approval_key;
+
+        // Script-runner subcommands match on (program, run, script) and isolate different scripts.
+        assert_eq!(
+            session_approval_key(&command_tool("pnpm run test")),
+            session_approval_key(&command_tool("pnpm run test -- --watch"))
+        );
+        for (a, b) in [
+            ("pnpm run test", "pnpm run deploy"),
+            ("npm run test", "npm run deploy"),
+            ("yarn run test", "yarn run deploy"),
+            ("bun run test", "bun run deploy"),
+            ("mise run test", "mise run deploy"),
+            ("pnpm run --silent test", "pnpm run --silent deploy"),
+            ("uv run pytest", "uv run rm -rf /"),
+            ("poetry run pytest", "poetry run rm -rf /"),
+            ("pnpm exec vitest", "pnpm exec rm -rf /"),
+            ("mise exec -- ls", "mise exec -- rm -rf /"),
+            ("docker exec c1 ls", "docker exec c1 rm -rf /"),
+            ("docker run alpine ls", "docker run alpine rm -rf /"),
+            ("kubectl exec pod -- ls", "kubectl exec pod -- rm -rf /"),
+            ("kubectl run tmp -- ls", "kubectl run tmp -- rm -rf /"),
+            ("command ls", "command rm -rf /"),
+            ("time ls", "time rm -rf /"),
+            ("nice cargo test", "nice rm -rf /"),
+            ("caffeinate cargo test", "caffeinate rm -rf /"),
+            ("npx vitest", "npx rimraf dist"),
+            ("pnpx vitest", "pnpx rimraf dist"),
+            ("bunx vitest", "bunx rimraf dist"),
+            ("make test", "make deploy"),
+            ("just test", "just deploy"),
+            ("tee a.txt", "tee /etc/hosts"),
+        ] {
+            assert_ne!(
+                session_approval_key(&command_tool(a)),
+                session_approval_key(&command_tool(b)),
+                "expected distinct approval keys for `{a}` vs `{b}`"
+            );
+        }
+    }
+
+    #[test]
+    fn session_approval_key_matches_non_command_tools_by_name() {
+        use super::session_approval_key;
+
+        let mcp_read_1 = json!({
+            "kind": "other",
+            "name": "mcp_mergetray_read_context",
+            "title": "Read context",
+            "rawInput": {"a": 1}
+        });
+        let mcp_read_2 = json!({
+            "kind": "other",
+            "name": "mcp_mergetray_read_context",
+            "title": "Read context again",
+            "rawInput": {"a": 2}
+        });
+        let mcp_edit = json!({
+            "kind": "other",
+            "name": "mcp_mergetray_edit_context",
+            "title": "Edit context",
+            "rawInput": {}
+        });
+        assert_eq!(
+            session_approval_key(&mcp_read_1),
+            session_approval_key(&mcp_read_2)
+        );
+        assert_ne!(
+            session_approval_key(&mcp_read_1),
+            session_approval_key(&mcp_edit)
+        );
+        assert_eq!(session_approval_key(&json!({"kind": "other"})), None);
     }
 }

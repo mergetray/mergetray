@@ -14,6 +14,8 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
+  type ComponentProps,
   type ReactNode,
   type RefObject,
   type SetStateAction,
@@ -120,14 +122,44 @@ function readPosition(key: string) {
   return null;
 }
 
-/**
- * Subscribes to a session's live updates from the core: text being
- * written, running items, and finished items added to its cached view.
- */
-export function useLiveTranscript(sessionId: string): Live {
+interface LiveStore {
+  subscribe: (listener: () => void) => () => void;
+  snapshot: () => Live;
+  update: (transform: (current: Live) => Live) => void;
+}
+
+function createLiveStore(): LiveStore {
+  let current: Live = EMPTY_LIVE;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    snapshot: () => current,
+    update: (transform) => {
+      const next = transform(current);
+      if (next === current) return;
+      current = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+/** No-op store for settled turns so their component type never changes on settlement. */
+const EMPTY_LIVE_STORE: LiveStore = {
+  subscribe: () => () => undefined,
+  snapshot: () => EMPTY_LIVE,
+  update: () => undefined,
+};
+
+function useLiveTranscriptStore(sessionId: string): LiveStore {
   const client = useQueryClient();
-  const [streaming, setStreaming] = useState<ReadonlyMap<string, string>>(new Map());
-  const [running, setRunning] = useState<ReadonlyMap<string, SessionItem>>(new Map());
+  // One store per sessionId so streaming updates only re-render subscribed turns.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const store = useMemo(() => createLiveStore(), [sessionId]);
 
   useEffect(() => {
     let disposed = false;
@@ -145,10 +177,12 @@ export function useLiveTranscript(sessionId: string): Live {
       if (pendingDeltas.size === 0) return;
       const batch = [...pendingDeltas.entries()];
       pendingDeltas.clear();
-      setStreaming((current) => {
-        const next = new Map(current);
-        for (const [itemId, delta] of batch) next.set(itemId, (next.get(itemId) ?? "") + delta);
-        return next;
+      store.update((current) => {
+        const streaming = new Map(current.streaming);
+        for (const [itemId, delta] of batch) {
+          streaming.set(itemId, (streaming.get(itemId) ?? "") + delta);
+        }
+        return { ...current, streaming };
       });
     };
     const scheduleFlush = () => {
@@ -172,15 +206,23 @@ export function useLiveTranscript(sessionId: string): Live {
           case "snapshot":
             cancelFlush();
             pendingDeltas.clear();
-            setStreaming(new Map(event.streaming.map((entry) => [entry.itemId, entry.text])));
+            store.update((current) => ({
+              ...current,
+              streaming: new Map(event.streaming.map((entry) => [entry.itemId, entry.text])),
+            }));
             break;
           case "item_started":
             if (event.item.type === "agent_message") {
-              setStreaming((current) =>
-                current.has(event.itemId) ? current : new Map(current).set(event.itemId, ""),
+              store.update((current) =>
+                current.streaming.has(event.itemId)
+                  ? current
+                  : { ...current, streaming: new Map(current.streaming).set(event.itemId, "") },
               );
             } else {
-              setRunning((current) => new Map(current).set(event.itemId, event.item));
+              store.update((current) => ({
+                ...current,
+                running: new Map(current.running).set(event.itemId, event.item),
+              }));
             }
             break;
           case "agent_delta":
@@ -190,8 +232,13 @@ export function useLiveTranscript(sessionId: string): Live {
           case "item_completed":
             pendingDeltas.delete(event.record.itemId);
             if (pendingDeltas.size === 0) cancelFlush();
-            setStreaming((current) => without(current, event.record.itemId));
-            setRunning((current) => without(current, event.record.itemId));
+            store.update((current) => {
+              const streaming = without(current.streaming, event.record.itemId);
+              const running = without(current.running, event.record.itemId);
+              return streaming === current.streaming && running === current.running
+                ? current
+                : { streaming, running };
+            });
             client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
               old && !old.items.some((record) => record.itemId === event.record.itemId)
                 ? { ...old, items: [...old.items, event.record] }
@@ -214,9 +261,18 @@ export function useLiveTranscript(sessionId: string): Live {
       pendingDeltas.clear();
       if (token !== null) void backend.detachSession(sessionId, token);
     };
-  }, [sessionId, client]);
+  }, [sessionId, client, store]);
 
-  return useMemo(() => ({ streaming, running }), [streaming, running]);
+  return store;
+}
+
+/**
+ * Subscribes to a session's live updates from the core: text being
+ * written, running items, and finished items added to its cached view.
+ */
+export function useLiveTranscript(sessionId: string): Live {
+  const store = useLiveTranscriptStore(sessionId);
+  return useSyncExternalStore(store.subscribe, store.snapshot, () => EMPTY_LIVE);
 }
 
 /**
@@ -253,6 +309,10 @@ export function SessionView({
   reviewCode,
   onShowComment,
   onShowInCode,
+  hideOptions = false,
+  hideHint = false,
+  configuredChoice,
+  agentLabel,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
@@ -261,6 +321,14 @@ export function SessionView({
   targetTurn?: { turnId?: string } | undefined;
   /** Opens the stream's Code tab, at a file when given. */
   onShowInCode?: ((path?: string) => void) | undefined;
+  /** Hide model, effort, and approval pickers (e.g. Oracle flyout configured in Settings). */
+  hideOptions?: boolean;
+  /** Hide the composer keyboard/command hint line at the bottom. */
+  hideHint?: boolean;
+  /** External model/effort/approval defaults (e.g. from Oracle settings) applied on the next turn. */
+  configuredChoice?: SessionChoice | undefined;
+  /** Override the agent name shown in composer placeholders (e.g. "Oracle"). */
+  agentLabel?: string;
 }) {
   return (
     <ImageSession value={sessionId}>
@@ -271,6 +339,10 @@ export function SessionView({
         reviewCode={reviewCode}
         onShowComment={onShowComment}
         onShowInCode={onShowInCode}
+        hideOptions={hideOptions}
+        hideHint={hideHint}
+        configuredChoice={configuredChoice}
+        agentLabel={agentLabel}
       />
     </ImageSession>
   );
@@ -283,6 +355,10 @@ function SessionContent({
   reviewCode,
   onShowComment,
   onShowInCode,
+  hideOptions,
+  hideHint,
+  configuredChoice,
+  agentLabel,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
@@ -290,6 +366,10 @@ function SessionContent({
   onShowComment: (id: string) => void;
   targetTurn: { turnId?: string } | undefined;
   onShowInCode: ((path?: string) => void) | undefined;
+  hideOptions: boolean;
+  hideHint: boolean;
+  configuredChoice: SessionChoice | undefined;
+  agentLabel: string | undefined;
 }) {
   const detail = useSessionDetail(sessionId);
   const [replyToSend, setReplyToSend] = useState<string | null>(null);
@@ -333,7 +413,7 @@ function SessionContent({
     }
     return cards;
   }, [reviewCode, reviewComments, sessionId, onShowComment]);
-  const live = useLiveTranscript(sessionId);
+  const liveStore = useLiveTranscriptStore(sessionId);
   // A session just started from the middle of the panel fades its first output in.
   const [arriving] = useState(() => isArriving(sessionId));
   useEffect(() => {
@@ -468,18 +548,24 @@ function SessionContent({
     return turns;
   }, [detail.data?.approvals]);
 
-  const contentSize =
-    (detail.data?.items.length ?? 0) +
-    (detail.data?.approvals.length ?? 0) +
-    live.running.size +
-    [...live.streaming.values()].reduce((total, text) => total + text.length, 0);
-  useEffect(() => {
+  const contentSize = (detail.data?.items.length ?? 0) + (detail.data?.approvals.length ?? 0);
+  const pinToBottom = useCallback(() => {
     const element = scroller.current;
-    if (element && following) {
+    if (element) {
       element.scrollTop = element.scrollHeight;
       lastTop.current = element.scrollTop;
     }
-  }, [contentSize, following, detail.isPending, visibleTurn, visibleSession?.session.state]);
+  }, []);
+  useEffect(() => {
+    if (following) pinToBottom();
+  }, [
+    contentSize,
+    following,
+    detail.isPending,
+    visibleTurn,
+    visibleSession?.session.state,
+    pinToBottom,
+  ]);
 
   // Watch new transcript children too, including cards that grow after loading.
   useEffect(() => {
@@ -548,7 +634,15 @@ function SessionContent({
     effort: session.reasoningEffort,
     approvalLevel: session.approvalLevel ?? defaultApproval[session.provider],
   };
-  const picked = choice ?? current;
+  const external: SessionChoice | null =
+    configuredChoice === undefined
+      ? null
+      : {
+          model: configuredChoice.model ?? current.model,
+          effort: configuredChoice.effort ?? current.effort,
+          approvalLevel: configuredChoice.approvalLevel ?? current.approvalLevel,
+        };
+  const picked = choice ?? external ?? current;
   const approvalLevel =
     picked.approvalLevel !== current.approvalLevel ? picked.approvalLevel : undefined;
   const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
@@ -667,34 +761,39 @@ function SessionContent({
           )}
           <ol className="conversation">
             {detail.data.turns.map((turn) => {
+              const isCurrent = turn.turnId === session.currentTurnId;
+              const turnProps = {
+                attached: cardsByTurn.get(turn.turnId)?.attached,
+                outcome: cardsByTurn.get(turn.turnId)?.outcome,
+                onSendReply: sendReply,
+                turn,
+                sessionId,
+                streamId: session.streamId,
+                readable: detail.data.readSources.some(
+                  (source) => source.type === "session_output" && source.turnId === turn.turnId,
+                ),
+                unread: detail.data.unreadSources.some(
+                  (source) => source.type === "session_output" && source.turnId === turn.turnId,
+                ),
+                scroller,
+                records: itemsByTurn.get(turn.turnId) ?? EMPTY_RECORDS,
+                questions: questionsByTurn.get(turn.turnId) ?? EMPTY_QUESTIONS,
+                active: active && isCurrent,
+                state: isCurrent ? session.state : ("idle" as const),
+                agent,
+                provider: session.provider,
+                hideError:
+                  turn === detail.data.turns.at(-1) &&
+                  turn.error === session.stateDetail &&
+                  (session.state === "failed" || session.state === "interrupted"),
+              };
               return (
                 <li key={turn.turnId} id={`turn-${turn.turnId}`}>
-                  <ConversationTurn
-                    attached={cardsByTurn.get(turn.turnId)?.attached}
-                    outcome={cardsByTurn.get(turn.turnId)?.outcome}
-                    onSendReply={sendReply}
-                    turn={turn}
-                    sessionId={sessionId}
-                    streamId={session.streamId}
-                    readable={detail.data.readSources.some(
-                      (source) => source.type === "session_output" && source.turnId === turn.turnId,
-                    )}
-                    unread={detail.data.unreadSources.some(
-                      (source) => source.type === "session_output" && source.turnId === turn.turnId,
-                    )}
-                    scroller={scroller}
-                    records={itemsByTurn.get(turn.turnId) ?? EMPTY_RECORDS}
-                    questions={questionsByTurn.get(turn.turnId) ?? EMPTY_QUESTIONS}
-                    live={turn.turnId === session.currentTurnId ? live : EMPTY_LIVE}
-                    active={active && turn.turnId === session.currentTurnId}
-                    state={turn.turnId === session.currentTurnId ? session.state : "idle"}
-                    agent={agent}
-                    provider={session.provider}
-                    hideError={
-                      turn === detail.data.turns.at(-1) &&
-                      turn.error === session.stateDetail &&
-                      (session.state === "failed" || session.state === "interrupted")
-                    }
+                  <LiveConversationTurn
+                    {...turnProps}
+                    liveStore={isCurrent ? liveStore : EMPTY_LIVE_STORE}
+                    following={isCurrent && following}
+                    onPinBottom={pinToBottom}
                   />
                 </li>
               );
@@ -834,16 +933,26 @@ function SessionContent({
           placeholder={
             active
               ? steerable
-                ? `Steer ${agent} while it works…`
-                : `Queue a message for ${agent}…`
-              : `Send a follow-up to ${agent}…`
+                ? `Steer ${agentLabel ?? agent}…`
+                : `Queue for ${agentLabel ?? agent}…`
+              : agentLabel !== undefined
+                ? `Ask ${agentLabel}…`
+                : `Send a follow-up to ${agent}…`
           }
           label="Follow-up"
-          action={active ? (steerable ? `Steer ${agent}` : `Queue for ${agent}`) : "Send follow-up"}
+          action={
+            active
+              ? steerable
+                ? `Steer ${agentLabel ?? agent}`
+                : `Queue for ${agentLabel ?? agent}`
+              : "Send follow-up"
+          }
           disabled={dispatch.isPending}
           submitting={dispatch.isPending && dispatch.variables.type !== "interrupt_session"}
           interrupting={dispatch.isPending && dispatch.variables.type === "interrupt_session"}
           allowDefault={false}
+          hideOptions={hideOptions}
+          hideHint={hideHint}
           modelDisabled={active}
           onInterrupt={
             active && session.state !== "starting" && session.endedAt === null
@@ -869,6 +978,24 @@ function SessionContent({
     </div>
   );
 }
+
+/** Subscribes only the active turn to live streaming deltas so the composer and older turns stay still. */
+const LiveConversationTurn = memo(function LiveConversationTurn({
+  liveStore,
+  following,
+  onPinBottom,
+  ...props
+}: Omit<ComponentProps<typeof ConversationTurn>, "live"> & {
+  liveStore: LiveStore;
+  following: boolean;
+  onPinBottom: () => void;
+}) {
+  const live = useSyncExternalStore(liveStore.subscribe, liveStore.snapshot, () => EMPTY_LIVE);
+  useEffect(() => {
+    if (liveStore !== EMPTY_LIVE_STORE && following) onPinBottom();
+  }, [liveStore, live, following, onPinBottom]);
+  return <ConversationTurn {...props} live={live} />;
+});
 
 /** Keep the answer in view and the work that led to it one click away. */
 const ConversationTurn = memo(function ConversationTurn({
@@ -963,6 +1090,7 @@ const ConversationTurn = memo(function ConversationTurn({
     };
   }, [readable, unread, hasOutput, scroller, streamId, sessionId, turn.turnId, read]);
   const prompts: SessionItemRecord[] = [];
+  const images: SessionItemRecord[] = [];
   const output: SessionItemRecord[] = [];
   const warnings: SessionItemRecord[] = [];
   const changes: SessionItemRecord[] = [];
@@ -975,8 +1103,9 @@ const ConversationTurn = memo(function ConversationTurn({
       if (prompts.length === 0) prompts.push(record);
       else activity.push(record);
     } else if (item.type === "warning") warnings.push(record);
-    else if (item.type === "tool_image" || (item.type === "agent_message" && item.finalAnswer))
-      output.push(record);
+    // Images sit above the work so live activity streams below them.
+    else if (item.type === "tool_image") images.push(record);
+    else if (item.type === "agent_message" && item.finalAnswer) output.push(record);
     else if (item.type === "file_change" || item.type === "turn_diff") changes.push(record);
     else activity.push(record);
   }
@@ -1060,6 +1189,9 @@ const ConversationTurn = memo(function ConversationTurn({
       ))}
       {attached}
       {warnings.map((record) => (
+        <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
+      ))}
+      {images.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
       ))}
       <Disclosure
@@ -1516,7 +1648,7 @@ function StatusMark({ status }: { status: ItemStatus }) {
   }
 }
 
-function TranscriptItem({
+const TranscriptItem = memo(function TranscriptItem({
   item,
   agent,
   live = false,
@@ -1561,7 +1693,7 @@ function TranscriptItem({
             .join(" ")}
         >
           <span className="message-author">{agent}</span>
-          <Prose text={item.text} muted={!item.finalAnswer} />
+          <Prose text={item.text} muted={!item.finalAnswer} streaming={live} />
           {item.finalAnswer && (
             <CopyMessage text={item.text}>
               {onSendReply && (
@@ -1699,7 +1831,7 @@ function TranscriptItem({
         </div>
       );
   }
-}
+});
 
 /** Reasoning: a few lines by default, the rest on request. */
 function Reasoning({

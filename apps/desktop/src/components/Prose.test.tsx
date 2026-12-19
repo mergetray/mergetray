@@ -57,4 +57,20 @@ describe("Prose", () => {
     expect(parseSessionFileLink("javascript:alert(1)")).toBeNull();
     expect(parseSessionFileLink("%E0%A4%A")).toBeNull();
   });
+
+  it("highlights closed code blocks while deferring unclosed blocks during streaming", () => {
+    const markdown = ["```js", "const done = 1;", "```", "", "```js", "const inProgress = 2;"].join(
+      "\n",
+    );
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <Prose text={markdown} streaming />
+      </QueryClientProvider>,
+    );
+    const codeBlocks = html.match(/<pre class="prose-code">[\s\S]*?<\/pre>/g) ?? [];
+    expect(codeBlocks).toHaveLength(2);
+    expect(codeBlocks[0]).toContain('class="hljs-keyword"');
+    expect(codeBlocks[1]).not.toContain('class="hljs-keyword"');
+    expect(codeBlocks[1]).toContain("const inProgress = 2;");
+  });
 });

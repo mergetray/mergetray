@@ -2017,6 +2017,9 @@ fn attached_run_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 
 /// Why the stream's workflow stopped for the person.
 pub(crate) fn workflow_stopped_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
+    if agent_is_working(facts) {
+        return;
+    }
     if let Some(RunActivity::Stopped(reason)) = &facts.attached_run {
         out.push(result(
             ReadinessCategory::NeedsYou,
@@ -2831,6 +2834,38 @@ mod tests {
         };
         assert_eq!(
             crate::status::project(&alongside_working, None).group,
+            Some(InboxGroup::NeedsYou)
+        );
+    }
+
+    #[test]
+    fn stopped_workflow_does_not_override_working_agent() {
+        use crate::status::InboxGroup;
+        use crate::workflows::attached::RunActivity;
+
+        let working = Facts {
+            attached_run: Some(RunActivity::Stopped(
+                "The agent finished without reporting review completion.".to_owned(),
+            )),
+            sessions: vec![session(SessionState::Working, 0)],
+            ..facts()
+        };
+        assert_eq!(evaluate(&working).rule, RuleId::SessionWorking);
+        assert_eq!(
+            crate::status::project(&working, None).group,
+            Some(InboxGroup::Working)
+        );
+
+        let idle = Facts {
+            attached_run: Some(RunActivity::Stopped(
+                "The agent finished without reporting review completion.".to_owned(),
+            )),
+            sessions: vec![session(SessionState::Idle, 0)],
+            ..facts()
+        };
+        assert_eq!(evaluate(&idle).rule, RuleId::WorkflowStopped);
+        assert_eq!(
+            crate::status::project(&idle, None).group,
             Some(InboxGroup::NeedsYou)
         );
     }

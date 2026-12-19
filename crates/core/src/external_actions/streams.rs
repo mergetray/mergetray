@@ -55,6 +55,9 @@ enum ToolCall {
     RefreshPullRequest {
         stream_id: Option<StreamId>,
     },
+    ListPendingApprovals {
+        stream_id: Option<StreamId>,
+    },
 }
 
 const fn default_true() -> bool {
@@ -112,6 +115,9 @@ pub(super) fn call(
         ToolCall::RefreshPullRequest { stream_id } => {
             let target_id = super::resolve_read_stream(core, root_id, scope, stream_id)?;
             refresh_pull_request(core, session_id, target_id)
+        }
+        ToolCall::ListPendingApprovals { stream_id } => {
+            list_pending_approvals(core, root_id, scope, stream_id)
         }
     }
 }
@@ -627,4 +633,234 @@ fn pull_request_detail_json(
         let _previous = object.insert("createdAt".to_owned(), json!(pull.created_at));
     }
     Ok(value)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "collects pending session approvals, workflow human-review gates, and waiting stream runs under one connection guard"
+)]
+fn list_pending_approvals(
+    core: &Core,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    stream_id: Option<StreamId>,
+) -> Result<Value, CoreError> {
+    let conn = core.lock()?;
+
+    // Snapshot stream hierarchy, titles, and origins under the same connection
+    // guard as the pending-decision reads so stream moves cannot widen scope.
+    let mut stream_stmt = conn.prepare("SELECT id, parent_id, title, origin FROM streams")?;
+    let stream_rows = stream_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, StreamId>(0)?,
+                row.get::<_, Option<StreamId>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, crate::domain::StreamOrigin>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stream_stmt);
+
+    let mut parents: HashMap<StreamId, Option<StreamId>> =
+        HashMap::with_capacity(stream_rows.len());
+    let mut stream_titles: HashMap<StreamId, String> = HashMap::with_capacity(stream_rows.len());
+    let mut oracle_streams: HashSet<StreamId> = HashSet::new();
+    for (id, parent_id, title, origin) in stream_rows {
+        let _prev_parent = parents.insert(id, parent_id);
+        let _prev_title = stream_titles.insert(id, title);
+        if origin == crate::domain::StreamOrigin::Oracle {
+            let _inserted = oracle_streams.insert(id);
+        }
+    }
+
+    let in_caller_tree = |candidate: StreamId| -> bool {
+        let mut cursor = Some(candidate);
+        let mut depth = 0_usize;
+        while let Some(id) = cursor {
+            if id == root_id {
+                return true;
+            }
+            depth += 1;
+            if depth > parents.len() {
+                return false;
+            }
+            cursor = parents.get(&id).copied().flatten();
+        }
+        false
+    };
+
+    let target_filter = match stream_id {
+        Some(target_id) if target_id == root_id => Some(target_id),
+        Some(_) if !scope.ordinary => {
+            return Err(CoreError::invalid(
+                "An automatic step can only read its own stream.",
+            ));
+        }
+        Some(target_id) if scope.cross_stream_reads => {
+            if !parents.contains_key(&target_id) {
+                return Err(CoreError::not_found("Stream", &target_id));
+            }
+            if oracle_streams.contains(&target_id) {
+                return Err(CoreError::invalid(
+                    "The Oracle system stream cannot be read by another session.",
+                ));
+            }
+            Some(target_id)
+        }
+        Some(target_id) => {
+            if !parents.contains_key(&target_id) {
+                return Err(CoreError::not_found("Stream", &target_id));
+            }
+            if !in_caller_tree(target_id) {
+                return Err(CoreError::invalid(
+                    "This session can only read streams in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
+                ));
+            }
+            Some(target_id)
+        }
+        None => None,
+    };
+
+    let allowed_tree = (!scope.cross_stream_reads).then(|| {
+        parents
+            .keys()
+            .copied()
+            .filter(|&id| in_caller_tree(id))
+            .collect::<HashSet<_>>()
+    });
+    let stream_allowed = |id: StreamId| -> bool {
+        !oracle_streams.contains(&id)
+            && target_filter.is_none_or(|filter| filter == id)
+            && allowed_tree
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&id))
+    };
+
+    // 1. Pending session approvals (command, file change, permissions, question, workflow change, context image).
+    let session_approvals: Vec<Value> = crate::sessions::store::pending_approvals(&conn)?
+        .into_iter()
+        .filter(|(sid, _, _)| stream_allowed(*sid))
+        .map(|(sid, stream_title, approval)| {
+            json!({
+                "approvalId": approval.id,
+                "sessionId": approval.session_id,
+                "streamId": sid,
+                "streamTitle": stream_title,
+                "turnId": approval.turn_id,
+                "kind": approval.kind,
+                "command": approval.request.command,
+                "cwd": approval.request.cwd,
+                "reason": approval.request.reason,
+                "path": approval.request.path,
+                "questions": approval.request.questions,
+                "createdAt": approval.created_at,
+                "humanOnly": true,
+            })
+        })
+        .collect();
+
+    // 2. Active workflow runs paused at a HumanReview gate (excluding Oracle-bound runs).
+    let mut wf_stmt = conn.prepare(
+        "SELECT wr.run_json
+         FROM workflow_runs wr
+         LEFT JOIN streams st ON st.id = wr.stream_id
+         WHERE wr.status = 'review'
+           AND (st.origin IS NULL OR st.origin != 'oracle')
+         ORDER BY wr.queued_at ASC, wr.id ASC",
+    )?;
+    let wf_runs = wf_stmt
+        .query_map([], |row| {
+            crate::db::json_column::<crate::workflows::WorkflowRun>(row, 0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut workflow_reviews = Vec::new();
+    for run in wf_runs {
+        if let Some(sid) = run.stream_id {
+            if !stream_allowed(sid) {
+                continue;
+            }
+        } else if target_filter.is_some()
+            || (!scope.cross_stream_reads
+                && run.definition.target != crate::workflows::WorkflowTarget::NewStream)
+        {
+            continue;
+        }
+        let Some(node) = run
+            .definition
+            .nodes
+            .iter()
+            .find(|node| node.id == run.cursor)
+        else {
+            continue;
+        };
+        let crate::workflows::NodeBody::HumanReview {
+            question,
+            choices,
+            answer_variable,
+        } = &node.body
+        else {
+            continue;
+        };
+        let step_index = u32::try_from(run.steps.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        workflow_reviews.push(json!({
+            "runId": run.id,
+            "workflowId": run.workflow_id,
+            "workflowName": run.definition.name,
+            "streamId": run.stream_id,
+            "streamTitle": run.stream_id.and_then(|sid| stream_titles.get(&sid)),
+            "nodeId": node.id,
+            "label": node.label,
+            "stepIndex": step_index,
+            "question": question,
+            "choices": choices,
+            "answerVariable": answer_variable,
+            "humanOnly": true,
+        }));
+    }
+
+    // 3. Active attached stream runs waiting for a person.
+    let mut sr_stmt = conn.prepare(
+        "SELECT sr.run_json, st.title
+         FROM stream_runs sr
+         JOIN streams st ON st.id = sr.stream_id
+         WHERE sr.active = 1 AND st.origin != 'oracle'
+           AND json_extract(sr.run_json, '$.state') = 'needs_you'
+         ORDER BY sr.started_at ASC, sr.rowid ASC",
+    )?;
+    let sr_rows = sr_stmt
+        .query_map([], |row| {
+            Ok((
+                crate::db::json_column::<crate::workflows::attached::StreamRun>(row, 0)?,
+                row.get::<_, String>(1)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut stream_run_stops = Vec::new();
+    for (run, stream_title) in sr_rows {
+        if !stream_allowed(run.stream_id) {
+            continue;
+        }
+        let node = run.cursor_node();
+        stream_run_stops.push(json!({
+            "runId": run.id,
+            "workflowId": run.workflow_id,
+            "workflowName": run.definition.name,
+            "streamId": run.stream_id,
+            "streamTitle": stream_title,
+            "nodeId": node.map(|n| n.id.as_str()),
+            "stepLabel": node.map(|n| n.label.as_str()),
+            "detail": run.detail,
+            "held": run.held,
+            "humanOnly": !run.is_retryable_flow_agent_step(),
+        }));
+    }
+
+    let total = session_approvals.len() + workflow_reviews.len() + stream_run_stops.len();
+    Ok(json!({
+        "sessionApprovals": session_approvals,
+        "workflowReviews": workflow_reviews,
+        "streamRunStops": stream_run_stops,
+        "total": total,
+    }))
 }

@@ -23,16 +23,22 @@ export const Prose = memo(function Prose({
   text,
   muted = false,
   onTask = null,
+  streaming = false,
 }: {
   text: string;
   muted?: boolean;
   onTask?: ((index: number, checked: boolean) => void) | null;
+  streaming?: boolean;
 }) {
   const blocks = parseMarkdown(text);
   // Boxes the source scan and the parser disagree on stay read-only.
   const tickable = onTask !== null && countTasks(blocks) === taskBoxes(text).length;
   const tasks: Tasks = { next: 0, onTask: tickable ? onTask : null };
-  return <div className={muted ? "prose prose-muted" : "prose"}>{renderBlocks(blocks, tasks)}</div>;
+  return (
+    <div className={muted ? "prose prose-muted" : "prose"}>
+      {renderBlocks(blocks, tasks, streaming)}
+    </div>
+  );
 });
 
 function countTasks(blocks: readonly Block[]): number {
@@ -46,14 +52,21 @@ function countTasks(blocks: readonly Block[]): number {
   return count;
 }
 
-function renderBlocks(blocks: readonly Block[], tasks: Tasks): ReactNode[] {
-  return blocks.map((block, index) => renderBlock(block, index, tasks));
+function renderBlocks(blocks: readonly Block[], tasks: Tasks, streaming = false): ReactNode[] {
+  return blocks.map((block, index) => renderBlock(block, index, tasks, streaming));
 }
 
-function renderBlock(block: Block, key: number, tasks: Tasks): ReactNode {
+function renderBlock(block: Block, key: number, tasks: Tasks, streaming = false): ReactNode {
   switch (block.kind) {
     case "code":
-      return <CodeBlock key={key} text={block.text} language={block.language} />;
+      return (
+        <CodeBlock
+          key={key}
+          text={block.text}
+          language={block.language}
+          streaming={streaming && block.unclosed === true}
+        />
+      );
     case "paragraph":
       return <p key={key}>{renderInlines(block.parts)}</p>;
     case "table":
@@ -87,7 +100,8 @@ function renderBlock(block: Block, key: number, tasks: Tasks): ReactNode {
     }
     case "list": {
       const items = block.items.map((item, index) => {
-        if (item.checked === null) return <li key={index}>{renderBlocks(item.blocks, tasks)}</li>;
+        if (item.checked === null)
+          return <li key={index}>{renderBlocks(item.blocks, tasks, streaming)}</li>;
         const task = tasks.next;
         tasks.next += 1;
         const { onTask } = tasks;
@@ -103,7 +117,7 @@ function renderBlock(block: Block, key: number, tasks: Tasks): ReactNode {
                 onTask?.(task, checked);
               }}
             />
-            <div>{renderBlocks(item.blocks, tasks)}</div>
+            <div>{renderBlocks(item.blocks, tasks, streaming)}</div>
           </li>
         );
       });
@@ -119,11 +133,11 @@ function renderBlock(block: Block, key: number, tasks: Tasks): ReactNode {
       return (
         <details key={key} open={block.open}>
           <summary>{renderInlines(block.summary)}</summary>
-          {renderBlocks(block.blocks, tasks)}
+          {renderBlocks(block.blocks, tasks, streaming)}
         </details>
       );
     case "quote":
-      return <blockquote key={key}>{renderBlocks(block.blocks, tasks)}</blockquote>;
+      return <blockquote key={key}>{renderBlocks(block.blocks, tasks, streaming)}</blockquote>;
     case "rule":
       return <hr key={key} />;
   }

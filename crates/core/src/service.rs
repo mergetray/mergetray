@@ -598,6 +598,15 @@ impl Core {
                 tracing::info!(%stream_id, %detail, "done stream worktree retained");
             }
         }
+        if matches!(actor, Actor::Agent { .. })
+            && matches!(
+                &result,
+                Ok(ActionOutcome::SharedNodeSaved { .. }
+                    | ActionOutcome::SharedNodeArchived { .. })
+            )
+        {
+            self.notify_change();
+        }
         if result.is_ok() && policy.wakes_runner {
             self.runner_signal.notify();
         }
@@ -701,6 +710,7 @@ impl Core {
                     local_checkout,
                 )
             }
+            Action::EnsureOracleStream => self.ensure_oracle_stream(id, actor),
             Action::EditStream {
                 stream_id,
                 title,
@@ -1386,7 +1396,10 @@ impl Core {
                 node_id,
                 expected_revision,
                 settings,
-            } => self.save_shared_node(id, node_id, expected_revision, settings),
+            } => write_configuration(&|tx| {
+                self.save_shared_node(tx, id, actor, node_id, expected_revision, settings.clone())
+            }),
+            Action::ArchiveSharedNode { node_id } => self.archive_shared_node(id, node_id),
             Action::CancelWorkflowRun { run_id } => {
                 self.stop_workflow_run(id, run_id, StopRequest::Cancel)
             }
@@ -1951,6 +1964,56 @@ impl Core {
             self.naming.push(stream.id, &stream.intent, &stream.title);
         }
         Ok(outcome)
+    }
+
+    fn ensure_oracle_stream(&self, id: ActionId, actor: Actor) -> Result<ActionOutcome, CoreError> {
+        self.commit(id, |tx| {
+            if let Some(stream) = db::load_oracle_stream(tx)? {
+                return Ok(ActionOutcome::OracleStreamReady {
+                    stream,
+                    created: false,
+                });
+            }
+            let now = self.now();
+            let stream = Stream {
+                id: StreamId::generate(),
+                repository_id: None,
+                parent_id: None,
+                title: "Oracle".to_owned(),
+                intent: String::new(),
+                origin: StreamOrigin::Oracle,
+                attention: Attention::Active,
+                parent_relation: crate::domain::ParentRelation::Work,
+                closure: None,
+                snoozed_until: None,
+                snoozed_at: None,
+                snooze_scope: None,
+                woken_at: None,
+                note: None,
+                work_type: None,
+                created_at: now,
+                updated_at: now,
+            };
+            db::insert_stream(tx, &stream)?;
+            crate::context::seed(tx, id, &stream, actor)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream.id),
+                    None,
+                    EventPayload::StreamCreated {
+                        origin: stream.origin,
+                        parent_id: None,
+                        repository_id: None,
+                    },
+                ),
+            )?;
+            Ok(ActionOutcome::OracleStreamReady {
+                stream,
+                created: true,
+            })
+        })
     }
 
     fn edit_stream(

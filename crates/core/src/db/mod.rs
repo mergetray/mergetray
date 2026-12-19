@@ -36,7 +36,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0008_query_indexes.sql"),
     include_str!("migrations/0009_granular_mcp_permissions.sql"),
     include_str!("migrations/0010_planning_sessions.sql"),
-    include_str!("migrations/0011_semi_automatic_archives_merged.sql"),
+    include_str!("migrations/0011_oracle.sql"),
+    include_str!("migrations/0012_shared_node_archive.sql"),
+    include_str!("migrations/0013_semi_automatic_archives_merged.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -885,6 +887,27 @@ pub(crate) fn require_stream(conn: &Connection, id: StreamId) -> Result<Stream, 
     load_stream(conn, id)?.ok_or_else(|| CoreError::not_found("Stream", &id))
 }
 
+pub(crate) fn load_oracle_stream(conn: &Connection) -> Result<Option<Stream>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {STREAM_COLUMNS} FROM streams WHERE origin = 'oracle' LIMIT 1"),
+            [],
+            stream_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn is_oracle_stream(conn: &Connection, id: StreamId) -> Result<bool, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT origin = 'oracle' FROM streams WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// Whether anything besides its events and read marks belongs to the stream.
 pub(crate) fn stream_has_records(conn: &Connection, id: StreamId) -> Result<bool, CoreError> {
     Ok(conn.query_row(
@@ -1666,14 +1689,14 @@ mod tests {
     }
 
     #[test]
-    fn migration_0011_makes_semi_automatic_archive_merged_streams() {
+    fn migration_0013_makes_semi_automatic_archive_merged_streams() {
         const MANUAL: &str = "00000000-0000-7002-8000-000000000001";
         const SEMI: &str = "00000000-0000-7002-8000-000000000002";
         const SAVED: &str = "SELECT definition_json FROM workflows WHERE id = ?1";
         const APPROVED: &str =
             "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
         const RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
-        let mut conn = connection_at_version(10);
+        let mut conn = connection_at_version(12);
         let semi = json_row(&conn, SAVED, SEMI);
         let manual = json_row(&conn, SAVED, MANUAL);
         assert_eq!(merged_resolves(&semi), Some(false));

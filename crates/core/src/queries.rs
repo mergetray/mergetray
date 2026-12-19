@@ -340,6 +340,17 @@ impl Core {
         all_summaries(&conn, self.now())
     }
 
+    /// Returns the hidden singleton Oracle system stream detail, if created.
+    pub fn oracle_stream(&self) -> Result<Option<StreamDetail>, CoreError> {
+        let oracle = {
+            let conn = self.lock()?;
+            db::load_oracle_stream(&conn)?
+        };
+        oracle
+            .map(|stream| self.stream_detail(stream.id))
+            .transpose()
+    }
+
     /// Streams with an active agent session or executing workflow run.
     pub fn working_stream_count(&self) -> Result<usize, CoreError> {
         let conn = self.lock()?;
@@ -1380,30 +1391,52 @@ pub(crate) fn workflow_rule_holds(
     )
 }
 
-/// Whether an automatic State → Action rule may fire. Agent review on your
-/// pull request is offered whenever no agent has reviewed it, but starts on
-/// its own only when it's the stream's next step: not on a draft, while
-/// checks run, or with threads open.
-pub(crate) fn automatic_rule_holds(
-    conn: &Connection,
-    stream_id: StreamId,
-    rule: readiness::RuleId,
-    now: Timestamp,
-) -> Result<bool, CoreError> {
-    if rule != readiness::RuleId::PrAgentReviewNeeded {
-        return workflow_rule_holds(conn, stream_id, rule, now);
+/// Preloaded stream summary and pull request for evaluating multiple readiness
+/// or automatic State → Action rules on the same stream without recomputing
+/// `tree_summaries` once per rule.
+pub(crate) struct StreamRuleContext {
+    summary: StreamSummary,
+    pull: Option<PullRequest>,
+}
+
+impl StreamRuleContext {
+    pub(crate) fn load(
+        conn: &Connection,
+        stream_id: StreamId,
+        now: Timestamp,
+    ) -> Result<Self, CoreError> {
+        let (summaries, mut pulls, _) =
+            tree_summaries_with_code_and_pulls(conn, now, stream_id, None)?;
+        let summary = summaries
+            .into_iter()
+            .find(|summary| summary.stream.id == stream_id)
+            .ok_or_else(|| CoreError::not_found("Stream", &stream_id))?;
+        let pull = pulls
+            .remove(&stream_id)
+            .and_then(|mut list| list.drain(..).next());
+        Ok(Self { summary, pull })
     }
-    let summary = tree_summaries(conn, now, stream_id)?
-        .into_iter()
-        .find(|summary| summary.stream.id == stream_id)
-        .ok_or_else(|| CoreError::not_found("Stream", &stream_id))?;
-    Ok(readiness_holds(&summary, rule)
-        && supplemental_rule_holds(
-            conn,
-            &summary,
-            pull_store::for_stream(conn, stream_id)?.as_ref(),
-            rule,
-        )?)
+
+    pub(crate) const fn pull(&self) -> Option<&PullRequest> {
+        self.pull.as_ref()
+    }
+
+    /// Whether an automatic State → Action rule may fire. Agent review on your
+    /// pull request is offered whenever no agent has reviewed it, but starts on
+    /// its own only when it's the stream's next step: not on a draft, while
+    /// checks run, or with threads open.
+    pub(crate) fn automatic_rule_holds(
+        &self,
+        conn: &Connection,
+        rule: readiness::RuleId,
+    ) -> Result<bool, CoreError> {
+        let holds = supplemental_rule_holds(conn, &self.summary, self.pull.as_ref(), rule)?;
+        if rule == readiness::RuleId::PrAgentReviewNeeded {
+            Ok(readiness_holds(&self.summary, rule) && holds)
+        } else {
+            Ok(holds)
+        }
+    }
 }
 
 fn environment_view(
@@ -1698,62 +1731,119 @@ fn populate_summary(
     Ok(())
 }
 
+fn open_pr_streams_for_workflow(
+    conn: &Connection,
+    definition: &crate::workflows::WorkflowDefinition,
+) -> Result<Vec<Stream>, CoreError> {
+    match definition.target {
+        crate::workflows::WorkflowTarget::Stream { stream_id } => {
+            if pull_store::state_for_stream(conn, stream_id)?
+                != Some(crate::pulls::PullRequestState::Open)
+            {
+                return Ok(Vec::new());
+            }
+            Ok(db::load_stream(conn, stream_id)?.into_iter().collect())
+        }
+        crate::workflows::WorkflowTarget::NewStream
+        | crate::workflows::WorkflowTarget::TriggerStream => {
+            let columns = db::STREAM_COLUMNS
+                .split(", ")
+                .map(|column| format!("s.{column}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if definition.repository_ids.is_empty() {
+                let mut statement = conn.prepare_cached(&format!(
+                    "SELECT {columns} FROM pull_requests pr
+                     JOIN streams s ON s.id = pr.stream_id
+                     WHERE pr.state = 'open'
+                     ORDER BY s.created_at, s.id"
+                ))?;
+                Ok(statement
+                    .query_map([], db::stream_from_row)?
+                    .collect::<Result<Vec<_>, _>>()?)
+            } else {
+                let repos_json = serde_json::to_string(&definition.repository_ids)?;
+                let mut statement = conn.prepare_cached(&format!(
+                    "SELECT {columns} FROM pull_requests pr
+                     JOIN streams s ON s.id = pr.stream_id
+                     WHERE pr.state = 'open'
+                       AND s.repository_id IN (SELECT value FROM json_each(?1))
+                     ORDER BY s.created_at, s.id"
+                ))?;
+                Ok(statement
+                    .query_map([repos_json], db::stream_from_row)?
+                    .collect::<Result<Vec<_>, _>>()?)
+            }
+        }
+    }
+}
+
 /// Own-stream facts for condition admission. Temporary guards never rearm a condition.
+/// Only open pull requests can satisfy a PR condition, so closed/merged history
+/// and unrelated streams are skipped.
 pub(crate) fn pr_condition_candidates(
     conn: &Connection,
     definition: &crate::workflows::WorkflowDefinition,
     now: Timestamp,
 ) -> Result<Vec<(PullRequest, bool)>, CoreError> {
-    let inputs = ReadinessInputs::load(conn, now, None)?;
-    let mut candidates = Vec::new();
-    for summary in base_summaries(conn, now, None, &crate::snooze::load(conn, now)?)? {
-        let matches = match definition.target {
-            crate::workflows::WorkflowTarget::Stream { stream_id } => {
-                summary.stream.id == stream_id
-            }
-            crate::workflows::WorkflowTarget::NewStream
-            | crate::workflows::WorkflowTarget::TriggerStream => {
-                definition.matches_repository(summary.stream.repository_id)
-            }
-        };
-        if !matches {
-            continue;
+    let streams = open_pr_streams_for_workflow(conn, definition)?;
+    if streams.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stream_ids: Vec<StreamId> = streams.iter().map(|stream| stream.id).collect();
+    let mut pulls_by_stream: HashMap<StreamId, Vec<PullRequest>> = HashMap::new();
+    for pull in pull_store::for_streams(conn, &stream_ids)? {
+        if pull.snapshot.state == crate::pulls::PullRequestState::Open {
+            pulls_by_stream
+                .entry(pull.stream_id)
+                .or_default()
+                .push(pull);
         }
-        let facts = inputs.facts(&summary);
-        let clone_ready = summary
-            .stream
-            .repository_id
-            .and_then(|id| inputs.repositories.get(&id))
-            .is_some_and(|repository| {
-                repository_view(repository.clone(), None).health == RepositoryHealth::Ok
-            });
-        let eligible = facts.attention == Attention::Active
+    }
+    let mut repo_cache: HashMap<RepositoryId, Option<(Repository, bool)>> = HashMap::new();
+    let mut active_session_stmt = conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE stream_id = ?1 AND ended_at IS NULL
+            AND state IN {SESSION_WORKING_STATES})"
+    ))?;
+    let mut candidates = Vec::new();
+    for stream in streams {
+        let Some(pulls) = pulls_by_stream.remove(&stream.id) else {
+            continue;
+        };
+        let repo_entry = match stream.repository_id {
+            Some(repo_id) => match repo_cache.entry(repo_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().as_ref(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let loaded = db::load_repository(conn, repo_id)?.map(|repo| {
+                        let ok = repository_view(repo.clone(), None).health == RepositoryHealth::Ok;
+                        (repo, ok)
+                    });
+                    entry.insert(loaded).as_ref()
+                }
+            },
+            None => None,
+        };
+        let clone_ready = repo_entry.is_some_and(|(_, ok)| *ok);
+        let snoozes = crate::snooze::load_tree(conn, now, stream.id)?;
+        let attention = crate::snooze::effective_attention(&stream, snoozes.get(&stream.id));
+        let environment_health = db::environment_for_stream(conn, stream.id)?.map(|environment| {
+            environments::quick_health(&environment, repo_entry.map(|(repo, _)| repo))
+        });
+        let has_active_session: bool =
+            active_session_stmt.query_row([stream.id], |row| row.get(0))?;
+        let eligible = attention == Attention::Active
             && clone_ready
             && matches!(
-                facts.environment,
+                environment_health,
                 None | Some(EnvironmentHealth::Ready | EnvironmentHealth::Retired)
             )
-            && !facts
-                .sessions
-                .iter()
-                .any(|session| session.state.is_active());
-        if let Some(pulls) = inputs.pull_requests.get(&summary.stream.id) {
-            let involvement_facts = inputs
-                .involvement_facts
-                .get(&summary.stream.id)
-                .copied()
-                .unwrap_or_default();
-            for pull in pulls {
-                let (involvement, _) = crate::status::resolve_involvement(
-                    &summary.stream,
-                    Some(&pull.snapshot),
-                    involvement_facts,
-                );
-                candidates.push((
-                    pull.clone(),
-                    eligible && involvement == crate::status::Involvement::Yours,
-                ));
-            }
+            && !has_active_session;
+        for pull in pulls {
+            let (involvement, _) = crate::status::involvement(conn, &stream, Some(&pull.snapshot))?;
+            candidates.push((
+                pull,
+                eligible && involvement == crate::status::Involvement::Yours,
+            ));
         }
     }
     Ok(candidates)
@@ -1822,7 +1912,7 @@ fn base_summaries(
             WHERE a.status = 'pending'
             GROUP BY s.stream_id
          ) pending ON pending.stream_id = streams.id
-         WHERE ?2 IS NULL OR id IN (SELECT value FROM json_each(?2))
+         WHERE (?2 IS NULL AND origin != 'oracle') OR id IN (SELECT value FROM json_each(?2))
          ORDER BY created_at, id",
         db::STREAM_COLUMNS
     ))?;
@@ -1876,6 +1966,7 @@ fn base_summaries(
                 StreamOrigin::Issue => "Imported from an issue",
                 StreamOrigin::Automation => "Automation",
                 StreamOrigin::PullRequestSync => "Found on GitHub",
+                StreamOrigin::Oracle => "Oracle",
             }
             .to_owned(),
             effective_attention: crate::snooze::effective_attention(&stream, snooze),
@@ -3585,6 +3676,82 @@ mod tests {
         assert!(
             taken < 10,
             "session_detail took {taken} thousand VM steps with 1,000 PR events on the stream"
+        );
+    }
+
+    #[test]
+    fn pr_condition_candidates_scopes_to_open_pull_requests() {
+        let mut conn = db::open(None).unwrap();
+        let repo_id = RepositoryId::generate();
+        let other_repo_id = RepositoryId::generate();
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir1.path().join(".git")).unwrap();
+        std::fs::create_dir(dir2.path().join(".git")).unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO repositories (id, clone_path, default_branch, github_owner, github_name, created_at)
+                 VALUES (?1, ?2, 'main', 'acme', 'widgets', 1),
+                        (?3, ?4, 'main', 'acme', 'other', 2)",
+                params![
+                    repo_id,
+                    dir1.path().to_string_lossy().as_ref(),
+                    other_repo_id,
+                    dir2.path().to_string_lossy().as_ref(),
+                ],
+            )
+            .unwrap();
+        conn.execute_batch(&format!(
+            r#"
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+            INSERT INTO streams (id, repository_id, title, intent, origin, attention, created_at, updated_at)
+            SELECT printf('00000000-0000-7000-8000-%012d', i),
+                   CASE WHEN i <= 1498 THEN '{other_repo_id}' ELSE '{repo_id}' END,
+                   'Stream ' || i, '', 'user', 'active', i, i
+            FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+            INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
+                                       snapshot_json, fetched_at, created_at)
+            SELECT printf('00000000-0000-7000-c000-%012d', i),
+                   printf('00000000-0000-7000-8000-%012d', i),
+                   'acme', CASE WHEN i <= 1498 THEN 'other' ELSE 'widgets' END, i,
+                   CASE WHEN i >= 1499 THEN 'open' ELSE 'merged' END,
+                   json_set('{{"title":"PR","url":"","isDraft":false,"viewerIsAuthor":true,
+                              "reviewRequestedFromViewer":false,"approvedBy":[],"changesRequestedBy":[],
+                              "reviewRequestedFrom":[],"checks":{{"state":"failing","passed":0,"failed":1,
+                              "pending":0,"failing":[]}},"mergeable":"unknown","mergeState":"",
+                              "autoMerge":false,"additions":0,"deletions":0,"changedFiles":0,"updatedAt":""}}',
+                            '$.number', i,
+                            '$.state', CASE WHEN i >= 1499 THEN 'open' ELSE 'merged' END,
+                            '$.headBranch', 'branch-' || i, '$.baseBranch', 'main', '$.headSha', 'sha'),
+                   1000, i
+            FROM n;
+            "#
+        ))
+        .unwrap();
+
+        let definition = crate::workflows::WorkflowDefinition {
+            id: crate::ids::WorkflowId::generate(),
+            name: "Fix checks".to_owned(),
+            repository_ids: vec![repo_id],
+            target: crate::workflows::WorkflowTarget::TriggerStream,
+            attached: None,
+            nodes: vec![],
+            edges: vec![],
+            overall_duration_minutes: None,
+            failure_policy: crate::workflows::WorkflowFailurePolicy::default(),
+            memory_enabled: false,
+            requires_review: false,
+        };
+        let now = Timestamp::from_millis(50_000);
+        let (candidates, steps) = thousands_of_steps(&mut conn, |conn| {
+            pr_condition_candidates(conn, &definition, now).unwrap()
+        });
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().all(|(_, eligible)| *eligible));
+        assert!(
+            steps < 10,
+            "pr_condition_candidates took {steps}k VM steps with 1,498 historical merged PRs"
         );
     }
 }

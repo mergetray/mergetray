@@ -84,6 +84,20 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<Workflow>, CoreError> {
     Ok(workflows)
 }
 
+/// Non-archived workflows with an overall duration limit, skipping archived
+/// and unbounded workflows before JSON deserialization.
+pub(crate) fn bounded_active(conn: &Connection) -> Result<Vec<Workflow>, CoreError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM workflows
+         WHERE state != 'archived'
+           AND json_extract(definition_json, '$.overallDurationMinutes') IS NOT NULL
+         ORDER BY created_at, id"
+    ))?;
+    Ok(statement
+        .query_map([], from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Names of workflows, not archived, that start on or wait for a trigger.
 pub(crate) fn using_trigger(conn: &Connection, id: TriggerId) -> Result<Vec<String>, CoreError> {
     Ok(all(conn)?

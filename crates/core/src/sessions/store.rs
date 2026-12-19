@@ -192,6 +192,7 @@ pub(crate) fn save_session_state(conn: &Connection, session: &Session) -> Result
     crate::code_reviews::settle(conn, session)?;
     crate::workflows::attached::settle_for_session(
         conn,
+        session.stream_id,
         session.id,
         session.state,
         session.state_detail.as_deref(),
@@ -555,6 +556,34 @@ pub(crate) fn approvals_for_session(
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+pub(crate) fn pending_approvals(
+    conn: &Connection,
+) -> Result<Vec<(StreamId, String, Approval)>, CoreError> {
+    let columns = APPROVAL_COLUMNS
+        .split(", ")
+        .map(|column| format!("a.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut statement = conn.prepare(&format!(
+        "SELECT {columns}, s.stream_id, st.title
+         FROM approvals a
+         JOIN sessions s ON s.id = a.session_id
+         JOIN streams st ON st.id = s.stream_id
+         WHERE a.status = 'pending' AND st.origin != 'oracle'
+         ORDER BY a.created_at ASC, a.id ASC"
+    ))?;
+    Ok(statement
+        .query_map([], |row| {
+            let stored = approval_from_row(row)?;
+            Ok((
+                row.get::<_, StreamId>(11)?,
+                row.get::<_, String>(12)?,
+                stored.approval,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 pub(crate) fn pending_approval_count(
     conn: &Connection,
     session_id: SessionId,
@@ -564,6 +593,26 @@ pub(crate) fn pending_approval_count(
             "SELECT COUNT(*) FROM approvals WHERE session_id = ?1 AND status = 'pending'",
         )?
         .query_row(params![session_id], |row| row.get(0))?)
+}
+
+/// Whether the person already approved a matching request for the rest of this session.
+pub(crate) fn session_has_approval_key(
+    conn: &Connection,
+    session_id: SessionId,
+    key: &str,
+) -> Result<bool, CoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM approvals \
+             WHERE session_id = ?1 \
+               AND status = 'accepted' \
+               AND decision = 'accept_for_session' \
+               AND json_extract(request_json, '$.sessionApprovalKey') = ?2 \
+             LIMIT 1",
+        )?
+        .query_row(params![session_id, key], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 /// The pending approval for a provider request id on a given connection.

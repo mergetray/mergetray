@@ -4,6 +4,7 @@ import { Fragment, useRef, type KeyboardEvent } from "react";
 import { ChevronIcon, CloseIcon, PlusIcon } from "./Icons";
 import type { TabsStatusTone } from "./Tabs";
 import { PickerMenu } from "./PickerMenu";
+import { StatusSpinner } from "./StatusDot";
 
 /** One session or terminal the picker can show. */
 export interface PickerItem {
@@ -13,6 +14,8 @@ export interface PickerItem {
   detail: string;
   group: string;
   tone: TabsStatusTone | null;
+  /** An agent is working on it: shows a spinner in place of the dot. */
+  working?: boolean;
   /** Approvals waiting on you. */
   pending: number;
 }
@@ -107,7 +110,7 @@ export function SessionPicker({
               {current === undefined ? (
                 <PlusIcon className="session-picker-plus" />
               ) : (
-                <Dot tone={current.tone} />
+                <Dot tone={current.tone} working={current.working ?? false} />
               )}
               <span className="session-picker-title">
                 {current === undefined ? placeholder : current.label}
@@ -159,7 +162,7 @@ export function SessionPicker({
                       data-picker-value={item.value}
                       aria-keyshortcuts={end === undefined ? undefined : "Backspace Delete"}
                     >
-                      <Dot tone={item.tone} />
+                      <Dot tone={item.tone} working={item.working ?? false} />
                       <span className="session-picker-option-text">
                         <span className="session-picker-option-title">{item.label}</span>
                         <span className="session-picker-option-detail">{item.detail}</span>
@@ -231,11 +234,18 @@ export function SessionPicker({
   );
 }
 
-function Dot({ tone }: { tone: TabsStatusTone | null }) {
+function Dot({ tone, working }: { tone: TabsStatusTone | null; working: boolean }) {
+  // A fixed-width slot keeps titles still and aligned whether it holds the spinner or the dot.
   return (
-    <span
-      className="session-picker-dot"
-      style={{ background: tone === null ? "var(--text-faint)" : TONE[tone] }}
-    />
+    <span className="session-picker-status">
+      {working ? (
+        <StatusSpinner label="Working" />
+      ) : (
+        <span
+          className="session-picker-dot"
+          style={{ background: tone === null ? "var(--text-faint)" : TONE[tone] }}
+        />
+      )}
+    </span>
   );
 }

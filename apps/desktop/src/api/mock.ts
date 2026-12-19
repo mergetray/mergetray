@@ -176,6 +176,7 @@ let settings: Settings = {
   approvalLevels: [],
   sessionReuse: [],
   workflowClassifier: null,
+  oracle: null,
 };
 /** The core's shipped prompts, mirrored for the browser preview. */
 const agentPrompts: { kind: AgentTaskKind; name: string; instructions: string }[] = [
@@ -1414,6 +1415,22 @@ function runTurn(m: MockSession, text: string) {
       });
       m.session.state = "waiting_for_approval";
       changed(m);
+      return;
+    }
+    if (text.startsWith("image")) {
+      // Reads an image mid-turn, then keeps working so the image stays above live activity.
+      addItem(m, turnId, { type: "reasoning", summary: "Opening the screenshot." });
+      addItem(m, turnId, { type: "tool_image", source: "/tmp/mergetray-preview.png" });
+      changed(m);
+      setTimeout(() => {
+        if (m.session.currentTurnId !== turnId) return;
+        addItem(m, turnId, { type: "reasoning", summary: "Comparing it with the layout." });
+        changed(m);
+        setTimeout(() => {
+          if (m.session.currentTurnId !== turnId) return;
+          finishTurn(m, turnId, "The image sits above the work.");
+        }, 1500);
+      }, 1500);
       return;
     }
     if (streamWorkflows.get(m.session.streamId)?.stage === "planning") {
@@ -2851,6 +2868,7 @@ function summarize(stream: Stream): StreamSummary {
           issue: "Imported from an issue",
           automation: "Automation",
           pull_request_sync: "Found on GitHub",
+          oracle: "Oracle",
         }[stream.origin],
     originReference: origin
       ? sourceFacts(origin.source).reference
@@ -3573,6 +3591,45 @@ function execute(action: Action, notify = true): ActionOutcome {
           );
         }
         return { type: "stream_created", stream };
+      }
+      case "ensure_oracle_stream": {
+        const existing = streams.find((s) => s.origin === "oracle");
+        if (existing !== undefined) {
+          return { type: "oracle_stream_ready", stream: { ...existing }, created: false };
+        }
+        const stream: Stream = {
+          id: crypto.randomUUID(),
+          repositoryId: null,
+          parentId: null,
+          title: "Oracle",
+          intent: "",
+          origin: "oracle",
+          attention: "active",
+          snoozedUntil: null,
+          snoozedAt: null,
+          snoozeScope: null,
+          wokenAt: null,
+          parentRelation: "work",
+          closure: null,
+          note: null,
+          workType: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        streams.push(stream);
+        contextMock.created(stream, now);
+        emit(
+          actionId,
+          stream,
+          {
+            type: "stream_created",
+            origin: stream.origin,
+            parentId: null,
+            repositoryId: null,
+          },
+          now,
+        );
+        return { type: "oracle_stream_ready", stream: { ...stream }, created: true };
       }
       case "add_context_image": {
         const stream = findStream(action.streamId);
@@ -4957,12 +5014,20 @@ function execute(action: Action, notify = true): ActionOutcome {
       }
       case "set_sources_read": {
         const stream = findStream(action.streamId);
+        let updated = 0;
         for (const source of action.sources) {
-          if (action.read) readMarks.add(JSON.stringify(source));
-          else readMarks.delete(JSON.stringify(source));
+          const key = JSON.stringify(source);
+          if (action.read) {
+            if (!readMarks.has(key)) {
+              readMarks.add(key);
+              updated += 1;
+            }
+          } else if (readMarks.delete(key)) {
+            updated += 1;
+          }
         }
         for (const m of mockSessions.filter((m) => m.session.streamId === stream.id)) changed(m);
-        return { type: "sources_read_changed", stream: { ...stream } };
+        return { type: "sources_read_changed", stream: { ...stream }, updated };
       }
       case "mark_session_reviewed": {
         const m = findMockSession(action.sessionId);
@@ -5129,6 +5194,11 @@ function execute(action: Action, notify = true): ActionOutcome {
             now,
           ),
           updatedWorkflows: [],
+        };
+      case "archive_shared_node":
+        return {
+          type: "shared_node_archived",
+          node: workflowsMock.archiveSharedNode(action.nodeId, now),
         };
       case "create_trigger":
       case "edit_trigger":
@@ -7302,7 +7372,11 @@ export const mockBackend: Backend = {
     }),
   listReviewers: () => delay(() => ["hubot", "mona", "octocat"]),
   listPullRequests: () => delay(() => mockPulls.map((pr) => ({ ...pr }))),
-  listStreams: () => delay(() => streams.map(summarize)),
+  listStreams: () => delay(() => streams.filter((s) => s.origin !== "oracle").map(summarize)),
+  oracleStream: () => {
+    const oracle = streams.find((s) => s.origin === "oracle");
+    return oracle === undefined ? delay(() => null) : mockBackend.streamDetail(oracle.id);
+  },
   runningTerminals: () =>
     delay(() =>
       terminals

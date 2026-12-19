@@ -1,0 +1,467 @@
+// @vitest-environment happy-dom
+import { act, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Action } from "../bindings/Action";
+import type { ReadSource } from "../bindings/ReadSource";
+import type { Session } from "../bindings/Session";
+import type { SessionState } from "../bindings/SessionState";
+import type { Settings } from "../bindings/Settings";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import { mockBackend } from "../api/mock";
+import { OracleOverlay } from "./OracleOverlay";
+import { TextArea } from "./TextArea";
+
+const mutate =
+  vi.fn<(action: Action, options?: { onSuccess?: (outcome: unknown) => void }) => void>();
+let mockDetail: StreamDetail | null = null;
+let mockSettings: Settings;
+
+const sessionViewMounts: string[] = [];
+
+vi.mock("../api", () => ({
+  apiErrorOf: (error: unknown) => ({
+    kind: "invalid",
+    message: error instanceof Error ? error.message : String(error),
+    detail: null,
+  }),
+}));
+
+vi.mock("../api/queries", () => ({
+  useSettings: () => ({ data: mockSettings, isLoading: false, isError: false, error: null }),
+  useOracleStream: () => ({ data: mockDetail, isLoading: false, isError: false, error: null }),
+  useDispatch: () => ({ mutate, isPending: false, isError: false, error: null }),
+}));
+
+vi.mock("./SessionView", () => ({
+  isActive: (state: SessionState) =>
+    state === "starting" ||
+    state === "working" ||
+    state === "waiting_for_approval" ||
+    state === "waiting_for_input",
+  SessionView: ({ sessionId }: { sessionId: string }) => {
+    const [initialId] = useState(() => {
+      sessionViewMounts.push(sessionId);
+      return sessionId;
+    });
+    return <div data-testid="session-view" data-session={sessionId} data-mounted-for={initialId} />;
+  },
+}));
+
+vi.mock("./SessionComposer", () => ({
+  SessionComposer: ({
+    text,
+    onTextChange,
+    files,
+    setFiles,
+    onSubmit,
+  }: {
+    text: string;
+    onTextChange: (next: string) => void;
+    files: string[];
+    setFiles: (next: string[] | ((current: string[]) => string[])) => void;
+    onSubmit: () => void;
+  }) => (
+    <div data-testid="new-chat-composer">
+      <TextArea label="Ask Dingus" value={text} onChange={onTextChange} />
+      <div data-testid="attached-files">{files.join(",")}</div>
+      <button
+        type="button"
+        data-testid="attach-file"
+        onClick={() => {
+          setFiles((current) => [...current, "/tmp/spec.md"]);
+        }}
+      >
+        Attach
+      </button>
+      <button type="button" data-testid="send-chat" onClick={onSubmit}>
+        Send
+      </button>
+    </div>
+  ),
+}));
+
+function makeSession(id: string, title: string, state: SessionState = "idle"): Session {
+  return {
+    id,
+    streamId: "oracle-stream",
+    environmentId: "oracle-env",
+    provider: "codex",
+    executionPolicy: { kind: "ordinary" },
+    providerThreadId: `thread-${id}`,
+    title,
+    brief: "",
+    state,
+    stateDetail: null,
+    currentTurnId: null,
+    model: null,
+    reasoningEffort: null,
+    approvalLevel: null,
+    reviewedTurnId: null,
+    endedAt: null,
+    task: null,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+}
+
+function makeDetail(
+  base: StreamDetail,
+  sessions: Session[],
+  intent: string,
+  revision: number,
+  unreadSources: ReadSource[] = [],
+): StreamDetail {
+  return {
+    ...base,
+    summary: {
+      ...base.summary,
+      unreadSources,
+      status: {
+        ...base.summary.status,
+        unreadSources,
+      },
+      stream: {
+        ...base.summary.stream,
+        intent,
+      },
+    },
+    sessions: sessions.map((session) => ({
+      session,
+      lastMessage: null,
+      changedFiles: [],
+      commandsRun: 0,
+      turns: 1,
+      pendingApprovals: 0,
+      reviewed: false,
+    })),
+    context: {
+      ...base.context,
+      revision,
+    },
+  };
+}
+
+describe("OracleOverlay", () => {
+  let host: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+  let baseDetail: StreamDetail;
+
+  beforeEach(async () => {
+    localStorage.clear();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    for (const method of ["showPopover", "hidePopover"]) {
+      Object.defineProperty(HTMLElement.prototype, method, {
+        configurable: true,
+        value: () => undefined,
+      });
+    }
+    mutate.mockReset();
+    sessionViewMounts.length = 0;
+    await mockBackend.dispatch({ type: "ensure_oracle_stream" });
+    const oracle = await mockBackend.oracleStream();
+    if (oracle === null) throw new Error("Expected mock oracle stream");
+    baseDetail = oracle;
+    mockSettings = {
+      ...(await mockBackend.settings()),
+      alphaFeatures: ["oracle"],
+      oracle: {
+        provider: "codex",
+        model: null,
+        effort: null,
+        approvalLevel: null,
+        voice: null,
+      },
+    };
+    mockDetail = makeDetail(
+      baseDetail,
+      [makeSession("sess-a", "Conversation A"), makeSession("sess-b", "Conversation B")],
+      "Initial memory",
+      1,
+    );
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  function renderOverlay() {
+    act(() => {
+      root.render(<OracleOverlay onOpenSettings={() => undefined} />);
+    });
+  }
+
+  function click(element: Element | null) {
+    expect(element).not.toBeNull();
+    act(() => {
+      element?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+  }
+
+  function setInputValue(element: HTMLTextAreaElement, value: string) {
+    act(() => {
+      Reflect.set(HTMLTextAreaElement.prototype, "value", value, element);
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  it("remounts SessionView with a fresh instance when switching conversations", () => {
+    renderOverlay();
+    click(host.querySelector('button[aria-label="Open Dingus the Oracle"]'));
+
+    const firstView = host.querySelector('[data-testid="session-view"]');
+    expect(firstView?.getAttribute("data-session")).toBe("sess-a");
+    expect(firstView?.getAttribute("data-mounted-for")).toBe("sess-a");
+
+    // Open Select menu and pick Conversation B.
+    const trigger = host.querySelector('button[aria-label="Oracle conversation"]');
+    click(trigger);
+    const optionB = Array.from(document.querySelectorAll('[role="option"]')).find(
+      (node) => node.textContent === "Conversation B",
+    );
+    click(optionB ?? null);
+
+    const secondView = host.querySelector('[data-testid="session-view"]');
+    expect(secondView?.getAttribute("data-session")).toBe("sess-b");
+    expect(secondView?.getAttribute("data-mounted-for")).toBe("sess-b");
+    expect(sessionViewMounts).toEqual(["sess-a", "sess-b"]);
+  });
+
+  it("preserves new-chat and memory drafts across tab switches and flyout close/reopen", () => {
+    mockDetail = makeDetail(baseDetail, [], "Saved memory", 1);
+    renderOverlay();
+    click(host.querySelector('button[aria-label="Open Dingus the Oracle"]'));
+
+    // Type a new-chat prompt and attach a file.
+    const chatInput = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]');
+    expect(chatInput).not.toBeNull();
+    if (chatInput) {
+      setInputValue(chatInput, "Draft prompt for Dingus");
+    }
+    click(host.querySelector('[data-testid="attach-file"]'));
+    expect(host.querySelector('[data-testid="attached-files"]')?.textContent).toBe("/tmp/spec.md");
+
+    // Switch to Memory and edit it without saving.
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    const memoryInput = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Oracle memory"]',
+    );
+    expect(memoryInput).not.toBeNull();
+    if (memoryInput) {
+      setInputValue(memoryInput, "Unsaved memory notes");
+    }
+
+    // Switch back to Chat -> new-chat prompt and attachments survive.
+    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    expect(
+      host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]')?.value,
+    ).toBe("Draft prompt for Dingus");
+    expect(host.querySelector('[data-testid="attached-files"]')?.textContent).toBe("/tmp/spec.md");
+
+    // Close and reopen the flyout -> both drafts still survive.
+    click(host.querySelector('button[aria-label="Close Oracle"]'));
+    click(host.querySelector('button[aria-label="Open Dingus the Oracle"]'));
+    expect(
+      host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]')?.value,
+    ).toBe("Draft prompt for Dingus");
+    expect(host.querySelector('[data-testid="attached-files"]')?.textContent).toBe("/tmp/spec.md");
+
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    expect(
+      host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Oracle memory"]')?.value,
+    ).toBe("Unsaved memory notes");
+
+    // Explicit Reset clears the memory draft back to saved text.
+    const resetButton = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Reset",
+    );
+    click(resetButton ?? null);
+    expect(
+      host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Oracle memory"]')?.value,
+    ).toBe("Saved memory");
+
+    // Successful send clears the new-chat draft.
+    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    mutate.mockImplementation((_action, options) => {
+      options?.onSuccess?.({ type: "session_started", session: makeSession("sess-new", "New") });
+    });
+    click(host.querySelector('[data-testid="send-chat"]'));
+    expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps dirty memory draft and original baseRevision when a newer revision arrives", () => {
+    mockDetail = makeDetail(baseDetail, [], "Saved v1", 1);
+    renderOverlay();
+    click(host.querySelector('button[aria-label="Open Dingus the Oracle"]'));
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+
+    const memoryInput = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Oracle memory"]',
+    );
+    expect(memoryInput).not.toBeNull();
+    if (memoryInput) {
+      setInputValue(memoryInput, "My unsaved edit");
+    }
+
+    // Simulate Dingus updating memory remotely while the user has a dirty draft.
+    mockDetail = makeDetail(baseDetail, [], "Remote update from Dingus", 2);
+    renderOverlay();
+
+    // User's unsaved text must NOT be clobbered.
+    expect(
+      host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Oracle memory"]')?.value,
+    ).toBe("My unsaved edit");
+    expect(host.textContent).toContain("Memory changed while you were editing");
+
+    // Submitting Save preserves the original baseRevision (1), never silently overwriting v2.
+    const form = host.querySelector("form");
+    expect(form).not.toBeNull();
+    act(() => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(mutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "edit_context",
+        baseRevision: 1,
+        markdown: "My unsaved edit",
+      }),
+      expect.anything(),
+    );
+
+    // Clicking "Load latest" discards the local draft and loads v2.
+    const loadLatest = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Load latest",
+    );
+    click(loadLatest ?? null);
+    expect(
+      host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Oracle memory"]')?.value,
+    ).toBe("Remote update from Dingus");
+  });
+
+  it("moves focus into the flyout on open and restores focus on close", () => {
+    const outsideButton = document.createElement("button");
+    outsideButton.textContent = "Main action";
+    document.body.appendChild(outsideButton);
+    try {
+      renderOverlay();
+      outsideButton.focus();
+      expect(document.activeElement).toBe(outsideButton);
+
+      // Open via Ctrl+Shift+O with an existing conversation -> focus moves into the flyout.
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "O", ctrlKey: true, shiftKey: true, bubbles: true }),
+        );
+      });
+      const flyout = host.querySelector('aside[aria-label="Dingus the Oracle"]');
+      expect(flyout).not.toBeNull();
+      expect(flyout?.contains(document.activeElement)).toBe(true);
+
+      // Closing via Close button restores focus to the previously focused control.
+      click(host.querySelector('button[aria-label="Close Oracle"]'));
+      expect(document.activeElement).toBe(outsideButton);
+
+      // Opening from the FAB and closing via Escape restores focus to the FAB.
+      const fab = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Open Dingus the Oracle"]',
+      );
+      expect(fab).not.toBeNull();
+      fab?.focus();
+      click(fab);
+      const reopenedFlyout = host.querySelector('aside[aria-label="Dingus the Oracle"]');
+      expect(reopenedFlyout?.contains(document.activeElement)).toBe(true);
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(document.activeElement).toBe(fab);
+    } finally {
+      outsideButton.remove();
+    }
+  });
+
+  it("indicates working, waiting, and unread completed turns on the Oracle FAB", () => {
+    // Idle: no active session and no unread turns.
+    mockDetail = makeDetail(baseDetail, [makeSession("sess-a", "Chat", "idle")], "Memory", 1, []);
+    renderOverlay();
+    const fab = () => host.querySelector<HTMLButtonElement>("button.oracle-fab");
+    expect(fab()?.getAttribute("data-status")).toBe("idle");
+    expect(fab()?.classList.contains("oracle-fab-working")).toBe(false);
+    expect(fab()?.classList.contains("oracle-fab-needs-you")).toBe(false);
+    expect(fab()?.querySelector(".oracle-fab-aura")).toBeNull();
+
+    // Working: animated working aura and descriptive label.
+    mockDetail = makeDetail(
+      baseDetail,
+      [makeSession("sess-a", "Chat", "working")],
+      "Memory",
+      1,
+      [],
+    );
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("working");
+    expect(fab()?.classList.contains("oracle-fab-working")).toBe(true);
+    expect(fab()?.classList.contains("oracle-fab-needs-you")).toBe(false);
+    expect(fab()?.querySelector(".oracle-fab-aura")).not.toBeNull();
+    expect(fab()?.title).toContain("working");
+
+    // Done with a turn (idle + unread output): orange needs-you aura.
+    const unreadTurn: ReadSource[] = [
+      { type: "session_output", sessionId: "sess-a", turnId: "turn-1" },
+    ];
+    mockDetail = makeDetail(
+      baseDetail,
+      [makeSession("sess-a", "Chat", "idle")],
+      "Memory",
+      1,
+      unreadTurn,
+    );
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("unread");
+    expect(fab()?.classList.contains("oracle-fab-needs-you")).toBe(true);
+    expect(fab()?.classList.contains("oracle-fab-working")).toBe(false);
+    expect(fab()?.querySelector(".oracle-fab-aura")).not.toBeNull();
+    expect(fab()?.title).toContain("reply");
+
+    // Waiting for approval/input takes precedence over another working session.
+    mockDetail = makeDetail(
+      baseDetail,
+      [
+        makeSession("sess-a", "Chat A", "working"),
+        makeSession("sess-b", "Chat B", "waiting_for_approval"),
+      ],
+      "Memory",
+      1,
+      [],
+    );
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("waiting");
+    expect(fab()?.classList.contains("oracle-fab-needs-you")).toBe(true);
+    expect(fab()?.title).toContain("waiting for you");
+
+    // Actively working takes precedence over an older unread turn.
+    mockDetail = makeDetail(
+      baseDetail,
+      [makeSession("sess-a", "Chat A", "working"), makeSession("sess-b", "Chat B", "idle")],
+      "Memory",
+      1,
+      [{ type: "session_output", sessionId: "sess-b", turnId: "turn-old" }],
+    );
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("working");
+    expect(fab()?.classList.contains("oracle-fab-working")).toBe(true);
+
+    // Clearing unread returns to idle.
+    mockDetail = makeDetail(baseDetail, [makeSession("sess-a", "Chat A", "idle")], "Memory", 1, []);
+    renderOverlay();
+    expect(fab()?.getAttribute("data-status")).toBe("idle");
+    expect(fab()?.querySelector(".oracle-fab-aura")).toBeNull();
+  });
+});

@@ -45,8 +45,8 @@ test("build-macos.yml guards signing to mergetray/mergetray main and uses the 0.
   );
   assert.match(
     content,
-    /\n    runs-on: macos-26\n/,
-    "Expected build-macos.yml release builds to remain on macos-26",
+    /\n    runs-on: blacksmith-6vcpu-macos-26\n/,
+    "Expected build-macos.yml release builds to run on blacksmith-6vcpu-macos-26",
   );
   assert.ok(
     !content.includes("0.2.${process.env.GITHUB_RUN_NUMBER}"),
@@ -91,7 +91,7 @@ test("release-drafter.yml guards draft release creation to mergetray/mergetray",
   );
 });
 
-test("ci.yml gates rustfmt on Linux, runs Rust CI on macos-15, and keeps the required `check` status", async () => {
+test("ci.yml gates rustfmt on Linux, guards Blacksmith macOS CI to non-fork mergetray runs, and keeps the required `check` status", async () => {
   const content = await readFile(new URL("ci.yml", workflowsDir), "utf8");
   const { LANES } = await import("./ci-changes.mjs");
 
@@ -138,9 +138,12 @@ test("ci.yml gates rustfmt on Linux, runs Rust CI on macos-15, and keeps the req
       `Expected the ${lane} job to run ./scripts/check.sh --lane ${lane}`,
     );
     const job = content.slice(content.indexOf(`\n  ${lane}:\n`));
-    const runner = job.match(/\n    runs-on: (\S+)/)?.[1];
+    const runner = job.match(/\n    runs-on: ([^\n]+)/)?.[1];
     assert.ok(
-      lane === "rust-desktop" ? runner === "macos-15" : runner?.startsWith("ubuntu-"),
+      lane === "rust-desktop"
+        ? runner ===
+            "${{ github.repository == 'mergetray/mergetray' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'mergetray/mergetray') && 'blacksmith-6vcpu-macos-26' || 'macos-15' }}"
+        : runner?.startsWith("ubuntu-"),
       `Unexpected runner for ${lane}: ${runner}`,
     );
   }

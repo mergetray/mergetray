@@ -43,6 +43,7 @@ export const tauriBackend: Backend = {
   listReviewers: (streamId) => call("list_reviewers", { streamId }),
   listPullRequests: () => call("list_pull_requests"),
   listStreams: () => call("list_streams"),
+  oracleStream: () => call("oracle_stream"),
   streamCode: (streamId, scope) => call("stream_code", { streamId, scope }),
   streamDetail: (streamId) => call("stream_detail", { streamId }),
   contextHistory: (streamId) => call("context_history", { streamId }),

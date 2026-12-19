@@ -41,3 +41,48 @@ it("preserves quoted HTML and hides only the trailing review identity", () => {
   ]);
   expect(host.textContent).not.toContain("mergetray-review-comment");
 });
+
+it("hides CodeRabbit HTML comments and icon tags in review threads", () => {
+  const body = [
+    "<!-- coderabbit-ai-generated:v1 -->",
+    "",
+    '**<picture><img src="https://example.com/icon.svg" alt=""></picture> Minor**',
+    "",
+    "Return `scan_after`.",
+    "",
+    "<!-- This is an auto-generated comment by CodeRabbit -->",
+  ].join("\n");
+  const markup = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <ReviewThreadsEntry
+        number={969}
+        at={0}
+        threads={[
+          {
+            id: null,
+            resolved: false,
+            outdated: false,
+            path: "events.rs",
+            line: 248,
+            side: null,
+            author: "coderabbitai",
+            body,
+            url: null,
+            createdAt: "2026-12-16T00:00:00Z",
+            comments: 1,
+            threadComments: [],
+            commentsComplete: true,
+            reviewId: null,
+            diffHunk: "",
+          },
+        ]}
+      />
+    </QueryClientProvider>,
+  );
+  const host = document.createElement("div");
+  host.innerHTML = markup;
+  expect(host.textContent).not.toContain("<!--");
+  expect(host.textContent).not.toContain("<picture");
+  expect(host.querySelector(".review-body strong")?.textContent).toBe("Minor");
+  expect(host.querySelector("code")?.textContent).toBe("scan_after");
+});

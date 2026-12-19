@@ -4384,6 +4384,14 @@ button.action-summary:hover .action-chevron {
   background: var(--surface-hover);
 }
 
+.session-picker-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+}
+
 .session-picker-dot {
   flex: none;
   width: 7px;
@@ -11316,6 +11324,11 @@ button.overview-context:hover {
   white-space: pre-wrap;
 }
 
+.ct-body .prose {
+  font-size: inherit;
+  line-height: inherit;
+}
+
 .ct-edited {
   color: var(--text-faint);
   font-size: 11.5px;
@@ -14666,4 +14679,339 @@ button.cc-quote:hover:not(:disabled) {
   color: var(--text-muted);
   font: inherit;
   white-space: pre-wrap;
+}
+
+/* Oracle floating action button and anchored flyout overlay. */
+.oracle-fab {
+  position: fixed;
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  transition: transform 120ms ease;
+}
+
+.oracle-fab-icon {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  filter: drop-shadow(0 2px 3px rgb(0 0 0 / 0.2));
+  transition: filter 180ms ease;
+}
+
+.oracle-fab:hover {
+  transform: translateY(-2px);
+}
+
+.oracle-fab:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.oracle-fab-open .oracle-fab-icon {
+  filter: drop-shadow(0 0 4px var(--focus));
+}
+
+.oracle-fab-dragging {
+  cursor: grabbing;
+  transform: scale(1.04);
+  transition: none;
+}
+
+.oracle-fab-aura {
+  position: absolute;
+  inset: -6px;
+  border-radius: 9999px;
+  pointer-events: none;
+}
+
+.oracle-fab-working .oracle-fab-icon {
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--active) 55%, transparent))
+    drop-shadow(0 2px 3px rgb(0 0 0 / 0.2));
+  animation: oracle-working-bob 2.4s ease-in-out infinite;
+}
+
+.oracle-fab-dragging.oracle-fab-working .oracle-fab-icon {
+  animation-play-state: paused;
+}
+
+.oracle-fab-working .oracle-fab-aura {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--active) 24%, transparent) 38%,
+    transparent 72%
+  );
+}
+
+.oracle-fab-working .oracle-fab-aura::after {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  border-radius: 9999px;
+  padding: 2.5px;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg 140deg,
+    color-mix(in srgb, var(--active) 45%, transparent) 240deg,
+    var(--active) 340deg,
+    transparent 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: oracle-working-orbit 1.8s linear infinite;
+}
+
+.oracle-fab-needs-you .oracle-fab-icon {
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--needs-you) 75%, transparent))
+    drop-shadow(0 2px 4px rgb(0 0 0 / 0.2));
+}
+
+.oracle-fab-needs-you .oracle-fab-aura {
+  inset: -10px;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--needs-you) 44%, transparent) 30%,
+    color-mix(in srgb, var(--needs-you) 18%, transparent) 55%,
+    transparent 74%
+  );
+  animation: oracle-needs-you-breathe 2.6s ease-in-out infinite;
+}
+
+.oracle-fab-needs-you .oracle-fab-aura::after {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  border-radius: 9999px;
+  border: 2px solid color-mix(in srgb, var(--needs-you) 70%, transparent);
+  animation: oracle-needs-you-ring 2.6s ease-out infinite;
+}
+
+@keyframes oracle-working-bob {
+  0%,
+  100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  25% {
+    transform: translateY(-2.5px) rotate(-2.5deg);
+  }
+  50% {
+    transform: translateY(-1px) rotate(0deg);
+  }
+  75% {
+    transform: translateY(-2.5px) rotate(2.5deg);
+  }
+}
+
+@keyframes oracle-working-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes oracle-needs-you-breathe {
+  0%,
+  100% {
+    transform: scale(0.96);
+    opacity: 0.78;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+
+@keyframes oracle-needs-you-ring {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.75;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oracle-fab-working .oracle-fab-icon,
+  .oracle-fab-working .oracle-fab-aura::after,
+  .oracle-fab-needs-you .oracle-fab-aura,
+  .oracle-fab-needs-you .oracle-fab-aura::after {
+    animation: none;
+  }
+
+  .oracle-fab-working .oracle-fab-aura::after {
+    background: color-mix(in srgb, var(--active) 65%, transparent);
+  }
+
+  .oracle-fab-needs-you .oracle-fab-aura {
+    opacity: 0.9;
+  }
+
+  .oracle-fab-needs-you .oracle-fab-aura::after {
+    transform: scale(1);
+    opacity: 0.7;
+  }
+}
+
+.oracle-flyout {
+  position: fixed;
+  z-index: 44;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-large);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow:
+    0 4px 12px rgb(0 0 0 / 0.08),
+    0 20px 48px rgb(0 0 0 / 0.18);
+}
+
+.oracle-flyout:focus {
+  outline: none;
+}
+
+.oracle-flyout-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+  flex-shrink: 0;
+}
+
+.oracle-conversation-bar {
+  display: flex;
+  min-width: 0;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+  flex-shrink: 0;
+}
+
+.oracle-flyout-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.oracle-session-host {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0 12px 12px;
+}
+
+.oracle-session-host .session-conversation {
+  flex: 1;
+  min-height: 0;
+}
+
+.oracle-new-chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+.oracle-new-chat-spacer {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.oracle-new-chat-composer {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+.oracle-resize-handle {
+  position: absolute;
+  z-index: 3;
+  touch-action: none;
+  user-select: none;
+}
+
+.oracle-resize-n {
+  top: 0;
+  right: 12px;
+  left: 12px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.oracle-resize-s {
+  right: 12px;
+  bottom: 0;
+  left: 12px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.oracle-resize-e {
+  top: 12px;
+  right: 0;
+  bottom: 12px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.oracle-resize-w {
+  top: 12px;
+  bottom: 12px;
+  left: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.oracle-resize-ne {
+  top: 0;
+  right: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+
+.oracle-resize-nw {
+  top: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.oracle-resize-se {
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.oracle-resize-sw {
+  bottom: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
 }

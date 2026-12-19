@@ -294,21 +294,43 @@ fn has_open_local_comments(conn: &Connection, stream_id: StreamId) -> Result<boo
     )?)
 }
 
+fn is_pr_fix_task(task: &crate::prompts::AgentTask) -> bool {
+    matches!(
+        task.kind(),
+        AgentTaskKind::AddressReview
+            | AgentTaskKind::FixFailingChecks
+            | AgentTaskKind::ResolveMergeConflicts
+            | AgentTaskKind::AddressComments
+            | AgentTaskKind::MergeBaseBranch
+            | AgentTaskKind::RebaseBranch
+    )
+}
+
 fn has_active_pr_fix_session(sessions: &[SessionSummary]) -> bool {
     sessions.iter().any(|summary| {
         summary.session.state.is_active()
-            && summary.session.task.as_ref().is_some_and(|task| {
-                matches!(
-                    task.kind(),
-                    AgentTaskKind::AddressReview
-                        | AgentTaskKind::FixFailingChecks
-                        | AgentTaskKind::ResolveMergeConflicts
-                        | AgentTaskKind::AddressComments
-                        | AgentTaskKind::MergeBaseBranch
-                        | AgentTaskKind::RebaseBranch
-                )
-            })
+            && summary.session.task.as_ref().is_some_and(is_pr_fix_task)
     })
+}
+
+fn has_active_pr_fix_session_in_db(
+    conn: &Connection,
+    stream_id: StreamId,
+) -> Result<bool, CoreError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT task FROM sessions
+         WHERE stream_id = ?1 AND state IN {} AND task IS NOT NULL",
+        db::SESSION_WORKING_STATES
+    ))?;
+    let rows = statement.query_map([stream_id], |row| {
+        db::optional_json_column::<crate::prompts::AgentTask>(row, 0)
+    })?;
+    for row in rows {
+        if row?.as_ref().is_some_and(is_pr_fix_task) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn inferred_instance(
@@ -593,17 +615,172 @@ fn reviewer_stage(
     }
 }
 
+struct TrackingInputs {
+    decision: Option<Stage>,
+    pull: Option<PullRequest>,
+    checked_out: bool,
+    on_pr_branch: bool,
+    instance: StreamWorkflowInstance,
+    head: Option<String>,
+    active_pr_fix: bool,
+}
+
+fn load_tracking_inputs(
+    conn: &Connection,
+    stream_id: StreamId,
+) -> Result<TrackingInputs, CoreError> {
+    let stream = db::require_stream(conn, stream_id)?;
+    let stored_row = stored(conn, stream_id)?;
+    let decision = stored_row.as_ref().map(|(instance, _)| instance.stage);
+    let pull = crate::pulls::store::for_stream(conn, stream_id)?;
+    let environment = db::environment_for_stream(conn, stream_id)?;
+    let repository = stream
+        .repository_id
+        .map(|id| db::load_repository(conn, id))
+        .transpose()?
+        .flatten();
+    let checked_out = environment.as_ref().is_some_and(|env| {
+        crate::environments::quick_health(env, repository.as_ref())
+            == crate::environments::EnvironmentHealth::Ready
+    });
+    let on_pr_branch = environment
+        .as_ref()
+        .zip(pull.as_ref())
+        .is_some_and(|(env, pr)| env.branch == pr.snapshot.head_branch);
+    let pr_ref = pull.as_ref().map(|pr| &pr.snapshot);
+    let (instance, head) = effective_instance(stored_row, pr_ref, checked_out);
+    let active_pr_fix = instance.template == Template::Deliver
+        && pr_ref.is_some_and(|pr| pr.state == PullRequestState::Open)
+        && has_active_pr_fix_session_in_db(conn, stream_id)?;
+    Ok(TrackingInputs {
+        decision,
+        pull,
+        checked_out,
+        on_pr_branch,
+        instance,
+        head,
+        active_pr_fix,
+    })
+}
+
 impl Core {
-    /// The same answer the Workflow tab shows.
+    /// Projects the stream's Workflow stage and PR state directly from DB state
+    /// (plus a local-change probe only when uncommitted/unpushed edits can
+    /// affect the stage), without loading full `StreamDetail` history.
     pub(crate) fn workflow_tracking(&self, stream_id: StreamId) -> Result<Tracking, CoreError> {
-        let detail = self.stream_detail(stream_id)?;
-        let decision = stored_decision(&*self.lock()?, stream_id)?;
+        let inputs = load_tracking_inputs(&*self.lock()?, stream_id)?;
+        let pr = inputs.pull.as_ref().map(|pr| &pr.snapshot);
+        let pull_state = pr.map(|pr| pr.state);
+        let stage = match inputs.instance.template {
+            Template::Deliver => self.deliver_tracking_stage(stream_id, &inputs, pr)?,
+            Template::Review => self.reviewer_tracking_stage(stream_id, &inputs, pr)?,
+        };
         Ok(Tracking {
-            stage: detail.stream_workflow.current.map(Stage::broad),
-            detailed: detail.stream_workflow.current,
-            decision,
-            pull: detail.pull_request.map(|pull| pull.snapshot.state),
+            stage: Some(stage.broad()),
+            detailed: Some(stage),
+            decision: inputs.decision,
+            pull: pull_state,
         })
+    }
+
+    fn deliver_tracking_stage(
+        &self,
+        stream_id: StreamId,
+        inputs: &TrackingInputs,
+        pr: Option<&PullRequestSnapshot>,
+    ) -> Result<Stage, CoreError> {
+        if let Some(pr) = pr {
+            return Ok(if pr.state == PullRequestState::Merged {
+                Stage::Merge
+            } else if pr.state == PullRequestState::Open {
+                if inputs.active_pr_fix {
+                    Stage::Revise
+                } else if inputs.checked_out && inputs.on_pr_branch {
+                    let local_changes = self
+                        .local_change_probe(stream_id, false)
+                        .ok()
+                        .and_then(|probe| probe.facts);
+                    if local_changes.is_some_and(|code| code.dirty || code.unpushed) {
+                        Stage::Revise
+                    } else {
+                        // `Stage::Merge` and `Stage::PullRequest` share
+                        // `WorkflowStage::PullRequest` and neither is `Revise`.
+                        Stage::PullRequest
+                    }
+                } else {
+                    Stage::PullRequest
+                }
+            } else {
+                Stage::PullRequest
+            });
+        }
+        if matches!(inputs.instance.stage, Stage::Findings | Stage::Planning) {
+            return Ok(inputs.instance.stage);
+        }
+        let in_local_review = {
+            let conn = self.lock()?;
+            local_review_running(&conn, stream_id)? || has_open_local_comments(&conn, stream_id)?
+        };
+        if in_local_review {
+            return Ok(Stage::LocalReview);
+        }
+        let local_changes = if inputs.checked_out {
+            self.local_change_probe(stream_id, false)
+                .ok()
+                .and_then(|probe| probe.facts)
+        } else {
+            None
+        };
+        if let Some(code) = local_changes {
+            Ok(
+                if code.review == LocalReviewState::Current || (code.has_commits && !code.dirty) {
+                    Stage::CreatePullRequest
+                } else {
+                    Stage::Implement
+                },
+            )
+        } else if matches!(
+            inputs.instance.stage,
+            Stage::LocalReview | Stage::CreatePullRequest
+        ) {
+            Ok(inputs.instance.stage)
+        } else {
+            Ok(Stage::Implement)
+        }
+    }
+
+    fn reviewer_tracking_stage(
+        &self,
+        stream_id: StreamId,
+        inputs: &TrackingInputs,
+        pr: Option<&PullRequestSnapshot>,
+    ) -> Result<Stage, CoreError> {
+        if inputs.instance.stage == Stage::Finished {
+            return Ok(Stage::Finished);
+        }
+        if pr.is_none() {
+            return Ok(Stage::Checkout);
+        }
+        if pr.is_some_and(|pr| pr.state != PullRequestState::Open) {
+            return Ok(Stage::Finished);
+        }
+        let local_changes = if inputs.checked_out && inputs.on_pr_branch {
+            self.local_change_probe(stream_id, false)
+                .ok()
+                .and_then(|probe| probe.facts)
+        } else {
+            None
+        };
+        let conn = self.lock()?;
+        reviewer_stage(
+            &conn,
+            stream_id,
+            inputs.instance,
+            inputs.head.as_deref(),
+            pr,
+            inputs.checked_out,
+            local_changes,
+        )
     }
 
     /// Ends Planning once an agent has started building.
@@ -744,5 +921,123 @@ impl Core {
             )?;
             Ok(ActionOutcome::StreamWorkflowSet { stream })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::ids::SessionId;
+    use crate::tools::env::ToolPaths;
+
+    fn seed_stream_with_heavy_history(conn: &Connection, stream_id: StreamId, now: Timestamp) {
+        let _rows = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES (?1, 'Feature', 'Build it', 'user', 'active', 100, 100)",
+                params![stream_id],
+            )
+            .unwrap();
+        let env_id = crate::ids::EnvironmentId::generate();
+        let _rows = conn
+            .execute(
+                "INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                 VALUES (?1, ?2, 'standalone', '/nonexistent/env', '', '', '', 'active', 100)",
+                params![env_id, stream_id],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
+                                            snapshot_json, fetched_at, created_at)
+                 VALUES ('00000000-0000-7000-c000-000000000001', ?1, 'acme', 'widgets', 42, 'open',
+                         '{\"number\":42,\"state\":\"open\",\"headBranch\":\"feat\",\"baseBranch\":\"main\",\"headSha\":\"abc\",
+                           \"title\":\"PR\",\"url\":\"\",\"isDraft\":false,\"viewerIsAuthor\":true,
+                           \"reviewRequestedFromViewer\":false,\"approvedBy\":[],\"changesRequestedBy\":[],
+                           \"reviewRequestedFrom\":[],\"checks\":{\"state\":\"passing\",\"passed\":1,\"failed\":0,
+                           \"pending\":0,\"failing\":[]},\"mergeable\":\"mergeable\",\"mergeState\":\"CLEAN\",
+                           \"autoMerge\":false,\"additions\":1,\"deletions\":0,\"changedFiles\":1,\"updatedAt\":\"\"}',
+                         100, 100)",
+                params![stream_id],
+            )
+            .unwrap();
+        conn.execute_batch(&format!(
+            r#"
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+            INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+            SELECT printf('00000000-0000-7000-9000-%012d', i), '{stream_id}', 'pull_request_changed',
+                   '{{"type":"pull_request_changed","pullRequestId":"00000000-0000-7000-c000-000000000001","number":42,"changes":[]}}',
+                   i, i
+            FROM n;
+            "#
+        ))
+        .unwrap();
+        for s in 0..10_u32 {
+            let session_id = SessionId::generate();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO sessions (id, stream_id, environment_id, title, brief, provider, provider_thread_id, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'Session', '', 'codex', ?4, 'idle', ?5, ?5)",
+                    params![session_id, stream_id, env_id, format!("t-{s}"), i64::from(s) + 1],
+                )
+                .unwrap();
+            for i in 0..40_u32 {
+                let _rows = conn
+                    .execute(
+                        "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                         VALUES (?1, ?2, 'turn-1', ?3, '{\"type\":\"agent_message\",\"text\":\"hello\",\"finalAnswer\":true}', ?4)",
+                        params![session_id, format!("item-{i}"), i, now],
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_tracking_avoids_stream_detail_and_matches_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let stream_id = StreamId::generate();
+        let now = core.now();
+        seed_stream_with_heavy_history(&core.lock().unwrap(), stream_id, now);
+
+        let steps = Arc::new(AtomicU64::new(0));
+        {
+            let mut conn = core.lock().unwrap();
+            let counter = Arc::clone(&steps);
+            conn.progress_handler(
+                1000,
+                Some(move || {
+                    let _previous = counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        }
+        let tracking = core.workflow_tracking(stream_id).unwrap();
+        {
+            let mut conn = core.lock().unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        }
+
+        let detail = core.stream_detail(stream_id).unwrap();
+        assert_eq!(
+            tracking.stage,
+            detail.stream_workflow.current.map(Stage::broad)
+        );
+        assert_eq!(
+            tracking.pull,
+            detail.pull_request.map(|pull| pull.snapshot.state)
+        );
+        let taken = steps.load(Ordering::Relaxed);
+        assert!(
+            taken < 5,
+            "workflow_tracking took {taken}k VM steps instead of skipping stream_detail queries"
+        );
     }
 }

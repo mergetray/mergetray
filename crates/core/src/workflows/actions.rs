@@ -648,6 +648,7 @@ impl Core {
                 ));
             }
             definition.id = WorkflowId::generate();
+            super::shared_nodes::check_links(tx, &mut definition)?;
             definition.name.push_str(" copy");
             self.insert_workflow_draft(tx, id, well_formed(&definition)?)
         })

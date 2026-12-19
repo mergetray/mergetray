@@ -17,6 +17,7 @@ const labels: Record<Action["type"], string> = {
   set_repository_commands: "Save repository commands",
   set_repository_excluded_files: "Save excluded files",
   create_stream: "Create stream",
+  ensure_oracle_stream: "Start Oracle",
   edit_stream: "Save stream",
   add_context_image: "Add image",
   name_stream: "Name stream",
@@ -149,6 +150,7 @@ const labels: Record<Action["type"], string> = {
   stop_stream_run: "Stop workflow",
   advance_stream_run: "Advance workflow",
   save_shared_node: "Save node",
+  archive_shared_node: "Archive node",
 };
 
 const completedLabels: Record<Action["type"], string> = {
@@ -165,6 +167,7 @@ const completedLabels: Record<Action["type"], string> = {
   set_repository_commands: "Repository commands saved",
   set_repository_excluded_files: "Excluded files saved",
   create_stream: "Stream created",
+  ensure_oracle_stream: "Oracle ready",
   edit_stream: "Stream saved",
   add_context_image: "Image added",
   name_stream: "Stream renamed",
@@ -297,6 +300,7 @@ const completedLabels: Record<Action["type"], string> = {
   stop_stream_run: "Workflow stopped",
   advance_stream_run: "Workflow advanced",
   save_shared_node: "Node saved",
+  archive_shared_node: "Node archived",
 };
 
 // Actions whose result is immediately visible inline; stay quiet unless they fail.
@@ -373,6 +377,7 @@ const quiet = new Set<Action["type"]>([
   "attach_workflow",
   "set_repository_workflow",
   "save_shared_node",
+  "archive_shared_node",
   "receive_external_event",
   "admit_workflow_run",
   "expire_workflow",

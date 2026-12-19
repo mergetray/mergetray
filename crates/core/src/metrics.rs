@@ -353,7 +353,7 @@ fn load_streams(
                 (SELECT MAX(e.occurred_at) FROM events e
                  WHERE e.stream_id = s.id AND e.kind = 'attention_changed'
                    AND json_extract(e.payload_json, '$.to') = 'done')
-         FROM streams s WHERE {IN_REPOSITORY}"
+         FROM streams s WHERE s.origin != 'oracle' AND {IN_REPOSITORY}"
     ))?;
     let rows = statement.query_map(params![repository], |row| {
         let attention: Attention = row.get(1)?;
@@ -374,7 +374,7 @@ fn load_sessions(
 ) -> Result<HashMap<SessionId, SessionFact>, CoreError> {
     let mut statement = conn.prepare(&format!(
         "SELECT x.id, x.provider, x.model, x.created_at
-         FROM sessions x JOIN streams s ON s.id = x.stream_id WHERE {IN_REPOSITORY}"
+         FROM sessions x JOIN streams s ON s.id = x.stream_id WHERE s.origin != 'oracle' AND {IN_REPOSITORY}"
     ))?;
     let rows = statement.query_map(params![repository], |row| {
         let model: Option<String> = row.get(2)?;
@@ -397,7 +397,7 @@ fn load_turns(
     let mut statement = conn.prepare(&format!(
         "SELECT t.session_id, t.status, t.started_at, t.completed_at
          FROM session_turns t JOIN sessions x ON x.id = t.session_id
-         JOIN streams s ON s.id = x.stream_id WHERE {IN_REPOSITORY}
+         JOIN streams s ON s.id = x.stream_id WHERE s.origin != 'oracle' AND {IN_REPOSITORY}
          ORDER BY t.session_id, t.started_at"
     ))?;
     let rows = statement.query_map(params![repository], |row| {
@@ -419,7 +419,7 @@ fn load_usage(
         "SELECT u.session_id, u.model, u.input_tokens, u.cached_input_tokens, u.output_tokens,
                 u.reasoning_tokens, u.recorded_at
          FROM session_usage u JOIN sessions x ON x.id = u.session_id
-         JOIN streams s ON s.id = x.stream_id WHERE {IN_REPOSITORY}"
+         JOIN streams s ON s.id = x.stream_id WHERE s.origin != 'oracle' AND {IN_REPOSITORY}"
     ))?;
     let rows = statement.query_map(params![repository], |row| {
         Ok(UsageFact {
@@ -520,7 +520,7 @@ fn load_approvals(
     let mut statement = conn.prepare(&format!(
         "SELECT a.created_at, a.resolved_at FROM approvals a
          JOIN sessions x ON x.id = a.session_id JOIN streams s ON s.id = x.stream_id
-         WHERE a.status IN ('accepted', 'declined') AND a.resolved_at IS NOT NULL AND {IN_REPOSITORY}"
+         WHERE s.origin != 'oracle' AND a.status IN ('accepted', 'declined') AND a.resolved_at IS NOT NULL AND {IN_REPOSITORY}"
     ))?;
     let rows = statement.query_map(params![repository], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)

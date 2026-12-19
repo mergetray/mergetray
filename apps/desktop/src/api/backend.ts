@@ -141,6 +141,7 @@ export interface Backend {
   listReviewers(streamId: StreamId): Promise<string[]>;
   listPullRequests(): Promise<PullRequest[]>;
   listStreams(): Promise<StreamSummary[]>;
+  oracleStream(): Promise<StreamDetail | null>;
   streamCode(streamId: StreamId, scope: CodeScope): Promise<StreamCode | null>;
   streamDetail(streamId: StreamId): Promise<StreamDetail>;
   /** The stream's context doc versions, newest first. */

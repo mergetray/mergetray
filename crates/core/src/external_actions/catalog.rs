@@ -229,7 +229,14 @@ fn session_tool_scope(group: Group, name: &str) -> ToolScope {
         (_, "start_building") => ToolScope::StartBuilding,
         (_, "save_workflow_memory") => ToolScope::WorkflowMemory,
         (Group::Orchestration, "create_stream") => ToolScope::CrossStreamOrchestration,
-        (Group::Configuration, "list_stream_workflows" | "list_workflows" | "get_workflow")
+        (
+            Group::Configuration,
+            "list_stream_workflows"
+            | "list_workflows"
+            | "get_workflow"
+            | "list_shared_nodes"
+            | "get_shared_node",
+        )
         | (Group::WorkflowRuns, "list_workflow_runs" | "get_workflow_run") => {
             ToolScope::WorkflowInspect
         }

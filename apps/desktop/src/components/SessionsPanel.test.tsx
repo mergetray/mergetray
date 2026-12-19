@@ -189,3 +189,34 @@ it("ends sessions from their rows in the menu, by pointer or by key", async () =
     await mockBackend.dispatch({ type: "interrupt_session", sessionId: working.id });
   }
 });
+
+it("shows a spinner for a working session in the switcher, and a dot otherwise", async () => {
+  const [summary] = await mockBackend.listStreams();
+  if (!summary) throw new Error("Expected a preview stream");
+  const id = summary.stream.id;
+  const stopped = await startStopped(id, "Spinner stopped");
+  const working = await startHanging(id, "Spinner working");
+
+  const stream = await openAt(id, working);
+  try {
+    const button = stream.host.querySelector<HTMLButtonElement>(
+      ".sessions-head .session-picker-button",
+    );
+    if (!button) throw new Error("Expected the session picker");
+    expect(button.querySelector('[aria-label="Working"]')).not.toBeNull();
+    expect(button.querySelector(".session-picker-dot")).toBeNull();
+
+    act(() => {
+      button.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    await settle(50);
+    const row = (value: string) =>
+      document.querySelector(`.session-picker-option[data-picker-value="${value}"]`);
+    expect(row(working.id)?.querySelector('[aria-label="Working"]')).not.toBeNull();
+    expect(row(stopped.id)?.querySelector('[aria-label="Working"]')).toBeNull();
+    expect(row(stopped.id)?.querySelector(".session-picker-dot")).not.toBeNull();
+  } finally {
+    stream.close();
+    await mockBackend.dispatch({ type: "interrupt_session", sessionId: working.id });
+  }
+});

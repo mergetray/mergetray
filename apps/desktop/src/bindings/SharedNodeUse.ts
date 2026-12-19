@@ -6,4 +6,4 @@ import type { WorkflowState } from "./WorkflowState";
 /**
  * A workflow that uses a node, and what it overrides.
  */
-export type SharedNodeUse = { workflowId: WorkflowId, workflowName: string, state: WorkflowState, overrides: Array<NodeSetting>, };
+export type SharedNodeUse = { workflowId: WorkflowId, workflowName: string, stepId: string, state: WorkflowState, overrides: Array<NodeSetting>, };

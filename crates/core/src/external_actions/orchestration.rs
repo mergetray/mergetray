@@ -63,6 +63,10 @@ enum Request {
         session_id: SessionId,
         text: String,
     },
+    SteerSession {
+        session_id: SessionId,
+        text: String,
+    },
     CancelQueuedMessage {
         session_id: SessionId,
         message_id: String,
@@ -110,6 +114,11 @@ enum Request {
         state: AttentionState,
         until: Option<i64>,
         scope: Option<SnoozeScope>,
+    },
+    MarkStreamRead {
+        stream_id: Option<StreamId>,
+        #[serde(default = "default_true")]
+        read: bool,
     },
     DiscardStream {
         stream_id: StreamId,
@@ -234,6 +243,28 @@ pub(super) fn call(
                 "streamId": session.stream_id,
                 "messageId": message_id,
                 "queuedMessages": queued,
+            }))
+        }
+        Request::SteerSession {
+            session_id: target_id,
+            text,
+        } => {
+            let outcome = core.dispatch(
+                actor,
+                Action::SteerSession {
+                    session_id: target_id,
+                    text,
+                    files: Vec::new(),
+                },
+            )?;
+            let ActionOutcome::SessionUpdated { session, .. } = outcome else {
+                return Err(CoreError::invalid("Unexpected steer session result."));
+            };
+            Ok(json!({
+                "sessionId": session.id,
+                "streamId": session.stream_id,
+                "state": session.state,
+                "steered": true,
             }))
         }
         Request::CancelQueuedMessage {
@@ -482,6 +513,27 @@ pub(super) fn call(
                 "snoozeScope": stream.snooze_scope,
             }))
         }
+        Request::MarkStreamRead { stream_id, read } => {
+            let target_id = stream_id.unwrap_or(root_id);
+            core.agent_stream_in_scope(root_id, target_id)?;
+            let sources = crate::reading::sources(&*core.lock()?, target_id, read)?;
+            let outcome = core.dispatch(
+                actor,
+                Action::SetSourcesRead {
+                    stream_id: target_id,
+                    sources,
+                    read,
+                },
+            )?;
+            let ActionOutcome::SourcesReadChanged { stream, updated } = outcome else {
+                return Err(CoreError::invalid("Unexpected mark stream read result."));
+            };
+            Ok(json!({
+                "streamId": stream.id,
+                "read": read,
+                "updatedSources": updated,
+            }))
+        }
         Request::DiscardStream { stream_id } => {
             let outcome = core.dispatch(actor, Action::DiscardStream { stream_id })?;
             let ActionOutcome::StreamDiscarded { stream_id } = outcome else {
@@ -493,6 +545,10 @@ pub(super) fn call(
             }))
         }
     }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 fn reject_snooze_options(until: Option<i64>, scope: Option<SnoozeScope>) -> Result<(), CoreError> {

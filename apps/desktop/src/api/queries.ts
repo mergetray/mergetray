@@ -52,6 +52,7 @@ export const queryKeys = {
   settings: ["settings"] as const,
   pullRequests: ["pull-requests"] as const,
   streams: ["streams"] as const,
+  oracleStream: ["oracle-stream"] as const,
   stream: (id: StreamId) => ["stream", id] as const,
   contextHistory: (id: StreamId) => ["context-history", id] as const,
   environment: (id: StreamId) => ["environment", id] as const,
@@ -107,6 +108,15 @@ export function useStreams() {
     queryKey: queryKeys.streams,
     queryFn: () => backend.listStreams(),
     select: (streams) => (actions.length === 0 ? streams : optimisticStreams(streams, actions)),
+  });
+}
+
+export function useOracleStream(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.oracleStream,
+    queryFn: () => backend.oracleStream(),
+    enabled,
+    refetchOnWindowFocus: "always",
   });
 }
 
@@ -340,6 +350,7 @@ export const useDiagnostics = () =>
   useQuery({
     queryKey: queryKeys.diagnostics,
     queryFn: () => backend.diagnostics(),
+    staleTime: Infinity,
   });
 
 /**
@@ -484,6 +495,24 @@ export function useSessionSuggestion(
 /** Views that show pending actions, so an action's overlay waits for them. */
 const overlaidViews = [queryKeys.streams, ["stream"], queryKeys.settings] as const;
 
+/** Content-addressed, startup-static, or one-shot queries never invalidated by background refreshes or actions. */
+const NEVER_INVALIDATE_QUERIES = new Set<string>([
+  queryKeys.sessionImage(null, "")[0],
+  queryKeys.pullRequestAvatar(null)[0],
+  "mermaid",
+  queryKeys.launchTelemetryStatus[0],
+  queryKeys.sessionSuggestion("", undefined)[0],
+  queryKeys.pullRequestDraft("")[0],
+]);
+
+/** External/process metadata queries not mutated by ordinary actions. */
+const ACTION_STATIC_SKIP = new Set<string>([
+  ...NEVER_INVALIDATE_QUERIES,
+  queryKeys.models("codex")[0],
+  queryKeys.observationTools[0],
+  queryKeys.diagnostics[0],
+]);
+
 /** Actions that can change a stream's available or preferred merge methods. */
 const MERGE_METHODS_ACTIONS = new Set<Action["type"]>(["merge_pull_request", "move_stream"]);
 /** Actions that can change which repository's reviewers apply to a stream. */
@@ -493,12 +522,122 @@ const REVIEWERS_ACTIONS = new Set<Action["type"]>([
   "link_pull_request",
   "create_pull_request",
 ]);
+/** Actions that can change app update status. */
+const APP_UPDATE_ACTIONS = new Set<Action["type"]>(["check_for_updates", "update_and_restart"]);
+/** Actions that can change discovered local agent CLIs. */
+const AGENT_TOOLS_ACTIONS = new Set<Action["type"]>(["close_setup_terminal"]);
+/** Actions that can change git worktree or environment inspection state. */
+const ENVIRONMENT_ACTIONS = new Set<Action["type"]>([
+  "create_stream",
+  "move_stream",
+  "discard_stream",
+  "commit_changes",
+  "stage_files",
+  "unstage_files",
+  "ensure_environment",
+  "pull_latest",
+  "use_local_checkout",
+  "retire_environment",
+  "release_environment",
+  "recreate_environment",
+  "create_pull_request",
+  "attach_pull_request",
+  "link_pull_request",
+  "refresh_pull_request",
+  "push_pull_request",
+  "update_pull_request",
+  "merge_pull_request",
+  "close_pull_request",
+  "reopen_pull_request",
+  "remove_worktree",
+  "prune_worktrees",
+  "clean_up_worktrees",
+  "remove_repository",
+  "set_repository_excluded_files",
+  "run_repository_command",
+  "close_terminal",
+  "resolve_approval",
+]);
+/** Actions that can change stream code diffs, commits, or review comments. */
+const STREAM_CODE_ACTIONS = new Set<Action["type"]>([
+  ...ENVIRONMENT_ACTIONS,
+  "add_review_comment",
+  "add_review_finding",
+  "report_review_coverage",
+  "reply_to_review_comment",
+  "edit_review_comment",
+  "clear_review_comments",
+  "sync_review_comments_to_github",
+  "delete_review_comment",
+  "set_review_comment_status",
+  "update_review_comment",
+  "dismiss_review_threads",
+  "post_agent_review",
+  "resolve_review_threads",
+  "address_pull_request_comments",
+  "start_local_review",
+  "re_review_pull_request",
+  "start_workflow_in_stream",
+]);
+/** Actions that can change prompt slash commands or worktree file autocomplete results. */
+const PROMPT_AUTOCOMPLETE_ACTIONS = new Set<Action["type"]>([
+  ...ENVIRONMENT_ACTIONS,
+  "set_repository_agent_config_trust",
+  "set_repository_commands",
+]);
+/** Actions that can change workflow validation outcomes. */
+const WORKFLOW_VALIDATION_ACTIONS = new Set<Action["type"]>([
+  "save_task_definition",
+  "delete_task_definition",
+  "set_task_mapping",
+  "register_repository",
+  "remove_repository",
+  "create_trigger",
+  "edit_trigger",
+  "delete_trigger",
+  "save_trigger_source",
+  "enable_trigger_source",
+  "pause_trigger_source",
+  "delete_trigger_source",
+  "create_workflow",
+  "create_attached_workflow",
+  "copy_workflow",
+  "edit_workflow",
+  "enable_workflow",
+  "pause_workflow",
+  "archive_workflow",
+  "approve_workflow",
+  "save_shared_node",
+  "archive_shared_node",
+  "set_settings",
+]);
+
+function matchesActionStream(queryKey: readonly unknown[], action: Action): boolean {
+  if (!("streamId" in action)) return true;
+  return queryKey[1] === action.streamId;
+}
 
 function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Action): boolean {
-  const head = queryKey[0];
+  const head = String(queryKey[0]);
   if (overlaidViews.some((key) => key[0] === head)) return false;
+  if (ACTION_STATIC_SKIP.has(head)) return false;
   if (head === queryKeys.mergeMethods("")[0]) return MERGE_METHODS_ACTIONS.has(action.type);
   if (head === queryKeys.reviewers("")[0]) return REVIEWERS_ACTIONS.has(action.type);
+  if (head === queryKeys.appUpdateStatus[0]) return APP_UPDATE_ACTIONS.has(action.type);
+  if (head === queryKeys.agentTools[0]) return AGENT_TOOLS_ACTIONS.has(action.type);
+  if (head === "workflow-validation") return WORKFLOW_VALIDATION_ACTIONS.has(action.type);
+  if (head === queryKeys.environment("")[0]) {
+    return ENVIRONMENT_ACTIONS.has(action.type) && matchesActionStream(queryKey, action);
+  }
+  if (head === "stream-code") {
+    return STREAM_CODE_ACTIONS.has(action.type) && matchesActionStream(queryKey, action);
+  }
+  if (
+    head === queryKeys.promptCommands("", "codex")[0] ||
+    head === queryKeys.promptFiles("", "codex", null)[0]
+  ) {
+    return PROMPT_AUTOCOMPLETE_ACTIONS.has(action.type) && matchesActionStream(queryKey, action);
+  }
   return true;
 }
 
@@ -718,8 +857,10 @@ export function useBatchDispatch() {
 /** setTimeout's longest delay is about 24.8 days; wake at least daily instead. */
 const MAX_WAKE_DELAY = 24 * 60 * 60 * 1000;
 
+const SNOOZE_WAKE_VIEWS = [queryKeys.streams, ["stream"], queryKeys.pullRequests] as const;
+
 /**
- * Refreshes all views when the earliest timed snooze ends, a stream's or one
+ * Refreshes stream views when the earliest timed snooze ends, a stream's or one
  * of its issue comments', so it comes back on its own. (The core decides a snooze has ended when asked; nothing
  * else changes at that moment.)
  */
@@ -742,7 +883,11 @@ export function useSnoozeWakeups(streams: readonly StreamSummary[] | undefined) 
       );
     if (next === null) return;
     const timer = setTimeout(
-      () => void client.invalidateQueries(),
+      () => {
+        for (const queryKey of SNOOZE_WAKE_VIEWS) {
+          void client.invalidateQueries({ queryKey });
+        }
+      },
       Math.min(next - now + 1000, MAX_WAKE_DELAY),
     );
     return () => {
@@ -758,15 +903,15 @@ const STATE_REFRESH_MS = 1000;
 const ENVIRONMENT_REFRESH_MS = 10_000;
 /** Queries that don't need 1s refetching on every background state-changed event. */
 const STATE_REFRESH_SKIP = new Set<string>([
+  ...NEVER_INVALIDATE_QUERIES,
   queryKeys.diagnostics[0],
   queryKeys.models("codex")[0],
   queryKeys.agentTools[0],
   queryKeys.appUpdateStatus[0],
   queryKeys.observationTools[0],
-  queryKeys.sessionImage(null, "")[0],
-  queryKeys.pullRequestAvatar(null)[0],
   queryKeys.mergeMethods("")[0],
   queryKeys.reviewers("")[0],
+  queryKeys.promptCommands("", "codex")[0],
   "workflow-validation",
   "metrics",
 ]);

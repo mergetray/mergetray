@@ -22,6 +22,8 @@ import type { CodeReply } from "../bindings/CodeReply";
 import type { CommentAuthor } from "../bindings/CommentAuthor";
 import type { CommentSeverity } from "../bindings/CommentSeverity";
 import { COMMENT_SEVERITY } from "../lib/commentSeverity";
+import { githubMarkdown } from "../lib/githubMarkdown";
+import { plainText } from "../lib/markdown";
 import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import type { SessionId } from "../bindings/SessionId";
 import type { CommentSide } from "../bindings/CommentSide";
@@ -30,6 +32,7 @@ import type { ReviewReplyId } from "../bindings/ReviewReplyId";
 import type { StreamId } from "../bindings/StreamId";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
+import { Prose } from "./Prose";
 
 /** Open the session that wrote an agent comment or reply. */
 export const OpenCommentSession = createContext<((id: SessionId) => void) | null>(null);
@@ -458,7 +461,9 @@ function Message({
             </div>
           </form>
         ) : (
-          <div className="ct-body">{body}</div>
+          <div className="ct-body">
+            <Prose text={githubMarkdown(body)} />
+          </div>
         )}
         {deleting && (
           <div className="ct-editbar ct-delbar">
@@ -658,7 +663,9 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                 {COMMENT_SEVERITY[comment.severity]}
               </span>
             )}
-            <span className="ct-sum">{comment.body}</span>
+            <span className="ct-sum">
+              {plainText(githubMarkdown(comment.body)).replace(/\s+/g, " ").trim()}
+            </span>
             {comment.replies.length > 0 && (
               <span>
                 {comment.replies.length} {comment.replies.length === 1 ? "reply" : "replies"}

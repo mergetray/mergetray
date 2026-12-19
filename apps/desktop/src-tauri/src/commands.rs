@@ -135,6 +135,13 @@ pub(crate) async fn list_streams(
 }
 
 #[tauri::command]
+pub(crate) async fn oracle_stream(
+    core: State<'_, SharedCore>,
+) -> Result<Option<StreamDetail>, ApiError> {
+    blocking(&core, Core::oracle_stream).await
+}
+
+#[tauri::command]
 pub(crate) async fn stream_detail(
     core: State<'_, SharedCore>,
     stream_id: StreamId,
