@@ -13,6 +13,7 @@ use std::sync::Arc;
 use mergetray_core::Core;
 use mergetray_core::actions::{Action, ActionOutcome, ActionRecord, Actor};
 use mergetray_core::context::ContextVersion;
+use mergetray_core::device::DeviceIdentity;
 use mergetray_core::error::{ApiError, CoreError};
 use mergetray_core::ids::{RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId};
 use mergetray_core::metrics::{Metrics, MetricsQuery};
@@ -114,6 +115,13 @@ pub(crate) async fn list_reviewers(
 #[tauri::command]
 pub(crate) async fn settings(core: State<'_, SharedCore>) -> Result<Settings, ApiError> {
     blocking(&core, Core::settings).await
+}
+
+#[tauri::command]
+pub(crate) async fn device_identity(
+    core: State<'_, SharedCore>,
+) -> Result<DeviceIdentity, ApiError> {
+    blocking(&core, Core::device_identity).await
 }
 
 #[tauri::command]

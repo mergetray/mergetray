@@ -48,6 +48,7 @@ const ACTION_LABELS: Record<string, string> = {
   update_and_restart: "Updated and restarted",
   set_settings: "Updated settings",
   set_agent_preference: "Saved agent preferences",
+  rename_device: "Renamed device",
   register_repository: "Added repository",
   remove_repository: "Removed repository",
   set_repository_commands: "Updated repository commands",

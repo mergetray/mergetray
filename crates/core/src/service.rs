@@ -23,7 +23,9 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::events::{EditedField, Event, EventPayload};
-use crate::ids::{ActionId, EnvironmentId, EventId, LinkId, RepositoryId, SessionId, StreamId};
+use crate::ids::{
+    ActionId, DeviceId, EnvironmentId, EventId, LinkId, RepositoryId, SessionId, StreamId,
+};
 use crate::pulls::store as pull_store;
 use crate::queries::{BuildInfo, BuildKind};
 use crate::sessions::runtime::SessionRuntime;
@@ -93,6 +95,9 @@ pub struct CoreDeps {
     /// Where Codex keeps its user config (`config.toml`), used to detect
     /// repositories Codex already trusts. `None` disables reading it.
     pub codex_home: Option<PathBuf>,
+    /// Overrides the computer name used when creating a new database's device identity.
+    /// `None` resolves the local computer's name from the OS.
+    pub default_device_name: Option<String>,
 }
 
 impl CoreDeps {
@@ -117,6 +122,7 @@ impl CoreDeps {
             updater: None,
             setup_commands: crate::setup::AgentSetupCommands::default(),
             codex_home: crate::codex::default_codex_home(),
+            default_device_name: None,
         }
     }
 }
@@ -160,6 +166,7 @@ impl EventSignal {
 #[derive(Debug)]
 pub struct Core {
     conn: SharedConnection,
+    pub(crate) device_id: DeviceId,
     pub(crate) action_gate: RwLock<()>,
     pub(crate) updates: Mutex<crate::updates::UpdateStatus>,
     pub(crate) update_check: Mutex<Option<Timestamp>>,
@@ -293,13 +300,15 @@ impl Core {
         // One process owns a database: recovery below assumes that nothing
         // else is running its sessions and automations.
         let owner = db::claim_ownership(path, db::OWNERSHIP_WAIT)?;
-        let conn = db::open(Some(path))?;
+        let now = deps.clock.now();
+        let conn = db::open_for_core(Some(path), deps.default_device_name.as_deref(), now)?;
         Self::from_connection(conn, deps, Some(path.to_path_buf()), Some(owner))
     }
 
     /// Opens a private in-memory database. Intended for tests and previews.
     pub fn open_in_memory(deps: CoreDeps) -> Result<Self, CoreError> {
-        let conn = db::open(None)?;
+        let now = deps.clock.now();
+        let conn = db::open_for_core(None, deps.default_device_name.as_deref(), now)?;
         Self::from_connection(conn, deps, None, None)
     }
 
@@ -310,6 +319,7 @@ impl Core {
         owner: Option<std::fs::File>,
     ) -> Result<Self, CoreError> {
         let now = deps.clock.now();
+        let device_id = crate::device::require_identity(&conn)?.id;
         let interrupted = db::fail_interrupted_actions(&conn, now)?;
         if interrupted > 0 {
             tracing::warn!(
@@ -367,6 +377,7 @@ impl Core {
         );
 
         Ok(Self {
+            device_id,
             action_gate: RwLock::new(()),
             updates: Mutex::new(crate::updates::UpdateStatus::default()),
             update_check: Mutex::new(None),
@@ -499,7 +510,18 @@ impl Core {
     /// with its database writes. On failure the error is recorded; external
     /// effects and earlier committed steps may remain.
     pub fn dispatch(&self, actor: Actor, action: Action) -> Result<ActionOutcome, CoreError> {
-        self.dispatch_internal(ActionId::generate(), actor, action, None)
+        self.dispatch_internal(ActionId::generate(), actor, None, action, None)
+    }
+
+    /// Executes an action on behalf of `actor`, recording `actor_device_id` on
+    /// the action log entry when invoked from another device.
+    pub fn dispatch_with_device(
+        &self,
+        actor: Actor,
+        actor_device_id: Option<DeviceId>,
+        action: Action,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.dispatch_internal(ActionId::generate(), actor, actor_device_id, action, None)
     }
 
     pub(crate) fn dispatch_with_observation(
@@ -508,13 +530,14 @@ impl Core {
         action: Action,
         observation: Option<CoreObservation>,
     ) -> Result<ActionOutcome, CoreError> {
-        self.dispatch_internal(ActionId::generate(), actor, action, observation)
+        self.dispatch_internal(ActionId::generate(), actor, None, action, observation)
     }
 
     fn dispatch_internal(
         &self,
         id: ActionId,
         actor: Actor,
+        actor_device_id: Option<DeviceId>,
         action: Action,
         observation: Option<CoreObservation>,
     ) -> Result<ActionOutcome, CoreError> {
@@ -532,6 +555,7 @@ impl Core {
             &db::ActionStart {
                 id,
                 actor,
+                actor_device_id,
                 kind: action.kind(),
                 arguments_json: &arguments_json,
                 stream_id: policy.stream_id,
@@ -571,12 +595,12 @@ impl Core {
             }
         }
         if let (Ok(_), Some(stream_id)) = (&result, done) {
-            let retire_actor = if matches!(actor, Actor::Agent { .. }) {
-                Actor::Automation
+            let (retire_actor, retire_device_id) = if matches!(actor, Actor::Agent { .. }) {
+                (Actor::Automation, None)
             } else {
-                actor
+                (actor, actor_device_id)
             };
-            if let Some(detail) = self.retire_when_done(retire_actor, stream_id) {
+            if let Some(detail) = self.retire_when_done(retire_actor, retire_device_id, stream_id) {
                 if let Actor::Agent { session_id } = actor
                     && self
                         .lock()
@@ -634,6 +658,7 @@ impl Core {
             Action::UpdateAndRestart { version } => self.run_update_action(id, Some(&version)),
             Action::SetSettings { settings } => self.set_settings(id, &settings),
             Action::SetAgentPreference { preference } => self.set_agent_preference(id, preference),
+            Action::RenameDevice { name } => self.rename_device(id, &name),
             Action::SaveTaskDefinition {
                 id: definition_id,
                 expected_revision,
@@ -1919,6 +1944,7 @@ impl Core {
             woken_at: None,
             note: None,
             work_type: None,
+            device_id: Some(self.device_id),
             created_at: now,
             updated_at: now,
         };
@@ -1986,6 +2012,7 @@ impl Core {
                 woken_at: None,
                 note: None,
                 work_type: None,
+                device_id: Some(self.device_id),
                 created_at: now,
                 updated_at: now,
             };

@@ -11,8 +11,8 @@ use crate::domain::{
     Environment, IssueRef, Repository, Stream, StreamLink, TerminalSession, text_enum,
 };
 use crate::ids::{
-    ActionId, ApprovalId, EnvironmentId, EventId, LinkId, PullRequestId, RepositoryId, SessionId,
-    StreamId, TerminalId, TriggerId, TriggerSourceId, WorkflowId,
+    ActionId, ApprovalId, DeviceId, EnvironmentId, EventId, LinkId, PullRequestId, RepositoryId,
+    SessionId, StreamId, TerminalId, TriggerId, TriggerSourceId, WorkflowId,
 };
 use crate::prompts::AgentTask;
 use crate::pulls::{PullRequest, PullRequestChange};
@@ -232,6 +232,10 @@ pub enum Action {
     },
     SetAgentPreference {
         preference: AgentPreference,
+    },
+    /// Rename this MergeTray installation's device identity.
+    RenameDevice {
+        name: String,
     },
     /// Register the user's existing local clone as a repository.
     RegisterRepository {
@@ -1198,6 +1202,7 @@ impl Action {
             | Self::UpdateAndRestart { .. }
             | Self::SetSettings { .. }
             | Self::SetAgentPreference { .. }
+            | Self::RenameDevice { .. }
             | Self::RegisterRepository { .. }
             | Self::RemoveRepository { .. }
             | Self::SetRepositoryCommands { .. }
@@ -1373,6 +1378,9 @@ pub enum ActionOutcome {
     },
     SettingsSaved {
         settings: Settings,
+    },
+    DeviceRenamed {
+        device: crate::device::DeviceIdentity,
     },
     RepositoryRegistered {
         repository: Repository,
@@ -1641,6 +1649,7 @@ impl ActionOutcome {
             | Self::SetupTerminalOpened { .. }
             | Self::SetupTerminalClosed { .. }
             | Self::SettingsSaved { .. }
+            | Self::DeviceRenamed { .. }
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
             | Self::StagingChanged { .. }
@@ -1685,6 +1694,9 @@ pub struct ActionRecord {
     /// The source it delivered through.
     #[serde(default)]
     pub actor_source_id: Option<TriggerSourceId>,
+    /// The remote device that requested this action, if not invoked locally.
+    #[serde(default)]
+    pub actor_device_id: Option<DeviceId>,
     pub kind: String,
     pub arguments: serde_json::Value,
     pub status: ActionStatus,

@@ -50,6 +50,7 @@ export const queryKeys = {
   streamWorkflowRuns: (id: StreamId) => ["stream-workflow-runs", id] as const,
   repositories: ["repositories"] as const,
   settings: ["settings"] as const,
+  deviceIdentity: ["device-identity"] as const,
   pullRequests: ["pull-requests"] as const,
   streams: ["streams"] as const,
   oracleStream: ["oracle-stream"] as const,
@@ -94,6 +95,9 @@ export function useSettings() {
       }, settings),
   });
 }
+
+export const useDeviceIdentity = () =>
+  useQuery({ queryKey: queryKeys.deviceIdentity, queryFn: () => backend.deviceIdentity() });
 
 export const usePullRequests = () =>
   useQuery({ queryKey: queryKeys.pullRequests, queryFn: () => backend.listPullRequests() });
