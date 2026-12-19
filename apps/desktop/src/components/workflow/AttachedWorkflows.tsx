@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { apiErrorOf } from "../../api";
 import { useAttachedWorkflows, useDispatch, useRepositories } from "../../api/queries";
 import type { ActionOutcome } from "../../bindings/ActionOutcome";
@@ -9,6 +10,7 @@ import { Button } from "../Button";
 import { ErrorNotice } from "../ErrorNotice";
 import { PlusIcon } from "../Icons";
 import { Spinner } from "../Spinner";
+import { ExportWorkflowDialog, ImportWorkflowDialog } from "./WorkflowExchangeDialogs";
 
 /** Automate → Workflows: each workflow a stream can use. One opens to edit it. */
 export function AttachedWorkflows({
@@ -21,6 +23,8 @@ export function AttachedWorkflows({
   const dispatch = useDispatch();
   const query = useAttachedWorkflows();
   const repositories = useRepositories();
+  const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState<{ id: WorkflowId; name: string } | null>(null);
   if (query.error) return <ErrorNotice error={apiErrorOf(query.error)} />;
   if (query.data === undefined) return <Spinner label="Loading workflows" />;
   const onSuccess = (outcome: ActionOutcome) => {
@@ -31,18 +35,29 @@ export function AttachedWorkflows({
       {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
       <header className="automate-panel-head">
         <p className="m-0 text-[var(--text-muted)]">{description}</p>
-        <Button
-          variant="solid"
-          size="standard"
-          iconLeft={<PlusIcon />}
-          disabled={dispatch.isPending}
-          loading={dispatch.isPending && dispatch.variables.type === "create_attached_workflow"}
-          onClick={() => {
-            dispatch.mutate({ type: "create_attached_workflow" }, { onSuccess });
-          }}
-        >
-          New workflow
-        </Button>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            size="standard"
+            disabled={dispatch.isPending}
+            onClick={() => {
+              setImporting(true);
+            }}
+          >
+            Import
+          </Button>
+          <Button
+            variant="solid"
+            size="standard"
+            iconLeft={<PlusIcon />}
+            disabled={dispatch.isPending}
+            loading={dispatch.isPending && dispatch.variables.type === "create_attached_workflow"}
+            onClick={() => {
+              dispatch.mutate({ type: "create_attached_workflow" }, { onSuccess });
+            }}
+          >
+            New workflow
+          </Button>
+        </div>
       </header>
       <div className="overflow-x-auto">
         <table className="workflow-table attached-workflows">
@@ -96,6 +111,15 @@ export function AttachedWorkflows({
                         size="compact"
                         disabled={dispatch.isPending}
                         onClick={() => {
+                          setExporting({ id: definition.id, name: definition.name });
+                        }}
+                      >
+                        Export
+                      </Button>
+                      <Button
+                        size="compact"
+                        disabled={dispatch.isPending}
+                        onClick={() => {
                           dispatch.mutate(
                             { type: "copy_workflow", workflowId: definition.id },
                             { onSuccess },
@@ -132,6 +156,20 @@ export function AttachedWorkflows({
           </tbody>
         </table>
       </div>
+      <ImportWorkflowDialog
+        open={importing}
+        onClose={() => {
+          setImporting(false);
+        }}
+        onImported={onOpen}
+      />
+      <ExportWorkflowDialog
+        workflowId={exporting?.id ?? null}
+        workflowName={exporting?.name ?? ""}
+        onClose={() => {
+          setExporting(null);
+        }}
+      />
     </div>
   );
 }

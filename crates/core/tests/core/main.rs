@@ -59,6 +59,7 @@ mod suggestions;
 mod tasks;
 mod triggers;
 mod updates;
+mod workflow_exchange;
 mod workflows;
 mod worktrees;
 

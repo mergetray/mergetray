@@ -1445,6 +1445,7 @@ impl Core {
             } => self.update_pull_request(id, stream_id, &title, &body),
             Action::CreateAttachedWorkflow => self.create_attached_workflow(id),
             Action::CopyWorkflow { workflow_id } => self.copy_workflow(id, workflow_id),
+            Action::ImportWorkflow { yaml } => self.import_workflow(id, &yaml),
             Action::CreateWorkflow {
                 repository_id,
                 time_zone,

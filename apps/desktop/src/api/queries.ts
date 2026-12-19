@@ -70,6 +70,7 @@ export const queryKeys = {
   attachedWorkflows: ["attachedWorkflows"] as const,
   sharedNodes: ["sharedNodes"] as const,
   workflow: (id: WorkflowId | undefined) => ["workflow", id] as const,
+  workflowExport: (id: WorkflowId | undefined) => ["workflow-export", id] as const,
   workflowValidation: (definition: WorkflowDefinition) =>
     ["workflow-validation", definition] as const,
   metrics: (days: number) => ["metrics", days] as const,
@@ -321,6 +322,16 @@ export const useWorkflow = (id: WorkflowId | undefined) =>
     queryKey: queryKeys.workflow(id),
     queryFn: id === undefined ? skipToken : () => backend.workflow(id),
   });
+
+export const useWorkflowExport = (id: WorkflowId | undefined) =>
+  useQuery({
+    queryKey: queryKeys.workflowExport(id),
+    queryFn: id === undefined ? skipToken : () => backend.exportWorkflow(id),
+    gcTime: 0,
+  });
+
+export const saveWorkflowYaml = (id: WorkflowId) => backend.saveWorkflowYaml(id);
+export const pickWorkflowYaml = () => backend.pickWorkflowYaml();
 
 export const useWorkflowValidation = (definition: WorkflowDefinition) =>
   useQuery({
@@ -602,6 +613,7 @@ const WORKFLOW_VALIDATION_ACTIONS = new Set<Action["type"]>([
   "create_workflow",
   "create_attached_workflow",
   "copy_workflow",
+  "import_workflow",
   "edit_workflow",
   "enable_workflow",
   "pause_workflow",

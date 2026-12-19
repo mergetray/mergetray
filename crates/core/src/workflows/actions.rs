@@ -214,7 +214,9 @@ fn starter(
 
 /// Checks what makes a definition a graph at all, which even a draft must be,
 /// and returns it with its name cleaned up.
-fn well_formed(definition: &WorkflowDefinition) -> Result<WorkflowDefinition, CoreError> {
+pub(super) fn well_formed(
+    definition: &WorkflowDefinition,
+) -> Result<WorkflowDefinition, CoreError> {
     let name = definition.name.trim();
     if name.is_empty() {
         return Err(CoreError::invalid("A workflow needs a name."));
@@ -654,7 +656,7 @@ impl Core {
         })
     }
 
-    fn insert_workflow_draft(
+    pub(super) fn insert_workflow_draft(
         &self,
         tx: &Connection,
         id: ActionId,

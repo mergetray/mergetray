@@ -50,6 +50,7 @@ import { EdgeFields } from "./PlaceFields";
 import { StateActionsEditor } from "./StateActionsEditor";
 import { TurnOnDialog } from "./TurnOnDialog";
 import { WorkflowCanvas } from "./WorkflowCanvas";
+import { ExportWorkflowDialog } from "./WorkflowExchangeDialogs";
 
 type SidePane = "workflow" | "nodes";
 
@@ -163,6 +164,7 @@ function WorkflowEditor({
   const [pane, setPane] = useState<SidePane>(selectedId === null ? "workflow" : "nodes");
   const [tidyVersion, setTidyVersion] = useState(0);
   const [showingDefinition, setShowingDefinition] = useState(false);
+  const [exporting, setExporting] = useState(false);
   // Where the person was going when they had unsaved changes: asked about first.
   const [leaving, setLeaving] = useState<{ go: () => void } | null>(null);
 
@@ -282,6 +284,14 @@ function WorkflowEditor({
       label: "View definition",
       onSelect: () => {
         setShowingDefinition(true);
+      },
+    },
+    {
+      label: "Export YAML",
+      ...(dirty ? { description: "Save changes first." } : {}),
+      disabled: dirty,
+      onSelect: () => {
+        setExporting(true);
       },
     },
     ...(initial.state !== "archived" && !(attached && summary?.shipped !== false)
@@ -762,6 +772,13 @@ function WorkflowEditor({
       >
         <pre className="workflow-definition mono">{JSON.stringify(definition, null, 2)}</pre>
       </Modal>
+      <ExportWorkflowDialog
+        workflowId={exporting ? saved.definition.id : null}
+        workflowName={saved.definition.name}
+        onClose={() => {
+          setExporting(false);
+        }}
+      />
     </form>
   );
 }

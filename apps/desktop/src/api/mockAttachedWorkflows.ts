@@ -844,6 +844,9 @@ export function createAttachedWorkflowsMock(
       definition.name += " copy";
       return addDraft(definition);
     },
+    importDraft(definition: WorkflowDefinition): Workflow {
+      return addDraft(structuredClone(definition));
+    },
     edit(definition: WorkflowDefinition, expectedRevision: number): Workflow {
       const saved = savedOf(definition.id);
       const { workflow } = saved;
