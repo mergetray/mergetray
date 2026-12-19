@@ -426,3 +426,159 @@ edges: []
     let _unused: Option<SharedUse> = workflow.definition.nodes[0].shared.clone();
     assert!(workflow.definition.nodes[0].shared.is_none());
 }
+
+#[test]
+fn export_inlines_legacy_task_prompt_settings_for_validation() {
+    let h = harness();
+    let ActionOutcome::TaskDefinitionSaved { definition: task } = h
+        .dispatch(Action::SaveTaskDefinition {
+            id: None,
+            expected_revision: None,
+            name: "Stream title task".to_owned(),
+            template: "Summarize {{stream_title}}.".to_owned(),
+            parameters: vec![mergetray_core::tasks::TaskParameter::StreamTitle],
+            execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
+            result_schema: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected task_definition_saved");
+    };
+
+    let ActionOutcome::WorkflowSaved { workflow: created } = h
+        .dispatch(Action::CreateWorkflow {
+            repository_id: None,
+            time_zone: "UTC".to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("expected workflow_saved");
+    };
+
+    let mut def = created.definition.clone();
+    def.name = "Legacy task routine".to_owned();
+    def.nodes.push(WorkflowNode {
+        id: "task".to_owned(),
+        label: "Summarize".to_owned(),
+        max_iterations: None,
+        shared: None,
+        body: NodeBody::AgentTask {
+            prompt: None,
+            task_definition_id: Some(task.id),
+            purpose: None,
+            instructions: String::new(),
+            provider: None,
+            continue_session: None,
+            session_from: None,
+            execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
+            approval_level: None,
+            model: None,
+            effort: None,
+            result_schema: None,
+            outputs: Vec::new(),
+        },
+    });
+    def.edges = vec![
+        WorkflowEdge {
+            id: "e1".to_owned(),
+            from: "trigger".to_owned(),
+            port: "out".to_owned(),
+            to: "task".to_owned(),
+        },
+        WorkflowEdge {
+            id: "e2".to_owned(),
+            from: "task".to_owned(),
+            port: "out".to_owned(),
+            to: "end".to_owned(),
+        },
+    ];
+    let ActionOutcome::WorkflowSaved { workflow: saved } = h
+        .dispatch(Action::EditWorkflow {
+            expected_revision: created.revision,
+            definition: def,
+        })
+        .unwrap()
+    else {
+        panic!("expected workflow_saved");
+    };
+
+    let yaml = h.core.export_workflow(saved.definition.id).unwrap();
+    let ActionOutcome::WorkflowSaved { workflow: imported } =
+        h.dispatch(Action::ImportWorkflow { yaml }).unwrap()
+    else {
+        panic!("expected workflow_saved");
+    };
+
+    let task_node = imported
+        .definition
+        .nodes
+        .iter()
+        .find(|n| n.id == "task")
+        .unwrap();
+    let NodeBody::AgentTask {
+        prompt,
+        task_definition_id,
+        instructions,
+        ..
+    } = &task_node.body
+    else {
+        panic!("expected agent task");
+    };
+    assert!(task_definition_id.is_none());
+    assert_eq!(instructions, "Summarize {{stream_title}}.");
+    let prompt = prompt.as_ref().unwrap();
+    assert_eq!(
+        prompt.parameters,
+        vec![mergetray_core::tasks::TaskParameter::StreamTitle]
+    );
+    let problems = h.core.validate_workflow(&imported.definition).unwrap();
+    assert!(!problems.iter().any(|p| p.message.contains("stream_title")));
+}
+
+#[test]
+fn export_workflow_rejects_documents_exceeding_size_limit() {
+    let h = harness();
+    let ActionOutcome::WorkflowSaved { workflow: created } = h
+        .dispatch(Action::CreateWorkflow {
+            repository_id: None,
+            time_zone: "UTC".to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("expected workflow_saved");
+    };
+    let mut def = created.definition.clone();
+    def.nodes.push(WorkflowNode {
+        id: "huge".to_owned(),
+        label: "Huge".to_owned(),
+        max_iterations: None,
+        shared: None,
+        body: NodeBody::AgentTask {
+            prompt: None,
+            task_definition_id: None,
+            purpose: None,
+            instructions: "x".repeat(1024 * 1024 + 1024),
+            provider: None,
+            continue_session: None,
+            session_from: None,
+            execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
+            approval_level: None,
+            model: None,
+            effort: None,
+            result_schema: None,
+            outputs: Vec::new(),
+        },
+    });
+    let ActionOutcome::WorkflowSaved { workflow: saved } = h
+        .dispatch(Action::EditWorkflow {
+            expected_revision: created.revision,
+            definition: def,
+        })
+        .unwrap()
+    else {
+        panic!("expected workflow_saved");
+    };
+
+    let err = h.core.export_workflow(saved.definition.id).unwrap_err();
+    assert!(err.to_string().contains("too large"), "{err}");
+}

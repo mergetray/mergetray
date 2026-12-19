@@ -17,14 +17,15 @@ use super::{
 use crate::actions::ActionOutcome;
 use crate::error::CoreError;
 use crate::ids::{ActionId, WorkflowId};
+use crate::prompts::PromptSettings;
 use crate::service::Core;
 use crate::tasks::TaskDefinition;
 
 /// Current portable workflow YAML format version.
 const EXPORT_VERSION: u32 = 1;
 
-/// Maximum size of an imported workflow YAML document (1 MiB).
-const MAX_IMPORT_BYTES: usize = 1024 * 1024;
+/// Maximum size of an exported or imported workflow YAML document (1 MiB).
+const MAX_WORKFLOW_YAML_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +79,12 @@ fn sanitize_for_portability(definition: &mut WorkflowDefinition, tasks: &[TaskDe
                     }
                     if prompt.is_none() {
                         execution_policy.clone_from(&task.execution_policy);
+                        *prompt = Some(PromptSettings {
+                            context: None,
+                            plain_text: task.plain_text,
+                            parameters: task.parameters.clone(),
+                            result_schema: task.result_schema.clone(),
+                        });
                     }
                     if result_schema.is_none() {
                         *result_schema = task.result_schema.as_ref().map(ToString::to_string);
@@ -131,8 +138,13 @@ impl Core {
             nodes: definition.nodes,
             edges: definition.edges,
         };
-        serde_yaml_ng::to_string(&export)
-            .map_err(|error| CoreError::invalid(format!("Could not export workflow YAML: {error}")))
+        let yaml = serde_yaml_ng::to_string(&export).map_err(|error| {
+            CoreError::invalid(format!("Could not export workflow YAML: {error}"))
+        })?;
+        if yaml.len() > MAX_WORKFLOW_YAML_BYTES {
+            return Err(CoreError::invalid("Workflow YAML is too large to export."));
+        }
+        Ok(yaml)
     }
 
     /// Parses a portable workflow YAML document and saves it as a new draft.
@@ -146,7 +158,7 @@ impl Core {
                 "Paste or choose workflow YAML to import.",
             ));
         }
-        if yaml.len() > MAX_IMPORT_BYTES {
+        if yaml.len() > MAX_WORKFLOW_YAML_BYTES {
             return Err(CoreError::invalid("Workflow YAML is too large to import."));
         }
         let export: WorkflowExport = serde_yaml_ng::from_str(yaml)
