@@ -2604,16 +2604,22 @@ impl Core {
             tx.commit()?;
             (run, advanced)
         };
-        if let Some(session_id) = advanced.stopped {
-            self.stop_run_session(session_id)?;
-        }
+        let stop_result = advanced
+            .stopped
+            .map(|session_id| self.stop_run_session(session_id));
         // The run has ended either way. A stream that can't close yet (another
         // session still working or asking) stays open for the person, and the
         // refusal stays in the action log.
-        if advanced.resolve_stream
-            && let Err(error) = self.resolve_merged_stream(run.stream_id, advanced.stopped)
-        {
-            tracing::info!(stream_id = %run.stream_id, %error, "merged stream left open");
+        if advanced.resolve_stream {
+            let stopped_session = advanced
+                .stopped
+                .filter(|_| matches!(stop_result, Some(Ok(()))));
+            if let Err(error) = self.resolve_merged_stream(run.stream_id, stopped_session) {
+                tracing::info!(stream_id = %run.stream_id, %error, "merged stream left open");
+            }
+        }
+        if let Some(result) = stop_result {
+            result?;
         }
         if run.state != StreamRunState::Running {
             return self.commit(id, |tx| Ok(updated(load(tx, run_id)?)));
