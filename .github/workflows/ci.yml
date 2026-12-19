@@ -97,8 +97,8 @@ jobs:
     needs: [changes, rustfmt]
     if: needs.changes.outputs.rust-desktop == 'true'
     # mergetray-desktop builds only on macOS.
-    # PR/CI runs stay on macos-15 to avoid macos-26 queue timeouts; release builds stay on macos-26.
-    runs-on: macos-15
+    # Use Blacksmith for non-fork mergetray/mergetray runs (staff/main); fork PRs and forks fall back to GitHub-hosted macos-15.
+    runs-on: ${{ github.repository == 'mergetray/mergetray' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'mergetray/mergetray') && 'blacksmith-6vcpu-macos-26' || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
