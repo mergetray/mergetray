@@ -919,3 +919,38 @@ fn list_pending_approvals_excludes_oracle_workflow_reviews() {
         "ordinary session must not see Oracle-bound workflow reviews: {worker_pending}"
     );
 }
+
+#[test]
+fn oracle_brief_allows_direct_gh_admin_and_delegates_repo_edits() {
+    let h = harness();
+    enable_oracle(&h);
+
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let (oracle, _) = h.start_session(oracle_id, "reply ready").unwrap();
+    let _oracle_idle = h.wait_for_state(oracle.id, SessionState::Idle);
+
+    for expected in [
+        "Use `gh` directly",
+        "managing issues",
+        "inspecting pull requests and CI",
+        "authorized review actions",
+        "--repo OWNER/REPO",
+        "`gh api`",
+        "authorization and approval rules",
+        "Delegate code edits, local Git operations, and worktree commands to stream coding sessions",
+    ] {
+        assert!(
+            oracle.brief.contains(expected),
+            "expected Oracle brief to contain {expected:?}, got:\n{}",
+            oracle.brief
+        );
+    }
+    assert!(
+        !oracle.brief.contains("Delegate code edits, git/PR work"),
+        "Oracle brief should not group PR work under delegated repository commands:\n{}",
+        oracle.brief
+    );
+}
