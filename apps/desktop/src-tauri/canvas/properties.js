@@ -4,7 +4,7 @@
 //
 // Each control names the CSS it's for. `createProperties` collects those
 // names, so the helper reads exactly what's shown.
-window.createProperties = ({ ask, dragged, panel, picker }) => {
+window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   // Each kind of element gets the sections that matter most to it first.
   const ORDERS = {
     box: ["Position", "Layout", "In its parent", "Appearance", "Fill", "Stroke", "Effects", "Typography", "Text color", "Element"],
@@ -692,6 +692,48 @@ window.createProperties = ({ ask, dragged, panel, picker }) => {
     made.append(...toSides(pattern).map((prop) => num(prop, { title: prop, low })), make("span", "tag", title), inside);
     return made;
   };
+  /** Lights up the margin or padding on the page while it's pointed at, and while it's being edited. */
+  let unlight = () => {};
+  function lights(outer) {
+    const lit = { over: null, editing: null, left: null };
+    const find = (target) => {
+      const kind = ["margin", "padding"].find((each) => target?.closest?.(".box")?.classList.contains(each));
+      if (!kind) return null;
+      const field = target.closest(".control");
+      const side = field ? [...field.parentElement.children].indexOf(field) : null;
+      return { kind, side };
+    };
+    const tellLit = () => light(Object.values(lit).filter(Boolean));
+    const set = (how, target) => {
+      lit[how] = find(target);
+      tellLit();
+    };
+    // What's typed is only put on the page on the way out of the field. Stay
+    // lit for a moment, so the new size is seen.
+    let typedAt = -Infinity;
+    let leaving = 0;
+    unlight = () => {
+      clearTimeout(leaving);
+      lit.left = null;
+      tellLit();
+    };
+    outer.addEventListener("change", () => (typedAt = performance.now()));
+    outer.addEventListener("pointerover", (event) => set("over", event.target));
+    outer.addEventListener("pointerleave", () => set("over", null));
+    outer.addEventListener("focusin", (event) => {
+      unlight();
+      set("editing", event.target);
+    });
+    outer.addEventListener("focusout", (event) => {
+      if (!outer.contains(event.relatedTarget) && performance.now() - typedAt < 100) {
+        lit.left = find(event.target);
+        clearTimeout(leaving);
+        leaving = setTimeout(unlight, 1500);
+      }
+      set("editing", null);
+    });
+    return outer;
+  }
   /** Says when the contents are bigger than the box, with a way to make them fit. */
   const spilling = (prop, how, fits, amount) => {
     const much = (each) => (each.spill ? Math.round(amount(each.spill)) : 0);
@@ -758,7 +800,7 @@ window.createProperties = ({ ask, dragged, panel, picker }) => {
     line(
       num("min-height", { name: "Min height", low: 0 }), num("max-height", { name: "Max height", low: 0 }),
     ),
-    control([], box("margin", "margin-*", "Margin", box("padding", "padding-*", "Padding", measured, 0)), () => {
+    control([], lights(box("margin", "margin-*", "Margin", box("padding", "padding-*", "Padding", measured, 0))), () => {
       const { width, height } = data.size;
       measured.textContent = `${round(width)} × ${round(height)}`;
     }, "Spacing"),
@@ -1181,6 +1223,7 @@ window.createProperties = ({ ask, dragged, panel, picker }) => {
     if (other) {
       // What was being typed belongs to the element before.
       if (panel.contains(document.activeElement)) document.activeElement.blur();
+      unlight();
       closePicker();
       recoloring = null;
       shadowCount = -1;

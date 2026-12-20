@@ -219,6 +219,11 @@ fn answer(
     } else if path.starts_with("/open?") && asked.is_some() {
         match way_in(path, asked.as_deref() == Some("refused"), canvas, passing) {
             Ok(port) => ("200 OK", port.map_or_default(|port| port.to_string())),
+            // Nothing is listening. A server that's starting will be, so the
+            // canvas asks again for a while.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                ("503 Service Unavailable", error.to_string())
+            }
             Err(error) => ("502 Bad Gateway", error.to_string()),
         }
     } else if let Some(cursor) = path.strip_prefix("/cursor?").filter(|name| is_cursor(name))
@@ -602,14 +607,24 @@ mod tests {
     }
 
     #[test]
-    fn other_sites_cannot_ask_and_a_stopped_server_is_reported() {
+    fn other_sites_cannot_ask_and_a_server_not_listening_yet_can_be_asked_again() {
         let page = dev_server("HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\n");
         let canvas = serve(|_| (), no_styles).unwrap();
         assert!(open(canvas, page, "").starts_with("HTTP/1.1 404 "));
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let stopped = free.local_addr().unwrap().port();
         drop(free);
-        assert!(open(canvas, stopped, ASKED).starts_with("HTTP/1.1 502 "));
+        assert!(open(canvas, stopped, ASKED).starts_with("HTTP/1.1 503 "));
+        // One that hangs up partway through its answer is broken, not starting.
+        let broken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = broken.local_addr().unwrap().port();
+        let _thread = std::thread::spawn(move || {
+            for mut stream in broken.incoming().flatten() {
+                let _sent = stream.write_all(b"HTTP/1.1 200");
+            }
+        });
+        let answer = open(canvas, port, ASKED);
+        assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
     }
 
     #[test]

@@ -61,25 +61,29 @@
       #frame.active::after { outline: calc(3px / var(--zoom)) solid var(--on); }
       iframe { display: block; width: 100%; height: 100%; border: 0; }
       #shield { position: absolute; inset: 0; }
-      #frame.active #shield { display: none; }
-      /* Inspect's outlines, over the page and clipped to it. Their lines and
-         names stay the same size at any zoom. */
-      #marks { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
-      .mark { position: absolute; top: 0; left: 0; border: calc(1.5px / var(--zoom)) solid var(--on); }
-      #selected { border-width: calc(2.5px / var(--zoom)); }
+      #frame.active #shield, #frame.using #shield { display: none; }
+      /* Inspect's outlines, over the page and clipped to it. They lie outside
+         the zoomed frame: a web view enlarges what's in there, and blurs it. */
+      #marks { position: absolute; top: 0; left: 0; overflow: hidden; pointer-events: none; }
+      .mark { position: absolute; top: 0; left: 0; border: 1.5px solid var(--on); }
+      #selected { border-width: 2.5px; }
+      /* Its margin and padding, in the colors they have in the properties. */
+      .band { position: absolute; top: 0; left: 0; background: color-mix(in srgb, var(--band) 35%, transparent); }
+      .band.strong { background: color-mix(in srgb, var(--band) 65%, transparent); }
+      .band.margin { --band: #f5a524; }
+      .band.padding { --band: #30a46c; }
       /* What's inside the selected element but sticks out of it. */
       #spill {
         position: absolute; top: 0; left: 0; opacity: 0.8;
-        border: calc(1.5px / var(--zoom)) dashed var(--on); background: color-mix(in srgb, var(--on) 8%, transparent);
+        border: 1.5px dashed var(--on); background: color-mix(in srgb, var(--on) 8%, transparent);
       }
       .mark span {
-        position: absolute; left: calc(-1 * 1.5px / var(--zoom)); bottom: 100%;
-        transform: scale(calc(1 / var(--zoom))); transform-origin: 0 100%;
+        position: absolute; left: -1.5px; bottom: 100%;
         padding: 1px 6px; white-space: nowrap; font-size: 11px; border-radius: 3px 3px 0 0;
         background: var(--on); color: #fff; font-variant-numeric: tabular-nums;
       }
       /* No room above it: the name goes inside. */
-      .mark.low span { bottom: auto; top: 0; transform-origin: 0 0; border-radius: 0 0 3px 0; }
+      .mark.low span { bottom: auto; top: 0; border-radius: 0 0 3px 0; }
       #bar {
         position: fixed; z-index: 2; display: flex; align-items: center; gap: 8px;
         padding: 5px 8px; white-space: nowrap; cursor: grab;
@@ -272,11 +276,12 @@
       <div id="frame">
         <iframe id="page" name="mergetray-canvas" title="Page"></iframe>
         <div id="shield"></div>
-        <div id="marks">
-          <div class="mark" id="over" hidden><span></span></div>
-          <div id="spill" hidden></div>
-          <div class="mark" id="selected" hidden><span></span></div>
-        </div>
+      </div>
+      <div id="marks">
+        <div id="bands"></div>
+        <div class="mark" id="over" hidden><span></span></div>
+        <div id="spill" hidden></div>
+        <div class="mark" id="selected" hidden><span></span></div>
       </div>
       <div id="loupe" hidden></div>
     </div>
@@ -343,7 +348,7 @@
       <div id="used"></div>
     </div>
     <div id="extents" class="menu choices" role="menu" aria-label="How much of the page to show" hidden>
-      <button type="button" role="menuitemradio" data-extent="viewport" title="One screen of the page, which scrolls">
+      <button type="button" role="menuitemradio" data-extent="viewport" title="One screen of the page. Hold Shift to scroll it">
         <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5.5" width="18" height="13" rx="2" /><path d="M3 9.5h18" /></svg>
         <span>Viewport</span>
@@ -356,7 +361,7 @@
     </div>
     <div id="sizes" class="menu choices" role="menu" aria-label="Size" hidden></div>
     <div id="tools" class="menu choices" role="menu" aria-label="Tool" hidden>
-      <button type="button" role="menuitemradio" data-tool="inspect" title="Point at an element to see it, click to select it">
+      <button type="button" role="menuitemradio" data-tool="inspect" title="Point at an element to see it, click to select it. Hold Shift to use the page">
         <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z" /></svg>
         <span>Inspect</span> <kbd>V</kbd>
@@ -442,6 +447,7 @@
         let tool = "hand";
         let before = "hand"; // what Esc goes back to from navigating
         let zooming = false; // while Z is held
+        let using = false; // while Shift is held with Inspect: the page has the mouse
         let fitted = true; // until the person moves the canvas themselves
         let height = 0; // the whole page's, as it reports it
         let ready = false;
@@ -660,6 +666,7 @@
           if (!(next in TOOLS)) return;
           if (next === "navigate" && tool !== "navigate") before = tool;
           tool = next;
+          usePage(false);
           draw();
           pointed();
           showLayers();
@@ -698,6 +705,14 @@
         $("devices").addEventListener("change", (event) => setViewport(event.target.value));
 
         /* Moving around */
+        // With Shift, scrolling scrolls the page, whichever tool it is. Letting
+        // go of Shift doesn't hand what's left of that scroll to the canvas.
+        let pageScrolled = -Infinity;
+        function scrollsPage(event) {
+          if (state.full || (!event.shiftKey && event.timeStamp - pageScrolled > 150)) return false;
+          pageScrolled = event.timeStamp;
+          return true;
+        }
         space.addEventListener(
           "wheel",
           (event) => {
@@ -710,7 +725,16 @@
             if (zooms) {
               const speed = event.ctrlKey ? 0.01 : 0.003;
               zoomAt(event.clientX, event.clientY, view.zoom * Math.exp(-event.deltaY * unit * speed));
-            } else pan(event.deltaX * unit, event.deltaY * unit, { x: event.clientX, y: event.clientY });
+            } else if (responsive() || scrollsPage(event)) {
+              // With Shift, a mouse's wheel says it scrolls sideways.
+              const sideways = event.shiftKey && !event.deltaY;
+              ask({
+                type: "scroll",
+                x: sideways ? 0 : event.deltaX * unit,
+                y: (sideways ? event.deltaX : event.deltaY) * unit,
+                at: { x: (event.clientX - view.x) / view.zoom, y: (event.clientY - view.y) / view.zoom },
+              });
+            } else pan(event.deltaX * unit, event.deltaY * unit);
           },
           { passive: false },
         );
@@ -783,20 +807,80 @@
         /* Inspect: outline what's under the mouse, and select it with a click.
            The helper in the page finds the element and says where it is. */
         const marks = { over: null, selected: null };
+        // The selected element's margin or padding, while the properties point
+        // at it or edit it: { kind, side }, or every side when that's null.
+        let lit = [];
+        const bands = ["margin", "padding"].flatMap((kind) =>
+          [0, 1, 2, 3].map((side) => {
+            const element = document.createElement("div");
+            element.className = `band ${kind}`;
+            $("bands").append(element);
+            return { kind, side, element };
+          }),
+        );
+        /** Where one side of the margin or padding is on the page. */
+        function bandOf({ x, y, width, height, space }, kind, side) {
+          const [top, right, bottom, left] = space[kind];
+          if (kind === "padding") {
+            const [above, after, below, before] = space.border;
+            x += before;
+            y += above;
+            width -= before + after;
+            height -= above + below;
+            if (side === 0) return { x, y, width, height: top };
+            if (side === 2) return { x, y: y + height - bottom, width, height: bottom };
+            const tall = Math.max(0, height - top - bottom);
+            if (side === 3) return { x, y: y + top, width: left, height: tall };
+            return { x: x + width - right, y: y + top, width: right, height: tall };
+          }
+          // A negative margin pulls things in, so it's drawn over the element.
+          const across = { x: x - Math.max(0, left), width: width + Math.max(0, left) + Math.max(0, right) };
+          if (side === 0) return { ...across, y: y - Math.max(0, top), height: Math.abs(top) };
+          if (side === 2) return { ...across, y: y + height + Math.min(0, bottom), height: Math.abs(bottom) };
+          if (side === 3) return { x: x - Math.max(0, left), y, width: Math.abs(left), height };
+          return { x: x + width + Math.min(0, right), y, width: Math.abs(right), height };
+        }
+        let gliding = false;
         function drawMarks() {
+          // Where the frame is on screen right now, also on its way somewhere.
+          const at = shape();
+          // On whole pixels of the screen, so the names stay sharp.
+          const whole = (length) => Math.round(length * devicePixelRatio) / devicePixelRatio;
+          const left = whole(at.x);
+          const top = whole(at.y);
+          const put = (element, { x, y, width, height }) => {
+            element.style.width = `${width * at.zoom}px`;
+            element.style.height = `${height * at.zoom}px`;
+            element.style.transform = `translate(${whole(at.x + x * at.zoom) - left}px, ${whole(at.y + y * at.zoom) - top}px)`;
+          };
+          $("marks").style.width = `${at.width * at.zoom}px`;
+          $("marks").style.height = `${at.tall * at.zoom}px`;
+          $("marks").style.transform = `translate(${left}px, ${top}px)`;
+          if (!gliding && (marks.over || marks.selected) && frame.getAnimations().length) {
+            gliding = true;
+            requestAnimationFrame(() => {
+              gliding = false;
+              drawMarks();
+            });
+          }
+          for (const { kind, side, element } of bands) {
+            const on = lit.filter((each) => each.kind === kind);
+            element.hidden = !on.length || !marks.selected?.space || tool === "navigate";
+            if (element.hidden) continue;
+            element.classList.toggle("strong", on.some((each) => each.side === side));
+            put(element, bandOf(marks.selected, kind, side));
+          }
           for (const mark of ["over", "selected"]) {
             const box = marks[mark];
             const same = JSON.stringify(marks.over) === JSON.stringify(marks.selected);
-            const shown = box && (mark === "over" ? tool === "inspect" && !same : tool !== "navigate");
+            const shown = box && (mark === "over" ? tool === "inspect" && !using && !same : tool !== "navigate");
             const outline = $(mark);
             outline.hidden = !shown;
             if (!shown) continue;
-            outline.style.width = `${box.width}px`;
-            outline.style.height = `${box.height}px`;
-            outline.style.transform = `translate(${box.x}px, ${box.y}px)`;
-            outline.classList.toggle("low", box.y * view.zoom < 20);
+            put(outline, box);
+            outline.classList.toggle("low", box.y * at.zoom < 20);
             // With its top scrolled away, the name stays at the page's edge.
-            outline.firstElementChild.style.marginTop = `${Math.max(0, -box.y)}px`;
+            outline.firstElementChild.style.marginTop = `${Math.max(0, -box.y * at.zoom)}px`;
             outline.firstElementChild.textContent =
               `${box.name}  ${Math.round(box.width)} × ${Math.round(box.height)}`;
           }
@@ -805,9 +889,12 @@
           const out = box?.spill;
           $("spill").hidden = !out || tool === "navigate";
           if (!out) return;
-          $("spill").style.width = `${box.width + out.left + out.right}px`;
-          $("spill").style.height = `${box.height + out.top + out.bottom}px`;
-          $("spill").style.transform = `translate(${box.x - out.left}px, ${box.y - out.top}px)`;
+          put($("spill"), {
+            x: box.x - out.left,
+            y: box.y - out.top,
+            width: box.width + out.left + out.right,
+            height: box.height + out.top + out.bottom,
+          });
         }
         const ask = (message) => page.contentWindow.postMessage({ canvas: true, ...message }, "*");
         const inspect = (mark, at) => ask({ type: "inspect", mark, at });
@@ -815,10 +902,11 @@
         const inPage = (x, y) => ({ x: (x - view.x) / view.zoom, y: (y - view.y) / view.zoom });
         let looking = false;
         function lookSoon() {
-          if (looking || tool !== "inspect" || document.body.matches(".resizing, .sliding")) return;
+          if (looking || using || tool !== "inspect" || document.body.matches(".resizing, .sliding")) return;
           looking = true;
           requestAnimationFrame(() => {
             looking = false;
+            if (using) return;
             const at = mouse && document.elementFromPoint(mouse.x, mouse.y);
             const row = at?.closest(".row");
             if (row && tool === "inspect") return inspectRow("over", Number(row.dataset.id));
@@ -830,16 +918,53 @@
         // uses the page, so otherwise the canvas's keys take it back.
         addEventListener("blur", () => {
           setTimeout(() => {
-            if (tool === "navigate" || document.activeElement !== page) return;
-            page.blur();
-            window.focus();
+            if (using && document.activeElement !== page) usePage(false); // Shift may be let go elsewhere
+            if (tool === "navigate" || using) return;
+            takeKeys();
           });
         });
-        addEventListener("pointermove", () => lookSoon());
+        function takeKeys() {
+          if (document.activeElement !== page) return;
+          page.blur();
+          window.focus();
+        }
+        /* Hold Shift to use the page without leaving Inspect. */
+        function usePage(on) {
+          if (using === on || (on && (tool !== "inspect" || !ready))) return;
+          using = on;
+          frame.classList.toggle("using", on);
+          ask({ type: "using", on });
+          if (on) {
+            pageCursor = "default";
+            inspect("over", null);
+          } else if (tool !== "navigate") takeKeys();
+          drawMarks();
+          pointed();
+          lookSoon();
+        }
+        addEventListener("keydown", (event) => {
+          if (event.key === "Shift" && !typing(event)) usePage(true);
+        });
+        addEventListener("keyup", (event) => {
+          if (event.key === "Shift") usePage(false);
+        });
+        addEventListener("pointermove", (event) => {
+          // The keyboard may be elsewhere in the app, so go by the mouse too.
+          // Not during a drag, which the page would take over.
+          if (!event.shiftKey) usePage(false);
+          else if (event.target === $("shield") && !event.buttons) usePage(true);
+          lookSoon();
+        });
         document.documentElement.addEventListener("pointerleave", () => inspect("over", null));
         space.addEventListener("click", (event) => {
           if (tool !== "inspect" || zooming) return;
           const on = event.target === $("shield");
+          // Shift went down with the keyboard elsewhere and the mouse still,
+          // so the page doesn't have the mouse yet. Pass this click on to it.
+          if (on && event.shiftKey) {
+            ask({ type: "click", at: inPage(event.clientX, event.clientY) });
+            return usePage(true);
+          }
           inspect("selected", on ? inPage(event.clientX, event.clientY) : null);
         });
 
@@ -1107,7 +1232,16 @@
         // A pinch here would zoom the whole window.
         for (const each of [layers, properties, $("picker")])
           each.addEventListener("wheel", (event) => event.ctrlKey && event.preventDefault(), { passive: false });
-        const inspector = createProperties({ ask, dragged, panel: properties, picker: $("picker") });
+        const inspector = createProperties({
+          ask,
+          dragged,
+          panel: properties,
+          picker: $("picker"),
+          light: (next) => {
+            lit = next;
+            drawMarks();
+          },
+        });
         const code = createCode({ ask, stream: () => state.stream, page: () => state.page });
         $("collapse").addEventListener("click", () => ask({ type: "collapse" }));
         $("shut").addEventListener("click", () => inspect("selected", null));
@@ -1480,6 +1614,7 @@
           }
           if (data.type === "ready") {
             ready = true;
+            if (using) ask({ type: "using", on: true });
             marks.over = marks.selected = null; // a new page
             shown = chosen = null;
             showLayers();
@@ -1504,6 +1639,8 @@
             else if (left && view.y + size()[1] * view.zoom < 120) fit();
           } else if (data.type === "leave") leave();
           else if (data.type === "tool") pick(data.tool);
+          else if (data.type === "shift-up") usePage(false);
+          else if (data.type === "scrolled") pageScrolled = performance.now();
           else if (data.type === "zoom-key") loupe(data.on && tool === "navigate", data.out);
           else if (data.type === "pan") pan(data.x, data.y);
           else if (data.type === "zoom") zoomTo(data.to);
@@ -1554,6 +1691,8 @@
         // local port, which allows the canvas: { page, port } are the origins.
         let through = null;
         let opening = 0;
+        // A dev server can say its address before it's listening.
+        const STARTING = 60_000;
         function refused(url) {
           if (through && url.startsWith(`${through.port}/`)) return note(REFUSED);
           state.page = url;
@@ -1572,12 +1711,22 @@
           }
           if (target?.protocol !== "http:" && target?.protocol !== "https:") return note(REFUSED);
           let port = "";
-          try {
-            const answer = await fetch(`/open?page=${encodeURIComponent(target.href)}`, {
+          const began = performance.now();
+          const knock = () =>
+            fetch(`/open?page=${encodeURIComponent(target.href)}`, {
               headers: { "X-Canvas": retry ? "refused" : "1" },
             });
+          try {
+            let answer = await knock();
+            while (answer.status === 503 && turn === opening && performance.now() - began < STARTING) {
+              note("Waiting for the page's server to start…");
+              await new Promise((done) => setTimeout(done, 400));
+              if (turn !== opening) return;
+              answer = await knock();
+            }
             const text = await answer.text();
             if (turn !== opening) return;
+            if (answer.ok) note("");
             if (!answer.ok) return note(`The page didn't answer. ${text}`);
             port = text;
           } catch {

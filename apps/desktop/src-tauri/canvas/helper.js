@@ -57,6 +57,47 @@
     if (!typing(event.target)) tell({ type: "tool", tool });
   });
 
+  // Inspect lets the mouse through to this page while Shift is held. Shift is
+  // only for the canvas then: the page gets plain clicks, or a link would open
+  // a new window and text would be selected.
+  let using = false;
+  const unused = () => {
+    if (using) tell({ type: "shift-up" });
+  };
+  window.addEventListener("keyup", (event) => event.key === "Shift" && unused(), true);
+  window.addEventListener("blur", unused);
+  window.addEventListener("mousemove", (event) => event.shiftKey || unused(), { capture: true, passive: true });
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"])
+    window.addEventListener(
+      type,
+      (event) => {
+        if (!using || !event.shiftKey) return;
+        Object.defineProperty(event, "shiftKey", { value: false });
+        if (type === "mousedown" && !typing(event.target)) getSelection()?.removeAllRanges();
+      },
+      true,
+    );
+  window.addEventListener(
+    "click",
+    (event) => {
+      if (!using || !event.isTrusted || !event.shiftKey || event.button !== 0) return;
+      const target = event.composedPath()[0];
+      const { detail, clientX, clientY, screenX, screenY, altKey, ctrlKey, metaKey } = event;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      // After this click is over: calling it off puts a checkbox back as it was.
+      setTimeout(() =>
+        target.dispatchEvent(
+          new MouseEvent("click", {
+            bubbles: true, cancelable: true, composed: true, view: window,
+            detail, clientX, clientY, screenX, screenY, altKey, ctrlKey, metaKey,
+          }),
+        ),
+      );
+    },
+    true,
+  );
+
   // Full page: the frame grows to the page's height. Anything sized to the
   // window (100vh) would grow with it, so those sizes come from a variable
   // that full page pins to a normal screen's height.
@@ -211,6 +252,14 @@
         // A full page has nowhere to scroll, so the canvas moves instead.
         event.preventDefault();
         tell({ type: "pan", x: event.deltaX, y: event.deltaY });
+      } else if (using) {
+        tell({ type: "scrolled" });
+        // With Shift, a mouse's wheel says it scrolls sideways.
+        if (!event.shiftKey || event.deltaY) return;
+        event.preventDefault();
+        const unit = event.deltaMode === 1 ? 16 : 1;
+        const at = scroller(event.target, event.deltaX) ?? window;
+        at.scrollBy({ top: event.deltaX * unit, behavior: "instant" });
       }
     },
     { passive: false },
@@ -369,6 +418,22 @@
     return Math.max(...Object.values(out)) > 1 ? out : null;
   };
 
+  /** An element's margin, border and padding as they're drawn: top, right, bottom, left. */
+  const spaceOf = (element, box) => {
+    const style = getComputedStyle(element);
+    // A scaled element's space is scaled with it.
+    const wide = element.offsetWidth ? box.width / element.offsetWidth : 1;
+    const tall = element.offsetHeight ? box.height / element.offsetHeight : 1;
+    const inline = style.display === "inline" && !element.matches("img, svg, video, canvas, iframe, input, textarea, select, button");
+    const sides = (name, end = "") =>
+      ["top", "right", "bottom", "left"].map((side, n) => {
+        // Words in a line have no margin above or below.
+        if (name === "margin" && inline && n % 2 === 0) return 0;
+        return (Number.parseFloat(style.getPropertyValue(`${name}-${side}${end}`)) || 0) * (n % 2 ? wide : tall);
+      });
+    return { margin: sides("margin"), border: sides("border", "-width"), padding: sides("padding") };
+  };
+
   // The property inspector: what the selected element looks like, and changes
   // to it. They're on this page only, over whatever its stylesheets say, and
   // each keeps what was there before so it can be put back.
@@ -394,11 +459,60 @@
     if (!url || url.hostname !== location.hostname) return "";
     return decodeURI(url.pathname).replace(/^\/@fs\//, "/");
   };
+  // Next.js puts many files in one stylesheet with a name of its own, and says
+  // in a comment where each one starts. The browser drops comments, so read the
+  // stylesheet's text: how many rules does each file have in it?
+  const bundles = new Map(); // a stylesheet's path -> { href, files: [{ name, end }], count }
+  const FILE_START = /^\/\* \[([\w-]+)\]\/(.+?) \[[\w-]+\] \(css[^)]*\) \*\/$/gm;
+  const unbundle = async (href, path) => {
+    const known = bundles.get(path);
+    if (known?.href === href) return;
+    // Until the new one is read, a stylesheet with as many rules is laid out the same.
+    bundles.set(path, { files: [], count: 0, ...known, href });
+    try {
+      const text = await (await fetch(href)).text();
+      const starts = [...text.matchAll(FILE_START)];
+      const files = [];
+      let count = 0;
+      starts.forEach((start, n) => {
+        const part = new CSSStyleSheet();
+        part.replaceSync(text.slice(start.index, starts[n + 1]?.index));
+        count += part.cssRules.length;
+        // A file that isn't the project's keeps where it's from, so it's never taken for one that is.
+        files.push({ name: start[1] === "project" ? `/${start[2]}` : `[${start[1]}]/${start[2]}`, end: count });
+      });
+      if (bundles.get(path)?.href !== href) return;
+      bundles.set(path, { href, files, count });
+      if (files.length && marks.selected) tellProperties();
+    } catch {
+      // It can't be read; the stylesheet's own name is all there is.
+    }
+  };
+  /** The file each of a stylesheet's own rules comes from, by its place in it. */
+  const filesOf = (sheet) => {
+    const name = sheetOf(sheet);
+    if (!name || !sheet.href) return () => name;
+    void unbundle(sheet.href, name);
+    const { files, count } = bundles.get(name);
+    if (!files.length || count !== sheet.cssRules.length) return () => name;
+    return (at) => files.find(({ end }) => at < end)?.name ?? name;
+  };
+  window.addEventListener("load", () => {
+    for (const sheet of document.styleSheets) {
+      try {
+        filesOf(sheet);
+      } catch {
+        // From another site.
+      }
+    }
+  });
   const rulesOf = (sheet, found, media = true) => {
     const seen = new Map();
-    const name = sheetOf(sheet);
+    const fileAt = filesOf(sheet);
+    let name = "";
     const walk = (rules, path, scope, active, layered) => {
-      for (const rule of rules) {
+      for (const [at, rule] of [...rules].entries()) {
+        if (rules === sheet.cssRules) name = fileAt(at);
         if (rule.styleSheet) {
           // An @import.
           try {
@@ -408,7 +522,7 @@
           }
         } else if (rule.selectorText !== undefined && rule.style) {
           const here = [...path, rule.selectorText];
-          const key = JSON.stringify(here.map(plain));
+          const key = JSON.stringify([name, ...here.map(plain)]);
           const index = seen.get(key) ?? 0;
           seen.set(key, index + 1);
           const selector = !scope
@@ -874,7 +988,10 @@
       if (element) {
         const { x, y, width, height } = element.getBoundingClientRect();
         box = { x, y, width, height, name: element.localName, id: idOf(element), row: rowOf(element) };
-        if (mark === "selected") box.spill = spillOf(element);
+        if (mark === "selected") {
+          box.spill = spillOf(element);
+          box.space = spaceOf(element, box);
+        }
       }
       const now = JSON.stringify(box);
       if (now === said[mark]) continue;
@@ -890,6 +1007,17 @@
   window.addEventListener("message", ({ source, origin, data }) => {
     if (source !== window.parent || origin !== canvas || data?.canvas !== true) return;
     if (data.type === "full") setFull(data.height);
+    else if (data.type === "using") using = data.on;
+    else if (data.type === "click") {
+      const target = elementAt(data.at.x, data.at.y);
+      target?.closest("a[href], button, input, select, textarea, [tabindex], [contenteditable]")?.focus();
+      target?.dispatchEvent(
+        new MouseEvent("click", {
+          bubbles: true, cancelable: true, composed: true, view: window,
+          detail: 1, clientX: data.at.x, clientY: data.at.y,
+        }),
+      );
+    }
     else if (data.type === "scroll") {
       // Inspect lies over the page, so its scrolling comes by way of the canvas.
       const at = scroller(elementAt(data.at.x, data.at.y), data.y) ?? window;
