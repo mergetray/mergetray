@@ -86,7 +86,7 @@ pub struct StreamWorkflowAction {
 }
 
 /// A workflow this stream could use.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorkflowChoice {
@@ -98,7 +98,7 @@ pub struct WorkflowChoice {
     pub unavailable: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct AttachedWorkflowView {
@@ -131,7 +131,7 @@ fn find<'a>(definition: &'a WorkflowDefinition, id: &str) -> Option<&'a Workflow
 }
 
 /// A step in an approved stream workflow that a routine can hand off to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HandoffStep {
@@ -140,7 +140,7 @@ pub struct HandoffStep {
 }
 
 /// A workflow you can attach to a stream, as the Automate page shows it.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct AttachedWorkflowSummary {

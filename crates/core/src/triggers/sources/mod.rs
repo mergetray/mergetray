@@ -227,7 +227,7 @@ impl TriggerSourceInput {
 }
 
 /// A source in Settings, with what a person needs to use it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SourceSummary {

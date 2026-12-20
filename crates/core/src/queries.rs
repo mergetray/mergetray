@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::actions::{ActionRecord, SourceInput};
@@ -32,7 +32,7 @@ use crate::tools::git::parse_github_remote;
 use crate::tools::limits;
 
 /// Whether a repository's registered clone is still usable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum RepositoryHealth {
@@ -43,7 +43,7 @@ pub enum RepositoryHealth {
     NotARepository,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RepositoryView {
@@ -55,7 +55,7 @@ pub struct RepositoryView {
 }
 
 /// A stream with the derived facts every list needs.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StreamSummary {
@@ -85,7 +85,7 @@ pub struct StreamSummary {
 }
 
 /// Everything the stream overview shows.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StreamDetail {
@@ -132,7 +132,7 @@ pub struct StreamDetail {
 }
 
 /// A stream under another, with its pull request.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct DescendantStream {
@@ -143,7 +143,7 @@ pub struct DescendantStream {
 }
 
 /// A session with what the overview needs to explain it without opening it.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SessionSummary {
@@ -159,7 +159,7 @@ pub struct SessionSummary {
 }
 
 /// Everything the session view shows.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SessionDetail {
@@ -179,7 +179,7 @@ pub struct SessionDetail {
 }
 
 /// An environment with a quick health check (no subprocesses).
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct EnvironmentView {
@@ -188,7 +188,7 @@ pub struct EnvironmentView {
 }
 
 /// A terminal session and the last lines it showed.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct TerminalSummary {
@@ -198,7 +198,7 @@ pub struct TerminalSummary {
     pub tail: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RunningTerminal {
@@ -207,7 +207,7 @@ pub struct RunningTerminal {
 }
 
 /// A thorough look at an environment, using git. Slower than [`EnvironmentView`].
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct EnvironmentInspection {
@@ -223,7 +223,7 @@ pub struct EnvironmentInspection {
     pub running_terminals: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum DefaultBranchSource {
@@ -236,7 +236,7 @@ pub enum DefaultBranchSource {
 }
 
 /// What registering a folder as a repository would record.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RepositoryInspection {
@@ -249,7 +249,7 @@ pub struct RepositoryInspection {
 }
 
 /// The result of resolving a pasted source reference.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SourceResolution {
@@ -265,7 +265,7 @@ pub struct SourceResolution {
     pub linked_streams: Vec<StreamSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Diagnostics {
@@ -282,7 +282,7 @@ pub struct Diagnostics {
 }
 
 /// The one Codex process every Codex session shares.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CodexProcess {
@@ -306,7 +306,7 @@ crate::domain::text_enum!(
 );
 
 /// What build of the app is running, as the app was compiled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct BuildInfo {
