@@ -13,6 +13,7 @@ import type { RepositoryView } from "../bindings/RepositoryView";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
 import type { SetupStatus } from "../bindings/SetupStatus";
+import type { ToolAuthStatus } from "../bindings/ToolAuthStatus";
 import { applyAgentPreference } from "../lib/agentPreference";
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import { useDefaultAgentSync } from "../lib/useDefaultAgentSync";
@@ -38,13 +39,6 @@ function makeStatus(overrides: Partial<SetupStatus> = {}): SetupStatus {
     ...overrides,
   };
 }
-
-const NO_AGENTS: AgentTools = {
-  codex: null,
-  claude: null,
-  pi: null,
-  agy: null,
-};
 
 let host: HTMLDivElement;
 let root: Root;
@@ -90,33 +84,44 @@ function Harness({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-async function setupBrandNewEnvironment() {
+async function setupBrandNewEnvironment({
+  initialStatus,
+  setupStatusDelayMs = 0,
+}: {
+  initialStatus?: Partial<SetupStatus>;
+  setupStatusDelayMs?: number;
+} = {}) {
   const baseSettings = await mockBackend.settings();
   let settings: Settings = { ...baseSettings, defaultAgent: null };
-  let installed: AgentTools = { ...NO_AGENTS };
+  let currentStatus = makeStatus({
+    codex: { path: null, auth: null },
+    claude: { path: null, auth: null },
+    pi: { path: null, auth: null },
+    agy: { path: null, auth: null },
+    ...initialStatus,
+  });
+  const startupAgents: AgentTools = {
+    codex: currentStatus.codex.path,
+    claude: currentStatus.claude.path,
+    pi: currentStatus.pi.path,
+    agy: currentStatus.agy.path,
+  };
   const dispatched: Action[] = [];
 
   const baseDiagnostics = await mockBackend.diagnostics();
   vi.spyOn(backend, "diagnostics").mockImplementation(() =>
     Promise.resolve({
       ...baseDiagnostics,
-      tools: { ...baseDiagnostics.tools, ...NO_AGENTS },
+      tools: { ...baseDiagnostics.tools, ...startupAgents },
     }),
   );
-  vi.spyOn(backend, "agentTools").mockImplementation(() => Promise.resolve({ ...installed }));
-  vi.spyOn(backend, "setupStatus").mockImplementation(() => {
-    const agent = (path: string | null) => ({
-      path,
-      auth: path === null ? null : ("signed_in" as const),
-    });
-    return Promise.resolve(
-      makeStatus({
-        codex: agent(installed.codex),
-        claude: agent(installed.claude),
-        pi: agent(installed.pi),
-        agy: agent(installed.agy),
-      }),
-    );
+  // agentTools stays at startup state to match Welcome, which only refetches setupStatus.
+  vi.spyOn(backend, "agentTools").mockImplementation(() => Promise.resolve({ ...startupAgents }));
+  vi.spyOn(backend, "setupStatus").mockImplementation(async () => {
+    if (setupStatusDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, setupStatusDelayMs));
+    }
+    return { ...currentStatus };
   });
   vi.spyOn(backend, "settings").mockImplementation(() => Promise.resolve({ ...settings }));
   vi.spyOn(backend, "runningSetupTerminals").mockImplementation(() => Promise.resolve([]));
@@ -132,11 +137,14 @@ async function setupBrandNewEnvironment() {
   return {
     dispatched,
     getSettings: () => settings,
-    install: async (provider: SessionProvider) => {
+    install: async (provider: SessionProvider, auth: ToolAuthStatus = "signed_in") => {
       const command = SESSION_PROVIDERS[provider].command;
-      installed = { ...installed, [command]: `/Users/demo/.local/bin/${command}` };
+      currentStatus = {
+        ...currentStatus,
+        [command]: { path: `/Users/demo/.local/bin/${command}`, auth },
+      };
+      // Mirror Welcome's useOnboardingSetup().refetch(), which only refreshes setupStatus.
       await act(async () => {
-        await client.invalidateQueries({ queryKey: queryKeys.agentTools });
         await client.invalidateQueries({ queryKey: queryKeys.setupStatus });
       });
       await settle();
@@ -602,6 +610,75 @@ it("keeps the auto-selected default agent when a second agent is installed later
   expect(env.dispatched.filter((action) => action.type === "set_agent_preference")).toHaveLength(1);
   expect(cardFor("pi").querySelector('[role="radio"]')?.getAttribute("aria-checked")).toBe("true");
   expect(cardFor("codex").querySelector('[role="radio"]')?.textContent).toContain("Make default");
+});
+
+it("prefers a ready/signed-in agent over an earlier signed-out agent when multiple are installed", async () => {
+  const env = await setupBrandNewEnvironment({
+    initialStatus: {
+      codex: { path: "/Users/demo/.local/bin/codex", auth: "signed_out" },
+      claude: { path: "/Users/demo/.local/bin/claude", auth: "signed_in" },
+    },
+    setupStatusDelayMs: 25,
+  });
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <Harness>
+          <Welcome
+            repositories={[]}
+            onRegisterRepository={() => undefined}
+            onNewStream={() => undefined}
+          />
+        </Harness>
+      </QueryClientProvider>,
+    );
+  });
+  await settle(100);
+
+  expect(env.getSettings().defaultAgent).toBe("claude_code");
+  expect(env.dispatched).toEqual([
+    {
+      type: "set_agent_preference",
+      preference: { type: "default_agent", provider: "claude_code" },
+    },
+  ]);
+
+  const claudeRadio = cardFor("claude_code").querySelector<HTMLButtonElement>('[role="radio"]');
+  expect(claudeRadio?.getAttribute("aria-checked")).toBe("true");
+  expect(claudeRadio?.textContent).toContain("Default agent");
+  expect(cardFor("codex").querySelector('[role="radio"]')).toBeNull();
+});
+
+it("shows the default-agent indicator when the selected default agent is installed but signed out", async () => {
+  const env = await setupBrandNewEnvironment();
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <Harness>
+          <Welcome
+            repositories={[]}
+            onRegisterRepository={() => undefined}
+            onNewStream={() => undefined}
+          />
+        </Harness>
+      </QueryClientProvider>,
+    );
+  });
+  await settle();
+
+  await env.install("claude_code", "signed_out");
+
+  expect(env.getSettings().defaultAgent).toBe("claude_code");
+  const claudeCard = cardFor("claude_code");
+  expect(claudeCard.getAttribute("data-selected")).toBe("true");
+  expect(claudeCard.textContent).toContain("Not signed in");
+  expect(claudeCard.textContent).toContain("Sign in via terminal");
+
+  const radio = claudeCard.querySelector<HTMLButtonElement>('[role="radio"]');
+  expect(radio).not.toBeNull();
+  expect(radio?.getAttribute("aria-checked")).toBe("true");
+  expect(radio?.disabled).toBe(true);
+  expect(radio?.textContent).toContain("Default agent");
 });
 
 const NO_AGENT_STATUS = makeStatus({ claude: { path: null, auth: null } });
