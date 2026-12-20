@@ -41,6 +41,7 @@ function mountHome(
   initialState: OverviewState = DEFAULT_OVERVIEW,
   onOpenSource: (summary: StreamSummary, unreadOnly?: boolean) => void = () => undefined,
   onNewStream: () => void = () => undefined,
+  streamsLoading = false,
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const host = document.createElement("div");
@@ -60,6 +61,7 @@ function mountHome(
           onStateChange={setState}
           repositories={repositories}
           streams={streams}
+          streamsLoading={streamsLoading}
           onSelectStream={() => undefined}
           onOpenSource={onOpenSource}
           onNewStream={onNewStream}
@@ -483,6 +485,26 @@ it("keeps showing the Welcome screen after adding a repository until the first s
       startButton.click();
     });
     expect(onNewStream).toHaveBeenCalledTimes(1);
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("does not flash the Welcome screen while streams are still loading", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const view = mountHome(
+    [],
+    repositories,
+    "inbox",
+    DEFAULT_OVERVIEW,
+    () => undefined,
+    () => undefined,
+    true,
+  );
+  await settle();
+  try {
+    expect(view.host.querySelector(".welcome")).toBeNull();
+    expect(view.host.querySelector(".overview")).not.toBeNull();
   } finally {
     view.cleanup();
   }

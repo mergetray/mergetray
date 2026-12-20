@@ -63,6 +63,7 @@ interface HomeProps {
   onStateChange: (state: OverviewState) => void;
   repositories: RepositoryView[];
   streams: StreamSummary[];
+  streamsLoading?: boolean;
   onSelectStream: (id: StreamId) => void;
   onOpenSource: (summary: StreamSummary, unreadOnly?: boolean) => void;
   creatingStream?: boolean;
@@ -107,6 +108,7 @@ export function Home({
   onStateChange,
   repositories,
   streams,
+  streamsLoading = false,
   onSelectStream,
   onOpenSource,
   onNewStream,
@@ -256,7 +258,7 @@ export function Home({
               rows: mode === "team" ? team : mode === "snoozed" ? snoozed : done,
             },
           ];
-  if (streams.length === 0) {
+  if (streams.length === 0 && !streamsLoading) {
     return (
       <>
         {chrome !== null && (
