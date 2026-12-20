@@ -41,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0012_shared_node_archive.sql"),
     include_str!("migrations/0013_semi_automatic_archives_merged.sql"),
     include_str!("migrations/0014_device_identity.sql"),
+    include_str!("migrations/0015_remote_access.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -1239,7 +1240,7 @@ pub(crate) fn log_action_succeeded(
         params![
             id,
             ActionStatus::Succeeded,
-            serde_json::to_string(outcome)?,
+            outcome.logged_outcome()?,
             finished_at,
             outcome.stream().map(|stream| stream.id),
             outcome.repository_id()
@@ -1853,5 +1854,51 @@ mod tests {
             )
             .unwrap();
         assert!(table_exists);
+    }
+
+    #[test]
+    fn migration_0015_adds_remote_access_tables_off_by_default() {
+        let mut conn = connection_at_version(14);
+        migrate(&mut conn).unwrap();
+
+        let (enabled, port, updated_at): (bool, u16, i64) = conn
+            .query_row(
+                "SELECT enabled, port, updated_at FROM remote_access_config WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(!enabled);
+        assert_eq!(port, 47323);
+        assert_eq!(updated_at, 0);
+
+        for table in [
+            "remote_access_config",
+            "remote_pairing_codes",
+            "remote_paired_devices",
+            "remote_hosts",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "missing table {table}");
+        }
+
+        // Multiple revoked paired devices may all have NULL token_hash.
+        let first = DeviceId::generate();
+        let second = DeviceId::generate();
+        for id in [first, second] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO remote_paired_devices (device_id, name, token_hash, paired_at, last_seen_at, revoked_at)
+                     VALUES (?1, 'Revoked Mac', NULL, 10, 10, 20)",
+                    [id],
+                )
+                .unwrap();
+        }
     }
 }

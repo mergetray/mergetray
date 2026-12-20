@@ -37,6 +37,7 @@ pub mod pulls;
 pub mod queries;
 pub mod readiness;
 pub mod reading;
+pub mod remote_access;
 pub mod request;
 pub mod review_comments;
 pub mod runtime;

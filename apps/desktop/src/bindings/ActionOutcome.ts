@@ -3,12 +3,16 @@ import type { CommentState } from "./CommentState";
 import type { ContextCommentId } from "./ContextCommentId";
 import type { ContextProposal } from "./ContextProposal";
 import type { DeliveryStatus } from "./DeliveryStatus";
+import type { DeviceId } from "./DeviceId";
 import type { DeviceIdentity } from "./DeviceIdentity";
 import type { Environment } from "./Environment";
 import type { EventId } from "./EventId";
 import type { Involvement } from "./Involvement";
+import type { PairedDevice } from "./PairedDevice";
 import type { PullRequest } from "./PullRequest";
 import type { PullRequestChange } from "./PullRequestChange";
+import type { RemoteAccessConfig } from "./RemoteAccessConfig";
+import type { RemoteHost } from "./RemoteHost";
 import type { Repository } from "./Repository";
 import type { ReviewCommentId } from "./ReviewCommentId";
 import type { Session } from "./Session";
@@ -25,6 +29,7 @@ import type { TaskDefinitionId } from "./TaskDefinitionId";
 import type { TaskMapping } from "./TaskMapping";
 import type { TerminalId } from "./TerminalId";
 import type { TerminalSession } from "./TerminalSession";
+import type { Timestamp } from "./Timestamp";
 import type { Trigger } from "./Trigger";
 import type { TriggerId } from "./TriggerId";
 import type { TriggerSource } from "./TriggerSource";
@@ -35,7 +40,7 @@ import type { WorkflowRun } from "./WorkflowRun";
 /**
  * The result of a successful action.
  */
-export type ActionOutcome = { "type": "review_history_changed", stream: Stream, } | { "type": "review_comments_changed", stream: Stream, commentId: ReviewCommentId, } | { "type": "sources_read_changed", stream: Stream, updated: number, } | { "type": "update_status_changed", status: UpdateStatus, } | { "type": "task_definition_saved", definition: TaskDefinition, } | { "type": "task_mapping_saved", mapping: TaskMapping, } | { "type": "settings_saved", settings: Settings, } | { "type": "device_renamed", device: DeviceIdentity, } | { "type": "repository_registered", repository: Repository, } | { "type": "repository_removed", repository: Repository, archivedStreamsRemoved: number, } | { "type": "repository_commands_saved", repository: Repository, } | { "type": "repository_agent_config_trust_saved", repository: Repository, } | { "type": "repository_excluded_files_saved", repository: Repository, } | { "type": "stream_created", stream: Stream, } | { "type": "oracle_stream_ready", stream: Stream, 
+export type ActionOutcome = { "type": "review_history_changed", stream: Stream, } | { "type": "review_comments_changed", stream: Stream, commentId: ReviewCommentId, } | { "type": "sources_read_changed", stream: Stream, updated: number, } | { "type": "update_status_changed", status: UpdateStatus, } | { "type": "task_definition_saved", definition: TaskDefinition, } | { "type": "task_mapping_saved", mapping: TaskMapping, } | { "type": "settings_saved", settings: Settings, } | { "type": "device_renamed", device: DeviceIdentity, } | { "type": "remote_access_config_saved", config: RemoteAccessConfig, } | { "type": "pairing_code_created", code: string, createdAt: Timestamp, expiresAt: Timestamp, } | { "type": "pairing_code_cancelled" } | { "type": "paired_device_revoked", device: PairedDevice, } | { "type": "remote_host_saved", host: RemoteHost, } | { "type": "remote_host_removed", deviceId: DeviceId, } | { "type": "repository_registered", repository: Repository, } | { "type": "repository_removed", repository: Repository, archivedStreamsRemoved: number, } | { "type": "repository_commands_saved", repository: Repository, } | { "type": "repository_agent_config_trust_saved", repository: Repository, } | { "type": "repository_excluded_files_saved", repository: Repository, } | { "type": "stream_created", stream: Stream, } | { "type": "oracle_stream_ready", stream: Stream, 
 /**
  * False when the singleton Oracle stream already existed.
  */

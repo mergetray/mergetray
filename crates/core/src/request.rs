@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::actions::{Action, ActionOutcome, ActionRecord, Actor};
 use crate::context::ContextVersion;
+use crate::device::DeviceIdentity;
 use crate::error::CoreError;
 use crate::ids::{RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId};
 use crate::metrics::{Metrics, MetricsQuery};
@@ -20,6 +21,7 @@ use crate::queries::{
     Diagnostics, EnvironmentInspection, RepositoryInspection, RepositoryView, RunningTerminal,
     SessionDetail, SessionSummary, SourceResolution, StreamDetail, StreamSummary,
 };
+use crate::remote_access::RemoteAccessState;
 use crate::service::Core;
 use crate::sessions::{ModelOption, ObservationTool, PromptCommand, PromptFile, SessionProvider};
 use crate::settings::Settings;
@@ -59,6 +61,8 @@ pub enum Request {
         action: Box<Action>,
     },
     Settings,
+    DeviceIdentity,
+    RemoteAccessState,
     UpdateStatus,
     ListRepositories,
     ListMergeMethods {
@@ -194,6 +198,8 @@ pub enum Request {
 pub enum Response {
     ActionOutcome(Box<ActionOutcome>),
     Settings(Box<Settings>),
+    DeviceIdentity(DeviceIdentity),
+    RemoteAccessState(Box<RemoteAccessState>),
     UpdateStatus(UpdateStatus),
     Repositories(Vec<RepositoryView>),
     MergeMethods(MergeMethods),
@@ -244,6 +250,8 @@ impl Response {
         match self {
             Self::ActionOutcome(value) => serde_json::to_value(value),
             Self::Settings(value) => serde_json::to_value(value),
+            Self::DeviceIdentity(value) => serde_json::to_value(value),
+            Self::RemoteAccessState(value) => serde_json::to_value(value),
             Self::UpdateStatus(value) => serde_json::to_value(value),
             Self::Repositories(value) => serde_json::to_value(value),
             Self::MergeMethods(value) => serde_json::to_value(value),
@@ -302,6 +310,10 @@ impl Core {
                 Response::ActionOutcome(Box::new(self.dispatch(Actor::Human, *action)?))
             }
             Request::Settings => Response::Settings(Box::new(self.settings()?)),
+            Request::DeviceIdentity => Response::DeviceIdentity(self.device_identity()?),
+            Request::RemoteAccessState => {
+                Response::RemoteAccessState(Box::new(self.remote_access_state()?))
+            }
             Request::UpdateStatus => Response::UpdateStatus(self.update_status()?),
             Request::ListRepositories => Response::Repositories(self.list_repositories()?),
             Request::ListMergeMethods { stream_id } => {
