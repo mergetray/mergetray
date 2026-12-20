@@ -1,4 +1,4 @@
-//! The Build & Preview tab's page: a native web view laid over the interface.
+//! The Design tab's page: a native web view laid over the interface.
 //!
 //! An iframe can't show a site that forbids framing (`X-Frame-Options`,
 //! `frame-ancestors`), and many real apps send those even in development.
@@ -15,7 +15,7 @@ use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse, Webv
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl, Window};
 
 /// The one preview view; only one stream's tab shows at a time.
-const LABEL: &str = "preview";
+pub(crate) const LABEL: &str = "preview";
 const MAIN_WINDOW: &str = "main";
 
 /// Dedicated persistent `WKWebsiteDataStore` identifiers so previewed local
@@ -60,7 +60,8 @@ pub(crate) async fn preview_view_open(
         let window = app
             .get_window(MAIN_WINDOW)
             .ok_or_else(|| ApiError::internal("The main window isn't open."))?;
-        let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url));
+        let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
+            .initialization_script_for_all_frames(crate::preview_canvas::HELPER);
         // Keep preview storage isolated from the main app's default webview data store.
         // `profile_identifier` requires macOS 14+ (WKWebsiteDataStore.dataStoreForIdentifier);
         // fall back to an ephemeral non-persistent store rather than wry's default-store fallback.

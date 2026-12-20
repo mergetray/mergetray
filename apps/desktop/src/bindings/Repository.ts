@@ -21,7 +21,7 @@ excludedFiles: Array<string>,
  */
 mergeMethod: MergeMethod | null, 
 /**
- * Serves the worktree as a web page, for the stream's Build and Preview tab.
+ * Serves the worktree as a web page, for the stream's Design tab.
  */
 previewCommand: string, 
 /**

@@ -1,0 +1,1335 @@
+// The property inspector. It shows what the helper in the page reads from the
+// selected element, and sends back what to change. Changes are on the page
+// only: nothing here reaches the person's code, and a reload drops them.
+//
+// Each control names the CSS it's for. `createProperties` collects those
+// names, so the helper reads exactly what's shown.
+window.createProperties = ({ ask, dragged, panel, picker }) => {
+  // Each kind of element gets the sections that matter most to it first.
+  const ORDERS = {
+    box: ["Position", "Layout", "In its parent", "Appearance", "Fill", "Stroke", "Effects", "Typography", "Text color", "Element"],
+    words: ["Content", "Typography", "Fill ", "Layout", "Position", "In its parent", "Appearance", "Effects", "Type details", "Fill", "Stroke", "Element"],
+    last: ["Type details", "Selection colors", "Motion", "Interaction", "All CSS"],
+  };
+  const $ = (id) => document.getElementById(id);
+  const ICONS = {
+    down: "M3.5 6 8 10.5 12.5 6",
+    right: "M5.5 3 10.5 8 5.5 13",
+    back: "M5.5 3 2.5 6l3 3M2.5 6h7a4 4 0 0 1 0 8H7",
+    row: "M2.5 5.5h4v5h-4zM9.5 5.5h4v5h-4z",
+    column: "M5.5 2.5h5v4h-5zM5.5 9.5h5v4h-5z",
+    rowBack: "M13.5 8h-11M5.5 5l-3 3 3 3",
+    columnBack: "M8 13.5v-11M5 5.5l3-3 3 3",
+    start: "M2.5 2.5v11M5.5 5h8M5.5 11h5",
+    center: "M8 2.5v11M3.5 5h9M5 11h6",
+    end: "M13.5 2.5v11M10.5 5h-8M10.500 11h-5",
+    stretch: "M2.5 2.5v11M13.5 2.5v11M5 8h6",
+    top: "M2.5 2.5h11M5 5.5v8M11 5.5v5",
+    middle: "M2.5 8h11M5 3.5v9M11 5v6",
+    bottom: "M2.5 13.5h11M5 10.5v-8M11 10.5v-5",
+    textLeft: "M2.5 4h11M2.5 8h7M2.5 12h9",
+    textCenter: "M2.5 4h11M4.5 8h7M3.5 12h9",
+    textRight: "M2.5 4h11M6.5 8h7M4.5 12h9",
+    textJustify: "M2.5 4h11M2.5 8h11M2.5 12h11",
+    turn: "M3 13V3M3 13h10M3 7a6 6 0 0 1 6 6",
+    flipX: "M8 2v12M5.500 4.500v7L2 11.500zM10.500 4.500v7l3.500 0z",
+    flipY: "M2 8h12M4.500 5.500h7L11.500 2zM4.500 10.500h7l0 3.500z",
+    corner: "M3 13V7a4 4 0 0 1 4-4h6",
+    lineHeight: "M3 2.5h10M3 13.5h10M5.500 11 8 5l2.500 6M6.300 9.200h3.400",
+    letterSpacing: "M2.5 3v10M13.5 3v10M5.750 11 8 5l2.250 6M6.500 9.200h3",
+    italic: "M7 3h4M5 13h4M9 3 7 13",
+    up: "M3 2.5h10M8 13.5V5.500M5 8.500l3-3 3 3",
+    between: "M3 8h10M8 1.500v4M6.250 4 8 5.750 9.750 4M8 14.500v-4M6.250 12 8 10.250 9.750 12",
+    toDown: "M3 13.5h10M8 2.5v8M5 7.500l3 3 3-3",
+    hug: "M3 3v10M5.500 8h8M10.500 5l3 3-3 3",
+    fill: "M2.5 3v10M13.5 3v10M4.500 8h7M6.500 6l-2 2 2 2M9.500 6l2 2-2 2",
+    wrapped: "M2.5 3v10M13.5 3v10M5 5.500h6M5 8h6M5 10.500h3.500",
+    fixed: "M3 3h10v10H3zM5.500 6h5M5.500 8.250h5M5.500 10.500h3",
+    rows: "M3 4.5h10M3 11.5h10M8 6.500v3",
+    columns: "M4.5 3v10M11.500 3v10M6.500 8h3",
+  };
+  const svg = (name) => {
+    const made = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    made.setAttribute("viewBox", "0 0 16 16");
+    made.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", ICONS[name]);
+    made.append(path);
+    return made;
+  };
+  const make = (tag, className = "", ...inside) => {
+    const made = document.createElement(tag);
+    if (className) made.className = className;
+    made.append(...inside);
+    return made;
+  };
+  const button = (className, title, ...inside) => {
+    const made = make("button", className, ...inside);
+    made.type = "button";
+    if (title) {
+      made.title = title;
+      made.setAttribute("aria-label", title);
+    }
+    return made;
+  };
+
+  let data = null; // what the helper last read
+  const controls = []; // { props, update, element }
+  const sections = []; // { element, when, props }
+  let collecting = null; // the section being built, for its controls' props
+
+  /* Values */
+  const round = (number) => String(Math.round(number * 100) / 100);
+  const number = (text) => /^\s*(-?\d*\.?\d+)\s*([a-z%]*)\s*$/i.exec(text);
+  // "12px" is shown as 12; other units stay.
+  const tidy = (value) => {
+    const parts = number(value);
+    return parts ? round(Number(parts[1])) + (parts[2] === "px" ? "" : parts[2]) : value;
+  };
+  const brush = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  const known = new Map();
+  /** Any CSS color as [red, green, blue, alpha], drawn to find out. */
+  function rgba(color) {
+    if (!known.has(color)) {
+      brush.clearRect(0, 0, 1, 1);
+      brush.fillStyle = "#000";
+      brush.fillStyle = color;
+      brush.fillRect(0, 0, 1, 1);
+      const [red, green, blue, alpha] = brush.getImageData(0, 0, 1, 1).data;
+      const exact = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(color);
+      if (known.size > 500) known.clear();
+      known.set(
+        color,
+        exact ? [1, 2, 3].map((at) => Number(exact[at])).concat(Number(exact[4] ?? 1)) : [red, green, blue, alpha / 255],
+      );
+    }
+    return known.get(color);
+  }
+  const hex = (parts) =>
+    parts.slice(0, 3).map((part) => Math.round(part).toString(16).padStart(2, "0")).join("").toUpperCase();
+  const colorOf = ([red, green, blue, alpha]) =>
+    alpha >= 1 ? `#${hex([red, green, blue])}` : `rgba(${[red, green, blue].map(Math.round).join(", ")}, ${round(alpha)})`;
+  /** Splits at commas or spaces that aren't inside brackets. */
+  function split(value, at) {
+    const parts = [""];
+    let depth = 0;
+    for (const letter of value) {
+      if (letter === "(") depth++;
+      if (letter === ")") depth--;
+      if (depth === 0 && letter === at) parts.push("");
+      else parts[parts.length - 1] += letter;
+    }
+    return parts.map((part) => part.trim()).filter(Boolean);
+  }
+
+  const send = (changes, typed = false) => data && ask({ type: "style", id: data.id, changes, typed });
+  const valid = (changes) =>
+    Object.entries(changes).every(([name, value]) => /^[@#]/.test(name) || value === null || value === "" || CSS.supports(name, value));
+
+  /* Building blocks */
+  /** Selects the whole value on the way in, so typing replaces it. */
+  function selects(input) {
+    let entering = false;
+    input.addEventListener("focus", () => input.select());
+    input.addEventListener("pointerdown", () => (entering = document.activeElement !== input));
+    // After the click, the web view puts the cursor where the mouse is. Select
+    // again, unless the person dragged over part of it.
+    input.addEventListener("click", () => {
+      if (!entering) return;
+      entering = false;
+      setTimeout(() => {
+        if (document.activeElement === input && input.selectionStart === input.selectionEnd) input.select();
+      });
+    });
+  }
+  function control(props, inside, update, name) {
+    const element = make("div", "control");
+    if (name) element.append(make("span", "name", name));
+    element.append(inside);
+    const made = { props, element, update };
+    controls.push(made);
+    collecting?.push(...props);
+    if (inside.classList.contains("field")) {
+      const back = button("back", "Put it back", svg("back"));
+      back.addEventListener("click", () => send(Object.fromEntries(props.map((prop) => [prop, null]))));
+      inside.append(back);
+    }
+    return element;
+  }
+  /** A box to type in. `write` turns the text into { property: value }. */
+  function typed(props, { read, write, pre, name, title, step = 0, tall = false, hint = "", list, presets, low = -Infinity, high = Infinity, clears = !/^[@#]/.test(props[0]) }) {
+    const input = make(tall ? "textarea" : "input");
+    input.setAttribute("aria-label", title ?? name ?? props[0]);
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    if (hint) input.placeholder = hint;
+    if (list) input.setAttribute("list", list);
+    const field = make("div", `field${tall ? " tall" : ""}`);
+    if (title) field.title = title;
+    const handle = pre && make("span", `pre${step ? " slides" : ""}`, pre in ICONS ? svg(pre) : pre);
+    if (handle) field.append(handle);
+    field.append(input);
+    if (presets) {
+      const menu = make("select", "presets", ...presets.map((each) => {
+        const [value, label] = [each].flat();
+        return Object.assign(make("option", "", label ?? value), { value });
+      }));
+      menu.setAttribute("aria-label", `${title ?? name}: usual values`);
+      menu.addEventListener("change", () => put(menu.value));
+      const down = svg("down");
+      down.setAttribute("class", "down");
+      // Nothing in it is chosen, so picking the same one again still counts.
+      controls.push({ props: [], element: null, update: () => (menu.selectedIndex = -1) });
+      field.append(menu, down);
+    }
+    let shown = "";
+    let putAt = -Infinity;
+    const show = (text) => {
+      shown = text;
+      if (input.value !== text) input.value = text;
+    };
+    const put = (text) => {
+      // Nothing in it takes the value out of the code.
+      const none = clears && !text.trim();
+      const changes = none ? Object.fromEntries(props.map((prop) => [prop, ""])) : write(text.trim());
+      if (!changes || !valid(changes)) {
+        field.classList.remove("wrong");
+        void field.offsetWidth; // starts the shake again
+        field.classList.add("wrong");
+        setTimeout(() => field.classList.remove("wrong"), 600);
+        show(shown);
+        return;
+      }
+      show(text);
+      putAt = performance.now();
+      send(changes, true);
+    };
+    const nudge = (from, by) => {
+      const parts = number(from) ?? (step ? ["", "0", ""] : null);
+      if (!parts) return null;
+      return round(Math.min(high, Math.max(low, Number(parts[1]) + by))) + parts[2];
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !(tall && event.shiftKey)) {
+        event.preventDefault();
+        if (input.value !== shown) put(input.value);
+        input.select();
+      } else if (event.key === "Escape") {
+        show(shown);
+        input.blur();
+      } else if (
+        (event.key === "Backspace" || event.key === "Delete") && clears && !tall &&
+        input.value && input.selectionStart === 0 && input.selectionEnd === input.value.length
+      ) {
+        event.preventDefault();
+        input.value = "";
+        if (shown) put("");
+      } else if (step && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        const size = step * (event.shiftKey ? 10 : event.altKey ? 0.1 : 1);
+        const next = nudge(input.value || input.placeholder, event.key === "ArrowUp" ? size : -size);
+        event.preventDefault();
+        if (next === null) return;
+        put(next);
+        input.select();
+      }
+    });
+    if (!tall) selects(input); // in longer text, a click places the cursor
+    input.addEventListener("blur", () => input.value !== shown && put(input.value));
+    if (step) {
+      // Drag sideways to change it: from the letter, or the number itself.
+      for (const grip of handle ? [handle] : [input])
+        grip.addEventListener("pointerdown", (event) => {
+          if (event.button !== 0 || document.activeElement === input) return;
+          const from = input.value || input.placeholder;
+          if (grip === handle) event.preventDefault();
+          dragged(event, grip, {
+            start: () => {
+              input.blur();
+              document.body.classList.add("sliding");
+            },
+            move: (x) => {
+              const next = nudge(from, Math.round(x / 2) * step);
+              if (next !== null && next !== input.value) put(next);
+            },
+            end: (moved) => {
+              document.body.classList.remove("sliding");
+              if (!moved && grip === handle) input.focus();
+            },
+          });
+        });
+    }
+    return control(
+      props,
+      field,
+      () => {
+        const text = read(data.css) ?? "";
+        // What nothing sets is only shown as what it comes to.
+        const set = !clears || props.some((prop) => data.set.includes(prop));
+        input.placeholder = set ? hint : text;
+        const next = set ? text : "";
+        if (document.activeElement !== input) show(next);
+        else if (input.value === shown && next !== shown && performance.now() - putAt > 500) {
+          // In it, but nothing typed yet: Tab got here before the change did.
+          const all = input.selectionStart === 0 && input.selectionEnd === input.value.length;
+          show(next);
+          if (all) input.select();
+        }
+        field.classList.toggle("auto", props.length === 1 && data.auto.includes(props[0]));
+      },
+      name,
+    );
+  }
+  /** A length or a number. A bare number gets `unit`. */
+  function num(props, { unit = "px", step = 1, ...rest } = {}) {
+    const all = [props].flat();
+    return typed(all, {
+      step,
+      read: (css) => {
+        const values = new Set(all.map((prop) => tidy(css[prop])));
+        return values.size > 1 ? "Mixed" : [...values][0];
+      },
+      write: (text) => {
+        const value = number(text) && !number(text)[2] ? `${Number(text)}${unit}` : text;
+        return Object.fromEntries(all.map((prop) => [prop, value]));
+      },
+      ...rest,
+    });
+  }
+  const text = (prop, rest = {}) =>
+    typed([prop], { read: (css) => css[prop], write: (value) => ({ [prop]: value }), ...rest });
+  function pick(prop, options, { name, title, read = (css) => css[prop], write = (value) => ({ [prop]: value }) } = {}) {
+    const select = make("select");
+    select.setAttribute("aria-label", title ?? name ?? prop);
+    const field = make("div", "field", select);
+    const down = svg("down");
+    down.setAttribute("class", "down");
+    field.append(down);
+    const add = (value, label = value) => {
+      const option = make("option", "", label);
+      option.value = value;
+      select.append(option);
+    };
+    for (const option of options) add(...[option].flat());
+    select.addEventListener("change", () => send(write(select.value)));
+    return control(
+      [prop],
+      field,
+      () => {
+        const value = read(data.css) ?? "";
+        if (![...select.options].some((option) => option.value === value)) add(value);
+        if (document.activeElement !== select || select.value !== value) select.value = value;
+      },
+      name,
+    );
+  }
+  /** Buttons side by side, for a few answers. Each is [value, label or icon, title]. */
+  function choose(prop, options, { name, read = (css) => css[prop], write = (value) => ({ [prop]: value }) } = {}) {
+    const group = make("div", "choice");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", name ?? prop);
+    for (const [value, face, title] of options) {
+      const made = button("", title ?? face, face in ICONS ? svg(face) : face);
+      made.dataset.value = value;
+      made.addEventListener("click", () => send(write(value)));
+      group.append(made);
+    }
+    return control(
+      [prop],
+      group,
+      () => {
+        const value = read(data.css);
+        for (const made of group.children) made.setAttribute("aria-pressed", String(made.dataset.value === value));
+      },
+      name,
+    );
+  }
+  const line = (...inside) => make("div", "line", ...inside);
+  /** Shows something only for elements it applies to. */
+  function only(when, element) {
+    controls.push({ props: [], element: null, update: () => (element.hidden = !when(data)) });
+    return element;
+  }
+
+  /* Colors */
+  let picking = null; // { put, turn } while the picker is open
+  let hsv = [0, 0, 0, 1];
+  let turns = 0;
+  const toHsv = ([red, green, blue, alpha]) => {
+    const [r, g, b] = [red / 255, green / 255, blue / 255];
+    const most = Math.max(r, g, b);
+    const range = most - Math.min(r, g, b);
+    const hue = !range ? hsv[0] : most === r ? ((g - b) / range + 6) % 6 : most === g ? (b - r) / range + 2 : (r - g) / range + 4;
+    return [range ? hue * 60 : hue, most ? range / most : 0, most, alpha];
+  };
+  const fromHsv = ([hue, saturation, value, alpha]) => {
+    const part = (at) => {
+      const k = (at + hue / 60) % 6;
+      return 255 * (value - value * saturation * Math.max(0, Math.min(k, 4 - k, 1)));
+    };
+    return [part(5), part(3), part(1), alpha];
+  };
+  function drawPicker() {
+    const [hue, saturation, value, alpha] = hsv;
+    const parts = fromHsv(hsv);
+    $("plane").style.setProperty("--hue", hue);
+    $("plane").firstElementChild.style.cssText =
+      `left: ${saturation * 100}%; top: ${(1 - value) * 100}%; background: #${hex(parts)}`;
+    $("hue").firstElementChild.style.left = `${(hue / 360) * 100}%`;
+    $("hue").setAttribute("aria-valuenow", String(Math.round(hue)));
+    $("alpha").style.setProperty("--solid", `#${hex(parts)}`);
+    $("alpha").firstElementChild.style.left = `${alpha * 100}%`;
+    $("alpha").setAttribute("aria-valuenow", String(Math.round(alpha * 100)));
+  }
+  function picked(next) {
+    hsv = next;
+    drawPicker();
+    picking?.put(colorOf(fromHsv(hsv)));
+  }
+  const within = (at) => Math.min(1, Math.max(0, at));
+  const follow = (element, move) =>
+    element.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      element.setPointerCapture(event.pointerId);
+      const at = ({ clientX, clientY }) => {
+        const box = element.getBoundingClientRect();
+        move(within((clientX - box.left) / box.width), within((clientY - box.top) / box.height));
+      };
+      at(event);
+      element.addEventListener("pointermove", at);
+      for (const end of ["pointerup", "pointercancel"])
+        element.addEventListener(end, () => element.removeEventListener("pointermove", at), { once: true });
+    });
+  // A color that was see-through becomes solid when one is picked.
+  const solid = () => hsv[3] || 1;
+  follow($("plane"), (x, y) => picked([hsv[0], x, 1 - y, solid()]));
+  follow($("hue"), (x) => picked([Math.min(359.9, x * 360), hsv[1], hsv[2], solid()]));
+  follow($("alpha"), (x) => picked([hsv[0], hsv[1], hsv[2], Math.round(x * 100) / 100]));
+  picker.addEventListener("keydown", (event) => {
+    const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[event.key];
+    if (event.key === "Escape") {
+      closePicker(true);
+    } else if (by) {
+      event.preventDefault();
+      const [x, y] = by.map((each) => each * (event.shiftKey ? 10 : 1));
+      const [hue, saturation, value, alpha] = hsv;
+      if (event.target.id === "plane") picked([hue, within(saturation + x / 100), within(value + y / 100), solid()]);
+      if (event.target.id === "hue") picked([Math.min(359.9, Math.max(0, hue + x + y)), saturation, value, solid()]);
+      if (event.target.id === "alpha") picked([hue, saturation, value, within(alpha + (x + y) / 100)]);
+    } else if (event.metaKey || event.ctrlKey) return;
+    event.stopPropagation(); // not one of the canvas's shortcuts
+  });
+  function closePicker(back = false) {
+    if (picker.hidden) return;
+    picker.hidden = true;
+    if (back) picking?.from.focus();
+    picking = null;
+  }
+  function openPicker(from, color, put) {
+    if (picking?.from === from) return closePicker();
+    picking = { from, put };
+    hsv = toHsv(rgba(color));
+    $("used").replaceChildren(
+      ...data.colors.slice(0, 18).map(({ color: used }) => {
+        const swatch = button("swatch", `#${hex(rgba(used))}`);
+        swatch.style.setProperty("--color", used);
+        swatch.addEventListener("click", () => picked(toHsv(rgba(used))));
+        return swatch;
+      }),
+    );
+    picker.hidden = false;
+    drawPicker();
+    const at = from.getBoundingClientRect();
+    const beside = panel.getBoundingClientRect().left - picker.offsetWidth - 8;
+    picker.style.left = `${Math.max(12, beside)}px`;
+    picker.style.top = `${Math.max(12, Math.min(at.top - 40, innerHeight - picker.offsetHeight - 12))}px`;
+    $("plane").focus({ preventScroll: true });
+  }
+  addEventListener(
+    "pointerdown",
+    ({ target }) => {
+      if (!picker.contains(target) && !picking?.from.contains(target)) closePicker();
+    },
+    true,
+  );
+  /** A swatch that opens the picker, the hex value, and how solid it is. */
+  function colorField(get, put) {
+    const swatch = button("swatch", "Pick a color");
+    const code = make("input");
+    const alpha = make("input", "alpha");
+    code.setAttribute("aria-label", "Color");
+    alpha.setAttribute("aria-label", "Opacity");
+    const field = make("div", "field", swatch, code, alpha);
+    let shown = ["", ""];
+    swatch.addEventListener("click", () => {
+      const turn = ++turns;
+      openPicker(swatch, get(), (color) => put(color, turn));
+    });
+    const typedIn = () => {
+      if (code.value === shown[0] && alpha.value === shown[1]) return;
+      const bare = code.value.trim();
+      const color = /^([\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.test(bare) ? `#${bare}` : bare;
+      if (CSS.supports("color", color) || bare === "None") {
+        const parts = [...rgba(bare === "None" ? "transparent" : color)];
+        const share = Number.parseFloat(alpha.value);
+        if (alpha.value !== shown[1] && Number.isFinite(share)) parts[3] = within(share / 100);
+        else if (code.value !== shown[0] && parts[3] === 1 && shown[0] !== "None") parts[3] = Number.parseFloat(shown[1]) / 100;
+        put(colorOf(parts), ++turns);
+      } else {
+        field.classList.add("wrong");
+        setTimeout(() => field.classList.remove("wrong"), 600);
+      }
+      shown = [code.value, alpha.value];
+      field.show(true);
+    };
+    for (const input of [code, alpha]) {
+      input.spellcheck = false;
+      selects(input);
+      input.addEventListener("blur", typedIn);
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") typedIn();
+        else if (event.key === "Escape") {
+          [code.value, alpha.value] = shown;
+          input.blur();
+        } else if (input === alpha && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+          event.preventDefault();
+          const by = (event.shiftKey ? 10 : 1) * (event.key === "ArrowUp" ? 1 : -1);
+          alpha.value = `${Math.round(100 * within((Number.parseFloat(alpha.value) + by) / 100))}%`;
+          typedIn();
+        }
+      });
+    }
+    field.show = (force = false) => {
+      const color = get();
+      swatch.style.setProperty("--color", color);
+      if (!force && field.contains(document.activeElement) && document.activeElement !== swatch) return;
+      const parts = rgba(color);
+      shown = [parts[3] === 0 ? "None" : hex(parts), `${Math.round(parts[3] * 100)}%`];
+      [code.value, alpha.value] = shown;
+    };
+    return field;
+  }
+  function tint(prop, name) {
+    const field = colorField(
+      () => data.css[prop],
+      (color) => send({ [prop]: color }),
+    );
+    return control([prop], field, () => field.show(), name);
+  }
+
+  /* Sections */
+  function section(title, when, build, open = true) {
+    const props = [];
+    collecting = props;
+    const summary = make("summary", "", make("span", "", title.trim()), make("em"), svg("right"));
+    const details = make("details", "", summary, make("div", "fields", ...build()));
+    collecting = null;
+    details.open = open;
+    sections.push({ element: details, when, props, title, name: summary.firstChild });
+    return details;
+  }
+  const always = () => true;
+  const wordsOnly = ({ words }) => words;
+  const isFlex = ({ css }) => /flex$/.test(css.display);
+  const isGrid = ({ css }) => /grid$/.test(css.display);
+  const arranges = (each) => isFlex(each) || isGrid(each);
+  const inFlex = ({ parent }) => /flex$/.test(parent);
+  const inGrid = ({ parent }) => /grid$/.test(parent);
+  const sides = ["top", "right", "bottom", "left"];
+  const toSides = (pattern) => sides.map((side) => pattern.replace("*", side));
+  const LINES = ["none", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset"];
+  const SPREAD = [
+    ["normal", "Normal"], ["flex-start", "Start"], ["center", "Center"], ["flex-end", "End"], ["stretch", "Stretch"],
+    ["space-between", "Space between"], ["space-around", "Space around"], ["space-evenly", "Space evenly"],
+  ];
+  const PLACES = [
+    ["normal", "Normal"], ["stretch", "Stretch"], ["flex-start", "Start"], ["center", "Center"], ["flex-end", "End"], ["baseline", "Baseline"],
+  ];
+  const BLENDS = [
+    "normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
+    "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter",
+  ];
+  /** One of the numbers in a property that holds two, such as `translate`. */
+  function half(prop, at, usual, options) {
+    const both = (css) => {
+      const parts = css[prop] === "none" ? [usual, usual] : split(css[prop], " ");
+      return [parts[0], parts[1] ?? (prop === "scale" ? parts[0] : usual)];
+    };
+    return typed([prop], {
+      step: 1,
+      read: (css) => tidy(both(css)[at]),
+      write: (value) => {
+        const parts = both(data.css);
+        parts[at] = number(value) && !number(value)[2] && prop !== "scale" ? `${Number(value)}px` : value;
+        return { [prop]: parts.join(" ") };
+      },
+      ...options,
+    });
+  }
+  const flip = (at, icon, title) => {
+    const made = button("", title, svg(icon));
+    made.addEventListener("click", () => {
+      const parts = data.css.scale === "none" ? ["1", "1"] : split(data.css.scale, " ");
+      parts[1] ??= parts[0];
+      parts[at] = String(-Number(parts[at]));
+      send({ scale: parts.join(" ") });
+    });
+    return made;
+  };
+
+  /* The element itself: its words and attributes. */
+  const named = make("div", "fields");
+  named.style.padding = "0";
+  let namedFor = "";
+  section("Element", always, () => [
+    line(
+      typed(["@id"], { name: "ID", hint: "None", read: () => data.attributes.id ?? "", write: (value) => ({ "@id": value }) }),
+    ),
+    typed(["@class"], {
+      name: "Class", hint: "None", tall: true,
+      read: () => data.attributes.class ?? "",
+      write: (value) => ({ "@class": value.replace(/\s+/g, " ") }),
+    }),
+    only(
+      (each) => each.text !== null && !each.words,
+      typed(["#text"], { name: "Text", tall: true, read: () => data.text ?? "", write: (value) => ({ "#text": value }) }),
+    ),
+    named,
+  ]);
+  section("Content", (each) => each.words && each.text !== null, () => [
+    typed(["#text"], { title: "The words", tall: true, read: () => data.text ?? "", write: (value) => ({ "#text": value }) }),
+  ]);
+  function updateNamed() {
+    const names = Object.keys(data.attributes).filter((name) => !["id", "class", "style"].includes(name));
+    const now = `${data.id} ${names.join(" ")}`;
+    if (now === namedFor) return;
+    namedFor = now;
+    const gone = new Set(named.children);
+    for (let at = controls.length - 1; at >= 0; at--) if (gone.has(controls[at].element)) controls.splice(at, 1);
+    named.replaceChildren(
+      ...names.map((name) =>
+        typed([`@${name}`], {
+          name, read: () => data.attributes[name] ?? "", write: (value) => ({ [`@${name}`]: value }),
+        }),
+      ),
+    );
+  }
+
+  section("Position", always, () => [
+    pick("position", [["static", "Static"], ["relative", "Relative"], ["absolute", "Absolute"], ["fixed", "Fixed"], ["sticky", "Sticky"]], { name: "Type" }),
+    only(
+      ({ css }) => css.position !== "static",
+      line(
+        num("top", { pre: "T", title: "Top" }), num("right", { pre: "R", title: "Right" }),
+        num("bottom", { pre: "B", title: "Bottom" }), num("left", { pre: "L", title: "Left" }),
+      ),
+    ),
+    line(
+      half("translate", 0, "0px", { pre: "X", name: "Move", title: "Move across" }),
+      half("translate", 1, "0px", { pre: "Y", title: "Move down" }),
+    ),
+    line(
+      typed(["rotate"], {
+        name: "Rotation", pre: "turn", title: "Rotation", step: 1,
+        read: (css) => (css.rotate === "none" ? "0°" : css.rotate.replace(/^(-?[\d.]+)deg$/, (_, turn) => `${round(Number(turn))}°`)),
+        write: (value) => ({ rotate: number(value.replace("°", "")) && !number(value.replace("°", ""))[2] ? `${Number.parseFloat(value)}deg` : value }),
+      }),
+      control([], make("div", "choice", flip(0, "flipX", "Flip across"), flip(1, "flipY", "Flip up and down")), () => {}),
+    ),
+    line(
+      half("scale", 0, "1", { pre: "X", name: "Scale", title: "Scale across", step: 0.05 }),
+      half("scale", 1, "1", { pre: "Y", title: "Scale down", step: 0.05 }),
+    ),
+    line(num("z-index", { name: "Z-index", unit: "" }), pick("float", ["none", "left", "right"], { name: "Float" })),
+    text("transform", { name: "Transform" }),
+    text("transform-origin", { name: "Transform origin" }),
+  ]);
+
+  section("In its parent", (each) => inFlex(each) || inGrid(each), () => [
+    choose("align-self", [
+      ["auto", "Auto"], ["flex-start", "top", "Start"], ["center", "middle", "Center"], ["flex-end", "bottom", "End"], ["stretch", "stretch", "Stretch"],
+    ], { name: "Align self" }),
+    only(inGrid, choose("justify-self", [
+      ["auto", "Auto"], ["start", "start", "Start"], ["center", "center", "Center"], ["end", "end", "End"], ["stretch", "stretch", "Stretch"],
+    ], { name: "Justify self" })),
+    only(inFlex, line(
+      num("flex-grow", { name: "Grow", unit: "", low: 0 }), num("flex-shrink", { name: "Shrink", unit: "", low: 0 }), num("flex-basis", { name: "Basis", low: 0 }),
+    )),
+    only(inGrid, line(text("grid-column-start", { name: "Column" }), text("grid-column-end", { name: "to" }), text("grid-row-start", { name: "Row" }), text("grid-row-end", { name: "to" }))),
+    num("order", { name: "Order", unit: "" }),
+  ]);
+
+  /* Where children sit. Which property is across depends on the direction. */
+  const spots = ["flex-start", "center", "flex-end"];
+  const plain = (value) => ({ start: "flex-start", end: "flex-end", normal: "flex-start", stretch: "flex-start", left: "flex-start", right: "flex-end" })[value] ?? value;
+  const upright = (each) => isFlex(each) && each.css["flex-direction"].startsWith("column");
+  function pad() {
+    const grid = make("div", "pad");
+    for (const down of [0, 1, 2])
+      for (const across of [0, 1, 2]) {
+        const made = button("", `${["Top", "Middle", "Bottom"][down]} ${["left", "center", "right"][across]}`);
+        made.addEventListener("click", () => {
+          const [main, cross] = upright(data) ? [down, across] : [across, down];
+          send(isGrid(data)
+            ? { "justify-items": spots[across], "align-items": spots[down] }
+            : { "justify-content": spots[main], "align-items": spots[cross] });
+        });
+        grid.append(made);
+      }
+    return control(["justify-content", "align-items"], grid, () => {
+      const { css } = data;
+      // Spread out, children take the whole line; anything else has no one place.
+      const places = (value) => (value.startsWith("space-") ? [0, 1, 2] : [spots.indexOf(plain(value))]);
+      const main = places(css[isGrid(data) ? "justify-items" : "justify-content"]);
+      const cross = places(css["align-items"]);
+      const [across, down] = upright(data) ? [cross, main] : [main, cross];
+      [...grid.children].forEach((each, at) =>
+        each.setAttribute("aria-pressed", String(across.includes(at % 3) && down.includes(Math.floor(at / 3)))),
+      );
+    }, "Alignment");
+  }
+  const box = (kind, pattern, title, inside, low) => {
+    const made = make("div", `box ${kind}`);
+    made.append(...toSides(pattern).map((prop) => num(prop, { title: prop, low })), make("span", "tag", title), inside);
+    return made;
+  };
+  /** Says when the contents are bigger than the box, with a way to make them fit. */
+  const spilling = (prop, how, fits, amount) => {
+    const much = (each) => (each.spill ? Math.round(amount(each.spill)) : 0);
+    const words = make("span");
+    const fit = button("text-button", "", `Fit ${prop}`);
+    fit.addEventListener("click", () => send({ [prop]: fits }));
+    controls.push({ props: [], element: null, update: () => (words.textContent = `Contents are ${much(data)}px ${how}`) });
+    return only((each) => much(each) > 0, make("div", "spilling", words, fit));
+  };
+  const beside = (first, ...rest) => make("div", "beside", first, make("div", "fields", ...rest));
+  const measured = make("div", "box content");
+  /** How words take up room: as wide as they are, or wrapped to a width. */
+  const resizing = () => {
+    const { width, height } = data.sized;
+    if (width === "max-content") return "hug";
+    if (width === "auto") return data.css.display === "inline" ? "hug" : "fill";
+    return height === "auto" ? "wrapped" : "fixed";
+  };
+  const resize = (how) => {
+    const { width, height } = data.size;
+    // Width and height do nothing to words inside a line.
+    const box = data.css.display === "inline" ? { display: "inline-block" } : {};
+    if (how === "hug") return { width: "max-content", height: "auto", ...box };
+    if (how === "fill") return { width: "auto", height: "auto", ...(box.display ? { display: "block" } : {}) };
+    return { width: `${round(width)}px`, height: how === "fixed" ? `${round(height)}px` : "auto", ...box };
+  };
+  section("Layout", always, () => [
+    only(wordsOnly, choose("width", [
+      ["hug", "hug", "Hug: as wide as the words"], ["fill", "fill", "Fill: as wide as there's room"],
+      ["wrapped", "wrapped", "Fixed width, as tall as it needs"], ["fixed", "fixed", "Fixed width and height"],
+    ], { name: "Resizing", read: resizing, write: resize })),
+    choose("display", [["block", "Block"], ["flex", "Flex"], ["grid", "Grid"], ["inline", "Inline"], ["none", "None"]], { name: "Display" }),
+    only(({ css }) => !["block", "flex", "grid", "inline", "none"].includes(css.display),
+      pick("display", ["inline-block", "inline-flex", "inline-grid", "list-item", "table", "contents", "flow-root"], { title: "Display" })),
+    only(isFlex, line(
+      choose("flex-direction", [
+        ["row", "row", "Across"], ["column", "column", "Down"], ["row-reverse", "rowBack", "Across, reversed"], ["column-reverse", "columnBack", "Down, reversed"],
+      ], { name: "Direction" }),
+      choose("flex-wrap", [["nowrap", "No"], ["wrap", "Yes"], ["wrap-reverse", "Up"]], { name: "Wrap" }),
+    )),
+    only(isGrid, text("grid-template-columns", { name: "Columns" })),
+    only(isGrid, text("grid-template-rows", { name: "Rows" })),
+    only(isGrid, pick("grid-auto-flow", ["row", "column", "dense", "row dense", "column dense"], { name: "Flow" })),
+    only(arranges, beside(
+      pad(),
+      only(isFlex, pick("justify-content", SPREAD, { name: "Justify" })),
+      only(isGrid, pick("justify-items", PLACES, { name: "Justify" })),
+      pick("align-items", PLACES, { name: "Align" }),
+    )),
+    only(arranges, line(
+      num("column-gap", { name: "Column gap", pre: "columns", low: 0, title: "Space between columns" }),
+      num("row-gap", { name: "Row gap", pre: "rows", low: 0, title: "Space between rows" }),
+    )),
+    only((each) => isGrid(each) || (isFlex(each) && each.css["flex-wrap"] !== "nowrap"), pick("align-content", SPREAD, { name: "Align lines" })),
+    line(
+      num("width", { name: "Width", pre: "W", title: "Width", low: 0, presets: [["fit-content", "Hug contents"], ["100%", "Fill"], ["auto", "Auto"]] }),
+      num("height", { name: "Height", pre: "H", title: "Height", low: 0, presets: [["auto", "Hug contents"], ["100%", "Fill"]] }),
+    ),
+    spilling("height", "taller", "auto", ({ top, bottom }) => top + bottom),
+    spilling("width", "wider", "fit-content", ({ left, right }) => left + right),
+    line(
+      num("min-width", { name: "Min width", low: 0 }), num("max-width", { name: "Max width", low: 0 }),
+    ),
+    line(
+      num("min-height", { name: "Min height", low: 0 }), num("max-height", { name: "Max height", low: 0 }),
+    ),
+    control([], box("margin", "margin-*", "Margin", box("padding", "padding-*", "Padding", measured, 0)), () => {
+      const { width, height } = data.size;
+      measured.textContent = `${round(width)} × ${round(height)}`;
+    }, "Spacing"),
+    line(
+      pick("overflow-x", ["visible", "hidden", "clip", "auto", "scroll"], { name: "Overflow across" }),
+      pick("overflow-y", ["visible", "hidden", "clip", "auto", "scroll"], { name: "Overflow down" }),
+    ),
+    line(pick("box-sizing", [["border-box", "Border box"], ["content-box", "Content box"]], { name: "Sizing" }), text("aspect-ratio", { name: "Aspect ratio" })),
+  ]);
+
+  /* Text. Selecting words puts these first; see ORDERS. */
+  const percent = (value, css) => `${round((Number.parseFloat(value) / Number.parseFloat(css["font-size"])) * 100)}%`;
+  section("Typography", always, () => [
+    typed(["font-family"], {
+      list: "fonts", title: "Font", read: (css) => css["font-family"], write: (value) => ({ "font-family": value }),
+    }),
+    line(
+      pick("font-weight", [
+        ["100", "Thin"], ["200", "Extra light"], ["300", "Light"], ["400", "Regular"], ["500", "Medium"],
+        ["600", "Semibold"], ["700", "Bold"], ["800", "Extra bold"], ["900", "Black"],
+      ], { title: "Weight" }),
+      num("font-size", { title: "Size", low: 0, presets: ["10", "11", "12", "13", "14", "16", "20", "24", "32", "40", "48", "64", "96", "128"] }),
+    ),
+    line(
+      typed(["line-height"], {
+        name: "Line height", pre: "lineHeight", title: "Line height", step: 1, low: 0, presets: ["Auto", "100%", "120%", "140%", "150%", "175%", "200%"],
+        read: (css) => (css["line-height"] === "normal" ? "Auto" : tidy(css["line-height"])),
+        write: (value) => ({ "line-height": /^auto$/i.test(value) ? "normal" : number(value) && !number(value)[2] ? `${Number(value)}px` : value }),
+      }),
+      typed(["letter-spacing"], {
+        name: "Letter spacing", pre: "letterSpacing", title: "Letter spacing, as a share of the size", step: 1,
+        read: (css) => (css["letter-spacing"] === "normal" ? "0%" : percent(css["letter-spacing"], css)),
+        write: (value) => {
+          const parts = number(value);
+          if (!parts || !["", "%"].includes(parts[2])) return { "letter-spacing": value };
+          return { "letter-spacing": `${round(Number(parts[1])) / 100}em` };
+        },
+      }),
+    ),
+    line(
+      choose("text-align", [
+        ["left", "textLeft", "Align left"], ["center", "textCenter", "Align center"], ["right", "textRight", "Align right"], ["justify", "textJustify", "Justify"],
+      ], { name: "Alignment", read: (css) => ({ start: css.direction === "rtl" ? "right" : "left", end: css.direction === "rtl" ? "left" : "right" })[css["text-align"]] ?? css["text-align"] }),
+      choose("align-content", [["start", "up", "Align top"], ["center", "between", "Align middle"], ["end", "toDown", "Align bottom"]], {
+        read: (css) => ({ normal: "start", "flex-start": "start", "flex-end": "end" })[css["align-content"]] ?? css["align-content"],
+      }),
+    ),
+    line(
+      choose("font-style", [["normal", "Aa", "Upright"], ["italic", "italic", "Italic"]], { name: "Style" }),
+      choose("text-transform", [["none", "–", "As typed"], ["uppercase", "AG", "Uppercase"], ["lowercase", "ag", "Lowercase"], ["capitalize", "Ag", "Title case"]], { name: "Case" }),
+    ),
+    choose("text-decoration-line", [["none", "None"], ["underline", "Underline"], ["line-through", "Strike"], ["overline", "Over"]], { name: "Decoration" }),
+    only(({ css }) => css["text-decoration-line"] !== "none", make("div", "fields flat",
+      line(
+        pick("text-decoration-style", [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"], ["wavy", "Wavy"], ["double", "Double"]], { name: "Line style" }),
+        num("text-decoration-thickness", { name: "Thickness" }), num("text-underline-offset", { name: "Offset" }),
+      ),
+      tint("text-decoration-color", "Line color"),
+    )),
+    line(num("margin-bottom", { name: "Paragraph spacing" }), num("text-indent", { name: "Indent" })),
+    typed(["-webkit-line-clamp"], {
+      clears: false, name: "Truncate after", title: "Lines to show before it's cut off", step: 1, low: 0, hint: "Never",
+      read: (css) => (/^\d+$/.test(css["-webkit-line-clamp"]) ? `${css["-webkit-line-clamp"]} line${css["-webkit-line-clamp"] === "1" ? "" : "s"}` : "Never"),
+      write: (value) => {
+        const lines = Number.parseInt(value, 10) || 0;
+        const also = ["display", "-webkit-box-orient", "overflow-x", "overflow-y"];
+        if (lines < 1) return { "-webkit-line-clamp": "none", ...Object.fromEntries(also.map((prop) => [prop, null])) };
+        return { "-webkit-line-clamp": String(lines), display: "-webkit-box", "-webkit-box-orient": "vertical", "overflow-x": "hidden", "overflow-y": "hidden" };
+      },
+    }),
+  ]);
+  section("Type details", always, () => [
+    line(
+      pick("font-variant-numeric", [
+        ["normal", "Normal"], ["tabular-nums", "Same width"], ["oldstyle-nums", "Old style"], ["lining-nums", "Lining"],
+        ["slashed-zero", "Slashed zero"], ["diagonal-fractions", "Fractions"],
+      ], { name: "Numbers" }),
+      pick("font-variant-caps", [["normal", "Normal"], ["small-caps", "Small caps"], ["all-small-caps", "All small caps"]], { name: "Capitals" }),
+    ),
+    line(
+      choose("font-variant-ligatures", [["normal", "On"], ["none", "Off"]], { name: "Ligatures" }),
+      choose("font-kerning", [["auto", "Auto"], ["normal", "On"], ["none", "Off"]], { name: "Kerning" }),
+    ),
+    text("font-feature-settings", { name: "Features", hint: '"ss01", "cv11"' }),
+    text("font-variation-settings", { name: "Variable axes", hint: '"wght" 520' }),
+    line(
+      pick("white-space", ["normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces"], { name: "White space" }),
+      pick("text-wrap-style", [["auto", "Auto"], ["balance", "Balance"], ["pretty", "Pretty"]], { name: "Line breaks" }),
+    ),
+    line(
+      pick("overflow-wrap", [["normal", "Normal"], ["break-word", "Break word"], ["anywhere", "Anywhere"]], { name: "Long words" }),
+      choose("hyphens", [["manual", "Off"], ["auto", "On"]], { name: "Hyphens" }),
+    ),
+    line(num("word-spacing", { name: "Word spacing" }), pick("vertical-align", ["baseline", "top", "middle", "bottom", "text-top", "text-bottom", "sub", "super"], { name: "Baseline" })),
+  ], false);
+
+  /* What words are painted with: a color, or a gradient that shows through them. */
+  const gradient = () => {
+    const [, inside] = /^linear-gradient\((.*)\)$/.exec(data.css["background-image"]) ?? [];
+    const parts = inside ? split(inside, ",") : [];
+    const turned = /deg$/.test(parts[0] ?? "");
+    return {
+      angle: turned ? Number.parseFloat(parts[0]) : 180,
+      stops: (turned ? parts.slice(1) : parts).map((each) => split(each, " ")[0]),
+    };
+  };
+  const isGradient = ({ css }) =>
+    css["background-clip"] === "text" && rgba(css["-webkit-text-fill-color"])[3] === 0 && css["background-image"].startsWith("linear-gradient");
+  const paint = (angle, stops) => send({ "background-image": `linear-gradient(${angle}deg, ${stops.join(", ")})` });
+  const stopField = (last) => {
+    const at = () => (last ? gradient().stops.length - 1 : 0);
+    const field = colorField(
+      () => gradient().stops[at()] ?? "transparent",
+      (color) => {
+        const { angle, stops } = gradient();
+        stops[at()] = color;
+        paint(angle, stops);
+      },
+    );
+    return control(["background-image"], field, () => field.show(), last ? "To" : "From");
+  };
+  section("Fill ", wordsOnly, () => [
+    control(["-webkit-text-fill-color", "background-clip", "background-image"], (() => {
+      const group = make("div", "choice");
+      for (const [face, go] of [
+        ["Solid", () => isGradient(data) && send({ "-webkit-text-fill-color": "currentcolor", "background-clip": "border-box", "background-image": "none" })],
+        ["Gradient", () => isGradient(data) || send({
+          "-webkit-text-fill-color": "transparent", "background-clip": "text",
+          "background-image": `linear-gradient(90deg, ${data.css.color}, #8A4BDB)`,
+        })],
+      ]) {
+        const made = button("", face, face);
+        made.addEventListener("click", go);
+        group.append(made);
+      }
+      controls.push({ props: [], element: null, update: () => {
+        group.firstChild.setAttribute("aria-pressed", String(!isGradient(data)));
+        group.lastChild.setAttribute("aria-pressed", String(isGradient(data)));
+      } });
+      return group;
+    })(), () => {}),
+    only((each) => !isGradient(each), tint("color")),
+    only(isGradient, make("div", "fields flat",
+      stopField(false), stopField(true),
+      typed(["background-image"], {
+        clears: false, name: "Angle", pre: "turn", title: "Angle", step: 1,
+        read: () => `${round(gradient().angle)}°`,
+        write: (value) => {
+          const turn = Number.parseFloat(value);
+          if (!Number.isFinite(turn)) return null;
+          const { stops } = gradient();
+          return { "background-image": `linear-gradient(${turn}deg, ${stops.join(", ")})` };
+        },
+      }),
+    )),
+    line(num("-webkit-text-stroke-width", { name: "Outline", low: 0 }), tint("-webkit-text-stroke-color", "Outline color")),
+  ]);
+  section("Text color", (each) => !each.words, () => [tint("color")]);
+
+  const corners = ["top-left", "top-right", "bottom-right", "bottom-left"].map((each) => `border-${each}-radius`);
+  section("Appearance", always, () => [
+    line(
+      typed(["opacity"], {
+        name: "Opacity", step: 1, low: 0, high: 100,
+        read: (css) => `${round(Number(css.opacity) * 100)}%`,
+        write: (value) => (number(value) ? { opacity: String(within(Number.parseFloat(value) / 100)) } : null),
+      }),
+      num(corners, { name: "Corner radius", pre: "corner", low: 0, title: "Every corner" }),
+    ),
+    line(...corners.map((prop, at) => num(prop, { name: ["Top left", "Top right", "Btm right", "Btm left"][at], low: 0 }))),
+    line(
+      choose("visibility", [["visible", "Shown"], ["hidden", "Hidden"]], { name: "Visibility" }),
+      pick("mix-blend-mode", BLENDS, { name: "Blend" }),
+    ),
+    only(({ tag }) => ["img", "video", "canvas"].includes(tag), line(
+      pick("object-fit", ["fill", "contain", "cover", "none", "scale-down"], { name: "Fit" }), text("object-position", { name: "Fit position" }),
+    )),
+  ]);
+
+  section("Fill", always, () => [
+    tint("background-color"),
+    only(({ svg: drawing }) => drawing, text("fill", { name: "SVG fill" })),
+    text("background-image", { name: "Image or gradient", hint: "linear-gradient(…)" }),
+    only(({ css }) => css["background-image"] !== "none", make("div", "fields",
+      line(text("background-size", { name: "Size" }), text("background-position", { name: "Position" })),
+      line(
+        pick("background-repeat", ["repeat", "no-repeat", "repeat-x", "repeat-y", "space", "round"], { name: "Repeat" }),
+        pick("background-clip", ["border-box", "padding-box", "content-box", "text"], { name: "Clip" }),
+      ),
+    )),
+  ]);
+
+  const widths = toSides("border-*-width");
+  const styles = toSides("border-*-style");
+  const shades = toSides("border-*-color");
+  const stroke = colorField(
+    () => data.css[shades[0]],
+    (color) => send(Object.fromEntries(shades.map((prop) => [prop, color]))),
+  );
+  section("Stroke", always, () => [
+    control(shades, stroke, () => stroke.show(), "Color"),
+    line(
+      // A width needs a style to show, so give it one.
+      num(widths, {
+        name: "Width", low: 0,
+        write: (value) => {
+          const width = number(value) && !number(value)[2] ? `${Number(value)}px` : value;
+          const changes = Object.fromEntries(widths.map((prop) => [prop, width]));
+          if (Number.parseFloat(width) > 0) for (const prop of styles) if (data.css[prop] === "none") changes[prop] = "solid";
+          return changes;
+        },
+      }),
+      pick(styles[0], LINES, { name: "Style", write: (value) => Object.fromEntries(styles.map((prop) => [prop, value])) }),
+    ),
+    line(...widths.map((prop, at) => num(prop, { name: ["Top", "Right", "Bottom", "Left"][at], low: 0 }))),
+    tint("outline-color", "Outline"),
+    line(num("outline-width", { name: "Width", low: 0 }), pick("outline-style", LINES, { name: "Style" }), num("outline-offset", { name: "Offset" })),
+    only(({ svg: drawing }) => drawing, line(text("stroke", { name: "SVG stroke" }), num("stroke-width", { name: "Width", low: 0 }))),
+  ]);
+
+  /* Shadows, one at a time rather than as one long value. */
+  const shadows = make("div", "fields");
+  shadows.style.padding = "0";
+  const readShadows = () =>
+    data.css["box-shadow"] === "none"
+      ? []
+      : split(data.css["box-shadow"], ",").map((each) => {
+          const parts = split(each, " ");
+          const lengths = parts.filter((part) => number(part)).map((part) => Number.parseFloat(part));
+          return {
+            inset: parts.includes("inset"),
+            color: parts.find((part) => part !== "inset" && !number(part)) ?? "rgba(0, 0, 0, 1)",
+            lengths: [0, 1, 2, 3].map((at) => lengths[at] ?? 0),
+          };
+        });
+  const writeShadows = (list) =>
+    send({
+      "box-shadow": list.map(({ inset, color, lengths }) => `${inset ? "inset " : ""}${lengths.map((each) => `${each}px`).join(" ")} ${color}`).join(", ") || "none",
+    });
+  let shadowControls = [];
+  let shadowCount = -1;
+  function drawShadows() {
+    const count = readShadows().length;
+    if (count !== shadowCount) {
+      shadowCount = count;
+      for (const each of shadowControls) controls.splice(controls.indexOf(each), 1);
+      const before = controls.length;
+      shadows.replaceChildren(
+        ...Array.from({ length: count }, (_, at) => {
+          const change = (edit) => {
+            const list = readShadows();
+            if (list[at]) edit(list[at]);
+            return list;
+          };
+          const length = (part, pre, title, low) =>
+            typed(["box-shadow"], {
+              clears: false, pre, title, step: 1, low,
+              read: () => round(readShadows()[at]?.lengths[part] ?? 0),
+              write: (value) => {
+                if (!number(value)) return null;
+                writeShadows(change((each) => (each.lengths[part] = Number.parseFloat(value))));
+                return {};
+              },
+            });
+          const field = colorField(() => readShadows()[at]?.color ?? "transparent", (color) => writeShadows(change((each) => (each.color = color))));
+          const remove = button("text-button", "", "Remove");
+          remove.addEventListener("click", () => writeShadows(readShadows().filter((_each, other) => other !== at)));
+          const where = choose("box-shadow", [["out", "Outside"], ["in", "Inside"]], {
+            read: () => (readShadows()[at]?.inset ? "in" : "out"),
+            write: (value) => {
+              writeShadows(change((each) => (each.inset = value === "in")));
+              return {};
+            },
+          });
+          return make("div", "shadow",
+            control(["box-shadow"], field, () => field.show()),
+            line(length(0, "X", "Across"), length(1, "Y", "Down"), length(2, "B", "Blur", 0), length(3, "S", "Spread")),
+            line(where, remove),
+          );
+        }),
+      );
+      shadowControls = controls.slice(before);
+      for (const each of shadowControls) each.update();
+    }
+  }
+  section("Effects", always, () => {
+    const add = button("text-button", "", "Add shadow");
+    add.addEventListener("click", () => writeShadows([...readShadows(), { inset: false, color: "rgba(0, 0, 0, 0.25)", lengths: [0, 4, 12, 0] }]));
+    return [
+      control(["box-shadow"], shadows, () => {}, "Shadows"),
+      add,
+      text("text-shadow", { name: "Text shadow", hint: "0 1px 2px black" }),
+      text("filter", { name: "Filter", hint: "blur(4px)" }),
+      text("backdrop-filter", { name: "Background filter", hint: "blur(8px)" }),
+      text("clip-path", { name: "Clip path" }),
+    ];
+  });
+
+  /* Every color in the selection. Changing one changes it wherever it's used. */
+  const palette = make("div", "fields");
+  palette.style.padding = "0";
+  let paletteFor = "";
+  let recoloring = null; // the one being changed, so its row stays put
+  function drawPalette() {
+    const now = data.colors.map(({ color }) => color).join();
+    if (now === paletteFor || (recoloring && picking)) return;
+    recoloring = null;
+    paletteFor = now;
+    palette.replaceChildren(
+      ...data.colors.slice(0, 12).map(({ color, count }) => {
+        let current = color;
+        const field = colorField(() => current, (to, turn) => {
+          recoloring = color;
+          ask({ type: "recolor", id: data.id, from: color, to, turn });
+          current = to;
+          field.show();
+        });
+        field.title = `Used ${count === 1 ? "once" : `${count} times`}`;
+        field.show();
+        return field;
+      }),
+    );
+    if (!data.colors.length) palette.append(make("p", "empty", "No colors."));
+  }
+  section("Selection colors", always, () => [palette]);
+
+  section("Motion", always, () => [
+    text("transition-property", { name: "Transition" }),
+    line(text("transition-duration", { name: "Duration" }), text("transition-delay", { name: "Delay" })),
+    text("transition-timing-function", { name: "Easing" }),
+    text("animation-name", { name: "Animation" }),
+    line(text("animation-duration", { name: "Duration" }), text("animation-iteration-count", { name: "Times" })),
+  ], false);
+  section("Interaction", always, () => [
+    line(
+      pick("cursor", ["auto", "default", "pointer", "text", "move", "grab", "grabbing", "crosshair", "not-allowed", "wait", "help", "zoom-in", "zoom-out", "none"], { name: "Pointer" }),
+      pick("pointer-events", ["auto", "none"], { name: "Pointer events" }),
+    ),
+    line(pick("user-select", ["auto", "text", "none", "all"], { name: "Select text" }), pick("scroll-behavior", ["auto", "smooth"], { name: "Scrolling" })),
+  ], false);
+
+  /* Everything else, by name. */
+  const every = make("div", "fields");
+  every.style.padding = "0";
+  const filter = make("input");
+  filter.placeholder = "Filter, or type gap: 8px";
+  filter.spellcheck = false;
+  filter.setAttribute("aria-label", "Filter or add CSS");
+  const everyRows = new Map();
+  const sift = () => {
+    const wanted = filter.value.split(":")[0].trim().toLowerCase();
+    for (const [name, row] of everyRows) row.hidden = !name.includes(wanted);
+  };
+  filter.addEventListener("input", sift);
+  filter.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      filter.value = "";
+      sift();
+      filter.blur();
+    }
+    if (event.key !== "Enter") return;
+    const typedIn = /^\s*([\w-]+)\s*:\s*(.+?);?\s*$/.exec(filter.value);
+    if (typedIn && CSS.supports(typedIn[1], typedIn[2])) {
+      send({ [typedIn[1]]: typedIn[2] });
+      filter.value = typedIn[1];
+      sift();
+    } else if (filter.value.includes(":")) {
+      filter.parentElement.classList.add("wrong");
+      setTimeout(() => filter.parentElement.classList.remove("wrong"), 600);
+    }
+  });
+  function drawEvery() {
+    if (!data.every) return;
+    let added = false;
+    for (const name of Object.keys(data.every)) {
+      if (everyRows.has(name)) continue;
+      added = true;
+      const row = typed([name], { title: name, read: () => data.every?.[name] ?? "", write: (value) => ({ [name]: value }) });
+      const label = make("span", "name", name);
+      label.title = name;
+      const both = make("div", "named", label, row);
+      everyRows.set(name, both);
+      every.append(both);
+      controls.at(-1).update();
+    }
+    if (added) sift();
+  }
+  const all = section("All CSS", always, () => [make("div", "field", filter), every], false);
+  all.addEventListener("toggle", () => want());
+
+  /* The canvas's shortcuts stay out of a field that's being typed in. */
+  panel.addEventListener("keydown", (event) => {
+    if (event.target.closest("input, textarea, select") && !event.metaKey && !event.ctrlKey) event.stopPropagation();
+  });
+  $("undo-all").addEventListener("click", () => data && ask({ type: "undo", id: data.id }));
+
+  const props = [...new Set([...sections.flatMap((each) => each.props), "direction"])].filter((name) => !/^[@#]/.test(name));
+  function want() {
+    ask({ type: "want", props, every: all.open });
+  }
+  let order = "";
+  /** Puts the sections in this kind of element's order. */
+  function arrange(next) {
+    const kind = next.words ? "words" : "box";
+    if (kind === order) return;
+    order = kind;
+    const titles = [...new Set([...ORDERS[kind], ...ORDERS.last])];
+    const named = new Map(sections.map((each) => [each.title, each]));
+    $("sections").replaceChildren(...titles.flatMap((title) => named.get(title)?.element ?? []));
+    named.get("Fill").name.textContent = next.words ? "Background" : "Fill";
+    named.get("Stroke").name.textContent = next.words ? "Border" : "Stroke";
+    $("sections").scrollTop = 0;
+  }
+  function show(next) {
+    const other = next?.id !== data?.id;
+    if (!next) {
+      closePicker();
+      return;
+    }
+    if (other) {
+      // What was being typed belongs to the element before.
+      if (panel.contains(document.activeElement)) document.activeElement.blur();
+      closePicker();
+      recoloring = null;
+      shadowCount = -1;
+    }
+    data = next;
+    arrange(next);
+    $("what").replaceChildren(data.tag, make("i", "", data.label));
+    const changes = data.changed.length;
+    $("undo-all").hidden = !changes;
+    $("undo-all").lastChild.textContent = `Reset ${changes}`;
+    $("fonts").replaceChildren(...data.fonts.map((font) => Object.assign(make("option"), { value: font })));
+    updateNamed();
+    drawShadows();
+    drawEvery();
+    for (const each of [...controls]) {
+      each.update();
+      each.element?.classList.toggle("changed", each.props.some((prop) => data.changed.includes(prop)));
+    }
+    drawPalette();
+    for (const each of sections) {
+      each.element.hidden = !each.when(data);
+      each.element.classList.toggle("changed", each.props.some((prop) => data.changed.includes(prop)));
+    }
+  }
+  return { show, want, closePicker };
+};
+
+/* Writes what's changed in the inspector into the CSS it comes from. */
+window.createCode = ({ ask, stream, page }) => {
+  const said = document.getElementById("unwritten");
+  const PAUSE = 220; // so dragging a value doesn't write every step
+  const books = new Map(); // each rule written to: its changes, and how it was
+  const keyOf = ({ sheet, path, index }) => JSON.stringify([sheet, path, index]);
+  let selected = null;
+  let shared = null; // the rule last written to, when it's for other elements too
+  let failed = "";
+  const unwritten = new Map();
+  const local = () => {
+    const host = URL.canParse(page()) ? new URL(page()).hostname : "";
+    return /^(.+\.)?localhost$|^127\.0\.0\.1$/.test(host);
+  };
+  async function post(body) {
+    const answer = await fetch("/styles", {
+      method: "POST",
+      headers: { "X-Canvas": "1" },
+      body: JSON.stringify({ streamId: stream(), ...body }),
+    });
+    if (!answer.ok) throw new Error(await answer.text());
+    return answer.json();
+  }
+  /** Tells the page what can be put back. */
+  const tell = () =>
+    ask({
+      type: "edited",
+      rules: [...books.values()].filter(({ changes }) => changes.size).map(({ rule, changes }) => ({ rule, names: [...changes.keys()], values: [...changes.values()] })),
+    });
+
+  // What was written before this canvas opened, so it can still be put back.
+  const opened = (async () => {
+    if (!stream()) return;
+    try {
+      for (const { rule, changes, written } of await post({})) {
+        const key = keyOf(rule);
+        const before = new Map(changes.map(({ property, value }) => [property, value ?? ""]));
+        const book = books.get(key) ?? { rule, changes: new Map() };
+        book.changes = new Map([...before, ...book.changes]);
+        books.set(key, Object.assign(book, { written }));
+      }
+      tell();
+    } catch {
+      // Changes from before can't be put back here. New ones still work.
+    }
+  })();
+
+  function write(writes) {
+    for (const { name, value, home } of writes) {
+      const why = home.why ?? (!stream() || !local() ? "this page isn't from the stream's worktree" : null);
+      if (why) {
+        if (value === null) unwritten.delete(name);
+        else unwritten.set(name, why);
+        continue;
+      }
+      unwritten.delete(name);
+      const { sheet, path, index, others, zero } = home;
+      const key = keyOf(home);
+      const book = books.get(key) ?? { rule: { sheet, path, index, zero: [] }, changes: new Map(), written: null };
+      if (value === null && !book.changes.has(name)) continue;
+      books.set(key, book);
+      book.rule.zero = [...new Set([...(book.rule.zero ?? []), ...zero])];
+      if (value === null) book.changes.delete(name);
+      else book.changes.set(name, value);
+      book.element = selected;
+      shared = others > 0 ? { others, name: path.at(-1) } : null;
+      clearTimeout(book.timer);
+      book.timer = setTimeout(() => save(book), PAUSE);
+    }
+    draw();
+  }
+
+  async function save(book) {
+    if (book.saving) {
+      book.again = true;
+      return;
+    }
+    book.saving = true;
+    await opened;
+    const sent = new Map(book.changes);
+    try {
+      const changes = [...sent].map(([property, value]) => ({ property, value: value === "" ? null : value }));
+      const { styles } = await post({ rule: book.rule, changes, written: book.written });
+      book.written = styles;
+      if (styles.current === styles.original)
+        for (const [name, value] of sent) if (book.changes.get(name) === value) book.changes.delete(name);
+      if (!book.changes.size) book.written = null;
+      if (book.element === selected) failed = "";
+      ask({ type: "wrote" });
+      if (!book.again) tell();
+    } catch (error) {
+      if (book.element === selected) failed = error.message;
+    }
+    draw();
+    book.saving = false;
+    if (book.again) {
+      book.again = false;
+      save(book);
+    }
+  }
+
+  /** Only what the code itself doesn't show: a change that isn't in it, or that reaches further. */
+  function draw() {
+    const reasons = [...unwritten].map(([name, why]) => `${name.replace(/^[@#]/, "")}: ${why}`);
+    const more = reasons.length > 2 ? `; and ${reasons.length - 2} more` : "";
+    said.textContent = [
+      failed && `Not written. ${failed}`,
+      reasons.length && `Only on the page. ${reasons.slice(0, 2).join("; ")}${more}.`,
+      shared && `Also changes ${shared.others} other${shared.others === 1 ? "" : "s"} with ${shared.name}.`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    said.hidden = !said.textContent;
+  }
+  /** Another element is selected: what's shown was for the one before. */
+  function about(id) {
+    if (id === selected) return;
+    selected = id;
+    shared = null;
+    failed = "";
+    unwritten.clear();
+    draw();
+  }
+  return { write, about, tell };
+};

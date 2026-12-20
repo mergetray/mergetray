@@ -1276,7 +1276,7 @@ export function saveDefaultToolLayout(api: DockviewApi, tools: ToolSet) {
   rememberDefaultToolLayout(tools, serialize(api));
 }
 
-/** Lets a drag cross the native Build & Preview view without losing it. */
+/** Lets a drag cross the native Design view without losing it. */
 /** The main window's document and each open undocked window's. */
 function appDocuments() {
   return [

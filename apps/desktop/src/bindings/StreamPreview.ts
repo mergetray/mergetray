@@ -4,6 +4,6 @@ import type { StreamId } from "./StreamId";
 import type { TerminalId } from "./TerminalId";
 
 /**
- * A stream's preview, as the Build and Preview tab shows it.
+ * A stream's preview, as the Design tab shows it.
  */
 export type StreamPreview = { "state": "not_configured" } | { "state": "setting_up", sessionId: SessionId, streamId: StreamId, } | { "state": "unavailable", reason: string, } | { "state": "stopped", terminalId: TerminalId | null, } | { "state": "cleanup_required", terminalId: TerminalId | null, detail: string, teardownCommand: string, } | { "state": "starting", terminalId: TerminalId, } | { "state": "running", terminalId: TerminalId, url: string, };

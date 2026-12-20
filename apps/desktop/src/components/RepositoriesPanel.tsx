@@ -322,10 +322,10 @@ function RepositoryDetail({
           </div>
 
           <div className="repository-form-group">
-            <h3>Build and Preview</h3>
+            <h3>Design</h3>
             <Field
               label="Preview command"
-              help="Starts the stream’s environment from its worktree. Run it from Build and Preview."
+              help="Starts the stream’s environment from its worktree. Run it from Design."
             >
               <TextInput
                 label="Preview command"

@@ -175,7 +175,7 @@ impl Reader<'_> {
         Ok(self.command(args).run()?.stdout)
     }
 
-    fn paths(&self, args: &[&str]) -> Result<BTreeSet<String>, CoreError> {
+    pub(crate) fn paths(&self, args: &[&str]) -> Result<BTreeSet<String>, CoreError> {
         Ok(split_paths(&self.read(args)?))
     }
 

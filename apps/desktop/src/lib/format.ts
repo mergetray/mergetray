@@ -109,6 +109,7 @@ const ACTION_LABELS: Record<string, string> = {
   run_repository_command: "Ran a repository command",
   close_terminal: "Closed terminal",
   stop_preview: "Stopped preview",
+  edit_page_styles: "Wrote styles",
   set_up_preview: "Set up preview",
   save_preview_setup: "Saved preview setup",
   open_setup_terminal: "Opened setup terminal",

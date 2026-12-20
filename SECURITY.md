@@ -37,7 +37,7 @@ MergeTray is designed as a local-first macOS application:
   session, file links and inline session images (`session_image`) are validated
   by the Rust core for symlink-free worktree containment, and agent messages
   cannot authorize out-of-worktree image reads.
-- **Preview webview isolation:** Embedded Build & Preview pages run in a
+- **Preview webview isolation:** Embedded Design pages run in a
   separate child webview with its own persistent `WKWebsiteDataStore` on
   macOS 14+ (falling back to a non-persistent ephemeral store rather than the
   default data store if ever built and run on an earlier macOS), no Tauri IPC

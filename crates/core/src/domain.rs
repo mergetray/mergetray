@@ -205,7 +205,7 @@ pub struct Repository {
     /// The merge method last picked for its pull requests.
     #[serde(default)]
     pub merge_method: Option<crate::pulls::MergeMethod>,
-    /// Serves the worktree as a web page, for the stream's Build and Preview tab.
+    /// Serves the worktree as a web page, for the stream's Design tab.
     #[serde(default)]
     pub preview_command: String,
     /// Default browser address; empty to infer it from the start command.

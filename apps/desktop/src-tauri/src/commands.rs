@@ -49,6 +49,10 @@ pub(crate) const STATE_CHANGED: &str = "mergetray://state-changed";
 /// git facts, so only that stream's cached detail refreshes.
 pub(crate) const STREAM_GIT_CHANGED: &str = "mergetray://stream-git-changed";
 
+/// Emitted with a stream's ID when the canvas writes to its files, so the open
+/// diff shows it right away.
+pub(crate) const STREAM_FILES_CHANGED: &str = "mergetray://stream-files-changed";
+
 /// Emitted after every interface action, successful or not, for listeners in
 /// Rust such as the notifications watcher. The interface doesn't listen for it.
 pub(crate) const ACTION_DISPATCHED: &str = "mergetray://action-dispatched";

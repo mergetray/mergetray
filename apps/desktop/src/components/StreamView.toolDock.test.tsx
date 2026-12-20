@@ -211,7 +211,7 @@ it("moves Tools out of the stream header and into the app View menu", async () =
 
 const DEFAULT = [
   ["*Sessions"],
-  ["*Context", "Build & Preview", "Code", "Pull Request", "Workflow", "Activity"],
+  ["*Context", "Design", "Code", "Pull Request", "Workflow", "Activity"],
 ];
 
 it("closes Sessions, remembers it, and reopens it for a session link", async () => {
@@ -299,7 +299,7 @@ it("arranges tools from the Tools menu", async () => {
   try {
     expect(groups(stream.host)).toEqual(DEFAULT);
     await chooseTool(stream.host, "Move tab right");
-    expect(groups(stream.host)[1]?.slice(0, 2)).toEqual(["Build & Preview", "*Context"]);
+    expect(groups(stream.host)[1]?.slice(0, 2)).toEqual(["Design", "*Context"]);
     await chooseTool(stream.host, "Move tab left");
     expect(groups(stream.host)).toEqual(DEFAULT);
 
@@ -307,13 +307,13 @@ it("arranges tools from the Tools menu", async () => {
     await chooseTool(stream.host, "Split right");
     expect(groups(stream.host)).toEqual([
       ["*Sessions"],
-      ["Context", "Build & Preview", "Code", "Workflow", "*Activity"],
+      ["Context", "Design", "Code", "Workflow", "*Activity"],
       ["*Pull Request"],
     ]);
     await chooseTool(stream.host, "Move to group with Activity");
     expect(groups(stream.host)).toEqual([
       ["*Sessions"],
-      ["Context", "Build & Preview", "Code", "Workflow", "Activity", "*Pull Request"],
+      ["Context", "Design", "Code", "Workflow", "Activity", "*Pull Request"],
     ]);
     await chooseTool(stream.host, "Split below");
     expect(groups(stream.host)).toHaveLength(3);
@@ -333,12 +333,12 @@ it("restores a split layout with the selected tool in each group", async () => {
   const first = await open(id);
   await chooseTool(first.host, "Pull Request");
   await chooseTool(first.host, "Split right");
-  pressTab(first.host, "Build & Preview");
+  pressTab(first.host, "Design");
   await settle();
   const arranged = groups(first.host);
   expect(arranged).toEqual([
     ["*Sessions"],
-    ["Context", "*Build & Preview", "Code", "Workflow", "Activity"],
+    ["Context", "*Design", "Code", "Workflow", "Activity"],
     ["*Pull Request"],
   ]);
   first.close();
@@ -501,7 +501,7 @@ it("falls back to the built-in tools from a damaged layout", async () => {
 
 const SPLIT = [
   ["*Sessions"],
-  ["Context", "Build & Preview", "Code", "Workflow", "*Activity"],
+  ["Context", "Design", "Code", "Workflow", "*Activity"],
   ["*Pull Request"],
 ];
 
@@ -770,7 +770,7 @@ it.each([false, true])(
   },
 );
 
-it("keeps Build & Preview expanded while another group has focus", async () => {
+it("keeps Design expanded while another group has focus", async () => {
   await setAlpha(["expand_build_preview"]);
   const [id] = await streamIds();
   const maximized: boolean[] = [];
@@ -780,7 +780,7 @@ it("keeps Build & Preview expanded while another group has focus", async () => {
     },
   });
   try {
-    await chooseTool(stream.host, "Build & Preview");
+    await chooseTool(stream.host, "Design");
     expect(maximized.at(-1)).toBe(true);
     await chooseTool(stream.host, "Split right");
     pressTab(stream.host, "Code");
@@ -788,7 +788,7 @@ it("keeps Build & Preview expanded while another group has focus", async () => {
     expect(groups(stream.host)).toEqual([
       ["*Sessions"],
       ["Context", "*Code", "Pull Request", "Workflow", "Activity"],
-      ["*Build & Preview"],
+      ["*Design"],
     ]);
     expect(maximized.at(-1)).toBe(true);
 
@@ -937,12 +937,12 @@ it("undocks a panel into a window of its own", async () => {
   }
 });
 
-it("offers Undock for Build & Preview, whose view follows it", async () => {
+it("offers Undock for Design, whose view follows it", async () => {
   await setAlpha([]);
   const [one] = await streamIds();
   const stream = await open(one);
   try {
-    expect(tabMenu(stream.host, "Build & Preview").map((item) => item.textContent)).toEqual([
+    expect(tabMenu(stream.host, "Design").map((item) => item.textContent)).toEqual([
       "Hide panel",
       "Undock",
     ]);

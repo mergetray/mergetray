@@ -1,0 +1,990 @@
+// The preview view runs this in every page and frame before the page's own
+// scripts. It acts only in the canvas's frame, where it tells the canvas what
+// the page is doing. Nothing is added to the person's code.
+(() => {
+  if (window.parent === window || window.name !== "mergetray-canvas") return;
+  // The frame's empty start, or the browser's own error page, isn't the page.
+  if (location.protocol !== "http:" && location.protocol !== "https:") return;
+  const tell = (message) => window.parent.postMessage({ canvas: true, ...message }, "*");
+  const root = document.documentElement;
+
+  // Hold Z to zoom the canvas. While this page has the keyboard, pass it on.
+  const typing = (element) =>
+    element instanceof HTMLElement &&
+    (element.isContentEditable || element.matches("input, textarea, select"));
+  let holding = false;
+  const zoomKey = (event) => {
+    const down = event.type === "keydown";
+    if (event.code === "KeyZ") {
+      if (down && (event.metaKey || event.ctrlKey || typing(event.target))) return;
+      if (!down && !holding) return;
+      holding = down;
+    } else if (event.key !== "Alt" || !holding) return;
+    event.preventDefault();
+    tell({ type: "zoom-key", on: holding, out: event.altKey });
+  };
+  window.addEventListener("keydown", zoomKey, true);
+  window.addEventListener("keyup", zoomKey, true);
+  window.addEventListener("blur", () => {
+    if (holding) tell({ type: "zoom-key", on: false, out: false });
+    holding = false;
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented) return;
+    // The canvas's other zoom keys.
+    const to =
+      event.metaKey && !event.ctrlKey && !event.altKey
+        ? { "=": "in", "+": "in", "-": "out", _: "out", 0: "1" }[event.key]
+        : event.shiftKey && !typing(event.target) && { Digit1: "fit", Digit2: "selection" }[event.code];
+    if (!to) return;
+    event.preventDefault();
+    tell({ type: "zoom", to });
+  });
+  window.addEventListener("keydown", (event) => {
+    // Let the page use Esc first, to close its own menus and dialogs.
+    if (event.defaultPrevented) return;
+    if (event.key === "Escape") return tell({ type: "leave" });
+    // The canvas's other tools.
+    const tool = { v: "inspect", h: "hand" }[event.key];
+    if (!tool || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+    if (!typing(event.target)) tell({ type: "tool", tool });
+  });
+
+  // Full page: the frame grows to the page's height. Anything sized to the
+  // window (100vh) would grow with it, so those sizes come from a variable
+  // that full page pins to a normal screen's height.
+  const realHeight = Object.getOwnPropertyDescriptor(window, "innerHeight");
+  let full = 0; // the screen height to pretend, or 0 while off
+  const pinned = new WeakSet();
+  const pinSizes = () => {
+    for (const sheet of document.styleSheets) {
+      if (pinned.has(sheet)) continue;
+      try {
+        [...sheet.cssRules].forEach((rule, index) => {
+          if (rule instanceof CSSImportRule) return;
+          const text = rule.cssText.replace(
+            /(\d*\.?\d+)[sld]?vh\b/g,
+            "calc($1 * var(--canvas-vh, 1vh))",
+          );
+          if (text === rule.cssText) return;
+          sheet.deleteRule(index);
+          sheet.insertRule(text, index);
+        });
+        pinned.add(sheet);
+      } catch {
+        // Another site's stylesheet (fonts); it can't be read.
+      }
+    }
+  };
+  // A dev server swaps a stylesheet in after each edit. Pin the new one before
+  // it's ever drawn, or a frame shows it with the sizes full page avoids.
+  let pinUntil = 0;
+  const keepPinned = () => {
+    if (!full) return;
+    const running = pinUntil > 0;
+    pinUntil = performance.now() + 3000;
+    pinSizes();
+    if (running) return;
+    const each = () => {
+      if (full) pinSizes();
+      if (full && performance.now() < pinUntil) requestAnimationFrame(each);
+      else pinUntil = 0;
+    };
+    requestAnimationFrame(each);
+  };
+  new MutationObserver(keepPinned).observe(document, { childList: true, subtree: true });
+  // Both run before the page's own listeners.
+  document.addEventListener("load", ({ target }) => target instanceof HTMLLinkElement && keepPinned(), true);
+  // The frame growing with the page isn't the window changing size: in full
+  // page the window's height is pinned, so the page needn't redraw for it.
+  let windowSize = "";
+  window.addEventListener(
+    "resize",
+    (event) => {
+      const now = `${window.innerWidth}x${window.innerHeight}`;
+      if (full && now === windowSize) event.stopImmediatePropagation();
+      windowSize = now;
+    },
+    true,
+  );
+  const measure = () => {
+    if (!full || !document.body) return;
+    // Near the top of the page only: some apps give the body a fixed height
+    // and let its contents run past it.
+    const parts = document.body.querySelectorAll(":scope > *, :scope > * > *");
+    let bottom = document.body.getBoundingClientRect().bottom;
+    for (const part of parts) {
+      const box = part.getBoundingClientRect();
+      if (box.height > 0 && box.bottom > bottom && getComputedStyle(part).position !== "fixed")
+        bottom = box.bottom;
+    }
+    tell({ type: "height", height: Math.ceil(Math.max(full, bottom + window.scrollY)) });
+  };
+  const setFull = (height) => {
+    if (height === full && !height) return;
+    full = height;
+    if (full) {
+      pinSizes();
+      root.style.setProperty("--canvas-vh", `${full / 100}px`);
+      // Sizes in % of the window too, or a page that fills it never shrinks.
+      root.style.setProperty("height", `${full}px`, "important");
+      Object.defineProperty(window, "innerHeight", { configurable: true, get: () => full });
+    } else {
+      root.style.removeProperty("--canvas-vh");
+      root.style.removeProperty("height");
+      if (realHeight) Object.defineProperty(window, "innerHeight", realHeight);
+    }
+    window.dispatchEvent(new Event("resize"));
+    measure();
+  };
+  window.addEventListener("load", () => {
+    if (full) pinSizes();
+    const sizes = new ResizeObserver(measure);
+    const watch = () => {
+      sizes.observe(document.body);
+      for (const part of document.body.querySelectorAll(":scope > *, :scope > * > *"))
+        sizes.observe(part);
+    };
+    watch();
+    // Going to another page often swaps the contents without a reload.
+    let waiting = false;
+    new MutationObserver(() => {
+      if (waiting || !full) return;
+      waiting = true;
+      requestAnimationFrame(() => {
+        waiting = false;
+        pinSizes();
+        watch();
+        measure();
+      });
+    }).observe(document.body, { childList: true, subtree: true });
+    measure();
+  });
+
+  // Which pointer this page shows; the canvas passes it on (see tellCursor).
+  const overText = (x, y) => {
+    const range = document.caretRangeFromPoint?.(x, y);
+    if (range?.startContainer.nodeType !== Node.TEXT_NODE) return false;
+    range.selectNodeContents(range.startContainer);
+    return [...range.getClientRects()].some(
+      (box) => x >= box.left && x <= box.right && y >= box.top && y <= box.bottom,
+    );
+  };
+  let cursor = "";
+  window.addEventListener(
+    "mousemove",
+    ({ target, clientX: x, clientY: y }) => {
+      if (!(target instanceof Element)) return;
+      let next = getComputedStyle(target).cursor;
+      if (next === "auto") next = typing(target) || overText(x, y) ? "text" : "default";
+      if (next === cursor) return;
+      cursor = next;
+      tell({ type: "cursor", cursor, x, y });
+    },
+    { capture: true, passive: true },
+  );
+  // Coming back, say it again: the canvas may have shown another since.
+  root.addEventListener("mouseleave", () => (cursor = ""));
+
+  /** What inside the page a scroll from here moves, if anything. */
+  const scroller = (from, down) => {
+    for (let at = from; at instanceof Element && at !== root; at = at.parentElement) {
+      const room = at.scrollHeight - at.clientHeight;
+      if (room < 1 || !/auto|scroll/.test(getComputedStyle(at).overflowY)) continue;
+      if (down > 0 ? at.scrollTop < room - 1 : at.scrollTop > 0) return at;
+    }
+    return null;
+  };
+  window.addEventListener(
+    "wheel",
+    (event) => {
+      if (event.ctrlKey) {
+        event.preventDefault(); // a pinch would zoom the whole window
+      } else if (full && !scroller(event.target, event.deltaY)) {
+        // A full page has nowhere to scroll, so the canvas moves instead.
+        event.preventDefault();
+        tell({ type: "pan", x: event.deltaX, y: event.deltaY });
+      }
+    },
+    { passive: false },
+  );
+
+  // Inspect: the canvas says where the mouse is, and this says which element
+  // is there. It keeps saying where the two are as the page scrolls or changes.
+  const marks = { over: null, selected: null };
+  const said = { over: "", selected: "" };
+  const elementAt = (x, y) => {
+    let found = document.elementFromPoint(x, y);
+    while (found?.shadowRoot) {
+      const inner = found.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === found) break;
+      found = inner;
+    }
+    return found === root ? null : found;
+  };
+
+  // The layers: the page's elements as rows, with only what's been opened.
+  const ROW = 5000; // more than this many at once helps nobody
+  const LEFT_OUT = new Set(["script", "style", "link", "meta", "template", "noscript"]);
+  const KINDS = [
+    ["image", "img, picture, svg, video, canvas"],
+    ["shape", "svg *"],
+    ["link", "a"],
+    ["button", "button, summary, [role=button]"],
+    ["field", "input, textarea, select"],
+    ["list", "ul, ol, dl, menu"],
+    ["embed", "iframe, object, embed"],
+  ];
+  const ids = new WeakMap();
+  const elements = new Map(); // by id, for the rows last sent
+  let lastId = 0;
+  const idOf = (element) => {
+    if (!ids.has(element)) ids.set(element, ++lastId);
+    return ids.get(element);
+  };
+  const around = (element) => element.parentElement ?? element.getRootNode().host ?? null;
+  const inside = (element) =>
+    [...(element.shadowRoot?.children ?? []), ...element.children].filter(
+      (child) => !LEFT_OUT.has(child.localName),
+    );
+  const wordsIn = (element) => {
+    let words = "";
+    for (const node of element.childNodes)
+      if (node.nodeType === Node.TEXT_NODE) words += node.data.slice(0, 200);
+    return words.replace(/\s+/g, " ").trim().slice(0, 80);
+  };
+  const kindOf = (element) =>
+    KINDS.find(([, tags]) => element.matches(tags))?.[0] ??
+    (element.localName.includes("-") ? "component" : wordsIn(element) ? "text" : "frame");
+  const labelOf = (element) =>
+    (
+      wordsIn(element) ||
+      element.getAttribute("aria-label") ||
+      element.getAttribute("alt") ||
+      element.getAttribute("placeholder") ||
+      (element.id && `#${element.id}`) ||
+      (element.classList[0] && `.${element.classList[0]}`) ||
+      ""
+    ).slice(0, 80);
+  let opened = new WeakSet();
+  let saidTree = "null";
+  // The row that stands for an element: its own, or the closed one it's in.
+  const rowOf = (element) => {
+    for (let at = element; at; at = around(at))
+      if (elements.get(ids.get(at)) === at) return ids.get(at);
+    return null;
+  };
+  let redraw = 0;
+  const tellTreeSoon = () => {
+    if (!marks.selected || redraw) return;
+    redraw = setTimeout(() => {
+      redraw = 0;
+      tellTree();
+    }, 150);
+  };
+  const changes = new MutationObserver(tellTreeSoon);
+  const watched = new WeakSet();
+  const watchTree = (node) => {
+    if (watched.has(node)) return;
+    watched.add(node);
+    changes.observe(node, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["id", "class", "style", "hidden"],
+    });
+  };
+  const tellTree = () => {
+    let rows = null;
+    elements.clear();
+    if (marks.selected && document.body) {
+      rows = [];
+      watchTree(root);
+      const { own, within } = changedElements();
+      const add = (element, depth, parent) => {
+        if (rows.length >= ROW) return;
+        const id = idOf(element);
+        elements.set(id, element);
+        if (element.shadowRoot) watchTree(element.shadowRoot);
+        const children = inside(element);
+        const open = children.length > 0 && opened.has(element);
+        const name = element.localName;
+        const kind = kindOf(element);
+        const label = labelOf(element);
+        const unseen = element.checkVisibility?.() === false;
+        // It has a change itself, or something inside it does.
+        const edit = own.has(element) ? "own" : within.has(element) ? "within" : null;
+        rows.push({ id, parent, depth, kind, name, label, kids: children.length > 0, open, unseen, edit });
+        if (open) for (const child of children) add(child, depth + 1, id);
+      };
+      add(document.body, 0, 0);
+    }
+    const now = JSON.stringify(rows);
+    if (now === saidTree) return;
+    saidTree = now;
+    tell({ type: "tree", rows });
+  };
+  const select = (element) => {
+    marks.selected = element;
+    if (element) {
+      opened.add(document.body);
+      for (let at = around(element); at; at = around(at)) opened.add(at);
+    }
+    tellTree();
+    tellProperties();
+  };
+  // Scrolls the page only when the element is out of sight in it.
+  const bringIn = (element) => {
+    const { top, bottom, height } = element.getBoundingClientRect();
+    const tall = root.clientHeight;
+    if (height > 0 && (bottom < 1 || top > tall - 1 || (height < tall && (top < 0 || bottom > tall))))
+      element.scrollIntoView({ block: height < tall ? "center" : "start", inline: "nearest", behavior: "instant" });
+  };
+
+  // How far what's inside an element sticks out of it, on each side. A box with
+  // a fixed size doesn't grow with its contents.
+  const spillOf = (element) => {
+    const style = getComputedStyle(element);
+    if (style.overflowX !== "visible" || style.display === "inline" || style.display === "contents") return null;
+    const box = element.getBoundingClientRect();
+    const out = { top: 0, right: 0, bottom: 0, left: 0 };
+    for (const child of [...element.children].slice(0, 100)) {
+      const { position } = getComputedStyle(child);
+      if (position === "absolute" || position === "fixed") continue; // put there on purpose
+      const inner = child.getBoundingClientRect();
+      if (!inner.width || !inner.height) continue;
+      out.top = Math.max(out.top, box.top - inner.top);
+      out.left = Math.max(out.left, box.left - inner.left);
+      out.right = Math.max(out.right, inner.right - box.right);
+      out.bottom = Math.max(out.bottom, inner.bottom - box.bottom);
+    }
+    return Math.max(...Object.values(out)) > 1 ? out : null;
+  };
+
+  // The property inspector: what the selected element looks like, and changes
+  // to it. They're on this page only, over whatever its stylesheets say, and
+  // each keeps what was there before so it can be put back.
+  let wanted = { props: [], every: false };
+  let saidProperties = "null";
+  let readAt = 0;
+  const changed = new Map(); // element -> Map of what changed -> what it was
+  const TEXTLESS = "input, textarea, select, img, video, canvas, iframe, svg, svg *, br, hr";
+  // Where a change belongs in the code: the rule that sets the value, or the
+  // one most about this element. `plain` in page_styles.rs does the same.
+  const plain = (prelude) =>
+    prelude
+      .replace(/\/\*[^]*?\*\//g, " ")
+      .replace(/["']/g, "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .replace(/ ?([,>+~():[\]=<]) ?/g, "$1")
+      .replace(/::/g, ":")
+      .replace(/^& /, "");
+  const sheetOf = ({ href, ownerNode }) => {
+    if (ownerNode?.dataset?.viteDevId) return ownerNode.dataset.viteDevId;
+    const url = href && new URL(href);
+    if (!url || url.hostname !== location.hostname) return "";
+    return decodeURI(url.pathname).replace(/^\/@fs\//, "/");
+  };
+  const rulesOf = (sheet, found, media = true) => {
+    const seen = new Map();
+    const name = sheetOf(sheet);
+    const walk = (rules, path, scope, active, layered) => {
+      for (const rule of rules) {
+        if (rule.styleSheet) {
+          // An @import.
+          try {
+            rulesOf(rule.styleSheet, found, active && matchMedia(rule.media.mediaText).matches);
+          } catch {
+            // From another site.
+          }
+        } else if (rule.selectorText !== undefined && rule.style) {
+          const here = [...path, rule.selectorText];
+          const key = JSON.stringify(here.map(plain));
+          const index = seen.get(key) ?? 0;
+          seen.set(key, index + 1);
+          const selector = !scope
+            ? rule.selectorText
+            : rule.selectorText.includes("&")
+              ? rule.selectorText.replaceAll("&", `:is(${scope})`)
+              : `:is(${scope}) :is(${rule.selectorText})`;
+          found.push({ active, rule, selector, layered, order: found.length, place: { sheet: name, path: here, index } });
+          if (rule.cssRules?.length) walk(rule.cssRules, here, selector, active, layered);
+        } else if (rule.cssRules && !/^@(-webkit-)?keyframes/.test(rule.cssText)) {
+          const text = rule.cssText;
+          const applies = rule.media
+            ? matchMedia(rule.media.mediaText).matches
+            : !text.startsWith("@supports") || CSS.supports(rule.conditionText);
+          walk(
+            rule.cssRules,
+            [...path, text.slice(0, text.indexOf("{")).trim()],
+            scope,
+            active && applies,
+            layered || text.startsWith("@layer"),
+          );
+        }
+      }
+    };
+    walk(sheet.cssRules, [], "", media, false);
+  };
+  const parts = (selector) => selector.match(/(?:\([^()]*(?:\([^()]*(?:\([^()]*\)[^()]*)*\)[^()]*)*\)|[^,(])+/g) ?? [];
+  const many = (text, what) => text.match(what)?.length ?? 0;
+  const weight = (selector) => {
+    const bare = selector.replace(/:where\([^)]*\)/g, "").replace(/:(is|not|has)\(/g, " ");
+    const names = bare.replace(/\[[^\]]*\]/g, ".a");
+    return (
+      many(names, /#[\w-]/g) * 1e6 +
+      many(names, /\.[\w-]|(?<!:):(?!:)[\w-]/g) * 1e3 +
+      many(names, /(?<![\w\\.#:-])[a-z][\w-]*/gi)
+    );
+  };
+  /** Each rule that styles `element` now, as it is, the strongest last. */
+  const rulesFor = (element, every = false) => {
+    const found = [];
+    for (const sheet of document.styleSheets) {
+      try {
+        if (!sheet.disabled) rulesOf(sheet, found);
+      } catch {
+        // From another site, which doesn't let pages read it.
+      }
+    }
+    const mine = [];
+    for (const each of found) {
+      if (!each.active && !every) continue;
+      const matching = parts(each.selector).filter((part) => {
+        try {
+          return !/:(hover|focus|active|visited)/.test(part) && element.matches(part);
+        } catch {
+          return false;
+        }
+      });
+      if (!matching.length) continue;
+      const strongest = matching.sort((a, b) => weight(b) - weight(a))[0];
+      const rank = (each.layered ? 0 : 1e10) + weight(strongest);
+      const last = strongest.trim().split(/[\s>+~]+(?![^(]*\))/).at(-1);
+      mine.push({ ...each, rank, own: /[.#[]/.test(last), scoped: /[.#[]/.test(strongest) });
+    }
+    return mine.sort((a, b) => a.rank - b.rank || a.order - b.order);
+  };
+  const reach = ({ selector }) => {
+    try {
+      return document.querySelectorAll(selector).length;
+    } catch {
+      return 1;
+    }
+  };
+  const SIDES = [
+    ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+    ["padding-top", "padding-right", "padding-bottom", "padding-left"],
+    ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"],
+  ];
+  /** The sides or corners next to `name` that are 0 unless `best` sets them. */
+  const zeroOf = (name, best) => {
+    const sides = SIDES.find((each) => each.includes(name));
+    if (!sides) return [];
+    const elements = [...document.querySelectorAll(best.selector)];
+    if (elements.length > 12) return [];
+    return elements.reduce((left, element) => {
+      const style = getComputedStyle(element);
+      const others = rulesFor(element, true).filter(({ rule }) => rule !== best.rule);
+      const sets = (side) =>
+        others.some(({ rule }) => [...rule.style].includes(side) && !/^0(px)?$/.test(rule.style.getPropertyValue(side)));
+      return left.filter((side) => style.getPropertyValue(side) === "0px" && !sets(side));
+    }, sides);
+  };
+  const homes = new WeakMap(); // element -> Map of property -> where it goes
+  const homeOf = (element, name) => {
+    const known = homes.get(element) ?? new Map();
+    homes.set(element, known);
+    if (!known.has(name)) {
+      let home = { why: "no CSS rule is only about this element" };
+      if (changed.get(element)?.get(name)?.[0]) home = { why: "it's set in the element's own style attribute" };
+      else {
+        const rules = rulesFor(element);
+        const setting = rules.filter(({ rule }) => [...rule.style].includes(name));
+        const winner = setting.findLast(({ rule }) => rule.style.getPropertyPriority(name)) ?? setting.at(-1);
+        // Not a rule for every paragraph because of one, unless it's the only
+        // one. A rule such as `.tabs a` is fine while it's for a handful.
+        const about = (each) => each.own || reach(each) <= (each.scoped ? 12 : 1);
+        const strong = (each) => !winner || each.rank >= winner.rank;
+        const best =
+          winner && about(winner)
+            ? winner
+            : (rules.findLast((each) => about(each) && strong(each) && each.place.path.length === 1) ??
+              rules.findLast((each) => about(each) && strong(each)));
+        if (best)
+          home = {
+            ...best.place,
+            others: reach(best) - 1,
+            was: best.rule.style.getPropertyValue(name),
+            set: [...best.rule.style].includes(name),
+            shown: getComputedStyle(element).getPropertyValue(name),
+            zero: zeroOf(name, best),
+          };
+        if (best) ruleAt.set(home, best.rule);
+      }
+      known.set(name, home);
+    }
+    return known.get(name);
+  };
+  const ruleAt = new WeakMap(); // where a change goes -> the page's own rule
+  const taken = new WeakMap(); // element -> the values taken out of its rules
+  // What's been written to rules, also before this page loaded.
+  let edited = [];
+  const editsOf = (element) => {
+    if (!edited.length) return [];
+    const places = new Set(rulesFor(element).map(({ place }) => JSON.stringify([place.sheet, place.path, place.index])));
+    return edited.filter(({ key }) => places.has(key));
+  };
+  /** The properties something sets on an element, rather than its browser. */
+  let setting = { element: null, at: 0, names: [], changed: [] };
+  const setOn = (element) => {
+    if (setting.element !== element || performance.now() - setting.at > 1000)
+      setting = {
+        element,
+        at: performance.now(),
+        names: [...new Set([...element.style, ...rulesFor(element).flatMap(({ rule }) => [...rule.style])])],
+        changed: editsOf(element).flatMap(({ names }) => names),
+      };
+    return setting;
+  };
+  let writes = [];
+  const tellWrites = () => {
+    if (writes.length) tell({ type: "write", writes });
+    writes = [];
+  };
+  // Once the page has a change from its own stylesheet, show that instead.
+  const settle = () => {
+    for (const [element, before] of changed) {
+      const { style } = element;
+      const motion = [style.getPropertyValue("transition"), style.getPropertyPriority("transition")];
+      const computed = getComputedStyle(element);
+      let quiet = false;
+      for (const [name, was] of before) {
+        if (/^[@#]/.test(name) || name.startsWith("transition")) continue;
+        const now = [style.getPropertyValue(name), style.getPropertyPriority(name)];
+        if (!now[0] || now[1] !== "important" || !homes.get(element)?.get(name)?.path) continue;
+        if (!quiet) style.setProperty("transition", "none", "important");
+        quiet = true;
+        const shown = computed.getPropertyValue(name);
+        style.removeProperty(name);
+        if (was[0]) style.setProperty(name, ...was);
+        if (computed.getPropertyValue(name) !== shown) style.setProperty(name, ...now);
+      }
+      if (!quiet) continue;
+      computed.getPropertyValue("opacity"); // take it in before motion is back
+      if (motion[0]) style.setProperty("transition", ...motion);
+      else style.removeProperty("transition");
+      if (element.getAttribute("style") === "") element.removeAttribute("style");
+    }
+  };
+  // Undo: what each value was asked to be before and after a change. A value in
+  // a stylesheet is its rule's; anything else is the element's own.
+  const LOAD = Math.random(); // ids mean nothing once the page has reloaded
+  const asks = new Map(); // where the rule is -> its selector and its values
+  const ownAsks = new Map(); // element -> its values
+  const touched = new Map(); // id -> element
+  const placeOf = ({ sheet, path, index }) => JSON.stringify([sheet, path, index]);
+  const ruled = (element, name) => {
+    const home = /^[@#]/.test(name) ? null : homeOf(element, name);
+    return home?.path ? home : null;
+  };
+  const asked = (element, name) => {
+    const home = ruled(element, name);
+    return (home ? asks.get(placeOf(home))?.values : ownAsks.get(element))?.get(name) ?? null;
+  };
+  const valuesOf = (rule) => {
+    const key = placeOf(rule);
+    if (!asks.has(key)) asks.set(key, { selector: rule.path.at(-1), values: new Map() });
+    return asks.get(key).values;
+  };
+  /** Elements with a change on them, and everything those are in. */
+  const changedElements = () => {
+    const own = new Set();
+    const within = new Set();
+    const some = (values) => [...values.values()].some((value) => value !== null);
+    for (const [element, values] of ownAsks) {
+      if (!element.isConnected) ownAsks.delete(element);
+      else if (some(values)) own.add(element);
+    }
+    for (const { selector, values } of asks.values()) {
+      if (!some(values)) continue;
+      try {
+        for (const element of document.querySelectorAll(selector)) own.add(element);
+      } catch {
+        // A nested rule's selector means nothing by itself.
+      }
+    }
+    for (const element of own)
+      for (let at = around(element); at && !within.has(at); at = around(at)) within.add(at);
+    return { own, within };
+  };
+  let step = null;
+  const change = (element, name, value, typed = false) => {
+    const names = step?.get(element) ?? new Map();
+    step?.set(element, names);
+    if (!names.has(name)) names.set(name, asked(element, name));
+    const now = makeChange(element, name, value, typed);
+    const home = ruled(element, name);
+    if (home) valuesOf(home).set(name, now);
+    else ownAsks.set(element, (ownAsks.get(element) ?? new Map()).set(name, now));
+  };
+  /** Makes changes that are undone together. */
+  const inOneStep = (make) => {
+    step = new Map();
+    make();
+    const changes = [...step].flatMap(([element, names]) => {
+      touched.set(idOf(element), element);
+      return [...names].map(([name, before]) => {
+        const home = ruled(element, name);
+        return { load: LOAD, id: idOf(element), name, before, after: asked(element, name), home };
+      });
+    });
+    step = null;
+    tellTreeSoon();
+    const real = changes.filter(({ before, after }) => before !== after);
+    if (real.length) tell({ type: "step", changes: real });
+  };
+  /** Puts values back to what they were, or on again. */
+  const replay = (changes) => {
+    let shown = null;
+    for (const { load, id, name, value, home } of changes) {
+      let element = load === LOAD ? touched.get(id) : null;
+      if (!element?.isConnected && home) {
+        try {
+          element = document.querySelector(home.path.at(-1));
+        } catch {
+          element = null;
+        }
+      }
+      if (element?.isConnected) {
+        if (value === null) grown.get(element)?.delete(name);
+        change(element, name, value, true);
+        shown ??= element;
+      } else if (home) writes.push({ name, value, home: { ...home, others: 0 } }); // on another page
+    }
+    if (shown && marks.selected && shown !== marks.selected) {
+      select(shown);
+      bringIn(shown);
+    }
+  };
+  /** Makes the change, and says what the value is now asked to be. */
+  const makeChange = (element, name, value, typed) => {
+    const before = changed.get(element) ?? new Map();
+    changed.set(element, before);
+    setting.element = null;
+    const clear = value === "" && !/^[@#]/.test(name);
+    if (clear) {
+      const { path, set } = homeOf(element, name);
+      // Not set where changes go, so there's only the change to put back.
+      if (path && !set) value = null;
+    }
+    const back = value === null;
+    if (back) {
+      for (const { names, home } of editsOf(element)) {
+        if (!names.includes(name)) continue;
+        names.splice(names.indexOf(name), 1);
+        writes.push({ name, value: null, home });
+      }
+      if (!before.has(name)) {
+        if (!before.size) changed.delete(element);
+        return null;
+      }
+    }
+    let now = value;
+    if (/^[@#]/.test(name)) writes.push({ name, value, home: { why: "only styles are written to code" } });
+    if (name === "#text") {
+      if (!before.has(name)) before.set(name, element.textContent);
+      const words = back ? before.get(name) : value;
+      // Keep the page's own text node when it has one: its framework may hold on to it.
+      if (element.childNodes.length === 1 && element.firstChild.nodeType === Node.TEXT_NODE)
+        element.firstChild.data = words;
+      else element.textContent = words;
+    } else if (name.startsWith("@")) {
+      const attribute = name.slice(1);
+      if (!before.has(name)) before.set(name, element.getAttribute(attribute));
+      const next = back ? before.get(name) : value;
+      if (next === null || (next === "" && !back && (attribute === "id" || attribute === "class")))
+        element.removeAttribute(attribute);
+      else element.setAttribute(attribute, next);
+    } else {
+      const { style } = element;
+      if (!before.has(name)) before.set(name, [style.getPropertyValue(name), style.getPropertyPriority(name)]);
+      const home = homeOf(element, name);
+      // Picked what it is without being set: nothing to write. A typed 0 is one.
+      if (!typed && home.set === false && value === home.shown) now = null;
+      writes.push({ name, value: now, home });
+      const rule = ruleAt.get(home);
+      const out = taken.get(element) ?? new Map();
+      taken.set(element, out);
+      if (clear) {
+        style.removeProperty(name);
+        if (rule && !out.has(name)) out.set(name, [rule.style.getPropertyValue(name), rule.style.getPropertyPriority(name)]);
+        rule?.style.removeProperty(name);
+      } else if (out.has(name)) {
+        if (back) rule?.style.setProperty(name, ...out.get(name));
+        out.delete(name);
+      }
+      if (clear) {
+        // Gone from the rule, which is all there is to show.
+      } else if (!back) style.setProperty(name, value, "important");
+      else {
+        if (before.get(name)[0]) style.setProperty(name, ...before.get(name));
+        else style.removeProperty(name);
+        // The page may have the change from its stylesheet by now. Don't wait
+        // for the file to show what it was.
+        const current = home.path && rulesFor(element).find(({ place }) => placeOf(place) === placeOf(home))?.rule;
+        if (current && !home.set) current.style.removeProperty(name);
+        else if (current && current.style.getPropertyValue(name) !== home.was)
+          current.style.setProperty(name, home.was, current.style.getPropertyPriority(name));
+      }
+    }
+    if (back) before.delete(name);
+    if (back && element.getAttribute("style") === "") element.removeAttribute("style");
+    if (!before.size) changed.delete(element);
+    return now;
+  };
+  // A box with a fixed size grows when a layout change makes its contents stick
+  // out, and goes back when they fit again. A size the person set stays.
+  const LAYOUT = /^(display|flex-direction|flex-wrap|justify-|align-(items|content)|(row-|column-)?gap|grid-|padding)/;
+  const GROWS = [
+    ["height", "auto", (spill) => (spill ? spill.top + spill.bottom : 0)],
+    ["width", "fit-content", (spill) => (spill ? spill.left + spill.right : 0)],
+  ];
+  const grown = new WeakMap(); // element -> the sizes that grew by themselves
+  const restyle = (element, changes, typed) => {
+    const names = Object.keys(changes);
+    const sizes = grown.get(element) ?? new Set();
+    grown.set(element, sizes);
+    for (const name of names) sizes.delete(name);
+    const before = spillOf(element);
+    const grew = new Set(sizes);
+    const layout = names.some((name) => LAYOUT.test(name));
+    const held = new Map();
+    if (layout)
+      for (const name of grew) {
+        change(element, name, null);
+        // The page's stylesheet may have the grown size by now. Measure with
+        // the one it had.
+        held.set(name, [element.style.getPropertyValue(name), element.style.getPropertyPriority(name)]);
+        element.style.setProperty(name, homeOf(element, name).was || "auto", "important");
+      }
+    sizes.clear();
+    if (!layout) for (const name of grew) sizes.add(name);
+    for (const name of names) change(element, name, changes[name], typed);
+    if (!layout) return;
+    for (const [name, fits, amount] of GROWS) {
+      const out = amount(spillOf(element));
+      if (held.has(name)) {
+        element.style.removeProperty(name);
+        if (held.get(name)[0]) element.style.setProperty(name, ...held.get(name));
+      }
+      // What stuck out before this change was the page's own doing.
+      if (out <= 1 || (!grew.has(name) && amount(before) > 1)) continue;
+      if (name in changes || changed.get(element)?.has(name)) continue;
+      change(element, name, fits);
+      if (amount(spillOf(element)) < out) sizes.add(name);
+      else change(element, name, null);
+    }
+  };
+  const COLORS = ["color", "background-color", "border-top-color", "fill", "stroke"];
+  /** The colors an element shows, as [property, color]. */
+  const colorsOf = (element) => {
+    const style = getComputedStyle(element);
+    const drawn = element instanceof SVGElement;
+    return COLORS.filter((name) =>
+      name === "color"
+        ? !drawn && wordsIn(element)
+        : name === "border-top-color"
+          ? Number.parseFloat(style.borderTopWidth) > 0
+          : name === "background-color" || (drawn && element.localName !== "svg" && element.localName !== "g"),
+    )
+      .map((name) => [name, style.getPropertyValue(name)])
+      .filter(([, color]) => /^(?!rgba\(0, 0, 0, 0\)|none|transparent|url|context)/.test(color));
+  };
+  const family = (element) => [element, ...[...element.querySelectorAll("*")].slice(0, 250)];
+  let recoloring = { turn: 0, uses: [] };
+  const fonts = () => {
+    const found = new Set([getComputedStyle(document.body).fontFamily]);
+    for (const font of document.fonts) found.add(font.family);
+    for (const font of ["system-ui", "Georgia, serif", "Helvetica Neue, sans-serif", "ui-monospace, monospace"]) found.add(font);
+    return [...found].slice(0, 40);
+  };
+  function tellProperties() {
+    readAt = performance.now();
+    const element = marks.selected;
+    let properties = null;
+    if (element) {
+      const style = getComputedStyle(element);
+      const read = (names) => Object.fromEntries(names.map((name) => [name, style.getPropertyValue(name)]));
+      const typed = element.computedStyleMap?.();
+      const parent = around(element);
+      const colors = new Map();
+      for (const each of family(element))
+        for (const [, color] of colorsOf(each)) colors.set(color, (colors.get(color) ?? 0) + 1);
+      const box = element.getBoundingClientRect();
+      const words = element.childElementCount || element.matches(TEXTLESS) ? null : element.textContent;
+      properties = {
+        id: idOf(element),
+        tag: element.localName,
+        label: labelOf(element),
+        svg: element instanceof SVGElement,
+        // Words on their own, rather than a box or a control with words in it.
+        words: ["text", "link"].includes(kindOf(element)) && wordsIn(element) !== "",
+        parent: parent ? getComputedStyle(parent).display : "",
+        text: words !== null && words.length < 5000 ? words : null,
+        attributes: Object.fromEntries([...element.attributes].map(({ name, value }) => [name, value.slice(0, 2000)])),
+        css: read(wanted.props),
+        every: wanted.every ? read([...style].filter((name) => !name.startsWith("-")).sort()) : null,
+        auto: ["width", "height", "top", "right", "bottom", "left"].filter((name) => String(typed?.get(name)) === "auto"),
+        sized: { width: String(typed?.get("width")), height: String(typed?.get("height")) },
+        size: { width: element.offsetWidth ?? box.width, height: element.offsetHeight ?? box.height },
+        spill: spillOf(element),
+        changed: [...new Set([...(changed.get(element)?.keys() ?? []), ...setOn(element).changed])],
+        set: setOn(element).names,
+        colors: [...colors].sort(([, a], [, b]) => b - a).slice(0, 24).map(([color, count]) => ({ color, count })),
+        fonts: fonts(),
+      };
+    }
+    const now = JSON.stringify(properties);
+    if (now === saidProperties) return;
+    saidProperties = now;
+    tell({ type: "properties", properties });
+  }
+  // The element a change is for. It may no longer be the selected one.
+  const meant = (id) => (marks.selected && idOf(marks.selected) === id ? marks.selected : elements.get(id));
+
+  let following = false;
+  const follow = () => {
+    for (const mark of ["over", "selected"]) {
+      if (marks[mark] && !marks[mark].isConnected) {
+        marks[mark] = null;
+        if (mark === "selected") select(null);
+      }
+      const element = marks[mark];
+      let box = null;
+      if (element) {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        box = { x, y, width, height, name: element.localName, id: idOf(element), row: rowOf(element) };
+        if (mark === "selected") box.spill = spillOf(element);
+      }
+      const now = JSON.stringify(box);
+      if (now === said[mark]) continue;
+      said[mark] = now;
+      tell({ type: "mark", mark, box });
+    }
+    // Styles change on their own too: a hover, an animation, a new size.
+    if (marks.selected && performance.now() - readAt > 250) tellProperties();
+    following = Boolean(marks.over || marks.selected);
+    if (following) requestAnimationFrame(follow);
+  };
+
+  window.addEventListener("message", ({ source, data }) => {
+    if (source !== window.parent || data?.canvas !== true) return;
+    if (data.type === "full") setFull(data.height);
+    else if (data.type === "scroll") {
+      // Inspect lies over the page, so its scrolling comes by way of the canvas.
+      const at = scroller(elementAt(data.at.x, data.at.y), data.y) ?? window;
+      at.scrollBy({ left: data.x, top: data.y, behavior: "instant" });
+    }
+    else if (data.type === "inspect" && data.mark in marks) {
+      const element = data.at
+        ? elementAt(data.at.x, data.at.y)
+        : (data.id && elements.get(data.id)) || null;
+      if (data.mark === "selected") {
+        select(element);
+        if (element && data.id) bringIn(element);
+      } else marks.over = element;
+      if (!following) follow();
+    } else if (data.type === "toggle" && elements.has(data.id)) {
+      const element = elements.get(data.id);
+      // With Option, everything inside it too.
+      const each = data.all ? [element, ...element.querySelectorAll("*")] : [element];
+      for (const one of each) {
+        if (data.open) opened.add(one);
+        else opened.delete(one);
+      }
+      tellTree();
+    } else if (data.type === "want") {
+      wanted = { props: data.props, every: data.every };
+      tellProperties();
+    } else if (data.type === "style" && meant(data.id)) {
+      inOneStep(() => restyle(meant(data.id), data.changes, data.typed));
+      tellWrites();
+      tellProperties();
+    } else if (data.type === "undo" && meant(data.id)) {
+      const element = meant(data.id);
+      const names = new Set([...(changed.get(element)?.keys() ?? []), ...editsOf(element).flatMap(({ names }) => names)]);
+      inOneStep(() => {
+        for (const name of names) change(element, name, null);
+      });
+      grown.delete(element);
+      tellWrites();
+      tellProperties();
+    } else if (data.type === "recolor" && meant(data.id)) {
+      // One go at the picker sends many colors. They're all for the same uses.
+      if (recoloring.turn !== data.turn)
+        recoloring = {
+          turn: data.turn,
+          uses: family(meant(data.id)).flatMap((each) =>
+            colorsOf(each).filter(([, color]) => color === data.from).map(([name]) => [each, name]),
+          ),
+        };
+      inOneStep(() => {
+        for (const [each, name] of recoloring.uses)
+          for (const one of name === "border-top-color" ? ["top", "right", "bottom", "left"].map((side) => `border-${side}-color`) : [name])
+            change(each, one, data.to);
+      });
+      tellWrites();
+      tellProperties();
+    } else if (data.type === "bring") {
+      if (marks.selected) bringIn(marks.selected);
+    } else if (data.type === "replay") {
+      replay(data.changes);
+      tellTreeSoon();
+      tellWrites();
+      tellProperties();
+    } else if (data.type === "history") {
+      // The page has the keyboard. Its own text comes first.
+      if (typing(document.activeElement)) document.execCommand(data.way);
+      else tell({ type: "history", way: data.way });
+    } else if (data.type === "edited") {
+      // Changes from before this page loaded.
+      for (const { rule, names, values } of data.rules)
+        names.forEach((name, n) => {
+          const known = valuesOf(rule);
+          if (!known.has(name)) known.set(name, values[n]);
+        });
+      tellTreeSoon();
+      edited = data.rules.map(({ rule: { sheet, path, index }, names }) => ({
+        key: JSON.stringify([sheet, path, index]),
+        home: { sheet, path, index, others: 0, zero: [] },
+        names,
+      }));
+      setting.element = null;
+      tellProperties();
+    } else if (data.type === "wrote") {
+      // The dev server may take a moment to send the page its new styles.
+      for (const wait of [250, 900, 2500]) setTimeout(settle, wait);
+    } else if (data.type === "collapse") {
+      opened = new WeakSet();
+      select(marks.selected);
+    }
+  });
+
+  // Say where this page went, so the address bar and a reload keep up.
+  const here = () => tell({ type: "location", url: location.href });
+  for (const name of ["pushState", "replaceState"]) {
+    const original = history[name];
+    history[name] = function (...args) {
+      const result = original.apply(this, args);
+      here();
+      return result;
+    };
+  }
+  for (const event of ["popstate", "hashchange", "pageshow"]) window.addEventListener(event, here);
+
+  tell({ type: "ready" });
+  here();
+})();

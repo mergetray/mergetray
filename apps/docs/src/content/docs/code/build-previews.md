@@ -1,13 +1,13 @@
 ---
-title: Build previews
-description: Start a stream’s web preview, inspect its output, and stop its resources.
+title: Design
+description: Start a stream’s web preview, change its styles on a canvas, and stop its resources.
 sidebar:
   order: 4
 ---
 
-Open **Build & Preview** in the stream and choose **Start**. MergeTray runs the repository’s preview command in the stream’s working folder. If the command hasn’t been set, an agent looks for one. Choose **Show session** to follow setup. When setup finds a command, the preview starts.
+Open **Design** in the stream and choose **Start**. MergeTray runs the repository’s preview command in the stream’s working folder. If the command hasn’t been set, an agent looks for one. Choose **Show session** to follow setup. When setup finds a command, the preview starts.
 
-Build & Preview keeps your layout by default. To give the tools more room by temporarily hiding the sidebar, turn on **Expand Build & Preview** under **Settings → General → Alpha**. Your layout comes back when Build & Preview is no longer showing.
+Design keeps your layout by default. To give the tools more room by temporarily hiding the sidebar, turn on **Expand Design** under **Settings → General → Alpha**. Your layout comes back when Design is no longer showing.
 
 Drag a tool tab along the strip to reorder it. Drop it near a panel edge to split the panel, or drop it on another tab strip to move it into that group. Drag the divider to resize the panels. For example, drop **Code** to the right of **Sessions** to see your changes and the conversation side by side. The **View** menu lists open and hidden panels. Select an open panel to go to its tab, or select a hidden panel to bring it back. The menu also has keyboard-accessible commands for arranging the selected panel.
 
@@ -21,10 +21,32 @@ To keep a layout to come back to, arrange the tools and choose **View → Save l
 
 MergeTray uses the configured preview URL or looks for an address in the server’s output. If the page hasn’t appeared, choose **Show output** and check whether the server started and which address it printed. Choose **Open detected URL** when offered, or enter an HTTP or HTTPS URL in **Address**. You can also enter an address for a server you already have running.
 
+## Look around on the canvas
+
+Design shows the page on a canvas, so you can step back from it. Drag with the hand or scroll to move around, and pinch to zoom. You can also hold Z and click to zoom in, or hold Z and Option to zoom out. The zoom percentage opens a menu where you can pick a zoom or type one. **Fit selection** (⇧2) there zooms to the selected element. **Viewport** shows one screen of the page, **Full frame** shows its whole height, and the device buttons sit beside it. The menu next to them has sizes for that device. On desktop, **Responsive** locks the page to the canvas at 100%: it stays put, and scrolling scrolls the page. With the full frame, sizes are only widths.
+
+The tool menu has **Inspect** (V), which outlines the element under your mouse and selects it when you click, **Hand** (H), which moves the canvas, and **Navigate** (N), which uses the page. With the hand, you can also double-click the page to navigate it. Press Esc to go back to the tool you had. Drag the canvas’s controls to another edge if they’re in the way.
+
+Selecting an element opens **Layers** on the left: the page's elements, with the selected one highlighted. Point at a row to outline that element on the page, or click it to select it. The arrow keys move through the list, and Option-click on an arrow opens everything inside. Drag its right edge to resize it. Press Esc to clear the selection and close it.
+
+The **property inspector** opens on the right at the same time. It shows the element's position, layout, spacing, colors, borders, shadows, and text, and **All CSS** at the end lists everything else. Change a value and the page shows it right away. When a layout change, such as direction, gap, or padding, makes an element's contents stick out, the element grows to fit them. A width or height you set yourself stays as it is. If contents still stick out, a dashed outline shows how far they stick out, and **Fit height** or **Fit width** makes room for them. Drag a field's letter or icon sideways to slide its number. Selecting text puts its content and typography first. What you've changed turns blue, with an arrow to put it back, and **Reset** puts back everything on that element.
+
+## Write the changes to your code
+
+Style changes are written to the stream's working folder as you make them. MergeTray finds the CSS rule that sets the value and changes it there, or adds the value to the rule that's most about the element. It writes the shortest form that means the same, such as `padding: 12px 0`. The edit is typed into **Code** as you make it, like any other uncommitted change.
+
+A dim value is one no CSS rule sets. Select a value and press Delete to take it out of the code. Typing `0` writes a real 0. If the rule also styles other elements, the property inspector says how many. Press ⌘Z to undo a change and ⇧⌘Z to redo it; the code follows. **Reset** puts the original code back, also after the page or MergeTray restarts. It goes back no further than the last commit.
+
+In the layers, a solid dot marks an element with a change. Everything it’s inside has a lighter dot, so you can open the layers down to it.
+
+MergeTray writes plain CSS files in the stream's working folder, for pages served from your Mac. It tells you when a change is only on the page, such as edited words, inline styles, generated CSS, or a value that only a rule for many elements sets. Reloading the page clears those. While an agent is working in the same folder, wait for it to finish first.
+
+Some sites don’t allow being shown inside another page. MergeTray handles this for `http://` pages on your Mac by loading them through another local port, so the page starts without anything it saved in local storage, though cookies still work. Other sites that don’t allow it won’t load on the canvas.
+
 ## Set the command for a repository
 
 Under **Settings → Repositories**, enter the project’s **Preview command**. Supply a **Preview URL** if the server doesn’t print its address. For a foreground server, leave **Preview teardown command** empty. If startup creates containers, give the teardown command a way to stop just this stream’s containers, such as a Compose project named with `MERGETRAY_STREAM_ID`. Choose **Save commands**.
 
 ## Stop the preview
 
-Choose **Teardown** when you’re done. It stops the preview process and runs the configured cleanup command. Archiving the stream also runs cleanup. If cleanup fails, read the output under **Preview resources**, correct the stream’s teardown command if needed, and choose **Teardown** again.
+Choose **Shutdown** when you’re done. It stops the preview process and runs the configured cleanup command. Archiving the stream also runs cleanup. If cleanup fails, read the output under **Preview resources**, correct the stream’s teardown command if needed, and choose **Teardown** there.

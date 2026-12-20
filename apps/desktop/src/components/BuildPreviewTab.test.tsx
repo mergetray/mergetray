@@ -3,8 +3,10 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { backend } from "../api";
 import { mockBackend } from "../api/mock";
 import type { StreamPreview } from "../bindings/StreamPreview";
+import { canvasAddress } from "../lib/previewCanvas";
 import { BuildPreviewTab } from "./BuildPreviewTab";
 
 const origin = "http://localhost:5173";
@@ -74,10 +76,11 @@ it("tracks frame navigation and reloads the current page without remounting it",
 
     navigate(frame.contentWindow, origin, `${origin}/`);
     expect(address.value).toBe(`${origin}/`);
-    const stop = [...host.querySelectorAll("button")].find(
-      (b) => b.getAttribute("aria-label") === "Teardown",
-    );
-    if (!stop) throw new Error("Expected Teardown");
+    const power = () => host.querySelector<HTMLButtonElement>(".preview-power");
+    const says = () => power()?.querySelector('[aria-hidden="false"]')?.textContent;
+    const stop = power();
+    if (!stop) throw new Error("Expected Shutdown");
+    expect(says()).toBe("Shutdown");
     act(() => {
       stop.click();
     });
@@ -93,17 +96,15 @@ it("tracks frame navigation and reloads the current page without remounting it",
       );
     });
     expect(host.querySelector("iframe")).toBeNull();
-    // Empty state already renders "Start the preview"; avoid a duplicate toolbar Start play button.
-    const toolbarStart = [...host.querySelectorAll("button")].find(
-      (b) => b.getAttribute("aria-label") === "Start",
-    );
-    expect(toolbarStart).toBeUndefined();
+    // The same button, so it can change its size from one to the other.
+    expect(power()).toBe(stop);
+    expect(says()).toBe("Start");
+    expect(stop.disabled).toBe(false);
     const emptyStart = [...host.querySelectorAll("button")].find((b) =>
       b.textContent.includes("Start the preview"),
     );
     expect(emptyStart).toBeDefined();
 
-    // Setting up also renders a centered spinner button; don't duplicate Start in the toolbar.
     preview = {
       state: "setting_up",
       streamId: detail.summary.stream.id,
@@ -114,13 +115,76 @@ it("tracks frame navigation and reloads the current page without remounting it",
         <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
       );
     });
-    expect(
-      [...host.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Start"),
-    ).toBeUndefined();
+    expect(says()).toBe("Start");
+    expect(power()?.disabled).toBe(true);
   } finally {
     act(() => {
       root.unmount();
     });
     host.remove();
+  }
+});
+
+it("always shows the page on the canvas", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let location = `${origin}/`;
+  let showCursor: (cursor: string) => void = () => undefined;
+  const view = {
+    open: vi.fn((url: string) => {
+      location = url;
+      return Promise.resolve();
+    }),
+    place: vi.fn(() => Promise.resolve()),
+    go: vi.fn(() => Promise.resolve()),
+    url: () => Promise.resolve(location),
+    close: vi.fn(() => Promise.resolve()),
+    canvasPort: () => Promise.resolve(4821),
+    onCursor: vi.fn((listener: (cursor: string) => void) => {
+      showCursor = listener;
+      return Promise.resolve(() => undefined);
+    }),
+  };
+  vi.spyOn(backend, "previewView", "get").mockReturnValue(view);
+  const stream = (await mockBackend.listStreams())[0];
+  if (!stream) throw new Error("Expected a preview stream");
+  const detail = await mockBackend.streamDetail(stream.stream.id);
+  vi.useFakeTimers();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const settle = () => act(() => vi.advanceTimersByTimeAsync(600));
+  try {
+    act(() => {
+      root.render(
+        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
+      );
+    });
+    await settle();
+    expect(view.open).toHaveBeenCalledTimes(1);
+    expect(location).toBe(canvasAddress(4821, `${origin}/`, "desktop", stream.stream.id));
+    expect(host.querySelector("input")?.value).toBe(`${origin}/`);
+    // There's no other way to show it.
+    expect([...host.querySelectorAll("button")].map((each) => each.textContent)).not.toContain(
+      "Design",
+    );
+    // The interface beneath it shows the same pointer, so the two don't fight over it.
+    act(() => {
+      showCursor("zoom-in");
+    });
+    expect(host.querySelector<HTMLElement>(".design-frame")?.style.cursor).toBe("zoom-in");
+
+    // The canvas has the sizes in its own bar. Using them opens nothing here.
+    expect(host.querySelector('[aria-label="Device"]')).toBeNull();
+    const opened = view.open.mock.calls.length;
+    location = canvasAddress(4821, `${origin}/team`, "mobile", stream.stream.id);
+    await settle();
+    expect(host.querySelector("input")?.value).toBe(`${origin}/team`);
+    expect(view.open).toHaveBeenCalledTimes(opened);
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
+    vi.useRealTimers();
   }
 });

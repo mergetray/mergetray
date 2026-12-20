@@ -978,6 +978,7 @@ export function useStateChangeSubscription() {
   useEffect(() => {
     let unsubscribeState: (() => void) | null = null;
     let unsubscribeGit: (() => void) | null = null;
+    let unsubscribeFiles: (() => void) | null = null;
     let cancelled = false;
     void backend
       .onStateChanged(() => {
@@ -995,10 +996,24 @@ export function useStateChangeSubscription() {
         if (cancelled) stop();
         else unsubscribeGit = stop;
       });
+    // The canvas has the keyboard while someone designs on it, so this window
+    // counts as unfocused and doesn't poll git.
+    void backend
+      .onStreamFilesChanged((streamId) => {
+        noteHandEdit(streamId);
+        void client.invalidateQueries({ queryKey: ["stream-code", streamId] });
+        void client.invalidateQueries({ queryKey: queryKeys.environment(streamId) });
+      })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unsubscribeFiles = stop;
+      });
     return () => {
       cancelled = true;
       unsubscribeState?.();
       unsubscribeGit?.();
+      unsubscribeFiles?.();
     };
   }, [client]);
 }
+import { noteHandEdit } from "../lib/handEdits";

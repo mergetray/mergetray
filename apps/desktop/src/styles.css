@@ -4127,7 +4127,7 @@ button.action-summary:hover .action-chevron {
   color: var(--text-muted);
 }
 
-/* The Build and Preview tab: the stream's preview server in a small browser that fills the tab. */
+/* The Design tab: the stream's preview server in a small browser that fills the tab. */
 .design-tab {
   display: flex;
   flex: 1;
@@ -4157,7 +4157,7 @@ button.action-summary:hover .action-chevron {
 }
 
 /* Holds the page at the chosen device's width: centered, and scrolling when wider than the tab. */
-/* The Build and Preview tab with no page open: a centered call to start. */
+/* The Design tab with no page open: a centered call to start. */
 .preview-empty {
   display: flex;
   flex: 1;
@@ -4237,6 +4237,32 @@ button.action-summary:hover .action-chevron {
   background: var(--surface);
   color: var(--text-muted);
   box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+/* Start and Shutdown: one opens as the other closes, so the button changes size smoothly. */
+.preview-power-name {
+  display: grid;
+  grid-template-columns: 1fr;
+  transition:
+    grid-template-columns 260ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 180ms ease;
+}
+
+.preview-power-name[aria-hidden="true"] {
+  grid-template-columns: 0fr;
+  opacity: 0;
+}
+
+.preview-power-name > span {
+  min-width: 0;
+  overflow: hidden;
+  line-height: 1.4;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preview-power-name {
+    transition: none;
+  }
 }
 
 .design-stage {
@@ -10069,6 +10095,13 @@ button.overview-context:hover {
   padding: 24px 0;
   color: var(--text-muted);
   text-align: center;
+  animation: code-empty-in 260ms ease;
+}
+
+@keyframes code-empty-in {
+  from {
+    opacity: 0;
+  }
 }
 
 /* History: the branch as a timeline. */
@@ -10083,6 +10116,8 @@ button.overview-context:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+  box-sizing: border-box;
+  min-height: 41px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   color: var(--text-muted);
@@ -10137,6 +10172,28 @@ button.overview-context:hover {
   min-height: 34px;
   padding: 0 10px 0 14px;
   font-size: 13px;
+}
+
+/* Uncommitted changes open and close as they come and go. */
+.hx-wip {
+  overflow: clip;
+  height: 34px;
+  transition:
+    height 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    min-height 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 220ms ease;
+}
+
+.hx-away {
+  height: 0;
+  min-height: 0;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hx-wip {
+    transition: none;
+  }
 }
 
 .hx-row:hover:not(.hx-base) {
@@ -10344,6 +10401,64 @@ button.overview-context:hover {
   .dfile-arriving,
   .code-diff .l.typing .tx::after {
     animation: none;
+  }
+}
+
+/* Someone's own edit, typed into the diff. The times match lib/typedDiff.ts. */
+.typed-rows .l,
+.typed-rows .l .n,
+.typed-rows .l .dmk {
+  transition:
+    background-color 220ms ease,
+    color 220ms ease;
+}
+
+.typed-rows .row-in,
+.typed-rows .row-out {
+  overflow: clip;
+  animation: typed-row 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.typed-rows .row-out {
+  animation-direction: reverse;
+  animation-timing-function: cubic-bezier(0.8, 0, 0.8, 0.2);
+}
+
+.typed-rows .row-turn {
+  animation: typed-turn 220ms ease;
+}
+
+.typed-rows .typing-at {
+  position: relative;
+}
+
+.typed-caret {
+  position: absolute;
+  top: 3px;
+  width: 2px;
+  height: 14px;
+  border-radius: 1px;
+  background: var(--active);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--active) 70%, transparent);
+}
+
+@keyframes typed-row {
+  from {
+    height: 0;
+    min-height: 0;
+    opacity: 0;
+  }
+
+  to {
+    height: 20px;
+    min-height: 20px;
+    opacity: 1;
+  }
+}
+
+@keyframes typed-turn {
+  from {
+    background: transparent;
   }
 }
 

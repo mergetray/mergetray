@@ -591,6 +591,15 @@ pub enum Action {
         #[serde(default)]
         teardown_command: Option<String>,
     },
+    /// Write style changes made on the previewed page into a rule of the
+    /// stream's CSS. `written` is what the last such edit of it returned.
+    EditPageStyles {
+        stream_id: StreamId,
+        rule: crate::page_styles::StyleRule,
+        changes: Vec<crate::page_styles::StyleChange>,
+        #[serde(default)]
+        written: Option<crate::page_styles::WrittenStyles>,
+    },
     /// Start an agent session that works out how to serve the stream's
     /// repository as a web page for the Design tab, and saves it.
     SetUpPreview {
@@ -1257,6 +1266,7 @@ impl Action {
             | Self::RunRepositoryCommand { .. }
             | Self::CloseTerminal { .. }
             | Self::StopPreview { .. }
+            | Self::EditPageStyles { .. }
             | Self::SetUpPreview { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
@@ -1459,6 +1469,10 @@ pub enum ActionOutcome {
         stream: Stream,
         sha: String,
     },
+    PageStylesEdited {
+        stream_id: StreamId,
+        edit: crate::page_styles::StyleEdit,
+    },
     StagingChanged {
         stream_id: StreamId,
     },
@@ -1648,6 +1662,7 @@ impl ActionOutcome {
             | Self::SettingsSaved { .. }
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
+            | Self::PageStylesEdited { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::WorktreesCleanedUp { .. }

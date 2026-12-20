@@ -4380,7 +4380,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           executionPolicy: { kind: "ordinary" },
           provider: action.provider ?? settings.defaultAgent ?? "codex",
           streamId: stream.id,
-          prompt: `Set up the Build and Preview tab preview for ${repositoryLabel(repository)}`,
+          prompt: `Set up the Design tab preview for ${repositoryLabel(repository)}`,
           files: [],
           model: null,
           effort: null,
@@ -4411,6 +4411,8 @@ function execute(action: Action, notify = true): ActionOutcome {
         }
         return { type: "repository_commands_saved", repository: { ...repository } };
       }
+      case "edit_page_styles":
+        return fail({ kind: "invalid", message: "The browser preview can't write files." });
       case "stop_preview": {
         const stream = findStream(action.streamId);
         const running = runningPreview(stream.id);
@@ -8155,6 +8157,7 @@ export const mockBackend: Backend = {
     return () => listeners.delete(listener);
   },
   onStreamGitChanged: () => Promise.resolve(() => undefined),
+  onStreamFilesChanged: () => Promise.resolve(() => undefined),
   // The browser preview has no URL scheme, command line, notifications, or app menu.
   onLink: () => Promise.resolve(() => undefined),
 

@@ -857,6 +857,12 @@ impl Core {
                 paths,
                 complete,
             } => self.report_review_coverage(id, session_id, &paths, complete),
+            Action::EditPageStyles {
+                stream_id,
+                rule,
+                changes,
+                written,
+            } => self.edit_page_styles(id, stream_id, &rule, &changes, written.as_ref()),
             Action::StageFiles { stream_id, paths } => {
                 self.stage_files(id, stream_id, &paths, true)
             }
