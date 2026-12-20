@@ -39,6 +39,7 @@ import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
+import type { RemoteAccessState } from "../bindings/RemoteAccessState";
 import type { Event } from "../bindings/Event";
 import type { EventPayload } from "../bindings/EventPayload";
 import type { GithubWatch } from "../bindings/GithubWatch";
@@ -162,6 +163,12 @@ let updateStatus: UpdateStatus = {
 let deviceIdentity: DeviceIdentity = {
   id: "00000000-0000-7000-8000-000000000001",
   name: "This Mac",
+};
+let remoteAccessState: RemoteAccessState = {
+  config: { enabled: false, port: 47323, updatedAt: 0 },
+  activePairingCode: null,
+  pairedDevices: [],
+  remoteHosts: [],
 };
 let settings: Settings = {
   defaultAgent: null,
@@ -3384,6 +3391,105 @@ function execute(action: Action, notify = true): ActionOutcome {
           fail({ kind: "invalid", message: "Device names are limited to 80 characters." });
         deviceIdentity = { ...deviceIdentity, name: trimmed };
         return { type: "device_renamed", device: { ...deviceIdentity } };
+      }
+      case "set_remote_access_config": {
+        const nextPort = action.port ?? remoteAccessState.config.port;
+        if (nextPort < 1 || nextPort > 65535)
+          fail({ kind: "invalid", message: "Port must be between 1 and 65535." });
+        remoteAccessState = {
+          ...remoteAccessState,
+          config: { enabled: action.enabled, port: nextPort, updatedAt: Date.now() },
+          activePairingCode: action.enabled ? remoteAccessState.activePairingCode : null,
+        };
+        return { type: "remote_access_config_saved", config: { ...remoteAccessState.config } };
+      }
+      case "create_pairing_code": {
+        if (!remoteAccessState.config.enabled)
+          fail({
+            kind: "invalid",
+            message: "Turn on remote access before generating a pairing code.",
+          });
+        const createdAt = Date.now();
+        const expiresAt = createdAt + 5 * 60 * 1000;
+        remoteAccessState = {
+          ...remoteAccessState,
+          activePairingCode: { createdAt, expiresAt },
+        };
+        return {
+          type: "pairing_code_created",
+          code: "MOCK-CODE",
+          createdAt,
+          expiresAt,
+        };
+      }
+      case "cancel_pairing_code":
+        remoteAccessState = { ...remoteAccessState, activePairingCode: null };
+        return { type: "pairing_code_cancelled" };
+      case "revoke_paired_device": {
+        const existing = remoteAccessState.pairedDevices.find(
+          (device) => device.deviceId === action.deviceId,
+        );
+        if (!existing)
+          fail({
+            kind: "not_found",
+            message: `Paired device ${action.deviceId} does not exist`,
+          });
+        remoteAccessState = {
+          ...remoteAccessState,
+          pairedDevices: remoteAccessState.pairedDevices.filter(
+            (device) => device.deviceId !== action.deviceId,
+          ),
+        };
+        return { type: "paired_device_revoked", device: { ...existing } };
+      }
+      case "save_remote_host": {
+        if (action.deviceId === deviceIdentity.id)
+          fail({ kind: "invalid", message: "This device cannot be saved as a remote host." });
+        const trimmedName = action.name.trim();
+        if (trimmedName.length === 0) fail({ kind: "invalid", message: "A device needs a name." });
+        const now = Date.now();
+        const existing = remoteAccessState.remoteHosts.find(
+          (host) => host.deviceId === action.deviceId,
+        );
+        if (!existing && (action.token === null || action.token.trim().length === 0))
+          fail({
+            kind: "invalid",
+            message: "A bearer token is required when saving a new remote host.",
+          });
+        const saved = {
+          deviceId: action.deviceId,
+          name: trimmedName,
+          address: action.address?.trim() ?? null,
+          tailscaleNodeId: action.tailscaleNodeId?.trim() ?? null,
+          pairedAt: existing && action.token === null ? existing.pairedAt : now,
+          lastConnectedAt: existing?.lastConnectedAt ?? null,
+          updatedAt: now,
+        };
+        remoteAccessState = {
+          ...remoteAccessState,
+          remoteHosts: [
+            saved,
+            ...remoteAccessState.remoteHosts.filter((host) => host.deviceId !== action.deviceId),
+          ],
+        };
+        return { type: "remote_host_saved", host: { ...saved } };
+      }
+      case "remove_remote_host": {
+        const exists = remoteAccessState.remoteHosts.some(
+          (host) => host.deviceId === action.deviceId,
+        );
+        if (!exists)
+          fail({
+            kind: "not_found",
+            message: `Remote host ${action.deviceId} does not exist`,
+          });
+        remoteAccessState = {
+          ...remoteAccessState,
+          remoteHosts: remoteAccessState.remoteHosts.filter(
+            (host) => host.deviceId !== action.deviceId,
+          ),
+        };
+        return { type: "remote_host_removed", deviceId: action.deviceId };
       }
       case "register_repository": {
         if (!action.path.startsWith("/"))
@@ -7522,6 +7628,7 @@ export const mockBackend: Backend = {
   dispatch: (action) => delay(() => execute(action, false)),
   settings: () => delay(() => settings),
   deviceIdentity: () => delay(() => ({ ...deviceIdentity })),
+  remoteAccessState: () => delay(() => structuredClone(remoteAccessState)),
   launchTelemetryStatus: () =>
     delay(() => ({
       state: { type: "local_build" as const },

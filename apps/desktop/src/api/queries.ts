@@ -51,6 +51,7 @@ export const queryKeys = {
   repositories: ["repositories"] as const,
   settings: ["settings"] as const,
   deviceIdentity: ["device-identity"] as const,
+  remoteAccessState: ["remote-access-state"] as const,
   pullRequests: ["pull-requests"] as const,
   streams: ["streams"] as const,
   oracleStream: ["oracle-stream"] as const,
@@ -100,6 +101,12 @@ export function useSettings() {
 
 export const useDeviceIdentity = () =>
   useQuery({ queryKey: queryKeys.deviceIdentity, queryFn: () => backend.deviceIdentity() });
+
+export const useRemoteAccessState = () =>
+  useQuery({
+    queryKey: queryKeys.remoteAccessState,
+    queryFn: () => backend.remoteAccessState(),
+  });
 
 export const usePullRequests = () =>
   useQuery({ queryKey: queryKeys.pullRequests, queryFn: () => backend.listPullRequests() });

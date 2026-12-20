@@ -25,7 +25,7 @@ import {
   BranchIcon,
   CheckIcon,
   FolderIcon,
-  LightbulbIcon,
+  MergeTrayIcon,
   PlusIcon,
   PullRequestIcon,
 } from "./Icons";
@@ -71,6 +71,8 @@ export function Welcome({
         ? "Sign in to a coding agent first."
         : "Connect a coding agent first.";
   const repoBlockedBy = agentBlockedBy ?? (gitMissing ? "Install Git first." : null);
+  const streamBlockedBy =
+    agentBlockedBy ?? (repositoryStep !== "done" ? "Add a repository first." : null);
   const only = repositories.length === 1 ? repositories[0]?.repository : undefined;
 
   return (
@@ -139,11 +141,11 @@ export function Welcome({
 
         <Step number={3} state={streamStep} id="welcome-stream" title="Create your first stream">
           <StepCard
-            icon={<LightbulbIcon />}
+            icon={<MergeTrayIcon />}
             title="First stream"
-            detail="Start from an idea or a GitHub issue."
-            action="Capture an idea"
-            blockedBy={null}
+            detail="Opens a new stream to name the work, write context, or link a GitHub issue."
+            action="New stream"
+            blockedBy={streamBlockedBy}
             onClick={onNewStream}
             loading={creatingStream}
           />

@@ -133,6 +133,12 @@ impl Action {
             Action::SetSettings { .. }
             | Action::SetAgentPreference { .. }
             | Action::RenameDevice { .. }
+            | Action::SetRemoteAccessConfig { .. }
+            | Action::CreatePairingCode
+            | Action::CancelPairingCode
+            | Action::RevokePairedDevice { .. }
+            | Action::SaveRemoteHost { .. }
+            | Action::RemoveRemoteHost { .. }
             | Action::DeleteTaskDefinition { .. }
             | Action::ReviewWorkflowRun { .. }
             | Action::DeleteWorkflowMemory { .. }

@@ -3,8 +3,8 @@ import type { Stream } from "../bindings/Stream";
 import type { StreamSummary } from "../bindings/StreamSummary";
 
 /** The repository a new stream starts in: the repository of the most recently
- *  created stream, so making stream after stream in one repository doesn't mean
- *  picking it every time. */
+ *  created stream, or the sole registered repository when no repository streams
+ *  exist yet. */
 export function defaultNewStreamRepository(
   summaries: readonly StreamSummary[],
   registered: readonly RepositoryId[],
@@ -16,7 +16,7 @@ export function defaultNewStreamRepository(
       latest = { repositoryId: stream.repositoryId, createdAt: stream.createdAt };
     }
   }
-  return latest?.repositoryId ?? null;
+  return latest?.repositoryId ?? (registered.length === 1 ? (registered[0] ?? null) : null);
 }
 
 /** Streams just made blank, whose title takes focus when they first open. */

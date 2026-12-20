@@ -18,6 +18,14 @@ fn stream_and_workflow_wire_samples(
     vec![
         (Request::ListStreams, json!({"method": "list_streams"})),
         (Request::Settings, json!({"method": "settings"})),
+        (
+            Request::DeviceIdentity,
+            json!({"method": "device_identity"}),
+        ),
+        (
+            Request::RemoteAccessState,
+            json!({"method": "remote_access_state"}),
+        ),
         (Request::UpdateStatus, json!({"method": "update_status"})),
         (
             Request::ListRepositories,
@@ -355,6 +363,8 @@ fn core_query_requests(
     let workflow_id = workflow_definition.id;
     vec![
         Request::Settings,
+        Request::DeviceIdentity,
+        Request::RemoteAccessState,
         Request::UpdateStatus,
         Request::ListRepositories,
         Request::ListMergeMethods { stream_id },

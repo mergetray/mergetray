@@ -23,6 +23,7 @@ use mergetray_core::queries::{
     Diagnostics, EnvironmentInspection, RepositoryInspection, RepositoryView, RunningTerminal,
     SessionDetail, SourceResolution, StreamDetail, StreamSummary,
 };
+use mergetray_core::remote_access::RemoteAccessState;
 use mergetray_core::sessions::{
     ModelOption, PromptCommand, PromptFile, SessionEvent, SessionProvider, SessionSink, ViewerGone,
 };
@@ -123,6 +124,13 @@ pub(crate) async fn device_identity(
     core: State<'_, SharedCore>,
 ) -> Result<DeviceIdentity, ApiError> {
     blocking(&core, Core::device_identity).await
+}
+
+#[tauri::command]
+pub(crate) async fn remote_access_state(
+    core: State<'_, SharedCore>,
+) -> Result<RemoteAccessState, ApiError> {
+    blocking(&core, Core::remote_access_state).await
 }
 
 #[tauri::command]

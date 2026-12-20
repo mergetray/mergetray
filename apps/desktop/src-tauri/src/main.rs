@@ -368,6 +368,7 @@ fn main() {
             commands::list_reviewers,
             commands::settings,
             commands::device_identity,
+            commands::remote_access_state,
             commands::launch_telemetry_status,
             commands::update_status,
             commands::list_streams,

@@ -54,7 +54,7 @@ A stream that needs files gets its own Git worktree, created from the repository
 
 ### 3. Create your first stream
 
-Choose **Capture an idea**. You can start from an idea or from a GitHub issue.
+Choose **New stream**. MergeTray opens a new stream where you can name the work, write context, or link a GitHub issue.
 
 Later, **New stream** (⌘N) does the same from anywhere in the app.
 

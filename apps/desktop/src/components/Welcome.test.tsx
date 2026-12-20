@@ -5,7 +5,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { backend } from "../api";
+import { mockBackend } from "../api/mock";
 import type { Action } from "../bindings/Action";
+import type { RepositoryView } from "../bindings/RepositoryView";
 import type { SetupStatus } from "../bindings/SetupStatus";
 import { Welcome } from "./Welcome";
 
@@ -46,7 +48,13 @@ async function settle(ms = 40) {
   });
 }
 
-function mountWelcome(status: SetupStatus) {
+function mountWelcome(
+  status: SetupStatus,
+  {
+    repositories = [],
+    onNewStream = () => undefined,
+  }: { repositories?: RepositoryView[]; onNewStream?: () => void } = {},
+) {
   let currentStatus = status;
   vi.spyOn(backend, "setupStatus").mockImplementation(() => Promise.resolve(currentStatus));
   vi.spyOn(backend, "agentTools").mockImplementation(() =>
@@ -68,9 +76,9 @@ function mountWelcome(status: SetupStatus) {
     root.render(
       <QueryClientProvider client={client}>
         <Welcome
-          repositories={[]}
+          repositories={repositories}
           onRegisterRepository={() => undefined}
-          onNewStream={() => undefined}
+          onNewStream={onNewStream}
         />
       </QueryClientProvider>,
     );
@@ -365,6 +373,110 @@ it("hides Git and GitHub CLI setup cards when both are ready", async () => {
     expect(repoStep.querySelector('article[aria-label="Git"]')).toBeNull();
     expect(repoStep.querySelector('article[aria-label="GitHub CLI"]')).toBeNull();
     expect(findButton(repoStep, "Choose a folder").disabled).toBe(false);
+  } finally {
+    view.cleanup();
+  }
+});
+
+const NO_AGENTS = makeStatus({ claude: { path: null, auth: null } });
+const CODEX_ONLY = makeStatus({
+  codex: { path: "/usr/local/bin/codex", auth: "signed_in" },
+  claude: { path: null, auth: null },
+});
+
+function stepThree(host: HTMLElement) {
+  const section = host.querySelector<HTMLElement>("section[aria-labelledby='welcome-stream']");
+  const card = section?.querySelector<HTMLElement>(".welcome-card");
+  const button = section?.querySelector<HTMLButtonElement>("button");
+  if (!section || !card || !button) throw new Error("Expected Welcome step 3 card and button");
+  return { section, card, button };
+}
+
+it("disables Step 3 until an agent is connected, even if a repository is already added", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const onNewStream = vi.fn();
+
+  for (const repos of [[], repositories.slice(0, 1)]) {
+    const view = mountWelcome(NO_AGENTS, { repositories: repos, onNewStream });
+    await settle();
+    try {
+      const { section, card, button } = stepThree(view.host);
+      expect(section.dataset["state"]).toBe("pending");
+      expect(card.dataset["disabled"]).toBe("true");
+      expect(button.disabled).toBe(true);
+      expect(button.title).toBe("Connect a coding agent first.");
+
+      act(() => {
+        button.click();
+      });
+      expect(onNewStream).not.toHaveBeenCalled();
+    } finally {
+      view.cleanup();
+    }
+  }
+});
+
+it("disables Step 3 until an installed agent is signed in", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const onNewStream = vi.fn();
+
+  const view = mountWelcome(
+    makeStatus({ claude: { path: "/Users/demo/.local/bin/claude", auth: "signed_out" } }),
+    { repositories: repositories.slice(0, 1), onNewStream },
+  );
+  await settle();
+  try {
+    const { section, button } = stepThree(view.host);
+    expect(section.dataset["state"]).toBe("pending");
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe("Sign in to a coding agent first.");
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("disables Step 3 until a repository is added once an agent is connected", async () => {
+  const onNewStream = vi.fn();
+
+  const view = mountWelcome(CODEX_ONLY, { repositories: [], onNewStream });
+  await settle();
+  try {
+    const { section, card, button } = stepThree(view.host);
+    expect(section.dataset["state"]).toBe("pending");
+    expect(card.dataset["disabled"]).toBe("true");
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe("Add a repository first.");
+
+    act(() => {
+      button.click();
+    });
+    expect(onNewStream).not.toHaveBeenCalled();
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("enables Step 3 once an agent and repository are ready, with copy matching stream creation", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const onNewStream = vi.fn();
+
+  const view = mountWelcome(CODEX_ONLY, { repositories: repositories.slice(0, 1), onNewStream });
+  await settle();
+  try {
+    const { section, card, button } = stepThree(view.host);
+    expect(section.dataset["state"]).toBe("active");
+    expect(card.dataset["disabled"]).toBe("false");
+    expect(button.disabled).toBe(false);
+    expect(button.title).toBe("");
+    expect(button.textContent.trim()).toBe("New stream");
+    expect(card.querySelector(".welcome-card-body p")?.textContent).toBe(
+      "Opens a new stream to name the work, write context, or link a GitHub issue.",
+    );
+
+    act(() => {
+      button.click();
+    });
+    expect(onNewStream).toHaveBeenCalledTimes(1);
   } finally {
     view.cleanup();
   }
