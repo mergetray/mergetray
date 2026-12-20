@@ -244,7 +244,7 @@ function AgentList({
   onCheck: () => void;
   onChange: (preference: AgentPreference) => void;
 }) {
-  const selected = settings.defaultAgent ?? "codex";
+  const selected = settings.defaultAgent;
   return (
     <div className="flex flex-col gap-3" role="radiogroup" aria-label="Default agent">
       {AGENTS.map((agent) => {

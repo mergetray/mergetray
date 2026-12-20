@@ -5,7 +5,7 @@ import { AppUpdates } from "./components/AppUpdates";
 import { overviewOrder, takeInbox, type InboxWalk } from "./lib/overview";
 import type { ReadSource } from "./bindings/ReadSource";
 import type { ReadinessTarget } from "./bindings/ReadinessTarget";
-import { agentPath, initializeAgent, rememberAgent, rememberedAgent } from "./lib/agentPreference";
+import { useDefaultAgentSync } from "./lib/useDefaultAgentSync";
 import {
   lazy,
   Suspense,
@@ -195,27 +195,7 @@ export function App() {
   const streams = useStreams();
   const workflows = useWorkflows();
   const settings = useSettings();
-  const diagnostics = useDiagnostics();
-  const { mutate: saveAgent } = useDispatch(undefined, { errorNotice: "global" });
-  const initializedAgent = useRef(false);
-  useEffect(() => {
-    const current = settings.data;
-    const tools = diagnostics.data?.tools;
-    if (!current || !tools) return;
-    if (current.defaultAgent !== null) {
-      rememberAgent(current.defaultAgent);
-      return;
-    }
-    if (initializedAgent.current) return;
-    initializeAgent(tools);
-    const agent = rememberedAgent(tools);
-    if (agentPath(tools, agent) === null) return;
-    initializedAgent.current = true;
-    saveAgent({
-      type: "set_agent_preference",
-      preference: { type: "default_agent", provider: agent },
-    });
-  }, [diagnostics.data?.tools, saveAgent, settings.data]);
+  useDefaultAgentSync();
   useSnoozeWakeups(streams.data);
 
   useEffect(() => {
