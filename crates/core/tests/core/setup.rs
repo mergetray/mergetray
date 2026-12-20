@@ -294,8 +294,9 @@ fn setup_status_reports_agent_auth_git_and_github_cli_states() {
 #[test]
 fn gh_cli_discovers_binary_installed_after_startup_without_restart() {
     let bin = tempfile::tempdir().unwrap();
-    let path_env = format!("{}:/usr/bin:/bin", bin.path().display());
-    // Use a shell that fails so login_shell_path never leaks the contributor's real gh.
+    // Keep PATH scoped to the temp dir and use a failing shell so neither PATH
+    // nor login_shell_path can leak a host-installed `gh` (e.g. `/usr/bin/gh` on Linux CI).
+    let path_env = bin.path().display().to_string();
     let gh = GhCli::discovering(None, path_env, PathBuf::from("/usr/bin/false"));
 
     let initial = gh.cli_status();
