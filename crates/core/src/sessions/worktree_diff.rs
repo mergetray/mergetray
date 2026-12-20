@@ -111,6 +111,20 @@ pub(crate) fn working_tree(tools: &ToolPaths, path: &Path) -> Result<String, Cor
     Ok(capture(tools, path)?.tree)
 }
 
+fn copy_index(original: &Path, copy: &Path) -> Result<(), CoreError> {
+    let mut source = match std::fs::File::open(original) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut destination = std::fs::File::create(copy)?;
+    let _bytes = std::io::copy(&mut source, &mut destination)?;
+    // Git trusts an entry's cached stat only if the file is older than the
+    // index. A fresh copy would hide edits made in the index's last second.
+    destination.set_modified(source.metadata()?.modified()?)?;
+    Ok(())
+}
+
 fn capture(tools: &ToolPaths, path: &Path) -> Result<Snapshot, CoreError> {
     let temporary = tempfile::tempdir()?;
     let index = temporary.path().join("index");
@@ -119,9 +133,7 @@ fn capture(tools: &ToolPaths, path: &Path) -> Result<Snapshot, CoreError> {
         .run()?
         .stdout;
     let original = Path::new(original.trim_end());
-    if original.exists() {
-        let _bytes = std::fs::copy(original, &index)?;
-    }
+    copy_index(original, &index)?;
     let invocation = git(tools, path)?.env("GIT_INDEX_FILE", index.to_string_lossy());
     // Snapshot actual contents without changing the person's index flags.
     let entries = invocation
@@ -307,4 +319,134 @@ fn merge_baseline(
             .clone_into(&mut tree);
     }
     Ok(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::tools::env::PathSource;
+
+    fn test_tools() -> ToolPaths {
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let mut tools = ToolPaths::from_path_env(&path_env, PathSource::Fallback, None);
+        tools.isolate_git_config();
+        tools
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    fn run_git(tools: &ToolPaths, repo: &Path, args: &[&str]) {
+        let _output = git(tools, repo)
+            .unwrap()
+            .args(args.iter().copied())
+            .run()
+            .unwrap();
+    }
+
+    fn git_stdout(tools: &ToolPaths, repo: &Path, args: &[&str]) -> String {
+        git(tools, repo)
+            .unwrap()
+            .args(args.iter().copied())
+            .run()
+            .unwrap()
+            .stdout
+    }
+
+    #[test]
+    fn copy_index_preserves_mtime_and_handles_missing_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        let fresh = dir.path().join("fresh");
+        copy_index(&original, &fresh).unwrap();
+        assert!(!fresh.exists());
+
+        let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::write(&original, b"index-bytes").unwrap();
+        set_mtime(&original, past);
+        let expected_mtime = std::fs::metadata(&original).unwrap().modified().unwrap();
+
+        copy_index(&original, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"index-bytes");
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().modified().unwrap(),
+            expected_mtime
+        );
+    }
+
+    #[test]
+    fn capture_detects_same_second_same_size_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let tools = test_tools();
+
+        run_git(&tools, repo, &["init", "-q", "-b", "main"]);
+        run_git(&tools, repo, &["config", "user.email", "test@example.com"]);
+        run_git(&tools, repo, &["config", "user.name", "Test"]);
+        // Modifying mtime updates ctime; disabling trustctime isolates the
+        // same-second mtime + same-size racy-git check deterministically.
+        run_git(&tools, repo, &["config", "core.trustctime", "false"]);
+
+        let racy_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let removed = repo.join("removed.ts");
+        let assumed = repo.join("assumed.ts");
+        std::fs::write(&removed, "keep\nremove\n").unwrap();
+        std::fs::write(&assumed, "base\n").unwrap();
+        set_mtime(&removed, racy_mtime);
+        set_mtime(&assumed, racy_mtime);
+        run_git(&tools, repo, &["add", "."]);
+        run_git(&tools, repo, &["commit", "-q", "-m", "base"]);
+
+        let index = repo.join(".git/index");
+        set_mtime(&index, racy_mtime);
+        let before = capture(&tools, repo).unwrap();
+
+        // Overwrite in-place to the same byte length with the index's mtime.
+        std::fs::write(&removed, "prefix\nkeep\n").unwrap();
+        set_mtime(&removed, racy_mtime);
+
+        let tree = working_tree(&tools, repo).unwrap();
+        assert_eq!(
+            git_stdout(&tools, repo, &["show", &format!("{tree}:removed.ts")]),
+            "prefix\nkeep\n"
+        );
+        let diff = changes(&tools, &before).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].path, "removed.ts");
+        assert!(diff[0].diff.as_deref().unwrap().contains("\n-remove\n"));
+
+        // Also cover the path where capture clears assume-unchanged flags.
+        run_git(
+            &tools,
+            repo,
+            &["update-index", "--assume-unchanged", "assumed.ts"],
+        );
+        set_mtime(&index, racy_mtime);
+        std::fs::write(&removed, "second\nkeep\n").unwrap();
+        std::fs::write(&assumed, "edit\n").unwrap();
+        set_mtime(&removed, racy_mtime);
+        set_mtime(&assumed, racy_mtime);
+
+        let tree = working_tree(&tools, repo).unwrap();
+        assert_eq!(
+            git_stdout(&tools, repo, &["show", &format!("{tree}:removed.ts")]),
+            "second\nkeep\n"
+        );
+        assert_eq!(
+            git_stdout(&tools, repo, &["show", &format!("{tree}:assumed.ts")]),
+            "edit\n"
+        );
+        assert_eq!(
+            git_stdout(&tools, repo, &["ls-files", "-v", "-z", "--", "assumed.ts"]),
+            "h assumed.ts\0"
+        );
+    }
 }
