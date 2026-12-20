@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { buildWebsite, writeSitemap } from "./build-website.mjs";
+import { buildWebsite, finalizeHtmlPages, writeSitemap } from "./build-website.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -103,6 +103,41 @@ test("writeSitemap indexes site and docs pages while excluding demo and 404 page
       "https://mergetray.com/docs/installation/",
       "https://mergetray.com/updates/",
     ]);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("finalizeHtmlPages redirects top-level /demo/ visits, marks demo noindex, and skips Plausible in demo", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "mergetray-html-test-"));
+  try {
+    const output = pathToFileURL(`${tempDir}/`);
+    await mkdir(join(tempDir, "demo"), { recursive: true });
+    await mkdir(join(tempDir, "docs"), { recursive: true });
+    const sample = `<!doctype html><html><head><title>Test</title><script type="module" src="/app.js"></script></head><body></body></html>`;
+    await writeFile(join(tempDir, "index.html"), sample);
+    await writeFile(join(tempDir, "docs", "index.html"), sample);
+    await writeFile(join(tempDir, "demo", "index.html"), sample);
+
+    await finalizeHtmlPages(output);
+
+    const home = await readFile(join(tempDir, "index.html"), "utf8");
+    assert.match(home, /import\("\/plausible\.js"\)/);
+    assert.match(home, /fileDownloads:\s*true/);
+    assert.doesNotMatch(home, /noindex/);
+    assert.doesNotMatch(home, /location\.replace/);
+
+    const docs = await readFile(join(tempDir, "docs", "index.html"), "utf8");
+    assert.match(docs, /import\("\/plausible\.js"\)/);
+    assert.doesNotMatch(docs, /noindex/);
+
+    const demo = await readFile(join(tempDir, "demo", "index.html"), "utf8");
+    assert.match(demo, /<meta name="robots" content="noindex" \/>/);
+    assert.match(
+      demo,
+      /<head>\s*<script>if \(window\.self === window\.top\) location\.replace\("\/"\);<\/script>/,
+    );
+    assert.doesNotMatch(demo, /plausible\.js/);
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
