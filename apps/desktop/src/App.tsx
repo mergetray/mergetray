@@ -115,7 +115,7 @@ type Modal =
       failed?: ApiError;
     }
   | { kind: "quick-stream"; defaultRepositoryId: RepositoryId | null }
-  | { kind: "register-repository" }
+  | { kind: "register-repository"; initialPath?: string }
   | null;
 
 const VIEW_KEY = "mergetray.view";
@@ -729,8 +729,12 @@ export function App() {
         onNewStream={() => {
           openNewStream();
         }}
-        onRegisterRepository={() => {
-          setModal({ kind: "register-repository" });
+        onRegisterRepository={(initialPath) => {
+          setModal(
+            initialPath === undefined
+              ? { kind: "register-repository" }
+              : { kind: "register-repository", initialPath },
+          );
         }}
       />
     );
@@ -881,6 +885,7 @@ export function App() {
       )}
       {modal?.kind === "register-repository" && (
         <RegisterRepositoryDialog
+          {...(modal.initialPath === undefined ? {} : { initialPath: modal.initialPath })}
           onClose={() => {
             setModal(null);
           }}

@@ -84,7 +84,8 @@ fn rejects_folders_that_are_not_registrable_clones() {
     let plain = tempfile::tempdir().unwrap();
     let detached = make_repo(None, false);
     git(detached.path(), &["checkout", "--detach", "-q"]);
-    let gitlab = make_repo(Some("https://gitlab.com/acme/widgets.git"), true);
+    let detached_non_github = make_repo(Some("https://gitlab.com/acme/widgets.git"), false);
+    git(detached_non_github.path(), &["checkout", "--detach", "-q"]);
     let main = make_repo(Some("https://github.com/acme/widgets.git"), true);
     let worktree_parent = tempfile::tempdir().unwrap();
     let worktree = worktree_parent.path().join("wt");
@@ -103,7 +104,7 @@ fn rejects_folders_that_are_not_registrable_clones() {
     for (path, expected) in [
         (path_of(&plain), "not a git repository"),
         (path_of(&detached), "checked-out branch"),
-        (path_of(&gitlab), "isn't a GitHub repository"),
+        (path_of(&detached_non_github), "checked-out branch"),
         (worktree.to_str().unwrap().to_owned(), "linked git worktree"),
         ("relative/path".to_owned(), "full path"),
         ("/definitely/not/here".to_owned(), "no folder"),

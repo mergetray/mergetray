@@ -688,29 +688,26 @@ impl Core {
             .ok_or_else(|| CoreError::invalid("The repository path must be valid UTF-8."))?
             .to_owned();
         let origin = git.origin_url(&root)?;
-        let repo = origin
-            .as_deref()
-            .map(|origin| {
-                parse_github_remote(origin).ok_or_else(|| {
-                    CoreError::invalid(format!(
-                        "The origin remote ({origin}) isn't a GitHub repository."
-                    ))
-                })
-            })
-            .transpose()?;
-        let (default_branch, default_branch_source) = if let Some(repo) = &repo {
-            match git.origin_head_branch(&root)? {
-                Some(branch) => (branch, DefaultBranchSource::OriginHead),
-                None => (
-                    self.deps.github.default_branch(repo)?,
-                    DefaultBranchSource::Github,
-                ),
-            }
+        let repo = origin.as_deref().and_then(parse_github_remote);
+        let origin_head = if origin.is_some() {
+            git.origin_head_branch(&root)?
         } else {
-            let branch = git.current_branch(&root)?.ok_or_else(|| CoreError::invalid(
-                "Choose a local repository with a checked-out branch, rather than a detached HEAD.",
-            ))?;
-            (branch, DefaultBranchSource::LocalHead)
+            None
+        };
+        let (default_branch, default_branch_source) = match (origin_head, &repo) {
+            (Some(branch), _) => (branch, DefaultBranchSource::OriginHead),
+            (None, Some(repo)) => (
+                self.deps.github.default_branch(repo)?,
+                DefaultBranchSource::Github,
+            ),
+            (None, None) => {
+                let branch = git.current_branch(&root)?.ok_or_else(|| {
+                    CoreError::invalid(
+                        "Choose a local repository with a checked-out branch, rather than a detached HEAD.",
+                    )
+                })?;
+                (branch, DefaultBranchSource::LocalHead)
+            }
         };
         let existing_repository_id = {
             let conn = self.lock()?;

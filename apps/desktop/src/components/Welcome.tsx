@@ -1,3 +1,4 @@
+import { useMutation } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import mergeTrayIcon from "../../src-tauri/icons/icon.png";
 import { apiErrorOf, backend } from "../api";
@@ -19,7 +20,7 @@ import { TerminalView, terminalSize } from "./TerminalView";
 
 interface WelcomeProps {
   repositories: RepositoryView[];
-  onRegisterRepository: () => void;
+  onRegisterRepository: (initialPath?: string) => void;
   onNewStream: () => void;
   creatingStream?: boolean;
 }
@@ -37,6 +38,15 @@ export function Welcome({
     repositories: repositories.length,
   });
   const only = repositories.length === 1 ? repositories[0]?.repository : undefined;
+  const chooseFolder = useMutation({
+    mutationFn: () => backend.pickFolder(),
+    onSuccess: (selected) => {
+      if (selected !== null) onRegisterRepository(selected);
+    },
+  });
+  const pickRepository = () => {
+    chooseFolder.mutate();
+  };
 
   return (
     <div className="welcome">
@@ -62,14 +72,27 @@ export function Welcome({
         </Step>
 
         <Step number={2} state={repositoryStep} id="welcome-repository" title="Add a repository">
+          {chooseFolder.isError && (
+            <ErrorNotice
+              error={apiErrorOf(chooseFolder.error)}
+              action={{
+                label: "Enter path manually",
+                onClick: () => {
+                  chooseFolder.reset();
+                  onRegisterRepository();
+                },
+              }}
+            />
+          )}
           {repositories.length === 0 ? (
             <StepCard
               icon={<FolderIcon />}
               title="Local repository"
               detail="Choose a local Git repository on this Mac."
               action="Choose a folder"
+              loading={chooseFolder.isPending}
               blockedBy={agentStep === "done" ? null : "Connect a coding agent first."}
-              onClick={onRegisterRepository}
+              onClick={pickRepository}
             />
           ) : (
             <StepCard
@@ -86,8 +109,9 @@ export function Welcome({
               }
               action="Add another"
               actionIcon={<PlusIcon />}
+              loading={chooseFolder.isPending}
               blockedBy={agentStep === "done" ? null : "Connect a coding agent first."}
-              onClick={onRegisterRepository}
+              onClick={pickRepository}
             />
           )}
         </Step>
