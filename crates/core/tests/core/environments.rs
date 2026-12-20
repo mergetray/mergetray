@@ -504,6 +504,99 @@ fn local_repositories_register_and_create_worktrees_without_github() {
     assert!(error.to_string().contains("no GitHub remote"));
 }
 
+#[test]
+fn non_github_remotes_register_as_local_repositories_and_create_worktrees() {
+    let h = harness();
+
+    // Non-GitHub remotes with origin/HEAD (GitLab, Bitbucket, self-hosted, custom SSH alias)
+    // inspect and register as local repositories, preferring origin/HEAD even on another branch.
+    for remote in [
+        "https://gitlab.com/acme/widgets.git",
+        "git@bitbucket.org:acme/widgets.git",
+        "https://git.internal.example/team/widgets.git",
+        "git@github-work:acme/widgets.git",
+    ] {
+        let dir = make_repo(Some(remote), true);
+        git(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        let path = path_of(&dir);
+        let inspection = h.core.inspect_repository(&path).unwrap();
+        assert_eq!(inspection.repo, None, "{remote}");
+        assert_eq!(inspection.default_branch, "main", "{remote}");
+        assert_eq!(
+            inspection.default_branch_source,
+            DefaultBranchSource::OriginHead,
+            "{remote}"
+        );
+        let ActionOutcome::RepositoryRegistered { repository } = h
+            .dispatch(Action::RegisterRepository { path: path.clone() })
+            .unwrap()
+        else {
+            panic!("expected repository for {remote}");
+        };
+        assert_eq!(repository.repo, None);
+        assert_eq!(repository.default_branch, "main");
+        let stream = h.create(&format!("Work on {remote}"), Some(repository.id), None);
+        let (environment, _) = h.ensure(stream).unwrap();
+        assert_eq!(environment.base_ref, "main");
+        assert_eq!(
+            git_output(dir.path(), &["rev-parse", "main"]),
+            git_output(Path::new(&environment.path), &["rev-parse", "HEAD"])
+        );
+    }
+
+    // Without origin/HEAD, fall back to the checked-out local branch.
+    let no_origin_head = make_repo(Some("git@github-work:acme/no-head.git"), false);
+    git(no_origin_head.path(), &["branch", "-m", "develop"]);
+    let no_head_path = path_of(&no_origin_head);
+    let inspection = h.core.inspect_repository(&no_head_path).unwrap();
+    assert_eq!(inspection.repo, None);
+    assert_eq!(inspection.default_branch, "develop");
+    assert_eq!(
+        inspection.default_branch_source,
+        DefaultBranchSource::LocalHead
+    );
+
+    // With origin/HEAD pointing to origin/main when no local `main` branch exists,
+    // worktree creation falls back to `refs/remotes/origin/main` without hitting the network.
+    let remote_only_default = make_repo(Some("https://gitlab.com/acme/remote-head.git"), true);
+    git(
+        remote_only_default.path(),
+        &["checkout", "-q", "-b", "working"],
+    );
+    git(remote_only_default.path(), &["branch", "-D", "main"]);
+    let remote_only_path = path_of(&remote_only_default);
+    let inspection = h.core.inspect_repository(&remote_only_path).unwrap();
+    assert_eq!(inspection.repo, None);
+    assert_eq!(inspection.default_branch, "main");
+    assert_eq!(
+        inspection.default_branch_source,
+        DefaultBranchSource::OriginHead
+    );
+    let ActionOutcome::RepositoryRegistered { repository } = h
+        .dispatch(Action::RegisterRepository {
+            path: remote_only_path,
+        })
+        .unwrap()
+    else {
+        panic!("expected repository");
+    };
+    let stream = h.create("From origin main", Some(repository.id), None);
+    let (environment, _) = h.ensure(stream).unwrap();
+    assert_eq!(environment.base_ref, "origin/main");
+    assert_eq!(
+        git_output(remote_only_default.path(), &["rev-parse", "origin/main"]),
+        git_output(Path::new(&environment.path), &["rev-parse", "HEAD"])
+    );
+    assert!(h.core.sync_pull_requests().errors.is_empty());
+    let error = h
+        .dispatch(Action::AttachPullRequest {
+            stream_id: stream,
+            number: Some(1),
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("no GitHub remote"));
+}
+
 fn git_logging_harness() -> (Harness, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 

@@ -414,18 +414,28 @@ impl Core {
             (pr.head_branch, base_ref, base_commit, start)
         } else {
             // Every stream starts from its repository's default branch.
-            // GitHub repositories fetch it first; local repositories use its local tip.
-            let (base_ref, revision) = if repository.repo.is_some() {
+            // GitHub repositories fetch it first; local repositories use the
+            // local tip, or `origin/<branch>` if only the remote tracking ref exists.
+            let (base_ref, base_commit) = if repository.repo.is_some() {
                 git.fetch_origin_branch(clone, &repository.default_branch)?;
                 let base = format!("origin/{}", repository.default_branch);
-                (base.clone(), format!("refs/remotes/{base}"))
+                let commit = resolve_base(git, clone, &format!("refs/remotes/{base}"))?;
+                (base, commit)
             } else {
-                (
-                    repository.default_branch.clone(),
-                    format!("refs/heads/{}", repository.default_branch),
-                )
+                let local_ref = format!("refs/heads/{}", repository.default_branch);
+                if let Some(commit) = git.resolve_commit(clone, &local_ref)? {
+                    (repository.default_branch.clone(), commit)
+                } else {
+                    let remote_base = format!("origin/{}", repository.default_branch);
+                    let remote_ref = format!("refs/remotes/{remote_base}");
+                    if let Some(commit) = git.resolve_commit(clone, &remote_ref)? {
+                        (remote_base, commit)
+                    } else {
+                        let commit = resolve_base(git, clone, &local_ref)?;
+                        (repository.default_branch.clone(), commit)
+                    }
+                }
             };
-            let base_commit = resolve_base(git, clone, &revision)?;
             let branch = environments::branch_name(stream);
             if git.branch_exists(clone, &branch)? {
                 return Err(CoreError::Conflict {

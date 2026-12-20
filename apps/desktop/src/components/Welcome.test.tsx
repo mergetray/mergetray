@@ -81,6 +81,10 @@ async function settle(ms = 60) {
   });
 }
 
+function buttonByText(label: string): HTMLButtonElement | undefined {
+  return [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+}
+
 function Harness({ children }: { children: React.ReactNode }) {
   useDefaultAgentSync();
   return <>{children}</>;
@@ -144,8 +148,13 @@ function mountWelcome(
   status: SetupStatus,
   {
     repositories = [],
+    onRegisterRepository = () => undefined,
     onNewStream = () => undefined,
-  }: { repositories?: RepositoryView[]; onNewStream?: () => void } = {},
+  }: {
+    repositories?: RepositoryView[];
+    onRegisterRepository?: (initialPath?: string) => void;
+    onNewStream?: () => void;
+  } = {},
 ) {
   let currentStatus = status;
   vi.spyOn(backend, "setupStatus").mockImplementation(() => Promise.resolve(currentStatus));
@@ -169,7 +178,7 @@ function mountWelcome(
       <QueryClientProvider client={viewClient}>
         <Welcome
           repositories={repositories}
-          onRegisterRepository={() => undefined}
+          onRegisterRepository={onRegisterRepository}
           onNewStream={onNewStream}
         />
       </QueryClientProvider>,
@@ -699,5 +708,68 @@ it("enables Step 3 once an agent and repository are ready, with copy matching st
     expect(onNewStream).toHaveBeenCalledTimes(1);
   } finally {
     view.cleanup();
+  }
+});
+
+it("opens the folder picker directly from Choose a folder and forwards the chosen path", async () => {
+  const pickFolder = vi.spyOn(backend, "pickFolder").mockResolvedValue("/Users/dev/code/app");
+  const onRegisterRepository = vi.fn<(initialPath?: string) => void>();
+  const { cleanup } = mountWelcome(CODEX_ONLY_STATUS, { onRegisterRepository });
+  await settle();
+  try {
+    const button = buttonByText("Choose a folder");
+    expect(button).toBeDefined();
+    expect(button?.disabled).toBe(false);
+
+    act(() => {
+      button?.click();
+    });
+    await settle(40);
+
+    expect(pickFolder).toHaveBeenCalledTimes(1);
+    expect(onRegisterRepository).toHaveBeenCalledWith("/Users/dev/code/app");
+  } finally {
+    cleanup();
+  }
+});
+
+it("does nothing when the folder picker is cancelled", async () => {
+  const pickFolder = vi.spyOn(backend, "pickFolder").mockResolvedValue(null);
+  const onRegisterRepository = vi.fn<(initialPath?: string) => void>();
+  const { cleanup } = mountWelcome(CODEX_ONLY_STATUS, { onRegisterRepository });
+  await settle();
+  try {
+    act(() => {
+      buttonByText("Choose a folder")?.click();
+    });
+    await settle(40);
+
+    expect(pickFolder).toHaveBeenCalledTimes(1);
+    expect(onRegisterRepository).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+  }
+});
+
+it("shows picker errors with a manual path fallback", async () => {
+  vi.spyOn(backend, "pickFolder").mockRejectedValue(new Error("Dialog unavailable"));
+  const onRegisterRepository = vi.fn<(initialPath?: string) => void>();
+  const { cleanup } = mountWelcome(CODEX_ONLY_STATUS, { onRegisterRepository });
+  await settle();
+  try {
+    act(() => {
+      buttonByText("Choose a folder")?.click();
+    });
+    await settle(40);
+
+    expect(document.body.textContent).toContain("Dialog unavailable");
+    expect(onRegisterRepository).not.toHaveBeenCalled();
+
+    act(() => {
+      buttonByText("Enter path manually")?.click();
+    });
+    expect(onRegisterRepository).toHaveBeenCalledWith();
+  } finally {
+    cleanup();
   }
 });
