@@ -7,7 +7,7 @@ import { startedReviewSession } from "../lib/reviewSession";
 import { hasSessionDraft, useSessionDraft } from "./useSessionDraft";
 
 import { apiErrorOf } from "../api";
-import { useDiagnostics, useDispatch, useStreamCode } from "../api/queries";
+import { useDiagnostics, useDispatch, useSettings, useStreamCode } from "../api/queries";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { RepositoryCommand } from "../bindings/RepositoryCommand";
 import type { SessionId } from "../bindings/SessionId";
@@ -593,6 +593,7 @@ function NewSession({
   // Its own mutation, so starting waits until a repository move has landed.
   const move = useDispatch();
   const trust = useRepositoryAgentConfigPrompt();
+  const settings = useSettings();
   const tools = useDiagnostics().data?.tools;
   const { stream } = detail.summary;
   const moving = waitingOnRepositoryMove(repositoryMoveOf(move), stream.repositoryId);
@@ -603,7 +604,7 @@ function NewSession({
   }, [isSuccess, moving, reset]);
   const [draft, updateDraft] = useSessionDraft(`new:${stream.id}`);
   const { draft: prompt, files } = draft;
-  const agent = draft.agent ?? rememberedAgent(tools);
+  const agent = draft.agent ?? settings.data?.defaultAgent ?? rememberedAgent(tools);
   const choice = draft.choice ?? rememberedChoice(agent);
   const windowRef = useRef<HTMLDivElement>(null);
   useFillRemainingHeight(windowRef, true);

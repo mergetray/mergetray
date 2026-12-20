@@ -1,7 +1,20 @@
-import { expect, it } from "vitest";
+// @vitest-environment happy-dom
+import { beforeEach, expect, it } from "vitest";
 
+import type { AgentTools } from "../bindings/AgentTools";
 import type { Settings } from "../bindings/Settings";
-import { applyAgentPreference, withAgentPreferences } from "./agentPreference";
+import {
+  applyAgentPreference,
+  initialDefaultAgent,
+  rememberAgent,
+  withAgentPreferences,
+} from "./agentPreference";
+
+beforeEach(() => {
+  localStorage.clear();
+});
+
+const noAgents: AgentTools = { codex: null, claude: null, pi: null, agy: null };
 
 const baseSettings: Settings = {
   defaultAgent: null,
@@ -55,4 +68,23 @@ it("sets, updates, clears, and preserves per-agent approval level preferences", 
     level: null,
   });
   expect(cleared.approvalLevels).toEqual([]);
+});
+
+it("picks a newly installed agent when no default is saved, ignoring uninstalled remembered choices", () => {
+  expect(initialDefaultAgent(noAgents)).toBeNull();
+  expect(initialDefaultAgent({ ...noAgents, claude: "/usr/local/bin/claude" })).toBe("claude_code");
+  expect(initialDefaultAgent({ ...noAgents, pi: "/usr/local/bin/pi" })).toBe("pi");
+  expect(initialDefaultAgent({ ...noAgents, agy: "/usr/local/bin/agy" })).toBe("antigravity");
+
+  rememberAgent("pi");
+  expect(
+    initialDefaultAgent({
+      ...noAgents,
+      codex: "/usr/local/bin/codex",
+      pi: "/usr/local/bin/pi",
+    }),
+  ).toBe("pi");
+
+  rememberAgent("codex");
+  expect(initialDefaultAgent({ ...noAgents, claude: "/usr/local/bin/claude" })).toBe("claude_code");
 });

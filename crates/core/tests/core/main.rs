@@ -43,6 +43,7 @@ mod previews;
 mod pull_request_page;
 mod pulls;
 mod reading;
+mod remote_access;
 mod repositories;
 mod request;
 mod review_comments;

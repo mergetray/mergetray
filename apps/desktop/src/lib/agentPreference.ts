@@ -54,11 +54,11 @@ export function withAgentPreferences(current: Settings, next: Settings): Setting
 }
 
 /** Where `agent` is installed, or null. */
-export function agentPath(tools: ToolPaths, agent: SessionProvider): string | null {
+export function agentPath(tools: AgentTools, agent: SessionProvider): string | null {
   return tools[SESSION_PROVIDERS[agent].command];
 }
 
-export function rememberedAgent(tools?: ToolPaths): SessionProvider {
+export function rememberedAgent(tools?: AgentTools): SessionProvider {
   const stored = readStored(AGENT_KEY);
   const agent = AGENTS.find(({ id }) => id === stored)?.id;
   if (agent) return agent;
@@ -74,9 +74,13 @@ export function withAgents(tools: ToolPaths, agents: AgentTools): ToolPaths {
   return { ...tools, ...agents };
 }
 
-/** Pick an installed agent on first use; never replace a person's choice. */
-export function initializeAgent(tools: ToolPaths) {
-  if (readStored(AGENT_KEY) === null && AGENTS.some(({ command }) => tools[command] !== null)) {
-    rememberAgent(rememberedAgent(tools));
-  }
+/**
+ * Pick an installed agent when no default is saved yet: keep a remembered
+ * choice if it is installed, otherwise pick the first installed agent.
+ */
+export function initialDefaultAgent(tools: AgentTools): SessionProvider | null {
+  const stored = readStored(AGENT_KEY);
+  const remembered = AGENTS.find(({ id }) => id === stored)?.id;
+  if (remembered !== undefined && agentPath(tools, remembered) !== null) return remembered;
+  return AGENTS.find(({ command }) => tools[command] !== null)?.id ?? null;
 }

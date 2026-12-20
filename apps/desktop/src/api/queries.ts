@@ -51,6 +51,7 @@ export const queryKeys = {
   repositories: ["repositories"] as const,
   settings: ["settings"] as const,
   deviceIdentity: ["device-identity"] as const,
+  remoteAccessState: ["remote-access-state"] as const,
   pullRequests: ["pull-requests"] as const,
   streams: ["streams"] as const,
   oracleStream: ["oracle-stream"] as const,
@@ -99,6 +100,12 @@ export function useSettings() {
 
 export const useDeviceIdentity = () =>
   useQuery({ queryKey: queryKeys.deviceIdentity, queryFn: () => backend.deviceIdentity() });
+
+export const useRemoteAccessState = () =>
+  useQuery({
+    queryKey: queryKeys.remoteAccessState,
+    queryFn: () => backend.remoteAccessState(),
+  });
 
 export const usePullRequests = () =>
   useQuery({ queryKey: queryKeys.pullRequests, queryFn: () => backend.listPullRequests() });
@@ -372,11 +379,12 @@ export const useDiagnostics = () =>
  * Where Codex and Claude Code are now. Asked again whenever the window
  * regains focus, since a person may have just installed one elsewhere.
  */
-export const useAgentTools = () =>
+export const useAgentTools = (enabled = true) =>
   useQuery({
     queryKey: queryKeys.agentTools,
     queryFn: () => backend.agentTools(),
     refetchOnWindowFocus: "always",
+    enabled,
   });
 
 /** Setup terminals whose shell is still running, refreshed when one ends. */
