@@ -17,7 +17,7 @@ Select **Open as a draft** if you want to share the branch before it’s ready f
 
 Read the conversation in **Pull Request**. Check the head and base branches and inspect the diff in **Code**. For someone else’s pull request, choose **Check out** if prompted. To inspect findings in the diff, follow the [local agent review guide](/docs/agents/agent-reviews-and-findings/). To leave a message on GitHub, write in **Add a comment** and choose **Comment**.
 
-Read the review and check results before merging. Open **Details** beside a failed check to see its output. After fixing a problem, commit the changes and choose **Push to #…** to update the pull request. Choose **Refresh** to fetch the latest GitHub status.
+Read the review and check results before merging. Checks are grouped by result. Choose **…** beside a check, then **View details**, to see its output. After fixing a problem, commit the changes and choose **Push to #…** to update the pull request. Choose **Refresh** to fetch the latest GitHub status.
 
 ## Merge
 

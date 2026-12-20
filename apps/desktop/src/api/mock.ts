@@ -7074,7 +7074,7 @@ function seedActivity(
       name:
         ["Lint", "Unit tests", "Build", "e2e", "Preview deploy"][index] ?? `Check ${String(index)}`,
       state,
-      url: null,
+      url: `https://github.com/acme/widgets/actions/runs/${String(2000 + index)}`,
     }));
   pull(compare, 93, {
     reviewRequestedFrom: ["Copilot", "ana"],
@@ -7334,11 +7334,11 @@ function seedActivity(
     ],
     checks: {
       state: "failing",
-      passed: 4,
+      passed: 3,
       failed: 1,
-      pending: 0,
+      pending: 1,
       failing: ["e2e"],
-      runs: runs(["passing", "passing", "passing", "failing", "passing"]),
+      runs: runs(["passing", "passing", "pending", "failing", "passing"]),
     },
   });
 }
