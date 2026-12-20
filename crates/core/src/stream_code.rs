@@ -154,7 +154,7 @@ pub enum DiffLineKind {
 }
 
 pub(crate) struct Reader<'a> {
-    pub(crate) git: crate::tools::git::Git<'a>,
+    pub(crate) git: crate::tools::git::Git,
     pub(crate) worktree: &'a Path,
 }
 
@@ -162,7 +162,7 @@ pub(crate) struct Reader<'a> {
 /// when it names an `origin/` tracking ref so a local branch with the same name
 /// cannot shadow the remote tip.
 pub(crate) fn resolve_base_ref(
-    git: crate::tools::git::Git<'_>,
+    git: &crate::tools::git::Git,
     worktree: &Path,
     base_ref: &str,
 ) -> Result<String, CoreError> {
@@ -244,7 +244,7 @@ impl Reader<'_> {
         if environment.kind == EnvironmentKind::LocalCheckout {
             return Ok(environment.base_commit.clone());
         }
-        let base = resolve_base_ref(self.git, self.worktree, &environment.base_ref)?;
+        let base = resolve_base_ref(&self.git, self.worktree, &environment.base_ref)?;
         Ok(self.git.merge_base(self.worktree, &base, head)?)
     }
 
@@ -596,8 +596,12 @@ impl Core {
             (environment, repository)
         };
         let git = self.git()?;
-        let health =
-            environments::inspect_health(git, &self.deps.worktrees_root, &environment, &repository);
+        let health = environments::inspect_health(
+            &git,
+            &self.deps.worktrees_root,
+            &environment,
+            &repository,
+        );
         match checkout_health_error(&health, &environment, &repository) {
             None => Ok(Some(environment)),
             Some(detail) => Err(CoreError::invalid(detail)),

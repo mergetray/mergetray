@@ -102,8 +102,9 @@ pub struct CoreDeps {
 
 impl CoreDeps {
     /// Real tools, `gh`-backed GitHub access, the system clock, and the user's shell.
-    pub fn system(tools: ToolPaths, worktrees_root: PathBuf) -> Self {
+    pub fn system(mut tools: ToolPaths, worktrees_root: PathBuf) -> Self {
         let shell = PathBuf::from(crate::tools::env::user_shell());
+        tools.enable_git_discovery(shell.clone());
         let github = GhCli::discovering(tools.gh.clone(), tools.path_env.clone(), shell.clone());
         Self {
             tools,
@@ -318,10 +319,11 @@ impl Core {
 
     fn from_connection(
         mut conn: Connection,
-        deps: CoreDeps,
+        mut deps: CoreDeps,
         database_path: Option<PathBuf>,
         owner: Option<std::fs::File>,
     ) -> Result<Self, CoreError> {
+        deps.tools.enable_git_discovery(deps.shell.clone());
         let now = deps.clock.now();
         let device_id = crate::device::require_identity(&conn)?.id;
         let interrupted = db::fail_interrupted_actions(&conn, now)?;

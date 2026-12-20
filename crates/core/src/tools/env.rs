@@ -3,11 +3,13 @@
 //! macOS GUI applications do not inherit the login shell's `PATH`, so a
 //! double-clicked app would not find Homebrew or nvm installs of `git`, `gh`,
 //! `codex`, or `pi`. We ask the user's login shell for its `PATH` once at startup.
-//! Agents install and update themselves while the app runs, so their paths
-//! are looked up again when the one found at startup is gone.
+//! Agents, `gh`, and `git` can be installed or updated while the app runs,
+//! so their paths are looked up again when the one found at startup is missing
+//! or gone.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -113,12 +115,24 @@ pub enum PathSource {
     Fallback,
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedGit {
+    exe: PathBuf,
+    path_env: String,
+}
+
 /// Resolved locations of the external tools the app uses.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ToolPaths {
     git: Option<PathBuf>,
+    #[serde(skip)]
+    #[ts(skip)]
+    git_cache: Arc<Mutex<Option<ResolvedGit>>>,
+    #[serde(skip)]
+    #[ts(skip)]
+    discover_shell: Option<PathBuf>,
     #[serde(skip)]
     #[ts(skip)]
     isolate_git_config: bool,
@@ -163,8 +177,9 @@ impl ToolPaths {
     ) -> Self {
         let path_env = absolute_path_dirs(path_env).collect::<Vec<_>>().join(":");
         Self {
-            git: find_executable(&path_env, "git")
-                .map(|git| past_xcode_stub(git, || xcode_developer_dir(&path_env))),
+            git: find_usable_git(&path_env, || xcode_developer_dir(&path_env)),
+            git_cache: Arc::new(Mutex::new(None)),
+            discover_shell: None,
             isolate_git_config: false,
             gh: find_executable(&path_env, "gh"),
             codex: find_executable(&path_env, "codex"),
@@ -178,21 +193,117 @@ impl ToolPaths {
         }
     }
 
-    pub fn git(&self) -> Result<super::git::Git<'_>, ToolError> {
-        self.git
-            .as_deref()
-            .map(|exe| {
-                let git = super::git::Git::new(exe, &self.path_env);
-                if self.isolate_git_config {
-                    git.with_isolated_config()
-                } else {
-                    git
-                }
-            })
-            .ok_or(ToolError::Missing { tool: "git" })
+    /// Allows `git()` to query `shell` for a refreshed `PATH` when Git was
+    /// missing at startup or its executable was removed.
+    pub(crate) fn enable_git_discovery(&mut self, shell: PathBuf) {
+        self.discover_shell = Some(shell);
     }
 
-    pub(crate) fn git_path(&self) -> Option<&Path> {
+    pub fn git(&self) -> Result<super::git::Git, ToolError> {
+        let (exe, path_env) = self
+            .resolve_git()
+            .ok_or(ToolError::Missing { tool: "git" })?;
+        let git = super::git::Git::owned(exe, path_env);
+        Ok(if self.isolate_git_config {
+            git.with_isolated_config()
+        } else {
+            git
+        })
+    }
+
+    fn resolve_git(&self) -> Option<(PathBuf, String)> {
+        let cached = self
+            .git_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(resolved) = cached {
+            if usable_git(Some(resolved.exe.clone()), || {
+                xcode_developer_dir(&resolved.path_env)
+            })
+            .is_some_and(|usable| usable == resolved.exe)
+            {
+                return Some((resolved.exe, resolved.path_env));
+            }
+            self.clear_cached_git();
+        }
+
+        if let Some(startup) = self.git.as_deref()
+            && let Some(usable) = usable_git(Some(startup.to_path_buf()), || {
+                xcode_developer_dir(&self.path_env)
+            })
+        {
+            if usable != startup {
+                self.cache_git(usable.clone(), self.path_env.clone());
+            }
+            return Some((usable, self.path_env.clone()));
+        }
+
+        if let Some(found) = find_usable_git(&self.path_env, || xcode_developer_dir(&self.path_env))
+        {
+            tracing::info!(path = %found.display(), "found git after startup");
+            self.cache_git(found.clone(), self.path_env.clone());
+            return Some((found, self.path_env.clone()));
+        }
+
+        let shell = self.discover_shell.as_deref()?;
+        let fresh_path = login_shell_path_for(shell, &self.path_env)
+            .inspect_err(|error| {
+                tracing::warn!(%error, name = "git", "couldn't ask the login shell for PATH");
+            })
+            .ok()?;
+        let fresh_path = absolute_path_dirs(&fresh_path)
+            .collect::<Vec<_>>()
+            .join(":");
+        let found = find_usable_git(&fresh_path, || xcode_developer_dir(&fresh_path))?;
+        tracing::info!(path = %found.display(), "found git after startup via login shell");
+        self.cache_git(found.clone(), fresh_path.clone());
+        Some((found, fresh_path))
+    }
+
+    pub(crate) fn cached_git_path(&self) -> Option<PathBuf> {
+        self.git_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|resolved| resolved.exe.clone())
+    }
+
+    pub(crate) fn cache_git(&self, exe: PathBuf, path_env: String) {
+        *self
+            .git_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(ResolvedGit { exe, path_env });
+    }
+
+    pub(crate) fn clear_cached_git(&self) {
+        *self
+            .git_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// A clone reflecting any dynamically discovered Git path (for diagnostics).
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> Self {
+        let mut copy = self.clone();
+        let cached = self
+            .git_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(resolved) = cached
+            && is_executable(&resolved.exe)
+        {
+            copy.git = Some(resolved.exe);
+            copy.path_env = resolved.path_env;
+        }
+        copy
+    }
+
+    #[must_use]
+    pub fn git_path(&self) -> Option<&Path> {
         self.git.as_deref()
     }
 
@@ -204,6 +315,7 @@ impl ToolPaths {
     /// Override the resolved Git executable for injected tool configurations.
     pub fn set_git_executable(&mut self, exe: PathBuf) {
         self.git = Some(exe);
+        self.clear_cached_git();
     }
 
     pub fn gh(&self) -> Result<&Path, ToolError> {
@@ -346,18 +458,6 @@ fn absolute_path_dirs(path_env: &str) -> impl Iterator<Item = &str> {
         .filter(|dir| Path::new(dir).is_absolute())
 }
 
-/// The selected developer tools' own git in place of the Xcode stub, when it's
-/// there. Any other git, including a missing or unusual setup, is kept as found.
-fn past_xcode_stub(git: PathBuf, developer_dir: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
-    if git != Path::new(XCODE_GIT_STUB) {
-        return git;
-    }
-    developer_dir()
-        .map(|dir| dir.join("usr/bin/git"))
-        .filter(|real| is_executable(real))
-        .unwrap_or(git)
-}
-
 /// A usable Git binary: resolves the macOS `/usr/bin/git` stub through the
 /// selected developer tools folder and returns `None` when only the unresolved
 /// stub exists (no Xcode or Command Line Tools installed).
@@ -365,16 +465,52 @@ pub(crate) fn usable_git(
     candidate: Option<PathBuf>,
     developer_dir: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
+    let stub = cfg!(target_os = "macos").then(|| Path::new(XCODE_GIT_STUB));
+    usable_git_for_stub(candidate, stub, developer_dir)
+}
+
+fn usable_git_for_stub(
+    candidate: Option<PathBuf>,
+    xcode_stub: Option<&Path>,
+    developer_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     let git = candidate?;
     if !is_executable(&git) {
         return None;
     }
-    if cfg!(target_os = "macos") && git == Path::new(XCODE_GIT_STUB) {
+    if xcode_stub.is_some_and(|stub| git == stub) {
         return developer_dir()
             .map(|dir| dir.join("usr/bin/git"))
             .filter(|real| is_executable(real));
     }
     Some(git)
+}
+
+/// Searches `path_env` for the first usable Git executable, skipping an
+/// unresolved macOS `/usr/bin/git` stub if a later `PATH` entry provides Git.
+pub(crate) fn find_usable_git(
+    path_env: &str,
+    developer_dir: impl FnMut() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let stub = cfg!(target_os = "macos").then(|| Path::new(XCODE_GIT_STUB));
+    find_usable_git_for_stub(path_env, stub, developer_dir)
+}
+
+fn find_usable_git_for_stub(
+    path_env: &str,
+    xcode_stub: Option<&Path>,
+    mut developer_dir: impl FnMut() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut resolved_dev_dir: Option<Option<PathBuf>> = None;
+    absolute_path_dirs(path_env)
+        .map(|dir| Path::new(dir).join("git"))
+        .find_map(|candidate| {
+            usable_git_for_stub(Some(candidate), xcode_stub, || {
+                resolved_dev_dir
+                    .get_or_insert_with(&mut developer_dir)
+                    .clone()
+            })
+        })
 }
 
 /// The folder `xcode-select` points at (Xcode or the Command Line Tools).
@@ -447,34 +583,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn the_xcode_git_stub_gives_way_to_the_selected_developer_tools_git() {
-        let developer = tempfile::tempdir().unwrap();
-        let stub = PathBuf::from(XCODE_GIT_STUB);
-        assert_eq!(
-            past_xcode_stub(stub.clone(), || Some(developer.path().to_path_buf())),
-            stub,
-            "keeps the stub when the developer folder has no git"
-        );
-
-        let real = developer.path().join("usr/bin/git");
-        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
-        std::fs::write(&real, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            past_xcode_stub(stub.clone(), || Some(developer.path().to_path_buf())),
-            real
-        );
-        assert_eq!(past_xcode_stub(stub.clone(), || None), stub);
-
-        // Only the stub is looked past, even with developer tools that have git.
-        let homebrew = PathBuf::from("/opt/homebrew/bin/git");
-        assert_eq!(
-            past_xcode_stub(homebrew.clone(), || Some(developer.path().to_path_buf())),
-            homebrew
-        );
-    }
 
     #[test]
     fn tool_paths_keep_only_absolute_path_entries() {
@@ -620,5 +728,94 @@ PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
             None,
             "ignores missing and non-executable app bundle candidates"
         );
+    }
+
+    #[test]
+    fn find_usable_git_skips_unresolved_stub_and_resolves_developer_tools() {
+        let stub_dir = tempfile::tempdir().unwrap();
+        let homebrew_dir = tempfile::tempdir().unwrap();
+        let developer = tempfile::tempdir().unwrap();
+
+        let stub = stub_dir.path().join("git");
+        std::fs::write(&stub, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_only_path = stub_dir.path().display().to_string();
+        let mut dev_calls = 0;
+        assert_eq!(
+            find_usable_git_for_stub(&stub_only_path, Some(&stub), || {
+                dev_calls += 1;
+                Some(developer.path().to_path_buf())
+            }),
+            None,
+            "rejects the stub when the developer folder has no git"
+        );
+        assert_eq!(dev_calls, 1);
+
+        // When a later PATH entry has a real git binary, skip the unresolved stub and pick it.
+        let homebrew_git = homebrew_dir.path().join("git");
+        std::fs::write(&homebrew_git, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&homebrew_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let combined_path = format!(
+            "{}:{}",
+            stub_dir.path().display(),
+            homebrew_dir.path().display()
+        );
+        assert_eq!(
+            find_usable_git_for_stub(&combined_path, Some(&stub), || None),
+            Some(homebrew_git),
+            "skips unresolved stub and falls through to later PATH entries"
+        );
+
+        // Once developer tools provide git, the stub resolves to that binary.
+        let real = developer.path().join("usr/bin/git");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            find_usable_git_for_stub(&combined_path, Some(&stub), || {
+                Some(developer.path().to_path_buf())
+            }),
+            Some(real)
+        );
+    }
+
+    #[test]
+    fn git_re_resolves_when_installed_removed_or_replaced_after_startup() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let path_env = format!(
+            "{}:{}",
+            first_dir.path().display(),
+            second_dir.path().display()
+        );
+        let tools = ToolPaths::from_path_env(&path_env, PathSource::Fallback, None);
+        assert!(matches!(
+            tools.git(),
+            Err(ToolError::Missing { tool: "git" })
+        ));
+
+        // Install into first_dir after startup -> immediately discovered and cached.
+        let first_git = first_dir.path().join("git");
+        std::fs::write(&first_git, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&first_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(tools.git().is_ok());
+        assert_eq!(tools.snapshot().git_path(), Some(first_git.as_path()));
+
+        // Remove first_git and install into second_dir -> re-discovers second_git.
+        std::fs::remove_file(&first_git).unwrap();
+        let second_git = second_dir.path().join("git");
+        std::fs::write(&second_git, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&second_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(tools.git().is_ok());
+        assert_eq!(tools.snapshot().git_path(), Some(second_git.as_path()));
+
+        // Remove second_git -> back to Missing and snapshot no longer reports stale path.
+        std::fs::remove_file(&second_git).unwrap();
+        assert!(matches!(
+            tools.git(),
+            Err(ToolError::Missing { tool: "git" })
+        ));
+        assert_eq!(tools.snapshot().git_path(), None);
     }
 }
