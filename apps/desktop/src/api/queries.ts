@@ -216,8 +216,7 @@ export function useStreamDetail(id: StreamId) {
     previousActivity.current = { id, workingSessions, totalTurns };
     if (
       hasEnvironment &&
-      prev !== null &&
-      prev.id === id &&
+      prev?.id === id &&
       workingSessions === 0 &&
       (prev.workingSessions > 0 || totalTurns !== prev.totalTurns)
     ) {

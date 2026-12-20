@@ -434,9 +434,7 @@ function SessionContent({
   const suggestion = useSessionSuggestion(sessionId, lastTurn?.turnId, canSuggest);
   const observedSuggestion = detail.data?.suggestion ?? null;
   const composerSuggestion =
-    readyForSuggestion &&
-    observedSuggestion !== null &&
-    observedSuggestion.turnId === lastTurn.turnId
+    readyForSuggestion && observedSuggestion?.turnId === lastTurn.turnId
       ? observedSuggestion
       : canSuggest &&
           suggestion.data?.type === "session_suggestion" &&
