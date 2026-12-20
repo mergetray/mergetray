@@ -195,11 +195,24 @@ export function SessionComposer({
             )}
           </div>
           <div className="composer-actions">
+            {onQueue && (
+              <Button
+                type="button"
+                className="composer-queue"
+                title="Queue for next turn"
+                variant="ghost"
+                size="standard"
+                disabled={disabled || (text.trim() === "" && files.length === 0)}
+                onClick={onQueue}
+              >
+                Queue
+              </Button>
+            )}
             {onInterrupt && (
               <IconButton
-                variant="solid"
+                variant="outline"
                 size="standard"
-                className="composer-send"
+                className="composer-stop"
                 label="Stop session"
                 loading={interrupting}
                 disabled={interruptDisabled}
@@ -207,19 +220,6 @@ export function SessionComposer({
               >
                 <StopIcon />
               </IconButton>
-            )}
-            {onQueue && (
-              <Button
-                type="button"
-                className="composer-queue"
-                title="Queue for next turn"
-                variant="outline"
-                size="standard"
-                disabled={disabled || (text.trim() === "" && files.length === 0)}
-                onClick={onQueue}
-              >
-                Queue
-              </Button>
             )}
             <Button
               type="submit"

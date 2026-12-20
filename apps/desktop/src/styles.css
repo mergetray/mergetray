@@ -6204,14 +6204,12 @@ button.action-summary:hover .action-chevron {
   border: 1px solid var(--border);
   border-radius: 20px;
   background: var(--surface-hover);
-  transition:
-    border-color 120ms,
-    box-shadow 120ms;
+  transition: border-color 120ms;
 }
 
+/* Focus shows as a quiet border, no glow around the box. */
 .session-conversation .composer:focus-within {
-  border-color: color-mix(in srgb, var(--focus) 55%, var(--border-strong));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 16%, transparent);
+  border-color: color-mix(in srgb, var(--focus) 40%, var(--border-strong));
 }
 
 .session-conversation .composer textarea {
@@ -6267,12 +6265,8 @@ button.action-summary:hover .action-chevron {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   margin-left: auto;
-}
-
-.session-conversation .composer-queue {
-  padding-inline: 8px;
 }
 
 @container (max-width: 380px) {
@@ -6356,17 +6350,33 @@ button.action-summary:hover .action-chevron {
   }
 }
 
-.session-conversation .composer-send {
+/* Send is the one solid button; Stop and Queue stay quiet beside it. */
+.session-conversation .composer-send,
+.session-conversation .composer-stop {
   width: 28px;
   padding: 0;
   border-radius: 50%;
 }
 
+.session-conversation .composer-stop {
+  border-color: var(--border);
+  background: transparent;
+}
+
+.session-conversation .composer-stop:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
 .session-conversation .composer-queue {
   height: 28px;
-  padding-inline: 11px;
+  padding-inline: 10px;
   border-radius: 14px;
+  color: var(--text-muted);
   font-size: 12px;
+}
+
+.session-conversation .composer-queue:hover:not(:disabled) {
+  color: var(--text);
 }
 
 .queued-messages {

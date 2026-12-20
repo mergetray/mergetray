@@ -55,7 +55,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("gives Queue outline button affordance and standardizes effort and approval picker prefixes", () => {
+it("keeps Send the only solid action, after a ghost Queue and an outlined Stop, and standardizes effort and approval picker prefixes", () => {
   act(() => {
     root.render(
       <QueryClientProvider client={queryClient}>
@@ -70,6 +70,7 @@ it("gives Queue outline button affordance and standardizes effort and approval p
           onChoiceChange={vi.fn()}
           onSubmit={vi.fn()}
           onQueue={vi.fn()}
+          onInterrupt={vi.fn()}
           placeholder="Steer Codex while it works…"
           label="Follow-up"
           action="Steer Codex"
@@ -80,8 +81,17 @@ it("gives Queue outline button affordance and standardizes effort and approval p
     );
   });
 
-  const queueButton = host.querySelector<HTMLButtonElement>(".composer-queue");
-  expect(queueButton?.getAttribute("data-variant")).toBe("outline");
+  const actions = [...host.querySelectorAll<HTMLButtonElement>(".composer-actions > button")].map(
+    (button) => ({
+      className: [...button.classList].find((name) => name.startsWith("composer-")),
+      variant: button.getAttribute("data-variant"),
+    }),
+  );
+  expect(actions).toEqual([
+    { className: "composer-queue", variant: "ghost" },
+    { className: "composer-stop", variant: "outline" },
+    { className: "composer-send", variant: "solid" },
+  ]);
 
   const effortButton = host.querySelector<HTMLButtonElement>(
     'button[aria-label="Reasoning effort"]',
