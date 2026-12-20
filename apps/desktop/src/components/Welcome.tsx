@@ -131,8 +131,8 @@ export function Welcome({
           {repositories.length === 0 ? (
             <StepCard
               icon={<FolderIcon />}
-              title="Local repository"
-              detail="Choose a local Git repository on this Mac."
+              title="Git repository"
+              detail="Choose an existing Git repository on this Mac."
               action="Choose a folder"
               loading={chooseFolder.isPending}
               blockedBy={repoBlockedBy}
@@ -649,7 +649,10 @@ function GithubCliSetupCard({
       </span>
       <div className="welcome-card-body">
         <h3>GitHub CLI</h3>
-        <p>Optional for local-only repos. Needed for GitHub issues and pull requests.</p>
+        <p>
+          Optional. Needed for GitHub issues, pull requests, GitHub triggers, and GitHub clones
+          without origin/HEAD.
+        </p>
       </div>
       <div className="welcome-card-side">
         {signedIn ? (

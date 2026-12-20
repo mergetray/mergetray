@@ -29,10 +29,11 @@ function buttonByText(label: string): HTMLButtonElement | undefined {
   return [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
 }
 
-it("inspects initialPath immediately on mount and lets the user confirm registration", async () => {
+it("inspects initialPath immediately on mount and labels non-GitHub remotes accurately", async () => {
   const inspectRepository = vi.spyOn(backend, "inspectRepository").mockResolvedValue({
     path: "/Users/dev/code/gitlab-repo",
     repo: null,
+    hasOriginRemote: true,
     defaultBranch: "main",
     defaultBranchSource: "origin_head",
     existingRepositoryId: null,
@@ -78,7 +79,9 @@ it("inspects initialPath immediately on mount and lets the user confirm registra
   try {
     expect(inspectRepository).toHaveBeenCalledTimes(1);
     expect(inspectRepository).toHaveBeenCalledWith("/Users/dev/code/gitlab-repo");
-    expect(document.body.textContent).toContain("Local repository");
+    expect(document.body.textContent).toContain("gitlab-repo");
+    expect(document.body.textContent).toContain("(non-GitHub remote)");
+    expect(document.body.textContent).not.toContain("Local repository");
     expect(document.body.textContent).toContain("from origin/HEAD");
 
     const add = buttonByText("Add repository");
@@ -95,6 +98,71 @@ it("inspects initialPath immediately on mount and lets the user confirm registra
       path: "/Users/dev/code/gitlab-repo",
     });
     expect(onRegistered).toHaveBeenCalledWith("repo-gitlab");
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    client.clear();
+    host.remove();
+  }
+});
+
+it("labels repositories without an origin remote and GitHub repositories distinctly", async () => {
+  vi.spyOn(backend, "inspectRepository")
+    .mockResolvedValueOnce({
+      path: "/Users/dev/code/scratch",
+      repo: null,
+      hasOriginRemote: false,
+      defaultBranch: "main",
+      defaultBranchSource: "local_head",
+      existingRepositoryId: null,
+    })
+    .mockResolvedValueOnce({
+      path: "/Users/dev/code/widgets",
+      repo: { owner: "acme", name: "widgets" },
+      hasOriginRemote: true,
+      defaultBranch: "main",
+      defaultBranchSource: "origin_head",
+      existingRepositoryId: null,
+    });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <RegisterRepositoryDialog
+            initialPath="/Users/dev/code/scratch"
+            onClose={() => undefined}
+            onRegistered={() => undefined}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    expect(document.body.textContent).toContain("scratch");
+    expect(document.body.textContent).toContain("(no origin remote)");
+    expect(document.body.textContent).not.toContain("Local repository");
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <RegisterRepositoryDialog
+            key="github"
+            initialPath="/Users/dev/code/widgets"
+            onClose={() => undefined}
+            onRegistered={() => undefined}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    expect(document.body.textContent).toContain("acme/widgets");
+    expect(document.body.textContent).not.toContain("(non-GitHub remote)");
+    expect(document.body.textContent).not.toContain("(no origin remote)");
   } finally {
     act(() => {
       root.unmount();

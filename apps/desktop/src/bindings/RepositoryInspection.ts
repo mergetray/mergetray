@@ -10,4 +10,8 @@ export type RepositoryInspection = {
 /**
  * The repository root, which may differ from the folder chosen.
  */
-path: string, repo: RepoRef | null, defaultBranch: string, defaultBranchSource: DefaultBranchSource, existingRepositoryId: RepositoryId | null, };
+path: string, repo: RepoRef | null, 
+/**
+ * Whether the clone has an `origin` remote configured (even if not on `github.com`).
+ */
+hasOriginRemote: boolean, defaultBranch: string, defaultBranchSource: DefaultBranchSource, existingRepositoryId: RepositoryId | null, };

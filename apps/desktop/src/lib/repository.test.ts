@@ -1,6 +1,10 @@
 import { expect, test } from "vitest";
 import type { RepositoryView } from "../bindings/RepositoryView";
-import { needsAgentConfigPrompt, waitingOnRepositoryMove } from "./repository";
+import {
+  needsAgentConfigPrompt,
+  repositoryFolderName,
+  waitingOnRepositoryMove,
+} from "./repository";
 
 function repositoryView(
   agentConfigTrusted: boolean | null,
@@ -59,4 +63,10 @@ test("holds the first session until a repository move has landed", () => {
   expect(waitingOnRepositoryMove({ ...idle, requested: null }, null)).toBe(false);
   // It failed: the person picks again before starting.
   expect(waitingOnRepositoryMove({ ...idle, failed: true, requested: "b" }, "a")).toBe(true);
+});
+
+test("derives repository folder names cleanly from clone paths", () => {
+  expect(repositoryFolderName("/Users/dev/code/gitlab-repo")).toBe("gitlab-repo");
+  expect(repositoryFolderName("/Users/dev/code/gitlab-repo/")).toBe("gitlab-repo");
+  expect(repositoryFolderName("/")).toBe("/");
 });

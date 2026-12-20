@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { apiErrorOf, backend } from "../api";
 import { useDispatch } from "../api/queries";
 import type { RepositoryId } from "../bindings/RepositoryId";
+import { repositoryFolderName } from "../lib/repository";
 import { Modal } from "./Modal";
 import { Button } from "./Button";
 import { TextInput } from "./TextInput";
@@ -138,11 +139,16 @@ export function RegisterRepositoryDialog({
           <DescriptionList density="compact">
             <dt>Repository</dt>
             <dd>
-              <strong>
-                {inspection.repo
-                  ? `${inspection.repo.owner}/${inspection.repo.name}`
-                  : "Local repository"}
-              </strong>
+              {inspection.repo ? (
+                <strong>{`${inspection.repo.owner}/${inspection.repo.name}`}</strong>
+              ) : (
+                <>
+                  <strong>{repositoryFolderName(inspection.path)}</strong>{" "}
+                  <span className="text-[var(--text-muted)]">
+                    ({inspection.hasOriginRemote ? "non-GitHub remote" : "no origin remote"})
+                  </span>
+                </>
+              )}
             </dd>
             <dt>Default branch</dt>
             <dd>
