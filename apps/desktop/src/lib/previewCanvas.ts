@@ -1,6 +1,3 @@
-/** The sizes Design can show a page at. */
-export type PreviewDevice = "desktop" | "tablet" | "mobile";
-
 function isLoopback(host: string): boolean {
   return host === "localhost" || host === "127.0.0.1" || host.endsWith(".localhost");
 }
@@ -17,15 +14,13 @@ function parsed(text: string): URL | null {
  * The address of the canvas showing `page`. It uses the page's own host name
  * when that's this Mac, so the browser treats the two as one site and the
  * page keeps its sign-in cookies. Style changes go to the worktree of `stream`.
+ * `look` is how it was left (see `canvasLook`), or "" to start fresh.
  */
-export function canvasAddress(
-  port: number,
-  page: string,
-  device: PreviewDevice,
-  stream: string,
-): string {
+export function canvasAddress(port: number, page: string, look: string, stream: string): string {
   const host = parsed(page)?.hostname ?? "";
-  const query = new URLSearchParams({ page, viewport: device, stream });
+  const query = new URLSearchParams(look);
+  query.set("page", page);
+  query.set("stream", stream);
   return `http://${isLoopback(host) ? host : "127.0.0.1"}:${String(port)}/#${query.toString()}`;
 }
 
@@ -43,10 +38,15 @@ export function canvasPage(address: string, port: number): string | null {
   return page?.protocol === "http:" || page?.protocol === "https:" ? page.href : null;
 }
 
-/** The size a canvas address shows its page at, or `null` when it isn't the canvas on `port`. */
-export function canvasDevice(address: string, port: number): PreviewDevice | null {
-  const device = canvasState(address, port)?.get("viewport");
-  return device === "desktop" || device === "tablet" || device === "mobile" ? device : null;
+/**
+ * How the canvas shows its page: the size, the zoom, and so on. Only the
+ * canvas knows what's in it. `null` when it isn't the canvas on `port`.
+ */
+export function canvasLook(address: string, port: number): string | null {
+  const look = canvasState(address, port);
+  look?.delete("page");
+  look?.delete("stream");
+  return look?.toString() ?? null;
 }
 
 /** The Inspect tool's arrow, the same as in `src-tauri/canvas/canvas.html`. */

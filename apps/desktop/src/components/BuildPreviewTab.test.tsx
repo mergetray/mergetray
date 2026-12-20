@@ -161,7 +161,7 @@ it("always shows the page on the canvas", async () => {
     });
     await settle();
     expect(view.open).toHaveBeenCalledTimes(1);
-    expect(location).toBe(canvasAddress(4821, `${origin}/`, "desktop", stream.stream.id));
+    expect(location).toBe(canvasAddress(4821, `${origin}/`, "", stream.stream.id));
     expect(host.querySelector("input")?.value).toBe(`${origin}/`);
     // There's no other way to show it.
     expect([...host.querySelectorAll("button")].map((each) => each.textContent)).not.toContain(
@@ -176,10 +176,25 @@ it("always shows the page on the canvas", async () => {
     // The canvas has the sizes in its own bar. Using them opens nothing here.
     expect(host.querySelector('[aria-label="Device"]')).toBeNull();
     const opened = view.open.mock.calls.length;
-    location = canvasAddress(4821, `${origin}/team`, "mobile", stream.stream.id);
+    const look = "viewport=mobile&full=1&at=0.5%2C200%2C900";
+    location = canvasAddress(4821, `${origin}/team`, look, stream.stream.id);
     await settle();
     expect(host.querySelector("input")?.value).toBe(`${origin}/team`);
     expect(view.open).toHaveBeenCalledTimes(opened);
+
+    // Coming back, it looks the way it was left.
+    act(() => {
+      root.render(null);
+    });
+    await settle();
+    act(() => {
+      root.render(
+        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
+      );
+    });
+    await settle();
+    expect(view.open).toHaveBeenCalledTimes(opened + 1);
+    expect(location).toBe(canvasAddress(4821, `${origin}/`, look, stream.stream.id));
   } finally {
     act(() => {
       root.unmount();

@@ -4,13 +4,7 @@ import { createPortal } from "react-dom";
 import { apiErrorOf, backend } from "../api";
 import type { PreviewBounds, PreviewView } from "../api/backend";
 import { windowLabelOf } from "../lib/panelWindows";
-import {
-  canvasAddress,
-  canvasCursor,
-  canvasDevice,
-  canvasPage,
-  type PreviewDevice,
-} from "../lib/previewCanvas";
+import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "../lib/previewCanvas";
 import { readStored, writeStored } from "../lib/storage";
 import { useDispatch, useStreamPreview } from "../api/queries";
 import type { SessionId } from "../bindings/SessionId";
@@ -431,6 +425,8 @@ interface PreviewBrowserProps {
 }
 
 /** Viewport sizes the page can be shown at; desktop fills the tab. */
+/** The sizes the browser preview shows a page at. The canvas has its own. */
+type PreviewDevice = "desktop" | "tablet" | "mobile";
 const devices = {
   desktop: null,
   tablet: { width: 768, height: 1024 },
@@ -467,12 +463,12 @@ function PreviewBrowser({
   const frame = useRef<HTMLIFrameElement>(null);
   const [address, setAddress] = useState(initial);
   const [current, setCurrent] = useState(initial);
-  // `device` is the size it opens at; the canvas takes it from there.
-  const [page, setPage] = useState<{ src: string; load: number; device: PreviewDevice }>({
-    src: initial,
-    load: 0,
-    device: "desktop",
-  });
+  // How the canvas was left in this stream, kept here because the canvas's own
+  // address, and so its storage, is new each time the app starts.
+  const lookKey = `mergetray.preview-look.${streamId}`;
+  const [look, setLook] = useState(() => readStored(lookKey) ?? "");
+  // `look` is how it opens; the canvas takes it from there.
+  const [page, setPage] = useState({ src: initial, load: 0, look });
   const [refused, setRefused] = useState(false);
   const [device, setDevice] = useState<PreviewDevice>("desktop");
   const view = backend.previewView;
@@ -491,7 +487,7 @@ function PreviewBrowser({
     if (stopped && wasStopped === false) {
       setManual(false);
       setSource("");
-      setPage({ src: "", load: page.load + 1, device });
+      setPage({ src: "", load: page.load + 1, look });
       setCurrent("");
       setAddress("");
       writeStored(storageKey, "");
@@ -502,7 +498,7 @@ function PreviewBrowser({
     if (!manual) {
       setAddress(url);
       setCurrent(url);
-      setPage({ src: url, load: page.load + 1, device });
+      setPage({ src: url, load: page.load + 1, look });
     }
   }
   // A running preview's own address opens by itself, once per address, unless
@@ -522,7 +518,7 @@ function PreviewBrowser({
     writeStored(storageKey, "");
     setAddress(detected.href);
     setCurrent(detected.href);
-    setPage({ src: detected.href, load: page.load + 1, device });
+    setPage({ src: detected.href, load: page.load + 1, look });
   }
   const open = (next: URL) => {
     setManual(true);
@@ -530,7 +526,7 @@ function PreviewBrowser({
     setRefused(false);
     setAddress(next.href);
     setCurrent(next.href);
-    setPage({ src: next.href, load: page.load + 1, device });
+    setPage({ src: next.href, load: page.load + 1, look });
   };
   const command = (action: "read" | "reload" | "back" | "forward") => {
     if (view) {
@@ -677,15 +673,18 @@ function PreviewBrowser({
         {page.src && view ? (
           <NativePage
             view={view}
-            src={canvas === null ? null : canvasAddress(canvas, page.src, page.device, streamId)}
+            src={canvas === null ? null : canvasAddress(canvas, page.src, page.look, streamId)}
             load={page.load}
             style={frameStyle}
             onLocation={(url) => {
               // The address is still the page's own, and the next page opens
-              // at the size picked on the canvas.
+              // looking the way this one does.
               if (canvas === null) return;
-              const sized = canvasDevice(url, canvas);
-              if (sized) setDevice(sized);
+              const left = canvasLook(url, canvas);
+              if (left !== null && left !== look) {
+                setLook(left);
+                writeStored(lookKey, left);
+              }
               const next = parsed(canvasPage(url, canvas) ?? url);
               if (!next || !webAddress(next)) return;
               setCurrent(next.href);

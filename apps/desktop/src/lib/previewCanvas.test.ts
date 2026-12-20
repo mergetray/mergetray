@@ -1,20 +1,26 @@
 import canvas from "../../src-tauri/canvas/canvas.html?raw";
 import { expect, it } from "vitest";
 
-import { canvasAddress, canvasCursor, canvasDevice, canvasPage } from "./previewCanvas";
+import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "./previewCanvas";
 
 it("opens a page on the canvas and reads its address back", () => {
   const page = "http://localhost:5173/team?tab=people&x=1#top";
-  const address = canvasAddress(4821, page, "tablet", "stream-1");
+  const address = canvasAddress(4821, page, "viewport=tablet&full=1", "stream-1");
   expect(new URLSearchParams(new URL(address).hash.slice(1)).get("stream")).toBe("stream-1");
   expect(canvasPage(address, 4821)).toBe(page);
-  expect(canvasDevice(address, 4821)).toBe("tablet");
-  expect(canvasDevice(page, 4821)).toBeNull();
-  expect(canvasDevice(address.replace("tablet", "watch"), 4821)).toBeNull();
+  expect(canvasLook(address, 4821)).toBe("viewport=tablet&full=1");
+  expect(canvasLook(page, 4821)).toBeNull();
+});
+
+it("keeps the page and stream it's opened for, whatever is remembered", () => {
+  const address = canvasAddress(4821, "http://localhost:5173/", "page=x&stream=y", "stream-1");
+  expect(canvasPage(address, 4821)).toBe("http://localhost:5173/");
+  expect(new URL(address).hash).toContain("stream=stream-1");
+  expect(canvasLook(address, 4821)).toBe("");
 });
 
 it("uses the page's own host, so its sign-in cookies still count", () => {
-  const host = (page: string) => new URL(canvasAddress(4821, page, "desktop", "stream-1")).host;
+  const host = (page: string) => new URL(canvasAddress(4821, page, "", "stream-1")).host;
   expect(host("http://localhost:5173/")).toBe("localhost:4821");
   expect(host("http://app.localhost:5173/")).toBe("app.localhost:4821");
   expect(host("http://127.0.0.1:5173/")).toBe("127.0.0.1:4821");

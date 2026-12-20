@@ -428,6 +428,9 @@
         const save = () => {
           const next = new URLSearchParams({ page: state.page, viewport: state.viewport });
           if (state.full) next.set("full", "1");
+          if (Object.keys(picked).length) next.set("sizes", JSON.stringify(picked));
+          // The zoom, and the spot on the page in the middle. Fitted needs neither.
+          if (!fitted) next.set("at", [view.zoom, ...middle()].map((each) => Number(each.toFixed(4))).join());
           if (state.stream) next.set("stream", state.stream);
           history.replaceState(null, "", `#${next}`);
         };
@@ -443,16 +446,21 @@
         let height = 0; // the whole page's, as it reports it
         let ready = false;
 
-        // The size picked for each device, by name. They outlast a reload.
-        const PICKED = "canvas-sizes";
+        // The size picked for each device, by name.
         const picked = {};
         try {
-          Object.assign(picked, JSON.parse(localStorage.getItem(PICKED)));
+          Object.assign(picked, JSON.parse(asked.get("sizes")));
         } catch {
-          // Storage is off or unreadable; each device starts at its first size.
+          // Unreadable: each device starts at its first size.
         }
+        // Desktop starts as big as the canvas, until another size is picked.
         // A whole page has no screen to fill, so there it needs a width.
-        const responsive = () => state.viewport === "desktop" && !state.full && picked.desktop === RESPONSIVE;
+        const responsive = () =>
+          state.viewport === "desktop" && !state.full && !SIZES.desktop.some(([name]) => name === picked.desktop);
+        const middle = () => [(innerWidth / 2 - view.x) / view.zoom, (innerHeight / 2 - view.y) / view.zoom];
+        // Where the canvas was left, until it's moved from there.
+        let left = /^[\d.]+(,-?[\d.]+){2}$/.test(asked.get("at") ?? "") ? { at: asked.get("at").split(",").map(Number) } : null;
+        let saving = 0;
         const preset = () => {
           const sizes = SIZES[state.viewport];
           return sizes.find(([name]) => name === picked[state.viewport]) ?? sizes[0];
@@ -592,6 +600,9 @@
             frame.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`;
             frame.style.setProperty("--zoom", view.zoom);
           }
+          if (left && (view.x !== left.x || view.y !== left.y || view.zoom !== left.at[0])) left = null;
+          clearTimeout(saving);
+          saving = setTimeout(save, 250);
           const before = $("percent").textContent;
           $("percent").textContent = `${Math.round(view.zoom * 100)}%`;
           // Keep the open menu's amount current, unless it's being typed in.
@@ -608,6 +619,16 @@
           if (innerWidth - left - right >= 320) return { left, right };
           return { left: innerWidth - left >= 320 ? left : 0, right: 0 };
         };
+        /** Puts the canvas back where it was left. */
+        function putBack() {
+          const [zoom, x, y] = left.at;
+          view.zoom = Math.min(4, Math.max(0.02, zoom));
+          left = { at: [view.zoom, x, y], x: innerWidth / 2 - x * view.zoom, y: innerHeight / 2 - y * view.zoom };
+          view.x = left.x;
+          view.y = left.y;
+          fitted = false;
+          place();
+        }
         function fit(glide = true) {
           const [width, tall] = size();
           const { left, right } = asides();
@@ -661,7 +682,7 @@
           } else fit();
           save();
         }
-        // The app reads the size back from the address, to keep it after leaving.
+        // The app reads all this back from the address, to keep it after leaving.
         function setViewport(viewport) {
           if (!(viewport in SIZES) || viewport === state.viewport) return;
           morph(() => {
@@ -672,11 +693,6 @@
         function setSize(name) {
           if (name === (responsive() ? RESPONSIVE : preset()[0])) return;
           picked[state.viewport] = name;
-          try {
-            localStorage.setItem(PICKED, JSON.stringify(picked));
-          } catch {
-            // Storage is off; it lasts until the canvas reloads.
-          }
           morph(resized);
         }
         $("devices").addEventListener("change", (event) => setViewport(event.target.value));
@@ -1448,7 +1464,8 @@
         addEventListener("resize", () => {
           if (responsive()) draw();
           dock();
-          if (fitted) fit(false);
+          if (left) putBack();
+          else if (fitted) fit(false);
           drawRows();
         });
 
@@ -1483,6 +1500,8 @@
             height = data.height;
             draw();
             if (state.full && fitted) fit();
+            // The page got shorter than where it was left.
+            else if (left && view.y + size()[1] * view.zoom < 120) fit();
           } else if (data.type === "leave") leave();
           else if (data.type === "tool") pick(data.tool);
           else if (data.type === "zoom-key") loupe(data.on && tool === "navigate", data.out);
@@ -1581,15 +1600,18 @@
           open();
         });
 
-        // Start with the page filling the window, as it did a moment ago, then
-        // step back from it.
-        const [width] = size();
-        view.zoom = innerWidth / width;
+        // Start where it was left. Otherwise, with the page filling the window,
+        // as it did a moment ago, then step back from it.
+        if (responsive()) left = null;
         draw();
-        place();
+        if (left) putBack();
+        else {
+          view.zoom = innerWidth / size()[0];
+          place();
+          requestAnimationFrame(() => requestAnimationFrame(() => fit()));
+        }
         dock();
         open();
-        requestAnimationFrame(() => requestAnimationFrame(() => fit()));
       })();
     </script>
   </body>
