@@ -380,11 +380,12 @@ export const useDiagnostics = () =>
  * Where Codex and Claude Code are now. Asked again whenever the window
  * regains focus, since a person may have just installed one elsewhere.
  */
-export const useAgentTools = () =>
+export const useAgentTools = (enabled = true) =>
   useQuery({
     queryKey: queryKeys.agentTools,
     queryFn: () => backend.agentTools(),
     refetchOnWindowFocus: "always",
+    enabled,
   });
 
 /** Live onboarding status of coding agents, Git, and GitHub CLI. */

@@ -1,14 +1,22 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { backend } from "../api";
 import { mockBackend } from "../api/mock";
+import { queryKeys } from "../api/queries";
 import type { Action } from "../bindings/Action";
+import type { AgentTools } from "../bindings/AgentTools";
 import type { RepositoryView } from "../bindings/RepositoryView";
+import type { SessionProvider } from "../bindings/SessionProvider";
+import type { Settings } from "../bindings/Settings";
 import type { SetupStatus } from "../bindings/SetupStatus";
+import { applyAgentPreference } from "../lib/agentPreference";
+import { SESSION_PROVIDERS } from "../lib/sessionProviders";
+import { useDefaultAgentSync } from "../lib/useDefaultAgentSync";
+import { SessionsPanel } from "./SessionsPanel";
 import { Welcome } from "./Welcome";
 
 vi.mock("./TerminalView", () => ({
@@ -31,21 +39,105 @@ function makeStatus(overrides: Partial<SetupStatus> = {}): SetupStatus {
   };
 }
 
+const NO_AGENTS: AgentTools = {
+  codex: null,
+  claude: null,
+  pi: null,
+  agy: null,
+};
+
+let host: HTMLDivElement;
+let root: Root;
+let client: QueryClient;
+
 beforeEach(() => {
   localStorage.clear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  for (const method of ["showPopover", "hidePopover"])
+    Object.defineProperty(HTMLElement.prototype, method, {
+      configurable: true,
+      value: () => undefined,
+    });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
 });
 
 afterEach(() => {
+  act(() => {
+    root.unmount();
+  });
+  client.clear();
+  host.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.body.replaceChildren();
 });
 
-async function settle(ms = 40) {
+async function settle(ms = 60) {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, ms));
   });
+}
+
+function Harness({ children }: { children: React.ReactNode }) {
+  useDefaultAgentSync();
+  return <>{children}</>;
+}
+
+async function setupBrandNewEnvironment() {
+  const baseSettings = await mockBackend.settings();
+  let settings: Settings = { ...baseSettings, defaultAgent: null };
+  let installed: AgentTools = { ...NO_AGENTS };
+  const dispatched: Action[] = [];
+
+  const baseDiagnostics = await mockBackend.diagnostics();
+  vi.spyOn(backend, "diagnostics").mockImplementation(() =>
+    Promise.resolve({
+      ...baseDiagnostics,
+      tools: { ...baseDiagnostics.tools, ...NO_AGENTS },
+    }),
+  );
+  vi.spyOn(backend, "agentTools").mockImplementation(() => Promise.resolve({ ...installed }));
+  vi.spyOn(backend, "setupStatus").mockImplementation(() => {
+    const agent = (path: string | null) => ({
+      path,
+      auth: path === null ? null : ("signed_in" as const),
+    });
+    return Promise.resolve(
+      makeStatus({
+        codex: agent(installed.codex),
+        claude: agent(installed.claude),
+        pi: agent(installed.pi),
+        agy: agent(installed.agy),
+      }),
+    );
+  });
+  vi.spyOn(backend, "settings").mockImplementation(() => Promise.resolve({ ...settings }));
+  vi.spyOn(backend, "runningSetupTerminals").mockImplementation(() => Promise.resolve([]));
+  vi.spyOn(backend, "dispatch").mockImplementation((action) => {
+    dispatched.push(action);
+    if (action.type === "set_agent_preference") {
+      settings = applyAgentPreference(settings, action.preference);
+      return Promise.resolve({ type: "settings_saved", settings: { ...settings } });
+    }
+    return mockBackend.dispatch(action);
+  });
+
+  return {
+    dispatched,
+    getSettings: () => settings,
+    install: async (provider: SessionProvider) => {
+      const command = SESSION_PROVIDERS[provider].command;
+      installed = { ...installed, [command]: `/Users/demo/.local/bin/${command}` };
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: queryKeys.agentTools });
+        await client.invalidateQueries({ queryKey: queryKeys.setupStatus });
+      });
+      await settle();
+    },
+  };
 }
 
 function mountWelcome(
@@ -67,14 +159,14 @@ function mountWelcome(
   );
   vi.spyOn(backend, "runningSetupTerminals").mockResolvedValue([]);
 
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const host = document.createElement("div");
-  document.body.append(host);
-  const root = createRoot(host);
+  const viewClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const viewHost = document.createElement("div");
+  document.body.append(viewHost);
+  const viewRoot = createRoot(viewHost);
 
   act(() => {
-    root.render(
-      <QueryClientProvider client={client}>
+    viewRoot.render(
+      <QueryClientProvider client={viewClient}>
         <Welcome
           repositories={repositories}
           onRegisterRepository={() => undefined}
@@ -85,21 +177,21 @@ function mountWelcome(
   });
 
   return {
-    host,
-    client,
+    host: viewHost,
+    client: viewClient,
     setStatus: async (next: SetupStatus) => {
       currentStatus = next;
       await act(async () => {
-        await client.invalidateQueries();
+        await viewClient.invalidateQueries();
       });
       await settle();
     },
     cleanup: () => {
       act(() => {
-        root.unmount();
+        viewRoot.unmount();
       });
-      client.clear();
-      host.remove();
+      viewClient.clear();
+      viewHost.remove();
     },
   };
 }
@@ -378,8 +470,133 @@ it("hides Git and GitHub CLI setup cards when both are ready", async () => {
   }
 });
 
-const NO_AGENTS = makeStatus({ claude: { path: null, auth: null } });
-const CODEX_ONLY = makeStatus({
+function cardFor(provider: SessionProvider): HTMLElement {
+  const name = SESSION_PROVIDERS[provider].name;
+  const card = host.querySelector<HTMLElement>(`article[aria-label="${name}"]`);
+  if (!card) throw new Error(`Expected Welcome card for ${name}`);
+  return card;
+}
+
+it("does not mark uninstalled Codex as the default agent when no coding agents are installed", async () => {
+  const env = await setupBrandNewEnvironment();
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <Harness>
+          <Welcome
+            repositories={[]}
+            onRegisterRepository={() => undefined}
+            onNewStream={() => undefined}
+          />
+        </Harness>
+      </QueryClientProvider>,
+    );
+  });
+  await settle();
+
+  expect(env.dispatched).toEqual([]);
+  expect(cardFor("codex").querySelector('[role="radio"]')).toBeNull();
+  expect(cardFor("codex").textContent).not.toContain("Default agent");
+});
+
+it.each<SessionProvider>(["claude_code", "pi", "antigravity"])(
+  "auto-selects newly installed %s as the app default and first session composer agent",
+  async (provider) => {
+    const env = await setupBrandNewEnvironment();
+    act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Harness>
+            <Welcome
+              repositories={[]}
+              onRegisterRepository={() => undefined}
+              onNewStream={() => undefined}
+            />
+          </Harness>
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+
+    await env.install(provider);
+
+    expect(env.dispatched).toContainEqual({
+      type: "set_agent_preference",
+      preference: { type: "default_agent", provider },
+    });
+    expect(env.getSettings().defaultAgent).toBe(provider);
+
+    const installedRadio = cardFor(provider).querySelector<HTMLButtonElement>('[role="radio"]');
+    expect(installedRadio?.getAttribute("aria-checked")).toBe("true");
+    expect(installedRadio?.textContent).toContain("Default agent");
+    expect(cardFor("codex").querySelector('[role="radio"]')).toBeNull();
+
+    // Open the first session composer on a brand-new stream and confirm it defaults to the installed agent.
+    const [repo] = await mockBackend.listRepositories();
+    if (!repo) throw new Error("Expected a repository");
+    const created = await mockBackend.dispatch({
+      type: "create_stream",
+      title: "First stream",
+      intent: "",
+      repositoryId: repo.repository.id,
+      parentId: null,
+      source: null,
+      localCheckout: false,
+    });
+    if (created.type !== "stream_created") throw new Error("Expected a created stream");
+    const detail = await mockBackend.streamDetail(created.stream.id);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Harness>
+            <SessionsPanel
+              detail={detail}
+              selected={{ kind: "latest" }}
+              onSelect={() => undefined}
+              onFollow={() => undefined}
+              onShowComment={() => undefined}
+            />
+          </Harness>
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+
+    const agentPicker = host.querySelector<HTMLButtonElement>('button[aria-label="Agent"]');
+    expect(agentPicker?.textContent).toContain(SESSION_PROVIDERS[provider].name);
+  },
+);
+
+it("keeps the auto-selected default agent when a second agent is installed later", async () => {
+  const env = await setupBrandNewEnvironment();
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <Harness>
+          <Welcome
+            repositories={[]}
+            onRegisterRepository={() => undefined}
+            onNewStream={() => undefined}
+          />
+        </Harness>
+      </QueryClientProvider>,
+    );
+  });
+  await settle();
+
+  await env.install("pi");
+  expect(env.getSettings().defaultAgent).toBe("pi");
+
+  await env.install("codex");
+  expect(env.getSettings().defaultAgent).toBe("pi");
+  expect(env.dispatched.filter((action) => action.type === "set_agent_preference")).toHaveLength(1);
+  expect(cardFor("pi").querySelector('[role="radio"]')?.getAttribute("aria-checked")).toBe("true");
+  expect(cardFor("codex").querySelector('[role="radio"]')?.textContent).toContain("Make default");
+});
+
+const NO_AGENT_STATUS = makeStatus({ claude: { path: null, auth: null } });
+const CODEX_ONLY_STATUS = makeStatus({
   codex: { path: "/usr/local/bin/codex", auth: "signed_in" },
   claude: { path: null, auth: null },
 });
@@ -397,7 +614,7 @@ it("disables Step 3 until an agent is connected, even if a repository is already
   const onNewStream = vi.fn();
 
   for (const repos of [[], repositories.slice(0, 1)]) {
-    const view = mountWelcome(NO_AGENTS, { repositories: repos, onNewStream });
+    const view = mountWelcome(NO_AGENT_STATUS, { repositories: repos, onNewStream });
     await settle();
     try {
       const { section, card, button } = stepThree(view.host);
@@ -438,7 +655,7 @@ it("disables Step 3 until an installed agent is signed in", async () => {
 it("disables Step 3 until a repository is added once an agent is connected", async () => {
   const onNewStream = vi.fn();
 
-  const view = mountWelcome(CODEX_ONLY, { repositories: [], onNewStream });
+  const view = mountWelcome(CODEX_ONLY_STATUS, { repositories: [], onNewStream });
   await settle();
   try {
     const { section, card, button } = stepThree(view.host);
@@ -460,7 +677,10 @@ it("enables Step 3 once an agent and repository are ready, with copy matching st
   const repositories = await mockBackend.listRepositories();
   const onNewStream = vi.fn();
 
-  const view = mountWelcome(CODEX_ONLY, { repositories: repositories.slice(0, 1), onNewStream });
+  const view = mountWelcome(CODEX_ONLY_STATUS, {
+    repositories: repositories.slice(0, 1),
+    onNewStream,
+  });
   await settle();
   try {
     const { section, card, button } = stepThree(view.host);
