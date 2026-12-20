@@ -52,8 +52,9 @@ Turning off launch counts does not disable update checks.
 
 ## Website analytics
 
-We use Plausible Analytics to count page views on mergetray.com, including the
-docs and updates pages. See [Plausible’s data policy](https://plausible.io/data-policy).
+We use Plausible Analytics to count page views and download clicks on
+mergetray.com, including the docs and updates pages. See
+[Plausible’s data policy](https://plausible.io/data-policy).
 
 ## Where MergeTray keeps things
 
