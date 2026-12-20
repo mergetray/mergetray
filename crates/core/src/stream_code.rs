@@ -158,6 +158,24 @@ pub(crate) struct Reader<'a> {
     pub(crate) worktree: &'a Path,
 }
 
+/// Resolves an environment's stored `base_ref`, preferring `refs/remotes/origin/...`
+/// when it names an `origin/` tracking ref so a local branch with the same name
+/// cannot shadow the remote tip.
+pub(crate) fn resolve_base_ref(
+    git: crate::tools::git::Git<'_>,
+    worktree: &Path,
+    base_ref: &str,
+) -> Result<String, CoreError> {
+    if let Some(remote_branch) = base_ref.strip_prefix("origin/") {
+        let qualified = format!("refs/remotes/origin/{remote_branch}");
+        if let Some(commit) = git.resolve_commit(worktree, &qualified)? {
+            return Ok(commit);
+        }
+    }
+    git.resolve_commit(worktree, base_ref)?
+        .ok_or_else(|| CoreError::invalid(format!("Base branch {base_ref} is missing.")))
+}
+
 impl Reader<'_> {
     pub(crate) fn command(&self, args: &[&str]) -> Invocation {
         self.git
@@ -226,12 +244,7 @@ impl Reader<'_> {
         if environment.kind == EnvironmentKind::LocalCheckout {
             return Ok(environment.base_commit.clone());
         }
-        let base = self
-            .git
-            .resolve_commit(self.worktree, &environment.base_ref)?
-            .ok_or_else(|| {
-                CoreError::invalid(format!("Base branch {} is missing.", environment.base_ref))
-            })?;
+        let base = resolve_base_ref(self.git, self.worktree, &environment.base_ref)?;
         Ok(self.git.merge_base(self.worktree, &base, head)?)
     }
 

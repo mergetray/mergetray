@@ -460,11 +460,11 @@ impl Core {
                 let base = if environment.kind == crate::domain::EnvironmentKind::LocalCheckout {
                     environment.base_commit
                 } else {
-                    self.git()?.merge_base(
-                        std::path::Path::new(&environment.path),
-                        &environment.base_ref,
-                        &head,
-                    )?
+                    let git = self.git()?;
+                    let worktree = std::path::Path::new(&environment.path);
+                    let base =
+                        crate::stream_code::resolve_base_ref(git, worktree, &environment.base_ref)?;
+                    git.merge_base(worktree, &base, &head)?
                 };
                 changed_line(&command, &base, &after, path, side, line, line_text)?
                     && !changed_line(&command, &base, &before, path, side, line, line_text)?
