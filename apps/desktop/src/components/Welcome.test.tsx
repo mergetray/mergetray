@@ -426,7 +426,7 @@ it("surfaces unsigned or missing GitHub CLI without blocking repository setup", 
     if (!ghCard) throw new Error("Expected GitHub CLI card");
     expect(ghCard.textContent).toContain("Not signed in");
     expect(ghCard.textContent).toContain(
-      "Optional. Needed for GitHub issues, pull requests, triggers, and GitHub clones without origin/HEAD.",
+      "Optional. Needed for GitHub issues, pull requests, GitHub triggers, and GitHub clones without origin/HEAD.",
     );
     expect(ghCard.textContent).not.toContain("local-only");
 
