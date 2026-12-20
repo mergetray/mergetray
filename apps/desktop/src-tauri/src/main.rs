@@ -415,6 +415,7 @@ fn main() {
             commands::focus_stream,
             commands::diagnostics,
             commands::agent_tools,
+            commands::setup_status,
             commands::running_setup_terminals,
             commands::clipboard_file_paths,
             panel_window::window_under_pointer,

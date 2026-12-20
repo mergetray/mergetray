@@ -17,8 +17,8 @@ import type { Repository } from "./Repository";
 import type { ReviewCommentId } from "./ReviewCommentId";
 import type { Session } from "./Session";
 import type { SessionId } from "./SessionId";
-import type { SessionProvider } from "./SessionProvider";
 import type { Settings } from "./Settings";
+import type { SetupTarget } from "./SetupTarget";
 import type { SharedNode } from "./SharedNode";
 import type { Stream } from "./Stream";
 import type { StreamId } from "./StreamId";
@@ -48,7 +48,7 @@ created: boolean, } | { "type": "stream_edited", stream: Stream, } | { "type": "
 /**
  * False when the environment already existed and nothing was done.
  */
-created: boolean, } | { "type": "environment_retired", stream: Stream, environment: Environment, } | { "type": "environment_pulled", stream: Stream, } | { "type": "terminal_opened", stream: Stream, terminal: TerminalSession, environmentCreated: boolean, } | { "type": "terminal_closed", stream: Stream, terminal: TerminalSession, } | { "type": "preview_stopped", stream: Stream, } | { "type": "setup_terminal_opened", terminalId: TerminalId, agent: SessionProvider, command: string, } | { "type": "setup_terminal_closed", terminalId: TerminalId, } | { "type": "session_started", stream: Stream, session: Session, environmentCreated: boolean, } | { "type": "session_updated", stream: Stream, session: Session, } | { "type": "session_message_queued", stream: Stream, session: Session, messageId: string, } | { "type": "session_suggestion", sessionId: SessionId, turnId: string, text: string | null, } | { "type": "pull_request_recorded", stream: Stream, pullRequest: PullRequest, 
+created: boolean, } | { "type": "environment_retired", stream: Stream, environment: Environment, } | { "type": "environment_pulled", stream: Stream, } | { "type": "terminal_opened", stream: Stream, terminal: TerminalSession, environmentCreated: boolean, } | { "type": "terminal_closed", stream: Stream, terminal: TerminalSession, } | { "type": "preview_stopped", stream: Stream, } | { "type": "setup_terminal_opened", terminalId: TerminalId, target: SetupTarget, command: string, } | { "type": "setup_terminal_closed", terminalId: TerminalId, } | { "type": "session_started", stream: Stream, session: Session, environmentCreated: boolean, } | { "type": "session_updated", stream: Stream, session: Session, } | { "type": "session_message_queued", stream: Stream, session: Session, messageId: string, } | { "type": "session_suggestion", sessionId: SessionId, turnId: string, text: string | null, } | { "type": "pull_request_recorded", stream: Stream, pullRequest: PullRequest, 
 /**
  * What changed since the previous snapshot; empty when newly attached.
  */

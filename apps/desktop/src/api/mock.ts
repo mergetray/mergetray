@@ -23,6 +23,9 @@ import {
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import { repositoryLabel, repositoryName } from "../lib/repository";
 import type { AgentTools } from "../bindings/AgentTools";
+import type { SetupStatus } from "../bindings/SetupStatus";
+import type { SetupTarget } from "../bindings/SetupTarget";
+import type { ToolAuthStatus } from "../bindings/ToolAuthStatus";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionAction } from "../bindings/SessionAction";
 import type { ReadSource } from "../bindings/ReadSource";
@@ -311,8 +314,8 @@ interface MockTerminal {
   session: TerminalSession;
   output: string;
   viewer: ((event: TerminalEvent) => void) | null;
-  /** The agent a setup terminal installs when Return is pressed. */
-  installs?: SessionProvider;
+  /** The onboarding action a setup terminal completes when Return is pressed. */
+  setupTarget?: SetupTarget;
 }
 const terminals: MockTerminal[] = [];
 /** The terminal serving each stream's preview. */
@@ -370,6 +373,15 @@ const mockAgents: AgentTools = {
   pi: null,
   agy: "/Users/demo/.local/bin/agy",
 };
+const mockAgentAuth: Record<keyof AgentTools, ToolAuthStatus | null> = {
+  codex: null,
+  claude: "signed_in",
+  pi: null,
+  agy: "signed_out",
+};
+let mockGit: string | null = "/Library/Developer/CommandLineTools/usr/bin/git";
+let mockGhPath: string | null = "/opt/homebrew/bin/gh";
+let mockGhAuth: ToolAuthStatus | null = "signed_out";
 
 const encode = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
 
@@ -4565,13 +4577,27 @@ function execute(action: Action, notify = true): ActionOutcome {
         };
       }
       case "open_setup_terminal": {
-        // The core's commands; the fake shell only echoes them.
-        const command = {
-          codex: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
-          claude_code: "curl -fsSL https://claude.ai/install.sh | bash",
-          pi: "curl -fsSL https://pi.dev/install.sh | sh",
-          antigravity: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        }[action.agent];
+        const { target } = action;
+        const command =
+          target.kind === "install_agent"
+            ? {
+                codex: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+                claude_code: "curl -fsSL https://claude.ai/install.sh | bash",
+                pi: "curl -fsSL https://pi.dev/install.sh | sh",
+                antigravity: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+              }[target.agent]
+            : target.kind === "sign_in_agent"
+              ? {
+                  codex: "codex login",
+                  claude_code: "claude auth login",
+                  pi: "pi",
+                  antigravity: "agy login",
+                }[target.agent]
+              : target.kind === "install_git"
+                ? "xcode-select --install"
+                : target.kind === "install_github_cli"
+                  ? "brew install gh"
+                  : "gh auth login";
         const session: TerminalSession = {
           id: crypto.randomUUID(),
           // A setup terminal belongs to no stream.
@@ -4589,7 +4615,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           session,
           output: "",
           viewer: null,
-          installs: action.agent,
+          setupTarget: target,
         };
         terminals.unshift(terminal);
         terminalOutput(
@@ -4599,7 +4625,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         return {
           type: "setup_terminal_opened",
           terminalId: session.id,
-          agent: action.agent,
+          target,
           command,
         };
       }
@@ -7948,13 +7974,33 @@ export const mockBackend: Backend = {
     const terminal = terminals.find((t) => t.session.id === terminalId);
     if (
       terminal?.session.endedAt === null &&
-      terminal.installs !== undefined &&
+      terminal.setupTarget !== undefined &&
       data.includes("\r")
     ) {
-      const command = SESSION_PROVIDERS[terminal.installs].command;
-      const bin = `/Users/demo/.local/bin/${command}`;
-      mockAgents[command] = bin;
-      terminalOutput(terminal, `\r\nInstalled ${bin}`);
+      const target = terminal.setupTarget;
+      if (target.kind === "install_agent") {
+        const command = SESSION_PROVIDERS[target.agent].command;
+        const bin = `/Users/demo/.local/bin/${command}`;
+        mockAgents[command] = bin;
+        mockAgentAuth[command] = "signed_out";
+        terminalOutput(terminal, `\r\nInstalled ${bin}`);
+      } else if (target.kind === "sign_in_agent") {
+        const command = SESSION_PROVIDERS[target.agent].command;
+        mockAgents[command] ??= `/Users/demo/.local/bin/${command}`;
+        mockAgentAuth[command] = "signed_in";
+        terminalOutput(terminal, `\r\nSigned in to ${SESSION_PROVIDERS[target.agent].name}`);
+      } else if (target.kind === "install_git") {
+        mockGit = "/Library/Developer/CommandLineTools/usr/bin/git";
+        terminalOutput(terminal, "\r\nInstalled Command Line Tools");
+      } else if (target.kind === "install_github_cli") {
+        mockGhPath = "/opt/homebrew/bin/gh";
+        mockGhAuth = "signed_out";
+        terminalOutput(terminal, "\r\nInstalled /opt/homebrew/bin/gh");
+      } else {
+        mockGhPath ??= "/opt/homebrew/bin/gh";
+        mockGhAuth = "signed_in";
+        terminalOutput(terminal, "\r\nLogged in to github.com");
+      }
     }
     if (terminal?.session.endedAt === null) {
       terminalOutput(terminal, data.replace(/\r/g, `\r\n${terminal.session.cwd} $ `));
@@ -8219,6 +8265,16 @@ export const mockBackend: Backend = {
       codex: null,
     })),
   agentTools: () => delay(() => ({ ...mockAgents })),
+  setupStatus: () =>
+    delay((): SetupStatus => ({
+      codex: { path: mockAgents.codex, auth: mockAgentAuth.codex },
+      claude: { path: mockAgents.claude, auth: mockAgentAuth.claude },
+      pi: { path: mockAgents.pi, auth: mockAgentAuth.pi },
+      agy: { path: mockAgents.agy, auth: mockAgentAuth.agy },
+      git: mockGit,
+      gh: { path: mockGhPath, auth: mockGhAuth },
+      canInstallGh: true,
+    })),
   runningSetupTerminals: () =>
     delay(() =>
       terminals

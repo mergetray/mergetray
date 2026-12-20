@@ -127,10 +127,7 @@ export function CreatePullRequestDialog({
   };
   // Offered while you're still on the untouched template, so it never throws away your writing.
   const offerAgentDraft =
-    agentDraft !== undefined &&
-    edited !== null &&
-    edited.title === template.title &&
-    edited.body === template.body;
+    agentDraft !== undefined && edited?.title === template.title && edited.body === template.body;
   const shown = typing ? (typed ?? { title: "", body: "" }) : message;
   return (
     <Modal
