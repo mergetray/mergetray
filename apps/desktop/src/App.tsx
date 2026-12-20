@@ -703,6 +703,7 @@ export function App() {
         onOpenSource={openInboxStream}
         repositories={repositories.data ?? []}
         streams={streams.data ?? []}
+        streamsLoading={streams.isPending}
         onSelectStream={(id) => {
           navigate({ kind: "stream", id });
         }}

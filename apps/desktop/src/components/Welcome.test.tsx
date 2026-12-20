@@ -9,6 +9,7 @@ import { mockBackend } from "../api/mock";
 import { queryKeys } from "../api/queries";
 import type { Action } from "../bindings/Action";
 import type { AgentTools } from "../bindings/AgentTools";
+import type { RepositoryView } from "../bindings/RepositoryView";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
 import { applyAgentPreference } from "../lib/agentPreference";
@@ -17,7 +18,19 @@ import { useDefaultAgentSync } from "../lib/useDefaultAgentSync";
 import { SessionsPanel } from "./SessionsPanel";
 import { Welcome } from "./Welcome";
 
-const noAgents: AgentTools = { codex: null, claude: null, pi: null, agy: null };
+const NO_AGENTS: AgentTools = {
+  codex: null,
+  claude: null,
+  pi: null,
+  agy: null,
+};
+
+const CODEX_ONLY: AgentTools = {
+  codex: "/usr/local/bin/codex",
+  claude: null,
+  pi: null,
+  agy: null,
+};
 
 let host: HTMLDivElement;
 let root: Root;
@@ -45,7 +58,19 @@ afterEach(() => {
   host.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  document.body.replaceChildren();
 });
+
+async function stubSetup(agents: AgentTools) {
+  const [diagnostics, settings] = await Promise.all([
+    mockBackend.diagnostics(),
+    mockBackend.settings(),
+  ]);
+  vi.spyOn(backend, "diagnostics").mockResolvedValue(diagnostics);
+  vi.spyOn(backend, "settings").mockResolvedValue(settings);
+  vi.spyOn(backend, "agentTools").mockResolvedValue(agents);
+  vi.spyOn(backend, "runningSetupTerminals").mockResolvedValue([]);
+}
 
 async function settle(ms = 60) {
   await act(async () => {
@@ -61,14 +86,14 @@ function Harness({ children }: { children: React.ReactNode }) {
 async function setupBrandNewEnvironment() {
   const baseSettings = await mockBackend.settings();
   let settings: Settings = { ...baseSettings, defaultAgent: null };
-  let installed: AgentTools = { ...noAgents };
+  let installed: AgentTools = { ...NO_AGENTS };
   const dispatched: Action[] = [];
 
   const baseDiagnostics = await mockBackend.diagnostics();
   vi.spyOn(backend, "diagnostics").mockImplementation(() =>
     Promise.resolve({
       ...baseDiagnostics,
-      tools: { ...baseDiagnostics.tools, ...noAgents },
+      tools: { ...baseDiagnostics.tools, ...NO_AGENTS },
     }),
   );
   vi.spyOn(backend, "agentTools").mockImplementation(() => Promise.resolve({ ...installed }));
@@ -93,6 +118,42 @@ async function setupBrandNewEnvironment() {
         await client.invalidateQueries({ queryKey: queryKeys.agentTools });
       });
       await settle();
+    },
+  };
+}
+
+function mountWelcome({
+  repositories = [],
+  onNewStream = () => undefined,
+}: {
+  repositories?: RepositoryView[];
+  onNewStream?: () => void;
+}) {
+  const viewClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const viewHost = document.createElement("div");
+  document.body.append(viewHost);
+  const viewRoot = createRoot(viewHost);
+
+  act(() => {
+    viewRoot.render(
+      <QueryClientProvider client={viewClient}>
+        <Welcome
+          repositories={repositories}
+          onRegisterRepository={() => undefined}
+          onNewStream={onNewStream}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  return {
+    host: viewHost,
+    cleanup: () => {
+      act(() => {
+        viewRoot.unmount();
+      });
+      viewClient.clear();
+      viewHost.remove();
     },
   };
 }
@@ -220,4 +281,86 @@ it("keeps the auto-selected default agent when a second agent is installed later
   expect(env.dispatched.filter((action) => action.type === "set_agent_preference")).toHaveLength(1);
   expect(cardFor("pi").querySelector('[role="radio"]')?.getAttribute("aria-checked")).toBe("true");
   expect(cardFor("codex").querySelector('[role="radio"]')?.textContent).toContain("Make default");
+});
+
+function stepThree(host: HTMLElement) {
+  const section = host.querySelector<HTMLElement>("section[aria-labelledby='welcome-stream']");
+  const card = section?.querySelector<HTMLElement>(".welcome-card");
+  const button = section?.querySelector<HTMLButtonElement>("button");
+  if (!section || !card || !button) throw new Error("Expected Welcome step 3 card and button");
+  return { section, card, button };
+}
+
+it("disables Step 3 until an agent is connected, even if a repository is already added", async () => {
+  await stubSetup(NO_AGENTS);
+  const repositories = await mockBackend.listRepositories();
+  const onNewStream = vi.fn();
+
+  for (const repos of [[], repositories.slice(0, 1)]) {
+    const view = mountWelcome({ repositories: repos, onNewStream });
+    await settle();
+    try {
+      const { section, card, button } = stepThree(view.host);
+      expect(section.dataset["state"]).toBe("pending");
+      expect(card.dataset["disabled"]).toBe("true");
+      expect(button.disabled).toBe(true);
+      expect(button.title).toBe("Connect a coding agent first.");
+
+      act(() => {
+        button.click();
+      });
+      expect(onNewStream).not.toHaveBeenCalled();
+    } finally {
+      view.cleanup();
+    }
+  }
+});
+
+it("disables Step 3 until a repository is added once an agent is connected", async () => {
+  await stubSetup(CODEX_ONLY);
+  const onNewStream = vi.fn();
+
+  const view = mountWelcome({ repositories: [], onNewStream });
+  await settle();
+  try {
+    const { section, card, button } = stepThree(view.host);
+    expect(section.dataset["state"]).toBe("pending");
+    expect(card.dataset["disabled"]).toBe("true");
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe("Add a repository first.");
+
+    act(() => {
+      button.click();
+    });
+    expect(onNewStream).not.toHaveBeenCalled();
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("enables Step 3 once an agent and repository are ready, with copy matching stream creation", async () => {
+  await stubSetup(CODEX_ONLY);
+  const repositories = await mockBackend.listRepositories();
+  const onNewStream = vi.fn();
+
+  const view = mountWelcome({ repositories: repositories.slice(0, 1), onNewStream });
+  await settle();
+  try {
+    const { section, card, button } = stepThree(view.host);
+    expect(section.dataset["state"]).toBe("active");
+    expect(card.dataset["disabled"]).toBe("false");
+    expect(button.disabled).toBe(false);
+    expect(button.title).toBe("");
+    expect(button.textContent.trim()).toBe("New stream");
+    expect(card.querySelector(".welcome-card-body p")?.textContent).toBe(
+      "Opens a new stream to name the work, write context, or link a GitHub issue.",
+    );
+
+    act(() => {
+      button.click();
+    });
+    expect(onNewStream).toHaveBeenCalledTimes(1);
+  } finally {
+    view.cleanup();
+  }
 });

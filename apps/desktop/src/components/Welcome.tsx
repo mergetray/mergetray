@@ -12,7 +12,7 @@ import { repositoryLabel } from "../lib/repository";
 import { welcomeSteps, type StepState } from "../lib/welcomeSteps";
 import { useSetupTools } from "../lib/useSetupTools";
 import { Button } from "./Button";
-import { ArrowRightIcon, CheckIcon, FolderIcon, LightbulbIcon, PlusIcon } from "./Icons";
+import { ArrowRightIcon, CheckIcon, FolderIcon, MergeTrayIcon, PlusIcon } from "./Icons";
 import { ErrorNotice } from "./ErrorNotice";
 import { SegmentedControl } from "./SegmentedControl";
 import { TerminalView, terminalSize } from "./TerminalView";
@@ -36,6 +36,12 @@ export function Welcome({
     agent: tools !== undefined && AGENTS.some((agent) => agentPath(tools, agent.id) !== null),
     repositories: repositories.length,
   });
+  const streamBlockedBy =
+    agentStep !== "done"
+      ? "Connect a coding agent first."
+      : repositoryStep !== "done"
+        ? "Add a repository first."
+        : null;
   const only = repositories.length === 1 ? repositories[0]?.repository : undefined;
 
   return (
@@ -94,11 +100,11 @@ export function Welcome({
 
         <Step number={3} state={streamStep} id="welcome-stream" title="Create your first stream">
           <StepCard
-            icon={<LightbulbIcon />}
+            icon={<MergeTrayIcon />}
             title="First stream"
-            detail="Start from an idea or a GitHub issue."
-            action="Capture an idea"
-            blockedBy={null}
+            detail="Opens a new stream to name the work, write context, or link a GitHub issue."
+            action="New stream"
+            blockedBy={streamBlockedBy}
             onClick={onNewStream}
             loading={creatingStream}
           />
