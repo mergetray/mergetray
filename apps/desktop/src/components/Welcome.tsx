@@ -652,7 +652,10 @@ function GithubCliSetupCard({
       </span>
       <div className="welcome-card-body">
         <h3>GitHub CLI</h3>
-        <p>Optional. Needed for GitHub issues and pull requests.</p>
+        <p>
+          Optional. Needed for GitHub issues, pull requests, triggers, and GitHub clones without
+          origin/HEAD.
+        </p>
       </div>
       <div className="welcome-card-side">
         {signedIn ? (
