@@ -10,6 +10,13 @@ mod workflow_classifier;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().map(String::as_str).collect::<Vec<_>>() == ["auth", "status"] {
+        let _written = writeln!(
+            std::io::stdout(),
+            "{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}"
+        );
+        return;
+    }
     let mut session_id = String::new();
     let mut resume = false;
     let mut model = String::new();

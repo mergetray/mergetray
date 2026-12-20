@@ -103,8 +103,8 @@ pub struct CoreDeps {
 impl CoreDeps {
     /// Real tools, `gh`-backed GitHub access, the system clock, and the user's shell.
     pub fn system(tools: ToolPaths, worktrees_root: PathBuf) -> Self {
-        let github = GhCli::new(tools.gh.clone(), tools.path_env.clone());
         let shell = PathBuf::from(crate::tools::env::user_shell());
+        let github = GhCli::discovering(tools.gh.clone(), tools.path_env.clone(), shell.clone());
         Self {
             tools,
             github: Arc::new(github),
@@ -1037,8 +1037,8 @@ impl Core {
                 Some(tx) => self.save_preview_setup_in_tx(tx, id, stream_id, &setup),
                 None => self.save_preview_setup(id, stream_id, &setup),
             },
-            Action::OpenSetupTerminal { agent, rows, cols } => {
-                self.open_setup_terminal(id, agent, rows, cols)
+            Action::OpenSetupTerminal { target, rows, cols } => {
+                self.open_setup_terminal(id, target, rows, cols)
             }
             Action::CloseSetupTerminal { terminal_id } => {
                 self.close_setup_terminal(id, terminal_id)

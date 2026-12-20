@@ -192,6 +192,10 @@ impl ToolPaths {
             .ok_or(ToolError::Missing { tool: "git" })
     }
 
+    pub(crate) fn git_path(&self) -> Option<&Path> {
+        self.git.as_deref()
+    }
+
     /// Ignore the user's global and system git config when invoking git (for tests).
     pub const fn isolate_git_config(&mut self) {
         self.isolate_git_config = true;
@@ -255,7 +259,7 @@ pub(crate) fn login_shell_path(inherited: &str) -> Result<String, ToolError> {
     login_shell_path_for(Path::new(&user_shell()), inherited)
 }
 
-fn login_shell_path_for(shell: &Path, inherited: &str) -> Result<String, ToolError> {
+pub(crate) fn login_shell_path_for(shell: &Path, inherited: &str) -> Result<String, ToolError> {
     login_shell_print(shell, inherited)?
         .filter(|path| absolute_path_dirs(path).next().is_some())
         .ok_or_else(|| ToolError::Output {
@@ -354,10 +358,29 @@ fn past_xcode_stub(git: PathBuf, developer_dir: impl FnOnce() -> Option<PathBuf>
         .unwrap_or(git)
 }
 
+/// A usable Git binary: resolves the macOS `/usr/bin/git` stub through the
+/// selected developer tools folder and returns `None` when only the unresolved
+/// stub exists (no Xcode or Command Line Tools installed).
+pub(crate) fn usable_git(
+    candidate: Option<PathBuf>,
+    developer_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let git = candidate?;
+    if !is_executable(&git) {
+        return None;
+    }
+    if cfg!(target_os = "macos") && git == Path::new(XCODE_GIT_STUB) {
+        return developer_dir()
+            .map(|dir| dir.join("usr/bin/git"))
+            .filter(|real| is_executable(real));
+    }
+    Some(git)
+}
+
 /// The folder `xcode-select` points at (Xcode or the Command Line Tools).
 /// `xcode-select` is not itself a stub, so this never prompts to install them.
 #[cfg(target_os = "macos")]
-fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
+pub(crate) fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
     let output = Invocation::new(Path::new("/usr/bin/xcode-select"), path_env)
         .arg("-p")
         .timeout(Duration::from_secs(5))
@@ -369,11 +392,11 @@ fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn xcode_developer_dir(_path_env: &str) -> Option<PathBuf> {
+pub(crate) fn xcode_developer_dir(_path_env: &str) -> Option<PathBuf> {
     None
 }
 
-fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
     absolute_path_dirs(path_env)
         .map(|dir| Path::new(dir).join(name))
         .find(|candidate| is_executable(candidate))

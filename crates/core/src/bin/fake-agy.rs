@@ -42,7 +42,14 @@ impl Settings {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let skip_permissions = std::env::args().any(|arg| arg == "--dangerously-skip-permissions");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().map(String::as_str).collect::<Vec<_>>() == ["login", "--status"] {
+        writeln!(io::stdout(), "Signed in as fake@example.com")?;
+        return Ok(());
+    }
+    let skip_permissions = args
+        .iter()
+        .any(|arg| arg == "--dangerously-skip-permissions");
     let mut output = io::stdout().lock();
     let mut send = |value: Value| writeln!(output, "{value}");
     let mut prompt_id = Value::Null;

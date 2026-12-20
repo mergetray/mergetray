@@ -639,10 +639,10 @@ pub enum Action {
         stream_id: StreamId,
         setup: crate::previews::PreviewSetup,
     },
-    /// Start a shell in the home folder, outside any stream, with the agent's
-    /// install command typed in for the person to run.
+    /// Start a shell in the home folder, outside any stream, with an install or
+    /// sign-in command typed in for the person to run.
     OpenSetupTerminal {
-        agent: SessionProvider,
+        target: crate::setup::SetupTarget,
         rows: u16,
         cols: u16,
     },
@@ -1585,7 +1585,7 @@ pub enum ActionOutcome {
     /// The setup terminal is running with `command` typed in.
     SetupTerminalOpened {
         terminal_id: TerminalId,
-        agent: SessionProvider,
+        target: crate::setup::SetupTarget,
         command: String,
     },
     SetupTerminalClosed {

@@ -509,6 +509,7 @@ it("does not invalidate static, tool, or unrelated git queries on non-git action
     draft: watchQuery(client, queryKeys.pullRequestDraft("a")),
     models: watchQuery(client, queryKeys.models("codex")),
     agentTools: watchQuery(client, queryKeys.agentTools),
+    setupStatus: watchQuery(client, queryKeys.setupStatus),
     observationTools: watchQuery(client, queryKeys.observationTools),
     diagnostics: watchQuery(client, queryKeys.diagnostics),
     updates: watchQuery(client, queryKeys.appUpdateStatus),
@@ -537,6 +538,7 @@ it("does not invalidate static, tool, or unrelated git queries on non-git action
     expect(watched.draft.fetcher).not.toHaveBeenCalled();
     expect(watched.models.fetcher).not.toHaveBeenCalled();
     expect(watched.agentTools.fetcher).not.toHaveBeenCalled();
+    expect(watched.setupStatus.fetcher).not.toHaveBeenCalled();
     expect(watched.observationTools.fetcher).not.toHaveBeenCalled();
     expect(watched.diagnostics.fetcher).not.toHaveBeenCalled();
     expect(watched.updates.fetcher).not.toHaveBeenCalled();
@@ -578,6 +580,7 @@ it("scopes environment and stream-code invalidation to affected actions and stre
     codeB: watchQuery(client, queryKeys.streamCode("b", { type: "branch" })),
     updates: watchQuery(client, queryKeys.appUpdateStatus),
     agentTools: watchQuery(client, queryKeys.agentTools),
+    setupStatus: watchQuery(client, queryKeys.setupStatus),
   };
   try {
     const mutation = new MutationObserver(client, dispatchOptions(client));
@@ -616,6 +619,7 @@ it("scopes environment and stream-code invalidation to affected actions and stre
     await mutation.mutate({ type: "close_setup_terminal", terminalId: "term-1" });
     await vi.advanceTimersByTimeAsync(0);
     expect(watched.agentTools.fetcher).toHaveBeenCalledTimes(1);
+    expect(watched.setupStatus.fetcher).toHaveBeenCalledTimes(1);
   } finally {
     for (const entry of Object.values(watched)) entry.stop();
     client.clear();

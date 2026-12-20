@@ -31,6 +31,7 @@ import type { RuleId } from "./RuleId";
 import type { SessionId } from "./SessionId";
 import type { SessionProvider } from "./SessionProvider";
 import type { Settings } from "./Settings";
+import type { SetupTarget } from "./SetupTarget";
 import type { SharedNodeId } from "./SharedNodeId";
 import type { SharedNodeSettings } from "./SharedNodeSettings";
 import type { SourceInput } from "./SourceInput";
@@ -78,7 +79,7 @@ quote: string | null, body: string, } | { "type": "edit_context_comment", stream
 /**
  * A person's correction to this preview's saved cleanup command.
  */
-teardownCommand: string | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", agent: SessionProvider, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
+teardownCommand: string | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
 /**
  * The agent; actions logged before Claude Code could start here meant Codex.
  */
