@@ -1,6 +1,7 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { backend } from "../api";
-import { useAgentTools, useDiagnostics, useSetupStatus } from "../api/queries";
+import { queryKeys, useAgentTools, useDiagnostics, useSetupStatus } from "../api/queries";
 import { withAgents } from "./agentPreference";
 import {
   spoofSetupStatus,
@@ -11,6 +12,7 @@ import {
 } from "./agentSpoof";
 
 export function useSetupTools() {
+  const client = useQueryClient();
   const diagnostics = useDiagnostics();
   const agents = useAgentTools();
   const [spoof, setSpoof] = useState(storedSpoof);
@@ -20,7 +22,10 @@ export function useSetupTools() {
   return {
     tools: realTools && (canSpoof ? spoofTools(realTools, spoof) : realTools),
     error: diagnostics.error ?? agents.error,
-    refetch: () => void agents.refetch(),
+    refetch: () => {
+      void agents.refetch();
+      void client.invalidateQueries({ queryKey: queryKeys.setupStatus });
+    },
     canSpoof,
     spoof,
     setSpoof: (next: AgentSpoof) => {

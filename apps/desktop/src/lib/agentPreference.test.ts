@@ -6,8 +6,10 @@ import type { Settings } from "../bindings/Settings";
 import {
   applyAgentPreference,
   initialDefaultAgent,
+  isAgentReady,
   rememberAgent,
   withAgentPreferences,
+  type AgentSetupTools,
 } from "./agentPreference";
 
 beforeEach(() => {
@@ -15,6 +17,12 @@ beforeEach(() => {
 });
 
 const noAgents: AgentTools = { codex: null, claude: null, pi: null, agy: null };
+const noSetupAgents: AgentSetupTools = {
+  codex: { path: null, auth: null },
+  claude: { path: null, auth: null },
+  pi: { path: null, auth: null },
+  agy: { path: null, auth: null },
+};
 
 const baseSettings: Settings = {
   defaultAgent: null,
@@ -87,4 +95,69 @@ it("picks a newly installed agent when no default is saved, ignoring uninstalled
 
   rememberAgent("codex");
   expect(initialDefaultAgent({ ...noAgents, claude: "/usr/local/bin/claude" })).toBe("claude_code");
+});
+
+it("prefers ready/signed-in installed agents over signed-out ones", () => {
+  expect(isAgentReady({ path: null, auth: null })).toBe(false);
+  expect(isAgentReady({ path: "/usr/local/bin/codex", auth: "signed_out" })).toBe(false);
+  expect(isAgentReady({ path: "/usr/local/bin/codex", auth: "unknown" })).toBe(true);
+  expect(isAgentReady({ path: "/usr/local/bin/codex", auth: "signed_in" })).toBe(true);
+
+  expect(initialDefaultAgent(noSetupAgents)).toBeNull();
+
+  // Signed-in agent beats earlier signed-out agent.
+  expect(
+    initialDefaultAgent({
+      ...noSetupAgents,
+      codex: { path: "/usr/local/bin/codex", auth: "signed_out" },
+      claude: { path: "/usr/local/bin/claude", auth: "signed_in" },
+    }),
+  ).toBe("claude_code");
+
+  // Unknown-auth (ready) agent beats earlier signed-out agent.
+  expect(
+    initialDefaultAgent({
+      ...noSetupAgents,
+      codex: { path: "/usr/local/bin/codex", auth: "signed_out" },
+      pi: { path: "/usr/local/bin/pi", auth: "unknown" },
+    }),
+  ).toBe("pi");
+
+  // Confirmed signed-in agent beats unknown-auth agent.
+  expect(
+    initialDefaultAgent({
+      ...noSetupAgents,
+      codex: { path: "/usr/local/bin/codex", auth: "unknown" },
+      agy: { path: "/usr/local/bin/agy", auth: "signed_in" },
+    }),
+  ).toBe("antigravity");
+
+  // Signed-in agent beats a remembered signed-out agent.
+  rememberAgent("codex");
+  expect(
+    initialDefaultAgent({
+      ...noSetupAgents,
+      codex: { path: "/usr/local/bin/codex", auth: "signed_out" },
+      claude: { path: "/usr/local/bin/claude", auth: "signed_in" },
+    }),
+  ).toBe("claude_code");
+
+  // Within the same readiness tier, remembered agent still wins.
+  rememberAgent("pi");
+  expect(
+    initialDefaultAgent({
+      ...noSetupAgents,
+      codex: { path: "/usr/local/bin/codex", auth: "signed_in" },
+      pi: { path: "/usr/local/bin/pi", auth: "signed_in" },
+    }),
+  ).toBe("pi");
+
+  // Falls back to an installed signed-out agent when none are ready.
+  localStorage.clear();
+  expect(
+    initialDefaultAgent({
+      ...noSetupAgents,
+      claude: { path: "/usr/local/bin/claude", auth: "signed_out" },
+    }),
+  ).toBe("claude_code");
 });

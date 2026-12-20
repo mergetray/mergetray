@@ -4,8 +4,16 @@ import type { ApprovalLevel } from "../bindings/ApprovalLevel";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
 import type { ToolPaths } from "../bindings/ToolPaths";
+import type { ToolSetupStatus } from "../bindings/ToolSetupStatus";
 import { AGENTS, SESSION_PROVIDERS } from "./sessionProviders";
 import { readStored, writeStored } from "./storage";
+
+export type AgentSetupTools = Record<keyof AgentTools, ToolSetupStatus>;
+
+/** Whether an agent is installed and not known to be signed out. */
+export function isAgentReady(tool: ToolSetupStatus): boolean {
+  return tool.path !== null && tool.auth !== "signed_out";
+}
 
 const AGENT_KEY = "mergetray.newSessionAgent";
 
@@ -74,13 +82,43 @@ export function withAgents(tools: ToolPaths, agents: AgentTools): ToolPaths {
   return { ...tools, ...agents };
 }
 
+function toolSetupStatus(value: string | null | ToolSetupStatus): ToolSetupStatus {
+  return typeof value === "string" || value === null ? { path: value, auth: null } : value;
+}
+
+function pickCandidate(
+  candidates: readonly SessionProvider[],
+  remembered: SessionProvider | undefined,
+): SessionProvider | null {
+  if (remembered !== undefined && candidates.includes(remembered)) return remembered;
+  return candidates[0] ?? null;
+}
+
 /**
- * Pick an installed agent when no default is saved yet: keep a remembered
- * choice if it is installed, otherwise pick the first installed agent.
+ * Pick an installed agent when no default is saved yet, preferring signed-in
+ * agents, then other ready agents (auth unknown), then installed signed-out
+ * agents. Within the same tier, keep a remembered choice if it qualifies.
  */
-export function initialDefaultAgent(tools: AgentTools): SessionProvider | null {
+export function initialDefaultAgent(tools: AgentSetupTools | AgentTools): SessionProvider | null {
   const stored = readStored(AGENT_KEY);
   const remembered = AGENTS.find(({ id }) => id === stored)?.id;
-  if (remembered !== undefined && agentPath(tools, remembered) !== null) return remembered;
-  return AGENTS.find(({ command }) => tools[command] !== null)?.id ?? null;
+  const installed = AGENTS.map((agent) => ({
+    id: agent.id,
+    status: toolSetupStatus(tools[agent.command]),
+  })).filter(({ status }) => status.path !== null);
+
+  return (
+    pickCandidate(
+      installed.filter(({ status }) => status.auth === "signed_in").map(({ id }) => id),
+      remembered,
+    ) ??
+    pickCandidate(
+      installed.filter(({ status }) => isAgentReady(status)).map(({ id }) => id),
+      remembered,
+    ) ??
+    pickCandidate(
+      installed.map(({ id }) => id),
+      remembered,
+    )
+  );
 }

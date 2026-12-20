@@ -15,6 +15,7 @@ import type { SetupStatus } from "../bindings/SetupStatus";
 import type { SetupTarget } from "../bindings/SetupTarget";
 import type { TerminalId } from "../bindings/TerminalId";
 import type { ToolSetupStatus } from "../bindings/ToolSetupStatus";
+import { isAgentReady } from "../lib/agentPreference";
 import { AGENTS, type Agent } from "../lib/sessionProviders";
 import { AGENT_SPOOFS } from "../lib/agentSpoof";
 import { repositoryLabel } from "../lib/repository";
@@ -42,10 +43,6 @@ interface WelcomeProps {
   onRegisterRepository: (initialPath?: string) => void;
   onNewStream: () => void;
   creatingStream?: boolean;
-}
-
-function isAgentReady(tool: ToolSetupStatus): boolean {
-  return tool.path !== null && tool.auth !== "signed_out";
 }
 
 /** First run, until the first stream: connect an agent, add a repository, create a stream. */
@@ -418,7 +415,7 @@ function AgentCard({
             Sign in
           </Button>
         )}
-        {(ready || (!installed && selected)) && (
+        {(ready || selected) && (
           <button
             type="button"
             role="radio"

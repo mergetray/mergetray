@@ -388,11 +388,12 @@ export const useAgentTools = (enabled = true) =>
   });
 
 /** Live onboarding status of coding agents, Git, and GitHub CLI. */
-export const useSetupStatus = () =>
+export const useSetupStatus = (enabled = true) =>
   useQuery({
     queryKey: queryKeys.setupStatus,
     queryFn: () => backend.setupStatus(),
     refetchOnWindowFocus: "always",
+    enabled,
   });
 
 /** Setup terminals whose shell is still running, refreshed when one ends. */
