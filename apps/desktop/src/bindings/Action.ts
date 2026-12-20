@@ -13,6 +13,7 @@ import type { CommentStatus } from "./CommentStatus";
 import type { ContextCommentId } from "./ContextCommentId";
 import type { ContextEdit } from "./ContextEdit";
 import type { ContextProposalId } from "./ContextProposalId";
+import type { DeviceId } from "./DeviceId";
 import type { EnvironmentId } from "./EnvironmentId";
 import type { ExecutionPolicy } from "./ExecutionPolicy";
 import type { Involvement } from "./Involvement";
@@ -53,7 +54,7 @@ import type { JsonValue } from "./serde_json/JsonValue";
 /**
  * Every state-changing operation.
  */
-export type Action = { "type": "save_task_definition", executionPolicy: ExecutionPolicy, id: TaskDefinitionId | null, expectedRevision: number | null, name: string, template: string, parameters: Array<TaskParameter>, resultSchema: JsonValue | null, } | { "type": "delete_task_definition", definitionId: TaskDefinitionId, } | { "type": "set_task_mapping", rule: RuleId, definitionId: TaskDefinitionId | null, } | { "type": "check_for_updates" } | { "type": "update_and_restart", version: string, } | { "type": "set_settings", settings: Settings, } | { "type": "set_agent_preference", preference: AgentPreference, } | { "type": "rename_device", name: string, } | { "type": "register_repository", path: string, } | { "type": "remove_repository", repositoryId: RepositoryId, removeArchivedStreams: boolean, } | { "type": "set_repository_commands", repositoryId: RepositoryId, launchCommand: string, checksCommand: string, 
+export type Action = { "type": "save_task_definition", executionPolicy: ExecutionPolicy, id: TaskDefinitionId | null, expectedRevision: number | null, name: string, template: string, parameters: Array<TaskParameter>, resultSchema: JsonValue | null, } | { "type": "delete_task_definition", definitionId: TaskDefinitionId, } | { "type": "set_task_mapping", rule: RuleId, definitionId: TaskDefinitionId | null, } | { "type": "check_for_updates" } | { "type": "update_and_restart", version: string, } | { "type": "set_settings", settings: Settings, } | { "type": "set_agent_preference", preference: AgentPreference, } | { "type": "rename_device", name: string, } | { "type": "set_remote_access_config", enabled: boolean, port: number | null, } | { "type": "create_pairing_code" } | { "type": "cancel_pairing_code" } | { "type": "revoke_paired_device", deviceId: DeviceId, } | { "type": "save_remote_host", deviceId: DeviceId, name: string, address: string | null, tailscaleNodeId: string | null, token: string | null, } | { "type": "remove_remote_host", deviceId: DeviceId, } | { "type": "register_repository", path: string, } | { "type": "remove_repository", repositoryId: RepositoryId, removeArchivedStreams: boolean, } | { "type": "set_repository_commands", repositoryId: RepositoryId, launchCommand: string, checksCommand: string, 
 /**
  * Actions logged before previews existed had none.
  */
