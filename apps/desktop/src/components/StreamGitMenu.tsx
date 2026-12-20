@@ -57,7 +57,7 @@ export function StreamGitMenu({
     readinessMerge?.action.kind === "run_action" &&
     readinessMerge.action.action.type === "merge_pull_request"
       ? readinessMerge.action.action
-      : pr !== null && pr.state === "open" && pr.viewerIsAuthor
+      : pr?.state === "open" && pr.viewerIsAuthor
         ? ({
             type: "merge_pull_request",
             streamId,
@@ -88,7 +88,7 @@ export function StreamGitMenu({
     });
   }
 
-  if (pr !== null && pr.state === "open" && pr.viewerIsAuthor) {
+  if (pr?.state === "open" && pr.viewerIsAuthor) {
     if (envReady && (dirty || ahead)) {
       items.push({
         label: "Update pull request",
