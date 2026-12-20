@@ -23,11 +23,12 @@ use mergetray_core::queries::{
     Diagnostics, EnvironmentInspection, RepositoryInspection, RepositoryView, RunningTerminal,
     SessionDetail, SourceResolution, StreamDetail, StreamSummary,
 };
+use mergetray_core::remote_access::RemoteAccessState;
 use mergetray_core::sessions::{
     ModelOption, PromptCommand, PromptFile, SessionEvent, SessionProvider, SessionSink, ViewerGone,
 };
 use mergetray_core::settings::Settings;
-use mergetray_core::setup::AgentTools;
+use mergetray_core::setup::{AgentTools, SetupStatus};
 use mergetray_core::stream_code::{CodeScope, StreamCode};
 use mergetray_core::terminals::{TerminalEvent, TerminalSink};
 use mergetray_core::triggers::{TriggerDelivery, TriggerSummary};
@@ -127,6 +128,13 @@ pub(crate) async fn device_identity(
     core: State<'_, SharedCore>,
 ) -> Result<DeviceIdentity, ApiError> {
     blocking(&core, Core::device_identity).await
+}
+
+#[tauri::command]
+pub(crate) async fn remote_access_state(
+    core: State<'_, SharedCore>,
+) -> Result<RemoteAccessState, ApiError> {
+    blocking(&core, Core::remote_access_state).await
 }
 
 #[tauri::command]
@@ -394,6 +402,11 @@ pub(crate) async fn diagnostics(core: State<'_, SharedCore>) -> Result<Diagnosti
 #[tauri::command]
 pub(crate) async fn agent_tools(core: State<'_, SharedCore>) -> Result<AgentTools, ApiError> {
     blocking(&core, |core| Ok(core.agent_tools())).await
+}
+
+#[tauri::command]
+pub(crate) async fn setup_status(core: State<'_, SharedCore>) -> Result<SetupStatus, ApiError> {
+    blocking(&core, |core| Ok(core.setup_status())).await
 }
 
 #[tauri::command]

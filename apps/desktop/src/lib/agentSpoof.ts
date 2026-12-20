@@ -1,3 +1,4 @@
+import type { SetupStatus } from "../bindings/SetupStatus";
 import type { ToolPaths } from "../bindings/ToolPaths";
 import { AGENTS, type Agent } from "./sessionProviders";
 import { readStored, writeStored } from "./storage";
@@ -31,6 +32,23 @@ export function spoofTools(tools: ToolPaths, spoof: AgentSpoof): ToolPaths {
     const installed =
       spoof === command || (spoof === "both" && (command === "codex" || command === "claude"));
     result[command] = installed ? (tools[command] ?? `/spoofed/${command}`) : null;
+  }
+  return result;
+}
+
+/** Applies the dev-mode agent spoof to live onboarding `SetupStatus`. */
+export function spoofSetupStatus(status: SetupStatus, spoof: AgentSpoof): SetupStatus {
+  if (spoof === "real") return status;
+  const result: SetupStatus = { ...status };
+  for (const { command } of AGENTS) {
+    const installed =
+      spoof === command || (spoof === "both" && (command === "codex" || command === "claude"));
+    result[command] = installed
+      ? {
+          path: status[command].path ?? `/spoofed/${command}`,
+          auth: status[command].auth ?? "signed_in",
+        }
+      : { path: null, auth: null };
   }
   return result;
 }

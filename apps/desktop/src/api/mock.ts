@@ -23,6 +23,9 @@ import {
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import { repositoryLabel, repositoryName } from "../lib/repository";
 import type { AgentTools } from "../bindings/AgentTools";
+import type { SetupStatus } from "../bindings/SetupStatus";
+import type { SetupTarget } from "../bindings/SetupTarget";
+import type { ToolAuthStatus } from "../bindings/ToolAuthStatus";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionAction } from "../bindings/SessionAction";
 import type { ReadSource } from "../bindings/ReadSource";
@@ -36,6 +39,7 @@ import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
+import type { RemoteAccessState } from "../bindings/RemoteAccessState";
 import type { Event } from "../bindings/Event";
 import type { EventPayload } from "../bindings/EventPayload";
 import type { GithubWatch } from "../bindings/GithubWatch";
@@ -159,6 +163,12 @@ let updateStatus: UpdateStatus = {
 let deviceIdentity: DeviceIdentity = {
   id: "00000000-0000-7000-8000-000000000001",
   name: "This Mac",
+};
+let remoteAccessState: RemoteAccessState = {
+  config: { enabled: false, port: 47323, updatedAt: 0 },
+  activePairingCode: null,
+  pairedDevices: [],
+  remoteHosts: [],
 };
 let settings: Settings = {
   defaultAgent: null,
@@ -304,8 +314,8 @@ interface MockTerminal {
   session: TerminalSession;
   output: string;
   viewer: ((event: TerminalEvent) => void) | null;
-  /** The agent a setup terminal installs when Return is pressed. */
-  installs?: SessionProvider;
+  /** The onboarding action a setup terminal completes when Return is pressed. */
+  setupTarget?: SetupTarget;
 }
 const terminals: MockTerminal[] = [];
 /** The terminal serving each stream's preview. */
@@ -363,6 +373,15 @@ const mockAgents: AgentTools = {
   pi: null,
   agy: "/Users/demo/.local/bin/agy",
 };
+const mockAgentAuth: Record<keyof AgentTools, ToolAuthStatus | null> = {
+  codex: null,
+  claude: "signed_in",
+  pi: null,
+  agy: "signed_out",
+};
+let mockGit: string | null = "/Library/Developer/CommandLineTools/usr/bin/git";
+let mockGhPath: string | null = "/opt/homebrew/bin/gh";
+let mockGhAuth: ToolAuthStatus | null = "signed_out";
 
 const encode = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
 
@@ -3373,6 +3392,105 @@ function execute(action: Action, notify = true): ActionOutcome {
         deviceIdentity = { ...deviceIdentity, name: trimmed };
         return { type: "device_renamed", device: { ...deviceIdentity } };
       }
+      case "set_remote_access_config": {
+        const nextPort = action.port ?? remoteAccessState.config.port;
+        if (nextPort < 1 || nextPort > 65535)
+          fail({ kind: "invalid", message: "Port must be between 1 and 65535." });
+        remoteAccessState = {
+          ...remoteAccessState,
+          config: { enabled: action.enabled, port: nextPort, updatedAt: Date.now() },
+          activePairingCode: action.enabled ? remoteAccessState.activePairingCode : null,
+        };
+        return { type: "remote_access_config_saved", config: { ...remoteAccessState.config } };
+      }
+      case "create_pairing_code": {
+        if (!remoteAccessState.config.enabled)
+          fail({
+            kind: "invalid",
+            message: "Turn on remote access before generating a pairing code.",
+          });
+        const createdAt = Date.now();
+        const expiresAt = createdAt + 5 * 60 * 1000;
+        remoteAccessState = {
+          ...remoteAccessState,
+          activePairingCode: { createdAt, expiresAt },
+        };
+        return {
+          type: "pairing_code_created",
+          code: "MOCK-CODE",
+          createdAt,
+          expiresAt,
+        };
+      }
+      case "cancel_pairing_code":
+        remoteAccessState = { ...remoteAccessState, activePairingCode: null };
+        return { type: "pairing_code_cancelled" };
+      case "revoke_paired_device": {
+        const existing = remoteAccessState.pairedDevices.find(
+          (device) => device.deviceId === action.deviceId,
+        );
+        if (!existing)
+          fail({
+            kind: "not_found",
+            message: `Paired device ${action.deviceId} does not exist`,
+          });
+        remoteAccessState = {
+          ...remoteAccessState,
+          pairedDevices: remoteAccessState.pairedDevices.filter(
+            (device) => device.deviceId !== action.deviceId,
+          ),
+        };
+        return { type: "paired_device_revoked", device: { ...existing } };
+      }
+      case "save_remote_host": {
+        if (action.deviceId === deviceIdentity.id)
+          fail({ kind: "invalid", message: "This device cannot be saved as a remote host." });
+        const trimmedName = action.name.trim();
+        if (trimmedName.length === 0) fail({ kind: "invalid", message: "A device needs a name." });
+        const now = Date.now();
+        const existing = remoteAccessState.remoteHosts.find(
+          (host) => host.deviceId === action.deviceId,
+        );
+        if (!existing && (action.token === null || action.token.trim().length === 0))
+          fail({
+            kind: "invalid",
+            message: "A bearer token is required when saving a new remote host.",
+          });
+        const saved = {
+          deviceId: action.deviceId,
+          name: trimmedName,
+          address: action.address?.trim() ?? null,
+          tailscaleNodeId: action.tailscaleNodeId?.trim() ?? null,
+          pairedAt: existing && action.token === null ? existing.pairedAt : now,
+          lastConnectedAt: existing?.lastConnectedAt ?? null,
+          updatedAt: now,
+        };
+        remoteAccessState = {
+          ...remoteAccessState,
+          remoteHosts: [
+            saved,
+            ...remoteAccessState.remoteHosts.filter((host) => host.deviceId !== action.deviceId),
+          ],
+        };
+        return { type: "remote_host_saved", host: { ...saved } };
+      }
+      case "remove_remote_host": {
+        const exists = remoteAccessState.remoteHosts.some(
+          (host) => host.deviceId === action.deviceId,
+        );
+        if (!exists)
+          fail({
+            kind: "not_found",
+            message: `Remote host ${action.deviceId} does not exist`,
+          });
+        remoteAccessState = {
+          ...remoteAccessState,
+          remoteHosts: remoteAccessState.remoteHosts.filter(
+            (host) => host.deviceId !== action.deviceId,
+          ),
+        };
+        return { type: "remote_host_removed", deviceId: action.deviceId };
+      }
       case "register_repository": {
         if (!action.path.startsWith("/"))
           fail({ kind: "invalid", message: "Choose a folder by its full path." });
@@ -4461,13 +4579,27 @@ function execute(action: Action, notify = true): ActionOutcome {
         };
       }
       case "open_setup_terminal": {
-        // The core's commands; the fake shell only echoes them.
-        const command = {
-          codex: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
-          claude_code: "curl -fsSL https://claude.ai/install.sh | bash",
-          pi: "curl -fsSL https://pi.dev/install.sh | sh",
-          antigravity: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        }[action.agent];
+        const { target } = action;
+        const command =
+          target.kind === "install_agent"
+            ? {
+                codex: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+                claude_code: "curl -fsSL https://claude.ai/install.sh | bash",
+                pi: "curl -fsSL https://pi.dev/install.sh | sh",
+                antigravity: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+              }[target.agent]
+            : target.kind === "sign_in_agent"
+              ? {
+                  codex: "codex login",
+                  claude_code: "claude auth login",
+                  pi: "pi",
+                  antigravity: "agy login",
+                }[target.agent]
+              : target.kind === "install_git"
+                ? "xcode-select --install"
+                : target.kind === "install_github_cli"
+                  ? "brew install gh"
+                  : "gh auth login";
         const session: TerminalSession = {
           id: crypto.randomUUID(),
           // A setup terminal belongs to no stream.
@@ -4485,7 +4617,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           session,
           output: "",
           viewer: null,
-          installs: action.agent,
+          setupTarget: target,
         };
         terminals.unshift(terminal);
         terminalOutput(
@@ -4495,7 +4627,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         return {
           type: "setup_terminal_opened",
           terminalId: session.id,
-          agent: action.agent,
+          target,
           command,
         };
       }
@@ -7498,6 +7630,7 @@ export const mockBackend: Backend = {
   dispatch: (action) => delay(() => execute(action, false)),
   settings: () => delay(() => settings),
   deviceIdentity: () => delay(() => ({ ...deviceIdentity })),
+  remoteAccessState: () => delay(() => structuredClone(remoteAccessState)),
   launchTelemetryStatus: () =>
     delay(() => ({
       state: { type: "local_build" as const },
@@ -7843,13 +7976,33 @@ export const mockBackend: Backend = {
     const terminal = terminals.find((t) => t.session.id === terminalId);
     if (
       terminal?.session.endedAt === null &&
-      terminal.installs !== undefined &&
+      terminal.setupTarget !== undefined &&
       data.includes("\r")
     ) {
-      const command = SESSION_PROVIDERS[terminal.installs].command;
-      const bin = `/Users/demo/.local/bin/${command}`;
-      mockAgents[command] = bin;
-      terminalOutput(terminal, `\r\nInstalled ${bin}`);
+      const target = terminal.setupTarget;
+      if (target.kind === "install_agent") {
+        const command = SESSION_PROVIDERS[target.agent].command;
+        const bin = `/Users/demo/.local/bin/${command}`;
+        mockAgents[command] = bin;
+        mockAgentAuth[command] = "signed_out";
+        terminalOutput(terminal, `\r\nInstalled ${bin}`);
+      } else if (target.kind === "sign_in_agent") {
+        const command = SESSION_PROVIDERS[target.agent].command;
+        mockAgents[command] ??= `/Users/demo/.local/bin/${command}`;
+        mockAgentAuth[command] = "signed_in";
+        terminalOutput(terminal, `\r\nSigned in to ${SESSION_PROVIDERS[target.agent].name}`);
+      } else if (target.kind === "install_git") {
+        mockGit = "/Library/Developer/CommandLineTools/usr/bin/git";
+        terminalOutput(terminal, "\r\nInstalled Command Line Tools");
+      } else if (target.kind === "install_github_cli") {
+        mockGhPath = "/opt/homebrew/bin/gh";
+        mockGhAuth = "signed_out";
+        terminalOutput(terminal, "\r\nInstalled /opt/homebrew/bin/gh");
+      } else {
+        mockGhPath ??= "/opt/homebrew/bin/gh";
+        mockGhAuth = "signed_in";
+        terminalOutput(terminal, "\r\nLogged in to github.com");
+      }
     }
     if (terminal?.session.endedAt === null) {
       terminalOutput(terminal, data.replace(/\r/g, `\r\n${terminal.session.cwd} $ `));
@@ -8114,6 +8267,16 @@ export const mockBackend: Backend = {
       codex: null,
     })),
   agentTools: () => delay(() => ({ ...mockAgents })),
+  setupStatus: () =>
+    delay((): SetupStatus => ({
+      codex: { path: mockAgents.codex, auth: mockAgentAuth.codex },
+      claude: { path: mockAgents.claude, auth: mockAgentAuth.claude },
+      pi: { path: mockAgents.pi, auth: mockAgentAuth.pi },
+      agy: { path: mockAgents.agy, auth: mockAgentAuth.agy },
+      git: mockGit,
+      gh: { path: mockGhPath, auth: mockGhAuth },
+      canInstallGh: true,
+    })),
   runningSetupTerminals: () =>
     delay(() =>
       terminals

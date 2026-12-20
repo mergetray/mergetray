@@ -237,6 +237,36 @@ pub enum Action {
     RenameDevice {
         name: String,
     },
+    /// Enable or disable host remote access and optionally update its listen port.
+    SetRemoteAccessConfig {
+        enabled: bool,
+        #[serde(default)]
+        port: Option<u16>,
+    },
+    /// Generate a fresh one-time pairing code (replaces any active code).
+    CreatePairingCode,
+    /// Cancel any currently active one-time pairing code.
+    CancelPairingCode,
+    /// Revoke a paired client device so its bearer token is immediately rejected.
+    RevokePairedDevice {
+        device_id: DeviceId,
+    },
+    /// Save or update a remote host on this client. Omit `token` when updating an
+    /// existing host to keep its current bearer token.
+    SaveRemoteHost {
+        device_id: DeviceId,
+        name: String,
+        #[serde(default)]
+        address: Option<String>,
+        #[serde(default)]
+        tailscale_node_id: Option<String>,
+        #[serde(default)]
+        token: Option<String>,
+    },
+    /// Remove a saved remote host and its stored bearer token.
+    RemoveRemoteHost {
+        device_id: DeviceId,
+    },
     /// Register the user's existing local clone as a repository.
     RegisterRepository {
         path: String,
@@ -618,10 +648,10 @@ pub enum Action {
         stream_id: StreamId,
         setup: crate::previews::PreviewSetup,
     },
-    /// Start a shell in the home folder, outside any stream, with the agent's
-    /// install command typed in for the person to run.
+    /// Start a shell in the home folder, outside any stream, with an install or
+    /// sign-in command typed in for the person to run.
     OpenSetupTerminal {
-        agent: SessionProvider,
+        target: crate::setup::SetupTarget,
         rows: u16,
         cols: u16,
     },
@@ -1208,6 +1238,21 @@ impl Action {
                 "externalId": external_id,
             })
             .to_string(),
+            Self::SaveRemoteHost {
+                device_id,
+                name,
+                address,
+                tailscale_node_id,
+                token,
+            } => serde_json::json!({
+                "type": "save_remote_host",
+                "deviceId": device_id,
+                "name": name,
+                "address": address,
+                "tailscaleNodeId": tailscale_node_id,
+                "token": token.as_ref().filter(|token| !token.trim().is_empty()).map(|_| "[redacted]"),
+            })
+            .to_string(),
             Self::SaveTaskDefinition { .. }
             | Self::DeleteTaskDefinition { .. }
             | Self::SetTaskMapping { .. }
@@ -1216,6 +1261,11 @@ impl Action {
             | Self::SetSettings { .. }
             | Self::SetAgentPreference { .. }
             | Self::RenameDevice { .. }
+            | Self::SetRemoteAccessConfig { .. }
+            | Self::CreatePairingCode
+            | Self::CancelPairingCode
+            | Self::RevokePairedDevice { .. }
+            | Self::RemoveRemoteHost { .. }
             | Self::RegisterRepository { .. }
             | Self::RemoveRepository { .. }
             | Self::SetRepositoryCommands { .. }
@@ -1397,6 +1447,24 @@ pub enum ActionOutcome {
     DeviceRenamed {
         device: crate::device::DeviceIdentity,
     },
+    RemoteAccessConfigSaved {
+        config: crate::remote_access::RemoteAccessConfig,
+    },
+    PairingCodeCreated {
+        code: String,
+        created_at: Timestamp,
+        expires_at: Timestamp,
+    },
+    PairingCodeCancelled,
+    PairedDeviceRevoked {
+        device: crate::remote_access::PairedDevice,
+    },
+    RemoteHostSaved {
+        host: crate::remote_access::RemoteHost,
+    },
+    RemoteHostRemoved {
+        device_id: DeviceId,
+    },
     RepositoryRegistered {
         repository: Repository,
     },
@@ -1531,7 +1599,7 @@ pub enum ActionOutcome {
     /// The setup terminal is running with `command` typed in.
     SetupTerminalOpened {
         terminal_id: TerminalId,
-        agent: SessionProvider,
+        target: crate::setup::SetupTarget,
         command: String,
     },
     SetupTerminalClosed {
@@ -1669,6 +1737,12 @@ impl ActionOutcome {
             | Self::SetupTerminalClosed { .. }
             | Self::SettingsSaved { .. }
             | Self::DeviceRenamed { .. }
+            | Self::RemoteAccessConfigSaved { .. }
+            | Self::PairingCodeCreated { .. }
+            | Self::PairingCodeCancelled
+            | Self::PairedDeviceRevoked { .. }
+            | Self::RemoteHostSaved { .. }
+            | Self::RemoteHostRemoved { .. }
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
             | Self::PageStylesEdited { .. }
@@ -1696,6 +1770,92 @@ impl ActionOutcome {
     pub fn repository_id(&self) -> Option<RepositoryId> {
         let (stream, repository_id) = self.scope();
         repository_id.or_else(|| stream.and_then(|stream| stream.repository_id))
+    }
+
+    /// The outcome as the action log records it. One-time secrets stay out.
+    pub fn logged_outcome(&self) -> Result<String, serde_json::Error> {
+        match self {
+            Self::PairingCodeCreated {
+                created_at,
+                expires_at,
+                ..
+            } => Ok(serde_json::json!({
+                "type": "pairing_code_created",
+                "code": "[redacted]",
+                "createdAt": created_at,
+                "expiresAt": expires_at,
+            })
+            .to_string()),
+            Self::ReviewHistoryChanged { .. }
+            | Self::ReviewCommentsChanged { .. }
+            | Self::SourcesReadChanged { .. }
+            | Self::UpdateStatusChanged { .. }
+            | Self::TaskDefinitionSaved { .. }
+            | Self::TaskMappingSaved { .. }
+            | Self::SettingsSaved { .. }
+            | Self::DeviceRenamed { .. }
+            | Self::RemoteAccessConfigSaved { .. }
+            | Self::PairingCodeCancelled
+            | Self::PairedDeviceRevoked { .. }
+            | Self::RemoteHostSaved { .. }
+            | Self::RemoteHostRemoved { .. }
+            | Self::RepositoryRegistered { .. }
+            | Self::RepositoryRemoved { .. }
+            | Self::RepositoryCommandsSaved { .. }
+            | Self::RepositoryAgentConfigTrustSaved { .. }
+            | Self::RepositoryExcludedFilesSaved { .. }
+            | Self::StreamCreated { .. }
+            | Self::OracleStreamReady { .. }
+            | Self::StreamEdited { .. }
+            | Self::ContextImageAdded { .. }
+            | Self::StreamMoved { .. }
+            | Self::ParentSet { .. }
+            | Self::StreamWorkflowSet { .. }
+            | Self::BuildingStarted { .. }
+            | Self::InvolvementSet { .. }
+            | Self::AttentionSet { .. }
+            | Self::NoteSet { .. }
+            | Self::WorkTypeSet { .. }
+            | Self::ContextChanged { .. }
+            | Self::AgentContextEdited { .. }
+            | Self::ContextCommentsChanged { .. }
+            | Self::ChangesCommitted { .. }
+            | Self::PageStylesEdited { .. }
+            | Self::StagingChanged { .. }
+            | Self::StreamDiscarded { .. }
+            | Self::SourceLinked { .. }
+            | Self::SourceUnlinked { .. }
+            | Self::SourceRefreshed { .. }
+            | Self::CommentStateSet { .. }
+            | Self::EnvironmentReady { .. }
+            | Self::EnvironmentRetired { .. }
+            | Self::EnvironmentPulled { .. }
+            | Self::TerminalOpened { .. }
+            | Self::TerminalClosed { .. }
+            | Self::PreviewStopped { .. }
+            | Self::SetupTerminalOpened { .. }
+            | Self::SetupTerminalClosed { .. }
+            | Self::SessionStarted { .. }
+            | Self::SessionUpdated { .. }
+            | Self::SessionMessageQueued { .. }
+            | Self::SessionSuggestion { .. }
+            | Self::PullRequestRecorded { .. }
+            | Self::WorktreeRemoved { .. }
+            | Self::WorktreesPruned { .. }
+            | Self::WorktreesCleanedUp { .. }
+            | Self::TriggerSaved { .. }
+            | Self::TriggerDeleted { .. }
+            | Self::TriggerSourceSaved { .. }
+            | Self::TriggerSourceDeleted { .. }
+            | Self::WorkflowRunUpdated { .. }
+            | Self::RepositoryWorkflowSet { .. }
+            | Self::StreamRunUpdated { .. }
+            | Self::SharedNodeSaved { .. }
+            | Self::SharedNodeArchived { .. }
+            | Self::TaskDefinitionDeleted { .. }
+            | Self::WorkflowSaved { .. }
+            | Self::ExternalEventReceived { .. } => serde_json::to_string(self),
+        }
     }
 }
 

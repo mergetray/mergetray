@@ -103,8 +103,8 @@ pub struct CoreDeps {
 impl CoreDeps {
     /// Real tools, `gh`-backed GitHub access, the system clock, and the user's shell.
     pub fn system(tools: ToolPaths, worktrees_root: PathBuf) -> Self {
-        let github = GhCli::new(tools.gh.clone(), tools.path_env.clone());
         let shell = PathBuf::from(crate::tools::env::user_shell());
+        let github = GhCli::discovering(tools.gh.clone(), tools.path_env.clone(), shell.clone());
         Self {
             tools,
             github: Arc::new(github),
@@ -664,6 +664,27 @@ impl Core {
             Action::SetSettings { settings } => self.set_settings(id, &settings),
             Action::SetAgentPreference { preference } => self.set_agent_preference(id, preference),
             Action::RenameDevice { name } => self.rename_device(id, &name),
+            Action::SetRemoteAccessConfig { enabled, port } => {
+                self.set_remote_access_config(id, enabled, port)
+            }
+            Action::CreatePairingCode => self.create_pairing_code(id),
+            Action::CancelPairingCode => self.cancel_pairing_code(id),
+            Action::RevokePairedDevice { device_id } => self.revoke_paired_device(id, device_id),
+            Action::SaveRemoteHost {
+                device_id,
+                name,
+                address,
+                tailscale_node_id,
+                token,
+            } => self.save_remote_host(
+                id,
+                device_id,
+                &name,
+                address.as_deref(),
+                tailscale_node_id.as_deref(),
+                token.as_deref(),
+            ),
+            Action::RemoveRemoteHost { device_id } => self.remove_remote_host(id, device_id),
             Action::SaveTaskDefinition {
                 id: definition_id,
                 expected_revision,
@@ -1022,8 +1043,8 @@ impl Core {
                 Some(tx) => self.save_preview_setup_in_tx(tx, id, stream_id, &setup),
                 None => self.save_preview_setup(id, stream_id, &setup),
             },
-            Action::OpenSetupTerminal { agent, rows, cols } => {
-                self.open_setup_terminal(id, agent, rows, cols)
+            Action::OpenSetupTerminal { target, rows, cols } => {
+                self.open_setup_terminal(id, target, rows, cols)
             }
             Action::CloseSetupTerminal { terminal_id } => {
                 self.close_setup_terminal(id, terminal_id)

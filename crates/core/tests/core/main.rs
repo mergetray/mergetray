@@ -44,6 +44,7 @@ mod previews;
 mod pull_request_page;
 mod pulls;
 mod reading;
+mod remote_access;
 mod repositories;
 mod request;
 mod review_comments;
@@ -940,6 +941,7 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
     // Isolate all core git invocations from the contributor's real ~/.gitconfig.
     tools.isolate_git_config();
     // Never the real Codex, Claude Code, or Pi: tests talk to scripted stand-ins.
+    tools.gh = None;
     tools.codex = Some(env!("CARGO_BIN_EXE_fake-codex-app-server").into());
     tools.claude = Some(env!("CARGO_BIN_EXE_fake-claude").into());
     tools.agy = Some(env!("CARGO_BIN_EXE_fake-agy").into());
@@ -974,6 +976,13 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
             codex: "echo \"codex-$((40 + 2))\"".to_owned(),
             claude_code: "echo \"claude-$((40 + 2))\"".to_owned(),
             pi: "echo \"pi-$((40 + 2))\"".to_owned(),
+            sign_in_codex: "echo login-codex".to_owned(),
+            sign_in_claude_code: "echo login-claude".to_owned(),
+            sign_in_pi: "echo login-pi".to_owned(),
+            sign_in_antigravity: "echo login-agy".to_owned(),
+            install_git: "echo install-git".to_owned(),
+            install_github_cli: "echo install-gh".to_owned(),
+            sign_in_github_cli: "echo login-gh".to_owned(),
         },
         codex_home: Some(worktrees_root.join(".codex-home")),
         default_device_name: None,

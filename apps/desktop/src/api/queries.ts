@@ -51,6 +51,7 @@ export const queryKeys = {
   repositories: ["repositories"] as const,
   settings: ["settings"] as const,
   deviceIdentity: ["device-identity"] as const,
+  remoteAccessState: ["remote-access-state"] as const,
   pullRequests: ["pull-requests"] as const,
   streams: ["streams"] as const,
   oracleStream: ["oracle-stream"] as const,
@@ -64,6 +65,7 @@ export const queryKeys = {
   diagnostics: ["diagnostics"] as const,
   launchTelemetryStatus: ["launch-telemetry-status"] as const,
   agentTools: ["agent-tools"] as const,
+  setupStatus: ["setup-status"] as const,
   runningSetupTerminals: ["running-setup-terminals"] as const,
   worktrees: ["worktrees"] as const,
   runningTerminals: ["running-terminals"] as const,
@@ -99,6 +101,12 @@ export function useSettings() {
 
 export const useDeviceIdentity = () =>
   useQuery({ queryKey: queryKeys.deviceIdentity, queryFn: () => backend.deviceIdentity() });
+
+export const useRemoteAccessState = () =>
+  useQuery({
+    queryKey: queryKeys.remoteAccessState,
+    queryFn: () => backend.remoteAccessState(),
+  });
 
 export const usePullRequests = () =>
   useQuery({ queryKey: queryKeys.pullRequests, queryFn: () => backend.listPullRequests() });
@@ -209,8 +217,7 @@ export function useStreamDetail(id: StreamId) {
     previousActivity.current = { id, workingSessions, totalTurns };
     if (
       hasEnvironment &&
-      prev !== null &&
-      prev.id === id &&
+      prev?.id === id &&
       workingSessions === 0 &&
       (prev.workingSessions > 0 || totalTurns !== prev.totalTurns)
     ) {
@@ -372,10 +379,19 @@ export const useDiagnostics = () =>
  * Where Codex and Claude Code are now. Asked again whenever the window
  * regains focus, since a person may have just installed one elsewhere.
  */
-export const useAgentTools = () =>
+export const useAgentTools = (enabled = true) =>
   useQuery({
     queryKey: queryKeys.agentTools,
     queryFn: () => backend.agentTools(),
+    refetchOnWindowFocus: "always",
+    enabled,
+  });
+
+/** Live onboarding status of coding agents, Git, and GitHub CLI. */
+export const useSetupStatus = () =>
+  useQuery({
+    queryKey: queryKeys.setupStatus,
+    queryFn: () => backend.setupStatus(),
     refetchOnWindowFocus: "always",
   });
 
@@ -640,7 +656,8 @@ function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Actio
   if (head === queryKeys.mergeMethods("")[0]) return MERGE_METHODS_ACTIONS.has(action.type);
   if (head === queryKeys.reviewers("")[0]) return REVIEWERS_ACTIONS.has(action.type);
   if (head === queryKeys.appUpdateStatus[0]) return APP_UPDATE_ACTIONS.has(action.type);
-  if (head === queryKeys.agentTools[0]) return AGENT_TOOLS_ACTIONS.has(action.type);
+  if (head === queryKeys.agentTools[0] || head === queryKeys.setupStatus[0])
+    return AGENT_TOOLS_ACTIONS.has(action.type);
   if (head === "workflow-validation") return WORKFLOW_VALIDATION_ACTIONS.has(action.type);
   if (head === queryKeys.environment("")[0]) {
     return ENVIRONMENT_ACTIONS.has(action.type) && matchesActionStream(queryKey, action);
@@ -923,6 +940,7 @@ const STATE_REFRESH_SKIP = new Set<string>([
   queryKeys.diagnostics[0],
   queryKeys.models("codex")[0],
   queryKeys.agentTools[0],
+  queryKeys.setupStatus[0],
   queryKeys.appUpdateStatus[0],
   queryKeys.observationTools[0],
   queryKeys.mergeMethods("")[0],

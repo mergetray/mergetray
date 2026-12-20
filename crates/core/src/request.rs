@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::actions::{Action, ActionOutcome, ActionRecord, Actor};
 use crate::context::ContextVersion;
+use crate::device::DeviceIdentity;
 use crate::error::CoreError;
 use crate::ids::{RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId};
 use crate::metrics::{Metrics, MetricsQuery};
@@ -20,10 +21,11 @@ use crate::queries::{
     Diagnostics, EnvironmentInspection, RepositoryInspection, RepositoryView, RunningTerminal,
     SessionDetail, SessionSummary, SourceResolution, StreamDetail, StreamSummary,
 };
+use crate::remote_access::RemoteAccessState;
 use crate::service::Core;
 use crate::sessions::{ModelOption, ObservationTool, PromptCommand, PromptFile, SessionProvider};
 use crate::settings::Settings;
-use crate::setup::AgentTools;
+use crate::setup::{AgentTools, SetupStatus};
 use crate::stream_code::{CodeScope, StreamCode};
 use crate::triggers::{TriggerDelivery, TriggerSummary};
 use crate::updates::UpdateStatus;
@@ -59,6 +61,8 @@ pub enum Request {
         action: Box<Action>,
     },
     Settings,
+    DeviceIdentity,
+    RemoteAccessState,
     UpdateStatus,
     ListRepositories,
     ListMergeMethods {
@@ -183,6 +187,7 @@ pub enum Request {
     },
     Diagnostics,
     AgentTools,
+    SetupStatus,
     RunningSetupTerminals,
     Worktrees,
     RunningTerminals,
@@ -194,6 +199,8 @@ pub enum Request {
 pub enum Response {
     ActionOutcome(Box<ActionOutcome>),
     Settings(Box<Settings>),
+    DeviceIdentity(DeviceIdentity),
+    RemoteAccessState(Box<RemoteAccessState>),
     UpdateStatus(UpdateStatus),
     Repositories(Vec<RepositoryView>),
     MergeMethods(MergeMethods),
@@ -231,6 +238,7 @@ pub enum Response {
     PromptFiles(Vec<PromptFile>),
     Diagnostics(Box<Diagnostics>),
     AgentTools(AgentTools),
+    SetupStatus(SetupStatus),
     RunningSetupTerminals(Vec<TerminalId>),
     Worktrees(WorktreesView),
     RunningTerminals(Vec<RunningTerminal>),
@@ -244,6 +252,8 @@ impl Response {
         match self {
             Self::ActionOutcome(value) => serde_json::to_value(value),
             Self::Settings(value) => serde_json::to_value(value),
+            Self::DeviceIdentity(value) => serde_json::to_value(value),
+            Self::RemoteAccessState(value) => serde_json::to_value(value),
             Self::UpdateStatus(value) => serde_json::to_value(value),
             Self::Repositories(value) => serde_json::to_value(value),
             Self::MergeMethods(value) => serde_json::to_value(value),
@@ -281,6 +291,7 @@ impl Response {
             Self::PromptFiles(value) => serde_json::to_value(value),
             Self::Diagnostics(value) => serde_json::to_value(value),
             Self::AgentTools(value) => serde_json::to_value(value),
+            Self::SetupStatus(value) => serde_json::to_value(value),
             Self::RunningSetupTerminals(value) => serde_json::to_value(value),
             Self::Worktrees(value) => serde_json::to_value(value),
             Self::RunningTerminals(value) => serde_json::to_value(value),
@@ -302,6 +313,10 @@ impl Core {
                 Response::ActionOutcome(Box::new(self.dispatch(Actor::Human, *action)?))
             }
             Request::Settings => Response::Settings(Box::new(self.settings()?)),
+            Request::DeviceIdentity => Response::DeviceIdentity(self.device_identity()?),
+            Request::RemoteAccessState => {
+                Response::RemoteAccessState(Box::new(self.remote_access_state()?))
+            }
             Request::UpdateStatus => Response::UpdateStatus(self.update_status()?),
             Request::ListRepositories => Response::Repositories(self.list_repositories()?),
             Request::ListMergeMethods { stream_id } => {
@@ -416,6 +431,7 @@ impl Core {
             } => Response::PromptFiles(self.search_prompt_files(stream_id, provider, &query)?),
             Request::Diagnostics => Response::Diagnostics(Box::new(self.diagnostics())),
             Request::AgentTools => Response::AgentTools(self.agent_tools()),
+            Request::SetupStatus => Response::SetupStatus(self.setup_status()),
             Request::RunningSetupTerminals => {
                 Response::RunningSetupTerminals(self.running_setup_terminals()?)
             }

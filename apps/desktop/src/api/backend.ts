@@ -8,8 +8,10 @@ import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
 import type { ContextVersion } from "../bindings/ContextVersion";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
+import type { RemoteAccessState } from "../bindings/RemoteAccessState";
 import type { ApiError } from "../bindings/ApiError";
 import type { AgentTools } from "../bindings/AgentTools";
+import type { SetupStatus } from "../bindings/SetupStatus";
 import type { Diagnostics } from "../bindings/Diagnostics";
 import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
 import type { StreamPreview } from "../bindings/StreamPreview";
@@ -136,6 +138,7 @@ export interface Backend {
   dispatch(action: Action): Promise<ActionOutcome>;
   settings(): Promise<Settings>;
   deviceIdentity(): Promise<DeviceIdentity>;
+  remoteAccessState(): Promise<RemoteAccessState>;
   launchTelemetryStatus(): Promise<LaunchTelemetryStatus>;
   updateStatus(): Promise<import("../bindings/UpdateStatus").UpdateStatus>;
   listRepositories(): Promise<RepositoryView[]>;
@@ -218,6 +221,8 @@ export interface Backend {
   diagnostics(): Promise<Diagnostics>;
   /** Looks for Codex and Claude Code again, so one installed since startup is found. */
   agentTools(): Promise<AgentTools>;
+  /** Live onboarding status of coding agents, Git, and GitHub CLI. */
+  setupStatus(): Promise<SetupStatus>;
   /** Setup terminals whose shell is still running. */
   runningSetupTerminals(): Promise<TerminalId[]>;
   /** Every worktree MergeTray can see, sorted by what to do about it. Runs git. */

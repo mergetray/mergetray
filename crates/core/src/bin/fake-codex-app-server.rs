@@ -766,6 +766,11 @@ impl Server {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().map(String::as_str).collect::<Vec<_>>() == ["login", "status"] {
+        let _written = writeln!(std::io::stdout(), "Logged in using ChatGPT");
+        return;
+    }
     let mut server = Server {
         out: std::io::stdout(),
         next: 0,

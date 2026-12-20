@@ -5,7 +5,7 @@ import { AppUpdates } from "./components/AppUpdates";
 import { overviewOrder, takeInbox, type InboxWalk } from "./lib/overview";
 import type { ReadSource } from "./bindings/ReadSource";
 import type { ReadinessTarget } from "./bindings/ReadinessTarget";
-import { agentPath, initializeAgent, rememberAgent, rememberedAgent } from "./lib/agentPreference";
+import { useDefaultAgentSync } from "./lib/useDefaultAgentSync";
 import {
   lazy,
   Suspense,
@@ -34,6 +34,7 @@ import type { Action } from "./bindings/Action";
 import type { ApiError } from "./bindings/ApiError";
 import type { RepositoryId } from "./bindings/RepositoryId";
 import type { LinearHandoff } from "./bindings/LinearHandoff";
+import type { Stream } from "./bindings/Stream";
 import type { StreamId } from "./bindings/StreamId";
 import type { StreamSummary } from "./bindings/StreamSummary";
 import { AutomateHome } from "./components/AutomateView";
@@ -82,6 +83,7 @@ import {
 } from "./lib/history";
 import { WEBSITE_DEMO } from "./lib/websiteDemo";
 import { readStored, writeStored } from "./lib/storage";
+import { archivedElsewhere } from "./lib/archivedElsewhere";
 import { handleSubmitShortcut } from "./lib/submitShortcut";
 import type { AutomateTab } from "./lib/workflow/automate";
 import {
@@ -195,27 +197,7 @@ export function App() {
   const streams = useStreams();
   const workflows = useWorkflows();
   const settings = useSettings();
-  const diagnostics = useDiagnostics();
-  const { mutate: saveAgent } = useDispatch(undefined, { errorNotice: "global" });
-  const initializedAgent = useRef(false);
-  useEffect(() => {
-    const current = settings.data;
-    const tools = diagnostics.data?.tools;
-    if (!current || !tools) return;
-    if (current.defaultAgent !== null) {
-      rememberAgent(current.defaultAgent);
-      return;
-    }
-    if (initializedAgent.current) return;
-    initializeAgent(tools);
-    const agent = rememberedAgent(tools);
-    if (agentPath(tools, agent) === null) return;
-    initializedAgent.current = true;
-    saveAgent({
-      type: "set_agent_preference",
-      preference: { type: "default_agent", provider: agent },
-    });
-  }, [diagnostics.data?.tools, saveAgent, settings.data]);
+  useDefaultAgentSync();
   useSnoozeWakeups(streams.data);
 
   useEffect(() => {
@@ -496,6 +478,22 @@ export function App() {
     });
   }
 
+  // A stream archived while you're in it (a workflow closing a merged pull
+  // request, an agent, sync) leaves for the overview.
+  const viewedStream =
+    view.kind === "stream"
+      ? (streams.data?.find((summary) => summary.stream.id === view.id)?.stream ?? null)
+      : null;
+  const lastViewedStream = useRef<Stream | null>(null);
+  useEffect(() => {
+    const before = lastViewedStream.current;
+    lastViewedStream.current = viewedStream;
+    if (!archivedElsewhere(before, viewedStream)) return;
+    leaveWorkflow(() => {
+      setHistory((current) => pushEntry(current, { kind: "home" }, historyKey));
+    });
+  }, [viewedStream, leaveWorkflow]);
+
   // Leaving a new stream nobody put anything in discards it: its sidebar row
   // goes up in smoke first. A save made just before leaving lands first; the
   // core refuses if anything is in it by then, and the row comes back.
@@ -723,6 +721,7 @@ export function App() {
         onOpenSource={openInboxStream}
         repositories={repositories.data ?? []}
         streams={streams.data ?? []}
+        streamsLoading={streams.isPending}
         onSelectStream={(id) => {
           navigate({ kind: "stream", id });
         }}
