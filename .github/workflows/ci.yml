@@ -1,14 +1,13 @@
 name: CI
 
 # Pull requests run only the lanes their changed files need (scripts/ci-changes.mjs).
-# Pushes to main and manual runs run every lane. Only the desktop Rust lane needs macOS.
+# Merge queue groups and manual runs run every lane. Only the desktop Rust lane needs macOS.
 # The `check` job is the required status check: keep it, and don't add a paths
 # filter under `on:`, or pull requests it skips would wait for it forever.
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -54,7 +53,8 @@ jobs:
   rust-core:
     needs: changes
     if: needs.changes.outputs.rust-core == 'true'
-    runs-on: ubuntu-26.04
+    # Use Blacksmith for non-fork mergetray/mergetray runs (staff/merge queue); fork PRs and forks fall back to GitHub-hosted ubuntu-26.04.
+    runs-on: ${{ github.repository == 'mergetray/mergetray' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'mergetray/mergetray') && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-26.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,28 +76,11 @@ jobs:
       - name: Check
         run: ./scripts/check.sh --lane rust-core
 
-  rustfmt:
+  rust-desktop:
     needs: changes
     if: needs.changes.outputs.rust-desktop == 'true'
-    # Fail fast on Linux before requesting a macOS runner.
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust from rust-toolchain.toml
-        run: rustup show active-toolchain
-
-      - name: Check
-        run: ./scripts/check.sh --lane rustfmt
-
-  rust-desktop:
-    needs: [changes, rustfmt]
-    if: needs.changes.outputs.rust-desktop == 'true'
     # mergetray-desktop builds only on macOS.
-    # Use Blacksmith for non-fork mergetray/mergetray runs (staff/main); fork PRs and forks fall back to GitHub-hosted macos-15.
+    # Use Blacksmith for non-fork mergetray/mergetray runs (staff/merge queue); fork PRs and forks fall back to GitHub-hosted macos-15.
     runs-on: ${{ github.repository == 'mergetray/mergetray' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'mergetray/mergetray') && 'blacksmith-6vcpu-macos-26' || 'macos-15' }}
     timeout-minutes: 45
     steps:
@@ -119,7 +102,8 @@ jobs:
   desktop:
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
-    runs-on: ubuntu-26.04
+    # Use Blacksmith for non-fork mergetray/mergetray runs (staff/merge queue); fork PRs and forks fall back to GitHub-hosted ubuntu-26.04.
+    runs-on: ${{ github.repository == 'mergetray/mergetray' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'mergetray/mergetray') && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-26.04' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,7 +176,7 @@ jobs:
 
   check:
     if: always()
-    needs: [changes, rustfmt, rust-core, rust-desktop, desktop, website, licenses]
+    needs: [changes, rust-core, rust-desktop, desktop, website, licenses]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
