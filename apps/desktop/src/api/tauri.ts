@@ -92,6 +92,7 @@ export const tauriBackend: Backend = {
     call("search_prompt_files", { streamId, provider, query }),
   diagnostics: () => call("diagnostics"),
   agentTools: () => call("agent_tools"),
+  setupStatus: () => call("setup_status"),
   runningSetupTerminals: () => call("running_setup_terminals"),
   worktrees: () => call("worktrees"),
   runningTerminals: () => call("running_terminals"),

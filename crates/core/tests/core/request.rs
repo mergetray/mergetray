@@ -223,6 +223,7 @@ fn session_and_diagnostics_wire_samples(
         ),
         (Request::Diagnostics, json!({"method": "diagnostics"})),
         (Request::AgentTools, json!({"method": "agent_tools"})),
+        (Request::SetupStatus, json!({"method": "setup_status"})),
         (
             Request::RunningSetupTerminals,
             json!({"method": "running_setup_terminals"}),
@@ -436,6 +437,7 @@ fn core_query_requests(
         },
         Request::Diagnostics,
         Request::AgentTools,
+        Request::SetupStatus,
         Request::RunningSetupTerminals,
         Request::Worktrees,
         Request::RunningTerminals,

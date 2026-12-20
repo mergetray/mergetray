@@ -382,6 +382,13 @@ pub trait GitHub: Send + Sync + Debug {
             detail: format!("This GitHub adapter cannot fetch {url}."),
         })
     }
+    /// Availability and sign-in state of the GitHub CLI backing this adapter.
+    fn cli_status(&self) -> crate::setup::ToolSetupStatus {
+        crate::setup::ToolSetupStatus {
+            path: Some("/fake/gh".to_owned()),
+            auth: Some(crate::setup::ToolAuthStatus::SignedIn),
+        }
+    }
 }
 
 /// How many open pull requests a repository listing returns at most.
@@ -517,8 +524,11 @@ impl ApiGetCache {
 /// [`GitHub`] implemented by shelling out to `gh`.
 #[derive(Debug, Clone)]
 pub struct GhCli {
-    exe: Option<PathBuf>,
-    path_env: String,
+    exe: Arc<Mutex<Option<PathBuf>>>,
+    path_env: Arc<Mutex<String>>,
+    /// When set, re-discovers `gh` through `path_env` and this login shell if
+    /// the startup binary was missing or moved.
+    discover_shell: Option<PathBuf>,
     cancellation: crate::tools::process::Cancellation,
     api_cache: Arc<Mutex<ApiGetCache>>,
     rate_limit_cache: Arc<Mutex<Option<CachedRateLimit>>>,
@@ -563,19 +573,76 @@ impl GhCli {
 
     pub fn new(exe: Option<PathBuf>, path_env: String) -> Self {
         Self {
-            exe,
-            path_env,
+            exe: Arc::new(Mutex::new(exe)),
+            path_env: Arc::new(Mutex::new(path_env)),
+            discover_shell: None,
             cancellation: crate::tools::process::Cancellation::default(),
             api_cache: Arc::new(Mutex::new(ApiGetCache::default())),
             rate_limit_cache: Arc::new(Mutex::new(None)),
         }
     }
 
+    /// Creates a `GhCli` that can discover `gh` after startup using `shell`
+    /// when it wasn't installed at launch.
+    pub fn discovering(exe: Option<PathBuf>, path_env: String, shell: PathBuf) -> Self {
+        Self {
+            exe: Arc::new(Mutex::new(exe)),
+            path_env: Arc::new(Mutex::new(path_env)),
+            discover_shell: Some(shell),
+            cancellation: crate::tools::process::Cancellation::default(),
+            api_cache: Arc::new(Mutex::new(ApiGetCache::default())),
+            rate_limit_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn resolve_exe(&self) -> (Option<PathBuf>, String) {
+        let cached = self
+            .exe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let current_path = self
+            .path_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(path) = cached.filter(|path| super::env::is_executable(path)) {
+            return (Some(path), current_path);
+        }
+        let Some(shell) = self.discover_shell.as_deref() else {
+            return (None, current_path);
+        };
+        if let Some(found) = super::env::find_executable(&current_path, "gh") {
+            *self
+                .exe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(found.clone());
+            return (Some(found), current_path);
+        }
+        if let Ok(fresh_path) = super::env::login_shell_path_for(shell, &current_path)
+            && let Some(found) = super::env::find_executable(&fresh_path, "gh")
+        {
+            *self
+                .exe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(found.clone());
+            fresh_path.clone_into(
+                &mut self
+                    .path_env
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            return (Some(found), fresh_path);
+        }
+        (None, current_path)
+    }
+
     fn invocation(&self) -> Result<Invocation, SourceError> {
-        let exe = self.exe.as_deref().ok_or(SourceError::Request {
+        let (exe, path_env) = self.resolve_exe();
+        let exe = exe.ok_or(SourceError::Request {
             source: ToolError::Missing { tool: "gh" },
         })?;
-        Ok(Invocation::new(exe, &self.path_env)
+        Ok(Invocation::new(&exe, &path_env)
             .timeout(Duration::from_secs(30))
             .cancelled_by(self.cancellation.clone()))
     }
@@ -982,6 +1049,21 @@ struct GhLabel {
 impl GitHub for GhCli {
     fn cancel_pending(&self) {
         self.cancellation.cancel();
+    }
+
+    fn cli_status(&self) -> crate::setup::ToolSetupStatus {
+        let (exe, path_env) = self.resolve_exe();
+        let Some(exe) = exe else {
+            return crate::setup::ToolSetupStatus {
+                path: None,
+                auth: None,
+            };
+        };
+        let auth = check_gh_auth(&exe, &path_env, &self.cancellation);
+        crate::setup::ToolSetupStatus {
+            path: Some(exe.display().to_string()),
+            auth: Some(auth),
+        }
     }
 
     fn fetch_issue(&self, issue: &IssueRef, now: Timestamp) -> Result<IssueSnapshot, SourceError> {
@@ -2010,6 +2092,47 @@ fn classify_failure(reference: &str, source: ToolError) -> SourceError {
     }
 }
 
+fn check_gh_auth(
+    exe: &std::path::Path,
+    path_env: &str,
+    cancellation: &crate::tools::process::Cancellation,
+) -> crate::setup::ToolAuthStatus {
+    let run = |args: &[&str]| {
+        Invocation::new(exe, path_env)
+            .args(args.iter().copied())
+            .timeout(Duration::from_secs(10))
+            .cancelled_by(cancellation.clone())
+            .output()
+    };
+    let Ok(mut output) = run(&["auth", "status", "--active", "--no-refresh"]) else {
+        return crate::setup::ToolAuthStatus::Unknown;
+    };
+    if !output.success && output.stderr.to_ascii_lowercase().contains("unknown flag") {
+        let Ok(fallback) = run(&["auth", "status"]) else {
+            return crate::setup::ToolAuthStatus::Unknown;
+        };
+        output = fallback;
+    }
+    classify_gh_auth(output.success, &output.stdout, &output.stderr)
+}
+
+fn classify_gh_auth(success: bool, stdout: &str, stderr: &str) -> crate::setup::ToolAuthStatus {
+    if success {
+        return crate::setup::ToolAuthStatus::SignedIn;
+    }
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    if combined.contains("not logged")
+        || combined.contains("gh auth login")
+        || combined.contains("failed to log in")
+        || combined.contains("token in") && combined.contains("invalid")
+        || combined.contains("authentication")
+    {
+        crate::setup::ToolAuthStatus::SignedOut
+    } else {
+        crate::setup::ToolAuthStatus::Unknown
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -2996,6 +3119,54 @@ esac
         assert!(
             !args.iter().any(|arg| arg == "-F"),
             "unresolve_review_thread must not use -F: {args:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gh_auth_classification_distinguishes_signed_out_from_network_errors() {
+        use crate::setup::ToolAuthStatus;
+
+        assert_eq!(
+            classify_gh_auth(true, "github.com\n  Logged in", ""),
+            ToolAuthStatus::SignedIn
+        );
+        assert_eq!(
+            classify_gh_auth(
+                false,
+                "",
+                "You are not logged into any GitHub hosts. To log in, run: gh auth login"
+            ),
+            ToolAuthStatus::SignedOut
+        );
+        assert_eq!(
+            classify_gh_auth(false, "", "The token in default is invalid."),
+            ToolAuthStatus::SignedOut
+        );
+        assert_eq!(
+            classify_gh_auth(
+                false,
+                "",
+                "error connecting to api.github.com: dial tcp: no such host"
+            ),
+            ToolAuthStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn gh_auth_status_falls_back_when_flags_are_unsupported()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let program = dir.path().join("gh");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--no-refresh\" ]; then\n    echo 'unknown flag: --no-refresh' >&2\n    exit 1\n  fi\ndone\necho 'Logged in to github.com'\nexit 0\n",
+        )?;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+        let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
+        assert_eq!(
+            gh.cli_status().auth,
+            Some(crate::setup::ToolAuthStatus::SignedIn)
         );
         Ok(())
     }

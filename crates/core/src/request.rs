@@ -23,7 +23,7 @@ use crate::queries::{
 use crate::service::Core;
 use crate::sessions::{ModelOption, ObservationTool, PromptCommand, PromptFile, SessionProvider};
 use crate::settings::Settings;
-use crate::setup::AgentTools;
+use crate::setup::{AgentTools, SetupStatus};
 use crate::stream_code::{CodeScope, StreamCode};
 use crate::triggers::{TriggerDelivery, TriggerSummary};
 use crate::updates::UpdateStatus;
@@ -183,6 +183,7 @@ pub enum Request {
     },
     Diagnostics,
     AgentTools,
+    SetupStatus,
     RunningSetupTerminals,
     Worktrees,
     RunningTerminals,
@@ -231,6 +232,7 @@ pub enum Response {
     PromptFiles(Vec<PromptFile>),
     Diagnostics(Box<Diagnostics>),
     AgentTools(AgentTools),
+    SetupStatus(SetupStatus),
     RunningSetupTerminals(Vec<TerminalId>),
     Worktrees(WorktreesView),
     RunningTerminals(Vec<RunningTerminal>),
@@ -281,6 +283,7 @@ impl Response {
             Self::PromptFiles(value) => serde_json::to_value(value),
             Self::Diagnostics(value) => serde_json::to_value(value),
             Self::AgentTools(value) => serde_json::to_value(value),
+            Self::SetupStatus(value) => serde_json::to_value(value),
             Self::RunningSetupTerminals(value) => serde_json::to_value(value),
             Self::Worktrees(value) => serde_json::to_value(value),
             Self::RunningTerminals(value) => serde_json::to_value(value),
@@ -416,6 +419,7 @@ impl Core {
             } => Response::PromptFiles(self.search_prompt_files(stream_id, provider, &query)?),
             Request::Diagnostics => Response::Diagnostics(Box::new(self.diagnostics())),
             Request::AgentTools => Response::AgentTools(self.agent_tools()),
+            Request::SetupStatus => Response::SetupStatus(self.setup_status()),
             Request::RunningSetupTerminals => {
                 Response::RunningSetupTerminals(self.running_setup_terminals()?)
             }

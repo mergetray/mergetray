@@ -64,6 +64,7 @@ export const queryKeys = {
   diagnostics: ["diagnostics"] as const,
   launchTelemetryStatus: ["launch-telemetry-status"] as const,
   agentTools: ["agent-tools"] as const,
+  setupStatus: ["setup-status"] as const,
   runningSetupTerminals: ["running-setup-terminals"] as const,
   worktrees: ["worktrees"] as const,
   runningTerminals: ["running-terminals"] as const,
@@ -379,6 +380,14 @@ export const useAgentTools = () =>
     refetchOnWindowFocus: "always",
   });
 
+/** Live onboarding status of coding agents, Git, and GitHub CLI. */
+export const useSetupStatus = () =>
+  useQuery({
+    queryKey: queryKeys.setupStatus,
+    queryFn: () => backend.setupStatus(),
+    refetchOnWindowFocus: "always",
+  });
+
 /** Setup terminals whose shell is still running, refreshed when one ends. */
 export const useRunningSetupTerminals = () =>
   useQuery({
@@ -640,7 +649,8 @@ function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Actio
   if (head === queryKeys.mergeMethods("")[0]) return MERGE_METHODS_ACTIONS.has(action.type);
   if (head === queryKeys.reviewers("")[0]) return REVIEWERS_ACTIONS.has(action.type);
   if (head === queryKeys.appUpdateStatus[0]) return APP_UPDATE_ACTIONS.has(action.type);
-  if (head === queryKeys.agentTools[0]) return AGENT_TOOLS_ACTIONS.has(action.type);
+  if (head === queryKeys.agentTools[0] || head === queryKeys.setupStatus[0])
+    return AGENT_TOOLS_ACTIONS.has(action.type);
   if (head === "workflow-validation") return WORKFLOW_VALIDATION_ACTIONS.has(action.type);
   if (head === queryKeys.environment("")[0]) {
     return ENVIRONMENT_ACTIONS.has(action.type) && matchesActionStream(queryKey, action);
@@ -923,6 +933,7 @@ const STATE_REFRESH_SKIP = new Set<string>([
   queryKeys.diagnostics[0],
   queryKeys.models("codex")[0],
   queryKeys.agentTools[0],
+  queryKeys.setupStatus[0],
   queryKeys.appUpdateStatus[0],
   queryKeys.observationTools[0],
   queryKeys.mergeMethods("")[0],

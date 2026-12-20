@@ -30,7 +30,7 @@ The first time you open MergeTray, the welcome screen walks you through three st
 
 ### 1. Connect a coding agent
 
-The welcome screen lists the agents MergeTray works with. Any that are already on your Mac show as **Installed**.
+The welcome screen checks which agents are installed and whether they're signed in.
 
 | Agent       | What it uses                             |
 | ----------- | ---------------------------------------- |
@@ -39,11 +39,14 @@ The welcome screen lists the agents MergeTray works with. Any that are already o
 | Pi          | The model providers you set up for it    |
 | Antigravity | Your Google sign-in from Antigravity CLI |
 
-To add one, choose **Install via terminal**. A terminal opens in the agent's card. Press Return to run the agent's official installer, then run the agent's command to sign in.
+- To add an agent, choose **Install via terminal** and press Return to run its official installer. Once it's installed, choose **Sign in via terminal** to open a fresh shell with the updated `PATH`.
+- If an agent is already installed but not signed in, choose **Sign in via terminal** and press Return to sign in.
 
-If you have more than one, pick which is the default for new sessions.
+If you have more than one ready agent, pick which is the default for new sessions.
 
 ### 2. Add a repository
+
+If Git isn't installed or the GitHub CLI isn't installed or signed in, the welcome screen surfaces setup cards here so you can install or sign in via terminal before choosing a repository. The GitHub CLI is optional for local-only repositories, and needed for GitHub issues and pull requests.
 
 Choose **Choose a folder** and pick an existing Git repository on your Mac. A remote is optional.
 

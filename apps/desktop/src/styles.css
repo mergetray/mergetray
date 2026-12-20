@@ -2421,6 +2421,10 @@
   white-space: nowrap;
 }
 
+.agent-card-status[data-tone="warning"] {
+  color: var(--needs-you);
+}
+
 .agent-card-status::before {
   content: "";
   width: 7px;
