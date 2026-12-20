@@ -18,6 +18,7 @@ mod commits;
 mod completion;
 mod context;
 mod context_comments;
+mod device;
 mod discard;
 mod environments;
 mod external_actions;
@@ -44,6 +45,7 @@ mod pull_request_page;
 mod pulls;
 mod reading;
 mod repositories;
+mod request;
 mod review_comments;
 mod review_threads;
 mod runtime;
@@ -942,6 +944,7 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
     tools.claude = Some(env!("CARGO_BIN_EXE_fake-claude").into());
     tools.agy = Some(env!("CARGO_BIN_EXE_fake-agy").into());
     tools.pi = Some(env!("CARGO_BIN_EXE_fake-pi").into());
+    tools.tailscale = None;
     CoreDeps {
         tools,
         github,
@@ -973,6 +976,7 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
             pi: "echo \"pi-$((40 + 2))\"".to_owned(),
         },
         codex_home: Some(worktrees_root.join(".codex-home")),
+        default_device_name: None,
     }
 }
 

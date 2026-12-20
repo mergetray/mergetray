@@ -37,6 +37,7 @@ export const tauriBackend: Backend = {
   kind: "tauri",
   dispatch: (action) => call("dispatch", { action }),
   settings: () => call("settings"),
+  deviceIdentity: () => call("device_identity"),
   launchTelemetryStatus: () => call("launch_telemetry_status"),
   updateStatus: () => call("update_status"),
   listRepositories: () => call("list_repositories"),

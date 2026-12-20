@@ -5,7 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::ids::{EnvironmentId, LinkId, RepositoryId, SessionId, StreamId, TerminalId};
+use crate::ids::{DeviceId, EnvironmentId, LinkId, RepositoryId, SessionId, StreamId, TerminalId};
 use crate::time::Timestamp;
 
 pub const UNTITLED_STREAM: &str = "Untitled stream";
@@ -275,6 +275,10 @@ pub struct Stream {
     /// Missing from records logged earlier.
     #[serde(default)]
     pub work_type: Option<String>,
+    /// The device that created this stream. `None` for streams created before
+    /// device identity was recorded, which belong to the local device.
+    #[serde(default)]
+    pub device_id: Option<DeviceId>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

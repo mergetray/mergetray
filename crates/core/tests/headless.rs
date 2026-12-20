@@ -231,6 +231,51 @@ fn stdio_queries_actions_output_permissions_and_eof_restart() {
 }
 
 #[test]
+fn stdio_serves_unified_core_requests_and_rejects_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::start(&dir);
+    let stream = create(&mut engine);
+
+    let detail = engine.request(&json!({"id": 2, "method": "stream_detail", "streamId": stream}));
+    assert!(detail.get("error").is_none(), "{detail}");
+    assert_eq!(detail["result"]["summary"]["stream"]["id"], stream);
+
+    let settings = engine.request(&json!({"id": 3, "method": "settings"}));
+    assert!(settings.get("error").is_none(), "{settings}");
+    assert!(settings["result"].is_object(), "{settings}");
+
+    let diagnostics = engine.request(&json!({"id": 4, "method": "diagnostics"}));
+    assert!(diagnostics.get("error").is_none(), "{diagnostics}");
+    assert!(
+        diagnostics["result"]["databasePath"].is_string(),
+        "{diagnostics}"
+    );
+
+    let env =
+        engine.request(&json!({"id": 5, "method": "inspect_environment", "streamId": stream}));
+    assert!(env.get("error").is_none(), "{env}");
+    assert!(env["result"].is_null(), "{env}");
+
+    let focus = engine.request(&json!({"id": 6, "method": "focus_stream", "streamId": stream}));
+    assert!(focus.get("error").is_none(), "{focus}");
+    assert!(focus["result"].is_null(), "{focus}");
+
+    let bad_attach = engine.request(&json!({
+        "id": 7,
+        "method": "attach_session",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "extra": true
+    }));
+    assert!(bad_attach.get("error").is_some(), "{bad_attach}");
+
+    writeln!(engine.input.as_mut().unwrap(), r#"{{"method":"settings"}}"#).unwrap();
+    let missing_id = engine.receive();
+    assert!(missing_id.get("error").is_some(), "{missing_id}");
+
+    engine.stop(None);
+}
+
+#[test]
 fn signals_stop_active_sessions_and_crash_recovery_releases_ownership() {
     let dir = tempfile::tempdir().unwrap();
     for signal in [

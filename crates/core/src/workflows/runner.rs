@@ -10,7 +10,7 @@
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::actions::{Action, ActionOutcome, Actor};
@@ -19,7 +19,7 @@ use crate::service::Core;
 use crate::time::Timestamp;
 
 /// How the scheduler is doing, for the Automations view.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SchedulerHealth {

@@ -108,7 +108,7 @@ text_enum!(
 );
 
 /// A trigger in Settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct TriggerSummary {
@@ -123,7 +123,7 @@ pub struct TriggerSummary {
 }
 
 /// One attempt to deliver, newest first in a trigger's deliveries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct TriggerDelivery {

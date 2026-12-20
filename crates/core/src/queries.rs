@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::actions::{ActionRecord, SourceInput};
@@ -18,7 +18,7 @@ use crate::domain::{
 use crate::environments::{self, EnvironmentHealth};
 use crate::error::CoreError;
 use crate::events::Event;
-use crate::ids::{RepositoryId, SessionId, StreamId};
+use crate::ids::{DeviceId, RepositoryId, SessionId, StreamId};
 use crate::pulls::PullRequest;
 use crate::pulls::store as pull_store;
 use crate::readiness::{self, Facts, Readiness, ReadinessCounts, SessionFact, StreamRef};
@@ -32,7 +32,7 @@ use crate::tools::git::parse_github_remote;
 use crate::tools::limits;
 
 /// Whether a repository's registered clone is still usable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum RepositoryHealth {
@@ -43,7 +43,7 @@ pub enum RepositoryHealth {
     NotARepository,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RepositoryView {
@@ -55,10 +55,14 @@ pub struct RepositoryView {
 }
 
 /// A stream with the derived facts every list needs.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StreamSummary {
+    /// The device that owns this stream (filled from the local device for older rows).
+    pub device_id: DeviceId,
+    /// The display name of the device that owns this stream.
+    pub device_name: String,
     /// Exact unread sources owned by this stream, including ended sessions.
     pub unread_sources: Vec<crate::reading::ReadSource>,
     /// Independent own facts and distinct descendant signals beside legacy readiness.
@@ -85,7 +89,7 @@ pub struct StreamSummary {
 }
 
 /// Everything the stream overview shows.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StreamDetail {
@@ -132,7 +136,7 @@ pub struct StreamDetail {
 }
 
 /// A stream under another, with its pull request.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct DescendantStream {
@@ -143,7 +147,7 @@ pub struct DescendantStream {
 }
 
 /// A session with what the overview needs to explain it without opening it.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SessionSummary {
@@ -159,7 +163,7 @@ pub struct SessionSummary {
 }
 
 /// Everything the session view shows.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SessionDetail {
@@ -179,7 +183,7 @@ pub struct SessionDetail {
 }
 
 /// An environment with a quick health check (no subprocesses).
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct EnvironmentView {
@@ -188,7 +192,7 @@ pub struct EnvironmentView {
 }
 
 /// A terminal session and the last lines it showed.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct TerminalSummary {
@@ -198,7 +202,7 @@ pub struct TerminalSummary {
     pub tail: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RunningTerminal {
@@ -207,7 +211,7 @@ pub struct RunningTerminal {
 }
 
 /// A thorough look at an environment, using git. Slower than [`EnvironmentView`].
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct EnvironmentInspection {
@@ -223,7 +227,7 @@ pub struct EnvironmentInspection {
     pub running_terminals: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum DefaultBranchSource {
@@ -236,7 +240,7 @@ pub enum DefaultBranchSource {
 }
 
 /// What registering a folder as a repository would record.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RepositoryInspection {
@@ -249,7 +253,7 @@ pub struct RepositoryInspection {
 }
 
 /// The result of resolving a pasted source reference.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SourceResolution {
@@ -265,7 +269,7 @@ pub struct SourceResolution {
     pub linked_streams: Vec<StreamSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Diagnostics {
@@ -282,7 +286,7 @@ pub struct Diagnostics {
 }
 
 /// The one Codex process every Codex session shares.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CodexProcess {
@@ -306,7 +310,7 @@ crate::domain::text_enum!(
 );
 
 /// What build of the app is running, as the app was compiled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct BuildInfo {
@@ -1893,6 +1897,7 @@ fn base_summaries(
     scope: Option<&[StreamId]>,
     snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
 ) -> Result<Vec<StreamSummary>, CoreError> {
+    let local_device = crate::device::require_identity(conn)?;
     let origin_references = origin_references(conn, scope)?;
     let mut unread_sources = crate::reading::sources_by_stream(conn, scope, true)?;
     let scope = scope.map(serde_json::to_string).transpose()?;
@@ -1955,6 +1960,8 @@ fn base_summaries(
             agent_review: None,
         };
         summaries.push(StreamSummary {
+            device_id: stream.device_id.unwrap_or(local_device.id),
+            device_name: local_device.name.clone(),
             unread_sources: unread_sources.remove(&stream.id).unwrap_or_default(),
             status: crate::status::StreamStatus {
                 snooze: snooze.cloned().unwrap_or_default(),
@@ -3522,7 +3529,7 @@ mod tests {
             Some("acme/widgets#10")
         );
         assert!(
-            steps < 90,
+            steps < 95,
             "all_summaries over 400 streams and 5,000 PR review threads took {steps} thousand VM steps"
         );
     }

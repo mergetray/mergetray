@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use wait_timeout::ChildExt;
 
@@ -36,7 +36,7 @@ pub(crate) fn kill_group(child: &Child) {
 static ACTIVITY: Mutex<Vec<ToolActivity>> = Mutex::new(Vec::new());
 
 /// Recent external programs run by the core, including background sync.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ToolActivity {

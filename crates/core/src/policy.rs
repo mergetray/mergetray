@@ -132,6 +132,7 @@ impl Action {
             | Action::SetRepositoryWorkflow { .. } => ATTACHED_WORKFLOW_PERSON,
             Action::SetSettings { .. }
             | Action::SetAgentPreference { .. }
+            | Action::RenameDevice { .. }
             | Action::DeleteTaskDefinition { .. }
             | Action::ReviewWorkflowRun { .. }
             | Action::DeleteWorkflowMemory { .. }

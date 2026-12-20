@@ -146,7 +146,7 @@ impl CommentAuthor {
 }
 
 /// Link between a unified review comment and a GitHub PR review thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct GithubCommentLink {
@@ -161,7 +161,7 @@ pub struct GithubCommentLink {
     pub pending_status: Option<GithubReviewStatusChange>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum GithubReviewStatusChange {
@@ -171,7 +171,7 @@ pub enum GithubReviewStatusChange {
 }
 
 /// A thread on a line: the comment, where its line is now, and its replies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CodeComment {
@@ -196,7 +196,7 @@ pub struct CodeComment {
     pub github: Option<GithubCommentLink>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CodeReply {

@@ -11,6 +11,7 @@ const labels: Record<Action["type"], string> = {
   update_and_restart: "Update and restart",
   set_settings: "Save settings",
   set_agent_preference: "Save agent preferences",
+  rename_device: "Rename device",
   register_repository: "Add repository",
   remove_repository: "Remove repository",
   set_repository_agent_config_trust: "Save repository agent config choice",
@@ -163,6 +164,7 @@ const completedLabels: Record<Action["type"], string> = {
   update_and_restart: "Updating and restarting",
   set_settings: "Settings saved",
   set_agent_preference: "Agent preferences saved",
+  rename_device: "Device renamed",
   register_repository: "Repository added",
   remove_repository: "Repository removed",
   set_repository_agent_config_trust: "Repository choice saved",
@@ -311,6 +313,7 @@ const completedLabels: Record<Action["type"], string> = {
 const quiet = new Set<Action["type"]>([
   "set_settings",
   "set_agent_preference",
+  "rename_device",
   "set_repository_agent_config_trust",
   "set_repository_commands",
   "set_repository_excluded_files",

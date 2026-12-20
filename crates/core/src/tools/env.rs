@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::process::{Invocation, ToolError};
@@ -97,9 +97,15 @@ const FALLBACK_DIRS: &[&str] = &[
 /// On macOS this is a stub that asks `xcrun` for the selected developer tools
 /// on every call, about doubling the cost of each git command.
 const XCODE_GIT_STUB: &str = "/usr/bin/git";
+/// On macOS, Tailscale installed via the Mac App Store or standalone `.app`
+/// exposes its CLI inside the app bundle even without a `PATH` wrapper.
+#[cfg(target_os = "macos")]
+const TAILSCALE_APP_CANDIDATES: &[&str] = &["/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+#[cfg(not(target_os = "macos"))]
+const TAILSCALE_APP_CANDIDATES: &[&str] = &[];
 
 /// Where the `PATH` used for external tools came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum PathSource {
@@ -108,7 +114,7 @@ pub enum PathSource {
 }
 
 /// Resolved locations of the external tools the app uses.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ToolPaths {
@@ -125,6 +131,7 @@ pub struct ToolPaths {
     /// Why the login shell could not be used, when `path_source` is `fallback`.
     pub path_note: Option<String>,
     pub agy: Option<PathBuf>,
+    pub tailscale: Option<PathBuf>,
 }
 
 impl ToolPaths {
@@ -132,7 +139,7 @@ impl ToolPaths {
     /// install locations if the shell cannot be queried.
     pub fn resolve() -> Self {
         let inherited = std::env::var("PATH").unwrap_or_default();
-        match login_shell_path(&inherited) {
+        let mut tools = match login_shell_path(&inherited) {
             Ok(path_env) => Self::from_path_env(&path_env, PathSource::LoginShell, None),
             Err(error) => {
                 tracing::warn!(%error, "falling back to a default PATH");
@@ -142,7 +149,10 @@ impl ToolPaths {
                     Some(error.to_string()),
                 )
             }
-        }
+        };
+        let bundle_paths: Vec<&Path> = TAILSCALE_APP_CANDIDATES.iter().map(Path::new).collect();
+        tools.tailscale = tailscale_with_app_fallback(tools.tailscale, &bundle_paths);
+        tools
     }
 
     /// Builds tool paths by searching the given `PATH` string.
@@ -161,6 +171,7 @@ impl ToolPaths {
             claude: find_executable(&path_env, "claude"),
             pi: find_executable(&path_env, "pi"),
             agy: find_executable(&path_env, "agy"),
+            tailscale: find_executable(&path_env, "tailscale"),
             path_env,
             path_source,
             path_note,
@@ -205,6 +216,13 @@ impl ToolPaths {
 
     pub fn pi(&self) -> Result<PathBuf, ToolError> {
         locate(self.pi.as_deref(), "pi", &self.path_env)
+    }
+
+    pub fn tailscale(&self) -> Result<super::tailscale::Tailscale<'_>, ToolError> {
+        self.tailscale
+            .as_deref()
+            .map(|exe| super::tailscale::Tailscale::new(exe, &self.path_env))
+            .ok_or(ToolError::Missing { tool: "tailscale" })
     }
 }
 
@@ -359,6 +377,19 @@ fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
     absolute_path_dirs(path_env)
         .map(|dir| Path::new(dir).join(name))
         .find(|candidate| is_executable(candidate))
+}
+
+fn tailscale_with_app_fallback(
+    found_on_path: Option<PathBuf>,
+    bundle_candidates: &[&Path],
+) -> Option<PathBuf> {
+    found_on_path.or_else(|| {
+        bundle_candidates
+            .iter()
+            .copied()
+            .find(|candidate| is_executable(candidate))
+            .map(Path::to_path_buf)
+    })
 }
 
 pub(crate) fn is_executable(path: &Path) -> bool {
@@ -532,5 +563,39 @@ PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
     #[test]
     fn default_shell_exists_on_this_platform() {
         assert!(is_executable(Path::new(DEFAULT_SHELL)), "{DEFAULT_SHELL}");
+    }
+
+    #[test]
+    fn tailscale_falls_back_to_an_executable_app_bundle_only_when_missing_from_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_path = dir.path().join("tailscale");
+        std::fs::write(&on_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&on_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec_bundle = dir.path().join("non-exec-tailscale");
+        std::fs::write(&non_exec_bundle, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec_bundle, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec_bundle = dir.path().join("Tailscale");
+        std::fs::write(&exec_bundle, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_bundle, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let missing_bundle = dir.path().join("missing-tailscale");
+
+        assert_eq!(
+            tailscale_with_app_fallback(Some(on_path.clone()), &[&exec_bundle]),
+            Some(on_path),
+            "keeps the PATH executable over the app bundle"
+        );
+        assert_eq!(
+            tailscale_with_app_fallback(None, &[&missing_bundle, &non_exec_bundle, &exec_bundle]),
+            Some(exec_bundle),
+            "falls back to the first executable app bundle"
+        );
+        assert_eq!(
+            tailscale_with_app_fallback(None, &[&missing_bundle, &non_exec_bundle]),
+            None,
+            "ignores missing and non-executable app bundle candidates"
+        );
     }
 }

@@ -12,7 +12,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::actions::{Action, ActionOutcome, Actor};
@@ -45,7 +45,7 @@ crate::domain::text_enum!(
 );
 
 /// The stream a worktree belongs to.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorktreeStream {
@@ -54,7 +54,7 @@ pub struct WorktreeStream {
     pub attention: Attention,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorktreeEntry {
@@ -75,7 +75,7 @@ pub struct WorktreeEntry {
     pub force_cleanable: bool,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorktreesView {
@@ -841,7 +841,12 @@ impl Core {
     /// nothing (no running terminal or agent, no working session, no
     /// uncommitted changes; the branch always stays). Otherwise it stays, and
     /// the Worktrees page says why.
-    pub(crate) fn retire_when_done(&self, actor: Actor, stream_id: StreamId) -> Option<String> {
+    pub(crate) fn retire_when_done(
+        &self,
+        actor: Actor,
+        actor_device_id: Option<crate::ids::DeviceId>,
+        stream_id: StreamId,
+    ) -> Option<String> {
         let environment = match self
             .lock()
             .and_then(|conn| db::environment_for_stream(&conn, stream_id))
@@ -855,8 +860,9 @@ impl Core {
         let environment = environment?;
         match self.retire_blocker(&environment, None, None) {
             Ok(None) => self
-                .dispatch(
+                .dispatch_with_device(
                     actor,
+                    actor_device_id,
                     Action::RetireEnvironment {
                         stream_id,
                         force: false,
@@ -881,7 +887,7 @@ impl Core {
             if let Ok(mut deferred) = self.deferred_retirements.lock() {
                 let _previous = deferred.insert(stream_id, session_id);
             }
-        } else if let Some(detail) = self.retire_when_done(Actor::Automation, stream_id) {
+        } else if let Some(detail) = self.retire_when_done(Actor::Automation, None, stream_id) {
             tracing::info!(%stream_id, %detail, "resolved stream worktree retained");
         }
     }
@@ -911,7 +917,8 @@ impl Core {
             }
             let done = db::require_stream(&*self.lock()?, stream_id)
                 .is_ok_and(|stream| stream.attention == Attention::Done);
-            if done && let Some(detail) = self.retire_when_done(Actor::Automation, stream_id) {
+            if done && let Some(detail) = self.retire_when_done(Actor::Automation, None, stream_id)
+            {
                 tracing::info!(%stream_id, %detail, "resolved stream worktree retained");
             }
         }

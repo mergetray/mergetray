@@ -48,7 +48,7 @@ pub enum PreviewSetup {
 }
 
 /// A stream's preview, as the Design tab shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "state",
     rename_all = "snake_case",
