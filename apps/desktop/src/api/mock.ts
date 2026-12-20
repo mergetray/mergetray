@@ -7895,13 +7895,13 @@ export const mockBackend: Backend = {
       if (!path.startsWith("/"))
         fail({ kind: "invalid", message: "Choose a folder by its full path." });
       const existing = repositories.find((view) => view.repository.clonePath === path);
+      const repo = existing?.repository.repo ?? null;
       return {
         path,
-        repo: existing?.repository.repo ?? null,
+        repo,
+        hasOriginRemote: repo !== null,
         defaultBranch: "main",
-        defaultBranchSource: existing?.repository.repo
-          ? ("origin_head" as const)
-          : ("local_head" as const),
+        defaultBranchSource: repo ? ("origin_head" as const) : ("local_head" as const),
         existingRepositoryId: existing?.repository.id ?? null,
       };
     }),

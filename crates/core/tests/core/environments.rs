@@ -445,6 +445,7 @@ fn local_repositories_register_and_create_worktrees_without_github() {
     let path = path_of(&dir);
     let inspection = h.core.inspect_repository(&path).unwrap();
     assert_eq!(inspection.repo, None);
+    assert!(!inspection.has_origin_remote);
     assert_eq!(inspection.default_branch, "toy");
     assert_eq!(
         inspection.default_branch_source,
@@ -521,6 +522,7 @@ fn non_github_remotes_register_as_local_repositories_and_create_worktrees() {
         let path = path_of(&dir);
         let inspection = h.core.inspect_repository(&path).unwrap();
         assert_eq!(inspection.repo, None, "{remote}");
+        assert!(inspection.has_origin_remote, "{remote}");
         assert_eq!(inspection.default_branch, "main", "{remote}");
         assert_eq!(
             inspection.default_branch_source,
@@ -550,6 +552,7 @@ fn non_github_remotes_register_as_local_repositories_and_create_worktrees() {
     let no_head_path = path_of(&no_origin_head);
     let inspection = h.core.inspect_repository(&no_head_path).unwrap();
     assert_eq!(inspection.repo, None);
+    assert!(inspection.has_origin_remote);
     assert_eq!(inspection.default_branch, "develop");
     assert_eq!(
         inspection.default_branch_source,
@@ -567,6 +570,7 @@ fn non_github_remotes_register_as_local_repositories_and_create_worktrees() {
     let remote_only_path = path_of(&remote_only_default);
     let inspection = h.core.inspect_repository(&remote_only_path).unwrap();
     assert_eq!(inspection.repo, None);
+    assert!(inspection.has_origin_remote);
     assert_eq!(inspection.default_branch, "main");
     assert_eq!(
         inspection.default_branch_source,

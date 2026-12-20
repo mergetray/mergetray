@@ -391,7 +391,7 @@ it("surfaces missing Git in Step 2 and blocks choosing a repository until Git is
   }
 });
 
-it("surfaces unsigned or missing GitHub CLI without blocking local-only repository setup", async () => {
+it("surfaces unsigned or missing GitHub CLI without blocking repository setup", async () => {
   const dispatched: Action[] = [];
   vi.spyOn(backend, "dispatch").mockImplementation((action) => {
     dispatched.push(action);
@@ -425,8 +425,13 @@ it("surfaces unsigned or missing GitHub CLI without blocking local-only reposito
     const ghCard = repoStep.querySelector('article[aria-label="GitHub CLI"]');
     if (!ghCard) throw new Error("Expected GitHub CLI card");
     expect(ghCard.textContent).toContain("Not signed in");
+    expect(ghCard.textContent).toContain("Optional. Needed for GitHub issues and pull requests.");
+    expect(ghCard.textContent).not.toContain("local-only");
 
-    // Local-only repos stay unblocked even when gh isn't signed in.
+    expect(repoStep.textContent).toContain("Git repository");
+    expect(repoStep.textContent).not.toContain("Local repository");
+
+    // Non-GitHub and local repos stay unblocked even when gh isn't signed in.
     const chooseFolder = findButton(repoStep, "Choose a folder");
     expect(chooseFolder.disabled).toBe(false);
 

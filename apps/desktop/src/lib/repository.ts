@@ -4,8 +4,15 @@ import type { Repository } from "../bindings/Repository";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { StreamDetail } from "../bindings/StreamDetail";
 
+export function repositoryFolderName(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  const name = trimmed.split("/").pop();
+  return name !== undefined && name !== "" ? name : path;
+}
+
 export function repositoryName(repository: Repository | undefined): string {
-  return repository?.repo?.name ?? repository?.clonePath.split("/").pop() ?? "No repository";
+  if (repository === undefined) return "No repository";
+  return repository.repo?.name ?? repositoryFolderName(repository.clonePath);
 }
 
 export function repositoryLabel(repository: Repository): string {

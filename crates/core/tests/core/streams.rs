@@ -69,6 +69,12 @@ fn registers_a_github_clone_with_log_and_event() {
     assert_eq!(view.repository.to_string(), "acme/widgets");
     assert_eq!(view.repository.default_branch, "main");
     assert_eq!(view.health, RepositoryHealth::Ok);
+    let inspection = h
+        .core
+        .inspect_repository(&view.repository.clone_path)
+        .unwrap();
+    assert!(inspection.has_origin_remote);
+    assert_eq!(inspection.repo, view.repository.repo);
 
     let log = h.core.action_log(10).unwrap();
     assert_eq!(log.len(), 1);

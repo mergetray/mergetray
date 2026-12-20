@@ -247,6 +247,8 @@ pub struct RepositoryInspection {
     /// The repository root, which may differ from the folder chosen.
     pub path: String,
     pub repo: Option<RepoRef>,
+    /// Whether the clone has an `origin` remote configured (even if not on `github.com`).
+    pub has_origin_remote: bool,
     pub default_branch: String,
     pub default_branch_source: DefaultBranchSource,
     pub existing_repository_id: Option<RepositoryId>,
@@ -688,8 +690,9 @@ impl Core {
             .ok_or_else(|| CoreError::invalid("The repository path must be valid UTF-8."))?
             .to_owned();
         let origin = git.origin_url(&root)?;
+        let has_origin_remote = origin.is_some();
         let repo = origin.as_deref().and_then(parse_github_remote);
-        let origin_head = if origin.is_some() {
+        let origin_head = if has_origin_remote {
             git.origin_head_branch(&root)?
         } else {
             None
@@ -703,7 +706,7 @@ impl Core {
             (None, None) => {
                 let branch = git.current_branch(&root)?.ok_or_else(|| {
                     CoreError::invalid(
-                        "Choose a local repository with a checked-out branch, rather than a detached HEAD.",
+                        "Choose a repository with a checked-out branch, rather than a detached HEAD.",
                     )
                 })?;
                 (branch, DefaultBranchSource::LocalHead)
@@ -721,6 +724,7 @@ impl Core {
         Ok(RepositoryInspection {
             path: root_text,
             repo,
+            has_origin_remote,
             default_branch,
             default_branch_source,
             existing_repository_id,

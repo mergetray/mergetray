@@ -46,7 +46,7 @@ If you have more than one ready agent, pick which is the default for new session
 
 ### 2. Add a repository
 
-If Git isn't installed or the GitHub CLI isn't installed or signed in, the welcome screen surfaces setup cards here so you can install or sign in via terminal before choosing a repository. The GitHub CLI is optional for local-only repositories, and needed for GitHub issues and pull requests.
+If Git isn't installed or the GitHub CLI isn't installed or signed in, the welcome screen surfaces setup cards here so you can install or sign in via terminal before choosing a repository. The GitHub CLI is optional and only needed for GitHub issues and pull requests.
 
 Choose **Choose a folder** and pick an existing Git repository on your Mac. A remote is optional.
 
