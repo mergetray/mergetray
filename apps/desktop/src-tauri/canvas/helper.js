@@ -5,7 +5,14 @@
   if (window.parent === window || window.name !== "mergetray-canvas") return;
   // The frame's empty start, or the browser's own error page, isn't the page.
   if (location.protocol !== "http:" && location.protocol !== "https:") return;
-  const tell = (message) => window.parent.postMessage({ canvas: true, ...message }, "*");
+  // Another site can put a page in a frame with this name too. It must not be
+  // able to read the page or change it, so only MergeTray's own canvas counts.
+  const CANVAS_PORT = "{{canvas port}}";
+  const canvas = window.parent === window.top ? location.ancestorOrigins?.[0] : "";
+  const { protocol, hostname, port } = new URL(canvas || "about:blank");
+  const onThisMac = hostname === "127.0.0.1" || /(^|\.)localhost$/.test(hostname);
+  if (protocol !== "http:" || !onThisMac || port !== CANVAS_PORT) return;
+  const tell = (message) => window.parent.postMessage({ canvas: true, ...message }, canvas);
   const root = document.documentElement;
 
   // Hold Z to zoom the canvas. While this page has the keyboard, pass it on.
@@ -699,7 +706,7 @@
       const words = back ? before.get(name) : value;
       // Keep the page's own text node when it has one: its framework may hold on to it.
       if (element.childNodes.length === 1 && element.firstChild.nodeType === Node.TEXT_NODE)
-        element.firstChild.data = words;
+        element.firstChild.nodeValue = words;
       else element.textContent = words;
     } else if (name.startsWith("@")) {
       const attribute = name.slice(1);
@@ -880,8 +887,8 @@
     if (following) requestAnimationFrame(follow);
   };
 
-  window.addEventListener("message", ({ source, data }) => {
-    if (source !== window.parent || data?.canvas !== true) return;
+  window.addEventListener("message", ({ source, origin, data }) => {
+    if (source !== window.parent || origin !== canvas || data?.canvas !== true) return;
     if (data.type === "full") setFull(data.height);
     else if (data.type === "scroll") {
       // Inspect lies over the page, so its scrolling comes by way of the canvas.

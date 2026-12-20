@@ -42,7 +42,8 @@ MergeTray is designed as a local-first macOS application:
   macOS 14+ (falling back to a non-persistent ephemeral store rather than the
   default data store if ever built and run on an earlier macOS), no Tauri IPC
   access, `http://`/`https://`-only navigation, and browser permissions and
-  popups denied.
+  popups denied. The script that lets Design inspect and change a page acts only
+  when MergeTray's own canvas is what frames it.
 - **Local listeners and private storage:** HTTP webhook listeners bind to
   loopback (`127.0.0.1`), and local control/MCP Unix sockets, `mergetray.sqlite`
   (with WAL/SHM/lock sidecars), and ephemeral MCP control token files live in

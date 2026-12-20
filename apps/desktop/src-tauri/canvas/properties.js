@@ -535,7 +535,7 @@ window.createProperties = ({ ask, dragged, panel, picker }) => {
   const inFlex = ({ parent }) => /flex$/.test(parent);
   const inGrid = ({ parent }) => /grid$/.test(parent);
   const sides = ["top", "right", "bottom", "left"];
-  const toSides = (pattern) => sides.map((side) => pattern.replace("*", side));
+  const toSides = (pattern) => sides.map((side) => pattern.replaceAll("*", side));
   const LINES = ["none", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset"];
   const SPREAD = [
     ["normal", "Normal"], ["flex-start", "Start"], ["center", "Center"], ["flex-end", "End"], ["stretch", "Stretch"],

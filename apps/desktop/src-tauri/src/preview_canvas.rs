@@ -29,8 +29,9 @@ use crate::commands::{ACTION_DISPATCHED, STREAM_FILES_CHANGED};
 const PAGE: &str = include_str!("../canvas/canvas.html");
 const PROPERTIES: &str = include_str!("../canvas/properties.js");
 const PROPERTIES_STYLE: &str = include_str!("../canvas/properties.css");
-/// Runs in every page of the preview view; acts only inside the canvas.
-pub(crate) const HELPER: &str = include_str!("../canvas/helper.js");
+const HELPER: &str = include_str!("../canvas/helper.js");
+/// Where the helper has the canvas's port.
+const CANVAS_PORT: &str = "{{canvas port}}";
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// A dev server may build a page the first time it's asked for.
@@ -70,6 +71,20 @@ pub(crate) async fn preview_canvas_port(app: AppHandle) -> Result<u16, ApiError>
     .map_err(|error| ApiError::internal(format!("The canvas couldn't start: {error}")))?;
     *port = Some(started);
     Ok(started)
+}
+
+/// The script for every page of the preview view. It acts only in a frame of
+/// this canvas: another site could frame a page too, to read or change it.
+pub(crate) fn helper() -> Result<String, ApiError> {
+    let port = PORT
+        .lock()
+        .map_err(|_poisoned| ApiError::internal("The canvas stopped unexpectedly."))?
+        .ok_or_else(|| ApiError::internal("The canvas hasn't started."))?;
+    Ok(helper_for(port))
+}
+
+fn helper_for(port: u16) -> String {
+    HELPER.replace(CANVAS_PORT, &port.to_string())
 }
 
 /// Style changes a person made in the canvas's inspector, for one CSS rule.
@@ -469,7 +484,7 @@ mod tests {
 
     use mergetray_core::error::ApiError;
 
-    use super::{head_for_canvas, serve};
+    use super::{CANVAS_PORT, head_for_canvas, helper_for, serve};
 
     fn no_styles(_: &[u8]) -> Result<String, ApiError> {
         Err(ApiError::internal("nothing to write"))
@@ -483,6 +498,13 @@ mod tests {
         let mut answer = String::new();
         let _read = stream.read_to_string(&mut answer).unwrap();
         answer
+    }
+
+    #[test]
+    fn the_helper_knows_which_canvas_to_trust() {
+        let script = helper_for(4821);
+        assert!(script.contains("const CANVAS_PORT = \"4821\";"));
+        assert!(!script.contains(CANVAS_PORT));
     }
 
     #[test]

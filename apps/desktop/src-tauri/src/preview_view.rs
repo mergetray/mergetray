@@ -61,7 +61,7 @@ pub(crate) async fn preview_view_open(
             .get_window(MAIN_WINDOW)
             .ok_or_else(|| ApiError::internal("The main window isn't open."))?;
         let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
-            .initialization_script_for_all_frames(crate::preview_canvas::HELPER);
+            .initialization_script_for_all_frames(crate::preview_canvas::helper()?);
         // Keep preview storage isolated from the main app's default webview data store.
         // `profile_identifier` requires macOS 14+ (WKWebsiteDataStore.dataStoreForIdentifier);
         // fall back to an ephemeral non-persistent store rather than wry's default-store fallback.
