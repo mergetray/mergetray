@@ -70,7 +70,7 @@ wait-timeout = "0.2.1"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs", "socket", "user"] }
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.6", features = ["process", "system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 errno = "0.3.15"

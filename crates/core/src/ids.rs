@@ -51,6 +51,10 @@ macro_rules! id_type {
 }
 
 id_type!(
+    /// Identifies a MergeTray installation (one device / database).
+    DeviceId
+);
+id_type!(
     /// Identifies a registered repository (one repository).
     RepositoryId
 );

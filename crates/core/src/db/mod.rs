@@ -20,7 +20,8 @@ use crate::domain::{
 use crate::error::CoreError;
 use crate::events::Event;
 use crate::ids::{
-    ActionId, EnvironmentId, EventId, LinkId, RepositoryId, SessionId, StreamId, TerminalId,
+    ActionId, DeviceId, EnvironmentId, EventId, LinkId, RepositoryId, SessionId, StreamId,
+    TerminalId,
 };
 use crate::time::Timestamp;
 
@@ -39,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0011_oracle.sql"),
     include_str!("migrations/0012_shared_node_archive.sql"),
     include_str!("migrations/0013_semi_automatic_archives_merged.sql"),
+    include_str!("migrations/0014_device_identity.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -74,17 +76,29 @@ pub(crate) const OWNERSHIP_WAIT: Duration = Duration::from_secs(2);
 const OWNERSHIP_RETRY: Duration = Duration::from_millis(50);
 
 pub(crate) fn open(path: Option<&Path>) -> Result<Connection, CoreError> {
-    let Some(path) = path else {
-        return open_in_memory();
+    open_for_core(path, None, Timestamp::from_millis(0))
+}
+
+pub(crate) fn open_for_core(
+    path: Option<&Path>,
+    default_device_name: Option<&str>,
+    now: Timestamp,
+) -> Result<Connection, CoreError> {
+    let conn = match path {
+        Some(path) => {
+            prepare_sqlite_file(path)?;
+            let mut conn = Connection::open(path)?;
+            conn.pragma_update(None, "foreign_keys", true)?;
+            conn.pragma_update(None, "busy_timeout", 5000)?;
+            let _mode: String =
+                conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
+            migrate(&mut conn)?;
+            tighten_sqlite_files(path)?;
+            conn
+        }
+        None => open_in_memory()?,
     };
-    prepare_sqlite_file(path)?;
-    let mut conn = Connection::open(path)?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
-    let _mode: String =
-        conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
-    migrate(&mut conn)?;
-    tighten_sqlite_files(path)?;
+    let _identity = crate::device::ensure_identity(&conn, default_device_name, now)?;
     Ok(conn)
 }
 
@@ -772,7 +786,7 @@ pub(crate) fn delete_repository(
 
 // ---- streams -----------------------------------------------------------------
 
-pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type";
+pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id";
 
 pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
     let attention: Attention = row.get(6)?;
@@ -810,14 +824,15 @@ pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
             .filter(|_| attention == Attention::Snoozed),
         woken_at: row.get(18)?,
         work_type: row.get(19)?,
+        device_id: row.get(20)?,
     })
 }
 
 pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), CoreError> {
     let _rows = conn.execute(
         "INSERT INTO streams (id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at,
-             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             stream.id,
             stream.repository_id,
@@ -836,7 +851,8 @@ pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.snoozed_at,
             stream.snooze_scope,
             stream.woken_at,
-            stream.work_type
+            stream.work_type,
+            stream.device_id
         ],
     )?;
     Ok(())
@@ -1179,6 +1195,7 @@ pub(crate) fn event_from_row(row: &Row<'_>) -> rusqlite::Result<Event> {
 pub(crate) struct ActionStart<'a> {
     pub id: ActionId,
     pub actor: crate::actions::Actor,
+    pub actor_device_id: Option<DeviceId>,
     pub kind: &'a str,
     pub arguments_json: &'a str,
     pub stream_id: Option<StreamId>,
@@ -1190,8 +1207,8 @@ pub(crate) fn log_action_started(
     start: &ActionStart<'_>,
 ) -> Result<(), CoreError> {
     let _rows = conn.execute(
-        "INSERT INTO actions (id, actor, kind, arguments_json, status, stream_id, started_at, actor_session_id, actor_trigger_id, actor_source_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO actions (id, actor, kind, arguments_json, status, stream_id, started_at, actor_session_id, actor_trigger_id, actor_source_id, actor_device_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             start.id,
             start.actor.kind(),
@@ -1202,7 +1219,8 @@ pub(crate) fn log_action_started(
             start.started_at,
             start.actor.session_id(),
             start.actor.trigger_id(),
-            start.actor.source_id()
+            start.actor.source_id(),
+            start.actor_device_id
         ],
     )?;
     Ok(())
@@ -1260,7 +1278,7 @@ pub(crate) fn fail_interrupted_actions(
 }
 
 pub(crate) const ACTION_COLUMNS: &str = "id, actor, kind, arguments_json, status, outcome_json, error_message, \
-     stream_id, repository_id, started_at, finished_at, actor_session_id, actor_trigger_id, actor_source_id";
+     stream_id, repository_id, started_at, finished_at, actor_session_id, actor_trigger_id, actor_source_id, actor_device_id";
 
 pub(crate) fn action_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRecord> {
     Ok(ActionRecord {
@@ -1278,6 +1296,7 @@ pub(crate) fn action_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRecord> {
         actor_session_id: row.get(11)?,
         actor_trigger_id: row.get(12)?,
         actor_source_id: row.get(13)?,
+        actor_device_id: row.get(14)?,
     })
 }
 
@@ -1784,5 +1803,55 @@ mod tests {
             }
         }
         assert_eq!(json_row(&conn, RUN, "active-semi"), expected);
+    }
+
+    #[test]
+    fn migration_0014_adds_device_identity_and_nullable_provenance_columns() {
+        let mut conn = connection_at_version(13);
+        let stream_id = StreamId::generate();
+        let action_id = ActionId::generate();
+        let _rows = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES (?1, 'Legacy stream', '', 'user', 'active', 1, 1)",
+                [stream_id],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO actions (id, actor, kind, arguments_json, status, started_at)
+                 VALUES (?1, 'human', 'set_settings', '{}', 'succeeded', 1)",
+                [action_id],
+            )
+            .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let stream_device_id: Option<String> = conn
+            .query_row(
+                "SELECT device_id FROM streams WHERE id = ?1",
+                [stream_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stream_device_id, None);
+
+        let action_device_id: Option<String> = conn
+            .query_row(
+                "SELECT actor_device_id FROM actions WHERE id = ?1",
+                [action_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(action_device_id, None);
+
+        let table_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'device_identity')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(table_exists);
     }
 }
