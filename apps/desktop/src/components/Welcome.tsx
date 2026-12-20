@@ -162,7 +162,7 @@ function Step({
 function AgentCards({ tools, onCheck }: { tools: ToolPaths; onCheck: () => void }) {
   const settings = useSettings();
   const save = useDispatch(undefined, { errorNotice: "global" });
-  const selected = settings.data?.defaultAgent ?? "codex";
+  const selected = settings.data?.defaultAgent ?? null;
   return (
     <div className="welcome-cards" role="radiogroup" aria-label="Agent for new sessions">
       {AGENTS.map((agent) => (
