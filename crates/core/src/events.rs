@@ -309,6 +309,16 @@ pub enum EventPayload {
         provider: SessionProvider,
         title: String,
     },
+    /// MergeTray generated a title for a session a person started by typing.
+    SessionNamed {
+        session_id: SessionId,
+        title: String,
+    },
+    /// Generating a title failed; the session keeps the one it started with.
+    SessionNamingFailed {
+        session_id: SessionId,
+        detail: String,
+    },
     SessionTurnStarted {
         session_id: SessionId,
         turn_id: String,
@@ -505,6 +515,8 @@ impl EventPayload {
             Self::PreviewCleanupFailed { .. } => "preview_cleanup_failed",
             Self::TerminalExited { .. } => "terminal_exited",
             Self::SessionStarted { .. } => "session_started",
+            Self::SessionNamed { .. } => "session_named",
+            Self::SessionNamingFailed { .. } => "session_naming_failed",
             Self::SessionTurnStarted { .. } => "session_turn_started",
             Self::SessionTurnFinished { .. } => "session_turn_finished",
             Self::ApprovalRequested { .. } => "approval_requested",

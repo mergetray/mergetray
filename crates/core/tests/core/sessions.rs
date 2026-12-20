@@ -1358,3 +1358,158 @@ fn a_long_typed_prompt_is_the_whole_title() {
     );
     let _idle = h.wait_for_state(capped.id, SessionState::Idle);
 }
+
+fn session_title(h: &Harness, session_id: SessionId) -> String {
+    h.session(session_id).summary.session.title
+}
+
+#[test]
+fn a_typed_session_starts_at_once_and_is_named_afterwards() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    let (session, _) = h
+        .start_session(stream, "reply Investigate checkout\nMore detail")
+        .unwrap();
+    // Starting never waits on a model: the prompt's first line comes first.
+    assert_eq!(session.title, "reply Investigate checkout");
+
+    assert_eq!(h.core.name_pending(), 1);
+    assert_eq!(session_title(&h, session.id), "Investigate checkout");
+    assert!(h.detail(stream).events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::SessionNamed { session_id, title }
+            if *session_id == session.id && title == "Investigate checkout"
+    )));
+    let action = h.core.action_log(1).unwrap().remove(0);
+    assert_eq!(action.kind, "name_session");
+    assert_eq!(action.actor, ActorKind::Sync);
+    assert_eq!(action.status, ActionStatus::Succeeded);
+    assert_eq!(h.core.name_pending(), 0);
+}
+
+#[test]
+fn a_session_started_with_only_files_is_not_named() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("notes.txt");
+    std::fs::write(&file, b"notes").unwrap();
+    let ActionOutcome::SessionStarted { session, .. } = h
+        .dispatch(Action::StartSession {
+            approval_level: None,
+            provider: SessionProvider::Codex,
+            execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
+            stream_id: stream,
+            prompt: String::new(),
+            files: vec![file.to_str().unwrap().to_owned()],
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a session");
+    };
+    assert_eq!(session.title, "Please inspect the attached files.");
+    // No text means nothing to name, so no model turn and no failure event.
+    assert_eq!(h.core.name_pending(), 0);
+    assert_eq!(
+        session_title(&h, session.id),
+        "Please inspect the attached files."
+    );
+    assert!(!h.detail(stream).events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::SessionNamingFailed { .. }
+    )));
+}
+
+#[test]
+fn step_and_agent_started_sessions_keep_their_titles() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    let (typed, _) = h.start_session(stream, "reply typed").unwrap();
+    let _typed = h.wait_for_state(typed.id, SessionState::Idle);
+    assert_eq!(h.core.name_pending(), 1);
+
+    let ActionOutcome::SessionStarted { session: review, .. } = h
+        .dispatch(Action::StartLocalReview {
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            approval_level: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a review session");
+    };
+    assert!(review.task.is_some());
+
+    let child = h.create("Follow-up", Some(fixture.repository), Some(stream));
+    let ActionOutcome::SessionStarted { session: started, .. } = h
+        .core
+        .dispatch(
+            Actor::Agent { session_id: typed.id },
+            Action::StartSession {
+                approval_level: None,
+                provider: SessionProvider::Codex,
+                execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
+                stream_id: child,
+                prompt: "reply from an agent".to_owned(),
+                files: Vec::new(),
+                model: None,
+                effort: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected an agent-started session");
+    };
+    assert_eq!(h.core.name_pending(), 0);
+    assert_eq!(session_title(&h, started.id), "reply from an agent");
+}
+
+#[test]
+fn a_failed_session_title_keeps_the_first_line() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "fail").unwrap();
+    assert_eq!(h.core.name_pending(), 1);
+    assert_eq!(session_title(&h, session.id), "fail");
+    assert!(h.detail(stream).events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::SessionNamingFailed { session_id, .. } if *session_id == session.id
+    )));
+}
+
+#[test]
+fn naming_a_session_leaves_a_changed_title_alone() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "reply first").unwrap();
+    let _outcome = h
+        .core
+        .dispatch(
+            Actor::Sync,
+            Action::NameSession {
+                session_id: session.id,
+                title: "Generated".to_owned(),
+                replacing: "something else".to_owned(),
+            },
+        )
+        .unwrap();
+    assert_eq!(session_title(&h, session.id), "reply first");
+    // A person can't take MergeTray's naming action.
+    assert!(
+        h.dispatch(Action::NameSession {
+            session_id: session.id,
+            title: "Mine".to_owned(),
+            replacing: "reply first".to_owned(),
+        })
+        .is_err()
+    );
+}

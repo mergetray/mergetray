@@ -216,7 +216,7 @@ pub struct Core {
     /// What the automation runner's last pass found.
     pub(crate) runner_health: Mutex<SchedulerHealth>,
     /// Streams waiting for a generated title.
-    pub(crate) naming: crate::stream_title::NamingQueue,
+    pub(crate) naming: crate::naming::NamingQueue,
     /// Where the loopback HTTP endpoint accepts deliveries, while it runs.
     pub(crate) http_address: Mutex<Option<std::net::SocketAddr>>,
     /// Held while this process owns the database file; the OS releases it
@@ -406,7 +406,7 @@ impl Core {
             sync_signal,
             event_signal,
             runner_health: Mutex::new(SchedulerHealth::default()),
-            naming: crate::stream_title::NamingQueue::default(),
+            naming: crate::naming::NamingQueue::default(),
             http_address: Mutex::new(None),
             _owner: owner,
             directory_owner: None,
@@ -1058,7 +1058,7 @@ impl Core {
                 }
                 let approval_level =
                     self.resolve_agent_approval_level(actor, provider, approval_level)?;
-                self.start_session(
+                let outcome = self.start_session(
                     id,
                     &crate::sessions::SessionLaunch {
                         provider,
@@ -1074,8 +1074,24 @@ impl Core {
                         workflow_memory: false,
                         purpose: crate::sessions::LaunchPurpose::Chat,
                     },
-                )
+                )?;
+                // A person typed this prompt; a short generated title replaces
+                // its first line once the session is under way. Files sent with
+                // no text leave nothing to name, so they keep the default title.
+                if actor == Actor::Human
+                    && !prompt.trim().is_empty()
+                    && let ActionOutcome::SessionStarted { session, .. } = &outcome
+                {
+                    self.naming
+                        .push_session(session.id, &prompt, &session.title);
+                }
+                Ok(outcome)
             }
+            Action::NameSession {
+                session_id,
+                title,
+                replacing,
+            } => self.name_session(id, session_id, &title, &replacing),
             Action::SuggestSessionFollowUp {
                 session_id,
                 turn_id,
@@ -1934,8 +1950,8 @@ impl Core {
             Some(title) => title,
             None if actor == Actor::Human => {
                 if let Some(source) = &source {
-                    crate::stream_title::clean_title(source.title())?
-                } else if let Ok(title) = crate::stream_title::clean_title(&intent) {
+                    crate::naming::clean_title(source.title())?
+                } else if let Ok(title) = crate::naming::clean_title(&intent) {
                     needs_name = true;
                     title
                 } else if repository_id.is_some() {
@@ -2113,7 +2129,7 @@ impl Core {
         title: &str,
         replacing: &str,
     ) -> Result<ActionOutcome, CoreError> {
-        let title = crate::stream_title::clean_title(title)?;
+        let title = crate::naming::clean_title(title)?;
         self.commit(id, |tx| {
             let mut stream = db::require_stream(tx, stream_id)?;
             if stream.title != replacing || stream.title == title {
@@ -2132,6 +2148,37 @@ impl Core {
                 ),
             )?;
             Ok(ActionOutcome::StreamEdited { stream })
+        })
+    }
+
+    fn name_session(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        title: &str,
+        replacing: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        let title = crate::naming::clean_title(title)?;
+        self.commit(id, |tx| {
+            let mut session = session_store::require_session(tx, session_id)?;
+            let stream = db::require_stream(tx, session.stream_id)?;
+            if session.title == replacing && session.title != title {
+                session.title.clone_from(&title);
+                session_store::save_session_title(tx, &session)?;
+                db::insert_event(
+                    tx,
+                    &self.event(
+                        id,
+                        Some(stream.id),
+                        stream.repository_id,
+                        EventPayload::SessionNamed { session_id, title },
+                    ),
+                )?;
+            }
+            Ok(ActionOutcome::SessionUpdated {
+                stream,
+                session: Box::new(session),
+            })
         })
     }
 

@@ -113,6 +113,15 @@ pub(crate) fn save_session_marks(conn: &Connection, session: &Session) -> Result
     Ok(())
 }
 
+/// Records a session's title.
+pub(crate) fn save_session_title(conn: &Connection, session: &Session) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE sessions SET title = ?2 WHERE id = ?1",
+        params![session.id, session.title],
+    )?;
+    Ok(())
+}
+
 const LATEST_FINISHED_TURN_SQL: &str =
     "SELECT turn_id FROM session_turns WHERE session_id = ?1 AND status != 'in_progress'
      ORDER BY status = 'completed' DESC, completed_at DESC, rowid DESC LIMIT 1";

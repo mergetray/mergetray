@@ -140,7 +140,7 @@ impl Runtime {
         })?;
         runtime.spawn("stream-naming", |core| {
             while !core.is_stopping() {
-                if core.name_pending_streams() > 0 {
+                if core.name_pending() > 0 {
                     core.notify_change();
                 }
                 core.wait_for_naming_work(WORK_TICK);

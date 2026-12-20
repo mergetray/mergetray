@@ -95,7 +95,7 @@ model: string | null,
 /**
  * A reasoning effort the model supports; `None` uses its default.
  */
-effort: string | null, } | { "type": "send_follow_up", approvalLevel?: ApprovalLevel, sessionId: SessionId, text: string, files: Array<string>, 
+effort: string | null, } | { "type": "name_session", sessionId: SessionId, title: string, replacing: string, } | { "type": "send_follow_up", approvalLevel?: ApprovalLevel, sessionId: SessionId, text: string, files: Array<string>, 
 /**
  * Switch model from this turn on; `None` keeps the current one.
  */
