@@ -66,7 +66,7 @@ jobs:
       - name: Build release app
         env:
           MERGETRAY_BUILD_COMMIT: ${{ github.sha }}
-          MERGETRAY_PLAUSIBLE_SITE: ${{ vars.MERGETRAY_PLAUSIBLE_SITE }}
+          MERGETRAY_TELEMETRY_URL: ${{ vars.MERGETRAY_TELEMETRY_URL }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}

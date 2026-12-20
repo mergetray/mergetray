@@ -7633,9 +7633,11 @@ export const mockBackend: Backend = {
     delay(() => ({
       state: { type: "local_build" as const },
       samplePayload: {
-        name: "pageview",
-        domain: "<plausible-site>",
-        url: `https://<plausible-site>/versions/${updateStatus.currentVersion}`,
+        installId:
+          settings.launchTelemetry === "enabled"
+            ? "550e8400-e29b-41d4-a716-446655440000"
+            : "<random-install-id>",
+        version: updateStatus.currentVersion,
       },
     })),
   updateStatus: () => delay(() => structuredClone(updateStatus)),

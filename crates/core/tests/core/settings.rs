@@ -212,3 +212,71 @@ fn agent_approval_level_preference_validates_provider_and_clears() {
         .unwrap();
     assert!(h.core.settings().unwrap().approval_levels.is_empty());
 }
+
+#[test]
+fn telemetry_install_id_persists_clears_on_disable_and_regenerates_on_enable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mergetray.sqlite");
+    let github = Arc::new(FakeGitHub::default());
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+
+    let first_id = {
+        let core = Core::open(&path, deps(github.clone(), clock.clone(), dir.path())).unwrap();
+        let id = core
+            .telemetry_install_id()
+            .unwrap()
+            .expect("telemetry enabled by default should have an install id");
+        assert!(uuid::Uuid::parse_str(&id).is_ok(), "not a uuid: {id}");
+        core.shutdown();
+        id
+    };
+
+    let settings = {
+        let core = Core::open(&path, deps(github.clone(), clock.clone(), dir.path())).unwrap();
+        assert_eq!(
+            core.telemetry_install_id().unwrap().as_deref(),
+            Some(first_id.as_str())
+        );
+
+        let settings = core.settings().unwrap();
+        let _outcome = core
+            .dispatch(
+                Actor::Human,
+                Action::SetSettings {
+                    settings: Settings {
+                        launch_telemetry: LaunchTelemetry::Disabled,
+                        ..settings.clone()
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(core.telemetry_install_id().unwrap(), None);
+        core.shutdown();
+        settings
+    };
+
+    let core = Core::open(&path, deps(github, clock, dir.path())).unwrap();
+    assert_eq!(core.telemetry_install_id().unwrap(), None);
+
+    let _outcome = core
+        .dispatch(
+            Actor::Human,
+            Action::SetSettings {
+                settings: Settings {
+                    launch_telemetry: LaunchTelemetry::Enabled,
+                    ..settings
+                },
+            },
+        )
+        .unwrap();
+    let second_id = core
+        .telemetry_install_id()
+        .unwrap()
+        .expect("re-enabling telemetry should create a new install id");
+    assert!(
+        uuid::Uuid::parse_str(&second_id).is_ok(),
+        "not a uuid: {second_id}"
+    );
+    assert_ne!(second_id, first_id);
+    core.shutdown();
+}

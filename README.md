@@ -134,24 +134,24 @@ or store provider credentials; it runs your installed `git`, `gh`, `codex`,
 
 ## Telemetry
 
-Official release builds send one anonymous launch count to
-[Plausible Analytics](https://plausible.io/) when the app starts (version number
-only; no account details, installation IDs, cookies, or workspace data).
-Plausible uses your IP address to estimate approximate location and calculate a
-daily visitor identifier, and does not store the raw IP address (see
-[Plausible's data policy](https://plausible.io/data-policy)).
+Official release builds send an anonymous ping on launch (and once every 24
+hours while open) to MergeTray's ping receiver (`workers/ping/` on Cloudflare
+Workers + D1) containing a randomly generated installation ID (UUIDv4 stored in
+`mergetray.sqlite`) and your app version, so we can measure active installs
+(DAU/WAU/MAU) and version adoption. No account details, IP addresses, hardware
+identifiers, cookies, or workspace data are collected or stored.
 
-- **Local builds send nothing:** `MERGETRAY_PLAUSIBLE_SITE` is unset in local
+- **Local builds send nothing:** `MERGETRAY_TELEMETRY_URL` is unset in local
   `pnpm dev`, `pnpm build:app`, and `pnpm install:app` builds, and telemetry is
   also disabled in debug builds and when `MERGETRAY_DATA_DIR` is set.
-- **Environment opt-outs:** launch counting is also disabled when
+- **Environment opt-outs:** telemetry is also disabled when
   `DO_NOT_TRACK=1` (or `true`/`yes`), `MERGETRAY_TELEMETRY=0` (or
   `false`/`off`/`no`), or a CI environment variable (`CI`, `GITHUB_ACTIONS`,
   etc.) is set.
-- **Opt out anytime:** turn off **Share anonymous app launch counts** in
-  **Settings → General → Privacy**, where you can also inspect the exact JSON
-  payload MergeTray sends. Turning off launch counts does not disable automatic
-  app update checks.
+- **Opt out anytime:** turn off **Share anonymous usage pings** in
+  **Settings → General → Privacy** (which clears your stored installation ID
+  immediately), where you can also inspect the exact JSON payload MergeTray
+  sends. Turning off telemetry does not disable automatic app update checks.
 
 ## Build from source and develop locally
 
