@@ -8072,6 +8072,7 @@ export const mockBackend: Backend = {
         claude: "/Users/demo/.local/bin/claude",
         pi: "/Users/demo/.nvm/versions/node/v24.22.1/bin/pi",
         agy: "/Users/demo/.local/bin/agy",
+        tailscale: "/usr/local/bin/tailscale",
         pathEnv: "/opt/homebrew/bin:/usr/bin:/bin",
         pathSource: "fallback" as const,
         pathNote: "Browser preview: no real tools are used.",

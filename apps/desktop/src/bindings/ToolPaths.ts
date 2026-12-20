@@ -8,4 +8,4 @@ export type ToolPaths = { git: string | null, gh: string | null, codex: string |
 /**
  * Why the login shell could not be used, when `path_source` is `fallback`.
  */
-pathNote: string | null, agy: string | null, };
+pathNote: string | null, agy: string | null, tailscale: string | null, };
