@@ -315,3 +315,152 @@ fn gh_cli_discovers_binary_installed_after_startup_without_restart() {
     assert_eq!(after.auth, Some(ToolAuthStatus::SignedIn));
     assert_eq!(gh.viewer_login().unwrap(), "octocat");
 }
+
+fn host_git_binary() -> PathBuf {
+    let path_env = std::env::var("PATH").unwrap();
+    std::env::split_paths(&path_env)
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .unwrap()
+}
+
+#[test]
+fn git_installed_after_startup_on_existing_path_allows_inspect_and_register() {
+    let bin = tempfile::tempdir().unwrap();
+    let worktrees = tempfile::tempdir().unwrap();
+    let repo = make_repo(None, false);
+    let repo_path = path_of(&repo);
+    let real_git = host_git_binary();
+
+    let failing_shell = worktrees.path().join("failing-shell");
+    write_executable(&failing_shell, "#!/bin/sh\nexit 1\n");
+
+    let mut startup = deps(
+        Arc::new(FakeGitHub::default()),
+        Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000))),
+        worktrees.path(),
+    );
+    startup.tools = ToolPaths::from_path_env(
+        &bin.path().display().to_string(),
+        PathSource::Fallback,
+        None,
+    );
+    startup.tools.isolate_git_config();
+    startup.shell = failing_shell;
+
+    let core = Core::open_in_memory(startup).unwrap();
+    assert_eq!(core.setup_status().git, None);
+    assert!(matches!(
+        core.inspect_repository(&repo_path),
+        Err(CoreError::Tool(ToolError::Missing { tool: "git" }))
+    ));
+    assert!(
+        core.dispatch(
+            Actor::Human,
+            Action::RegisterRepository {
+                path: repo_path.clone(),
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(core.action_log(1).unwrap()[0].status, ActionStatus::Failed);
+
+    // Simulate installing Git into an already-known PATH directory.
+    let installed_git = bin.path().join("git");
+    write_executable(
+        &installed_git,
+        &format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_git.display()),
+    );
+
+    // Inspect and register succeed immediately without restart or calling setup_status first.
+    let inspection = core.inspect_repository(&repo_path).unwrap();
+    assert_eq!(inspection.default_branch, "main");
+    let ActionOutcome::RepositoryRegistered { repository } = core
+        .dispatch(Actor::Human, Action::RegisterRepository { path: repo_path })
+        .unwrap()
+    else {
+        panic!("expected RepositoryRegistered");
+    };
+    assert_eq!(repository.default_branch, "main");
+    assert_eq!(
+        core.diagnostics().tools.git_path(),
+        Some(installed_git.as_path())
+    );
+    core.shutdown();
+}
+
+#[test]
+fn git_installed_after_startup_on_reloaded_login_shell_path_is_discovered_and_cached() {
+    let startup_bin = tempfile::tempdir().unwrap();
+    let installed_bin = tempfile::tempdir().unwrap();
+    let worktrees = tempfile::tempdir().unwrap();
+    let repo = make_repo(None, false);
+    let repo_path = path_of(&repo);
+    let real_git = host_git_binary();
+    let shell_log = worktrees.path().join("shell.log");
+    let git_path_log = worktrees.path().join("git-path.log");
+
+    let fake_shell = worktrees.path().join("fake-shell");
+    write_executable(
+        &fake_shell,
+        &format!(
+            "#!/bin/sh\necho invoked >> '{}'\nPATH='{}' exec /bin/sh -c \"$2\"\n",
+            shell_log.display(),
+            installed_bin.path().display(),
+        ),
+    );
+
+    let mut startup = deps(
+        Arc::new(FakeGitHub::default()),
+        Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000))),
+        worktrees.path(),
+    );
+    startup.tools = ToolPaths::from_path_env(
+        &startup_bin.path().display().to_string(),
+        PathSource::Fallback,
+        None,
+    );
+    startup.tools.isolate_git_config();
+    startup.shell = fake_shell;
+
+    let core = Core::open_in_memory(startup).unwrap();
+    assert!(matches!(
+        core.inspect_repository(&repo_path),
+        Err(CoreError::Tool(ToolError::Missing { tool: "git" }))
+    ));
+
+    // Reset log so we count only invocations after Git is installed.
+    let _removed = std::fs::remove_file(&shell_log);
+
+    // Simulate installing Git into a directory only exposed by the reloaded login shell PATH.
+    let installed_git = installed_bin.path().join("git");
+    write_executable(
+        &installed_git,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$PATH\" > '{}'\nexec '{}' \"$@\"\n",
+            git_path_log.display(),
+            real_git.display(),
+        ),
+    );
+
+    let inspection = core.inspect_repository(&repo_path).unwrap();
+    assert_eq!(inspection.default_branch, "main");
+    let ActionOutcome::RepositoryRegistered { repository } = core
+        .dispatch(Actor::Human, Action::RegisterRepository { path: repo_path })
+        .unwrap()
+    else {
+        panic!("expected RepositoryRegistered");
+    };
+    assert_eq!(repository.default_branch, "main");
+
+    // The login shell was queried once to discover Git and cached for subsequent calls.
+    let invocations = std::fs::read_to_string(&shell_log).unwrap();
+    assert_eq!(invocations.lines().count(), 1, "shell log: {invocations}");
+    // Git runs with the refreshed PATH that includes the newly installed directory.
+    let observed_path = std::fs::read_to_string(&git_path_log).unwrap();
+    assert!(
+        observed_path.contains(&installed_bin.path().display().to_string()),
+        "git PATH did not include installed dir: {observed_path}"
+    );
+    core.shutdown();
+}

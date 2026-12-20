@@ -833,7 +833,7 @@ impl Core {
         };
         let git = self.git()?;
         inspection.health = environments::inspect_health(
-            git,
+            &git,
             &self.deps.worktrees_root,
             &inspection.environment,
             &repository,
@@ -1164,7 +1164,7 @@ impl Core {
 
     pub fn diagnostics(&self) -> Diagnostics {
         Diagnostics {
-            tools: self.deps.tools.clone(),
+            tools: self.deps.tools.snapshot(),
             database_path: self.database_path().map(|path| path.display().to_string()),
             build: self.deps.build.clone(),
             tool_activity: crate::tools::process::recent_activity(),

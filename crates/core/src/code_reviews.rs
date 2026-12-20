@@ -377,7 +377,7 @@ impl Core {
             .ok_or_else(|| CoreError::invalid("The review's checkout is unavailable."))?;
         let worktree = std::path::Path::new(&environment.path);
         let reader = crate::stream_code::Reader {
-            git: self.deps.tools.git()?,
+            git: self.git()?,
             worktree,
         };
         let base = match comparison {
@@ -462,8 +462,11 @@ impl Core {
                 } else {
                     let git = self.git()?;
                     let worktree = std::path::Path::new(&environment.path);
-                    let base =
-                        crate::stream_code::resolve_base_ref(git, worktree, &environment.base_ref)?;
+                    let base = crate::stream_code::resolve_base_ref(
+                        &git,
+                        worktree,
+                        &environment.base_ref,
+                    )?;
                     git.merge_base(worktree, &base, &head)?
                 };
                 changed_line(&command, &base, &after, path, side, line, line_text)?

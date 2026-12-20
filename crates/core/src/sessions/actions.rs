@@ -296,8 +296,7 @@ impl Core {
         &self,
         environment: &Environment,
     ) -> Result<Vec<String>, CoreError> {
-        let tools = &self.deps.tools;
-        let git = tools.git()?;
+        let git = self.git()?;
         git.worktree_commit_writable_roots(Path::new(&environment.path))
             .map_err(CoreError::from)
     }

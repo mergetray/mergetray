@@ -11,15 +11,19 @@ use super::process::{CommandOutput, Invocation, ToolError};
 use crate::domain::RepoRef;
 
 /// A `git` executable bound to the resolved `PATH`.
-#[derive(Debug, Clone, Copy)]
-pub struct Git<'a> {
-    exe: &'a Path,
-    path_env: &'a str,
+#[derive(Debug, Clone)]
+pub struct Git {
+    exe: PathBuf,
+    path_env: String,
     isolate_config: bool,
 }
 
-impl<'a> Git<'a> {
-    pub const fn new(exe: &'a Path, path_env: &'a str) -> Self {
+impl Git {
+    pub fn new(exe: &Path, path_env: &str) -> Self {
+        Self::owned(exe.to_path_buf(), path_env.to_owned())
+    }
+
+    pub(crate) const fn owned(exe: PathBuf, path_env: String) -> Self {
         Self {
             exe,
             path_env,
@@ -35,7 +39,7 @@ impl<'a> Git<'a> {
     }
 
     fn invocation(&self) -> Invocation {
-        let invocation = Invocation::new(self.exe, self.path_env);
+        let invocation = Invocation::new(&self.exe, &self.path_env);
         if self.isolate_config {
             invocation
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -196,7 +200,7 @@ const WORKTREE_STATE_FILES: &[&str] = &[
 /// own git dir. Git doesn't read config from them.
 const WORKTREE_STATE_DIRS: &[&str] = &["rebase-merge", "rebase-apply", "sequencer"];
 
-impl Git<'_> {
+impl Git {
     /// The shared git directory (for a worktree, the main clone's `.git`).
     pub fn common_dir(&self, repo: &Path) -> Result<String, ToolError> {
         self.stdout(
@@ -814,7 +818,7 @@ pub fn parse_github_remote(url: &str) -> Option<RepoRef> {
 mod tests {
     use super::*;
 
-    fn test_git(path_env: &str) -> Git<'_> {
+    fn test_git(path_env: &str) -> Git {
         Git::new(Path::new("git"), path_env).with_isolated_config()
     }
 
@@ -1021,7 +1025,7 @@ mod tests {
 
     fn init_origin_and_clone(
         dir: &Path,
-        git: &Git<'_>,
+        git: &Git,
     ) -> Result<(PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
         let origin = dir.join("origin.git");
         let seed = dir.join("seed");
@@ -1063,7 +1067,7 @@ mod tests {
     }
 
     fn commit_file(
-        git: &Git<'_>,
+        git: &Git,
         repo: &Path,
         file: &str,
         content: &str,

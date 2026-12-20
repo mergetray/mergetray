@@ -446,7 +446,7 @@ impl RetireBlocker {
     }
 }
 
-fn worktree_changes(git: &Git<'_>, path: &Path) -> (Option<u32>, Option<String>) {
+fn worktree_changes(git: &Git, path: &Path) -> (Option<u32>, Option<String>) {
     match path.exists().then(|| git.changed_paths(path)) {
         Some(Ok(count)) => (Some(count), None),
         Some(Err(error)) => (None, Some(error.to_string())),
@@ -1005,7 +1005,7 @@ impl Core {
         let repository = self.repository(repository_id)?;
         let git = self.git()?;
         let clone = PathBuf::from(&repository.clone_path);
-        let missing = |git: &Git<'_>| -> Result<u32, CoreError> {
+        let missing = |git: &Git| -> Result<u32, CoreError> {
             let count = git
                 .worktrees(&clone)?
                 .iter()

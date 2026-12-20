@@ -124,7 +124,7 @@ pub(crate) fn quick_health(
 /// root (unless it's a worktree made elsewhere), and git must still recognize
 /// it as a worktree of the repository's clone.
 pub(crate) fn inspect_health(
-    git: Git<'_>,
+    git: &Git,
     root: &Path,
     environment: &Environment,
     repository: &Repository,
