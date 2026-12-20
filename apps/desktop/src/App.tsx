@@ -34,6 +34,7 @@ import type { Action } from "./bindings/Action";
 import type { ApiError } from "./bindings/ApiError";
 import type { RepositoryId } from "./bindings/RepositoryId";
 import type { LinearHandoff } from "./bindings/LinearHandoff";
+import type { Stream } from "./bindings/Stream";
 import type { StreamId } from "./bindings/StreamId";
 import type { StreamSummary } from "./bindings/StreamSummary";
 import { AutomateHome } from "./components/AutomateView";
@@ -82,6 +83,7 @@ import {
 } from "./lib/history";
 import { WEBSITE_DEMO } from "./lib/websiteDemo";
 import { readStored, writeStored } from "./lib/storage";
+import { archivedElsewhere } from "./lib/archivedElsewhere";
 import { handleSubmitShortcut } from "./lib/submitShortcut";
 import type { AutomateTab } from "./lib/workflow/automate";
 import {
@@ -495,6 +497,22 @@ export function App() {
       entries: history.entries.map((entry, index) => (index === history.index ? view : entry)),
     });
   }
+
+  // A stream archived while you're in it (a workflow closing a merged pull
+  // request, an agent, sync) leaves for the overview.
+  const viewedStream =
+    view.kind === "stream"
+      ? (streams.data?.find((summary) => summary.stream.id === view.id)?.stream ?? null)
+      : null;
+  const lastViewedStream = useRef<Stream | null>(null);
+  useEffect(() => {
+    const before = lastViewedStream.current;
+    lastViewedStream.current = viewedStream;
+    if (!archivedElsewhere(before, viewedStream)) return;
+    leaveWorkflow(() => {
+      setHistory((current) => pushEntry(current, { kind: "home" }, historyKey));
+    });
+  }, [viewedStream, leaveWorkflow]);
 
   // Leaving a new stream nobody put anything in discards it: its sidebar row
   // goes up in smoke first. A save made just before leaving lands first; the
