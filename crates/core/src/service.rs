@@ -583,12 +583,14 @@ impl Core {
         self.dispatch_internal(ActionId::generate(), actor, None, action, observation)
     }
 
-    fn notify_dispatch_outcome(&self, actor_device_id: Option<DeviceId>, outcome: &ActionOutcome) {
-        self.remote_hub.notify_state_changed();
-        if actor_device_id.is_some() {
-            self.notify_local_change();
-        }
-        if matches!(outcome, ActionOutcome::RemoteAccessConfigSaved { .. }) {
+    fn notify_remote_access_outcome(&self, outcome: &ActionOutcome) {
+        if let ActionOutcome::RemoteAccessConfigSaved { config } = outcome {
+            if !config.enabled {
+                self.remote_hub.disconnect_all(
+                    crate::remote::DisconnectCode::HostDisabled,
+                    "Remote access was turned off on this machine.",
+                );
+            }
             self.remote_hub.notify_config_changed();
         } else if let ActionOutcome::PairedDeviceRevoked { device } = outcome {
             self.remote_hub.disconnect_device(
@@ -692,8 +694,12 @@ impl Core {
         {
             self.notify_change();
         }
+        self.remote_hub.notify_state_changed();
+        if actor_device_id.is_some() {
+            self.notify_local_change();
+        }
         if let Ok(outcome) = &result {
-            self.notify_dispatch_outcome(actor_device_id, outcome);
+            self.notify_remote_access_outcome(outcome);
         }
         if result.is_ok() && policy.wakes_runner {
             self.runner_signal.notify();

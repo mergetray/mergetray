@@ -1,5 +1,6 @@
 //! Wire protocol, additive focus, and host-side remote WebSocket listener tests.
 
+use std::io::{ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::mpsc;
@@ -69,9 +70,21 @@ fn expect_ws_closed(ws: &mut TestWs) {
             | Err(
                 tungstenite::Error::ConnectionClosed
                 | tungstenite::Error::AlreadyClosed
-                | tungstenite::Error::Protocol(_)
-                | tungstenite::Error::Io(_),
+                | tungstenite::Error::Protocol(
+                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ),
             ) => return,
+            Err(tungstenite::Error::Io(ref error))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return;
+            }
             Ok(Message::Ping(_) | Message::Pong(_)) => {}
             Ok(other) => panic!("expected close, got {other:?}"),
             Err(error) => panic!("unexpected ws error while waiting for close: {error}"),
@@ -1154,11 +1167,18 @@ fn stop_with_rejects_in_flight_handshake_without_hanging_or_burning_pairing_code
     let addr = host.address();
 
     // Complete the WebSocket upgrade so the host's connection worker is inside
-    // `perform_handshake` (before `register_connection`) waiting for `Hello`.
+    // `perform_handshake` (before `register_connection`) waiting for `Hello`,
+    // and also open a second raw TCP socket stalled mid-HTTP-upgrade.
     let mut ws = connect_ws(addr);
+    let mut stalled_upgrade = TcpStream::connect(addr).unwrap();
+    stalled_upgrade
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+        .unwrap();
 
     // Start stopping the host while `remote_access_config.enabled` is still true
-    // (as happens during app shutdown or a port-change restart).
+    // (as happens during app shutdown or a port-change restart). Both stalled
+    // unauthenticated sockets must be interrupted immediately without waiting
+    // for the handshake timeout or burning the pairing code.
     let (stopped_tx, stopped_rx) = mpsc::channel();
     let stop_thread = std::thread::spawn(move || {
         host.stop_with(
@@ -1168,52 +1188,300 @@ fn stop_with_rejects_in_flight_handshake_without_hanging_or_burning_pairing_code
         let _sent = stopped_tx.send(());
     });
 
-    // Wait until the listener stops accepting new connections so `stop_with` has
-    // already set `stopping = true` and called `disconnect_all`.
-    wait_until("listener closes on stop_with", || {
-        TcpStream::connect(addr).is_err()
-    });
-
-    // Now finish sending `Hello` on the already-upgraded socket. The host must
-    // reject it with `HelloError` without burning the pairing code, and
-    // `stop_with` must complete promptly instead of hanging.
-    let client_id = DeviceId::generate();
-    send_client(
-        &mut ws,
-        &hello_message(
-            PROTOCOL_VERSION,
-            core.app_version(),
-            client_id,
-            "Mid-Handshake Laptop",
-            HelloAuth::Pair {
-                code: pairing_code.clone(),
-            },
-        ),
-    );
-    let reply = recv_server(&mut ws);
-    assert!(
-        matches!(
-            reply,
-            ServerMessage::HelloError {
-                code: HelloErrorCode::ProtocolError,
-                ..
-            }
-        ),
-        "expected HelloError when stopping mid-handshake, got {reply:?}"
-    );
-    expect_ws_closed(&mut ws);
-
     stopped_rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("RemoteHost::stop_with should not hang on an in-flight handshake");
+        .recv_timeout(Duration::from_secs(2))
+        .expect("RemoteHost::stop_with should interrupt stalled unauthenticated handshakes");
     stop_thread.join().unwrap();
 
-    // The pairing code must not have been burned by the rejected handshake.
+    // The upgraded client either receives HelloError + close or sees immediate close.
+    match ws.read() {
+        Ok(Message::Text(text)) => {
+            let reply: ServerMessage = serde_json::from_str(text.as_str()).unwrap();
+            assert!(
+                matches!(
+                    reply,
+                    ServerMessage::HelloError {
+                        code: HelloErrorCode::ProtocolError,
+                        ..
+                    }
+                ),
+                "expected HelloError when stopping mid-handshake, got {reply:?}"
+            );
+            expect_ws_closed(&mut ws);
+        }
+        Ok(Message::Close(_))
+        | Err(
+            tungstenite::Error::ConnectionClosed
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ),
+        ) => {}
+        Err(tungstenite::Error::Io(ref error))
+            if matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("expected HelloError or socket closure, got {other:?}"),
+    }
+    drop(stalled_upgrade);
+
+    // The pairing code must not have been burned by the interrupted handshake.
+    let client_id = DeviceId::generate();
     assert!(core.list_paired_devices().unwrap().is_empty());
     let _grant = core
         .redeem_pairing_code(&pairing_code, client_id, "Mid-Handshake Laptop")
-        .expect("pairing code should still be redeemable after stopping rejected handshake");
+        .expect("pairing code should still be redeemable after stopping interrupted handshake");
 
+    core.shutdown();
+    assert_eq!(Arc::strong_count(&core), 1);
+}
+
+#[test]
+fn manager_notifies_observer_when_stopping_transitions_listening_to_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (notify_tx, notify_rx) = mpsc::channel();
+    let mut d = deps(
+        Arc::new(FakeGitHub::default()),
+        Arc::new(ManualClock::new(Timestamp::from_millis(50_000))),
+        dir.path(),
+    );
+    d.on_change = Some(ChangeNotifier(Arc::new(move || {
+        let _sent = notify_tx.send(());
+    })));
+    let core = Arc::new(Core::open(&dir.path().join("host.sqlite"), d).unwrap());
+
+    let manager = RemoteHostManager::start_with_binder(
+        Arc::clone(&core),
+        Duration::from_millis(50),
+        Box::new(|_core, _port| {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())
+        }),
+    )
+    .unwrap();
+
+    enable_host(&core);
+    wait_until("manager listening", || {
+        matches!(
+            core.remote_host_status(),
+            RemoteHostStatus::Listening { .. }
+        )
+    });
+    while notify_rx.try_recv().is_ok() {}
+
+    // Disabling must emit a change notification once the listener finishes stopping
+    // and status transitions from Listening to Disabled.
+    let _disabled = core
+        .dispatch(
+            Actor::Human,
+            Action::SetRemoteAccessConfig {
+                enabled: false,
+                port: None,
+            },
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        notify_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("observer must be notified when listener transitions to Disabled");
+        if core.remote_host_status() == RemoteHostStatus::Disabled {
+            break;
+        }
+    }
+
+    drop(manager);
+    core.shutdown();
+    assert_eq!(Arc::strong_count(&core), 1);
+}
+
+#[test]
+fn failed_remote_action_notifies_host_and_remote_observers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (local_tx, local_rx) = mpsc::channel();
+    let mut d = deps(
+        Arc::new(FakeGitHub::default()),
+        Arc::new(ManualClock::new(Timestamp::from_millis(50_000))),
+        dir.path(),
+    );
+    d.on_change = Some(ChangeNotifier(Arc::new(move || {
+        let _sent = local_tx.send(());
+    })));
+    let core = Arc::new(Core::open(&dir.path().join("host.sqlite"), d).unwrap());
+    enable_host(&core);
+
+    let caller_id = DeviceId::generate();
+    let caller_grant = core
+        .redeem_pairing_code(&create_pairing_code(&core), caller_id, "Caller")
+        .unwrap();
+    let observer_id = DeviceId::generate();
+    let observer_grant = core
+        .redeem_pairing_code(&create_pairing_code(&core), observer_id, "Observer")
+        .unwrap();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let host = RemoteHost::serve_listener(Arc::clone(&core), listener).unwrap();
+    let mut caller = connect_with_token(
+        host.address(),
+        core.app_version(),
+        caller_id,
+        "Caller",
+        &caller_grant.token,
+    );
+    let mut observer = connect_with_token(
+        host.address(),
+        core.app_version(),
+        observer_id,
+        "Observer",
+        &observer_grant.token,
+    );
+    while local_rx.try_recv().is_ok() {}
+
+    // A failing remote dispatch still logs action failure (and may persist state like
+    // preview cleanup errors), so both the host UI and other remote observers must be notified.
+    send_client(
+        &mut caller,
+        &ClientMessage::Request {
+            id: 1,
+            request: Box::new(Request::Dispatch {
+                action: Box::new(Action::StopPreview {
+                    stream_id: StreamId::generate(),
+                    teardown_command: None,
+                }),
+            }),
+        },
+    );
+    expect_error(&mut caller, 1, ApiErrorKind::NotFound);
+    local_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("host local UI should be notified after failed remote dispatch");
+    assert!(matches!(
+        recv_until(&mut observer, |msg| matches!(
+            msg,
+            ServerMessage::StateChanged
+        )),
+        ServerMessage::StateChanged
+    ));
+
+    drop(caller);
+    drop(observer);
+    drop(host);
+    core.shutdown();
+    assert_eq!(Arc::strong_count(&core), 1);
+}
+
+#[test]
+fn empty_source_poll_clearing_prior_error_notifies_observers() {
+    use mergetray_core::triggers::sources::GithubWatch;
+
+    let dir = tempfile::tempdir().unwrap();
+    let github = Arc::new(FakeGitHub::default());
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let (notify_tx, notify_rx) = mpsc::channel();
+    let mut d = deps(github.clone(), clock.clone(), dir.path());
+    d.on_change = Some(ChangeNotifier(Arc::new(move || {
+        let _sent = notify_tx.send(());
+    })));
+    let core = Core::open(&dir.path().join("host.sqlite"), d).unwrap();
+
+    let repo = make_repo(Some("https://github.com/acme/recover.git"), true);
+    let ActionOutcome::RepositoryRegistered { repository } = core
+        .dispatch(
+            Actor::Human,
+            Action::RegisterRepository {
+                path: path_of(&repo),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected RepositoryRegistered");
+    };
+    let _trigger = core
+        .dispatch(
+            Actor::Human,
+            Action::CreateTrigger {
+                definition: triggers::named("Recovery watch"),
+                source: triggers::github(repository.id, GithubWatch::ReleasePublished, true),
+            },
+        )
+        .unwrap();
+
+    let api_path = "repos/acme/recover/releases?per_page=30";
+    let _prev = github
+        .api
+        .lock()
+        .unwrap()
+        .insert(api_path.to_owned(), Err("502 Bad Gateway".to_owned()));
+    let failed_pass = core.poll_sources();
+    assert_eq!(failed_pass.failed, 1);
+    while notify_rx.try_recv().is_ok() {}
+
+    // Next poll succeeds with 0 new items, clearing the recorded error and failure count.
+    let _prev = github
+        .api
+        .lock()
+        .unwrap()
+        .insert(api_path.to_owned(), Ok(json!([])));
+    clock.advance_millis(60 * 60 * 1000);
+    let recovered_pass = core.poll_sources();
+    assert_eq!(recovered_pass.delivered, 0);
+    assert_eq!(recovered_pass.failed, 0);
+    notify_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("clearing a prior source poll error must notify observers");
+    core.shutdown();
+}
+
+#[test]
+fn re_pairing_disconnects_previous_session_for_same_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(
+        Core::open(
+            &dir.path().join("host.sqlite"),
+            deps(
+                Arc::new(FakeGitHub::default()),
+                Arc::new(ManualClock::new(Timestamp::from_millis(50_000))),
+                dir.path(),
+            ),
+        )
+        .unwrap(),
+    );
+    enable_host(&core);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let host = RemoteHost::serve_listener(Arc::clone(&core), listener).unwrap();
+    let addr = host.address();
+
+    let client_id = DeviceId::generate();
+    let (mut old_ws, _host, old_token) = pair_over_ws(
+        addr,
+        core.app_version(),
+        client_id,
+        "Laptop",
+        create_pairing_code(&core),
+    );
+    let (mut new_ws, _host, new_token) = pair_over_ws(
+        addr,
+        core.app_version(),
+        client_id,
+        "Laptop",
+        create_pairing_code(&core),
+    );
+    assert_ne!(old_token, new_token);
+
+    // The superseded session using the old credential is disconnected immediately,
+    // while the newly paired session remains connected and functional.
+    expect_disconnected(&mut old_ws, DisconnectCode::Revoked);
+    send_client(&mut new_ws, &ClientMessage::Ping { seq: Some(9) });
+    assert!(matches!(
+        recv_until(&mut new_ws, |msg| matches!(msg, ServerMessage::Pong { .. })),
+        ServerMessage::Pong { seq: Some(9) }
+    ));
+
+    drop(new_ws);
+    drop(host);
     core.shutdown();
     assert_eq!(Arc::strong_count(&core), 1);
 }

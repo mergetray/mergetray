@@ -7,11 +7,13 @@
 //! pushing `StateChanged`, `StreamGitChanged`, and `Disconnected` frames with
 //! bounded backpressure and zero idle polling.
 
-use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::collections::HashMap;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -43,6 +45,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum byte size of an unauthenticated handshake JSON frame.
 const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 64 * 1024;
 
+/// Maximum total raw wire bytes read across the HTTP upgrade and initial
+/// `Hello` frame (prevents empty-continuation-frame floods within the deadline).
+const MAX_HANDSHAKE_RAW_BYTES: usize = 128 * 1024;
+
 /// Maximum WebSocket frame/message and write buffer sizes for authenticated peers.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -51,6 +57,9 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Maximum wait when flushing a final `Disconnected` + WebSocket Close frame.
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Short write bound when notifying an interrupted unauthenticated peer on stop.
+const STOP_HANDSHAKE_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Maximum idle wait between reconcile wakeups when not in an error retry state.
 const IDLE_RECONCILE_WAIT: Duration = Duration::from_secs(60);
@@ -129,12 +138,160 @@ pub fn bind_tailscale_listener(core: &Core, port: u16) -> Result<TcpListener, St
         .map_err(|error| format!("Could not listen for remote access on {address}: {error}"))
 }
 
+/// Tracks unauthenticated sockets currently in HTTP upgrade or `Hello` exchange
+/// so [`RemoteHost::stop_with`] can interrupt them without waiting for timeouts.
+#[derive(Debug, Default)]
+struct PendingHandshakes {
+    sockets: Mutex<HashMap<u64, TcpStream>>,
+}
+
+impl PendingHandshakes {
+    fn register(&self, conn_id: u64, stream: TcpStream) {
+        if let Ok(mut sockets) = self.sockets.lock() {
+            let _previous = sockets.insert(conn_id, stream);
+        }
+    }
+
+    fn unregister(&self, conn_id: u64) {
+        if let Ok(mut sockets) = self.sockets.lock() {
+            let _removed = sockets.remove(&conn_id);
+        }
+    }
+
+    fn interrupt_all(&self) {
+        let sockets: Vec<TcpStream> = self
+            .sockets
+            .lock()
+            .map_or_default(|mut map| map.drain().map(|(_, stream)| stream).collect());
+        for stream in sockets {
+            let _shutdown = stream.shutdown(Shutdown::Read);
+        }
+    }
+}
+
+struct HandshakeSocketGuard {
+    pending: Arc<PendingHandshakes>,
+    conn_id: u64,
+}
+
+impl Drop for HandshakeSocketGuard {
+    fn drop(&mut self) {
+        self.pending.unregister(self.conn_id);
+    }
+}
+
+/// Wraps a `TcpStream` so both the WebSocket HTTP upgrade and the initial
+/// `Hello` read share one absolute deadline, one raw-byte budget (defeating
+/// trickled or flooded empty continuation frames inside `tungstenite::read`),
+/// and immediate host-stop cancellation. Cleared once authenticated.
+#[derive(Debug)]
+struct HandshakeDeadlineStream {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+    remaining_read_bytes: Option<usize>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl HandshakeDeadlineStream {
+    const fn new(
+        stream: TcpStream,
+        deadline: Instant,
+        max_read_bytes: usize,
+        stopping: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            stream,
+            deadline: Some(deadline),
+            remaining_read_bytes: Some(max_read_bytes),
+            stopping,
+        }
+    }
+
+    fn prepare_close_write(&mut self, timeout: Duration) {
+        self.deadline = None;
+        self.remaining_read_bytes = None;
+        let _blocking = self.stream.set_nonblocking(false);
+        let _write_timeout = self.stream.set_write_timeout(Some(timeout));
+    }
+
+    fn finish_handshake(&mut self) -> io::Result<()> {
+        self.deadline = None;
+        self.remaining_read_bytes = None;
+        self.stream.set_nonblocking(true)?;
+        let _clear_read = self.stream.set_read_timeout(None);
+        let _clear_write = self.stream.set_write_timeout(None);
+        Ok(())
+    }
+
+    fn remaining_deadline(&self) -> io::Result<Option<Duration>> {
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "The host is shutting down.",
+            ));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(ErrorKind::TimedOut, "Handshake timed out."));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "Handshake timed out."));
+        }
+        Ok(Some(remaining.max(Duration::from_millis(1))))
+    }
+}
+
+impl AsFd for HandshakeDeadlineStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+impl Read for HandshakeDeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(remaining) = self.remaining_deadline()? {
+            self.stream.set_read_timeout(Some(remaining))?;
+        }
+        let read = self.stream.read(buf)?;
+        if let Some(budget) = self.remaining_read_bytes.as_mut() {
+            if read > *budget {
+                *budget = 0;
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "Handshake exceeded maximum size.",
+                ));
+            }
+            *budget -= read;
+        }
+        Ok(read)
+    }
+}
+
+impl Write for HandshakeDeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(remaining) = self.remaining_deadline()? {
+            self.stream.set_write_timeout(Some(remaining))?;
+        }
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(remaining) = self.remaining_deadline()? {
+            self.stream.set_write_timeout(Some(remaining))?;
+        }
+        self.stream.flush()
+    }
+}
+
 /// An active host-side remote access WebSocket listener. Dropping it stops
 /// accepting connections, disconnects active clients, and joins all workers.
 #[derive(Debug)]
 pub struct RemoteHost {
     address: SocketAddr,
     stopping: Arc<AtomicBool>,
+    pending_handshakes: Arc<PendingHandshakes>,
     stop_wake: UnixStream,
     core: Arc<Core>,
     thread: Option<JoinHandle<()>>,
@@ -148,10 +305,12 @@ impl RemoteHost {
         listener.set_nonblocking(true)?;
         let (stop_wake, mut stop_rx) = nonblocking_wake_pair()?;
         let stopping = Arc::new(AtomicBool::new(false));
+        let pending_handshakes = Arc::new(PendingHandshakes::default());
         let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
 
         let accept_core = Arc::clone(&core);
         let accept_stopping = Arc::clone(&stopping);
+        let accept_pending = Arc::clone(&pending_handshakes);
         let thread = thread::Builder::new()
             .name("remote-ws-accept".to_owned())
             .spawn(move || {
@@ -188,6 +347,7 @@ impl RemoteHost {
                                 };
                                 let conn_core = Arc::clone(&accept_core);
                                 let conn_stopping = Arc::clone(&accept_stopping);
+                                let conn_pending = Arc::clone(&accept_pending);
                                 let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
                                 match thread::Builder::new()
                                     .name(format!("remote-ws-{conn_id}"))
@@ -196,6 +356,7 @@ impl RemoteHost {
                                         serve_connection(
                                             &conn_core,
                                             &conn_stopping,
+                                            &conn_pending,
                                             conn_id,
                                             stream,
                                             peer,
@@ -217,6 +378,7 @@ impl RemoteHost {
                     }
                 }
                 drop(listener);
+                accept_pending.interrupt_all();
                 for handle in connections {
                     if handle.join().is_err() {
                         tracing::error!("remote WebSocket connection thread panicked");
@@ -231,6 +393,7 @@ impl RemoteHost {
         Ok(Self {
             address,
             stopping,
+            pending_handshakes,
             stop_wake,
             core,
             thread: Some(thread),
@@ -245,6 +408,7 @@ impl RemoteHost {
     pub fn stop_with(&mut self, code: DisconnectCode, reason: &str) {
         self.stopping.store(true, Ordering::Release);
         wake_tx_notify(&self.stop_wake);
+        self.pending_handshakes.interrupt_all();
         self.core.remote_hub.disconnect_all(code, reason);
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
@@ -254,8 +418,11 @@ impl RemoteHost {
         let expected = RemoteHostStatus::Listening {
             address: self.address.to_string(),
         };
-        if self.core.remote_host_status() == expected {
-            let _changed = self.core.set_remote_host_status(RemoteHostStatus::Disabled);
+        if self.core.remote_host_status() == expected
+            && self.core.set_remote_host_status(RemoteHostStatus::Disabled)
+            && !self.core.is_stopping()
+        {
+            self.core.notify_change();
         }
     }
 
@@ -473,26 +640,41 @@ fn is_host_stopping(core: &Core, stopping: &AtomicBool) -> bool {
 
 fn serve_connection(
     core: &Arc<Core>,
-    stopping: &AtomicBool,
+    stopping: &Arc<AtomicBool>,
+    pending_handshakes: &Arc<PendingHandshakes>,
     conn_id: u64,
     stream: TcpStream,
     peer: SocketAddr,
 ) {
+    let Ok(cancel_handle) = stream.try_clone() else {
+        return;
+    };
+    pending_handshakes.register(conn_id, cancel_handle);
+    let handshake_guard = HandshakeSocketGuard {
+        pending: Arc::clone(pending_handshakes),
+        conn_id,
+    };
     if is_host_stopping(core, stopping) {
         return;
     }
     // On macOS, accepted sockets inherit O_NONBLOCK from a nonblocking listener.
     // Perform the WebSocket HTTP upgrade and Hello exchange in blocking mode with
-    // explicit timeouts, then switch back to nonblocking for the poll loop.
+    // one shared absolute deadline and raw byte budget, then switch back to
+    // nonblocking for the poll loop.
     if let Err(error) = stream.set_nonblocking(false) {
         tracing::debug!(%peer, %error, "could not switch remote socket to blocking for handshake");
         return;
     }
     let _nodelay = stream.set_nodelay(true);
-    let _read_timeout = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _write_timeout = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
-    let mut ws = match tungstenite::accept_with_config(stream, Some(ws_config())) {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let bounded_stream = HandshakeDeadlineStream::new(
+        stream,
+        deadline,
+        MAX_HANDSHAKE_RAW_BYTES,
+        Arc::clone(stopping),
+    );
+    let mut ws = match tungstenite::accept_with_config(bounded_stream, Some(ws_config())) {
         Ok(ws) => ws,
         Err(error) => {
             tracing::debug!(%peer, %error, "remote WebSocket upgrade failed");
@@ -503,16 +685,24 @@ fn serve_connection(
     let Some(authed) = perform_handshake(core, stopping, conn_id, &mut ws) else {
         return;
     };
+    drop(handshake_guard);
 
     run_authenticated_connection(core, conn_id, ws, authed);
 }
 
 fn send_hello_error_and_close(
-    ws: &mut WebSocket<TcpStream>,
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
     core: &Core,
+    stopping: &AtomicBool,
     error_code: HelloErrorCode,
     message: impl Into<String>,
 ) {
+    let timeout = if is_host_stopping(core, stopping) {
+        STOP_HANDSHAKE_FLUSH_TIMEOUT
+    } else {
+        CLOSE_FLUSH_TIMEOUT
+    };
+    ws.get_mut().prepare_close_write(timeout);
     let frame = ServerMessage::HelloError {
         code: error_code,
         message: message.into(),
@@ -527,19 +717,9 @@ fn send_hello_error_and_close(
 }
 
 fn read_handshake_text(
-    ws: &mut WebSocket<TcpStream>,
-    deadline: Instant,
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
 ) -> Result<String, &'static str> {
     loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err("Handshake timed out.");
-        };
-        if remaining.is_zero() {
-            return Err("Handshake timed out.");
-        }
-        let _timeout = ws
-            .get_ref()
-            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         match ws.read() {
             Ok(Message::Text(text)) => {
                 if text.len() > MAX_HANDSHAKE_MESSAGE_BYTES {
@@ -556,6 +736,12 @@ fn read_handshake_text(
             }
             Ok(Message::Binary(_) | Message::Frame(_)) => {
                 return Err("Handshake must be a JSON text frame.");
+            }
+            Err(WsError::Io(error)) if error.kind() == ErrorKind::ConnectionAborted => {
+                return Err("The host is shutting down.");
+            }
+            Err(WsError::Io(error)) if error.kind() == ErrorKind::InvalidData => {
+                return Err("Handshake message is too large.");
             }
             Err(WsError::Io(error))
                 if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
@@ -575,10 +761,9 @@ struct ValidatedHello {
 
 fn read_and_validate_hello(
     core: &Core,
-    ws: &mut WebSocket<TcpStream>,
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
 ) -> Result<ValidatedHello, (HelloErrorCode, String)> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let text = read_handshake_text(ws, deadline)
+    let text = read_handshake_text(ws)
         .map_err(|message| (HelloErrorCode::ProtocolError, message.to_owned()))?;
     let client_msg = serde_json::from_str::<ClientMessage>(&text).map_err(|error| {
         (
@@ -645,12 +830,17 @@ fn perform_handshake(
     core: &Core,
     stopping: &AtomicBool,
     conn_id: u64,
-    ws: &mut WebSocket<TcpStream>,
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
 ) -> Option<AuthenticatedPeer> {
     let hello = match read_and_validate_hello(core, ws) {
         Ok(hello) => hello,
         Err((error_code, message)) => {
-            send_hello_error_and_close(ws, core, error_code, message);
+            let message = if is_host_stopping(core, stopping) {
+                "The host is shutting down.".to_owned()
+            } else {
+                message
+            };
+            send_hello_error_and_close(ws, core, stopping, error_code, message);
             return None;
         }
     };
@@ -658,6 +848,7 @@ fn perform_handshake(
         send_hello_error_and_close(
             ws,
             core,
+            stopping,
             HelloErrorCode::ProtocolError,
             "The host is shutting down.",
         );
@@ -666,14 +857,20 @@ fn perform_handshake(
     let (device_id, issued_token) = match authenticate_hello(core, hello) {
         Ok(authed) => authed,
         Err((error_code, message)) => {
-            send_hello_error_and_close(ws, core, error_code, message);
+            send_hello_error_and_close(ws, core, stopping, error_code, message);
             return None;
         }
     };
     let host_identity = match core.device_identity() {
         Ok(identity) => identity,
         Err(error) => {
-            send_hello_error_and_close(ws, core, HelloErrorCode::ProtocolError, error.to_string());
+            send_hello_error_and_close(
+                ws,
+                core,
+                stopping,
+                HelloErrorCode::ProtocolError,
+                error.to_string(),
+            );
             return None;
         }
     };
@@ -681,6 +878,7 @@ fn perform_handshake(
         send_hello_error_and_close(
             ws,
             core,
+            stopping,
             HelloErrorCode::ProtocolError,
             "Could not initialize remote connection state.",
         );
@@ -699,6 +897,7 @@ fn perform_handshake(
         send_hello_error_and_close(
             ws,
             core,
+            stopping,
             HelloErrorCode::ProtocolError,
             "The host is shutting down.",
         );
@@ -711,6 +910,7 @@ fn perform_handshake(
         send_hello_error_and_close(
             ws,
             core,
+            stopping,
             HelloErrorCode::AuthFailed,
             "This device is not paired or has been revoked.",
         );
@@ -752,24 +952,28 @@ impl Drop for InFlightGuard {
 struct ConnectionCleanup {
     core: Arc<Core>,
     conn_id: u64,
+    control: Arc<ConnectionControl>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Drop for ConnectionCleanup {
     fn drop(&mut self) {
+        self.control
+            .disconnect(DisconnectCode::HostShuttingDown, "Connection closed.");
         self.core.remote_hub.unregister_connection(self.conn_id);
-        self.core.clear_remote_focus(self.conn_id);
         for worker in self.workers.drain(..) {
             if worker.join().is_err() {
                 tracing::error!("remote request worker panicked");
             }
         }
+        // Clear focus only after all in-flight request workers have finished,
+        // so a late `FocusStream` worker cannot reinsert this connection's slot.
+        self.core.clear_remote_focus(self.conn_id);
     }
 }
 
-fn flush_and_close_blocking(ws: &mut WebSocket<TcpStream>) {
-    let _blocking = ws.get_ref().set_nonblocking(false);
-    let _write_timeout = ws.get_ref().set_write_timeout(Some(CLOSE_FLUSH_TIMEOUT));
+fn flush_and_close_blocking(ws: &mut WebSocket<HandshakeDeadlineStream>) {
+    ws.get_mut().prepare_close_write(CLOSE_FLUSH_TIMEOUT);
     let _close = ws.close(None);
     let _flush = ws.flush();
 }
@@ -780,7 +984,7 @@ enum OutboundStep {
 }
 
 fn drain_outbound(
-    ws: &mut WebSocket<TcpStream>,
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
     control: &ConnectionControl,
     need_write_flush: &mut bool,
 ) -> OutboundStep {
@@ -931,7 +1135,7 @@ fn handle_client_text(
 fn drain_inbound(
     core: &Arc<Core>,
     conn_id: u64,
-    ws: &mut WebSocket<TcpStream>,
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
     authed: &AuthenticatedPeer,
     in_flight: &Arc<AtomicUsize>,
     workers: &mut Vec<JoinHandle<()>>,
@@ -985,19 +1189,18 @@ fn drain_inbound(
 fn run_authenticated_connection(
     core: &Arc<Core>,
     conn_id: u64,
-    mut ws: WebSocket<TcpStream>,
+    mut ws: WebSocket<HandshakeDeadlineStream>,
     mut authed: AuthenticatedPeer,
 ) {
     let mut cleanup = ConnectionCleanup {
         core: Arc::clone(core),
         conn_id,
+        control: Arc::clone(&authed.control),
         workers: Vec::new(),
     };
-    if ws.get_ref().set_nonblocking(true).is_err() {
+    if ws.get_mut().finish_handshake().is_err() {
         return;
     }
-    let _clear_read = ws.get_ref().set_read_timeout(None);
-    let _clear_write = ws.get_ref().set_write_timeout(None);
 
     let in_flight = Arc::new(AtomicUsize::new(0));
     let mut need_write_flush = false;
@@ -1070,5 +1273,100 @@ fn run_authenticated_connection(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    /// Masked empty non-final text frame (FIN=0, opcode=0x1, MASK=1, len=0, mask=0).
+    const EMPTY_NONFINAL_TEXT: [u8; 6] = [0x01, 0x80, 0x00, 0x00, 0x00, 0x00];
+    /// Masked empty non-final continuation frame (FIN=0, opcode=0x0, MASK=1, len=0, mask=0).
+    const EMPTY_NONFINAL_CONTINUATION: [u8; 6] = [0x00, 0x80, 0x00, 0x00, 0x00, 0x00];
+
+    #[test]
+    fn handshake_deadline_bounds_trickled_empty_continuation_frames() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect(addr).unwrap();
+            let (mut ws, _resp) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+            let raw = ws.get_mut();
+            if raw.write_all(&EMPTY_NONFINAL_TEXT).is_err() {
+                return;
+            }
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(35));
+                if raw.write_all(&EMPTY_NONFINAL_CONTINUATION).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let (server_stream, _) = listener.accept().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let bounded = HandshakeDeadlineStream::new(
+            server_stream,
+            started + Duration::from_millis(150),
+            MAX_HANDSHAKE_RAW_BYTES,
+            stopping,
+        );
+        let mut ws = tungstenite::accept_with_config(bounded, Some(ws_config())).unwrap();
+        let err = read_handshake_text(&mut ws).unwrap_err();
+        let elapsed = started.elapsed();
+        drop(ws);
+        client.join().unwrap();
+
+        assert_eq!(err, "Handshake timed out.");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "trickled empty continuation frames exceeded total handshake deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn handshake_byte_budget_stops_empty_continuation_frame_flood() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect(addr).unwrap();
+            let (mut ws, _resp) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+            let raw = ws.get_mut();
+            if raw.write_all(&EMPTY_NONFINAL_TEXT).is_err() {
+                return;
+            }
+            let chunk = EMPTY_NONFINAL_CONTINUATION.repeat(256);
+            for _ in 0..200 {
+                if raw.write_all(&chunk).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let (server_stream, _) = listener.accept().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let bounded = HandshakeDeadlineStream::new(
+            server_stream,
+            started + Duration::from_secs(10),
+            MAX_HANDSHAKE_RAW_BYTES,
+            stopping,
+        );
+        let mut ws = tungstenite::accept_with_config(bounded, Some(ws_config())).unwrap();
+        let err = read_handshake_text(&mut ws).unwrap_err();
+        let elapsed = started.elapsed();
+        drop(ws);
+        client.join().unwrap();
+
+        assert_eq!(err, "Handshake message is too large.");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "empty continuation flood was not bounded promptly: {elapsed:?}"
+        );
     }
 }

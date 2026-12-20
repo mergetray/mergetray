@@ -665,6 +665,13 @@ impl Core {
         };
         match result {
             Ok(grant) => {
+                // Disconnect any older live session for this device authenticated
+                // with a superseded token before the newly paired connection registers.
+                self.remote_hub.disconnect_device(
+                    grant.device.device_id,
+                    crate::remote::DisconnectCode::Revoked,
+                    "This device was re-paired with a new token.",
+                );
                 self.notify_change();
                 Ok(grant)
             }
