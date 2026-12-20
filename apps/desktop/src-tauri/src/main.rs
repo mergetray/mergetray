@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex};
 
 use mergetray_core::queries::{BuildInfo, BuildKind};
 use mergetray_core::runtime::Runtime;
-use mergetray_core::settings::LaunchTelemetry;
 use mergetray_core::signals::AgentSignals;
 use mergetray_core::tools::env::ToolPaths;
 use mergetray_core::{ChangeNotifier, CoreDeps};
@@ -318,15 +317,15 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         linear_handoff::Inbox::start(database.with_extension("linear.sock"), app.handle().clone())?;
     let _previous = app.manage(inbox);
     let core = Arc::clone(runtime.core());
-    let setting_enabled = core
-        .settings()
-        .is_ok_and(|settings| settings.launch_telemetry == LaunchTelemetry::Enabled);
-    let version = app.package_info().version.to_string();
-    let telemetry_status = telemetry::status(&version, isolated);
-    let _previous = app.manage(telemetry_status.clone());
+    let telemetry_config = telemetry::TelemetryConfig {
+        version: app.package_info().version.to_string(),
+        isolated,
+    };
+    let _previous = app.manage(telemetry_config.clone());
     notifications::start(Arc::clone(&core), app.handle().clone());
     #[cfg(feature = "local-updater-test")]
     updater_smoke::start(Arc::clone(&core), app.handle().clone());
+    telemetry::start(Arc::clone(&core), telemetry_config);
     let _previous = app.manage(core);
     let _previous = app.manage(Mutex::new(runtime));
     // Registered last, so a link that launched the app finds the core. On
@@ -340,7 +339,6 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             event.urls().iter().map(ToString::to_string).collect(),
         );
     });
-    telemetry::record_launch(&telemetry_status, setting_enabled);
     Ok(())
 }
 

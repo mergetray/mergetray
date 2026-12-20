@@ -42,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0013_semi_automatic_archives_merged.sql"),
     include_str!("migrations/0014_device_identity.sql"),
     include_str!("migrations/0015_remote_access.sql"),
+    include_str!("migrations/0016_telemetry_install_id.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -100,6 +101,7 @@ pub(crate) fn open_for_core(
         None => open_in_memory()?,
     };
     let _identity = crate::device::ensure_identity(&conn, default_device_name, now)?;
+    crate::settings::ensure_telemetry_install_id(&conn)?;
     Ok(conn)
 }
 

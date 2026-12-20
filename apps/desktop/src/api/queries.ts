@@ -532,7 +532,6 @@ const NEVER_INVALIDATE_QUERIES = new Set<string>([
   queryKeys.sessionImage(null, "")[0],
   queryKeys.pullRequestAvatar(null)[0],
   "mermaid",
-  queryKeys.launchTelemetryStatus[0],
   queryKeys.sessionSuggestion("", undefined)[0],
   queryKeys.pullRequestDraft("")[0],
 ]);
@@ -556,6 +555,8 @@ const REVIEWERS_ACTIONS = new Set<Action["type"]>([
 ]);
 /** Actions that can change app update status. */
 const APP_UPDATE_ACTIONS = new Set<Action["type"]>(["check_for_updates", "update_and_restart"]);
+/** Actions that can change launch telemetry status (such as clearing or creating the install ID). */
+const LAUNCH_TELEMETRY_ACTIONS = new Set<Action["type"]>(["set_settings"]);
 /** Actions that can change discovered local agent CLIs. */
 const AGENT_TOOLS_ACTIONS = new Set<Action["type"]>(["close_setup_terminal"]);
 /** Actions that can change git worktree or environment inspection state. */
@@ -657,6 +658,7 @@ function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Actio
   if (head === queryKeys.mergeMethods("")[0]) return MERGE_METHODS_ACTIONS.has(action.type);
   if (head === queryKeys.reviewers("")[0]) return REVIEWERS_ACTIONS.has(action.type);
   if (head === queryKeys.appUpdateStatus[0]) return APP_UPDATE_ACTIONS.has(action.type);
+  if (head === queryKeys.launchTelemetryStatus[0]) return LAUNCH_TELEMETRY_ACTIONS.has(action.type);
   if (head === queryKeys.agentTools[0] || head === queryKeys.setupStatus[0])
     return AGENT_TOOLS_ACTIONS.has(action.type);
   if (head === "workflow-validation") return WORKFLOW_VALIDATION_ACTIONS.has(action.type);
@@ -943,6 +945,7 @@ const STATE_REFRESH_SKIP = new Set<string>([
   queryKeys.agentTools[0],
   queryKeys.setupStatus[0],
   queryKeys.appUpdateStatus[0],
+  queryKeys.launchTelemetryStatus[0],
   queryKeys.observationTools[0],
   queryKeys.mergeMethods("")[0],
   queryKeys.reviewers("")[0],

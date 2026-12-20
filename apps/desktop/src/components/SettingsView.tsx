@@ -5,7 +5,7 @@ import { ActionLogPanel } from "./ActionLogPanel";
 import { SettingsGroup } from "./SettingsGroup";
 import { Button } from "./Button";
 import { Checkbox } from "./Checkbox";
-import { apiErrorOf, backend } from "../api";
+import { apiErrorOf } from "../api";
 import { useDispatch, useLaunchTelemetryStatus, useSettings } from "../api/queries";
 import type { LaunchTelemetryState } from "../api/backend";
 import type { Settings } from "../bindings/Settings";
@@ -120,7 +120,7 @@ function telemetryStatusNotice(state: LaunchTelemetryState): string | null {
     case "supported":
       return null;
     case "local_build":
-      return "This build never sends launch counts because it is a local or debug build. You can still preview what an official release sends.";
+      return "This build never sends usage pings because it is a local or debug build. You can still preview what an official release sends.";
     case "isolated_data_dir":
       return "Off for now: MERGETRAY_DATA_DIR is set, so this run uses an isolated data folder and sends nothing.";
     case "disabled_by_env":
@@ -409,6 +409,7 @@ function PrivacySettings({
 }) {
   const telemetryStatus = useLaunchTelemetryStatus();
   const [showPayload, setShowPayload] = useState(false);
+
   const statusNotice = telemetryStatus.data
     ? telemetryStatusNotice(telemetryStatus.data.state)
     : null;
@@ -420,19 +421,18 @@ function PrivacySettings({
         onChange={(on) => {
           onChange({ ...settings, launchTelemetry: on ? "enabled" : "disabled" });
         }}
-        label="Share anonymous app launch counts"
+        label="Share anonymous usage pings"
         disabled={busy}
       />
       {statusNotice && <p className="text-[var(--text-muted)]">{statusNotice}</p>}
       <p className="text-[var(--text-muted)]">
-        On by default in releases that support launch counts. MergeTray sends one launch event with
-        your app version to Plausible Analytics (plausible.io) so we can count opens by version.
-        MergeTray sends no account details, installation IDs, or workspace data.
+        On by default in official releases. MergeTray sends a ping on launch (and once every 24
+        hours while open) with a randomly generated installation ID and your app version so we can
+        count active installs and version adoption.
       </p>
       <p className="text-[var(--text-muted)]">
-        Plausible uses your IP address to estimate your location and calculate a daily visitor
-        identifier. It does not store the raw IP address or use cookies or persistent identifiers.
-        Changes apply the next time you open MergeTray.
+        No account details, IP addresses, hardware identifiers, or workspace data are stored.
+        Turning this off clears your stored installation ID immediately.
       </p>
       <div className="flex flex-wrap items-center gap-4">
         {telemetryStatus.data && (
@@ -447,13 +447,6 @@ function PrivacySettings({
             {showPayload ? "Hide what MergeTray sends" : "What MergeTray sends"}
           </Button>
         )}
-        <Button
-          variant="link"
-          className="underline"
-          onClick={() => void backend.openUrl("https://plausible.io/data-policy")}
-        >
-          Plausible’s data policy
-        </Button>
       </div>
       {showPayload && telemetryStatus.data && (
         <pre className="overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-muted)] p-3 font-[var(--font-mono)] text-xs text-[var(--text)] select-text">
