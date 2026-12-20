@@ -40,6 +40,7 @@ function mountHome(
   initialMode: Mode = "inbox",
   initialState: OverviewState = DEFAULT_OVERVIEW,
   onOpenSource: (summary: StreamSummary, unreadOnly?: boolean) => void = () => undefined,
+  onNewStream: () => void = () => undefined,
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const host = document.createElement("div");
@@ -61,7 +62,7 @@ function mountHome(
           streams={streams}
           onSelectStream={() => undefined}
           onOpenSource={onOpenSource}
-          onNewStream={() => undefined}
+          onNewStream={onNewStream}
           sidebarOpen
           onRegisterRepository={() => undefined}
         />
@@ -449,6 +450,39 @@ it("shows the full working line on hover when there is no next move", async () =
     );
     expect(line?.textContent).toContain("is working");
     expect(line?.getAttribute("title")).toBe(line?.textContent);
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("keeps showing the Welcome screen after adding a repository until the first stream exists", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const firstRepo = repositories[0];
+  if (!firstRepo) throw new Error("Expected a preview repository");
+
+  const onNewStream = vi.fn();
+  const view = mountHome([], [firstRepo], "inbox", DEFAULT_OVERVIEW, () => undefined, onNewStream);
+  await settle(250);
+  try {
+    expect(view.host.querySelector(".welcome")).not.toBeNull();
+    expect(view.host.querySelector(".overview")).toBeNull();
+
+    const repoStep = view.host.querySelector('section[aria-labelledby="welcome-repository"]');
+    expect(repoStep?.getAttribute("data-state")).toBe("done");
+    expect(repoStep?.textContent).toContain(firstRepo.repository.clonePath);
+    expect(repoStep?.textContent).toContain("Add another");
+
+    const streamStep = view.host.querySelector('section[aria-labelledby="welcome-stream"]');
+    expect(streamStep?.getAttribute("data-state")).toBe("active");
+    const startButton = streamStep?.querySelector("button");
+    if (!(startButton instanceof HTMLButtonElement)) {
+      throw new Error("Expected the Step 3 button");
+    }
+    expect(startButton.disabled).toBe(false);
+    act(() => {
+      startButton.click();
+    });
+    expect(onNewStream).toHaveBeenCalledTimes(1);
   } finally {
     view.cleanup();
   }

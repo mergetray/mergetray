@@ -256,7 +256,7 @@ export function Home({
               rows: mode === "team" ? team : mode === "snoozed" ? snoozed : done,
             },
           ];
-  if (streams.length === 0 && repositories.length === 0) {
+  if (streams.length === 0) {
     return (
       <>
         {chrome !== null && (
