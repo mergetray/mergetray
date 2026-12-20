@@ -100,12 +100,31 @@ pub struct RemoteHost {
     pub updated_at: Timestamp,
 }
 
+/// Live status of this machine's host-side remote access WebSocket listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum RemoteHostStatus {
+    /// Remote access is turned off (the default) or no host listener is active.
+    #[default]
+    Disabled,
+    /// Accepting authenticated WebSocket connections on this machine's Tailscale address.
+    Listening { address: String },
+    /// Remote access is enabled, but the host listener could not bind or start.
+    Error { message: String },
+}
+
 /// Snapshot of this machine's host and client remote-access state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RemoteAccessState {
     pub config: RemoteAccessConfig,
+    pub host_status: RemoteHostStatus,
     pub active_pairing_code: Option<ActivePairingCode>,
     pub paired_devices: Vec<PairedDevice>,
     pub remote_hosts: Vec<RemoteHost>,
@@ -460,17 +479,61 @@ fn remote_host_credentials_from_row(row: &Row<'_>) -> rusqlite::Result<RemoteHos
 }
 
 impl Core {
-    /// Combined snapshot of host config, active pairing code metadata, paired
-    /// client devices, and client-side saved remote hosts.
+    /// Combined snapshot of host config, live listener status, active pairing
+    /// code metadata, paired client devices, and client-side saved remote hosts.
     pub fn remote_access_state(&self) -> Result<RemoteAccessState, CoreError> {
         let now = self.now();
+        let host_status = self.remote_host_status();
         let conn = self.lock()?;
         Ok(RemoteAccessState {
             config: load_config(&conn)?,
+            host_status,
             active_pairing_code: load_active_pairing_code(&conn, now)?,
             paired_devices: list_active_paired_devices(&conn)?,
             remote_hosts: list_saved_remote_hosts(&conn)?,
         })
+    }
+
+    /// Live status of this machine's host-side remote access WebSocket listener.
+    pub fn remote_host_status(&self) -> RemoteHostStatus {
+        self.remote_host_status
+            .lock()
+            .map_or_default(|status| status.clone())
+    }
+
+    /// Updates the live host listener status, returning whether it changed.
+    pub(crate) fn set_remote_host_status(&self, status: RemoteHostStatus) -> bool {
+        let Ok(mut current) = self.remote_host_status.lock() else {
+            return false;
+        };
+        if *current == status {
+            return false;
+        }
+        *current = status;
+        true
+    }
+
+    /// Checks that host remote access is still enabled and `device_id` is still
+    /// actively paired (not revoked). Used after connection registration to close
+    /// the race between handshake auth and concurrent revocation or disable.
+    pub(crate) fn is_remote_device_authorized(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        if !load_config(&conn)?.enabled {
+            return Ok(false);
+        }
+        let active: Option<i64> = conn
+            .query_row(
+                "SELECT 1
+                 FROM remote_paired_devices
+                 WHERE device_id = ?1 AND revoked_at IS NULL AND token_hash IS NOT NULL",
+                [device_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(active.is_some())
     }
 
     /// Host-side remote access configuration (off by default).

@@ -96,9 +96,7 @@ impl Core {
                 .map_err(|_poisoned| CoreError::LockPoisoned)?;
             change(&mut status);
         }
-        if let Some(notify) = &self.deps.on_change {
-            (notify.0)();
-        }
+        self.notify_change();
         Ok(())
     }
 

@@ -37,6 +37,7 @@ pub mod pulls;
 pub mod queries;
 pub mod readiness;
 pub mod reading;
+pub mod remote;
 pub mod remote_access;
 pub mod request;
 pub mod review_comments;
@@ -62,7 +63,7 @@ pub mod worktrees;
 
 pub use db::legacy::{LegacyDataMigration, migrate_legacy_data_dir};
 pub use pulls::SyncReport;
-pub use request::{Request, Response};
+pub use request::{Request, RequestContext, Response};
 pub use service::{ChangeNotifier, Core, CoreDeps};
 
 pub mod tasks;

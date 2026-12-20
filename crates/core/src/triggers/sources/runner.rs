@@ -119,10 +119,8 @@ impl Core {
                 tracing::error!(source = %source.id, %error, "could not record a source poll");
             }
         }
-        if pass.changed()
-            && let Some(notify) = &self.deps.on_change
-        {
-            (notify.0)();
+        if pass.changed() {
+            self.notify_change();
         }
         pass
     }

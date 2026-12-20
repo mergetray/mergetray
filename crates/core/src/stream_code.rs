@@ -806,14 +806,21 @@ impl Core {
         stream: StreamId,
         observation: CachedGitObservation,
     ) -> bool {
-        let Ok(mut cache) = self.local_git.lock() else {
-            return false;
+        let changed = {
+            let Ok(mut cache) = self.local_git.lock() else {
+                return false;
+            };
+            if cache.get(&stream) == Some(&observation) {
+                false
+            } else {
+                let _previous = cache.insert(stream, observation);
+                true
+            }
         };
-        if cache.get(&stream) == Some(&observation) {
-            return false;
+        if changed {
+            self.remote_hub.notify_git_changed(stream);
         }
-        let _previous = cache.insert(stream, observation);
-        true
+        changed
     }
 
     pub(crate) fn cached_git_observation(&self, stream: StreamId) -> Option<CachedGitObservation> {

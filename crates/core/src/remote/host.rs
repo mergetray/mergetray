@@ -1,0 +1,1074 @@
+//! Host-side remote access WebSocket server and `Runtime` lifecycle manager.
+//!
+//! Uses synchronous `tungstenite` over a `TcpListener` bound strictly to this
+//! machine's Tailscale IP address (never `0.0.0.0`, `::`, or loopback in
+//! production). Each authenticated connection runs a non-blocking `poll(2)`
+//! loop that handles correlated `Request`/`Response` frames concurrently while
+//! pushing `StateChanged`, `StreamGitChanged`, and `Disconnected` frames with
+//! bounded backpressure and zero idle polling.
+
+use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Error as WsError, Message, WebSocket};
+
+use crate::Core;
+use crate::error::{ApiError, CoreError};
+use crate::ids::DeviceId;
+use crate::local_socket::ConnectionLimiter;
+use crate::remote::hub::ConnectionControl;
+use crate::remote::protocol::{
+    ClientMessage, DisconnectCode, HelloAuth, HelloErrorCode, PROTOCOL_VERSION, ServerMessage,
+};
+use crate::remote_access::RemoteHostStatus;
+use crate::request::RequestContext;
+use crate::tools::process::ToolError;
+
+/// Maximum simultaneous remote WebSocket connections (handshake or authenticated).
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+
+/// Maximum concurrent in-flight `Core::handle_with_context` requests per connection.
+const MAX_IN_FLIGHT_REQUESTS: usize = 8;
+
+/// Total deadline for the HTTP upgrade + initial `ClientMessage::Hello` exchange.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum byte size of an unauthenticated handshake JSON frame.
+const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Maximum WebSocket frame/message and write buffer sizes for authenticated peers.
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Idle interval before sending a WebSocket keepalive ping.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum wait when flushing a final `Disconnected` + WebSocket Close frame.
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum idle wait between reconcile wakeups when not in an error retry state.
+const IDLE_RECONCILE_WAIT: Duration = Duration::from_secs(60);
+
+/// Custom listener binder used by [`RemoteHostManager::start_with_binder`] in tests.
+pub type RemoteBinder = Box<dyn Fn(&Core, u16) -> Result<TcpListener, String> + Send + Sync>;
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn ws_config() -> WebSocketConfig {
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MAX_MESSAGE_BYTES);
+    config.max_frame_size = Some(MAX_MESSAGE_BYTES);
+    config.max_write_buffer_size = MAX_MESSAGE_BYTES;
+    config
+}
+
+fn nonblocking_wake_pair() -> io::Result<(UnixStream, UnixStream)> {
+    let (tx, rx) = UnixStream::pair()?;
+    tx.set_nonblocking(true)?;
+    rx.set_nonblocking(true)?;
+    Ok((tx, rx))
+}
+
+fn drain_wake_rx(rx: &mut UnixStream) {
+    let mut buf = [0_u8; 64];
+    loop {
+        match rx.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn wake_tx_notify(tx: &UnixStream) {
+    let mut writer = tx;
+    let _woken = writer.write(&[1_u8]);
+}
+
+fn format_tailscale_error(error: &ToolError) -> String {
+    match error {
+        ToolError::Missing { .. } => {
+            "Tailscale is not installed or not on PATH. Install and connect Tailscale to turn on remote access.".to_owned()
+        }
+        ToolError::Output { detail, .. } => {
+            format!("Tailscale did not provide a usable address: {detail}")
+        }
+        ToolError::Cancelled { .. }
+        | ToolError::Spawn { .. }
+        | ToolError::Timeout { .. }
+        | ToolError::Failed { .. } => format!("Tailscale is unavailable: {error}"),
+    }
+}
+
+/// Resolves this machine's Tailscale IP and binds a TCP listener strictly on
+/// that address. Refuses missing Tailscale, unspecified (`0.0.0.0`, `::`),
+/// loopback, and multicast addresses.
+pub fn bind_tailscale_listener(core: &Core, port: u16) -> Result<TcpListener, String> {
+    let tailscale = core
+        .deps
+        .tools
+        .tailscale()
+        .map_err(|error| format_tailscale_error(&error))?;
+    let ip = tailscale
+        .bind_ip()
+        .map_err(|error| format_tailscale_error(&error))?;
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return Err(format!(
+            "Refusing to bind remote access to non-Tailscale address {ip}."
+        ));
+    }
+    let address = SocketAddr::new(ip, port);
+    TcpListener::bind(address)
+        .map_err(|error| format!("Could not listen for remote access on {address}: {error}"))
+}
+
+/// An active host-side remote access WebSocket listener. Dropping it stops
+/// accepting connections, disconnects active clients, and joins all workers.
+#[derive(Debug)]
+pub struct RemoteHost {
+    address: SocketAddr,
+    stopping: Arc<AtomicBool>,
+    stop_wake: UnixStream,
+    core: Arc<Core>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RemoteHost {
+    /// Serves authenticated remote access WebSocket clients on an already-bound
+    /// `listener`.
+    pub fn serve_listener(core: Arc<Core>, listener: TcpListener) -> io::Result<Self> {
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let (stop_wake, mut stop_rx) = nonblocking_wake_pair()?;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+
+        let accept_core = Arc::clone(&core);
+        let accept_stopping = Arc::clone(&stopping);
+        let thread = thread::Builder::new()
+            .name("remote-ws-accept".to_owned())
+            .spawn(move || {
+                let mut connections: Vec<JoinHandle<()>> = Vec::new();
+                while !accept_stopping.load(Ordering::Acquire) && !accept_core.is_stopping() {
+                    let mut fds = [
+                        PollFd::new(&listener, PollFlags::IN),
+                        PollFd::new(&stop_rx, PollFlags::IN),
+                    ];
+                    match poll(&mut fds, None) {
+                        Ok(_) => {}
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(error) => {
+                            tracing::error!(%error, "remote WebSocket accept poll failed");
+                            break;
+                        }
+                    }
+                    drain_wake_rx(&mut stop_rx);
+                    if accept_stopping.load(Ordering::Acquire) || accept_core.is_stopping() {
+                        break;
+                    }
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, peer)) => {
+                                connections.retain(|handle| !handle.is_finished());
+                                let Some(permit) = limiter.try_acquire() else {
+                                    tracing::warn!(
+                                        %peer,
+                                        limit = MAX_CONCURRENT_CONNECTIONS,
+                                        "rejected remote connection: too many concurrent connections"
+                                    );
+                                    drop(stream);
+                                    continue;
+                                };
+                                let conn_core = Arc::clone(&accept_core);
+                                let conn_stopping = Arc::clone(&accept_stopping);
+                                let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+                                match thread::Builder::new()
+                                    .name(format!("remote-ws-{conn_id}"))
+                                    .spawn(move || {
+                                        let _permit = permit;
+                                        serve_connection(
+                                            &conn_core,
+                                            &conn_stopping,
+                                            conn_id,
+                                            stream,
+                                            peer,
+                                        );
+                                    }) {
+                                    Ok(handle) => connections.push(handle),
+                                    Err(error) => {
+                                        tracing::error!(%error, "could not spawn remote WebSocket worker");
+                                    }
+                                }
+                            }
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "remote WebSocket accept failed");
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(listener);
+                for handle in connections {
+                    if handle.join().is_err() {
+                        tracing::error!("remote WebSocket connection thread panicked");
+                    }
+                }
+            })?;
+
+        let _changed = core.set_remote_host_status(RemoteHostStatus::Listening {
+            address: address.to_string(),
+        });
+        tracing::info!(%address, "accepting remote access WebSocket connections");
+        Ok(Self {
+            address,
+            stopping,
+            stop_wake,
+            core,
+            thread: Some(thread),
+        })
+    }
+
+    pub const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Stops listening and disconnects active clients with an explicit reason.
+    pub fn stop_with(&mut self, code: DisconnectCode, reason: &str) {
+        self.stopping.store(true, Ordering::Release);
+        wake_tx_notify(&self.stop_wake);
+        self.core.remote_hub.disconnect_all(code, reason);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("remote WebSocket accept thread panicked");
+        }
+        let expected = RemoteHostStatus::Listening {
+            address: self.address.to_string(),
+        };
+        if self.core.remote_host_status() == expected {
+            let _changed = self.core.set_remote_host_status(RemoteHostStatus::Disabled);
+        }
+    }
+
+    /// Stops listening, disconnects active clients as shutting down, and joins
+    /// all worker threads.
+    pub fn shutdown(&mut self) {
+        self.stop_with(
+            DisconnectCode::HostShuttingDown,
+            "The host is shutting down.",
+        );
+    }
+}
+
+impl Drop for RemoteHost {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileMode {
+    Idle,
+    Retry,
+}
+
+/// Manages [`RemoteHost`] dynamically for [`crate::runtime::Runtime`], reacting
+/// immediately to `SetRemoteAccessConfig` changes and retrying Tailscale binds
+/// while enabled and unavailable.
+pub struct RemoteHostManager {
+    stopping: Arc<AtomicBool>,
+    core: Arc<Core>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for RemoteHostManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteHostManager")
+            .field("stopping", &self.stopping.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteHostManager {
+    /// Starts managing the host-side remote access listener, binding strictly
+    /// to this machine's Tailscale IP whenever remote access is enabled.
+    pub fn start(core: Arc<Core>, retry_interval: Duration) -> io::Result<Self> {
+        Self::start_with_binder(core, retry_interval, Box::new(bind_tailscale_listener))
+    }
+
+    /// Starts managing the host-side remote access listener using a custom
+    /// `binder` (used by tests to bind loopback without Tailscale).
+    pub fn start_with_binder(
+        core: Arc<Core>,
+        retry_interval: Duration,
+        binder: RemoteBinder,
+    ) -> io::Result<Self> {
+        let mut active: Option<(u16, RemoteHost)> = None;
+        let mut mode = reconcile_once(&core, &binder, &mut active, false);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_core = Arc::clone(&core);
+        let worker_stopping = Arc::clone(&stopping);
+        let thread = thread::Builder::new()
+            .name("remote-host-manager".to_owned())
+            .spawn(move || {
+                while !worker_stopping.load(Ordering::Acquire) && !worker_core.is_stopping() {
+                    let wait = match mode {
+                        ReconcileMode::Idle => IDLE_RECONCILE_WAIT,
+                        ReconcileMode::Retry => retry_interval,
+                    };
+                    worker_core.remote_hub.wait_for_config_change(wait);
+                    if worker_stopping.load(Ordering::Acquire) || worker_core.is_stopping() {
+                        break;
+                    }
+                    mode = reconcile_once(&worker_core, &binder, &mut active, true);
+                }
+                if let Some((_, mut host)) = active.take() {
+                    host.stop_with(
+                        DisconnectCode::HostShuttingDown,
+                        "The host is shutting down.",
+                    );
+                }
+                let _changed = worker_core.set_remote_host_status(RemoteHostStatus::Disabled);
+            })?;
+        Ok(Self {
+            stopping,
+            core,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.core.remote_hub.notify_config_changed();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("remote host manager thread panicked");
+        }
+    }
+}
+
+impl Drop for RemoteHostManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn update_status(core: &Core, status: RemoteHostStatus, notify: bool) {
+    if core.set_remote_host_status(status) && notify {
+        core.notify_change();
+    }
+}
+
+fn reconcile_once(
+    core: &Arc<Core>,
+    binder: &RemoteBinder,
+    active: &mut Option<(u16, RemoteHost)>,
+    notify: bool,
+) -> ReconcileMode {
+    if core.is_stopping() {
+        if let Some((_, mut host)) = active.take() {
+            host.stop_with(
+                DisconnectCode::HostShuttingDown,
+                "The host is shutting down.",
+            );
+        }
+        update_status(core, RemoteHostStatus::Disabled, notify);
+        return ReconcileMode::Idle;
+    }
+    let config = match core.remote_access_config() {
+        Ok(config) => config,
+        Err(error) => {
+            update_status(
+                core,
+                RemoteHostStatus::Error {
+                    message: format!("Could not read remote access configuration: {error}"),
+                },
+                notify,
+            );
+            return ReconcileMode::Retry;
+        }
+    };
+    if !config.enabled {
+        if let Some((_, mut host)) = active.take() {
+            host.stop_with(
+                DisconnectCode::HostDisabled,
+                "Remote access was turned off on this machine.",
+            );
+        }
+        update_status(core, RemoteHostStatus::Disabled, notify);
+        return ReconcileMode::Idle;
+    }
+    if active
+        .as_ref()
+        .is_some_and(|(bound_port, _)| *bound_port == config.port)
+    {
+        return ReconcileMode::Idle;
+    }
+    if let Some((_, mut old_host)) = active.take() {
+        old_host.stop_with(
+            DisconnectCode::HostShuttingDown,
+            "Remote access listener is restarting on a new port.",
+        );
+    }
+    match binder(core, config.port) {
+        Ok(listener) => match RemoteHost::serve_listener(Arc::clone(core), listener) {
+            Ok(host) => {
+                let address = host.address().to_string();
+                *active = Some((config.port, host));
+                // `serve_listener` already stored `Listening`; notify UI if changed.
+                if notify {
+                    core.notify_change();
+                }
+                tracing::info!(%address, "remote access host listening");
+                ReconcileMode::Idle
+            }
+            Err(error) => {
+                let message = format!("Could not start remote access listener: {error}");
+                let changed = core.set_remote_host_status(RemoteHostStatus::Error {
+                    message: message.clone(),
+                });
+                if changed {
+                    tracing::warn!(%message, "remote access host error");
+                    if notify {
+                        core.notify_change();
+                    }
+                }
+                ReconcileMode::Retry
+            }
+        },
+        Err(message) => {
+            let changed = core.set_remote_host_status(RemoteHostStatus::Error {
+                message: message.clone(),
+            });
+            if changed {
+                tracing::warn!(%message, "remote access host unavailable");
+                if notify {
+                    core.notify_change();
+                }
+            }
+            ReconcileMode::Retry
+        }
+    }
+}
+
+struct AuthenticatedPeer {
+    device_id: DeviceId,
+    control: Arc<ConnectionControl>,
+    wake_rx: UnixStream,
+}
+
+fn is_host_stopping(core: &Core, stopping: &AtomicBool) -> bool {
+    stopping.load(Ordering::Acquire) || core.is_stopping()
+}
+
+fn serve_connection(
+    core: &Arc<Core>,
+    stopping: &AtomicBool,
+    conn_id: u64,
+    stream: TcpStream,
+    peer: SocketAddr,
+) {
+    if is_host_stopping(core, stopping) {
+        return;
+    }
+    // On macOS, accepted sockets inherit O_NONBLOCK from a nonblocking listener.
+    // Perform the WebSocket HTTP upgrade and Hello exchange in blocking mode with
+    // explicit timeouts, then switch back to nonblocking for the poll loop.
+    if let Err(error) = stream.set_nonblocking(false) {
+        tracing::debug!(%peer, %error, "could not switch remote socket to blocking for handshake");
+        return;
+    }
+    let _nodelay = stream.set_nodelay(true);
+    let _read_timeout = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _write_timeout = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+
+    let mut ws = match tungstenite::accept_with_config(stream, Some(ws_config())) {
+        Ok(ws) => ws,
+        Err(error) => {
+            tracing::debug!(%peer, %error, "remote WebSocket upgrade failed");
+            return;
+        }
+    };
+
+    let Some(authed) = perform_handshake(core, stopping, conn_id, &mut ws) else {
+        return;
+    };
+
+    run_authenticated_connection(core, conn_id, ws, authed);
+}
+
+fn send_hello_error_and_close(
+    ws: &mut WebSocket<TcpStream>,
+    core: &Core,
+    error_code: HelloErrorCode,
+    message: impl Into<String>,
+) {
+    let frame = ServerMessage::HelloError {
+        code: error_code,
+        message: message.into(),
+        host_protocol_version: PROTOCOL_VERSION,
+        host_app_version: core.app_version().to_owned(),
+    };
+    if let Ok(text) = serde_json::to_string(&frame) {
+        let _sent = ws.send(Message::text(text));
+    }
+    let _closed = ws.close(None);
+    let _flushed = ws.flush();
+}
+
+fn read_handshake_text(
+    ws: &mut WebSocket<TcpStream>,
+    deadline: Instant,
+) -> Result<String, &'static str> {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("Handshake timed out.");
+        };
+        if remaining.is_zero() {
+            return Err("Handshake timed out.");
+        }
+        let _timeout = ws
+            .get_ref()
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                if text.len() > MAX_HANDSHAKE_MESSAGE_BYTES {
+                    return Err("Handshake message is too large.");
+                }
+                return Ok(text.as_str().to_owned());
+            }
+            Ok(Message::Ping(_)) => {
+                let _flushed = ws.flush();
+            }
+            Ok(Message::Pong(_)) => {}
+            Ok(Message::Close(_)) | Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+                return Err("Connection closed before handshake completed.");
+            }
+            Ok(Message::Binary(_) | Message::Frame(_)) => {
+                return Err("Handshake must be a JSON text frame.");
+            }
+            Err(WsError::Io(error))
+                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+            {
+                return Err("Handshake timed out.");
+            }
+            Err(_) => return Err("Could not read handshake frame."),
+        }
+    }
+}
+
+struct ValidatedHello {
+    device_id: DeviceId,
+    device_name: String,
+    auth: HelloAuth,
+}
+
+fn read_and_validate_hello(
+    core: &Core,
+    ws: &mut WebSocket<TcpStream>,
+) -> Result<ValidatedHello, (HelloErrorCode, String)> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let text = read_handshake_text(ws, deadline)
+        .map_err(|message| (HelloErrorCode::ProtocolError, message.to_owned()))?;
+    let client_msg = serde_json::from_str::<ClientMessage>(&text).map_err(|error| {
+        (
+            HelloErrorCode::ProtocolError,
+            format!("Invalid handshake message: {error}"),
+        )
+    })?;
+    let ClientMessage::Hello {
+        protocol_version,
+        app_version,
+        device_id,
+        device_name,
+        auth,
+    } = client_msg
+    else {
+        return Err((
+            HelloErrorCode::ProtocolError,
+            "Expected a hello handshake message first.".to_owned(),
+        ));
+    };
+    if protocol_version != PROTOCOL_VERSION {
+        return Err((
+            HelloErrorCode::ProtocolMismatch,
+            format!(
+                "Incompatible remote access protocol (host expects v{PROTOCOL_VERSION}, client sent v{protocol_version}). Update MergeTray on both computers."
+            ),
+        ));
+    }
+    let host_app_version = core.app_version();
+    let client_app_version = app_version.trim();
+    if client_app_version != host_app_version {
+        return Err((
+            HelloErrorCode::VersionMismatch,
+            format!(
+                "MergeTray versions don't match: this computer is running {host_app_version}, but the connecting computer is running {client_app_version}. Update both to the same version."
+            ),
+        ));
+    }
+    Ok(ValidatedHello {
+        device_id,
+        device_name,
+        auth,
+    })
+}
+
+fn authenticate_hello(
+    core: &Core,
+    hello: ValidatedHello,
+) -> Result<(DeviceId, Option<String>), (HelloErrorCode, String)> {
+    let issued_token = match hello.auth {
+        HelloAuth::Pair { code } => core
+            .redeem_pairing_code(&code, hello.device_id, &hello.device_name)
+            .map(|grant| Some(grant.token))
+            .map_err(|error| (HelloErrorCode::PairingFailed, error.to_string()))?,
+        HelloAuth::Token { token } => core
+            .authenticate_remote_device(hello.device_id, &token, Some(&hello.device_name))
+            .map(|_paired| None)
+            .map_err(|error| (HelloErrorCode::AuthFailed, error.to_string()))?,
+    };
+    Ok((hello.device_id, issued_token))
+}
+
+fn perform_handshake(
+    core: &Core,
+    stopping: &AtomicBool,
+    conn_id: u64,
+    ws: &mut WebSocket<TcpStream>,
+) -> Option<AuthenticatedPeer> {
+    let hello = match read_and_validate_hello(core, ws) {
+        Ok(hello) => hello,
+        Err((error_code, message)) => {
+            send_hello_error_and_close(ws, core, error_code, message);
+            return None;
+        }
+    };
+    if is_host_stopping(core, stopping) {
+        send_hello_error_and_close(
+            ws,
+            core,
+            HelloErrorCode::ProtocolError,
+            "The host is shutting down.",
+        );
+        return None;
+    }
+    let (device_id, issued_token) = match authenticate_hello(core, hello) {
+        Ok(authed) => authed,
+        Err((error_code, message)) => {
+            send_hello_error_and_close(ws, core, error_code, message);
+            return None;
+        }
+    };
+    let host_identity = match core.device_identity() {
+        Ok(identity) => identity,
+        Err(error) => {
+            send_hello_error_and_close(ws, core, HelloErrorCode::ProtocolError, error.to_string());
+            return None;
+        }
+    };
+    let Ok((wake_tx, wake_rx)) = nonblocking_wake_pair() else {
+        send_hello_error_and_close(
+            ws,
+            core,
+            HelloErrorCode::ProtocolError,
+            "Could not initialize remote connection state.",
+        );
+        return None;
+    };
+
+    let control = Arc::new(ConnectionControl::new(device_id, wake_tx));
+    core.remote_hub
+        .register_connection(conn_id, Arc::clone(&control));
+
+    // Re-check shutdown and authorization after registering so a concurrent
+    // listener stop, revocation, or host disable cannot race past
+    // `register_connection`.
+    if is_host_stopping(core, stopping) {
+        core.remote_hub.unregister_connection(conn_id);
+        send_hello_error_and_close(
+            ws,
+            core,
+            HelloErrorCode::ProtocolError,
+            "The host is shutting down.",
+        );
+        return None;
+    }
+    let still_authorized =
+        !control.is_disconnected() && core.is_remote_device_authorized(device_id).unwrap_or(false);
+    if !still_authorized {
+        core.remote_hub.unregister_connection(conn_id);
+        send_hello_error_and_close(
+            ws,
+            core,
+            HelloErrorCode::AuthFailed,
+            "This device is not paired or has been revoked.",
+        );
+        return None;
+    }
+
+    let ok_frame = ServerMessage::HelloOk {
+        protocol_version: PROTOCOL_VERSION,
+        app_version: core.app_version().to_owned(),
+        host: host_identity,
+        issued_token,
+    };
+    let Ok(text) = serde_json::to_string(&ok_frame) else {
+        core.remote_hub.unregister_connection(conn_id);
+        return None;
+    };
+    if ws.send(Message::text(text)).is_err() {
+        core.remote_hub.unregister_connection(conn_id);
+        return None;
+    }
+
+    Some(AuthenticatedPeer {
+        device_id,
+        control,
+        wake_rx,
+    })
+}
+
+struct InFlightGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let _previous = self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ConnectionCleanup {
+    core: Arc<Core>,
+    conn_id: u64,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for ConnectionCleanup {
+    fn drop(&mut self) {
+        self.core.remote_hub.unregister_connection(self.conn_id);
+        self.core.clear_remote_focus(self.conn_id);
+        for worker in self.workers.drain(..) {
+            if worker.join().is_err() {
+                tracing::error!("remote request worker panicked");
+            }
+        }
+    }
+}
+
+fn flush_and_close_blocking(ws: &mut WebSocket<TcpStream>) {
+    let _blocking = ws.get_ref().set_nonblocking(false);
+    let _write_timeout = ws.get_ref().set_write_timeout(Some(CLOSE_FLUSH_TIMEOUT));
+    let _close = ws.close(None);
+    let _flush = ws.flush();
+}
+
+enum OutboundStep {
+    Continue,
+    CloseConnection,
+}
+
+fn drain_outbound(
+    ws: &mut WebSocket<TcpStream>,
+    control: &ConnectionControl,
+    need_write_flush: &mut bool,
+) -> OutboundStep {
+    let mut closing_after_flush = false;
+    while let Some(message) = control.pop_next() {
+        let is_disconnect = matches!(message, ServerMessage::Disconnected { .. });
+        let Ok(text) = serde_json::to_string(&message) else {
+            return OutboundStep::CloseConnection;
+        };
+        match ws.write(Message::text(text)) {
+            Ok(()) => {
+                *need_write_flush = true;
+            }
+            Err(WsError::WriteBufferFull(_)) => {
+                closing_after_flush = true;
+                break;
+            }
+            Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                *need_write_flush = true;
+                if is_disconnect {
+                    closing_after_flush = true;
+                }
+                break;
+            }
+            Err(_) => return OutboundStep::CloseConnection,
+        }
+        if is_disconnect {
+            closing_after_flush = true;
+            break;
+        }
+    }
+
+    if closing_after_flush {
+        flush_and_close_blocking(ws);
+        return OutboundStep::CloseConnection;
+    }
+
+    if *need_write_flush {
+        match ws.flush() {
+            Ok(()) => *need_write_flush = false,
+            Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => return OutboundStep::CloseConnection,
+        }
+    }
+
+    OutboundStep::Continue
+}
+
+fn handle_client_text(
+    core: &Arc<Core>,
+    conn_id: u64,
+    device_id: DeviceId,
+    control: &Arc<ConnectionControl>,
+    in_flight: &Arc<AtomicUsize>,
+    workers: &mut Vec<JoinHandle<()>>,
+    text: &str,
+) {
+    match serde_json::from_str::<ClientMessage>(text) {
+        Ok(ClientMessage::Request { id, request }) => {
+            if control.is_disconnected() {
+                return;
+            }
+            let acquired = in_flight
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    (current < MAX_IN_FLIGHT_REQUESTS).then_some(current + 1)
+                })
+                .is_ok();
+            if !acquired {
+                control.push_message(ServerMessage::Error {
+                    id,
+                    error: ApiError::from(CoreError::Invalid(
+                        "Too many concurrent requests on this connection.".to_owned(),
+                    )),
+                });
+                return;
+            }
+            let worker_core = Arc::clone(core);
+            let worker_control = Arc::clone(control);
+            let worker_counter = Arc::clone(in_flight);
+            let request = *request;
+            match thread::Builder::new()
+                .name(format!("remote-req-{conn_id}-{id}"))
+                .spawn(move || {
+                    let _guard = InFlightGuard {
+                        counter: worker_counter,
+                    };
+                    if worker_control.is_disconnected() {
+                        return;
+                    }
+                    let reply = match worker_core.handle_with_context(
+                        request,
+                        RequestContext {
+                            actor_device_id: Some(device_id),
+                            focus_slot: Some(conn_id),
+                        },
+                    ) {
+                        Ok(response) => ServerMessage::Response {
+                            id,
+                            response: Box::new(response),
+                        },
+                        Err(error) => ServerMessage::Error {
+                            id,
+                            error: ApiError::from(error),
+                        },
+                    };
+                    worker_control.push_message(reply);
+                }) {
+                Ok(handle) => workers.push(handle),
+                Err(error) => {
+                    let _previous = in_flight.fetch_sub(1, Ordering::AcqRel);
+                    control.push_message(ServerMessage::Error {
+                        id,
+                        error: ApiError::internal(format!(
+                            "Could not schedule remote request: {error}"
+                        )),
+                    });
+                }
+            }
+        }
+        Ok(ClientMessage::Ping { seq }) => {
+            control.push_message(ServerMessage::Pong { seq });
+        }
+        Ok(ClientMessage::Hello { .. }) => {
+            control.disconnect(
+                DisconnectCode::ProtocolError,
+                "Unexpected duplicate hello handshake.",
+            );
+        }
+        Err(parse_error) => {
+            let request_id = serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|value| value.get("id").and_then(serde_json::Value::as_u64));
+            if let Some(id) = request_id {
+                control.push_message(ServerMessage::Error {
+                    id,
+                    error: ApiError::from(CoreError::Invalid(parse_error.to_string())),
+                });
+            } else {
+                control.disconnect(
+                    DisconnectCode::ProtocolError,
+                    format!("Invalid protocol message: {parse_error}"),
+                );
+            }
+        }
+    }
+}
+
+fn drain_inbound(
+    core: &Arc<Core>,
+    conn_id: u64,
+    ws: &mut WebSocket<TcpStream>,
+    authed: &AuthenticatedPeer,
+    in_flight: &Arc<AtomicUsize>,
+    workers: &mut Vec<JoinHandle<()>>,
+    need_write_flush: &mut bool,
+) -> OutboundStep {
+    loop {
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                if authed.control.is_disconnected() {
+                    return OutboundStep::Continue;
+                }
+                handle_client_text(
+                    core,
+                    conn_id,
+                    authed.device_id,
+                    &authed.control,
+                    in_flight,
+                    workers,
+                    text.as_str(),
+                );
+            }
+            Ok(Message::Ping(_)) => {
+                *need_write_flush = true;
+            }
+            Ok(Message::Pong(_)) => {}
+            Ok(Message::Close(_)) => {
+                flush_and_close_blocking(ws);
+                return OutboundStep::CloseConnection;
+            }
+            Ok(Message::Binary(_) | Message::Frame(_)) => {
+                authed.control.disconnect(
+                    DisconnectCode::ProtocolError,
+                    "Binary WebSocket frames are not supported.",
+                );
+                return OutboundStep::Continue;
+            }
+            Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                return OutboundStep::Continue;
+            }
+            Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+                return OutboundStep::CloseConnection;
+            }
+            Err(error) => {
+                tracing::debug!(conn_id, %error, "remote WebSocket connection ended");
+                return OutboundStep::CloseConnection;
+            }
+        }
+    }
+}
+
+fn run_authenticated_connection(
+    core: &Arc<Core>,
+    conn_id: u64,
+    mut ws: WebSocket<TcpStream>,
+    mut authed: AuthenticatedPeer,
+) {
+    let mut cleanup = ConnectionCleanup {
+        core: Arc::clone(core),
+        conn_id,
+        workers: Vec::new(),
+    };
+    if ws.get_ref().set_nonblocking(true).is_err() {
+        return;
+    }
+    let _clear_read = ws.get_ref().set_read_timeout(None);
+    let _clear_write = ws.get_ref().set_write_timeout(None);
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut need_write_flush = false;
+    let keepalive_timeout = Timespec {
+        tv_sec: i64::try_from(KEEPALIVE_INTERVAL.as_secs()).unwrap_or(30),
+        tv_nsec: 0,
+    };
+
+    loop {
+        cleanup.workers.retain(|worker| !worker.is_finished());
+
+        if matches!(
+            drain_outbound(&mut ws, &authed.control, &mut need_write_flush),
+            OutboundStep::CloseConnection
+        ) {
+            break;
+        }
+
+        if matches!(
+            drain_inbound(
+                core,
+                conn_id,
+                &mut ws,
+                &authed,
+                &in_flight,
+                &mut cleanup.workers,
+                &mut need_write_flush,
+            ),
+            OutboundStep::CloseConnection
+        ) {
+            break;
+        }
+
+        if authed.control.has_pending() || authed.control.is_disconnected() {
+            continue;
+        }
+
+        if need_write_flush {
+            match ws.flush() {
+                Ok(()) => need_write_flush = false,
+                Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+
+        let tcp_flags = if need_write_flush {
+            PollFlags::IN | PollFlags::OUT
+        } else {
+            PollFlags::IN
+        };
+        let mut fds = [
+            PollFd::new(ws.get_ref(), tcp_flags),
+            PollFd::new(&authed.wake_rx, PollFlags::IN),
+        ];
+        match poll(&mut fds, Some(&keepalive_timeout)) {
+            Ok(0) => {
+                // Idle keepalive ping so NAT/tailnet paths stay fresh.
+                if ws.write(Message::Ping(Vec::new().into())).is_ok() {
+                    need_write_flush = true;
+                } else {
+                    break;
+                }
+            }
+            Ok(_) => {
+                drain_wake_rx(&mut authed.wake_rx);
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => {
+                tracing::debug!(conn_id, %error, "remote WebSocket poll failed");
+                break;
+            }
+        }
+    }
+}
