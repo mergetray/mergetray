@@ -14917,6 +14917,26 @@ button.cc-quote:hover:not(:disabled) {
   transition: filter 180ms ease;
 }
 
+/* In 3D his outline fades along with the rest of him (FADE_SECONDS in lib/dingus/fade.ts). */
+.oracle-fab-icon:has(.dingus-canvas) {
+  transition: filter 0.8s ease-in-out;
+}
+
+/* The canvas is larger than Dingus, so his hat and moustache aren't cut off as he turns. */
+.dingus {
+  position: relative;
+  display: inline-flex;
+}
+
+.dingus-canvas {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-width: none;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
 .oracle-fab:hover {
   transform: translateY(-2px);
 }
@@ -14951,6 +14971,17 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-fab-dragging.oracle-fab-working .oracle-fab-icon {
   animation-play-state: paused;
+}
+
+/* In 3D he moves and glows by himself; these rings and the bob are for his picture. */
+.oracle-fab-working .oracle-fab-icon:has(.dingus-canvas),
+.oracle-fab-needs-you .oracle-fab-icon:has(.dingus-canvas) {
+  filter: none;
+  animation: none;
+}
+
+.oracle-fab-aura:has(+ .oracle-fab-icon .dingus-canvas) {
+  display: none;
 }
 
 .oracle-fab-working .oracle-fab-aura {

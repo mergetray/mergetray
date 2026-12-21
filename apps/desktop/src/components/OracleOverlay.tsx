@@ -34,17 +34,10 @@ import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import { readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { Button } from "./Button";
+import { Dingus } from "./Dingus";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
-import {
-  ChatIcon,
-  CloseIcon,
-  LayersIcon,
-  MicrophoneIcon,
-  OracleIcon,
-  PlusIcon,
-  SettingsIcon,
-} from "./Icons";
+import { ChatIcon, CloseIcon, LayersIcon, MicrophoneIcon, PlusIcon, SettingsIcon } from "./Icons";
 import { defaultOracleConfig } from "./OracleSettings";
 import { Select } from "./Select";
 import { SessionComposer } from "./SessionComposer";
@@ -458,7 +451,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       >
         {(working || needsYou) && <span className="oracle-fab-aura" aria-hidden="true" />}
         <span className="oracle-fab-icon">
-          <OracleIcon size={FAB_SIZE} />
+          <Dingus size={FAB_SIZE} mood={working ? "thinking" : needsYou ? "calling" : "idle"} />
         </span>
       </button>
     </>
