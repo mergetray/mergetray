@@ -39,7 +39,7 @@ const INLINE = new RegExp(
     String.raw`\\(${PUNCTUATION})`,
     "(?<!`)(`+)(?!`)([^\\n]*?)(?<!`)\\2(?!`)",
     String.raw`!\[([^\]\n]*)\]\(${DESTINATION}(?:\s+"[^"\n]*")?\)`,
-    String.raw`\[([^\]\n]+)\]\(${DESTINATION}(?:\s+"[^"\n]*")?\)`,
+    String.raw`\[((?:\\[^\n]|[^\]\\\n])+)\]\(${DESTINATION}(?:\s+"[^"\n]*")?\)`,
     String.raw`<(https?:\/\/[^>\s]+)>`,
     String.raw`\*\*(?!\s)(.+?)(?<!\s)\*\*`,
     String.raw`(?<!\w)__(?!\s)(.+?)(?<!\s)__(?!\w)`,
