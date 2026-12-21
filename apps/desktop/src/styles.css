@@ -1982,18 +1982,9 @@
   color: var(--text-muted);
 }
 
-.repository-row-chevron-cell {
-  width: 32px;
+.repository-row-actions-cell {
+  width: 40px;
   text-align: right;
-}
-
-.repository-row-chevron {
-  color: var(--text-faint);
-  transition: color 120ms ease;
-}
-
-.repository-table tbody tr:hover .repository-row-chevron {
-  color: var(--text-muted);
 }
 
 .repository-detail-header {

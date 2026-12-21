@@ -3589,6 +3589,18 @@ function execute(action: Action, notify = true): ActionOutcome {
         const archived = streams.filter(
           (stream) => stream.repositoryId === action.repositoryId && stream.attention === "done",
         );
+        // Every worktree of the repository in MergeTray's folder goes, changes and all.
+        const keptWorktrees = archived.filter((stream) => {
+          const environment = environments.get(stream.id);
+          return environment?.state === "active" && environment.kind === "worktree";
+        }).length;
+        const strayCount = strayWorktrees.filter(
+          (entry) => entry.repositoryId === action.repositoryId && entry.kind === "orphaned",
+        ).length;
+        strayWorktrees = strayWorktrees.filter(
+          (entry) => entry.repositoryId !== action.repositoryId,
+        );
+        const worktreesRemoved = keptWorktrees + strayCount;
         let archivedStreamsRemoved = 0;
         if (action.removeArchivedStreams) {
           const removedIds = new Set(archived.map((stream) => stream.id));
@@ -3621,6 +3633,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           type: "repository_removed",
           repository: { ...view.repository },
           archivedStreamsRemoved,
+          worktreesRemoved,
         };
       }
       case "set_repository_agent_config_trust": {

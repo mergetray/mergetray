@@ -1695,6 +1695,57 @@ impl Core {
         })
     }
 
+    /// Why a repository can't be removed right now, if anything; otherwise its
+    /// archived streams. Checked before any worktree is deleted and again in
+    /// the removal's transaction.
+    fn repository_removal_check(
+        &self,
+        conn: &Connection,
+        repository_id: RepositoryId,
+    ) -> Result<Vec<StreamId>, CoreError> {
+        let open_streams = db::open_streams_in_repository(conn, repository_id)?;
+        let (routines, workflows) = crate::workflows::store::using_repository(conn, repository_id)?;
+        if !open_streams.is_empty() || !routines.is_empty() || !workflows.is_empty() {
+            return Err(CoreError::invalid(repository_removal_blocker_message(
+                open_streams.len(),
+                &routines,
+                &workflows,
+            )));
+        }
+        if let Some(unfinished) =
+            crate::workflows::store::unfinished_run_for_repository(conn, repository_id)?
+        {
+            let message = match unfinished {
+                crate::workflows::store::UnfinishedRepositoryRun::Executing => {
+                    "A routine run is still in progress for this repository. Wait for it to finish before removing the repository."
+                }
+                crate::workflows::store::UnfinishedRepositoryRun::QueuedOrWaiting => {
+                    "A routine run is still queued or waiting for this repository. Cancel it or let it finish before removing the repository."
+                }
+            };
+            return Err(CoreError::invalid(message));
+        }
+        let archived_stream_ids = db::archived_stream_ids_in_repository(conn, repository_id)?;
+        if db::has_working_session_in_streams(conn, &archived_stream_ids)? {
+            return Err(CoreError::invalid(
+                "An agent session is still running on an archived stream in this repository. Wait for it to finish or stop it before removing the repository.",
+            ));
+        }
+        let has_running_terminal = db::has_open_terminal_in_streams(conn, &archived_stream_ids)?
+            || archived_stream_ids.iter().try_fold(
+                false,
+                |found, &stream_id| -> Result<bool, CoreError> {
+                    Ok(found || !self.terminals.running_for_stream(stream_id)?.is_empty())
+                },
+            )?;
+        if has_running_terminal {
+            return Err(CoreError::invalid(
+                "A terminal is still running on an archived stream in this repository. Close it before removing the repository.",
+            ));
+        }
+        Ok(archived_stream_ids)
+    }
+
     fn remove_repository(
         &self,
         id: ActionId,
@@ -1702,51 +1753,22 @@ impl Core {
         remove_archived_streams: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let _removing = self.begin_removing_repository(repository_id)?;
+        let repository = {
+            let conn = self.lock()?;
+            let repository = db::require_repository(&conn, repository_id)?;
+            let _archived = self.repository_removal_check(&conn, repository_id)?;
+            repository
+        };
+        // Worktrees only move to the trash here; they're deleted once the
+        // removal commits, and put back if it doesn't (say, a stream was
+        // reopened meanwhile and the check below now refuses).
+        let staged = self.stage_repository_worktrees(&repository)?;
+        let worktrees_removed = staged.count();
         let mut archived_stream_ids = Vec::new();
         let mut archived_session_ids = Vec::new();
-        let outcome = self.commit(id, |tx| {
+        let committed = self.commit(id, |tx| {
             let repository = db::require_repository(tx, repository_id)?;
-            let open_streams = db::open_streams_in_repository(tx, repository_id)?;
-            let (routines, workflows) =
-                crate::workflows::store::using_repository(tx, repository_id)?;
-            if !open_streams.is_empty() || !routines.is_empty() || !workflows.is_empty() {
-                return Err(CoreError::invalid(repository_removal_blocker_message(
-                    open_streams.len(),
-                    &routines,
-                    &workflows,
-                )));
-            }
-            if let Some(unfinished) =
-                crate::workflows::store::unfinished_run_for_repository(tx, repository_id)?
-            {
-                let message = match unfinished {
-                    crate::workflows::store::UnfinishedRepositoryRun::Executing => {
-                        "A routine run is still in progress for this repository. Wait for it to finish before removing the repository."
-                    }
-                    crate::workflows::store::UnfinishedRepositoryRun::QueuedOrWaiting => {
-                        "A routine run is still queued or waiting for this repository. Cancel it or let it finish before removing the repository."
-                    }
-                };
-                return Err(CoreError::invalid(message));
-            }
-            archived_stream_ids = db::archived_stream_ids_in_repository(tx, repository_id)?;
-            if db::has_working_session_in_streams(tx, &archived_stream_ids)? {
-                return Err(CoreError::invalid(
-                    "An agent session is still running on an archived stream in this repository. Wait for it to finish or stop it before removing the repository.",
-                ));
-            }
-            let has_running_terminal = db::has_open_terminal_in_streams(tx, &archived_stream_ids)?
-                || archived_stream_ids.iter().try_fold(
-                    false,
-                    |found, &stream_id| -> Result<bool, CoreError> {
-                        Ok(found || !self.terminals.running_for_stream(stream_id)?.is_empty())
-                    },
-                )?;
-            if has_running_terminal {
-                return Err(CoreError::invalid(
-                    "A terminal is still running on an archived stream in this repository. Close it before removing the repository.",
-                ));
-            }
+            archived_stream_ids = self.repository_removal_check(tx, repository_id)?;
             archived_session_ids = db::session_ids_for_streams(tx, &archived_stream_ids)?;
             let now = self.now();
             let archived_streams_removed = if remove_archived_streams {
@@ -1771,14 +1793,26 @@ impl Core {
                         repo: repository.repo.clone(),
                         clone_path: repository.clone_path.clone(),
                         archived_streams_removed,
+                        worktrees_removed,
                     },
                 ),
             )?;
             Ok(ActionOutcome::RepositoryRemoved {
                 repository,
                 archived_streams_removed,
+                worktrees_removed,
             })
-        })?;
+        });
+        let outcome = match committed {
+            Ok(outcome) => {
+                self.finish_repository_worktrees(staged);
+                outcome
+            }
+            Err(error) => {
+                staged.restore();
+                return Err(error);
+            }
+        };
         for session_id in archived_session_ids {
             self.sessions.remove_headless(session_id);
             self.revoke_control_session(session_id);
