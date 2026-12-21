@@ -312,6 +312,29 @@ fn a_change_made_since_stays_when_another_is_written() {
 }
 
 #[test]
+fn a_side_changed_since_inside_a_shorthand_stays_too() {
+    let h = harness();
+    let (_fixture, stream, root) = site(&h);
+    let file = root.join("apps/website/style.css");
+    let first = edit(&h, stream, "/style.css", &[("margin-top", "4px")], None).unwrap();
+    let theirs = std::fs::read_to_string(&file).unwrap();
+    assert!(theirs.contains("margin: 4px 0 0;"), "{theirs}");
+    // Someone else changes the same side, and another one.
+    std::fs::write(&file, theirs.replace("4px 0 0", "9px 0 2px")).unwrap();
+    let both = [("margin-top", "4px"), ("opacity", "0.5")];
+    let second = edit(&h, stream, "/style.css", &both, Some(first.styles)).unwrap();
+    let css = std::fs::read_to_string(&file).unwrap();
+    assert!(css.contains("margin: 9px 0 2px;"), "{css}");
+    assert!(css.contains("opacity: 0.5;"), "{css}");
+    assert_eq!(second.skipped, ["margin-top"]);
+    // A new value still goes in.
+    let third = [("margin-top", "6px"), ("opacity", "0.5")];
+    let _third = edit(&h, stream, "/style.css", &third, Some(second.styles)).unwrap();
+    let css = std::fs::read_to_string(&file).unwrap();
+    assert!(css.contains("margin: 6px 0 2px;"), "{css}");
+}
+
+#[test]
 fn resetting_keeps_what_was_committed_since() {
     let h = harness();
     let (_fixture, stream, root) = site(&h);

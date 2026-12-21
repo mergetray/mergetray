@@ -495,6 +495,7 @@
       });
       if (bundles.get(path)?.href !== href) return;
       bundles.set(path, { href, files, count });
+      turn++;
       if (files.length && marks.selected) tellProperties();
     } catch {
       // It can't be read; the stylesheet's own name is all there is.
@@ -633,48 +634,95 @@
       return left.filter((side) => style.getPropertyValue(side) === "0px" && !sets(side));
     }, sides);
   };
-  let homes = new WeakMap(); // element -> Map of property -> where it goes
-  let homesFor = "";
-  /** Where a change to `name` on `element` goes now. Which rules apply can
-   * change with the page's size, its stylesheets, and the element's class. */
-  const homeOf = (element, name) => {
-    const now = `${innerWidth}x${innerHeight} ${document.styleSheets.length}`;
-    if (now !== homesFor) [homes, homesFor] = [new WeakMap(), now];
-    const known = homes.get(element) ?? new Map();
-    homes.set(element, known);
-    const key = `${name} ${element.id} ${element.getAttribute("class")}`;
-    if (!known.has(key)) {
-      let home = { why: "no CSS rule is only about this element" };
-      // What the element's own style attribute had before any change here.
-      const own = changed.get(element)?.has(name) ? changed.get(element).get(name)[0] : element.style.getPropertyValue(name);
-      if (own) home = { why: "it's set in the element's own style attribute" };
-      else {
-        const rules = rulesFor(element);
-        const setting = rules.filter(({ rule }) => [...rule.style].includes(name));
-        const winner = setting.findLast(({ rule }) => rule.style.getPropertyPriority(name)) ?? setting.at(-1);
-        // Not a rule for every paragraph because of one, unless it's the only
-        // one. A rule such as `.tabs a` is fine while it's for a handful.
-        const about = (each) => each.own || reach(each) <= (each.scoped ? 12 : 1);
-        const strong = (each) => !winner || each.rank >= winner.rank;
-        const best =
-          winner && about(winner)
-            ? winner
-            : (rules.findLast((each) => about(each) && strong(each) && each.place.path.length === 1) ??
-              rules.findLast((each) => about(each) && strong(each)));
-        if (best)
-          home = {
-            ...best.place,
-            others: reach(best) - 1,
-            was: best.rule.style.getPropertyValue(name),
-            set: [...best.rule.style].includes(name),
-            shown: getComputedStyle(element).getPropertyValue(name),
-            zero: zeroOf(name, best),
-          };
-        if (best) ruleAt.set(home, best.rule);
+  const homes = new WeakMap(); // element -> Map of property -> where it goes, for each set of rules it's had
+  // Goes up when the page changes in a way that could make other rules apply.
+  let turn = 0;
+  const noticed = (records) => {
+    if (records.some(({ type, attributeName }) => type !== "attributes" || attributeName !== "style")) turn++;
+  };
+  const watching = new MutationObserver(noticed);
+  watching.observe(document, { subtree: true, childList: true, attributes: true });
+  const sheetIds = new WeakMap();
+  let sheets = 0;
+  let laidOut = "";
+  const turnNow = () => {
+    noticed(watching.takeRecords());
+    const now = [innerWidth, innerHeight, matchMedia("(prefers-color-scheme: dark)").matches];
+    for (const sheet of document.styleSheets) {
+      if (!sheetIds.has(sheet)) sheetIds.set(sheet, ++sheets);
+      let rules = 0;
+      try {
+        rules = sheet.cssRules.length;
+      } catch {
+        // From another site.
       }
-      known.set(key, home);
+      now.push(sheetIds.get(sheet), rules, sheet.disabled);
     }
-    return known.get(key);
+    if (now.join() !== laidOut) {
+      laidOut = now.join();
+      turn++;
+    }
+    return turn;
+  };
+  let matched = { turn: -1, rules: new WeakMap() }; // the rules for each element, until the page changes
+  const rulesNow = (element) => {
+    const now = turnNow();
+    if (matched.turn !== now) matched = { turn: now, rules: new WeakMap() };
+    if (!matched.rules.has(element)) matched.rules.set(element, rulesFor(element));
+    return matched.rules.get(element);
+  };
+  /** Where a change to `name` on `element` goes now. It stays the same, with
+   * what the value was, for as long as the same rules apply and set it. A
+   * change made here can be in the rule it goes to, so that one's not asked. */
+  const homeOf = (element, name) => {
+    const rules = rulesNow(element);
+    // What the element's own style attribute had before any change here.
+    const own = changed.get(element)?.has(name) ? changed.get(element).get(name)[0] : element.style.getPropertyValue(name);
+    const madeBy = (home) => {
+      const key = home.path && placeOf(home);
+      return JSON.stringify([
+        Boolean(own), innerWidth, innerHeight,
+        rules.map(({ place, rule }) => [placeOf(place), placeOf(place) !== key && [...rule.style].includes(name)]),
+      ]);
+    };
+    if (!homes.has(element)) homes.set(element, new Map());
+    const known = homes.get(element);
+    if (!known.has(name)) known.set(name, []);
+    const before = known.get(name).find(({ home, by }) => by === madeBy(home));
+    if (before) {
+      // The page may have the same rule in a new stylesheet.
+      const key = before.home.path && placeOf(before.home);
+      const live = key && rules.find(({ place }) => placeOf(place) === key);
+      if (live) ruleAt.set(before.home, live.rule);
+      return before.home;
+    }
+    let home = { why: "no CSS rule is only about this element" };
+    if (own) home = { why: "it's set in the element's own style attribute" };
+    else {
+      const setting = rules.filter(({ rule }) => [...rule.style].includes(name));
+      const winner = setting.findLast(({ rule }) => rule.style.getPropertyPriority(name)) ?? setting.at(-1);
+      // Not a rule for every paragraph because of one, unless it's the only
+      // one. A rule such as `.tabs a` is fine while it's for a handful.
+      const about = (each) => each.own || reach(each) <= (each.scoped ? 12 : 1);
+      const strong = (each) => !winner || each.rank >= winner.rank;
+      const best =
+        winner && about(winner)
+          ? winner
+          : (rules.findLast((each) => about(each) && strong(each) && each.place.path.length === 1) ??
+            rules.findLast((each) => about(each) && strong(each)));
+      if (best)
+        home = {
+          ...best.place,
+          others: reach(best) - 1,
+          was: best.rule.style.getPropertyValue(name),
+          set: [...best.rule.style].includes(name),
+          shown: getComputedStyle(element).getPropertyValue(name),
+          zero: zeroOf(name, best),
+        };
+      if (best) ruleAt.set(home, best.rule);
+    }
+    known.get(name).push({ home, by: madeBy(home) });
+    return home;
   };
   const ruleAt = new WeakMap(); // where a change goes -> the page's own rule
   const taken = new WeakMap(); // element -> the rules values were taken out of, and the values
@@ -698,8 +746,9 @@
     return setting;
   };
   let writes = [];
-  const tellWrites = () => {
-    if (writes.length) tell({ type: "write", writes });
+  /** Answers a person's edit, also when there's nothing to write for it. */
+  const tellWrites = (edit) => {
+    tell({ type: "write", edit, writes });
     writes = [];
   };
   // Once the page has a change from its own stylesheet, show that instead.
@@ -862,6 +911,8 @@
       }
       if (!before.has(name)) {
         if (!before.size) changed.delete(element);
+        // Nothing left to undo here, but another rule, such as another theme's, can still have it.
+        if (at?.path) writes.push({ name, value: null, home: at });
         return null;
       }
     }
@@ -1101,7 +1152,7 @@
       tellProperties();
     } else if (data.type === "style" && meant(data.id)) {
       inOneStep(() => restyle(meant(data.id), data.changes, data.typed));
-      tellWrites();
+      tellWrites(data.edit);
       tellProperties();
     } else if (data.type === "undo" && meant(data.id)) {
       const element = meant(data.id);
@@ -1110,7 +1161,7 @@
         for (const name of names) change(element, name, null);
       });
       grown.delete(element);
-      tellWrites();
+      tellWrites(data.edit);
       tellProperties();
     } else if (data.type === "recolor" && meant(data.id)) {
       // One go at the picker sends many colors. They're all for the same uses.
@@ -1126,14 +1177,14 @@
           for (const one of name === "border-top-color" ? ["top", "right", "bottom", "left"].map((side) => `border-${side}-color`) : [name])
             change(each, one, data.to);
       });
-      tellWrites();
+      tellWrites(data.edit);
       tellProperties();
     } else if (data.type === "bring") {
       if (marks.selected) bringIn(marks.selected);
     } else if (data.type === "replay") {
       replay(data.changes);
       tellTreeSoon();
-      tellWrites();
+      tellWrites(data.edit);
       tellProperties();
     } else if (data.type === "history") {
       // The page has the keyboard. Its own text comes first.

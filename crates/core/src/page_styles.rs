@@ -574,13 +574,7 @@ fn apply(body: &str, changes: &[StyleChange], zero: &[String]) -> Result<String,
         };
         let value = &short(property, value);
         let declarations = declared(&body);
-        // The one that wins: the last `!important` one, or else the last.
-        let setting = |one: &&Declaration| one.name == *property || covers(&one.name, property);
-        let last = declarations
-            .iter()
-            .filter(setting)
-            .rfind(|one| one.important)
-            .or_else(|| declarations.iter().rfind(setting));
+        let last = winner(&declarations, property);
         if let Some(one) = last {
             let replacement = if one.name == *property {
                 Some(value.clone())
@@ -824,6 +818,43 @@ fn cut(body: &str, one: &Declaration) -> String {
     body
 }
 
+/// The declaration that decides `property`: the last `!important` one that sets
+/// it, or else the last one.
+fn winner<'a>(declarations: &'a [Declaration], property: &str) -> Option<&'a Declaration> {
+    let setting = |one: &&Declaration| one.name == *property || covers(&one.name, property);
+    declarations
+        .iter()
+        .filter(setting)
+        .rfind(|one| one.important)
+        .or_else(|| declarations.iter().rfind(setting))
+}
+
+/// What `body` sets `property` to, also within a shorthand. One that can't be
+/// told apart is given whole, so a change anywhere in it shows.
+fn set_to(body: &str, property: &str) -> Option<String> {
+    let declarations = declared(body);
+    let one = winner(&declarations, property)?;
+    let value = text(body, &one.value);
+    if one.name == property {
+        return Some(value);
+    }
+    let part = if one.name == "border" {
+        // As `one_border` writes it: width, style, color.
+        let words: Vec<_> = value.split(' ').collect();
+        ["-width", "-style", "-color"]
+            .iter()
+            .position(|end| property.ends_with(end))
+            .filter(|_| words.len() == 3)
+            .and_then(|at| words.get(at).map(|&word| word.to_owned()))
+    } else {
+        Family::named(&one.name, property).and_then(|family| {
+            let at = family.parts.iter().position(|part| *part == property)?;
+            family.split(&value)?.get(at).cloned()
+        })
+    };
+    Some(part.unwrap_or_else(|| format!("{}: {value}", one.name)))
+}
+
 /// The last value `body` declares for `name`, and whether it's `!important`.
 fn value_of(body: &str, name: &str) -> Option<(String, bool)> {
     declared(body)
@@ -901,16 +932,15 @@ fn without(now: &str, written: &WrittenStyles, committed: Option<&str>) -> Strin
 /// changed them in `now` since. The page asks again for everything it changed,
 /// so these aren't new; the other change stays.
 fn changed_since(now: &str, written: &WrittenStyles, changes: &[StyleChange]) -> Vec<String> {
-    let value = |body: &str, name: &str| value_of(body, name).map(|(value, _)| value);
     changes
         .iter()
         .filter(|change| {
-            let ours = value(&written.current, &change.property);
+            let ours = set_to(&written.current, &change.property);
             let asked = change
                 .value
                 .as_ref()
                 .map(|value| short(&change.property, value));
-            ours == asked && value(now, &change.property) != ours
+            ours == asked && set_to(now, &change.property) != ours
         })
         .map(|change| change.property.clone())
         .collect()
@@ -1707,6 +1737,42 @@ mod tests {
             without("\n  color: blue !important;\n  top: 9px;\n", &written, None),
             "\n  color: red;\n  top: 9px;\n"
         );
+    }
+
+    #[test]
+    fn a_change_since_is_noticed_in_any_shorthand() {
+        let since = |ours: &str, now: &str, property: &str, value: &str| {
+            let written = WrittenStyles {
+                original: String::new(),
+                current: ours.to_owned(),
+                head: None,
+            };
+            let change = StyleChange {
+                property: property.to_owned(),
+                value: Some(value.to_owned()),
+            };
+            !changed_since(now, &written, &[change]).is_empty()
+        };
+        let top = |now| since("margin: 4px 1px 1px;", now, "margin-top", "4px");
+        assert!(top("margin: 9px 1px 1px;"));
+        assert!(top("margin: 4px 1px 1px; margin-top: 9px;"));
+        assert!(top("margin: 9px !important; margin-top: 4px;"));
+        assert!(top("margin: var(--m);"));
+        assert!(top(""));
+        // Another side, or the same value said another way, isn't a change to it.
+        assert!(!top("margin: 4px 8px 1px;"));
+        assert!(!top("margin-top: 4px;"));
+        // A whole border says its width, style and color.
+        let width = |now| since("border: 2px solid #F00;", now, "border-top-width", "2px");
+        assert!(width("border: 5px solid #F00;"));
+        assert!(!width("border: 2px solid #00F;"));
+        // What's newly asked for goes in, whatever anyone else did.
+        assert!(!since(
+            "margin: 4px 1px 1px;",
+            "margin: 9px 1px 1px;",
+            "margin-top",
+            "6px"
+        ));
     }
 
     #[test]

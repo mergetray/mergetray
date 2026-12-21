@@ -10,10 +10,10 @@
 //! that passes everything along and changes only that rule, to allow the
 //! canvas and nothing else. Other pages load directly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
 use mergetray_core::Core;
@@ -109,6 +109,54 @@ struct Styles {
     #[serde(default)]
     changes: Vec<StyleChange>,
     written: Option<WrittenStyles>,
+    /// The canvas's name for this write.
+    turn: Option<String>,
+    /// The write this one follows, when the canvas is closing and can't wait
+    /// to hear what `written` is after it.
+    after: Option<String>,
+}
+
+/// How the latest writes left their rules, or nothing for one that failed.
+struct Turns {
+    ended: Mutex<VecDeque<(String, Option<WrittenStyles>)>>,
+    ending: Condvar,
+}
+
+static TURNS: Turns = Turns::new();
+
+impl Turns {
+    /// More than can be on their way at once.
+    const KEPT: usize = 64;
+
+    const fn new() -> Self {
+        Self {
+            ended: Mutex::new(VecDeque::new()),
+            ending: Condvar::new(),
+        }
+    }
+
+    fn end(&self, turn: String, styles: Option<WrittenStyles>) {
+        if let Ok(mut ended) = self.ended.lock() {
+            if ended.len() >= Self::KEPT {
+                let _oldest = ended.pop_front();
+            }
+            ended.push_back((turn, styles));
+        }
+        self.ending.notify_all();
+    }
+
+    /// What `turn` wrote, once it's done, or nothing if it failed or isn't
+    /// done within `wait`.
+    fn wait_for(&self, turn: &str, wait: Duration) -> Option<WrittenStyles> {
+        let find = |ended: &VecDeque<(String, Option<WrittenStyles>)>| {
+            ended.iter().rfind(|(one, _)| one == turn).cloned()
+        };
+        let (ended, _timeout) = self
+            .ending
+            .wait_timeout_while(self.ended.lock().ok()?, wait, |ended| find(ended).is_none())
+            .ok()?;
+        find(&ended).and_then(|(_, styles)| styles)
+    }
 }
 
 /// Writes them to the stream's worktree. The canvas is part of the interface,
@@ -126,15 +174,26 @@ fn write_styles(app: &AppHandle, asked: &[u8]) -> Result<String, ApiError> {
         return serde_json::to_string(&edits)
             .map_err(|error| ApiError::internal(error.to_string()));
     };
+    let written = asked
+        .after
+        .and_then(|turn| TURNS.wait_for(&turn, TIMEOUT))
+        .or(asked.written);
     let outcome = app.state::<Arc<Core>>().dispatch(
         Actor::Human,
         Action::EditPageStyles {
             stream_id,
             rule,
             changes: asked.changes,
-            written: asked.written,
+            written,
         },
     );
+    if let Some(turn) = asked.turn {
+        let styles = match &outcome {
+            Ok(ActionOutcome::PageStylesEdited { edit, .. }) => Some(edit.styles.clone()),
+            _ => None,
+        };
+        TURNS.end(turn, styles);
+    }
     if let Err(error) = app.emit(ACTION_DISPATCHED, ()) {
         tracing::warn!(%error, "could not report a dispatched action");
     }
@@ -505,10 +564,12 @@ fn read_head(from: &mut impl BufRead) -> std::io::Result<Vec<Vec<u8>>> {
 mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::time::Duration;
 
     use mergetray_core::error::ApiError;
+    use mergetray_core::page_styles::WrittenStyles;
 
-    use super::{CANVAS_KEY, CANVAS_PORT, KEY, head_for_canvas, helper_for, serve};
+    use super::{CANVAS_KEY, CANVAS_PORT, KEY, Turns, head_for_canvas, helper_for, serve};
 
     fn no_styles(_: &[u8]) -> Result<String, ApiError> {
         Err(ApiError::internal("nothing to write"))
@@ -729,6 +790,32 @@ mod tests {
             refused.starts_with("HTTP/1.1 422 ") && refused.ends_with("not written"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn a_write_can_follow_one_still_on_its_way() {
+        let styles = |current: &str| WrittenStyles {
+            original: "color: red;".to_owned(),
+            current: current.to_owned(),
+            head: None,
+        };
+        let turns = Turns::new();
+        let short = Duration::from_millis(20);
+        assert_eq!(turns.wait_for("1", short), None);
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| turns.wait_for("1", Duration::from_secs(10)));
+            turns.end("0".to_owned(), Some(styles("color: green;")));
+            turns.end("1".to_owned(), Some(styles("color: blue;")));
+            assert_eq!(next.join().unwrap(), Some(styles("color: blue;")));
+        });
+        // One that failed changed nothing to follow, and isn't waited out.
+        turns.end("2".to_owned(), None);
+        assert_eq!(turns.wait_for("2", Duration::from_secs(3600)), None);
+        // Old ones are let go.
+        for turn in 3..200 {
+            turns.end(turn.to_string(), None);
+        }
+        assert_eq!(turns.wait_for("1", short), None);
     }
 
     #[test]

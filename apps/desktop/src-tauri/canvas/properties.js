@@ -1276,7 +1276,7 @@ window.createCode = ({ ask, headers, stream, page, frame }) => {
       body: JSON.stringify({ streamId: stream(), ...body }),
       keepalive,
     });
-    if (!answer.ok) throw new Error(await answer.text());
+    if (!answer.ok) throw Object.assign(new Error(await answer.text()), { answered: true });
     return answer.json();
   }
   /** Tells the page what can be put back. Only a page from this Mac gets the
@@ -1337,13 +1337,18 @@ window.createCode = ({ ask, headers, stream, page, frame }) => {
     changes: [...book.changes].map(([property, value]) => ({ property, value: value === "" ? null : value })),
     written: book.written,
   });
-  // A reload or a way out ends the pause before a write. Send what's left anyway.
+  const RETRY = 1000;
+  let turns = 0;
+  const newTurn = () => `${performance.timeOrigin} ${++turns}`;
+  // A reload or a way out ends the pause before a write. Send what's left anyway,
+  // to follow the one that's still on its way: the browser has dropped it by now,
+  // but it may still be written.
   addEventListener("pagehide", () => {
     for (const book of books.values()) {
-      if (!book.due && !book.again) continue;
+      if (!book.due && !book.again && !book.saving) continue;
       clearTimeout(book.timer);
       book.due = book.again = false;
-      post(asking(book), true).catch(() => {});
+      post({ ...asking(book), after: book.turn }, true).catch(() => {});
     }
   });
 
@@ -1356,8 +1361,12 @@ window.createCode = ({ ask, headers, stream, page, frame }) => {
     await opened;
     book.due = false;
     const sent = new Map(book.changes);
+    let lost = false;
     try {
-      const { styles, skipped = [] } = await post(asking(book));
+      const after = book.turn;
+      book.turn = newTurn();
+      const { styles, skipped = [] } = await post({ ...asking(book), after, turn: book.turn });
+      book.turn = undefined;
       book.written = styles;
       // Someone changed these since; theirs stays, so they're no longer this page's.
       for (const name of skipped) if (book.changes.get(name) === sent.get(name)) book.changes.delete(name);
@@ -1369,10 +1378,18 @@ window.createCode = ({ ask, headers, stream, page, frame }) => {
       if (!book.again) tell();
     } catch (error) {
       if (book.element === selected) failed = error.message;
+      // Without an answer it may have been written or not, so it's still to do.
+      if (error.answered) book.turn = undefined;
+      else lost = true;
     }
     draw();
     book.saving = false;
-    if (book.again) {
+    if (lost) {
+      book.due = true;
+      book.again = false;
+      clearTimeout(book.timer);
+      book.timer = setTimeout(() => save(book), RETRY);
+    } else if (book.again) {
       book.again = false;
       save(book);
     }
