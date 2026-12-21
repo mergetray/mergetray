@@ -495,7 +495,6 @@
       });
       if (bundles.get(path)?.href !== href) return;
       bundles.set(path, { href, files, count });
-      turn++;
       if (files.length && marks.selected) tellProperties();
     } catch {
       // It can't be read; the stylesheet's own name is all there is.
@@ -573,8 +572,7 @@
       many(names, /(?<![\w\\.#:-])[a-z][\w-]*/gi)
     );
   };
-  /** Each rule that styles `element` now, as it is, the strongest last. */
-  const rulesFor = (element, every = false) => {
+  const everyRule = () => {
     const found = [];
     for (const sheet of document.styleSheets) {
       try {
@@ -583,6 +581,10 @@
         // From another site, which doesn't let pages read it.
       }
     }
+    return found;
+  };
+  /** Each rule that styles `element` now, as it is, the strongest last. */
+  const rulesFor = (element, every = false, found = everyRule()) => {
     const mine = [];
     for (const each of found) {
       if (!each.active && !every) continue;
@@ -635,41 +637,23 @@
     }, sides);
   };
   const homes = new WeakMap(); // element -> Map of property -> where it goes, for each set of rules it's had
-  // Goes up when the page changes in a way that could make other rules apply.
-  let turn = 0;
-  const noticed = (records) => {
-    if (records.some(({ type, attributeName }) => type !== "attributes" || attributeName !== "style")) turn++;
+  // The page's rules as they are for the edit being made, and the ones for each
+  // element. A page can change its rules in place, and nothing says so, which is
+  // why every edit looks again.
+  let page = [];
+  let matched = new WeakMap();
+  /** Before an edit. One that goes on with the last one keeps the elements'
+   * rules while the page's are the same: matching hundreds takes a while. */
+  const lookAgain = (goesOn = false) => {
+    const now = everyRule();
+    const same = (one, n) =>
+      one.rule === page[n].rule && one.selector === page[n].selector && one.active === page[n].active && one.layered === page[n].layered;
+    if (!goesOn || now.length !== page.length || !now.every(same)) matched = new WeakMap();
+    page = now;
   };
-  const watching = new MutationObserver(noticed);
-  watching.observe(document, { subtree: true, childList: true, attributes: true });
-  const sheetIds = new WeakMap();
-  let sheets = 0;
-  let laidOut = "";
-  const turnNow = () => {
-    noticed(watching.takeRecords());
-    const now = [innerWidth, innerHeight, matchMedia("(prefers-color-scheme: dark)").matches];
-    for (const sheet of document.styleSheets) {
-      if (!sheetIds.has(sheet)) sheetIds.set(sheet, ++sheets);
-      let rules = 0;
-      try {
-        rules = sheet.cssRules.length;
-      } catch {
-        // From another site.
-      }
-      now.push(sheetIds.get(sheet), rules, sheet.disabled);
-    }
-    if (now.join() !== laidOut) {
-      laidOut = now.join();
-      turn++;
-    }
-    return turn;
-  };
-  let matched = { turn: -1, rules: new WeakMap() }; // the rules for each element, until the page changes
   const rulesNow = (element) => {
-    const now = turnNow();
-    if (matched.turn !== now) matched = { turn: now, rules: new WeakMap() };
-    if (!matched.rules.has(element)) matched.rules.set(element, rulesFor(element));
-    return matched.rules.get(element);
+    if (!matched.has(element)) matched.set(element, rulesFor(element, false, page));
+    return matched.get(element);
   };
   /** Where a change to `name` on `element` goes now. It stays the same, with
    * what the value was, for as long as the same rules apply and set it. A
@@ -844,7 +828,7 @@
     else ownAsks.set(element, (ownAsks.get(element) ?? new Map()).set(name, now));
   };
   /** Makes changes that are undone together. */
-  const inOneStep = (make) => {
+  const inOneStep = (edit, make) => {
     step = new Map();
     make();
     const changes = [...step].flatMap(([element, names]) => {
@@ -861,7 +845,7 @@
     step = null;
     tellTreeSoon();
     const real = changes.filter(({ before, after }) => before !== after);
-    if (real.length) tell({ type: "step", changes: real });
+    if (real.length) tell({ type: "step", edit, changes: real });
   };
   /** Puts values back to what they were, or on again. */
   const replay = (changes) => {
@@ -932,6 +916,7 @@
       if (next === null || (next === "" && !back && (attribute === "id" || attribute === "class")))
         element.removeAttribute(attribute);
       else element.setAttribute(attribute, next);
+      matched = new WeakMap(); // other rules can apply to anything in it
     } else {
       const { style } = element;
       if (!before.has(name)) before.set(name, [style.getPropertyValue(name), style.getPropertyPriority(name)]);
@@ -1151,13 +1136,15 @@
       wanted = { props: data.props, every: data.every };
       tellProperties();
     } else if (data.type === "style" && meant(data.id)) {
-      inOneStep(() => restyle(meant(data.id), data.changes, data.typed));
+      lookAgain();
+      inOneStep(data.edit, () => restyle(meant(data.id), data.changes, data.typed));
       tellWrites(data.edit);
       tellProperties();
     } else if (data.type === "undo" && meant(data.id)) {
       const element = meant(data.id);
       const names = new Set([...(changed.get(element)?.keys() ?? []), ...editsOf(element).flatMap(({ names }) => names)]);
-      inOneStep(() => {
+      lookAgain();
+      inOneStep(data.edit, () => {
         for (const name of names) change(element, name, null);
       });
       grown.delete(element);
@@ -1165,6 +1152,7 @@
       tellProperties();
     } else if (data.type === "recolor" && meant(data.id)) {
       // One go at the picker sends many colors. They're all for the same uses.
+      lookAgain(recoloring.turn === data.turn);
       if (recoloring.turn !== data.turn)
         recoloring = {
           turn: data.turn,
@@ -1172,7 +1160,7 @@
             colorsOf(each).filter(([, color]) => color === data.from).map(([name]) => [each, name]),
           ),
         };
-      inOneStep(() => {
+      inOneStep(data.edit, () => {
         for (const [each, name] of recoloring.uses)
           for (const one of name === "border-top-color" ? ["top", "right", "bottom", "left"].map((side) => `border-${side}-color`) : [name])
             change(each, one, data.to);
@@ -1182,6 +1170,7 @@
     } else if (data.type === "bring") {
       if (marks.selected) bringIn(marks.selected);
     } else if (data.type === "replay") {
+      lookAgain();
       replay(data.changes);
       tellTreeSoon();
       tellWrites(data.edit);

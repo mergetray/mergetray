@@ -27,6 +27,7 @@ use tauri::{AppHandle, Emitter, Manager, Url};
 use crate::commands::{ACTION_DISPATCHED, STREAM_FILES_CHANGED};
 
 const PAGE: &str = include_str!("../canvas/canvas.html");
+const EDITS: &str = include_str!("../canvas/edits.js");
 const PROPERTIES: &str = include_str!("../canvas/properties.js");
 const PROPERTIES_STYLE: &str = include_str!("../canvas/properties.css");
 const HELPER: &str = include_str!("../canvas/helper.js");
@@ -116,46 +117,101 @@ struct Styles {
     after: Option<String>,
 }
 
-/// How the latest writes left their rules, or nothing for one that failed.
+/// The latest writes. The canvas gives each a name.
 struct Turns {
-    ended: Mutex<VecDeque<(String, Option<WrittenStyles>)>>,
+    latest: Mutex<VecDeque<(String, Progress)>>,
     ending: Condvar,
+}
+
+#[derive(Clone)]
+enum Progress {
+    Writing,
+    /// How it left its rule, or nothing if it failed.
+    Done(Option<WrittenStyles>),
 }
 
 static TURNS: Turns = Turns::new();
 
 impl Turns {
-    /// More than can be on their way at once.
+    /// How many that are done to remember.
     const KEPT: usize = 64;
 
     const fn new() -> Self {
         Self {
-            ended: Mutex::new(VecDeque::new()),
+            latest: Mutex::new(VecDeque::new()),
             ending: Condvar::new(),
         }
     }
 
-    fn end(&self, turn: String, styles: Option<WrittenStyles>) {
-        if let Ok(mut ended) = self.ended.lock() {
-            if ended.len() >= Self::KEPT {
-                let _oldest = ended.pop_front();
+    fn begin(&self, name: String) -> Turn<'_> {
+        if let Ok(mut latest) = self.latest.lock() {
+            if latest.len() >= Self::KEPT {
+                let done = latest
+                    .iter()
+                    .position(|(_, progress)| matches!(progress, Progress::Done(_)));
+                let _oldest = done.and_then(|at| latest.remove(at));
             }
-            ended.push_back((turn, styles));
+            latest.push_back((name.clone(), Progress::Writing));
         }
         self.ending.notify_all();
+        Turn {
+            turns: self,
+            name,
+            styles: None,
+        }
     }
 
-    /// What `turn` wrote, once it's done, or nothing if it failed or isn't
-    /// done within `wait`.
-    fn wait_for(&self, turn: &str, wait: Duration) -> Option<WrittenStyles> {
-        let find = |ended: &VecDeque<(String, Option<WrittenStyles>)>| {
-            ended.iter().rfind(|(one, _)| one == turn).cloned()
-        };
-        let (ended, _timeout) = self
+    fn progress(latest: &VecDeque<(String, Progress)>, turn: &str) -> Option<Progress> {
+        latest
+            .iter()
+            .rfind(|(name, _)| name == turn)
+            .map(|(_, progress)| progress.clone())
+    }
+
+    /// What `turn` wrote, once it's done, however long that takes, or nothing
+    /// if it failed. It was sent first but can get here later, so it has until
+    /// `arrival` to begin.
+    fn wait_for(&self, turn: &str, arrival: Duration) -> Option<WrittenStyles> {
+        let (latest, _timeout) = self
             .ending
-            .wait_timeout_while(self.ended.lock().ok()?, wait, |ended| find(ended).is_none())
+            .wait_timeout_while(self.latest.lock().ok()?, arrival, |latest| {
+                Self::progress(latest, turn).is_none()
+            })
             .ok()?;
-        find(&ended).and_then(|(_, styles)| styles)
+        let latest = self
+            .ending
+            .wait_while(latest, |latest| {
+                matches!(Self::progress(latest, turn), Some(Progress::Writing))
+            })
+            .ok()?;
+        match Self::progress(&latest, turn)? {
+            Progress::Done(styles) => styles,
+            Progress::Writing => None,
+        }
+    }
+}
+
+/// A write on its way. However it stops, the one that follows it can go on.
+struct Turn<'a> {
+    turns: &'a Turns,
+    name: String,
+    styles: Option<WrittenStyles>,
+}
+
+impl Turn<'_> {
+    fn end(mut self, styles: WrittenStyles) {
+        self.styles = Some(styles);
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut latest) = self.turns.latest.lock()
+            && let Some((_, progress)) = latest.iter_mut().rfind(|(name, _)| *name == self.name)
+        {
+            *progress = Progress::Done(self.styles.take());
+        }
+        self.turns.ending.notify_all();
     }
 }
 
@@ -174,6 +230,7 @@ fn write_styles(app: &AppHandle, asked: &[u8]) -> Result<String, ApiError> {
         return serde_json::to_string(&edits)
             .map_err(|error| ApiError::internal(error.to_string()));
     };
+    let turn = asked.turn.map(|turn| TURNS.begin(turn));
     let written = asked
         .after
         .and_then(|turn| TURNS.wait_for(&turn, TIMEOUT))
@@ -187,12 +244,8 @@ fn write_styles(app: &AppHandle, asked: &[u8]) -> Result<String, ApiError> {
             written,
         },
     );
-    if let Some(turn) = asked.turn {
-        let styles = match &outcome {
-            Ok(ActionOutcome::PageStylesEdited { edit, .. }) => Some(edit.styles.clone()),
-            _ => None,
-        };
-        TURNS.end(turn, styles);
+    if let (Some(turn), Ok(ActionOutcome::PageStylesEdited { edit, .. })) = (turn, &outcome) {
+        turn.end(edit.styles.clone());
     }
     if let Err(error) = app.emit(ACTION_DISPATCHED, ()) {
         tracing::warn!(%error, "could not report a dispatched action");
@@ -290,6 +343,8 @@ fn answer(
         }
     } else if path == "/" {
         ("200 OK", PAGE.to_owned())
+    } else if path == "/edits.js" {
+        ("200 OK", EDITS.to_owned())
     } else if path == "/properties.js" {
         ("200 OK", PROPERTIES.to_owned())
     } else if path == "/properties.css" {
@@ -313,7 +368,7 @@ fn answer(
         ("404 Not Found", String::new())
     };
     let kind = match path {
-        "/properties.js" => "text/javascript",
+        "/edits.js" | "/properties.js" => "text/javascript",
         "/properties.css" => "text/css",
         _ => "text/html",
     };
@@ -623,6 +678,7 @@ mod tests {
         assert!(page.ends_with("</html>\n"));
         for (path, kind) in [
             ("/properties.js", "text/javascript"),
+            ("/edits.js", "text/javascript"),
             ("/properties.css", "text/css"),
         ] {
             assert!(page.contains(path), "{path}");
@@ -801,21 +857,29 @@ mod tests {
         };
         let turns = Turns::new();
         let short = Duration::from_millis(20);
-        assert_eq!(turns.wait_for("1", short), None);
+        // One that never got here isn't waited for.
+        assert_eq!(turns.wait_for("0", short), None);
+        // One that did is, however long it takes.
+        let slow = turns.begin("1".to_owned());
         std::thread::scope(|scope| {
-            let next = scope.spawn(|| turns.wait_for("1", Duration::from_secs(10)));
-            turns.end("0".to_owned(), Some(styles("color: green;")));
-            turns.end("1".to_owned(), Some(styles("color: blue;")));
+            let next = scope.spawn(|| turns.wait_for("1", short));
+            std::thread::sleep(short * 10);
+            assert!(!next.is_finished());
+            turns.begin("other".to_owned()).end(styles("color: green;"));
+            slow.end(styles("color: blue;"));
             assert_eq!(next.join().unwrap(), Some(styles("color: blue;")));
         });
-        // One that failed changed nothing to follow, and isn't waited out.
-        turns.end("2".to_owned(), None);
+        // One that failed, or stopped halfway, changed nothing to follow.
+        drop(turns.begin("2".to_owned()));
         assert_eq!(turns.wait_for("2", Duration::from_secs(3600)), None);
-        // Old ones are let go.
-        for turn in 3..200 {
-            turns.end(turn.to_string(), None);
+        // Old ones are let go, but not one still being written.
+        let slow = turns.begin("3".to_owned());
+        for turn in 4..200 {
+            drop(turns.begin(turn.to_string()));
         }
         assert_eq!(turns.wait_for("1", short), None);
+        slow.end(styles("color: red;"));
+        assert_eq!(turns.wait_for("3", short), Some(styles("color: red;")));
     }
 
     #[test]

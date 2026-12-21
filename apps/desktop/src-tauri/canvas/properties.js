@@ -1306,7 +1306,8 @@ window.createCode = ({ ask, headers, stream, page, frame }) => {
     }
   })();
 
-  function write(writes) {
+  function write(writes, refused = 0) {
+    if (refused) failed = "The page's own scripts changed this edit.";
     for (const { name, value, home } of writes) {
       const why = home.why ?? (!stream() || !local() ? "this page isn't from the stream's worktree" : null);
       if (why) {
@@ -1331,6 +1332,8 @@ window.createCode = ({ ask, headers, stream, page, frame }) => {
     }
     draw();
   }
+  /** What a rule was last asked to have, `null` if nothing, or `undefined` where nothing is written. */
+  const asked = (home, name) => (stream() && local() ? (books.get(keyOf(home))?.changes.get(name) ?? null) : undefined);
   /** The request that writes what's changed in `book`. */
   const asking = (book) => ({
     rule: book.rule,
@@ -1427,5 +1430,5 @@ window.createCode = ({ ask, headers, stream, page, frame }) => {
       }
     return [...books.values()].some((book) => book.due || book.saving || book.again);
   }
-  return { write, about, tell, flush };
+  return { write, asked, about, tell, flush };
 };

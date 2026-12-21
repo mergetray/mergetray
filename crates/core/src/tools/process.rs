@@ -23,7 +23,19 @@ use crate::time::{Clock, SystemClock};
     reason = "Start subprocesses in a dedicated group"
 )]
 pub(crate) fn spawn_group(command: &mut Command) -> std::io::Result<Child> {
-    command.process_group(0).spawn()
+    let command = command.process_group(0);
+    // Linux won't run a file that's open for writing, as a program is for a
+    // moment while it's installed, or while another one starting holds a copy
+    // of the descriptor that wrote it.
+    for _ in 0..20 {
+        match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            started => return started,
+        }
+    }
+    command.spawn()
 }
 
 pub(crate) fn kill_group(child: &Child) {
@@ -508,6 +520,27 @@ fn join_reader(reader: Option<Reader>, program: &str) -> Result<Vec<u8>, ToolErr
 #[cfg(test)]
 mod tests {
     use super::Invocation;
+
+    #[test]
+    fn a_program_that_was_just_written_starts() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tool");
+        let mut file = std::fs::File::create(&program).unwrap();
+        file.write_all(b"#!/bin/sh\necho started\n").unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        // Still open for writing for a moment. Linux refuses to run it until it's closed.
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(file);
+        });
+        let output = Invocation::new(&program, "/usr/bin:/bin").run().unwrap();
+        assert_eq!(output.stdout.trim(), "started");
+        closing.join().unwrap();
+    }
 
     #[test]
     fn timeout_includes_pipes_inherited_by_background_children() {

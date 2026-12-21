@@ -269,6 +269,7 @@
       @media (prefers-reduced-motion: reduce) { #frame.glide, #frame.glide.slow, #devices::before, #bar.glide, .side, .side * { transition: none; } }
     </style>
     <link rel="stylesheet" href="/properties.css" />
+    <script src="/edits.js"></script>
     <script src="/properties.js"></script>
   </head>
   <body>
@@ -400,18 +401,9 @@
         // canvas tells the page goes only there, not to whatever the frame
         // shows by the time it arrives.
         let pageOrigin = null;
-        // The helper shares the page with the page's own scripts, which could
-        // change how it works. So it writes only in answer to a person's edit:
-        // each edit has a number, and is answered once.
-        const EDITS = new Set(["style", "undo", "recolor", "replay"]);
-        const unanswered = new Set();
-        let editsMade = 0;
-        const toPage = (message) => {
-          if (!pageOrigin) return;
-          const edit = EDITS.has(message.type) ? ++editsMade : undefined;
-          if (edit) unanswered.add(edit);
-          page.contentWindow.postMessage({ canvas: true, ...message, edit }, pageOrigin);
-        };
+        const edits = createEdits();
+        const toPage = (message) =>
+          pageOrigin && page.contentWindow.postMessage({ canvas: true, ...message, edit: edits.ask(message) }, pageOrigin);
         // The sizes each device comes in. The first is the one it starts at.
         const SIZES = {
           desktop: [
@@ -1646,7 +1638,7 @@
           pageOrigin = origin;
           if (data.type === "ready") {
             ready = true;
-            unanswered.clear();
+            edits.clear();
             if (using) ask({ type: "using", on: true });
             marks.over = marks.selected = null; // a new page
             shown = chosen = null;
@@ -1687,9 +1679,13 @@
               reveal(data.box);
             }
           } else if (data.type === "write") {
-            if (unanswered.delete(data.edit)) code.write(data.writes);
+            const writes = edits.answer(data.edit, data.writes);
+            code.write(writes, data.writes.length - writes.length);
           }
-          else if (data.type === "step") remember(data.changes);
+          else if (data.type === "step") {
+            const changes = edits.step(data.edit, data.changes, code.asked).filter(({ before, after }) => before !== after);
+            if (changes.length) remember(changes);
+          }
           else if (data.type === "history") stepBack(data.way);
           else if (data.type === "properties") {
             inspector.show(data.properties);
