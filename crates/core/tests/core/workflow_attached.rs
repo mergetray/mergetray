@@ -666,6 +666,7 @@ fn automatic_steps_cannot_reach_past_their_worktree() {
             parent_id: Some(stream),
             source: None,
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         },
         Action::StartStreamWork {
             approval_level: None,
@@ -1290,6 +1291,8 @@ fn step_session_from_reuses_planning_and_earlier_step_sessions() {
             model: None,
             effort: None,
             approval_level: None,
+            prompt: String::new(),
+            files: Vec::new(),
         })
         .unwrap()
     else {

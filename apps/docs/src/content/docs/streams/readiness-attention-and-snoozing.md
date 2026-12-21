@@ -9,6 +9,8 @@ Use the **Attention** grouping in the sidebar to decide where to spend time. You
 
 New streams start in Planning. Choose **Build it** to start implementation, or **Plan** to have an agent work out the plan and write it into the stream's context doc without changing any files. After a plan, **Build it** is still the main button, and you can choose **Plan** again to redo it. To drop a stream, mark it **Done**; for "not now", **Snooze** it. A new stream says **Start planning** until you write context or start a session, then **Continue planning or build it**.
 
+An **Issue** stream stays in Planning: it never builds. Its next action is **Plan**, beside **New delivery stream**, which adds an untitled Delivery sub-stream to build part of the plan. Agents in an Issue stream write to the context doc and leave your files alone.
+
 ## Read the status
 
 | Group | What it tells you |

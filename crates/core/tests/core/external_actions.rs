@@ -627,20 +627,19 @@ fn agent_dispatch_enforces_scope_and_logs_denied_requests() {
     let actor = Actor::Agent {
         session_id: session.id,
     };
+    let create = |title: &str, parent_id| Action::CreateStream {
+        title: title.to_owned(),
+        intent: "Plan".to_owned(),
+        repository_id: Some(fixture.repository),
+        parent_id,
+        source: None,
+        local_checkout: false,
+        kind: None,
+    };
     for parent_id in [None, Some(outside)] {
         let error = h
             .core
-            .dispatch(
-                actor,
-                Action::CreateStream {
-                    title: "Denied".to_owned(),
-                    intent: "No".to_owned(),
-                    repository_id: Some(fixture.repository),
-                    parent_id,
-                    source: None,
-                    local_checkout: false,
-                },
-            )
+            .dispatch(actor, create("Denied", parent_id))
             .unwrap_err();
         assert!(error.to_string().contains(if parent_id.is_none() {
             "child stream"
@@ -652,20 +651,7 @@ fn agent_dispatch_enforces_scope_and_logs_denied_requests() {
         assert_eq!(record.actor_session_id, Some(session.id));
         assert_eq!(record.error, Some(error.to_string()));
     }
-    let created = h
-        .core
-        .dispatch(
-            actor,
-            Action::CreateStream {
-                title: "Child".to_owned(),
-                intent: "Plan".to_owned(),
-                repository_id: Some(fixture.repository),
-                parent_id: Some(root),
-                source: None,
-                local_checkout: false,
-            },
-        )
-        .unwrap();
+    let created = h.core.dispatch(actor, create("Child", Some(root))).unwrap();
     let ActionOutcome::StreamCreated { stream } = created else {
         panic!("{created:?}")
     };

@@ -25,7 +25,7 @@ import { useTopLayerPopover } from "./useTopLayerPopover";
 
 /**
  * The first session's heading, which names the repository the work starts in:
- * "What should we build in widgets?" The name opens a searchable list, so the
+ * "What should we build in widgets?", or plan for an Issue. The name opens a searchable list, so the
  * repository is chosen before the prompt rather than noticed after. Choosing
  * another also brings that repository's default workflow. Shown until the
  * stream has a session, worktree, or pull request; held still while the first
@@ -45,6 +45,7 @@ export function FirstSessionRepository({
   const [adding, setAdding] = useState(false);
   if (!canChangeRepository(detail) && !launching) return null;
   const { stream } = detail.summary;
+  const verb = stream.kind === "issue" ? "plan" : "build";
   const all = (repositories.data ?? []).map(({ repository }) => repository);
   // While a move runs, name where it's going.
   const requested = repositoryMoveOf(dispatch).requested;
@@ -79,9 +80,13 @@ export function FirstSessionRepository({
     <>
       <h2 className="session-start-title session-start-question">
         {shown === null ? (
-          <>What should we build {chooser}?</>
+          <>
+            What should we {verb} {chooser}?
+          </>
         ) : (
-          <>What should we build in {chooser}?</>
+          <>
+            What should we {verb} in {chooser}?
+          </>
         )}
       </h2>
       {adding && (

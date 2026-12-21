@@ -70,6 +70,8 @@ it("dispatches core agent actions verbatim in NextMove without overriding provid
     provider: "claude_code",
     model: null,
     effort: null,
+    prompt: "",
+    files: [],
   };
   const workflow: Action = {
     type: "start_workflow_in_stream",

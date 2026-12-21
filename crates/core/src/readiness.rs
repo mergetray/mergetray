@@ -758,8 +758,12 @@ fn build_step(facts: &Facts<'_>) -> NextStep {
 }
 
 /// Build it and, while planning, having an agent write the plan instead.
-/// Build it stays the main button, before and after a plan.
+/// Build it stays the main button, before and after a plan. An Issue plans
+/// instead, and a Delivery sub-stream builds it.
 fn planning_steps(facts: &Facts<'_>) -> Vec<NextStep> {
+    if facts.planning == Planning::Issue {
+        return issue_steps(facts);
+    }
     let build = build_step(facts);
     let plan = (facts.planning == Planning::Open).then(|| NextStep {
         unavailable: build.unavailable.clone(),
@@ -771,10 +775,49 @@ fn planning_steps(facts: &Facts<'_>) -> Vec<NextStep> {
                 provider: facts.default_agent,
                 model: None,
                 effort: None,
+                prompt: String::new(),
+                files: Vec::new(),
             },
         ))
     });
     lead([build].into_iter().chain(plan), true)
+}
+
+/// Plan leads; a new Delivery sub-stream, in the Issue's repository, builds.
+fn issue_steps(facts: &Facts<'_>) -> Vec<NextStep> {
+    let plan = step(run(
+        "Plan",
+        Action::StartPlanning {
+            approval_level: None,
+            stream_id: facts.stream_id,
+            provider: facts.default_agent,
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            files: Vec::new(),
+        },
+    ));
+    let delivery = step(new_delivery_stream(facts.stream_id, facts.repository_id));
+    lead([plan, delivery], true)
+}
+
+/// Creates an untitled Delivery sub-stream of an Issue.
+pub(crate) fn new_delivery_stream(
+    issue: StreamId,
+    repository_id: Option<crate::ids::RepositoryId>,
+) -> CallToAction {
+    run(
+        "New delivery stream",
+        Action::CreateStream {
+            title: String::new(),
+            intent: String::new(),
+            repository_id,
+            parent_id: Some(issue),
+            source: None,
+            local_checkout: false,
+            kind: Some(crate::domain::StreamKind::Delivery),
+        },
+    )
 }
 
 /// Commit, offered while there is something to commit.
@@ -954,7 +997,7 @@ fn next_steps(
             | RuleId::Snoozed
             | RuleId::WorktreeBroken
     );
-    if facts.planning != Planning::No
+    if facts.planning == Planning::Open
         && !offered
         && readiness.from_stream.is_none()
         && !facts
@@ -1219,6 +1262,8 @@ pub(crate) enum LocalReviewState {
 pub(crate) enum Planning {
     No,
     Open,
+    /// An Issue stream, which always plans and never builds.
+    Issue,
 }
 
 /// Everything the rules look at for one stream.
@@ -2322,7 +2367,7 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
 /// A brand-new untitled stream with nothing typed yet stays quiet until
 /// given a title, context, or a session.
 pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
-    facts.planning == Planning::Open
+    facts.planning != Planning::No
         && !facts.sessions.iter().any(|s| s.state.is_active())
         && (facts.has_title || !facts.intent.trim().is_empty() || !facts.sessions.is_empty())
 }
@@ -2335,10 +2380,10 @@ fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
         let started = !facts.intent.trim().is_empty() || !facts.sessions.is_empty();
         out.push(result(
             ReadinessCategory::NeedsYou,
-            if started {
-                "Continue planning or build it"
-            } else {
-                "Start planning"
+            match (started, facts.planning == Planning::Issue) {
+                (false, _) => "Start planning",
+                (true, true) => "Continue planning",
+                (true, false) => "Continue planning or build it",
             }
             .to_owned(),
             RuleId::Planning,
@@ -4076,5 +4121,56 @@ mod tests {
         let readiness = evaluate_with_tasks(&f, &catalog);
         assert_ne!(readiness.rule, R::PrAgentReReviewNeeded);
         assert!(!readiness.next_action.contains("to resolve"));
+    }
+
+    /// An Issue plans and never builds: Plan leads, and a Delivery sub-stream
+    /// does the building.
+    #[test]
+    fn an_issue_offers_plan_and_a_delivery_stream_but_never_build_it() {
+        use RuleId as R;
+        let next = |f: &Facts<'_>| {
+            let readiness = evaluate(f);
+            (readiness.rule, shown(&readiness))
+        };
+        let mut f = Facts {
+            planning: Planning::Issue,
+            has_title: true,
+            intent: "",
+            ..facts()
+        };
+        assert_eq!(
+            next(&f),
+            (R::Planning, labels(["*Plan", "New delivery stream"]))
+        );
+        assert_eq!(evaluate(&f).next_action, "Start planning");
+        assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
+        let readiness = evaluate(&f);
+        let Some(CallToAction::RunAction { action, .. }) =
+            readiness.actions.get(1).map(|step| &step.action)
+        else {
+            panic!("New delivery stream runs an action");
+        };
+        assert!(
+            matches!(
+                action.as_ref(),
+                Action::CreateStream { parent_id: Some(parent), repository_id: None, .. }
+                    if *parent == f.stream_id
+            ),
+            "{action:?}"
+        );
+
+        f.intent = "Imports fail on large files";
+        assert_eq!(evaluate(&f).next_action, "Continue planning");
+        assert_eq!(
+            next(&f),
+            (R::Planning, labels(["*Plan", "New delivery stream"]))
+        );
+
+        // Build it isn't added beside other next steps either.
+        f.sessions = vec![SessionFact {
+            changed_files: true,
+            ..session(SessionState::Idle, 0)
+        }];
+        assert!(!next(&f).1.iter().any(|label| label.contains("Build it")));
     }
 }

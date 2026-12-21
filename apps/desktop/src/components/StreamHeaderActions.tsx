@@ -280,6 +280,11 @@ export function StreamHeaderActions({
               onWorkflowStarted(outcome.run.workflowId, outcome.run.id);
               return;
             }
+            // New delivery stream: open it.
+            if (outcome.type === "stream_created") {
+              onSelectStream(outcome.stream.id);
+              return;
+            }
             if (outcome.type === "session_started" || outcome.type === "session_updated") {
               onSessionStarted(outcome.session.id);
             }

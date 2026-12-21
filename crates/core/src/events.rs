@@ -236,6 +236,11 @@ pub enum EventPayload {
         from: Option<String>,
         to: Option<String>,
     },
+    /// The stream became an Issue, which plans, or a Delivery, which builds.
+    StreamKindChanged {
+        from: crate::domain::StreamKind,
+        to: crate::domain::StreamKind,
+    },
     SourceLinked {
         external_id: String,
         url: String,
@@ -486,6 +491,7 @@ impl EventPayload {
             Self::NoteWritten { .. } => "note_written",
             Self::NoteCleared { .. } => "note_cleared",
             Self::WorkTypeChanged { .. } => "work_type_changed",
+            Self::StreamKindChanged { .. } => "stream_kind_changed",
             Self::SourceLinked { .. } => "source_linked",
             Self::SourceUnlinked { .. } => "source_unlinked",
             Self::EnvironmentCreated { .. } => "environment_created",

@@ -1764,12 +1764,18 @@ function mockSteps(
       provider: defaultAgent,
       model: null,
       effort: null,
+      prompt: "",
+      files: [],
     },
   };
-  const planningSteps = (unavailable: string | null = null): NextStep[] => [
-    { ...step(build, unavailable), primary: true },
-    ...(planning ? [step(plan, unavailable)] : []),
-  ];
+  // An Issue plans; a Delivery sub-stream builds it.
+  const planningSteps = (unavailable: string | null = null): NextStep[] =>
+    stream.kind === "issue"
+      ? [{ ...step(plan), primary: true }, step(newDeliveryStream(stream))]
+      : [
+          { ...step(build, unavailable), primary: true },
+          ...(planning ? [step(plan, unavailable)] : []),
+        ];
   const dirty = hasUncommittedChanges(streamId);
   const commit = step({ kind: "commit" }, dirty ? null : "No uncommitted changes");
   const create = step({ kind: "prepare_pull_request" });
@@ -2271,9 +2277,8 @@ function mockReadiness(stream: Stream): Readiness {
 
 /** Like the core: planning starts with context or a session. */
 function planningLabel(stream: Stream, sessions: number): string {
-  return stream.intent.trim() !== "" || sessions > 0
-    ? "Continue planning or build it"
-    : "Start planning";
+  if (stream.intent.trim() === "" && sessions === 0) return "Start planning";
+  return stream.kind === "issue" ? "Continue planning" : "Continue planning or build it";
 }
 
 function pullReference(streamId: string): string | null {
@@ -2307,6 +2312,7 @@ function seedTheirPullRequest(
     closure: null,
     note: null,
     workType: null,
+    kind: "delivery",
     deviceId: deviceIdentity.id,
     createdAt: now,
     updatedAt: now,
@@ -2497,14 +2503,18 @@ const involvementOverrides = new Map<StreamId, Involvement>();
 
 const streamWorkflows = new Map<StreamId, StreamWorkflowInstance>();
 
-/** Only Build it or a pull request ends Planning. */
+/** Only Build it or a pull request ends Planning. An Issue always plans. */
 
 function isPlanning(streamId: StreamId): boolean {
+  if (streams.find((stream) => stream.id === streamId)?.kind === "issue") return true;
   return (
     streamWorkflows.get(streamId)?.stage === "planning" &&
     !mockPulls.some((pull) => pull.streamId === streamId)
   );
 }
+
+/** As in the core (`stream_workflow::ISSUES_PLAN`). */
+const ISSUES_PLAN = "Issue streams plan; create a Delivery sub-stream to build";
 
 function mockStreamWorkflow(streamId: StreamId): StreamWorkflowView {
   const saved = streamWorkflows.get(streamId) ?? null;
@@ -2975,6 +2985,23 @@ function emit(actionId: string | null, stream: Stream | null, payload: EventPayl
     occurredAt: at,
   };
   events.unshift(event);
+}
+
+/** As in the core (`readiness::new_delivery_stream`). */
+function newDeliveryStream(issue: Stream): CallToAction {
+  return {
+    kind: "run_action",
+    name: "New delivery stream",
+    action: {
+      type: "create_stream",
+      title: "",
+      intent: "",
+      repositoryId: issue.repositoryId,
+      parentId: issue.id,
+      source: null,
+      localCheckout: false,
+    },
+  };
 }
 
 function findStream(id: string): Stream {
@@ -3672,7 +3699,9 @@ function execute(action: Action, notify = true): ActionOutcome {
         const title =
           action.title.trim() ||
           (source === null ? firstLine(action.intent) : firstLine(sourceFacts(source).title)) ||
-          (action.repositoryId !== null && source === null ? "Untitled stream" : "");
+          ((action.repositoryId !== null || action.parentId !== null) && source === null
+            ? "Untitled stream"
+            : "");
         if (title === "") fail({ kind: "invalid", message: "A stream needs a title." });
         if (Array.from(title).length > 200)
           fail({ kind: "invalid", message: "Titles are limited to 200 characters." });
@@ -3699,6 +3728,14 @@ function execute(action: Action, notify = true): ActionOutcome {
           closure: null,
           note: null,
           workType: null,
+          // As in the core: new streams plan as Issues; a linked GitHub issue
+          // or a sub-stream of an Issue delivers.
+          kind:
+            action.kind ??
+            (source !== null ||
+            (action.parentId !== null && findStream(action.parentId).kind === "issue")
+              ? "delivery"
+              : "issue"),
           deviceId: deviceIdentity.id,
           createdAt: now,
           updatedAt: now,
@@ -3757,6 +3794,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           closure: null,
           note: null,
           workType: null,
+          kind: "delivery",
           deviceId: deviceIdentity.id,
           createdAt: now,
           updatedAt: now,
@@ -4113,9 +4151,9 @@ function execute(action: Action, notify = true): ActionOutcome {
         const stream = findStream(action.streamId);
         const workType = action.workType.trim();
         if (/[\r\n]/.test(workType))
-          fail({ kind: "invalid", message: "A type is one line, such as Epic or Issue." });
+          fail({ kind: "invalid", message: "A label is one line, such as Epic or Project." });
         if (Array.from(workType).length > 40)
-          fail({ kind: "invalid", message: "A type is at most 40 characters." });
+          fail({ kind: "invalid", message: "A label is at most 40 characters." });
         const to = workType === "" ? null : workType;
         if (to === stream.workType) return { type: "work_type_set", stream: { ...stream } };
         const from = stream.workType;
@@ -4123,6 +4161,26 @@ function execute(action: Action, notify = true): ActionOutcome {
         stream.updatedAt = now;
         emit(actionId, stream, { type: "work_type_changed", from, to }, now);
         return { type: "work_type_set", stream: { ...stream } };
+      }
+      case "set_stream_kind": {
+        const stream = findStream(action.streamId);
+        if (stream.kind === action.kind) return { type: "stream_kind_set", stream: { ...stream } };
+        // Refuse before changing anything. The mock has no git, so it skips
+        // the core's commits, uncommitted-changes and building refusals.
+        if (action.kind === "issue" && mockPullRequest(stream.id) !== null)
+          fail({
+            kind: "conflict",
+            message:
+              "This stream has a pull request, so it stays a Delivery stream. Create an Issue stream to plan instead.",
+          });
+        // An Issue plans: it goes back to Planning if it had left.
+        if (action.kind === "issue")
+          streamWorkflows.set(stream.id, { template: "deliver", stage: "planning" });
+        const from = stream.kind;
+        stream.kind = action.kind;
+        stream.updatedAt = now;
+        emit(actionId, stream, { type: "stream_kind_changed", from, to: action.kind }, now);
+        return { type: "stream_kind_set", stream: { ...stream } };
       }
       case "link_source": {
         const stream = findStream(action.streamId);
@@ -4144,6 +4202,16 @@ function execute(action: Action, notify = true): ActionOutcome {
         };
         links.push(link);
         stream.updatedAt = now;
+        // As in the core: a linked issue is already written; the stream delivers it.
+        if (stream.kind === "issue") {
+          stream.kind = "delivery";
+          emit(
+            actionId,
+            stream,
+            { type: "stream_kind_changed", from: "issue", to: "delivery" },
+            now,
+          );
+        }
         emit(
           actionId,
           stream,
@@ -4887,9 +4955,13 @@ function execute(action: Action, notify = true): ActionOutcome {
             message: "This stream needs a linked GitHub issue to start issue work.",
           });
         const stream = findStream(action.streamId);
+        if (action.type !== "start_planning" && stream.kind === "issue")
+          fail({ kind: "invalid", message: ISSUES_PLAN });
         let prompt = `Work on ${stream.title}\n\n${stream.repositoryId === null ? "Carry out the stream's intent using this stream's working folder." : "Implement the stream's intent from the context doc, following the repository instructions. Run the relevant checks and leave your changes uncommitted for review."}`;
         if (action.type === "start_planning") {
-          prompt = `Work on ${stream.title}\n\nPlan this stream. Research the code, then write a concise approach and verification plan in the context doc with edit_context (naming key files, or recommending against the change if it isn't worth doing). Don't edit repository files or start building.`;
+          const opening =
+            action.prompt.trim() === "" ? `Work on ${stream.title}` : action.prompt.trim();
+          prompt = `${opening}\n\nPlan this stream. Research the code, then write a concise approach and verification plan in the context doc with edit_context (naming key files, or recommending against the change if it isn't worth doing). Don't edit repository files or start building.`;
         }
         if (action.type === "start_issue_work" && link?.source.kind === "github_issue") {
           const { issue, snapshot } = link.source;
@@ -4921,7 +4993,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           provider: action.provider,
           streamId: action.streamId,
           prompt,
-          files: [],
+          files: action.type === "start_planning" ? action.files : [],
           model: action.model ?? null,
           ...(action.approvalLevel === undefined ? {} : { approvalLevel: action.approvalLevel }),
           effort: action.effort ?? null,
@@ -7827,6 +7899,7 @@ export const mockBackend: Backend = {
             activeRules,
             interruptActions,
             hasContext,
+            stream.kind === "issue",
           ),
         ),
         context: contextMock.state(stream.id),

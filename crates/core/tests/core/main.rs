@@ -57,6 +57,7 @@ mod snoozes;
 mod sources;
 mod start_building;
 mod stream_code;
+mod stream_kind;
 mod streams;
 mod suggestions;
 mod tasks;
@@ -1211,6 +1212,8 @@ impl Harness {
                 parent_id,
                 source: None,
                 local_checkout: false,
+                // Most tests build; `stream_kind` covers the default.
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             })
             .unwrap()
         {

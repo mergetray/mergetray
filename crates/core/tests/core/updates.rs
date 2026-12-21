@@ -226,7 +226,8 @@ fn failed_download_blocks_new_actions_then_restores_admission_and_can_retry() {
             repository_id: None,
             parent_id: None,
             source: None,
-            local_checkout: false
+            local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .is_err()
     );

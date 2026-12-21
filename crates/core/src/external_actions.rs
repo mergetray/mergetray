@@ -542,6 +542,8 @@ impl Core {
             parent_id: Some(parent_id),
             source: None,
             local_checkout: false,
+            // Starting work builds, which an Issue never does.
+            kind: start_work.then_some(crate::domain::StreamKind::Delivery),
         };
         let outcome = self.dispatch(Actor::Agent { session_id }, action)?;
         let ActionOutcome::StreamCreated { stream } = outcome else {

@@ -20,7 +20,7 @@ Mark this session's stream Done when nothing remains needing attention. Requires
 
 **StartBuilding** · `()`
 
-Call before your first edit to repository files when the person wants a change built, not a plan. Moves this session's stream from Planning to Build; does nothing once it has left Planning. Not for Plan's own session.
+Call before your first edit to repository files when the person wants a change built, not a plan. Moves this session's stream from Planning to Build; does nothing once it has left Planning. Not for Plan's own session. Refused in an Issue stream, which plans; Delivery sub-streams build it.
 
 ### `rename_stream`
 
@@ -124,7 +124,13 @@ Write or clear (empty string) a stream's reminder note. streamId defaults to thi
 
 **Ordinary** · `(streamId?, workType)`
 
-Set or clear (empty string) a stream's one-line work type label, such as Epic or Issue. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+Set or clear (empty string) a stream's one-line work type label, such as Epic or Project. A label only; see set_stream_kind for the stream's kind. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+
+### `set_stream_kind`
+
+**Ordinary** · `(kind, streamId?)`
+
+Make a stream an Issue (plans: documents a problem or writes a plan; Delivery sub-streams build it) or a Delivery (builds and ships a change). New streams are Issues unless they come from a GitHub issue, sit under an Issue, or start work when created. Delivery to Issue is refused once the stream has commits ahead of its base, uncommitted changes or a pull request, or while it's building. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
 
 ### `set_stream_involvement`
 

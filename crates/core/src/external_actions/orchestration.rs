@@ -93,6 +93,10 @@ enum Request {
         stream_id: Option<StreamId>,
         work_type: String,
     },
+    SetStreamKind {
+        stream_id: Option<StreamId>,
+        kind: crate::domain::StreamKind,
+    },
     SetStreamInvolvement {
         stream_id: Option<StreamId>,
         involvement: Option<Involvement>,
@@ -400,6 +404,17 @@ pub(super) fn call(
                 "workType": stream.work_type,
             }))
         }
+        Request::SetStreamKind { stream_id, kind } => {
+            let stream_id = stream_id.unwrap_or(root_id);
+            let outcome = core.dispatch(actor, Action::SetStreamKind { stream_id, kind })?;
+            let ActionOutcome::StreamKindSet { stream } = outcome else {
+                return Err(CoreError::invalid("Unexpected set stream kind result."));
+            };
+            Ok(json!({
+                "id": stream.id,
+                "kind": stream.kind,
+            }))
+        }
         Request::SetStreamInvolvement {
             stream_id,
             involvement,
@@ -591,6 +606,8 @@ fn create_top_level_stream(
             parent_id: None,
             source: None,
             local_checkout: false,
+            // Starting work builds, which an Issue never does.
+            kind: start_work.then_some(crate::domain::StreamKind::Delivery),
         },
     )?;
     let ActionOutcome::StreamCreated { stream } = outcome else {

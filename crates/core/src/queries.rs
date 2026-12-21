@@ -2470,7 +2470,9 @@ impl ReadinessInputs {
             has_repository: repository.is_some(),
             has_title: !stream.title.trim().is_empty()
                 && stream.title != crate::domain::UNTITLED_STREAM,
-            planning: if self.planning.contains(&stream.id)
+            planning: if stream.kind == crate::domain::StreamKind::Issue {
+                readiness::Planning::Issue
+            } else if self.planning.contains(&stream.id)
                 && self.pull_requests.get(&stream.id).is_none_or(Vec::is_empty)
             {
                 readiness::Planning::Open

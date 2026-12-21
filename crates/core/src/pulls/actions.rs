@@ -568,26 +568,13 @@ impl Core {
             if let Some(existing) = store::by_number(tx, repo, number)? {
                 return Err(already_attached(&existing));
             }
-            let stream = Stream {
-                id: pull_request.stream_id,
-                repository_id: Some(repository_id),
-                parent_id: None,
-                title: title.clone(),
-                intent: String::new(),
-                origin: StreamOrigin::PullRequestSync,
-                attention: Attention::Active,
-                parent_relation: ParentRelation::Work,
-                closure: None,
-                snoozed_until: None,
-                snoozed_at: None,
-                snooze_scope: None,
-                woken_at: None,
-                note: None,
-                work_type: None,
-                device_id: Some(self.device_id),
-                created_at: now,
-                updated_at: now,
-            };
+            let stream = tracked_stream(
+                pull_request.stream_id,
+                repository_id,
+                title.clone(),
+                self.device_id,
+                now,
+            );
             db::insert_stream(tx, &stream)?;
             db::insert_event(
                 tx,
@@ -2432,6 +2419,38 @@ fn already_attached(existing: &PullRequest) -> CoreError {
         ),
         stream_id: Some(existing.stream_id),
         repository_id: None,
+    }
+}
+
+/// The stream a tracked pull request gets: a Delivery stream, since its work
+/// already ships.
+fn tracked_stream(
+    id: StreamId,
+    repository_id: RepositoryId,
+    title: String,
+    device_id: crate::ids::DeviceId,
+    now: Timestamp,
+) -> Stream {
+    Stream {
+        id,
+        repository_id: Some(repository_id),
+        parent_id: None,
+        title,
+        intent: String::new(),
+        origin: StreamOrigin::PullRequestSync,
+        attention: Attention::Active,
+        parent_relation: ParentRelation::Work,
+        closure: None,
+        snoozed_until: None,
+        snoozed_at: None,
+        snooze_scope: None,
+        woken_at: None,
+        note: None,
+        work_type: None,
+        kind: crate::domain::StreamKind::Delivery,
+        device_id: Some(device_id),
+        created_at: now,
+        updated_at: now,
     }
 }
 

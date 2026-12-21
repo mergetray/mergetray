@@ -9213,6 +9213,18 @@ button.overview-context:hover {
   pointer-events: none;
 }
 
+/* Delivery or Issue, under the question: the stream's Type, as in its context header. */
+.session-start-kind {
+  width: 100%;
+  margin-bottom: 14px;
+  transition: opacity 0.22s ease-out;
+}
+
+.session-start-launching .session-start-kind {
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* Spaced as in the running session's footer, so the slide lands exactly on it. */
 .session-start-composer .composer-hint {
   margin-top: 10px;

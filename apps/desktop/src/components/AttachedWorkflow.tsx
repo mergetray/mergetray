@@ -287,7 +287,18 @@ function UnifiedStepActions(props: PanelProps & { run: StreamRun }) {
 }
 
 /** What the workflow is doing, or why it's waiting. */
-function Status({ run, busy, hasActions }: { run: StreamRun; busy: boolean; hasActions: boolean }) {
+function Status({
+  run,
+  busy,
+  hasActions,
+  canBuild,
+}: {
+  run: StreamRun;
+  busy: boolean;
+  hasActions: boolean;
+  /** False for an Issue, which plans and never builds. */
+  canBuild: boolean;
+}) {
   const body = bodyOf(run);
   const text =
     run.state === "finished"
@@ -300,7 +311,9 @@ function Status({ run, busy, hasActions }: { run: StreamRun; busy: boolean; hasA
             : run.state === "running"
               ? "Working"
               : body?.kind === "planning"
-                ? "Build it, or Plan to have an agent write the plan into the context doc."
+                ? canBuild
+                  ? "Build it, or Plan to have an agent write the plan into the context doc."
+                  : "Plan to have an agent write the plan into the context doc. Delivery sub-streams build it."
                 : isManualBuild(run)
                   ? "Building in your session. Choose Ready for review when you’re ready to move on."
                   : body?.kind === "your_turn"
@@ -391,7 +404,12 @@ export function AttachedWorkflowPanel(props: PanelProps) {
             )}
           </div>
         </header>
-        <Status run={run} busy={busy} hasActions={view.actions.length > 0} />
+        <Status
+          run={run}
+          busy={busy}
+          hasActions={view.actions.length > 0}
+          canBuild={view.buildAction !== null}
+        />
         {!finished && hasFlow && view.stopsNext.length > 0 && (
           <p className="stream-workflow-detail">Your next stop is {view.stopsNext.join(" or ")}.</p>
         )}

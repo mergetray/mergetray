@@ -1391,6 +1391,7 @@ mod tests {
                     parent_id: None,
                     source: None,
                     local_checkout: false,
+                    kind: Some(crate::domain::StreamKind::Delivery),
                 },
             )
             .unwrap()

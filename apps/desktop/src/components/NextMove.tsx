@@ -177,6 +177,11 @@ export function NextMove({
                   else onGo({ ...readiness, target: { kind: "sessions" } });
                   return;
                 }
+                // New delivery stream: open it.
+                if (outcome.type === "stream_created") {
+                  onSelectStream(outcome.stream.id);
+                  return;
+                }
                 if (outcome.type !== "session_started" && outcome.type !== "session_updated")
                   return;
                 if (about === null) {

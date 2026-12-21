@@ -72,6 +72,7 @@ fn setup(root: &Path) -> (Core, StreamId) {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()

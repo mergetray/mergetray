@@ -310,6 +310,7 @@ impl Action {
             | Action::SetInvolvement { stream_id, .. }
             | Action::SetNote { stream_id, .. }
             | Action::SetWorkType { stream_id, .. }
+            | Action::SetStreamKind { stream_id, .. }
             | Action::LinkSource { stream_id, .. }
             | Action::UnlinkSource { stream_id, .. }
             | Action::SetSourcesRead { stream_id, .. } => Policy {

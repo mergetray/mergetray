@@ -14,6 +14,8 @@ interface RadioGroupProps<T extends string> {
   label: string;
   disabled?: boolean;
   size?: "micro" | "compact" | "standard" | "large";
+  /** Cards: each choice is a large bordered tile, for a choice that frames what follows. */
+  variant?: "plain" | "cards";
   className?: string;
 }
 
@@ -27,22 +29,32 @@ export function RadioGroup<T extends string>({
   label,
   disabled = false,
   size = "micro",
+  variant = "plain",
   className,
 }: RadioGroupProps<T>) {
+  const cards = variant === "cards";
   return (
     <HeadlessRadioGroup
       value={value}
       onChange={onChange}
       disabled={disabled}
       aria-label={label}
-      className={`flex flex-wrap gap-x-5 gap-y-2 ${className ?? ""}`}
+      className={
+        cards
+          ? `grid grid-cols-2 gap-2 ${className ?? ""}`
+          : `flex flex-wrap gap-x-5 gap-y-2 ${className ?? ""}`
+      }
     >
       {options.map((option) => (
         <Radio
           key={option.value}
           value={option.value}
           disabled={option.disabled ?? false}
-          className="group flex cursor-pointer items-start gap-2.5 outline-none data-disabled:cursor-default data-disabled:opacity-50"
+          className={
+            cards
+              ? "group flex cursor-pointer items-start gap-2.5 rounded-[10px] border border-solid border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 text-left outline-none data-checked:border-[var(--primary)] data-checked:shadow-[0_0_0_1px_var(--primary)] data-disabled:cursor-default data-disabled:opacity-50 data-focus:outline-2 data-focus:outline-offset-2 data-focus:outline-[var(--focus)] data-hover:not-data-checked:not-data-disabled:border-[var(--border-strong)]"
+              : "group flex cursor-pointer items-start gap-2.5 outline-none data-disabled:cursor-default data-disabled:opacity-50"
+          }
         >
           <span
             className="mt-0.5 inline-flex shrink-0 items-center justify-center rounded-full border border-solid border-[var(--border-strong)] bg-[var(--surface)] group-data-checked:border-[var(--primary)] group-data-focus:outline-2 group-data-focus:outline-offset-2 group-data-focus:outline-[var(--focus)]"
@@ -51,7 +63,9 @@ export function RadioGroup<T extends string>({
             <span className="size-2.5 rounded-full bg-[var(--primary)] opacity-0 group-data-checked:opacity-100" />
           </span>
           <span>
-            <span className="block leading-6">{option.label}</span>
+            <span className={cards ? "block leading-6 font-medium" : "block leading-6"}>
+              {option.label}
+            </span>
             {option.description && (
               <span className="block text-[var(--text-muted)]">{option.description}</span>
             )}

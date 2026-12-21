@@ -454,25 +454,59 @@ impl Core {
         )
     }
 
+    /// Plans from the stream's intent, or from the person's own message
+    /// (and files) when the new-session composer sends one.
     pub(crate) fn start_planning(
         &self,
         id: ActionId,
         stream_id: StreamId,
         provider: SessionProvider,
-        model: Option<&str>,
-        effort: Option<&str>,
-        approval_level: Option<crate::sessions::ApprovalLevel>,
+        selection: (
+            Option<&str>,
+            Option<&str>,
+            Option<crate::sessions::ApprovalLevel>,
+        ),
+        (message, files): (&str, &[String]),
     ) -> Result<ActionOutcome, CoreError> {
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
         let instructions = "Plan this stream. Research the code, then write a concise approach and verification plan in the context doc with edit_context (naming key files, or recommending against the change if it isn't worth doing). Don't edit repository files or start building.";
-        let outcome = self.start_intent_session(
-            id,
-            &stream,
-            instructions,
-            crate::sessions::LaunchPurpose::Planning,
-            provider,
-            (model, effort, approval_level),
-        )?;
+        let message = message.trim();
+        let outcome = if message.is_empty() && files.is_empty() {
+            self.start_intent_session(
+                id,
+                &stream,
+                instructions,
+                crate::sessions::LaunchPurpose::Planning,
+                provider,
+                selection,
+            )?
+        } else {
+            let (model, effort, approval_level) = selection;
+            let opening = if message.is_empty() {
+                format!("Work on {}", stream.title)
+            } else {
+                message.to_owned()
+            };
+            let prompt = format!("{opening}\n\n{instructions}");
+            self.start_task_session(
+                id,
+                SessionAction::StreamWork,
+                &SessionLaunch {
+                    provider,
+                    stream_id: stream.id,
+                    prompt: &prompt,
+                    files,
+                    model,
+                    effort,
+                    approval_level,
+                    task: None,
+                    execution_policy: crate::sessions::ExecutionPolicy::Ordinary,
+                    preview_setup: false,
+                    workflow_memory: false,
+                    purpose: crate::sessions::LaunchPurpose::Planning,
+                },
+            )?
+        };
         if let ActionOutcome::SessionStarted { session, .. }
         | ActionOutcome::SessionUpdated { session, .. } = &outcome
         {
@@ -496,6 +530,10 @@ impl Core {
         human_started: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
+        crate::stream_workflow::refuse_building_an_issue(
+            &stream,
+            crate::stream_workflow::StreamWorkflowStage::Implement,
+        )?;
         let repository = stream
             .repository_id
             .map(|repository_id| db::load_repository(&*self.lock()?, repository_id))
@@ -588,7 +626,11 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         let link = {
             let conn = self.lock()?;
-            let _stream = db::require_stream(&conn, stream_id)?;
+            let stream = db::require_stream(&conn, stream_id)?;
+            crate::stream_workflow::refuse_building_an_issue(
+                &stream,
+                crate::stream_workflow::StreamWorkflowStage::Implement,
+            )?;
             db::links_for_stream(&conn, stream_id)?
                 .into_iter()
                 .find(|link| {
@@ -732,7 +774,7 @@ impl Core {
                 id,
                 session.id,
                 launch.prompt,
-                &[],
+                launch.files,
                 crate::sessions::TurnOptions {
                     approval_level: launch.approval_level,
                     model: launch.model,

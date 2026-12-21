@@ -281,6 +281,8 @@ export function StreamWorkflow(props: StreamWorkflowProps) {
       dispatch.mutate(action, {
         onSuccess: (outcome) => {
           if (outcome.type === "session_started") navigation.onSessionStarted(outcome.session.id);
+          // New delivery stream: open it.
+          if (outcome.type === "stream_created") navigation.onSelectStream(outcome.stream.id);
         },
       });
     },

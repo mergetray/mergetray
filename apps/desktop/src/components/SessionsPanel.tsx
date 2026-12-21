@@ -30,6 +30,9 @@ import { canChangeRepository, repositoryLabel, waitingOnRepositoryMove } from ".
 import { SessionComposer } from "./SessionComposer";
 import { markArriving, settle, slideToFooter } from "../lib/sessionLaunch";
 import { Select } from "./Select";
+import { RadioGroup } from "./RadioGroup";
+import { STREAM_KIND_OPTIONS } from "../lib/streamKind";
+import { useIssueUnavailable } from "./useIssueUnavailable";
 import { SessionPicker, stepPicker, type PickerItem } from "./SessionPicker";
 import type { TabsStatusTone } from "./Tabs";
 import { TerminalView } from "./TerminalView";
@@ -592,11 +595,16 @@ function NewSession({
   const dispatch = useDispatch();
   // Its own mutation, so starting waits until a repository move has landed.
   const move = useDispatch();
+  // Its own mutation too: the Type saves as soon as it's picked.
+  const setKind = useDispatch();
   const trust = useRepositoryAgentConfigPrompt();
   const settings = useSettings();
   const tools = useDiagnostics().data?.tools;
   const { stream } = detail.summary;
   const moving = waitingOnRepositoryMove(repositoryMoveOf(move), stream.repositoryId);
+  const issueUnavailable = useIssueUnavailable(detail);
+  // Issue plans; Delivery starts an ordinary session, which may build.
+  const planning = stream.kind === "issue";
   const { isSuccess, reset } = move;
   useEffect(() => {
     // Once detail confirms the move, later changes from Context are independent.
@@ -632,21 +640,36 @@ function NewSession({
     setLaunching(true);
     onLaunch();
     const slid = composer && panel ? slideToFooter(composer, panel) : Promise.resolve();
+    const approval =
+      choice.approvalLevel === undefined ? {} : { approvalLevel: choice.approvalLevel };
     void dispatch
-      .mutateAsync({
-        type: "start_session",
-        executionPolicy: { kind: "ordinary" },
-        provider: agent,
-        streamId: stream.id,
-        prompt,
-        files,
-        ...(choice.approvalLevel === undefined ? {} : { approvalLevel: choice.approvalLevel }),
-        model: choice.model,
-        effort: choice.effort,
-      })
+      .mutateAsync(
+        planning
+          ? {
+              type: "start_planning",
+              provider: agent,
+              streamId: stream.id,
+              prompt,
+              files,
+              ...approval,
+              model: choice.model,
+              effort: choice.effort,
+            }
+          : {
+              type: "start_session",
+              executionPolicy: { kind: "ordinary" },
+              provider: agent,
+              streamId: stream.id,
+              prompt,
+              files,
+              ...approval,
+              model: choice.model,
+              effort: choice.effort,
+            },
+      )
       .then(async (outcome: ActionOutcome) => {
         await slid;
-        if (outcome.type !== "session_started") return;
+        if (outcome.type !== "session_started" && outcome.type !== "session_updated") return;
         updateDraft((current) =>
           current === draft ? { draft: "", files: [], choice: null } : current,
         );
@@ -682,6 +705,22 @@ function NewSession({
               {detail.sessions.length === 0 ? "Start a session" : "New session"}
             </h2>
           )}
+          <RadioGroup
+            label="Type"
+            variant="cards"
+            className="session-start-kind"
+            value={stream.kind}
+            disabled={launching || dispatch.isPending}
+            options={STREAM_KIND_OPTIONS.map((option) =>
+              option.value === "issue" && issueUnavailable !== null
+                ? { ...option, description: issueUnavailable, disabled: true }
+                : option,
+            )}
+            onChange={(kind) => {
+              setKind.mutate({ type: "set_stream_kind", streamId: stream.id, kind });
+            }}
+          />
+          {setKind.isError && <ErrorNotice error={apiErrorOf(setKind.error)} />}
           {move.isError && (
             <div className="session-start-question-error">
               <ErrorNotice
@@ -715,9 +754,11 @@ function NewSession({
                   trust.request(detail.repository, agent, start);
                 }
               }}
-              placeholder="Describe what to work on…"
+              placeholder={
+                planning ? "Describe the issue or what to plan…" : "Describe what to work on…"
+              }
               label="Prompt"
-              action="Start session"
+              action={planning ? "Start planning" : "Start session"}
               disabled={dispatch.isPending || moving}
               submitting={dispatch.isPending}
               allowDefault

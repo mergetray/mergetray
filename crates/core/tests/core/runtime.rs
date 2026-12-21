@@ -123,6 +123,7 @@ fn data_folders_and_sqlite_files_use_owner_only_permissions() {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()
@@ -243,6 +244,7 @@ fn runtime_names_streams_notifies_and_stops_its_workers_and_servers() {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()
@@ -513,6 +515,7 @@ fn runtime_reaps_idle_headless_agent_processes_in_the_background() {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()

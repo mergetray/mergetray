@@ -103,6 +103,9 @@ export function ContextDoc({
   const versions = detail.context.revision;
   return (
     <div className="ctx-doc" id="section-intent">
+      {!showHistory && (
+        <IssueBar detail={detail} doc={doc} selected={selected} onSelect={setChosen} />
+      )}
       <DocTitle streamId={stream.id} title={stream.title} />
       <div className="ctx-head">
         <StreamParent detail={detail} onSelectStream={onSelectStream} />
@@ -125,7 +128,6 @@ export function ContextDoc({
         <ContextHistory detail={detail} onOpenSession={onOpenSession} />
       ) : (
         <>
-          <IssueBar detail={detail} doc={doc} selected={selected} onSelect={setChosen} />
           <DocEditor
             streamId={stream.id}
             intent={stream.intent}

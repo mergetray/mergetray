@@ -343,26 +343,30 @@ fn push_planning_actions(
     } else {
         Some("Add a title or intent before building.".to_owned())
     };
-    actions.push(StreamWorkflowAction {
-        id: format!("flow:{cursor}:build"),
-        label: "Build it".to_owned(),
-        source: source(),
-        action: run_cta(
-            "Build it",
-            Action::StartStreamWork {
-                stream_id: summary.stream.id,
-                provider: default_agent,
-                rows: 0,
-                cols: 0,
-                model: None,
-                effort: None,
-                approval_level: None,
-            },
-        ),
-        primary: false,
-        unavailable: unavailable.clone(),
-        provider: Some(default_agent),
-    });
+    let issue = summary.stream.kind == crate::domain::StreamKind::Issue;
+    // An Issue never builds: Plan leads, and a Delivery sub-stream builds.
+    if !issue {
+        actions.push(StreamWorkflowAction {
+            id: format!("flow:{cursor}:build"),
+            label: "Build it".to_owned(),
+            source: source(),
+            action: run_cta(
+                "Build it",
+                Action::StartStreamWork {
+                    stream_id: summary.stream.id,
+                    provider: default_agent,
+                    rows: 0,
+                    cols: 0,
+                    model: None,
+                    effort: None,
+                    approval_level: None,
+                },
+            ),
+            primary: false,
+            unavailable: unavailable.clone(),
+            provider: Some(default_agent),
+        });
+    }
     // Plan leaves the run at Planning, so Build it stays the main button.
     actions.push(StreamWorkflowAction {
         id: format!("flow:{cursor}:plan"),
@@ -376,12 +380,28 @@ fn push_planning_actions(
                 provider: default_agent,
                 model: None,
                 effort: None,
+                prompt: String::new(),
+                files: Vec::new(),
             },
         ),
         primary: false,
         unavailable,
         provider: Some(default_agent),
     });
+    if issue {
+        actions.push(StreamWorkflowAction {
+            id: format!("flow:{cursor}:new_delivery_stream"),
+            label: "New delivery stream".to_owned(),
+            source: source(),
+            action: crate::readiness::new_delivery_stream(
+                summary.stream.id,
+                summary.stream.repository_id,
+            ),
+            primary: false,
+            unavailable: None,
+            provider: None,
+        });
+    }
 }
 
 fn push_task_step_actions(
@@ -635,6 +655,45 @@ fn is_ambient_state_action(action: &StreamWorkflowAction) -> bool {
     )
 }
 
+/// The current step's actions, then matching State → Action rules. An Issue
+/// stays at Planning wherever its run is.
+fn push_step_actions(
+    conn: &Connection,
+    actions: &mut Vec<StreamWorkflowAction>,
+    run: &StreamRun,
+    summary: &StreamSummary,
+    pull: Option<&PullRequest>,
+    (has_sessions, busy_reason): (bool, Option<&str>),
+    default_agent: SessionProvider,
+) -> Result<(), CoreError> {
+    if summary.stream.kind == crate::domain::StreamKind::Issue {
+        // 2. An Issue stays at Planning wherever its run is.
+        push_planning_actions(
+            actions,
+            run.cursor.as_deref().unwrap_or("planning"),
+            summary,
+            default_agent,
+            busy_reason.map(str::to_owned),
+            has_sessions,
+        );
+    } else {
+        // 2. Current Flow step actions (including explicit Open PR / Update PR checkpoints).
+        push_flow_step_actions(
+            actions,
+            run,
+            summary,
+            default_agent,
+            busy_reason,
+            has_sessions,
+            pull.is_some_and(|pull| pull.snapshot.state == PullRequestState::Open),
+        );
+
+        // 3. Matching State → Action rules in the workflow's saved list order.
+        push_state_action_items(conn, actions, run, summary, pull, busy_reason)?;
+    }
+    Ok(())
+}
+
 fn build_stream_actions(
     conn: &Connection,
     summary: &StreamSummary,
@@ -721,19 +780,15 @@ fn build_stream_actions(
     let busy = sessions.iter().any(|s| s.session.state.is_active());
     let busy_reason = busy.then_some("Wait for the current work to finish.");
 
-    // 2. Current Flow step actions (including explicit Open PR / Update PR checkpoints).
-    push_flow_step_actions(
+    push_step_actions(
+        conn,
         &mut actions,
         run,
         summary,
+        pull,
+        (!sessions.is_empty(), busy_reason),
         default_agent,
-        busy_reason,
-        !sessions.is_empty(),
-        pull.is_some_and(|pull| pull.snapshot.state == PullRequestState::Open),
-    );
-
-    // 3. Matching State → Action rules in the workflow's saved list order.
-    push_state_action_items(conn, &mut actions, run, summary, pull, busy_reason)?;
+    )?;
 
     // Mark the first non-ambient action primary so the header and Workflow tab agree.
     // Agent review is offered on any pull request no agent has reviewed, but
@@ -899,6 +954,7 @@ pub(crate) fn view(
     };
     let default_agent = crate::settings::default_agent(conn)?;
     let build_action = current
+        .filter(|_| stream.kind != crate::domain::StreamKind::Issue)
         .filter(|run| {
             run.cursor_node()
                 .is_some_and(|node| matches!(node.body, NodeBody::Planning))
@@ -913,6 +969,7 @@ pub(crate) fn view(
             effort: None,
         });
     let review_suggestion = current
+        .filter(|_| stream.kind != crate::domain::StreamKind::Issue)
         .filter(|run| {
             run.state == StreamRunState::NeedsYou
                 && (stage == Some(WorkflowStage::Planning) || run.is_manual_build())

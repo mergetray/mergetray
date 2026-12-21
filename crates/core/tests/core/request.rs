@@ -311,6 +311,7 @@ fn core_handle_dispatches_as_human_and_enforces_actor_policy() {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             }),
         })
         .unwrap();

@@ -91,6 +91,7 @@ fn stream(core: &Core, repository_id: RepositoryId, title: &str) -> StreamId {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()

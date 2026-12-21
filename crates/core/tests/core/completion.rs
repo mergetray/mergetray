@@ -270,6 +270,7 @@ printf '{{"type":"response","id":"get_commands","success":true,"data":{{"command
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()
