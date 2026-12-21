@@ -1418,10 +1418,12 @@ fn a_session_started_with_only_files_is_not_named() {
         session_title(&h, session.id),
         "Please inspect the attached files."
     );
-    assert!(!h.detail(stream).events.iter().any(|event| matches!(
-        &event.payload,
-        EventPayload::SessionNamingFailed { .. }
-    )));
+    assert!(
+        !h.detail(stream)
+            .events
+            .iter()
+            .any(|event| matches!(&event.payload, EventPayload::SessionNamingFailed { .. }))
+    );
 }
 
 #[test]
@@ -1433,7 +1435,9 @@ fn step_and_agent_started_sessions_keep_their_titles() {
     let _typed = h.wait_for_state(typed.id, SessionState::Idle);
     assert_eq!(h.core.name_pending(), 1);
 
-    let ActionOutcome::SessionStarted { session: review, .. } = h
+    let ActionOutcome::SessionStarted {
+        session: review, ..
+    } = h
         .dispatch(Action::StartLocalReview {
             stream_id: stream,
             provider: SessionProvider::Codex,
@@ -1448,10 +1452,14 @@ fn step_and_agent_started_sessions_keep_their_titles() {
     assert!(review.task.is_some());
 
     let child = h.create("Follow-up", Some(fixture.repository), Some(stream));
-    let ActionOutcome::SessionStarted { session: started, .. } = h
+    let ActionOutcome::SessionStarted {
+        session: started, ..
+    } = h
         .core
         .dispatch(
-            Actor::Agent { session_id: typed.id },
+            Actor::Agent {
+                session_id: typed.id,
+            },
             Action::StartSession {
                 approval_level: None,
                 provider: SessionProvider::Codex,

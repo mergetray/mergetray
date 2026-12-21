@@ -332,11 +332,6 @@ impl Action {
                 human: false,
                 ..HUMAN
             },
-            Action::NameSession { .. } => Policy {
-                sync: true,
-                human: false,
-                ..HUMAN
-            },
             Action::SetStreamWorkflow { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 denial: "Only a person can change a stream's workflow.",
@@ -432,7 +427,7 @@ impl Action {
                     ..HUMAN
                 }
             }
-            Action::TrackPullRequest { .. } => Policy {
+            Action::TrackPullRequest { .. } | Action::NameSession { .. } => Policy {
                 sync: true,
                 human: false,
                 ..HUMAN
