@@ -34,7 +34,7 @@ export function ModelPicker({
   size,
   fill = false,
 }: ModelPickerProps) {
-  const models = useModels(provider);
+  const models = useModels(provider, value.model);
   const settings = useSettings();
   if (!models.data || models.data.length === 0 || !settings.data) return null;
   const list = models.data;

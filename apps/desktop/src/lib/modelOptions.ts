@@ -59,10 +59,24 @@ function variantNote(model: ModelOption, id: string): string | null {
   return own === null ? "standard" : own.toUpperCase();
 }
 
-/** A readable name for a model id, or `undefined` if no choice stands for it. */
+/**
+ * A name for a Claude model the list doesn't have: `claude-opus-5-6` → "Opus 5.6".
+ * `undefined` for anything else, so an unfamiliar id is shown as it is.
+ */
+function claudeModelName(id: string): string | undefined {
+  const [, family, version] =
+    /^claude-([a-z]+)-(\d{1,3}(?:-\d{1,3})*)(?:-\d{8})?$/.exec(baseModel(id)) ?? [];
+  if (family === undefined || version === undefined) return undefined;
+  const name = `${family.charAt(0).toUpperCase()}${family.slice(1)} ${version.replaceAll("-", ".")}`;
+  const context = variant(id);
+  return context === null ? name : `${name} (${context.toUpperCase()})`;
+}
+
+/** A readable name for a model id, or `undefined` if there isn't one. */
 export function modelLabel(models: readonly ModelOption[], id: string | null): string | undefined {
+  if (id === null) return undefined;
   const model = findModel(models, id);
-  if (model === undefined || id === null) return undefined;
+  if (model === undefined) return claudeModelName(id);
   const note = variantNote(model, id);
   return note === null ? model.displayName : `${model.displayName} (${note})`;
 }

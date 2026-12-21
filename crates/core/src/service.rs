@@ -211,6 +211,8 @@ pub struct Core {
     pub(crate) avatars: Mutex<crate::pulls::AvatarCache>,
     /// Images in pull request comments fetched this run.
     pub(crate) comment_images: Mutex<crate::pulls::CommentImageCache>,
+    /// What Claude Code's model aliases last meant, for when it can't say.
+    pub(crate) claude_models: crate::sessions::claude::KnownModels,
     stopping: AtomicBool,
     terminal_events: Sender<TerminalMessage>,
     terminal_persister: Mutex<Option<thread::JoinHandle<()>>>,
@@ -440,6 +442,7 @@ impl Core {
             local_git: Mutex::new(HashMap::new()),
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             comment_images: Mutex::new(crate::pulls::CommentImageCache::default()),
+            claude_models: crate::sessions::claude::KnownModels::default(),
             runner_signal,
             sync_signal,
             event_signal,

@@ -27,7 +27,8 @@ export function ModelVisibilitySettings({
 }) {
   const models = useModels(provider);
   const [search, setSearch] = useState("");
-  if (models.isError) return <ErrorNotice error={apiErrorOf(models.error)} />;
+  // A failed recheck keeps the list it already had.
+  if (models.isLoadingError) return <ErrorNotice error={apiErrorOf(models.error)} />;
   if (!models.data) return <p className="text-[var(--text-muted)]">Loading models…</p>;
   const catalog = models.data;
   const selection = settings.modelSelections.find((entry) => entry.provider === provider);

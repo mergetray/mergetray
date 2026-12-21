@@ -28,6 +28,7 @@ import type { StreamId } from "../bindings/StreamId";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { CodeScope } from "../bindings/CodeScope";
 import { noteHandEdit } from "../lib/handEdits";
+import { findModel } from "../lib/modelOptions";
 import { utcOffsetMinutes } from "../lib/metrics";
 import { backend } from "./index";
 import { actionFeedback } from "./actionFeedback";
@@ -292,13 +293,37 @@ export const useSessionDetail = (sessionId: SessionId) =>
     queryFn: () => backend.sessionDetail(sessionId),
   });
 
-/** Antigravity's model catalog follows the signed-in CLI account. */
-export const useModels = (provider: SessionProvider) =>
-  useQuery({
+/** Agents update themselves while the app runs, and their models change with them. */
+export const MODELS_STALE_MS = 10 * 60_000;
+/** Unlisted models each client has already rechecked a list for. */
+const recheckedModels = new WeakMap<QueryClient, Set<string>>();
+
+/**
+ * The models an agent offers. A `current` model missing from the list suggests
+ * the agent has updated, so the list is rechecked, once for each such model.
+ */
+export function useModels(provider: SessionProvider, current: string | null = null) {
+  const client = useQueryClient();
+  const query = useQuery({
     queryKey: queryKeys.models(provider),
     queryFn: () => backend.listModels(provider),
-    staleTime: provider === "antigravity" ? 60_000 : Infinity,
+    // Antigravity's list follows the signed-in CLI account.
+    staleTime: provider === "antigravity" ? 60_000 : MODELS_STALE_MS,
+    refetchOnWindowFocus: provider !== "antigravity",
   });
+  const unlisted =
+    current !== null && query.data !== undefined && findModel(query.data, current) === undefined;
+  useEffect(() => {
+    if (!unlisted) return;
+    const rechecked = recheckedModels.get(client) ?? new Set<string>();
+    recheckedModels.set(client, rechecked);
+    const key = `${provider}:${current}`;
+    if (rechecked.has(key)) return;
+    rechecked.add(key);
+    void client.invalidateQueries({ queryKey: queryKeys.models(provider) });
+  }, [client, provider, current, unlisted]);
+  return query;
+}
 
 export const useMetrics = (days: number) =>
   useQuery({
