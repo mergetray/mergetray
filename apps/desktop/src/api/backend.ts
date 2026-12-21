@@ -94,11 +94,14 @@ export interface PointerSpot {
 /**
  * Where an undocked panel window is: its content's top left (below the title
  * bar) in points, measured down from the main display's top left, the way
- * it's opened.
+ * it's opened. `width` and `height` are its content's size in points, or the
+ * default size while the window is too small to use.
  */
 export interface PanelWindowPlace {
   left: number;
   top: number;
+  width: number;
+  height: number;
 }
 
 export interface PreviewView {
