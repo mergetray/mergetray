@@ -37,6 +37,7 @@ mod metrics;
 mod notifications;
 mod observation;
 mod oracle;
+mod page_styles;
 mod planning;
 mod pr_streams;
 mod previews;

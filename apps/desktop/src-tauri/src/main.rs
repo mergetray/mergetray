@@ -13,10 +13,12 @@ mod linear_handoff;
 mod links;
 mod notifications;
 mod panel_window;
+mod preview_canvas;
 mod preview_view;
 mod quit;
 mod remote;
 mod telemetry;
+mod undo;
 mod updater;
 #[cfg(feature = "local-updater-test")]
 mod updater_smoke;
@@ -59,6 +61,7 @@ fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<(Menu<tauri::Wry>, view_
         )?;
     }
     quit::replace_menu_item(handle, &menu)?;
+    undo::replace_menu_items(handle, &menu)?;
     let tools = view_menu::attach_to_view(handle, &menu)?;
     Ok((menu, tools))
 }
@@ -71,6 +74,8 @@ fn on_menu_event(handle: &tauri::AppHandle, event: &tauri::menu::MenuEvent) {
         );
     } else if event.id() == quit::MENU_ID {
         quit::request(handle);
+    } else if let Some(way) = undo::way(event.id().as_ref()) {
+        undo::request(handle, way);
     } else if let Some(id) = view_menu::tool_item_id(event.id().as_ref())
         && let Err(error) = handle.emit(view_menu::EVENT, id)
     {
@@ -446,6 +451,7 @@ fn main() {
             panel_window::window_under_pointer,
             panel_window::close_panel_window,
             panel_window::panel_window_place,
+            preview_canvas::preview_canvas_port,
             preview_view::preview_view_open,
             preview_view::preview_view_place,
             preview_view::preview_view_go,

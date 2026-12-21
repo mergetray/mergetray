@@ -1793,3 +1793,264 @@ mod loops;
 
 #[path = "workflow_state_actions.rs"]
 mod state_actions;
+
+fn set_attention(h: &Harness, stream_id: StreamId, change: AttentionChange) {
+    let _outcome = h
+        .dispatch(Action::SetAttention { stream_id, change })
+        .unwrap();
+}
+
+#[test]
+fn closing_a_stream_ends_its_run_and_reopening_picks_up_where_it_was() {
+    let h = harness();
+    let fixture = h.register_clone("attached-closing");
+    let repo = fixture.repository;
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![
+            agent("build", "reply built", Stage::Build, true, false),
+            agent("respond", "reply fixed", Stage::PullRequest, true, false),
+        ]),
+    );
+    for change in [AttentionChange::Done, AttentionChange::Cancelled] {
+        let stream = h.create("Close mid-flow", Some(repo), None);
+        attach(&h, stream, workflow).unwrap();
+        build(&h, stream);
+        let waiting = run(&h, stream);
+        assert_eq!(
+            (waiting.cursor.as_deref(), waiting.state),
+            (Some("build"), State::NeedsYou)
+        );
+
+        let history = h.core.stream_runs(stream).unwrap().len();
+        set_attention(&h, stream, change);
+        for _ in 0..2 {
+            pass(&h);
+        }
+        let ended = run(&h, stream);
+        assert_eq!(ended.id, waiting.id);
+        assert_eq!(ended.state, State::Finished);
+        assert!(ended.finished_at.is_some());
+        assert_eq!(ended.detail.as_deref(), Some("The stream was closed."));
+        assert!(h.detail(stream).summary.status.pending_actions.is_empty());
+
+        // Reopening attaches the same workflow again, at the step it was on.
+        set_attention(&h, stream, AttentionChange::Active);
+        let runs = h.core.stream_runs(stream).unwrap();
+        assert_eq!(runs.len(), history + 1, "the ended run stays as history");
+        let resumed = &runs[0];
+        assert_ne!(resumed.id, waiting.id);
+        assert_eq!(resumed.workflow_id, workflow);
+        assert_eq!(
+            (resumed.cursor.as_deref(), resumed.state),
+            (Some("build"), State::NeedsYou)
+        );
+        assert_eq!(runs[1].id, waiting.id);
+        assert_eq!(runs[1].state, State::Finished);
+    }
+}
+
+#[test]
+fn starting_up_ends_runs_left_on_closed_streams() {
+    let mut h = harness();
+    let database = h.worktrees.path().join("attached-stale.sqlite");
+    tasks::reopen(&mut h, &database);
+    let fixture = h.register_clone("attached-stale");
+    let repo = fixture.repository;
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![agent(
+            "build",
+            "reply built",
+            Stage::Build,
+            true,
+            false,
+        )]),
+    );
+    let stale = h.create("Closed before the fix", Some(repo), None);
+    let open = h.create("Still open", Some(repo), None);
+    for stream in [stale, open] {
+        attach(&h, stream, workflow).unwrap();
+        build(&h, stream);
+    }
+
+    // Closed by an older version, which left the run waiting.
+    tasks::release(&mut h);
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    let _rows = conn
+        .execute(
+            "UPDATE streams SET attention = 'done' WHERE id = ?1",
+            [stale.to_string()],
+        )
+        .unwrap();
+    drop(conn);
+    tasks::reopen(&mut h, &database);
+
+    let ended = run(&h, stale);
+    assert_eq!(ended.state, State::Finished);
+    assert_eq!(ended.detail.as_deref(), Some("The stream was closed."));
+    assert_eq!(run(&h, open).state, State::NeedsYou);
+}
+
+#[test]
+fn a_workflow_that_closes_its_own_stream_keeps_its_steps() {
+    let h = harness();
+    let fixture = h.register_clone("attached-self-closing");
+    let repo = fixture.repository;
+    let _outcome = h
+        .dispatch(Action::SetRepositoryAgentConfigTrust {
+            repository_id: repo,
+            trusted: true,
+        })
+        .unwrap();
+    let mark_done = || {
+        let body = NodeBody::DirectAction {
+            action: mergetray_core::workflows::DirectActionKind::MarkStreamDone,
+        };
+        placed(plain("close", body), Stage::Build, true, true)
+    };
+    let closed = |h: &Harness, stream| h.detail(stream).summary.stream.attention == Attention::Done;
+    let step = |run: &StreamRun, node: &str| {
+        run.steps
+            .iter()
+            .rev()
+            .find(|step| step.node_id == node)
+            .map(|step| step.status)
+    };
+
+    // Mark done, then the steps after it still run, and the run ends normally.
+    let wf = approved(&h, repo, line(vec![mark_done()]));
+    let stream = h.create("Marks itself done", Some(repo), None);
+    attach(&h, stream, wf).unwrap();
+    build(&h, stream);
+    until(&h, stream, "mark done to finish", |run| {
+        run.state == State::Finished
+    });
+    let finished = run(&h, stream);
+    assert!(closed(&h, stream));
+    assert_eq!(finished.detail, None);
+    assert_eq!(step(&finished, "close"), Some(Step::Succeeded));
+    assert_eq!(step(&finished, "end"), Some(Step::Succeeded));
+    // A finished workflow isn't attached again when the stream reopens.
+    set_attention(&h, stream, AttentionChange::Active);
+    assert_eq!(run(&h, stream).id, finished.id);
+
+    // An end step that resolves the stream records itself as succeeded.
+    let mut end = done();
+    end.node.body = NodeBody::End {
+        outcome: EndOutcome::Succeeded,
+        resolve_stream: true,
+        handoff: None,
+    };
+    let (mut steps, edges) = line(vec![agent(
+        "build",
+        "reply built",
+        Stage::Build,
+        true,
+        true,
+    )]);
+    let _plain_end = steps.pop();
+    steps.push(end);
+    let wf = approved(&h, repo, (steps, edges));
+    let stream = h.create("Resolves at its end", Some(repo), None);
+    attach(&h, stream, wf).unwrap();
+    build(&h, stream);
+    until(&h, stream, "the end step to finish", |run| {
+        run.state == State::Finished
+    });
+    let finished = run(&h, stream);
+    assert!(closed(&h, stream));
+    assert_eq!(finished.detail, None);
+    assert_eq!(step(&finished, "end"), Some(Step::Succeeded));
+    set_attention(&h, stream, AttentionChange::Active);
+    assert_eq!(run(&h, stream).id, finished.id);
+
+    // A step after Mark done that waits for a person ends the run instead:
+    // nothing waits on a closed stream. Reopening picks it up there.
+    let wf = approved(
+        &h,
+        repo,
+        line(vec![
+            mark_done(),
+            agent("respond", "reply fixed", Stage::PullRequest, true, false),
+        ]),
+    );
+    let stream = h.create("Marks done, then asks", Some(repo), None);
+    attach(&h, stream, wf).unwrap();
+    build(&h, stream);
+    until(&h, stream, "mark done to finish", |run| {
+        run.state == State::Finished
+    });
+    let ended = run(&h, stream);
+    assert!(closed(&h, stream));
+    assert_eq!(ended.detail.as_deref(), Some("The stream was closed."));
+    assert_eq!(step(&ended, "close"), Some(Step::Succeeded));
+    assert_eq!(ended.cursor.as_deref(), Some("respond"));
+    set_attention(&h, stream, AttentionChange::Active);
+    let resumed = run(&h, stream);
+    assert_ne!(resumed.id, ended.id);
+    assert_eq!(
+        (resumed.cursor.as_deref(), resumed.state),
+        (Some("respond"), State::NeedsYou)
+    );
+}
+
+#[test]
+fn an_automatic_step_that_would_wait_after_mark_done_ends_the_run() {
+    let h = harness();
+    let fixture = h.register_clone("attached-self-closing-waits");
+    let repo = fixture.repository;
+    let _outcome = h
+        .dispatch(Action::SetRepositoryAgentConfigTrust {
+            repository_id: repo,
+            trusted: true,
+        })
+        .unwrap();
+    let mut settings = h.core.settings().unwrap();
+    settings.automatic_step_limit = 1;
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+
+    // Another stream takes the only automatic slot.
+    let busy_wf = approved(
+        &h,
+        repo,
+        line(vec![agent("build", "hang", Stage::Build, true, true)]),
+    );
+    let busy = h.create("Takes the slot", Some(repo), None);
+    attach(&h, busy, busy_wf).unwrap();
+    build(&h, busy);
+    let _session = working(&h, busy, "build");
+
+    let mark_done = placed(
+        plain(
+            "close",
+            NodeBody::DirectAction {
+                action: mergetray_core::workflows::DirectActionKind::MarkStreamDone,
+            },
+        ),
+        Stage::Build,
+        true,
+        true,
+    );
+    let wf = approved(
+        &h,
+        repo,
+        line(vec![
+            mark_done,
+            agent("respond", "reply fixed", Stage::PullRequest, true, true),
+        ]),
+    );
+    let stream = h.create("Marks done, then waits for a slot", Some(repo), None);
+    attach(&h, stream, wf).unwrap();
+    build(&h, stream);
+    until(&h, stream, "the waiting step to end the run", |run| {
+        run.state == State::Finished
+    });
+    let ended = run(&h, stream);
+    assert_eq!(h.detail(stream).summary.stream.attention, Attention::Done);
+    assert_eq!(ended.detail.as_deref(), Some("The stream was closed."));
+    assert_eq!(ended.cursor.as_deref(), Some("respond"));
+    assert!(ended.steps.iter().all(|step| step.node_id != "respond"));
+}

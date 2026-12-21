@@ -70,7 +70,7 @@ export interface PreviewBounds {
 }
 
 /**
- * The Build & Preview tab's page as a native web view laid over the
+ * The Design tab's page as a native web view laid over the
  * interface. Unlike an iframe, it shows sites that forbid framing. There is
  * one; calls apply to whichever page it shows. `null` bounds hide it.
  */
@@ -94,11 +94,14 @@ export interface PointerSpot {
 /**
  * Where an undocked panel window is: its content's top left (below the title
  * bar) in points, measured down from the main display's top left, the way
- * it's opened.
+ * it's opened. `width` and `height` are its content's size in points, or the
+ * default size while the window is too small to use.
  */
 export interface PanelWindowPlace {
   left: number;
   top: number;
+  width: number;
+  height: number;
 }
 
 export interface PreviewView {
@@ -106,6 +109,10 @@ export interface PreviewView {
   open(url: string, bounds: PreviewBounds | null): Promise<void>;
   place(bounds: PreviewBounds | null): Promise<void>;
   go(go: "back" | "forward" | "reload"): Promise<void>;
+  /** The local port serving the canvas, which the view can show a page on. */
+  canvasPort(): Promise<number>;
+  /** Hears which pointer the canvas shows, as a CSS cursor name. */
+  onCursor(listener: (cursor: string) => void): Promise<() => void>;
   /** The page's address, in-page routes included; `null` when no view is open. */
   url(): Promise<string | null>;
   /** Ends the page. */
@@ -175,7 +182,7 @@ export interface Backend {
   inspectRepository(path: string): Promise<RepositoryInspection>;
   resolveSource(input: string, repositoryId: RepositoryId | null): Promise<SourceResolution>;
   inspectEnvironment(streamId: StreamId): Promise<EnvironmentInspection | null>;
-  /** The stream's preview server, for the Build and Preview tab. */
+  /** The stream's preview server, for the Design tab. */
   streamPreview(streamId: StreamId): Promise<StreamPreview>;
   /**
    * Streams a terminal to `onEvent`: its scrollback first, then live output
@@ -265,6 +272,8 @@ export interface Backend {
   onStateChanged(listener: () => void): Promise<() => void>;
   /** Fires with a stream's ID when a git probe observes changed local git facts. */
   onStreamGitChanged(listener: (streamId: StreamId) => void): Promise<() => void>;
+  /** Fires with a stream's ID when the Design tab writes to its files. */
+  onStreamFilesChanged(listener: (streamId: StreamId) => void): Promise<() => void>;
   /**
    * Receives views to open (from `mergetray://` links, `mergetray open`, a
    * clicked notification, or the app menu) and how a delivery or a bad link

@@ -148,14 +148,13 @@ pub(crate) fn check_effort(effort: &str) -> Result<(), CoreError> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::write_executable;
 
     use super::*;
 
     fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
         let program = dir.join(name);
-        std::fs::write(&program, body).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&program, body).unwrap();
         program
     }
 

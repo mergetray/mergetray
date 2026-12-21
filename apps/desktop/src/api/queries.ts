@@ -27,6 +27,7 @@ import type { SessionId } from "../bindings/SessionId";
 import type { StreamId } from "../bindings/StreamId";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { CodeScope } from "../bindings/CodeScope";
+import { noteHandEdit } from "../lib/handEdits";
 import { utcOffsetMinutes } from "../lib/metrics";
 import { backend } from "./index";
 import { actionFeedback } from "./actionFeedback";
@@ -488,6 +489,21 @@ export const useCommentImage = (url: string, enabled: boolean) =>
     retry: false,
     staleTime: Infinity,
   });
+
+/** Load a GitHub image through the core, from the cache `useCommentImage` fills. */
+export function useLoadCommentImage(): (url: string) => Promise<string> {
+  const client = useQueryClient();
+  return useCallback(
+    (url: string) =>
+      client.query({
+        queryKey: queryKeys.commentImage(url),
+        queryFn: () => backend.commentImage(url),
+        retry: false,
+        staleTime: Infinity,
+      }),
+    [client],
+  );
+}
 
 /** A GitHub avatar as a data URL; null while it loads, or when there's none. */
 export const usePullRequestAvatar = (url: string | null) =>
@@ -1016,6 +1032,7 @@ export function useStateChangeSubscription() {
   useEffect(() => {
     let unsubscribeState: (() => void) | null = null;
     let unsubscribeGit: (() => void) | null = null;
+    let unsubscribeFiles: (() => void) | null = null;
     let cancelled = false;
     void backend
       .onStateChanged(() => {
@@ -1033,10 +1050,23 @@ export function useStateChangeSubscription() {
         if (cancelled) stop();
         else unsubscribeGit = stop;
       });
+    // The canvas has the keyboard while someone designs on it, so this window
+    // counts as unfocused and doesn't poll git.
+    void backend
+      .onStreamFilesChanged((streamId) => {
+        noteHandEdit(streamId);
+        void client.invalidateQueries({ queryKey: ["stream-code", streamId] });
+        void client.invalidateQueries({ queryKey: queryKeys.environment(streamId) });
+      })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unsubscribeFiles = stop;
+      });
     return () => {
       cancelled = true;
       unsubscribeState?.();
       unsubscribeGit?.();
+      unsubscribeFiles?.();
     };
   }, [client]);
 }

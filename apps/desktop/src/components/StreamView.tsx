@@ -112,7 +112,7 @@ interface StreamViewProps {
     action: Extract<Action, { type: "set_attention" }>,
     alongside?: Extract<Action, { type: "set_attention" }>[],
   ) => (error: unknown) => void;
-  /** Build and Preview is showing, so the app hides its sidebar; false puts it back. */
+  /** Design is showing, so the app hides its sidebar; false puts it back. */
   onMaximizePreview: (maximized: boolean) => void;
 }
 
@@ -195,7 +195,7 @@ export function StreamView({
   const settings = useSettings().data;
   const dockElement = useRef<HTMLElement>(null);
   const [dock, setDock] = useState<DockviewApi>();
-  // A split layout can show Build & Preview while another tool has focus.
+  // A split layout can show Design while another tool has focus.
   // Only the main window's dock expands it; an undocked window is its own size.
   const maximized =
     dock?.getPanel("design")?.api.isVisible === true &&
@@ -500,7 +500,7 @@ export function StreamView({
     SESSIONS_TOOL,
     { value: "context", label: "Context" },
     // The website's demo has nothing to preview.
-    ...(WEBSITE_DEMO ? [] : [{ value: "design" as const, label: "Build & Preview" }]),
+    ...(WEBSITE_DEMO ? [] : [{ value: "design" as const, label: "Design" }]),
     {
       value: "code",
       label: "Code",
@@ -1008,7 +1008,8 @@ export function StreamView({
         />
       )}
       <StreamFind key={streamId} />
-      <header className="main-toolbar stream-toolbar" data-tauri-drag-region>
+      {/* "deep": the whole header, not just its gaps, drags the window and zooms it on double-click. */}
+      <header className="main-toolbar stream-toolbar" data-tauri-drag-region="deep">
         {chrome}
         <div className="stream-heading">
           <div className="stream-heading-row">
@@ -1248,7 +1249,8 @@ function StreamTitle({ streamId, title }: { streamId: StreamId; title: string })
 function StreamFrame({ chrome, children }: { chrome: ReactNode; children: ReactNode }) {
   return (
     <div className="stream-layout">
-      <header className="main-toolbar" data-tauri-drag-region>
+      {/* "deep", like the loaded stream's header, so double-clicking it behaves the same. */}
+      <header className="main-toolbar" data-tauri-drag-region="deep">
         {chrome}
       </header>
       <div className="main-body">{children}</div>

@@ -6,11 +6,12 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use mergetray_core::test_support::write_executable;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -41,12 +42,7 @@ impl Engine {
         }
         // Tool discovery asks the login shell for PATH. Never discover real agents.
         let shell = tools.join("shell");
-        std::fs::write(
-            &shell,
-            "#!/bin/sh\nif [ \"$1\" = -ilc ]; then\n  printf '__MERGETRAY_VALUE_START__%s__MERGETRAY_VALUE_END__' \"$PATH\"\nelse\n  exec /bin/sh \"$@\"\nfi\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&shell, "#!/bin/sh\nif [ \"$1\" = -ilc ]; then\n  printf '__MERGETRAY_VALUE_START__%s__MERGETRAY_VALUE_END__' \"$PATH\"\nelse\n  exec /bin/sh \"$@\"\nfi\n").unwrap();
         Command::new(env!("CARGO_BIN_EXE_mergetray-headless"))
             .args(["--data-dir", dir.path().to_str().unwrap()])
             .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))

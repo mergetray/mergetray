@@ -299,6 +299,9 @@ impl Core {
                     completed_at: now,
                 },
             )?;
+            if !session.state.is_active() {
+                crate::workflows::attached::clear_stopped_detail(&tx, session.stream_id, now)?;
+            }
             session.state = SessionState::Working;
             session.state_detail = None;
             session.current_turn_id = Some(turn_id.clone());

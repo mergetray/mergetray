@@ -201,7 +201,6 @@ pub(crate) fn save_session_state(conn: &Connection, session: &Session) -> Result
     crate::code_reviews::settle(conn, session)?;
     crate::workflows::attached::settle_for_session(
         conn,
-        session.stream_id,
         session.id,
         session.state,
         session.state_detail.as_deref(),

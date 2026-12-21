@@ -271,8 +271,9 @@ pub enum Action {
     RegisterRepository {
         path: String,
     },
-    /// Remove a registered repository from MergeTray. Leaves its local clone on
-    /// disk. Refused while the repository has open streams or unarchived
+    /// Remove a registered repository from MergeTray. Deletes its worktrees in
+    /// MergeTray's folder, uncommitted changes included; leaves its local clone
+    /// and branches on disk. Refused while the repository has open streams or unarchived
     /// routines or workflows. Keeps archived streams by default unless
     /// `remove_archived_streams` is set.
     RemoveRepository {
@@ -624,6 +625,15 @@ pub enum Action {
         /// A person's correction to this preview's saved cleanup command.
         #[serde(default)]
         teardown_command: Option<String>,
+    },
+    /// Write style changes made on the previewed page into a rule of the
+    /// stream's CSS. `written` is what the last such edit of it returned.
+    EditPageStyles {
+        stream_id: StreamId,
+        rule: crate::page_styles::StyleRule,
+        changes: Vec<crate::page_styles::StyleChange>,
+        #[serde(default)]
+        written: Option<crate::page_styles::WrittenStyles>,
     },
     /// Start an agent session that works out how to serve the stream's
     /// repository as a web page for the Design tab, and saves it.
@@ -1320,6 +1330,7 @@ impl Action {
             | Self::RunRepositoryCommand { .. }
             | Self::CloseTerminal { .. }
             | Self::StopPreview { .. }
+            | Self::EditPageStyles { .. }
             | Self::SetUpPreview { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
@@ -1470,6 +1481,8 @@ pub enum ActionOutcome {
     RepositoryRemoved {
         repository: Repository,
         archived_streams_removed: u32,
+        /// Worktree folders deleted from MergeTray's folder.
+        worktrees_removed: u32,
     },
     RepositoryCommandsSaved {
         repository: Repository,
@@ -1543,6 +1556,10 @@ pub enum ActionOutcome {
     ChangesCommitted {
         stream: Stream,
         sha: String,
+    },
+    PageStylesEdited {
+        stream_id: StreamId,
+        edit: crate::page_styles::StyleEdit,
     },
     StagingChanged {
         stream_id: StreamId,
@@ -1740,6 +1757,7 @@ impl ActionOutcome {
             | Self::RemoteHostRemoved { .. }
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
+            | Self::PageStylesEdited { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::WorktreesCleanedUp { .. }
@@ -1814,6 +1832,7 @@ impl ActionOutcome {
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }
             | Self::ChangesCommitted { .. }
+            | Self::PageStylesEdited { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::SourceLinked { .. }

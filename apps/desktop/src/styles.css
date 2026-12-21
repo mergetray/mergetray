@@ -343,10 +343,38 @@
   padding-left: 12px;
 }
 
-/* With the sidebar hidden, the macOS window buttons sit to the left of the inline chrome. */
-.app-overlay.app-sidebar-hidden .stream-toolbar,
-.app-overlay.app-sidebar-hidden .main-toolbar:not(.stream-toolbar) {
-  padding-left: 80px;
+/* In the native window, with the sidebar hidden, a bar across the top holds the
+   macOS window buttons, so the views below start at the window's left edge.
+   It's the window's drag area, and double-clicking it zooms the window. The bar
+   is always there but collapsed while the sidebar shows; its height animates in
+   step with the sidebar's width, so the views slide rather than jump. (The mock
+   backend has no window buttons, so it never gets the bar.) */
+.app-overlay {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.app-titlebar {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  height: 0;
+  overflow: hidden;
+  /* A shadow, not a border, so the line vanishes with the collapsed bar. */
+  box-shadow: inset 0 -1px 0 var(--border);
+  background: var(--bg);
+  transition: height 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-sidebar-hidden > .app-titlebar {
+  height: var(--titlebar-height);
+}
+
+:root[data-resizing] .app-titlebar {
+  transition: none;
+}
+
+.app-overlay > .sidebar-slot,
+.app-overlay > .main {
+  grid-row: 2;
 }
 
 /* Inline navigation controls beside page headings (Overview, Automate, Settings, Metrics). */
@@ -371,23 +399,6 @@
   display: flex;
   align-items: center;
   padding: 12px 16px 0;
-}
-
-.app-overlay.app-sidebar-hidden .welcome-chrome {
-  padding-left: 80px;
-}
-
-@media (max-width: 1360px) {
-  .app-overlay.app-sidebar-hidden .sticky-head > .stream-header,
-  .app-overlay.app-sidebar-hidden .sticky-head > .metrics-header,
-  .app-overlay.app-sidebar-hidden .page-chrome-row {
-    padding-left: 40px;
-  }
-}
-
-/* With the sidebar hidden, the navigation strip keeps the sidebar's color. */
-.app-sidebar-hidden .main-toolbar:not(.stream-toolbar) {
-  background: var(--bg);
 }
 
 .main-body {
@@ -1982,18 +1993,9 @@
   color: var(--text-muted);
 }
 
-.repository-row-chevron-cell {
-  width: 32px;
+.repository-row-actions-cell {
+  width: 40px;
   text-align: right;
-}
-
-.repository-row-chevron {
-  color: var(--text-faint);
-  transition: color 120ms ease;
-}
-
-.repository-table tbody tr:hover .repository-row-chevron {
-  color: var(--text-muted);
 }
 
 .repository-detail-header {
@@ -3296,7 +3298,8 @@ button.action-summary:hover .action-chevron {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sidebar-slot {
+  .sidebar-slot,
+  .app-titlebar {
     transition: none;
   }
 }
@@ -4131,7 +4134,7 @@ button.action-summary:hover .action-chevron {
   color: var(--text-muted);
 }
 
-/* The Build and Preview tab: the stream's preview server in a small browser that fills the tab. */
+/* The Design tab: the stream's preview server in a small browser that fills the tab. */
 .design-tab {
   display: flex;
   flex: 1;
@@ -4161,7 +4164,7 @@ button.action-summary:hover .action-chevron {
 }
 
 /* Holds the page at the chosen device's width: centered, and scrolling when wider than the tab. */
-/* The Build and Preview tab with no page open: a centered call to start. */
+/* The Design tab with no page open: a centered call to start. */
 .preview-empty {
   display: flex;
   flex: 1;
@@ -4241,6 +4244,32 @@ button.action-summary:hover .action-chevron {
   background: var(--surface);
   color: var(--text-muted);
   box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+/* Start and Shutdown: one opens as the other closes, so the button changes size smoothly. */
+.preview-power-name {
+  display: grid;
+  grid-template-columns: 1fr;
+  transition:
+    grid-template-columns 260ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 180ms ease;
+}
+
+.preview-power-name[aria-hidden="true"] {
+  grid-template-columns: 0fr;
+  opacity: 0;
+}
+
+.preview-power-name > span {
+  min-width: 0;
+  overflow: hidden;
+  line-height: 1.4;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preview-power-name {
+    transition: none;
+  }
 }
 
 .design-stage {
@@ -7442,7 +7471,7 @@ button.overview-context:hover {
   cursor: pointer;
 }
 
-.ed .ce code {
+.ed :is(.ce, .raw-html) code {
   padding: 3px 6px;
   border-radius: 4px;
   background: var(--code-bg);
@@ -7809,6 +7838,34 @@ button.overview-context:hover {
 
 .ed .t-image {
   padding: 6px 0;
+}
+
+/* Raw HTML from GitHub, drawn as GitHub shows it; it's edited on GitHub's side, not here. */
+.ed .t-html {
+  padding: 2px 0;
+  cursor: default;
+}
+
+.ed .raw-html > :first-child {
+  margin-top: 0;
+}
+
+.ed .raw-html > :last-child {
+  margin-bottom: 0;
+}
+
+.ed .raw-html :is(p, ul, ol, blockquote, pre, table, details) {
+  margin: 4px 0;
+}
+
+.ed .raw-html img {
+  max-width: 100%;
+  max-height: 640px;
+  vertical-align: middle;
+}
+
+.ed .raw-html .raw-empty {
+  color: var(--text-muted);
 }
 
 .ed .fig {
@@ -8817,6 +8874,23 @@ button.overview-context:hover {
     transparent 72%
   );
   filter: blur(2px);
+}
+
+/* Dingus's window coming and going in a puff of magic (lib/poof.ts). */
+.poof-puff-magic {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, #8b5cf6 55%, var(--text-muted)) 0%,
+    color-mix(in srgb, color-mix(in srgb, #8b5cf6 35%, var(--text-muted)) 30%, transparent) 55%,
+    transparent 72%
+  );
+  filter: blur(4px);
+}
+
+.poof-sparkle {
+  position: absolute;
+  background: radial-gradient(circle, #fff7d6 0%, #fbbf24 45%, var(--accent) 100%);
+  clip-path: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%);
 }
 
 /* A group's "No streams." line: the height a last row closes to (lib/poof.ts), fading in. */
@@ -10083,6 +10157,13 @@ button.overview-context:hover {
   padding: 24px 0;
   color: var(--text-muted);
   text-align: center;
+  animation: code-empty-in 260ms ease;
+}
+
+@keyframes code-empty-in {
+  from {
+    opacity: 0;
+  }
 }
 
 /* History: the branch as a timeline. */
@@ -10097,6 +10178,8 @@ button.overview-context:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+  box-sizing: border-box;
+  min-height: 41px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   color: var(--text-muted);
@@ -10151,6 +10234,28 @@ button.overview-context:hover {
   min-height: 34px;
   padding: 0 10px 0 14px;
   font-size: 13px;
+}
+
+/* Uncommitted changes open and close as they come and go. */
+.hx-wip {
+  overflow: clip;
+  height: 34px;
+  transition:
+    height 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    min-height 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 220ms ease;
+}
+
+.hx-away {
+  height: 0;
+  min-height: 0;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hx-wip {
+    transition: none;
+  }
 }
 
 .hx-row:hover:not(.hx-base) {
@@ -10358,6 +10463,64 @@ button.overview-context:hover {
   .dfile-arriving,
   .code-diff .l.typing .tx::after {
     animation: none;
+  }
+}
+
+/* Someone's own edit, typed into the diff. The times match lib/typedDiff.ts. */
+.typed-rows .l,
+.typed-rows .l .n,
+.typed-rows .l .dmk {
+  transition:
+    background-color 220ms ease,
+    color 220ms ease;
+}
+
+.typed-rows .row-in,
+.typed-rows .row-out {
+  overflow: clip;
+  animation: typed-row 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.typed-rows .row-out {
+  animation-direction: reverse;
+  animation-timing-function: cubic-bezier(0.8, 0, 0.8, 0.2);
+}
+
+.typed-rows .row-turn {
+  animation: typed-turn 220ms ease;
+}
+
+.typed-rows .typing-at {
+  position: relative;
+}
+
+.typed-caret {
+  position: absolute;
+  top: 3px;
+  width: 2px;
+  height: 14px;
+  border-radius: 1px;
+  background: var(--active);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--active) 70%, transparent);
+}
+
+@keyframes typed-row {
+  from {
+    height: 0;
+    min-height: 0;
+    opacity: 0;
+  }
+
+  to {
+    height: 20px;
+    min-height: 20px;
+    opacity: 1;
+  }
+}
+
+@keyframes typed-turn {
+  from {
+    background: transparent;
   }
 }
 
@@ -14754,6 +14917,26 @@ button.cc-quote:hover:not(:disabled) {
   transition: filter 180ms ease;
 }
 
+/* In 3D his outline fades along with the rest of him (FADE_SECONDS in lib/dingus/fade.ts). */
+.oracle-fab-icon:has(.dingus-canvas) {
+  transition: filter 0.8s ease-in-out;
+}
+
+/* The canvas is larger than Dingus, so his hat and moustache aren't cut off as he turns. */
+.dingus {
+  position: relative;
+  display: inline-flex;
+}
+
+.dingus-canvas {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-width: none;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
 .oracle-fab:hover {
   transform: translateY(-2px);
 }
@@ -14788,6 +14971,17 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-fab-dragging.oracle-fab-working .oracle-fab-icon {
   animation-play-state: paused;
+}
+
+/* In 3D he moves and glows by himself; these rings and the bob are for his picture. */
+.oracle-fab-working .oracle-fab-icon:has(.dingus-canvas),
+.oracle-fab-needs-you .oracle-fab-icon:has(.dingus-canvas) {
+  filter: none;
+  animation: none;
+}
+
+.oracle-fab-aura:has(+ .oracle-fab-icon .dingus-canvas) {
+  display: none;
 }
 
 .oracle-fab-working .oracle-fab-aura {
@@ -15005,64 +15199,98 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-resize-n {
   top: 0;
-  right: 12px;
-  left: 12px;
-  height: 6px;
+  right: 18px;
+  left: 18px;
+  height: 8px;
   cursor: ns-resize;
 }
 
 .oracle-resize-s {
-  right: 12px;
+  right: 18px;
   bottom: 0;
-  left: 12px;
-  height: 6px;
+  left: 18px;
+  height: 8px;
   cursor: ns-resize;
 }
 
 .oracle-resize-e {
-  top: 12px;
+  top: 18px;
   right: 0;
-  bottom: 12px;
-  width: 6px;
+  bottom: 18px;
+  width: 8px;
   cursor: ew-resize;
 }
 
 .oracle-resize-w {
-  top: 12px;
-  bottom: 12px;
+  top: 18px;
+  bottom: 18px;
   left: 0;
-  width: 6px;
+  width: 8px;
   cursor: ew-resize;
 }
 
 .oracle-resize-ne {
   top: 0;
   right: 0;
-  width: 14px;
-  height: 14px;
   cursor: nesw-resize;
 }
 
 .oracle-resize-nw {
   top: 0;
   left: 0;
-  width: 14px;
-  height: 14px;
   cursor: nwse-resize;
 }
 
 .oracle-resize-se {
   right: 0;
   bottom: 0;
-  width: 14px;
-  height: 14px;
   cursor: nwse-resize;
 }
 
 .oracle-resize-sw {
   bottom: 0;
   left: 0;
-  width: 14px;
-  height: 14px;
   cursor: nesw-resize;
+}
+
+/* The free corner shows a small diagonal grip so resizing is discoverable. */
+.oracle-resize-corner {
+  width: 18px;
+  height: 18px;
+}
+
+.oracle-resize-corner::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  opacity: 0.45;
+  transition: opacity 120ms ease;
+  background: linear-gradient(
+    var(--oracle-grip-angle),
+    transparent 0 45%,
+    var(--text-muted) 45% 52%,
+    transparent 52% 68%,
+    var(--text-muted) 68% 75%,
+    transparent 75%
+  );
+}
+
+.oracle-resize-corner:hover::after {
+  opacity: 1;
+}
+
+.oracle-resize-se.oracle-resize-corner::after {
+  --oracle-grip-angle: 135deg;
+}
+
+.oracle-resize-sw.oracle-resize-corner::after {
+  --oracle-grip-angle: 225deg;
+}
+
+.oracle-resize-ne.oracle-resize-corner::after {
+  --oracle-grip-angle: 45deg;
+}
+
+.oracle-resize-nw.oracle-resize-corner::after {
+  --oracle-grip-angle: 315deg;
 }

@@ -788,7 +788,12 @@ impl Core {
         starting.state_detail = None;
         starting.current_turn_id = None;
         starting.updated_at = self.now();
-        store::save_session_state(&conn, &starting)
+        store::save_session_state(&conn, &starting)?;
+        crate::workflows::attached::clear_stopped_detail(
+            &conn,
+            starting.stream_id,
+            starting.updated_at,
+        )
     }
 
     pub(crate) fn send_follow_up(

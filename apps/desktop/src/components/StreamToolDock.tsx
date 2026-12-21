@@ -62,6 +62,7 @@ import {
   MAIN_WINDOW,
   newPanelWindowId,
   panelWindowLabel,
+  panelWindowSize,
   rememberPanelWindow,
   windowLabelOf,
 } from "../lib/panelWindows";
@@ -536,15 +537,21 @@ function windowsToSave(main: DockviewApi): SavedWindow[] {
     const dock = windowDocks.get(main.id)?.get(record.label);
     if (!dock || dock.panels.length === 0) return [];
     const view = record.window;
-    // The page's own position only where the app can't say (the browser mock).
-    const place = panelWindowPlaces.get(record.label) ?? { left: view.screenX, top: view.screenY };
+    // The page's own position and size only where the app can't say (the
+    // browser mock). A window too small to use is saved at the default size,
+    // so it doesn't reopen invisible.
+    const place = panelWindowPlaces.get(record.label) ?? {
+      left: view.screenX,
+      top: view.screenY,
+      width: view.innerWidth,
+      height: view.innerHeight,
+    };
     return [
       {
         layout: dock.toJSON(),
         left: place.left,
         top: place.top,
-        width: view.innerWidth,
-        height: view.innerHeight,
+        ...panelWindowSize(place.width, place.height),
       },
     ];
   });
@@ -618,7 +625,10 @@ function openPanelWindow(
     left: String(Math.round(place.left)),
     top: String(Math.round(place.top)),
   });
-  const size = `width=${String(Math.round(place.width))},height=${String(Math.round(place.height))}`;
+  // A panel hidden or collapsed when it was undocked, or a window saved
+  // with no size, opens at the default size rather than invisible.
+  const { width, height } = panelWindowSize(place.width, place.height);
+  const size = `width=${String(Math.round(width))},height=${String(Math.round(height))}`;
   const label = panelWindowLabel(id);
   const panelWindow = window.open(`${POPOUT_URL}?${query.toString()}`, label, size);
   if (!panelWindow) return;
@@ -1203,9 +1213,11 @@ function fitToolLayout(
   )
     return layout;
 
-  const savedPanels = Object.entries(layout.panels).filter(([id]) =>
-    items.some((item) => item.value === id),
-  );
+  // Each tool keeps its current name, not the one the layout was saved with.
+  const savedPanels = Object.entries(layout.panels).flatMap(([id, panel]) => {
+    const item = items.find((candidate) => candidate.value === id);
+    return item ? [[id, { ...panel, title: item.label }] as const] : [];
+  });
   const known = new Set(savedPanels.map(([id]) => id));
   const groups = new Set<string>();
   const [root] = fitNode(layout.grid.root, known, groups);
@@ -1300,7 +1312,7 @@ export function saveDefaultToolLayout(api: DockviewApi, tools: ToolSet) {
   rememberDefaultToolLayout(tools, serialize(api));
 }
 
-/** Lets a drag cross the native Build & Preview view without losing it. */
+/** Lets a drag cross the native Design view without losing it. */
 /** The main window's document and each open undocked window's. */
 function appDocuments() {
   return [

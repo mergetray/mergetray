@@ -30,6 +30,7 @@ pub mod local_socket;
 pub mod metrics;
 mod naming;
 pub mod notifications;
+pub mod page_styles;
 mod pi;
 mod policy;
 pub mod previews;
@@ -54,6 +55,8 @@ pub mod status;
 pub mod stream_code;
 pub mod stream_workflow;
 pub mod terminals;
+#[cfg(any(test, feature = "test-fakes"))]
+pub mod test_support;
 pub mod time;
 pub mod tools;
 pub mod triggers;

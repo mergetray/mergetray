@@ -31,7 +31,8 @@ group: InboxGroup | null,
  */
 planning: boolean, 
 /**
- * Personal, unsnoozed work that is open or has unread results.
+ * Personal, unsnoozed work that is open, or done with unread results
+ * from after it closed.
  */
 inInbox: boolean, 
 /**

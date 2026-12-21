@@ -1,0 +1,166 @@
+/* The property inspector: what the selected element looks like, to change. */
+#properties {
+  --field: color-mix(in srgb, var(--text) 7%, transparent);
+  --field-hover: color-mix(in srgb, var(--text) 11%, transparent);
+  --rule: color-mix(in srgb, var(--text) 9%, transparent);
+  --faint: color-mix(in srgb, var(--text) 45%, transparent);
+  left: auto; right: 12px; width: min(var(--wide, 288px), calc(50vw - 18px)); font-size: 12px;
+}
+#properties.away { transform: translateX(calc(100% + 24px)); }
+#properties [hidden] { display: none !important; }
+#properties .edge { right: auto; left: 0; }
+#properties .edge::after { right: auto; left: 0; border-radius: 0 3px 3px 0; }
+#properties header { min-height: 46px; padding-bottom: 8px; border-bottom: 1px solid var(--rule); }
+#properties h2 { display: flex; gap: 7px; min-width: 0; white-space: nowrap; }
+#properties h2 i { overflow: hidden; text-overflow: ellipsis; font-style: normal; font-weight: 400; color: var(--quiet); }
+#properties #undo-all {
+  display: inline-flex; width: auto; padding: 0 8px; align-items: center; gap: 5px; font-size: 11.5px;
+  color: var(--on); background: color-mix(in srgb, var(--on) 14%, transparent); white-space: nowrap;
+}
+#sections { flex: 1; overflow: hidden auto; overscroll-behavior: contain; padding-bottom: 64px; scrollbar-width: none; }
+#sections::-webkit-scrollbar { display: none; }
+#properties details { border-bottom: 1px solid var(--rule); }
+#properties summary {
+  display: flex; align-items: center; gap: 6px; height: 38px; padding: 0 12px 0 16px;
+  font-size: 12.5px; font-weight: 600; list-style: none; cursor: default; color: var(--quiet);
+  transition: color 140ms;
+}
+#properties summary::-webkit-details-marker { display: none; }
+#properties summary:hover, #properties details[open] > summary { color: var(--text); }
+#properties summary span { flex: 1; }
+#properties summary svg { width: 10px; height: 10px; color: var(--quiet); transition: transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1); }
+#properties details[open] > summary svg { transform: rotate(90deg); }
+#properties summary em {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--on); opacity: 0; transform: scale(0.3);
+  transition: opacity 140ms, transform 220ms cubic-bezier(0.2, 1.6, 0.4, 1);
+}
+#properties details.changed > summary em { opacity: 1; transform: none; }
+.fields { display: grid; gap: 10px; padding: 0 16px 16px; }
+.fields .fields { padding: 0; }
+.fields:empty { display: none; }
+.line { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; align-items: end; }
+.control { display: grid; gap: 4px; min-width: 0; }
+.control > .name { font-size: 11px; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.control.changed > .name { color: var(--on); }
+.field {
+  position: relative; display: flex; align-items: center; height: 27px; border-radius: 6px; background: var(--field);
+  box-shadow: inset 0 0 0 1px transparent; transition: background 120ms, box-shadow 120ms; min-width: 0;
+}
+.field:hover { background: var(--field-hover); }
+.field:focus-within { background: var(--field); box-shadow: inset 0 0 0 1.5px var(--on); }
+.field.wrong { animation: wrong 260ms; box-shadow: inset 0 0 0 1.5px #e5484d; }
+@keyframes wrong { 25% { transform: translateX(-3px); } 75% { transform: translateX(3px); } }
+.field .pre {
+  flex: none; display: grid; place-items: center; min-width: 26px; height: 100%; padding-left: 2px;
+  color: var(--faint); font-size: 11px;
+}
+.field .pre.slides { cursor: ew-resize; }
+.field .pre.slides:hover { color: var(--text); }
+#properties input:not([type="radio"], [type="checkbox"]), #properties select, #properties textarea {
+  appearance: none; -webkit-appearance: none; width: 100%; min-width: 0; height: 100%; margin: 0; padding: 0 8px;
+  font: inherit; font-variant-numeric: tabular-nums; color: inherit; background: transparent; border: 0; outline: none;
+  text-overflow: ellipsis; -webkit-user-select: text; user-select: text;
+}
+#properties .pre + input { padding-left: 2px; }
+#properties textarea { display: block; padding: 6px 8px; resize: none; line-height: 1.4; }
+.field.tall { height: 52px; }
+details[open] .fields > .control > .field.tall:only-child { height: 76px; }
+#properties ::placeholder { color: var(--faint); }
+.field.auto input { color: var(--faint); }
+#properties select { padding-right: 20px; }
+.field > .down { position: absolute; right: 7px; width: 8px; height: 8px; color: var(--faint); pointer-events: none; }
+/* Puts a changed value back. It sits over the field's end. */
+#properties .back {
+  position: absolute; z-index: 1; right: 3px; top: 50%; translate: 0 -50%; display: none; place-items: center; width: 20px; height: 20px;
+  min-height: 0; padding: 0; border-radius: 4px; color: var(--on); background: var(--panel);
+}
+#properties .back svg { width: 11px; height: 11px; }
+.control.changed:hover .back, .control.changed .back:focus-visible { display: grid; }
+.control.changed .field:not(:focus-within) { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--on) 55%, transparent); }
+/* A field's usual values, behind the arrow at its end. */
+#properties select.presets { position: absolute; z-index: 1; right: 0; width: 22px; padding: 0; opacity: 0; }
+#properties .field:has(.presets) input { padding-right: 22px; }
+#properties .field:has(.presets) .back { right: 22px; }
+/* A choice with few answers. */
+.choice { position: relative; display: flex; height: 27px; padding: 2px; border-radius: 6px; background: var(--field); }
+#properties .choice button {
+  flex: 1; display: grid; place-items: center; min-width: 0; min-height: 0; height: 100%; padding: 0 2px; border-radius: 5px;
+  color: var(--quiet); font-size: 11.5px; overflow: hidden; transition: color 120ms, background 120ms;
+}
+#properties .choice button:hover { color: var(--text); background: transparent; }
+#properties .choice button[aria-pressed="true"] { color: var(--text); background: var(--thumb); box-shadow: 0 1px 2px rgb(0 0 0 / 0.18); }
+.control.changed .choice button[aria-pressed="true"] { color: var(--on); }
+/* Where children sit in a flex box or grid: nine places. */
+.pad { display: grid; grid-template: repeat(3, 1fr) / repeat(3, 1fr); height: 84px; padding: 5px; border-radius: 8px; background: var(--field); }
+#properties .pad button { display: grid; place-items: center; min-height: 0; padding: 0; border-radius: 5px; }
+.pad button::before { content: ""; width: 3px; height: 3px; border-radius: 2px; background: var(--faint); transition: all 180ms cubic-bezier(0.2, 0.9, 0.25, 1); }
+.pad button:hover::before { width: 7px; height: 7px; background: var(--text); }
+.pad button[aria-pressed="true"]::before { width: 13px; height: 13px; border-radius: 3.5px; background: var(--on); }
+.beside { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; }
+.beside > .fields { padding: 0; gap: 8px; align-content: space-between; }
+/* Margin, border, padding and size, nested as they are on the page. */
+.box { position: relative; display: grid; grid-template: 22px 1fr 22px / 34px 1fr 34px; border-radius: 8px; transition: background 140ms; }
+.box.margin { background: color-mix(in srgb, #f5a524 13%, transparent); }
+.box.border { background: color-mix(in srgb, #f5d90a 15%, transparent); }
+.box.padding { background: color-mix(in srgb, #30a46c 19%, transparent); border-radius: 6px; }
+.box.content { display: grid; grid-template: none; place-items: center; min-height: 26px; background: color-mix(in srgb, var(--on) 24%, transparent); border-radius: 5px; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
+.box > .tag { position: absolute; left: 6px; top: 4px; font-size: 9.5px; color: var(--quiet); pointer-events: none; }
+.box > .control { align-self: center; }
+.box > .control:nth-of-type(1) { grid-area: 1 / 2; } .box > .control:nth-of-type(2) { grid-area: 2 / 3; }
+.box > .control:nth-of-type(3) { grid-area: 3 / 2; } .box > .control:nth-of-type(4) { grid-area: 2 / 1; }
+.box > .box { grid-area: 2 / 2; }
+.box .field { height: 20px; background: transparent; width: 34px; margin: auto; }
+.box .field:hover { background: var(--field-hover); }
+#properties .box input { padding: 0 1px; text-align: center; font-size: 11px; }
+#properties .box input:not(:focus) { cursor: ew-resize; }
+#properties .box .back { display: none; }
+.box .control.changed input { color: var(--on); font-weight: 600; }
+.box .control.changed .field:not(:focus-within) { box-shadow: none; }
+/* Colors */
+#properties .swatch {
+  flex: none; width: 17px; height: 17px; min-height: 0; margin: 0 2px 0 5px; padding: 0; border-radius: 4px; overflow: hidden;
+  background: repeating-conic-gradient(#bbb 0 25%, #fff 0 50%) 0 0 / 8px 8px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 18%, transparent); transition: scale 140ms;
+}
+#properties .swatch:hover { scale: 1.12; }
+.swatch::before { content: ""; display: block; width: 100%; height: 100%; background: var(--color); box-shadow: inset 0 0 0 1px rgb(128 128 128 / 0.35); border-radius: inherit; }
+#properties .field .alpha { flex: none; width: 44px; padding: 0 6px 0 4px; text-align: right; box-shadow: -1px 0 var(--rule); }
+#picker { width: 232px; padding: 10px; display: grid; gap: 10px; }
+#plane {
+  position: relative; height: 148px; border-radius: 7px; cursor: crosshair; touch-action: none;
+  background: linear-gradient(transparent, #000), linear-gradient(to right, #fff, hsl(var(--hue) 100% 50%));
+}
+#picker .dot {
+  position: absolute; width: 14px; height: 14px; margin: -7px; border-radius: 50%; pointer-events: none;
+  border: 2px solid #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.3), 0 1px 4px rgb(0 0 0 / 0.4);
+}
+#picker .slide { position: relative; height: 12px; border-radius: 6px; touch-action: none; }
+#picker .slide .dot { top: 6px; }
+#hue { background: linear-gradient(to right, red, #ff0, lime, cyan, blue, #f0f, red); }
+#alpha { background: linear-gradient(to right, transparent, var(--solid)), repeating-conic-gradient(#bbb 0 25%, #fff 0 50%) 0 0 / 8px 8px; }
+#picker :focus-visible { outline-offset: 2px; }
+#used { display: flex; flex-wrap: wrap; gap: 6px; }
+#used:empty { display: none; }
+#used .swatch { width: 19px; height: 19px; min-height: 0; padding: 0; border-radius: 5px; overflow: hidden; background: repeating-conic-gradient(#bbb 0 25%, #fff 0 50%) 0 0 / 8px 8px; }
+/* Shadows, and every property by name. */
+.shadow { display: grid; gap: 6px; padding: 8px; border-radius: 8px; box-shadow: inset 0 0 0 1px var(--rule); }
+.shadow .line { gap: 5px; }
+.shadow .field .pre { min-width: 19px; }
+#properties .text-button { justify-self: start; padding: 2px 8px; min-height: 24px; color: var(--quiet); font-size: 11.5px; background: var(--field); }
+#properties .text-button:hover { color: var(--text); background: var(--field-hover); }
+.named { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 8px; align-items: center; }
+.named > .name { font: 10.5px ui-monospace, monospace; }
+.empty { color: var(--faint); margin: 0; }
+@media (prefers-reduced-motion: reduce) { #properties *, #properties { transition: none !important; animation: none !important; } }
+.spilling {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 5px 5px 9px;
+  border-radius: 7px; border: 1px dashed color-mix(in srgb, var(--on) 60%, transparent);
+  background: color-mix(in srgb, var(--on) 8%, transparent); font-size: 11.5px;
+}
+#properties .spilling .text-button { color: #fff; background: var(--on); white-space: nowrap; }
+/* What the code itself doesn't show about a change. */
+#unwritten {
+  position: relative; flex: none; margin: 0; padding: 10px 16px; border-top: 1px solid var(--rule);
+  font-size: 11px; line-height: 1.45; color: var(--quiet);
+}
+#unwritten[hidden] { display: none; }

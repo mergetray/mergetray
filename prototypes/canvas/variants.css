@@ -1,0 +1,59 @@
+/* Stand-in takes. A is the page as it is. Real variants would be real code. */
+
+/* Website, B "Split": headline beside the module, figures full width. */
+html[data-variant="b"] .intro { text-align: left; }
+html[data-variant="b"] :is(.harnesses, .typed-sizer, .typed-live) { text-align: left; }
+html[data-variant="b"] .harnesses-list { justify-content: flex-start; }
+html[data-variant="b"] .beat { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+html[data-variant="b"] .beat-text { max-width: 640px; }
+html[data-variant="b"] .beat-text h3 { font-size: 28px; }
+@media (min-width: 900px) {
+  html[data-variant="b"] .landing > .intro {
+    max-width: 1280px;
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    grid-template-rows: 1fr auto auto 1fr;
+    column-gap: 40px;
+  }
+  html[data-variant="b"] .intro h1 { grid-area: 2 / 1; font-size: 60px; }
+  html[data-variant="b"] .intro .tagline { grid-area: 3 / 1; margin-inline: 0; }
+  html[data-variant="b"] .intro #module { grid-area: 1 / 2 / 5 / 3; }
+}
+
+/* Website, C "Editorial": serif, square, green, figure first. */
+html[data-variant="c"]:has(.landing) {
+  --accent: #7fd0aa;
+  --accent-soft: #7fd0aa33;
+  --glow: #14211b;
+  --glow-color: #5fb891;
+}
+/* Plain colors: the 3D module reads --accent and can't parse light-dark(). */
+@media (prefers-color-scheme: light) {
+  html[data-variant="c"]:has(.landing) {
+    --accent: #17694c;
+    --accent-soft: #17694c33;
+    --glow: #e6f2ec;
+  }
+}
+html[data-variant="c"] .landing :is(h1, h2, h3) {
+  font-family: ui-serif, "New York", Georgia, serif;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+html[data-variant="c"] .intro h1 { font-size: clamp(48px, 9vw, 112px); line-height: 1; }
+html[data-variant="c"] .beat-text h3 { font-size: 26px; }
+html[data-variant="c"] .how-figure { border-radius: 4px; }
+html[data-variant="c"] .site-nav a.nav-cta { border-radius: 2px; }
+@media (min-width: 900px) {
+  html[data-variant="c"] .beat { grid-template-columns: minmax(0, 1fr) minmax(190px, 230px); }
+  html[data-variant="c"] .beat-text { order: 2; }
+}
+
+/* The app: B "Compact", C "Soft". */
+html[data-variant="b"]:has(#root) { --sidebar-width: 216px; --radius: 3px; --radius-large: 4px; }
+html[data-variant="c"]:has(#root) {
+  --sidebar-width: 300px;
+  --radius: 14px;
+  --radius-large: 22px;
+  --accent: light-dark(#17694c, #7fd0aa);
+}

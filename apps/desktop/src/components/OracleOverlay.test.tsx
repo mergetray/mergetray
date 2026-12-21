@@ -150,6 +150,8 @@ describe("OracleOverlay", () => {
   beforeEach(async () => {
     localStorage.clear();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    // Close instantly by default; the poof test turns motion back on.
+    setReducedMotion(true);
     for (const method of ["showPopover", "hidePopover"]) {
       Object.defineProperty(HTMLElement.prototype, method, {
         configurable: true,
@@ -189,6 +191,81 @@ describe("OracleOverlay", () => {
       root.unmount();
     });
     host.remove();
+    // Poof clouds clear on a timer; don't let them leak into the next test.
+    for (const layer of document.querySelectorAll(".poof-smoke")) layer.remove();
+  });
+
+  function setReducedMotion(reduce: boolean) {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: reduce && query.includes("prefers-reduced-motion"),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }));
+  }
+
+  const flyoutEl = () => host.querySelector<HTMLElement>('aside[aria-label="Dingus the Oracle"]');
+
+  /** Play every running animation on the flyout to its end and let the close settle. */
+  async function finishPoof() {
+    const flyout = flyoutEl();
+    expect(flyout).not.toBeNull();
+    await act(async () => {
+      for (const animation of flyout?.getAnimations() ?? []) animation.finish();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  it("poofs the flyout away, then unmounts it and hands focus back to the FAB", async () => {
+    setReducedMotion(false);
+    renderOverlay();
+    const fab = host.querySelector<HTMLButtonElement>('button[aria-label^="Open Dingus"]');
+    fab?.focus();
+    click(fab);
+    expect(flyoutEl()?.contains(document.activeElement)).toBe(true);
+
+    click(host.querySelector('button[aria-label="Close Oracle"]'));
+    // Still on screen while the puff plays, but already closed: inert, and focus is back on the FAB.
+    const closing = flyoutEl();
+    expect(closing).not.toBeNull();
+    expect(fab?.getAttribute("aria-expanded")).toBe("false");
+    expect(closing?.inert).toBe(true);
+    expect(document.activeElement).toBe(fab);
+
+    await finishPoof();
+    expect(flyoutEl()).toBeNull();
+    expect(document.activeElement).toBe(fab);
+  });
+
+  it("keeps the flyout when reopened mid-poof, and only the last close unmounts it", async () => {
+    setReducedMotion(false);
+    renderOverlay();
+    const fab = host.querySelector<HTMLButtonElement>('button[aria-label^="Open Dingus"]');
+    fab?.focus();
+    click(fab);
+    const flyout = flyoutEl();
+
+    click(host.querySelector('button[aria-label="Close Oracle"]'));
+    // Reopening mid-poof keeps the same window, usable again.
+    click(fab);
+    expect(fab?.getAttribute("aria-expanded")).toBe("true");
+    expect(flyoutEl()).toBe(flyout);
+    expect(flyout?.style.pointerEvents).toBe("");
+    expect(flyout?.inert).toBe(false);
+    expect(flyout?.contains(document.activeElement)).toBe(true);
+
+    // The cancelled first poof settles without unmounting the reopened window.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(flyoutEl()).toBe(flyout);
+
+    // Closing again: only this poof takes it away.
+    click(host.querySelector('button[aria-label="Close Oracle"]'));
+    expect(flyoutEl()).toBe(flyout);
+    await finishPoof();
+    expect(flyoutEl()).toBeNull();
+    expect(document.activeElement).toBe(fab);
   });
 
   function renderOverlay() {

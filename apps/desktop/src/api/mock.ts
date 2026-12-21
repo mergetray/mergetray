@@ -3593,6 +3593,18 @@ function execute(action: Action, notify = true): ActionOutcome {
         const archived = streams.filter(
           (stream) => stream.repositoryId === action.repositoryId && stream.attention === "done",
         );
+        // Every worktree of the repository in MergeTray's folder goes, changes and all.
+        const keptWorktrees = archived.filter((stream) => {
+          const environment = environments.get(stream.id);
+          return environment?.state === "active" && environment.kind === "worktree";
+        }).length;
+        const strayCount = strayWorktrees.filter(
+          (entry) => entry.repositoryId === action.repositoryId && entry.kind === "orphaned",
+        ).length;
+        strayWorktrees = strayWorktrees.filter(
+          (entry) => entry.repositoryId !== action.repositoryId,
+        );
+        const worktreesRemoved = keptWorktrees + strayCount;
         let archivedStreamsRemoved = 0;
         if (action.removeArchivedStreams) {
           const removedIds = new Set(archived.map((stream) => stream.id));
@@ -3625,6 +3637,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           type: "repository_removed",
           repository: { ...view.repository },
           archivedStreamsRemoved,
+          worktreesRemoved,
         };
       }
       case "set_repository_agent_config_trust": {
@@ -4544,7 +4557,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           executionPolicy: { kind: "ordinary" },
           provider: action.provider ?? settings.defaultAgent ?? "codex",
           streamId: stream.id,
-          prompt: `Set up the Build and Preview tab preview for ${repositoryLabel(repository)}`,
+          prompt: `Set up the Design tab preview for ${repositoryLabel(repository)}`,
           files: [],
           model: null,
           effort: null,
@@ -4575,6 +4588,8 @@ function execute(action: Action, notify = true): ActionOutcome {
         }
         return { type: "repository_commands_saved", repository: { ...repository } };
       }
+      case "edit_page_styles":
+        return fail({ kind: "invalid", message: "The browser preview can't write files." });
       case "stop_preview": {
         const stream = findStream(action.streamId);
         const running = runningPreview(stream.id);
@@ -8392,6 +8407,7 @@ export const mockBackend: Backend = {
     return () => listeners.delete(listener);
   },
   onStreamGitChanged: () => Promise.resolve(() => undefined),
+  onStreamFilesChanged: () => Promise.resolve(() => undefined),
   // The browser preview has no URL scheme, command line, notifications, or app menu.
   onLink: () => Promise.resolve(() => undefined),
 
