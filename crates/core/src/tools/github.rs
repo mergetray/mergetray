@@ -376,8 +376,9 @@ pub trait GitHub: Send + Sync + Debug {
             detail: format!("This GitHub adapter cannot read {path}."),
         })
     }
-    /// An avatar image's bytes, from an address GitHub gave as an `avatarUrl`.
-    fn avatar(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+    /// An image's bytes from an https address: an `avatarUrl` GitHub gave, or
+    /// an image in a comment. The caller checks the address first.
+    fn image(&self, url: &str) -> Result<Vec<u8>, SourceError> {
         Err(SourceError::Parse {
             detail: format!("This GitHub adapter cannot fetch {url}."),
         })
@@ -390,6 +391,12 @@ pub trait GitHub: Send + Sync + Debug {
         }
     }
 }
+
+/// The largest image [`GitHub::image`] downloads: larger than any comment
+/// image GitHub would show inline.
+pub(crate) const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// How long [`GitHub::image`] waits for an image.
+const IMAGE_TIMEOUT_SECONDS: u64 = 10;
 
 /// How many open pull requests a repository listing returns at most.
 pub const OPEN_PULL_REQUEST_LIMIT: u32 = 200;
@@ -1239,9 +1246,14 @@ impl GitHub for GhCli {
         Ok(children)
     }
 
-    fn avatar(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+    fn image(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+        // `gh api` sends the user's token only to GitHub's own hosts. Comment
+        // images can come from any server, so the download stops as soon as
+        // it passes the size limit, and a slow server gives up sooner.
         self.invocation()?
             .args(["api", url])
+            .max_stdout(MAX_IMAGE_BYTES)
+            .timeout(Duration::from_secs(IMAGE_TIMEOUT_SECONDS))
             .run_bytes()
             .map_err(|source| classify_failure(url, source))
     }

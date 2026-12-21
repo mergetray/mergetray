@@ -401,6 +401,7 @@ fn main() {
             commands::session_detail,
             commands::session_image,
             commands::pull_request_avatar,
+            commands::comment_image,
             commands::session_file_path,
             commands::reveal_path,
             commands::context_image,

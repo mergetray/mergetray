@@ -221,14 +221,14 @@ fn avatars_come_from_github_as_data_urls_fetched_once() {
     let h = harness();
     let _previous = h
         .github
-        .avatars
+        .images
         .lock()
         .unwrap()
         .insert(AVATAR.to_owned(), b"\x89PNG\r\n\x1a\n".to_vec());
     let first = h.core.pull_request_avatar(AVATAR).unwrap();
     assert_eq!(first, "data:image/png;base64,iVBORw0KGgo=");
     assert_eq!(h.core.pull_request_avatar(AVATAR).unwrap(), first);
-    assert_eq!(*h.github.avatar_reads.lock().unwrap(), [AVATAR]);
+    assert_eq!(*h.github.image_reads.lock().unwrap(), [AVATAR]);
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn avatars_come_only_from_githubs_avatar_host() {
         let error = h.core.pull_request_avatar(url).unwrap_err();
         assert!(error.to_string().contains("avatar"), "{url}: {error}");
     }
-    assert!(h.github.avatar_reads.lock().unwrap().is_empty());
+    assert!(h.github.image_reads.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -254,12 +254,81 @@ fn avatars_that_are_not_images_or_fail_are_errors() {
     let h = harness();
     let _previous = h
         .github
-        .avatars
+        .images
         .lock()
         .unwrap()
         .insert(AVATAR.to_owned(), b"<html>Not found</html>".to_vec());
     assert!(h.core.pull_request_avatar(AVATAR).is_err());
     let missing = "https://avatars.githubusercontent.com/u/2?s=64";
     assert!(h.core.pull_request_avatar(missing).is_err());
-    assert_eq!(*h.github.avatar_reads.lock().unwrap(), [AVATAR, missing]);
+    assert_eq!(*h.github.image_reads.lock().unwrap(), [AVATAR, missing]);
+}
+
+const COMMENT_IMAGE: &str = "https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-dark.gif";
+
+#[test]
+fn comment_images_come_through_the_core_as_data_urls_fetched_once() {
+    let h = harness();
+    let _previous = h
+        .github
+        .images
+        .lock()
+        .unwrap()
+        .insert(COMMENT_IMAGE.to_owned(), b"GIF89a".to_vec());
+    let first = h.core.comment_image(COMMENT_IMAGE).unwrap();
+    assert_eq!(first, "data:image/gif;base64,R0lGODlh");
+    assert_eq!(h.core.comment_image(COMMENT_IMAGE).unwrap(), first);
+    assert_eq!(*h.github.image_reads.lock().unwrap(), [COMMENT_IMAGE]);
+}
+
+#[test]
+fn comment_images_come_only_from_public_https_hosts() {
+    let h = harness();
+    for url in [
+        "http://storage.googleapis.com/a.gif",
+        "https://someone@example.com/a.gif",
+        "https://example.com:8443/a.gif",
+        "https://localhost/a.gif",
+        "https://127.0.0.1/a.gif",
+        "https://192.168.1.10/a.gif",
+        "https://[::1]/a.gif",
+        "https://intranet/a.gif",
+        "https://printer.local/a.gif",
+        "file:///etc/hosts",
+        "data:image/gif;base64,R0lGODlh",
+        "not a url",
+    ] {
+        let error = h.core.comment_image(url).unwrap_err();
+        assert!(error.to_string().contains("image"), "{url}: {error}");
+    }
+    assert!(h.github.image_reads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn comment_images_that_are_not_images_too_big_or_fail_are_errors() {
+    let h = harness();
+    let page = "https://example.com/page.gif";
+    let huge = "https://example.com/huge.png";
+    let svg = "https://example.com/icon.svg";
+    {
+        let mut images = h.github.images.lock().unwrap();
+        let _page = images.insert(page.to_owned(), b"<html>Not found</html>".to_vec());
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(11 * 1024 * 1024, 0);
+        let _huge = images.insert(huge.to_owned(), big);
+        let _svg = images.insert(
+            svg.to_owned(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec(),
+        );
+    }
+    let missing = "https://example.com/missing.png";
+    for url in [page, huge, svg, missing] {
+        assert!(h.core.comment_image(url).is_err(), "{url}");
+    }
+    // Failures aren't cached, so a later view can try again.
+    assert!(h.core.comment_image(missing).is_err());
+    assert_eq!(
+        *h.github.image_reads.lock().unwrap(),
+        [page, huge, svg, missing, missing]
+    );
 }

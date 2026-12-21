@@ -204,6 +204,8 @@ pub struct Core {
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
     /// GitHub avatars fetched this run, for the pull request page.
     pub(crate) avatars: Mutex<crate::pulls::AvatarCache>,
+    /// Images in pull request comments fetched this run.
+    pub(crate) comment_images: Mutex<crate::pulls::CommentImageCache>,
     stopping: AtomicBool,
     terminal_events: Sender<TerminalMessage>,
     terminal_persister: Mutex<Option<thread::JoinHandle<()>>>,
@@ -404,6 +406,7 @@ impl Core {
             pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
+            comment_images: Mutex::new(crate::pulls::CommentImageCache::default()),
             runner_signal,
             sync_signal,
             event_signal,
