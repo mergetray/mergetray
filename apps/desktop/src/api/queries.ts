@@ -621,6 +621,7 @@ const STREAM_CODE_ACTIONS = new Set<Action["type"]>([
   "resolve_review_threads",
   "address_pull_request_comments",
   "start_local_review",
+  "prepare_pull_request",
   "re_review_pull_request",
   "start_workflow_in_stream",
 ]);

@@ -3,4 +3,4 @@
 /**
  * A kind of job MergeTray can hand an agent.
  */
-export type AgentTaskKind = "automation_task" | "local_review" | "address_comments" | "merge_base_branch" | "rebase_branch" | "resolve_merge_conflicts" | "address_review" | "fix_failing_checks" | "review_pull_request";
+export type AgentTaskKind = "automation_task" | "local_review" | "address_comments" | "merge_base_branch" | "rebase_branch" | "resolve_merge_conflicts" | "address_review" | "fix_failing_checks" | "review_pull_request" | "prepare_pull_request";

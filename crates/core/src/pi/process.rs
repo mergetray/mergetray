@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 #[cfg(test)]
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,6 +46,8 @@ pub(crate) struct PiProcess {
     /// Commands waiting for their response, by id.
     waiting: Mutex<Waiters>,
     next_id: AtomicU64,
+    result_schema: Option<String>,
+    started_prompt: AtomicBool,
 }
 
 impl std::fmt::Debug for PiProcess {
@@ -86,6 +88,7 @@ impl PiProcess {
         spawn: &Spawn<'_>,
         session_id: SessionId,
         generation: u64,
+        result_schema: Option<String>,
         handler: IncomingHandler,
     ) -> Result<Arc<Self>, PiError> {
         let (child, stdout) = JsonlChild::spawn(spawn, "pi").map_err(PiError::Io)?;
@@ -95,6 +98,8 @@ impl PiProcess {
             child,
             waiting: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
+            result_schema,
+            started_prompt: AtomicBool::new(false),
         });
         JsonlChild::listen(
             &process,
@@ -111,6 +116,15 @@ impl PiProcess {
         )
         .map_err(PiError::Io)?;
         Ok(process)
+    }
+
+    pub(crate) fn prompt_for_turn(&self, text: &str) -> String {
+        let first = !self.started_prompt.swap(true, Ordering::SeqCst);
+        if first && let Some(schema) = &self.result_schema {
+            crate::sessions::results::append_schema_instructions(text, schema)
+        } else {
+            text.to_owned()
+        }
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -248,6 +262,7 @@ mod tests {
             &spawn,
             SessionId::generate(),
             1,
+            None,
             Arc::new(move |_, incoming| {
                 if let Incoming::Message(message) = incoming {
                     seen.lock().unwrap().send(message).unwrap();

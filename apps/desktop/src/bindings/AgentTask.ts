@@ -8,7 +8,7 @@ import type { TaskSnapshot } from "./TaskSnapshot";
 /**
  * A job to hand an agent, and what it's about.
  */
-export type AgentTask = { "kind": "address_comments", snapshot: TaskSnapshot, commentIds: Array<ReviewCommentId>, } | { "kind": "local_review", snapshot: TaskSnapshot, previousReviewId: CodeReviewId | null, } | { "kind": "automation_task", snapshot: TaskSnapshot, 
+export type AgentTask = { "kind": "address_comments", snapshot: TaskSnapshot, commentIds: Array<ReviewCommentId>, } | { "kind": "local_review", snapshot: TaskSnapshot, previousReviewId: CodeReviewId | null, } | { "kind": "prepare_pull_request", snapshot: TaskSnapshot, } | { "kind": "automation_task", snapshot: TaskSnapshot, 
 /**
  * A person chose to build, so Continue work can reuse this session.
  */

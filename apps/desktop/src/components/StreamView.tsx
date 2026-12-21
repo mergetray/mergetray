@@ -997,6 +997,10 @@ export function StreamView({
           onClose={() => {
             setCreatingPr(false);
           }}
+          onOpenSession={(sessionId) => {
+            setCreatingPr(false);
+            openSession(sessionId);
+          }}
           onCreated={() => {
             if (dock) revealToolTemporarily(dock, { value: "pull-request", label: "Pull Request" });
             selectTab("pull-request");

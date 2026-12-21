@@ -740,7 +740,13 @@ fn scripted_semi_automatic(h: &Harness, repo: RepositoryId, stream: StreamId) ->
     definition.edges = shipped.definition.edges;
     definition.nodes = shipped.definition.nodes;
     for node in &mut definition.nodes {
-        if let NodeBody::AgentTask { instructions, .. } = &mut node.body {
+        if let NodeBody::AgentTask {
+            instructions,
+            purpose,
+            ..
+        } = &mut node.body
+            && *purpose != Some(AgentTaskKind::PreparePullRequest)
+        {
             ASK.clone_into(instructions);
         }
     }
@@ -811,7 +817,15 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
         .collect();
     assert_eq!(
         order,
-        ["build", "review", "check", "fix", "review", "check"]
+        [
+            "build",
+            "review",
+            "check",
+            "fix",
+            "review",
+            "check",
+            "prepare-pr"
+        ]
     );
     let mut by_node: BTreeMap<&str, Vec<SessionId>> = BTreeMap::new();
     let mut sessions = std::collections::HashSet::new();
@@ -838,7 +852,7 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
         review_sessions[0], review_sessions[1],
         "re-review should reuse the review session"
     );
-    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions.len(), 4);
 
     // Codex ran its own checks, so there's nothing to remind about.
     assert_eq!(stopped.unchecked_fixes, None);

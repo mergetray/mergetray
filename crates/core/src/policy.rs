@@ -210,6 +210,7 @@ impl Action {
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
             | Action::LinkPullRequest { stream_id, .. }
+            | Action::PreparePullRequest { stream_id, .. }
             | Action::CreatePullRequest { stream_id, .. }
             | Action::MergePullRequest { stream_id, .. }
             | Action::DismissReviewThreads { stream_id, .. }

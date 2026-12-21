@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-Open **Settings → Agents** to see which coding agents MergeTray finds on your Mac and choose the default for new sessions and workflows that leave the agent unspecified. MergeTray also uses this agent to suggest stream and session titles and draft pull request descriptions. When Antigravity is the default, the first installed of Codex, Claude Code, and Pi handles those background requests. When starting a session, use the **Agent** and model controls to choose what runs that conversation.
+Open **Settings → Agents** to see which coding agents MergeTray finds on your Mac and choose the default for new sessions and workflows that leave the agent unspecified. MergeTray also uses this agent to suggest stream and session titles and prepare pull requests. When Antigravity is the default, it handles pull request preparation directly in a worktree session, while the first installed of Codex, Claude Code, and Pi handles background title suggestions. When starting a session, use the **Agent** and model controls to choose what runs that conversation.
 
 If your default agent is missing, Settings still shows it as the default. Reinstall it or select **Make default** for another installed agent.
 
