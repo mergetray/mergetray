@@ -1008,7 +1008,8 @@ export function StreamView({
         />
       )}
       <StreamFind key={streamId} />
-      <header className="main-toolbar stream-toolbar" data-tauri-drag-region>
+      {/* "deep": the whole header, not just its gaps, drags the window and zooms it on double-click. */}
+      <header className="main-toolbar stream-toolbar" data-tauri-drag-region="deep">
         {chrome}
         <div className="stream-heading">
           <div className="stream-heading-row">
@@ -1248,7 +1249,8 @@ function StreamTitle({ streamId, title }: { streamId: StreamId; title: string })
 function StreamFrame({ chrome, children }: { chrome: ReactNode; children: ReactNode }) {
   return (
     <div className="stream-layout">
-      <header className="main-toolbar" data-tauri-drag-region>
+      {/* "deep", like the loaded stream's header, so double-clicking it behaves the same. */}
+      <header className="main-toolbar" data-tauri-drag-region="deep">
         {chrome}
       </header>
       <div className="main-body">{children}</div>
