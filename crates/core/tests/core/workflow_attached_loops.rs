@@ -827,18 +827,14 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
             "prepare-pr"
         ]
     );
-    let mut by_node: BTreeMap<&str, Vec<SessionId>> = BTreeMap::new();
-    let mut sessions = std::collections::HashSet::new();
+    assert_eq!(fixer, builder);
+    assert_ne!(first, builder);
+    assert_eq!(second, first);
     for step in &stopped.steps {
         let Some(session) = step.session_id else {
             continue;
         };
         assert!(step.automatic, "{} was started by a person", step.node_id);
-        let _inserted = sessions.insert(session);
-        by_node
-            .entry(step.node_id.as_str())
-            .or_default()
-            .push(session);
         assert_eq!(
             h.session(session).summary.session.execution_policy,
             ExecutionPolicy::WorktreeOnly,
@@ -846,13 +842,14 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
             step.node_id
         );
     }
-    let review_sessions = &by_node["review"];
-    assert_eq!(review_sessions.len(), 2);
-    assert_eq!(
-        review_sessions[0], review_sessions[1],
-        "re-review should reuse the review session"
-    );
-    assert_eq!(sessions.len(), 4);
+    let preparer = stopped
+        .steps
+        .iter()
+        .find(|step| step.node_id == "prepare-pr")
+        .and_then(|step| step.session_id)
+        .unwrap();
+    assert_ne!(preparer, builder);
+    assert_ne!(preparer, first);
 
     // Codex ran its own checks, so there's nothing to remind about.
     assert_eq!(stopped.unchecked_fixes, None);

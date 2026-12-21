@@ -236,7 +236,7 @@ export function App() {
   const toggleSidebar = () => {
     setSidebarOpen(flipSidebar);
   };
-  // Build and Preview hides the sidebar without saving that, and leaving it
+  // Design hides the sidebar without saving that, and leaving it
   // puts back whatever was showing when it opened.
   const sidebarBeforePreview = useRef<boolean | null>(null);
   const maximizePreview = (maximized: boolean) => {
@@ -761,6 +761,11 @@ export function App() {
           {chrome}
         </div>
       )}
+      {
+        // With the sidebar hidden, the window buttons get a bar of their own across
+        // the top. It stays mounted, collapsed, so showing and hiding it can animate.
+        backend.kind !== "mock" && <div className="app-titlebar" data-tauri-drag-region />
+      }
       <div className="sidebar-slot" inert={!sidebarOpen}>
         <Sidebar
           creatingStream={createStream.isPending}

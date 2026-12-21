@@ -196,7 +196,7 @@ pub struct OracleConfig {
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum AlphaFeature {
-    /// Expand Build & Preview and temporarily hide the sidebar.
+    /// Expand Design and temporarily hide the sidebar.
     ExpandBuildPreview,
     /// Split sidebar streams into Planning and Delivery sections.
     SplitAttentionByPhase,

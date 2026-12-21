@@ -94,7 +94,7 @@ or store provider credentials; it runs your installed `git`, `gh`, `codex`,
   in Finder; inside a session, file links and inline screenshots
   (`session_image`) are validated by the Rust core for symlink-free worktree
   containment, and agent messages cannot authorize out-of-worktree image reads.
-- **Isolated preview webview.** Build & Preview pages run in a separate child
+- **Isolated preview webview.** Design pages run in a separate child
   webview with its own persistent `WKWebsiteDataStore` on macOS 14+ (falling
   back to a non-persistent ephemeral store rather than the default store if ever
   built and run on an older macOS), no Tauri IPC capabilities,

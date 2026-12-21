@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { apiErrorOf, backend } from "../api";
 import type { PreviewBounds, PreviewView } from "../api/backend";
 import { windowLabelOf } from "../lib/panelWindows";
+import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "../lib/previewCanvas";
 import { readStored, writeStored } from "../lib/storage";
 import { useDispatch, useStreamPreview } from "../api/queries";
 import type { SessionId } from "../bindings/SessionId";
@@ -116,51 +117,37 @@ export function BuildPreviewTab({
       <TerminalIcon />
     </IconButton>
   );
-  const startButton = (
-    <IconButton
-      variant="outline"
-      size="standard"
-      label="Start"
-      title={startTitle}
-      loading={phase === "setting_up" || (dispatch.isPending && !owned)}
-      disabled={!canStart}
-      onClick={start}
-    >
-      <PlayIcon />
-    </IconButton>
-  );
-  const emptyHasStart =
-    repository !== undefined &&
-    (phase === "not_configured" ||
-      phase === "stopped" ||
-      phase === "unavailable" ||
-      phase === "setting_up");
-  const controls = (hasPage: boolean) => (
+  const stopping = dispatch.isPending && dispatch.variables.type === "stop_preview";
+  const settingUp = phase === "setting_up" || (dispatch.isPending && !owned);
+  const teardown = repository?.previewTeardownCommand;
+  const controls = (
     <>
-      {/* One button that starts the preview or tears it down. While cleanup is
-          needed, the cleanup form below takes over. While the empty state
-          already shows "Start the preview", don't duplicate the play icon here. */}
-      {phase === "cleanup_required" ? null : owned ? (
-        <IconButton
+      {/* One button that starts the preview or shuts it down. While cleanup is
+          needed, the cleanup form below takes over. */}
+      {phase !== "cleanup_required" && (
+        <Button
           variant="outline"
-          size="standard"
-          label="Teardown"
-          title={
-            repository?.previewTeardownCommand
-              ? `Teardown: ${repository.previewTeardownCommand}`
-              : "Teardown: stop the preview process"
-          }
-          loading={dispatch.isPending && dispatch.variables.type === "stop_preview"}
-          disabled={dispatch.isPending}
+          className="preview-power"
+          title={owned ? (teardown ? `Shutdown: ${teardown}` : "Stop the preview") : startTitle}
+          loading={stopping || settingUp}
+          disabled={owned ? dispatch.isPending : !canStart}
+          iconLeft={owned ? <StopIcon /> : <PlayIcon />}
           onClick={() => {
-            run({ type: "stop_preview", streamId, teardownCommand: null });
+            if (owned) run({ type: "stop_preview", streamId, teardownCommand: null });
+            else start();
           }}
         >
-          <StopIcon />
-        </IconButton>
-      ) : hasPage || !emptyHasStart ? (
-        startButton
-      ) : null}
+          {/* Both are there, one of them closed, so the width can move between them. */}
+          <span className="inline-flex">
+            <span className="preview-power-name" aria-hidden={owned}>
+              <span>Start</span>
+            </span>
+            <span className="preview-power-name" aria-hidden={!owned}>
+              <span>Shutdown</span>
+            </span>
+          </span>
+        </Button>
+      )}
       {phase !== "cleanup_required" && output}
     </>
   );
@@ -428,7 +415,7 @@ interface PreviewBrowserProps {
   stopped: boolean | undefined;
   url: string;
   detectedUrl: string;
-  controls: (hasPage: boolean) => ReactNode;
+  controls: ReactNode;
   /** Shown above a page while one is open. */
   status: ReactNode;
   /** Shown above the page or the empty state. */
@@ -438,17 +425,18 @@ interface PreviewBrowserProps {
 }
 
 /** Viewport sizes the page can be shown at; desktop fills the tab. */
+/** The sizes the browser preview shows a page at. The canvas has its own. */
+type PreviewDevice = "desktop" | "tablet" | "mobile";
 const devices = {
   desktop: null,
   tablet: { width: 768, height: 1024 },
   mobile: { width: 390, height: 844 },
-} as const;
-type Device = keyof typeof devices;
+} as const satisfies Record<PreviewDevice, { width: number; height: number } | null>;
 const deviceOptions = [
   { value: "desktop", label: "Desktop", icon: <MonitorIcon /> },
   { value: "tablet", label: "Tablet", icon: <TabletIcon /> },
   { value: "mobile", label: "Mobile", icon: <PhoneIcon /> },
-] satisfies { value: Device; label: string; icon: ReactNode }[];
+] satisfies { value: PreviewDevice; label: string; icon: ReactNode }[];
 
 /** A browser whose address is independent of the environment lifecycle. */
 function PreviewBrowser({
@@ -475,10 +463,23 @@ function PreviewBrowser({
   const frame = useRef<HTMLIFrameElement>(null);
   const [address, setAddress] = useState(initial);
   const [current, setCurrent] = useState(initial);
-  const [page, setPage] = useState({ src: initial, load: 0 });
+  // How the canvas was left in this stream, kept here because the canvas's own
+  // address, and so its storage, is new each time the app starts.
+  const lookKey = `mergetray.preview-look.${streamId}`;
+  const [look, setLook] = useState(() => readStored(lookKey) ?? "");
+  // `look` is how it opens; the canvas takes it from there.
+  const [page, setPage] = useState({ src: initial, load: 0, look });
   const [refused, setRefused] = useState(false);
-  const [device, setDevice] = useState<Device>("desktop");
-  const size = devices[device];
+  const [device, setDevice] = useState<PreviewDevice>("desktop");
+  const view = backend.previewView;
+  // The native view shows the page on the canvas, once its port is known.
+  const [canvas, setCanvas] = useState<number | null>(null);
+  const [canvasError, setCanvasError] = useState<unknown>(null);
+  useEffect(() => {
+    view?.canvasPort().then(setCanvas, setCanvasError);
+  }, [view]);
+  // The canvas fills the tab and sizes the page itself.
+  const size = view ? null : devices[device];
   const frameStyle = size === null ? undefined : { width: size.width, maxHeight: size.height };
   const [wasStopped, setWasStopped] = useState(stopped);
   if (stopped !== wasStopped) {
@@ -486,7 +487,7 @@ function PreviewBrowser({
     if (stopped && wasStopped === false) {
       setManual(false);
       setSource("");
-      setPage({ src: "", load: page.load + 1 });
+      setPage({ src: "", load: page.load + 1, look });
       setCurrent("");
       setAddress("");
       writeStored(storageKey, "");
@@ -497,7 +498,7 @@ function PreviewBrowser({
     if (!manual) {
       setAddress(url);
       setCurrent(url);
-      setPage({ src: url, load: page.load + 1 });
+      setPage({ src: url, load: page.load + 1, look });
     }
   }
   // A running preview's own address opens by itself, once per address, unless
@@ -517,7 +518,7 @@ function PreviewBrowser({
     writeStored(storageKey, "");
     setAddress(detected.href);
     setCurrent(detected.href);
-    setPage({ src: detected.href, load: page.load + 1 });
+    setPage({ src: detected.href, load: page.load + 1, look });
   }
   const open = (next: URL) => {
     setManual(true);
@@ -525,9 +526,8 @@ function PreviewBrowser({
     setRefused(false);
     setAddress(next.href);
     setCurrent(next.href);
-    setPage({ src: next.href, load: page.load + 1 });
+    setPage({ src: next.href, load: page.load + 1, look });
   };
-  const view = backend.previewView;
   const command = (action: "read" | "reload" | "back" | "forward") => {
     if (view) {
       // The native view reports its own address; there is nothing to read.
@@ -630,17 +630,20 @@ function PreviewBrowser({
         noAutoCorrect
         className="design-address flex-1"
       />
-      <SegmentedControl
-        value={device}
-        onChange={setDevice}
-        options={deviceOptions}
-        label="Device"
-        size="standard"
-        iconOnly
-        className="flex-none"
-      />
+      {/* The canvas has the sizes in its own bar. */}
+      {!view && (
+        <SegmentedControl
+          value={device}
+          onChange={setDevice}
+          options={deviceOptions}
+          label="Device"
+          size="standard"
+          iconOnly
+          className="flex-none"
+        />
+      )}
       <div className="flex flex-none items-center gap-2 pl-2">
-        {controls(Boolean(page.src))}
+        {controls}
         {/* With a configured or chosen URL, the detected one opens only when asked. */}
         {detectedUrl &&
           (manual || url !== detectedUrl) &&
@@ -664,16 +667,25 @@ function PreviewBrowser({
       {toolbar === undefined ? controlsForm : toolbar && createPortal(controlsForm, toolbar)}
       {refused && <p className="design-refused">Enter an http:// or https:// address.</p>}
       {notice}
+      {canvasError !== null && <ErrorNotice error={apiErrorOf(canvasError)} />}
       {page.src && status}
       <div className="design-stage">
         {page.src && view ? (
           <NativePage
             view={view}
-            src={page.src}
+            src={canvas === null ? null : canvasAddress(canvas, page.src, page.look, streamId)}
             load={page.load}
             style={frameStyle}
             onLocation={(url) => {
-              const next = parsed(url);
+              // The address is still the page's own, and the next page opens
+              // looking the way this one does.
+              if (canvas === null) return;
+              const left = canvasLook(url, canvas);
+              if (left !== null && left !== look) {
+                setLook(left);
+                writeStored(lookKey, left);
+              }
+              const next = parsed(canvasPage(url, canvas) ?? url);
               if (!next || !webAddress(next)) return;
               setCurrent(next.href);
               setAddress(next.href);
@@ -716,7 +728,8 @@ function inOrder(call: () => Promise<void>, onError?: (error: unknown) => void) 
 
 interface NativePageProps {
   view: PreviewView;
-  src: string;
+  /** Null until the canvas is ready to show the page. */
+  src: string | null;
   /** Changes to open `src` again, reloading it. */
   load: number;
   style: CSSProperties | undefined;
@@ -734,11 +747,15 @@ function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
   const located = useRef(onLocation);
   // Why opening this page failed; kept with the attempt so a new one clears it.
   const [failed, setFailed] = useState<{ attempt: string; error: unknown } | null>(null);
-  const attempt = `${String(load)} ${src}`;
+  // The pointer the canvas shows. This box is under it and gets the same mouse
+  // moves, so it shows the same one; otherwise the pointer flickers.
+  const [pointer, setPointer] = useState<{ attempt: string; cursor: string } | null>(null);
+  const attempt = `${String(load)} ${src ?? ""}`;
   useEffect(() => {
     located.current = onLocation;
   });
   useEffect(() => {
+    if (src === null) return;
     const bounds = slot.current ? visibleBounds(slot.current) : null;
     placed.current = JSON.stringify(bounds);
     inOrder(
@@ -748,6 +765,28 @@ function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
       },
     );
   }, [view, src, load]);
+  useEffect(() => {
+    let stopped = false;
+    let stop: (() => void) | undefined;
+    view
+      .onCursor((cursor) => {
+        setPointer({ attempt, cursor: canvasCursor(cursor) });
+      })
+      .then(
+        (unlisten) => {
+          if (stopped) unlisten();
+          else stop = unlisten;
+        },
+        (error: unknown) => {
+          console.warn("Preview view:", error);
+        },
+      );
+    return () => {
+      stopped = true;
+      stop?.();
+    };
+  }, [view, attempt]);
+  const cursor = pointer?.attempt === attempt ? pointer.cursor : undefined;
   useEffect(() => {
     // The window and page the slot is in: an undocked panel's are its own.
     // A window covered by another, as the main window can be by an undocked
@@ -811,11 +850,17 @@ function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
       doc.removeEventListener("animationend", schedule, true);
       doc.removeEventListener("visibilitychange", schedule);
       clearInterval(poll);
-      inOrder(() => view.close());
+      // Keep how the canvas was left, which the poll may not have seen yet.
+      const leaving = located.current;
+      inOrder(async () => {
+        const url = await view.url().catch(() => null);
+        if (url !== null && url !== last) leaving(url);
+        await view.close();
+      });
     };
   }, [view]);
   return (
-    <div ref={slot} className="design-frame" style={style}>
+    <div ref={slot} className="design-frame" style={{ ...style, cursor }}>
       {failed?.attempt === attempt && <ErrorNotice error={apiErrorOf(failed.error)} />}
     </div>
   );

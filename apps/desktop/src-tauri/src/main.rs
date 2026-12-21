@@ -13,9 +13,11 @@ mod linear_handoff;
 mod links;
 mod notifications;
 mod panel_window;
+mod preview_canvas;
 mod preview_view;
 mod quit;
 mod telemetry;
+mod undo;
 mod updater;
 #[cfg(feature = "local-updater-test")]
 mod updater_smoke;
@@ -58,6 +60,7 @@ fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<(Menu<tauri::Wry>, view_
         )?;
     }
     quit::replace_menu_item(handle, &menu)?;
+    undo::replace_menu_items(handle, &menu)?;
     let tools = view_menu::attach_to_view(handle, &menu)?;
     Ok((menu, tools))
 }
@@ -70,6 +73,8 @@ fn on_menu_event(handle: &tauri::AppHandle, event: &tauri::menu::MenuEvent) {
         );
     } else if event.id() == quit::MENU_ID {
         quit::request(handle);
+    } else if let Some(way) = undo::way(event.id().as_ref()) {
+        undo::request(handle, way);
     } else if let Some(id) = view_menu::tool_item_id(event.id().as_ref())
         && let Err(error) = handle.emit(view_menu::EVENT, id)
     {
@@ -282,6 +287,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     deps.on_open = Some(links::open_handler(mailbox, handle.clone()));
     deps.signals = agent_signals(&database);
     deps.build = build_info();
+    deps.app_version = app.package_info().version.to_string();
     deps.updater = updater::configure(app)?;
     deps.on_change = Some(ChangeNotifier(Arc::new(move || {
         if let Err(error) = handle.emit(commands::STATE_CHANGED, ()) {
@@ -312,6 +318,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             app.handle(),
             format!("Could not open the webhook port at 127.0.0.1:{port}: {error}. {recovery}"),
         );
+    }
+    if let Some(error) = runtime.remote_host_error() {
+        tracing::error!(%error, "could not start the remote access listener");
+        links::report_error(app.handle(), error);
     }
     let inbox =
         linear_handoff::Inbox::start(database.with_extension("linear.sock"), app.handle().clone())?;
@@ -420,6 +430,7 @@ fn main() {
             panel_window::window_under_pointer,
             panel_window::close_panel_window,
             panel_window::panel_window_place,
+            preview_canvas::preview_canvas_port,
             preview_view::preview_view_open,
             preview_view::preview_view_place,
             preview_view::preview_view_go,

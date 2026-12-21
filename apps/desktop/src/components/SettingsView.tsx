@@ -310,7 +310,7 @@ function GeneralSettings() {
                     alphaFeatures: toggled(settings.alphaFeatures, "expand_build_preview", on),
                   });
                 }}
-                label="Expand Build & Preview"
+                label="Expand Design"
                 disabled={busy}
               />
               <p className="text-[var(--text-muted)]">

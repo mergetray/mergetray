@@ -1,4 +1,4 @@
-//! Optional environment commands and URL discovery for Build and Preview.
+//! Optional environment commands and URL discovery for Design.
 //!
 //! A person starts the repository's preview command in a stream terminal.
 //! Resource ownership and the discovered URL survive launcher exit and app restart
@@ -47,7 +47,7 @@ pub enum PreviewSetup {
     Unavailable { reason: String },
 }
 
-/// A stream's preview, as the Build and Preview tab shows it.
+/// A stream's preview, as the Design tab shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "state",
@@ -637,7 +637,7 @@ fn validate_preview_setup(setup: &PreviewSetup) -> Result<(), CoreError> {
 /// What the setup agent is asked to do.
 fn setup_prompt(repository: &Repository) -> String {
     format!(
-        "Set up the Build and Preview tab preview for {repository}\n\n\
+        "Set up the Design tab preview for {repository}\n\n\
 Work out how to serve this repository as a local web preview from a fresh worktree. Don't edit tracked files, commit, push, or run the server.\n\n\
 Choose one shell command (run from the worktree root) that installs missing dependencies, prefers a web-only mode over desktop/native, avoids fixed-port collisions across worktrees, and prints a localhost URL (or `MERGETRAY_PREVIEW_URL=<url>`). If it starts containers or background resources, also provide an idempotent `teardownCommand` scoped with `MERGETRAY_STREAM_ID` (both receive `MERGETRAY_STREAM_ID` and `MERGETRAY_BRANCH`).\n\n\
 Call `save_preview_command` to submit your result for the person's approval (or `unavailableReason` if this repo isn't a web app), then summarize your choice in one line."

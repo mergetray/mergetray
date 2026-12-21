@@ -27,6 +27,7 @@ import type { SessionId } from "../bindings/SessionId";
 import type { StreamId } from "../bindings/StreamId";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { CodeScope } from "../bindings/CodeScope";
+import { noteHandEdit } from "../lib/handEdits";
 import { utcOffsetMinutes } from "../lib/metrics";
 import { backend } from "./index";
 import { actionFeedback } from "./actionFeedback";
@@ -53,7 +54,6 @@ export const queryKeys = {
   settings: ["settings"] as const,
   deviceIdentity: ["device-identity"] as const,
   remoteAccessState: ["remote-access-state"] as const,
-  pullRequests: ["pull-requests"] as const,
   streams: ["streams"] as const,
   oracleStream: ["oracle-stream"] as const,
   stream: (id: StreamId) => ["stream", id] as const,
@@ -108,9 +108,6 @@ export const useRemoteAccessState = () =>
     queryKey: queryKeys.remoteAccessState,
     queryFn: () => backend.remoteAccessState(),
   });
-
-export const usePullRequests = () =>
-  useQuery({ queryKey: queryKeys.pullRequests, queryFn: () => backend.listPullRequests() });
 
 function usePendingActions() {
   return useSyncExternalStore(pendingActions.subscribe, pendingActions.snapshot);
@@ -488,6 +485,21 @@ export const useCommentImage = (url: string, enabled: boolean) =>
     retry: false,
     staleTime: Infinity,
   });
+
+/** Load a GitHub image through the core, from the cache `useCommentImage` fills. */
+export function useLoadCommentImage(): (url: string) => Promise<string> {
+  const client = useQueryClient();
+  return useCallback(
+    (url: string) =>
+      client.query({
+        queryKey: queryKeys.commentImage(url),
+        queryFn: () => backend.commentImage(url),
+        retry: false,
+        staleTime: Infinity,
+      }),
+    [client],
+  );
+}
 
 /** A GitHub avatar as a data URL; null while it loads, or when there's none. */
 export const usePullRequestAvatar = (url: string | null) =>
@@ -906,7 +918,7 @@ export function useBatchDispatch() {
 /** setTimeout's longest delay is about 24.8 days; wake at least daily instead. */
 const MAX_WAKE_DELAY = 24 * 60 * 60 * 1000;
 
-const SNOOZE_WAKE_VIEWS = [queryKeys.streams, ["stream"], queryKeys.pullRequests] as const;
+const SNOOZE_WAKE_VIEWS = [queryKeys.streams, ["stream"]] as const;
 
 /**
  * Refreshes stream views when the earliest timed snooze ends, a stream's or one
@@ -1017,6 +1029,7 @@ export function useStateChangeSubscription() {
   useEffect(() => {
     let unsubscribeState: (() => void) | null = null;
     let unsubscribeGit: (() => void) | null = null;
+    let unsubscribeFiles: (() => void) | null = null;
     let cancelled = false;
     void backend
       .onStateChanged(() => {
@@ -1034,10 +1047,23 @@ export function useStateChangeSubscription() {
         if (cancelled) stop();
         else unsubscribeGit = stop;
       });
+    // The canvas has the keyboard while someone designs on it, so this window
+    // counts as unfocused and doesn't poll git.
+    void backend
+      .onStreamFilesChanged((streamId) => {
+        noteHandEdit(streamId);
+        void client.invalidateQueries({ queryKey: ["stream-code", streamId] });
+        void client.invalidateQueries({ queryKey: queryKeys.environment(streamId) });
+      })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unsubscribeFiles = stop;
+      });
     return () => {
       cancelled = true;
       unsubscribeState?.();
       unsubscribeGit?.();
+      unsubscribeFiles?.();
     };
   }, [client]);
 }

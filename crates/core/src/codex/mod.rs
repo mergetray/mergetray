@@ -433,7 +433,7 @@ pub(crate) fn apply_project_trust(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
+    use crate::test_support::write_executable;
     use std::time::Instant;
 
     use super::*;
@@ -447,7 +447,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-hanging-codex");
         let marker = dir.path().join("handshake-started");
-        std::fs::write(
+        write_executable(
             &script,
             format!(
                 "#!/bin/sh\nread -r _line\ntouch '{}'\nsleep 30\n",
@@ -455,7 +455,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let server = Arc::new(CodexServer::new(
             Some(script),
@@ -510,7 +509,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-slow-codex");
         let count_file = dir.path().join("spawns");
-        std::fs::write(
+        write_executable(
             &script,
             format!(
                 "#!/bin/sh\nprintf 'x\\n' >> '{}'\nread -r _init\nsleep 0.15\nprintf '{{\"id\":1,\"result\":{{\"userAgent\":\"mergetray/0.160.0\"}}}}\\n'\nwhile read -r _rest; do :; done\n",
@@ -518,7 +517,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let server = Arc::new(CodexServer::new(
             Some(script),

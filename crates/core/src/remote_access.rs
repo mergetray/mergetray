@@ -100,12 +100,31 @@ pub struct RemoteHost {
     pub updated_at: Timestamp,
 }
 
+/// Live status of this machine's host-side remote access WebSocket listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum RemoteHostStatus {
+    /// Remote access is turned off (the default) or no host listener is active.
+    #[default]
+    Disabled,
+    /// Accepting authenticated WebSocket connections on this machine's Tailscale address.
+    Listening { address: String },
+    /// Remote access is enabled, but the host listener could not bind or start.
+    Error { message: String },
+}
+
 /// Snapshot of this machine's host and client remote-access state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RemoteAccessState {
     pub config: RemoteAccessConfig,
+    pub host_status: RemoteHostStatus,
     pub active_pairing_code: Option<ActivePairingCode>,
     pub paired_devices: Vec<PairedDevice>,
     pub remote_hosts: Vec<RemoteHost>,
@@ -196,8 +215,8 @@ fn hash_pairing_code(normalized: &str) -> String {
     hash_secret(PAIRING_CODE_HASH_DOMAIN, normalized)
 }
 
-fn hash_device_token(token: &str) -> String {
-    hash_secret(DEVICE_TOKEN_HASH_DOMAIN, token)
+pub(crate) fn hash_device_token(token: &str) -> String {
+    hash_secret(DEVICE_TOKEN_HASH_DOMAIN, token.trim())
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -460,17 +479,64 @@ fn remote_host_credentials_from_row(row: &Row<'_>) -> rusqlite::Result<RemoteHos
 }
 
 impl Core {
-    /// Combined snapshot of host config, active pairing code metadata, paired
-    /// client devices, and client-side saved remote hosts.
+    /// Combined snapshot of host config, live listener status, active pairing
+    /// code metadata, paired client devices, and client-side saved remote hosts.
     pub fn remote_access_state(&self) -> Result<RemoteAccessState, CoreError> {
         let now = self.now();
+        let host_status = self.remote_host_status();
         let conn = self.lock()?;
         Ok(RemoteAccessState {
             config: load_config(&conn)?,
+            host_status,
             active_pairing_code: load_active_pairing_code(&conn, now)?,
             paired_devices: list_active_paired_devices(&conn)?,
             remote_hosts: list_saved_remote_hosts(&conn)?,
         })
+    }
+
+    /// Live status of this machine's host-side remote access WebSocket listener.
+    pub fn remote_host_status(&self) -> RemoteHostStatus {
+        self.remote_host_status
+            .lock()
+            .map_or_default(|status| status.clone())
+    }
+
+    /// Updates the live host listener status, returning whether it changed.
+    pub(crate) fn set_remote_host_status(&self, status: RemoteHostStatus) -> bool {
+        let Ok(mut current) = self.remote_host_status.lock() else {
+            return false;
+        };
+        if *current == status {
+            return false;
+        }
+        *current = status;
+        true
+    }
+
+    /// Checks that host remote access is still enabled and `device_id` is still
+    /// actively paired with the exact credential `token_hash` (not revoked or
+    /// superseded by a concurrent re-pairing). Used after connection
+    /// registration to close the race between handshake auth and concurrent
+    /// revocation, token rotation, or disable.
+    pub(crate) fn is_remote_device_authorized(
+        &self,
+        device_id: DeviceId,
+        token_hash: &str,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        if !load_config(&conn)?.enabled {
+            return Ok(false);
+        }
+        let stored_hash: Option<String> = conn
+            .query_row(
+                "SELECT token_hash
+                 FROM remote_paired_devices
+                 WHERE device_id = ?1 AND revoked_at IS NULL AND token_hash IS NOT NULL",
+                [device_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(stored_hash.is_some_and(|stored| constant_time_eq(&stored, token_hash)))
     }
 
     /// Host-side remote access configuration (off by default).
@@ -582,7 +648,7 @@ impl Core {
                         last_seen_at: Some(now),
                     };
                     tx.commit()?;
-                    Ok(PairingGrant { device, token })
+                    Ok((PairingGrant { device, token }, token_hash))
                 } else {
                     let attempts = stored.failed_attempts.saturating_add(1);
                     let burned = attempts >= MAX_PAIRING_ATTEMPTS;
@@ -601,7 +667,16 @@ impl Core {
             }
         };
         match result {
-            Ok(grant) => {
+            Ok((grant, token_hash)) => {
+                // Disconnect any older live session for this device authenticated
+                // under a superseded credential without touching connections that
+                // already hold the new token hash.
+                self.remote_hub.disconnect_superseded_device(
+                    grant.device.device_id,
+                    &token_hash,
+                    crate::remote::DisconnectCode::Revoked,
+                    "This device was re-paired with a new token.",
+                );
                 self.notify_change();
                 Ok(grant)
             }
@@ -783,29 +858,38 @@ impl Core {
         action_id: ActionId,
         device_id: DeviceId,
     ) -> Result<ActionOutcome, CoreError> {
-        self.commit(action_id, |tx| {
-            let existing: Option<(PairedDevice, Option<Timestamp>)> = tx
+        let mut revoked_token_hash: Option<String> = None;
+        let outcome = self.commit(action_id, |tx| {
+            let existing: Option<(PairedDevice, Option<Timestamp>, Option<String>)> = tx
                 .query_row(
-                    "SELECT device_id, name, paired_at, last_seen_at, revoked_at
+                    "SELECT device_id, name, paired_at, last_seen_at, revoked_at, token_hash
                      FROM remote_paired_devices
                      WHERE device_id = ?1",
                     [device_id],
-                    |row| Ok((paired_device_from_row(row)?, row.get(4)?)),
+                    |row| Ok((paired_device_from_row(row)?, row.get(4)?, row.get(5)?)),
                 )
                 .optional()?;
-            let Some((device, revoked_at)) = existing else {
+            let Some((device, revoked_at, token_hash)) = existing else {
                 return Err(CoreError::not_found("Paired device", &device_id));
             };
             if revoked_at.is_some() {
                 return Err(CoreError::invalid("This device has already been revoked."));
             }
+            revoked_token_hash = token_hash;
             let now = self.now();
             let _rows = tx.execute(
                 "UPDATE remote_paired_devices SET revoked_at = ?2, token_hash = NULL WHERE device_id = ?1",
                 params![device_id, now],
             )?;
             Ok(ActionOutcome::PairedDeviceRevoked { device })
-        })
+        })?;
+        self.remote_hub.disconnect_device_token(
+            device_id,
+            revoked_token_hash.as_deref(),
+            crate::remote::DisconnectCode::Revoked,
+            "This device was revoked on the host.",
+        );
+        Ok(outcome)
     }
 
     pub(crate) fn save_remote_host(
@@ -880,5 +964,70 @@ impl Core {
             }
             Ok(ActionOutcome::RemoteHostRemoved { device_id })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CoreDeps;
+    use crate::actions::{Action, Actor};
+    use crate::tools::env::ToolPaths;
+
+    #[test]
+    fn is_remote_device_authorized_rejects_superseded_token_hash_after_re_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open_in_memory(CoreDeps::system(
+            ToolPaths::resolve(),
+            dir.path().to_path_buf(),
+        ))
+        .unwrap();
+        let _enabled = core
+            .dispatch(
+                Actor::Human,
+                Action::SetRemoteAccessConfig {
+                    enabled: true,
+                    port: None,
+                },
+            )
+            .unwrap();
+
+        let client_id = DeviceId::generate();
+        let ActionOutcome::PairingCodeCreated { code: code_1, .. } = core
+            .dispatch(Actor::Human, Action::CreatePairingCode)
+            .unwrap()
+        else {
+            panic!("expected PairingCodeCreated");
+        };
+        let grant_1 = core
+            .redeem_pairing_code(&code_1, client_id, "Laptop")
+            .unwrap();
+        let hash_1 = hash_device_token(&grant_1.token);
+        assert!(
+            core.is_remote_device_authorized(client_id, &hash_1)
+                .unwrap()
+        );
+
+        let ActionOutcome::PairingCodeCreated { code: code_2, .. } = core
+            .dispatch(Actor::Human, Action::CreatePairingCode)
+            .unwrap()
+        else {
+            panic!("expected PairingCodeCreated");
+        };
+        let grant_2 = core
+            .redeem_pairing_code(&code_2, client_id, "Laptop")
+            .unwrap();
+        let hash_2 = hash_device_token(&grant_2.token);
+        assert_ne!(hash_1, hash_2);
+        assert!(
+            !core
+                .is_remote_device_authorized(client_id, &hash_1)
+                .unwrap()
+        );
+        assert!(
+            core.is_remote_device_authorized(client_id, &hash_2)
+                .unwrap()
+        );
+        core.shutdown();
     }
 }

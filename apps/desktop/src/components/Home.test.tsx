@@ -130,6 +130,8 @@ function makePullSummary(
     url: "https://github.com/acme/widgets/pull/97",
     repo: { owner: "acme", name: "widgets" },
     state: "open",
+    headBranch: "feature/pr-97",
+    baseBranch: "main",
     author: options.author,
     viewerIsAuthor: options.author === "you",
     mergeable: "mergeable",

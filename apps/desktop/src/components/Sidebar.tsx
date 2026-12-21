@@ -8,7 +8,6 @@ import {
   useArchiveStreams,
   useBatchDispatch,
   useDispatch,
-  usePullRequests,
   useSettings,
 } from "../api/queries";
 import { useQueryClient } from "@tanstack/react-query";
@@ -187,15 +186,16 @@ export function Sidebar(props: SidebarProps) {
   }
 
   const byAttention = props.grouping === "attention";
-  const pulls = usePullRequests();
   const branches = useMemo(() => {
     const result = new Map<StreamId, PullBranches>();
-    for (const pr of pulls.data ?? []) {
-      if (pr.snapshot.state === "closed") continue;
-      result.set(pr.streamId, { head: pr.snapshot.headBranch, base: pr.snapshot.baseBranch });
+    if (byAttention) return result;
+    for (const summary of streams) {
+      const pr = summary.status.pullRequest;
+      if (pr === null || pr.state === "closed") continue;
+      result.set(summary.stream.id, { head: pr.headBranch, base: pr.baseBranch });
     }
     return result;
-  }, [pulls.data]);
+  }, [byAttention, streams]);
   const { attentionGroups } = props;
   const [viewed, setViewed] = useState<{
     id: StreamId | null;

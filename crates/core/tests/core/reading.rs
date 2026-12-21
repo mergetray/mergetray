@@ -166,3 +166,70 @@ fn pr_reading_ignores_polling_and_does_not_resolve_failing_checks() {
         Some(mergetray_core::status::InboxGroup::Idle)
     );
 }
+
+#[test]
+fn archiving_settles_earlier_news_but_later_news_returns_to_the_inbox() {
+    let h = harness();
+    let fixture = h.register_clone("reading-archived");
+    let stream = h.create("PR", Some(fixture.repository), None);
+    let pr = h.open_pr(stream, "PR").unwrap();
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.checks.state = ChecksState::Failing;
+        pr.checks.failing = vec!["test".into()];
+    });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pr.id,
+        })
+        .unwrap();
+    assert_eq!(h.detail(stream).summary.unread_sources.len(), 1);
+    assert!(h.detail(stream).summary.status.in_inbox);
+
+    h.clock.advance_millis(1_000);
+    let _done = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Done,
+        })
+        .unwrap();
+    let archived = h.detail(stream).summary;
+    // Reading is separate from closing: the update stays unread, but the
+    // archive settled it, so it no longer holds the stream in the inbox.
+    assert_eq!(archived.unread_sources.len(), 1);
+    assert!(!archived.status.in_inbox);
+
+    h.clock.advance_millis(1_000);
+    h.github.update_pull_request(pr.snapshot.number, |pr| {
+        pr.state = PullRequestState::Closed;
+    });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pr.id,
+        })
+        .unwrap();
+    let news = h.detail(stream).summary;
+    assert_eq!(news.unread_sources.len(), 2);
+    assert!(news.status.in_inbox);
+    assert_eq!(
+        news.status.group,
+        Some(mergetray_core::status::InboxGroup::NeedsYou)
+    );
+
+    // Changing only why it closed doesn't settle the later news.
+    let closed_at = news.stream.closure.unwrap().closed_at;
+    h.clock.advance_millis(1_000);
+    let _cancelled = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Cancelled,
+        })
+        .unwrap();
+    let recategorized = h.detail(stream).summary;
+    let closure = recategorized.stream.closure.unwrap();
+    assert_eq!(
+        closure.reason,
+        Some(mergetray_core::domain::ClosureReason::Cancelled)
+    );
+    assert_eq!(closure.closed_at, closed_at);
+    assert!(recategorized.status.in_inbox);
+}

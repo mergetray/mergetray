@@ -1,6 +1,10 @@
 import { useLayoutEffect, type RefObject } from "react";
 
-/** Position an open popover in the top layer beside its trigger. */
+/** Position an open popover in the top layer beside its trigger.
+ *
+ *  The panel stays in the DOM where it's rendered, often inside a header that's a
+ *  "deep" window drag region, so it opts out: pressing or double-clicking its
+ *  padding, headings, or separators must not drag or zoom the window. */
 export function useTopLayerPopover(
   buttonRef: RefObject<HTMLElement | null>,
   panelRef: RefObject<HTMLElement | null>,
@@ -12,6 +16,7 @@ export function useTopLayerPopover(
     const panel = panelRef.current;
     const button = buttonRef.current;
     if (!open || panel === null || button === null) return;
+    panel.setAttribute("data-tauri-drag-region", "false");
 
     const place = () => {
       if (!panel.matches(":popover-open")) panel.showPopover();

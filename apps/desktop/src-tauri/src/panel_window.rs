@@ -15,6 +15,33 @@ const PAGE: &str = "/popout.html";
 const LABEL_PREFIX: &str = "panel-";
 static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
 
+/// The smallest usable panel window's content, in points. The interface holds
+/// windows to the same minimum (`lib/panelWindows.ts`).
+const MIN_WIDTH: f64 = 240.0;
+const MIN_HEIGHT: f64 = 160.0;
+/// The size a window opens at when the one asked for is missing or too small.
+const DEFAULT_WIDTH: f64 = 640.0;
+const DEFAULT_HEIGHT: f64 = 480.0;
+/// About how tall the title bar above a window's content is on macOS.
+const TITLE_BAR_HEIGHT: f64 = 28.0;
+/// How much of a window has to be on one display to count as usable.
+const VISIBLE_WIDTH: f64 = 160.0;
+const VISIBLE_HEIGHT: f64 = 80.0;
+
+/// Whether a window whose content is `width` by `height` points can be used.
+fn usable_size(width: f64, height: f64) -> bool {
+    width.is_finite() && height.is_finite() && width >= MIN_WIDTH && height >= MIN_HEIGHT
+}
+
+/// The content size to open a window at: the one asked for, or the default
+/// when it's missing or too small to use (a panel that was hidden or
+/// collapsed when it was undocked, or a window saved with no size).
+fn panel_size(requested: Option<(f64, f64)>) -> (f64, f64) {
+    requested
+        .filter(|&(width, height)| usable_size(width, height))
+        .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+}
+
 /// Undocked panel windows open where the dock asks, so they aren't restored.
 pub(crate) fn is_panel_window(label: &str) -> bool {
     label.starts_with(LABEL_PREFIX)
@@ -42,7 +69,7 @@ fn requested_spot(url: &Url) -> Option<(Option<String>, f64, f64)> {
 }
 
 /// The window's id: the one the dock chose, so the interface can name the
-/// window (to place Build & Preview's view in it), or a new one.
+/// window (to place Design's view in it), or a new one.
 fn window_id(url: &Url) -> String {
     url.query_pairs()
         .find(|(key, _)| key == "window")
@@ -94,6 +121,22 @@ fn title_bar_on_a_display(left: f64, top: f64, displays: &[Display]) -> bool {
     })
 }
 
+/// Whether a window whose content starts at `left`, `top` and is `width` by
+/// `height` can be grabbed and used: the start of its title bar is on a
+/// display, and so is a usable part of it, title bar included.
+fn usable_on_a_display(left: f64, top: f64, width: f64, height: f64, displays: &[Display]) -> bool {
+    if !usable_size(width, height) || !title_bar_on_a_display(left, top, displays) {
+        return false;
+    }
+    let (window_left, window_right) = (left, left + width);
+    let (window_top, window_bottom) = (top - TITLE_BAR_HEIGHT, top + height);
+    displays.iter().any(|display| {
+        let across = window_right.min(display.left + display.width) - window_left.max(display.left);
+        let down = window_bottom.min(display.top + display.height) - window_top.max(display.top);
+        across >= VISIBLE_WIDTH && down >= VISIBLE_HEIGHT
+    })
+}
+
 fn displays(app: &AppHandle) -> Vec<Display> {
     let monitors = match app.available_monitors() {
         Ok(monitors) => monitors,
@@ -124,12 +167,29 @@ fn displays(app: &AppHandle) -> Vec<Display> {
 /// opened with this `left` and `top` lands where it was; the outer position
 /// would move it down by the title bar's height on every relaunch. The
 /// interface saves this with the layout; `window.screenX` and `screenY` can't
-/// be used, since `WebKit` measures them bottom-up on macOS.
+/// be used, since `WebKit` measures them bottom-up on macOS. `width` and
+/// `height` are the content's size in points, or the default size while the
+/// window is too small to use.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PanelWindowPlace {
     left: f64,
     top: f64,
+    width: f64,
+    height: f64,
+}
+
+/// A window's place. The position is always kept, since it's correct even
+/// when the size isn't, but a size too small to use is replaced with the
+/// default, so a window with no size never reopens invisible.
+fn place_from(left: f64, top: f64, width: f64, height: f64) -> PanelWindowPlace {
+    let (width, height) = panel_size(Some((width, height)));
+    PanelWindowPlace {
+        left,
+        top,
+        width,
+        height,
+    }
 }
 
 /// Emitted when an undocked panel window moves or changes size, so the
@@ -144,13 +204,12 @@ struct PanelWindowMoved {
     place: PanelWindowPlace,
 }
 
+/// The window's place, with the default size while it's too small to use.
 fn place_of(window: &Window) -> tauri::Result<PanelWindowPlace> {
     let scale = window.scale_factor()?;
     let origin = window.inner_position()?.to_logical::<f64>(scale);
-    Ok(PanelWindowPlace {
-        left: origin.x,
-        top: origin.y,
-    })
+    let size = window.inner_size()?.to_logical::<f64>(scale);
+    Ok(place_from(origin.x, origin.y, size.width, size.height))
 }
 
 /// Where the undocked panel window `label` is, if it's open.
@@ -209,7 +268,7 @@ pub(crate) async fn window_under_pointer(app: AppHandle) -> Result<PointerSpot, 
     let failed =
         |error: tauri::Error| ApiError::internal(format!("Couldn't find the pointer: {error}"));
     let cursor = app.cursor_position().map_err(failed)?;
-    // Windows, not webview windows: a window holding the Build & Preview
+    // Windows, not webview windows: a window holding the Design
     // view has two webviews, and Tauri doesn't count it as a webview window.
     let mut windows: Vec<_> = app
         .windows()
@@ -266,7 +325,7 @@ pub(crate) fn open(
     url: Url,
     features: NewWindowFeatures,
 ) -> NewWindowResponse<tauri::Wry> {
-    // The main window's own page, which the Build & Preview view shares the
+    // The main window's own page, which the Design view shares the
     // window with.
     let Some(main) = app.get_webview("main") else {
         return NewWindowResponse::Deny;
@@ -276,13 +335,21 @@ pub(crate) fn open(
         tracing::warn!(%url, "refused to open a window");
         return NewWindowResponse::Deny;
     }
-    // A saved place on a display that's gone opens at the default place
-    // instead, rather than off the screen.
+    // A missing, empty, or tiny size (a panel hidden when it was undocked,
+    // or a window saved with no size) opens at the default size instead, so
+    // the window is never too small to see.
+    let (width, height) = panel_size(features.size().map(|size| (size.width, size.height)));
+    // A saved place on a display that's gone, or with too little of the
+    // window on a display, opens at the default place instead, rather than
+    // off the screen.
     let position = requested_position(app, &url)
-        .filter(|&(x, y)| title_bar_on_a_display(x, y, &displays(app)));
+        .filter(|&(x, y)| usable_on_a_display(x, y, width, height, &displays(app)));
     let label = format!("{LABEL_PREFIX}{}", window_id(&url));
+    // After the features, so this size replaces theirs.
     let mut builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::External(url))
-        .window_features(features);
+        .window_features(features)
+        .inner_size(width, height)
+        .min_inner_size(MIN_WIDTH, MIN_HEIGHT);
     if let Some((x, y)) = position {
         builder = builder.position(x, y);
     }
@@ -312,7 +379,10 @@ pub(crate) fn open(
 
 #[cfg(test)]
 mod tests {
-    use super::{Display, title_bar_on_a_display};
+    use super::{
+        DEFAULT_HEIGHT, DEFAULT_WIDTH, Display, MIN_HEIGHT, MIN_WIDTH, panel_size, place_from,
+        title_bar_on_a_display, usable_on_a_display,
+    };
 
     const LAPTOP: Display = Display {
         left: 0.0,
@@ -352,5 +422,106 @@ mod tests {
         assert!(title_bar_on_a_display(100.0, 980.0, &[LAPTOP]));
         // Content at the top edge would put the title bar off the screen.
         assert!(!title_bar_on_a_display(100.0, 5.0, &[LAPTOP]));
+    }
+
+    #[test]
+    fn a_missing_size_opens_at_the_default_size() {
+        assert_eq!(panel_size(None), (DEFAULT_WIDTH, DEFAULT_HEIGHT));
+    }
+
+    #[test]
+    fn a_zero_size_opens_at_the_default_size() {
+        assert_eq!(
+            panel_size(Some((0.0, 0.0))),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        );
+        assert_eq!(
+            panel_size(Some((800.0, 0.0))),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        );
+        assert_eq!(
+            panel_size(Some((f64::NAN, 600.0))),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn a_tiny_size_opens_at_the_default_size() {
+        assert_eq!(
+            panel_size(Some((12.0, 8.0))),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        );
+        assert_eq!(
+            panel_size(Some((MIN_WIDTH - 1.0, 600.0))),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        );
+        assert_eq!(
+            panel_size(Some((800.0, MIN_HEIGHT - 1.0))),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn a_usable_size_is_kept() {
+        assert_eq!(panel_size(Some((800.0, 600.0))), (800.0, 600.0));
+        assert_eq!(
+            panel_size(Some((MIN_WIDTH, MIN_HEIGHT))),
+            (MIN_WIDTH, MIN_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn a_window_too_small_to_use_keeps_its_position_at_the_default_size() {
+        let place = |width, height| {
+            let place = place_from(100.0, 120.0, width, height);
+            (place.left, place.top, place.width, place.height)
+        };
+        let fallback = (100.0, 120.0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(place(0.0, 0.0), fallback);
+        assert_eq!(place(12.0, 8.0), fallback);
+        assert_eq!(place(800.0, MIN_HEIGHT - 1.0), fallback);
+        assert_eq!(place(800.0, 600.0), (100.0, 120.0, 800.0, 600.0));
+    }
+
+    #[test]
+    fn a_window_mostly_on_a_display_is_usable() {
+        assert!(usable_on_a_display(100.0, 100.0, 640.0, 480.0, &[LAPTOP]));
+        assert!(usable_on_a_display(
+            2000.0,
+            -1200.0,
+            640.0,
+            480.0,
+            &[LAPTOP, EXTERNAL]
+        ));
+        // Hanging off the left edge, with most of it still showing.
+        assert!(usable_on_a_display(-60.0, 300.0, 640.0, 480.0, &[LAPTOP]));
+    }
+
+    #[test]
+    fn a_window_with_no_size_isnt_usable() {
+        assert!(!usable_on_a_display(100.0, 100.0, 0.0, 0.0, &[LAPTOP]));
+        assert!(!usable_on_a_display(100.0, 100.0, 12.0, 8.0, &[LAPTOP]));
+    }
+
+    #[test]
+    fn a_window_with_only_a_sliver_on_a_display_isnt_usable() {
+        // Its title bar's start is on the laptop, but the rest is off the
+        // right edge.
+        assert!(title_bar_on_a_display(1400.0, 300.0, &[LAPTOP]));
+        assert!(!usable_on_a_display(1400.0, 300.0, 640.0, 480.0, &[LAPTOP]));
+        // Only the title bar shows above the bottom edge.
+        assert!(!usable_on_a_display(100.0, 980.0, 640.0, 480.0, &[LAPTOP]));
+    }
+
+    #[test]
+    fn a_window_off_every_display_isnt_usable() {
+        assert!(!usable_on_a_display(
+            2000.0,
+            -1200.0,
+            640.0,
+            480.0,
+            &[LAPTOP]
+        ));
+        assert!(!usable_on_a_display(100.0, 100.0, 640.0, 480.0, &[]));
     }
 }

@@ -1,10 +1,12 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type PointerEvent,
+  type RefObject,
 } from "react";
 
 import { apiErrorOf } from "../api";
@@ -15,6 +17,7 @@ import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { defaultApproval } from "../lib/approvalPreference";
 import { openDialog } from "../lib/keyboardTargets";
+import { cancelPoof, poofIn, poofOut } from "../lib/poof";
 import {
   DEFAULT_FLYOUT_SIZE,
   FAB_SIZE,
@@ -31,17 +34,10 @@ import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import { readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { Button } from "./Button";
+import { Dingus } from "./Dingus";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
-import {
-  ChatIcon,
-  CloseIcon,
-  LayersIcon,
-  MicrophoneIcon,
-  OracleIcon,
-  PlusIcon,
-  SettingsIcon,
-} from "./Icons";
+import { ChatIcon, CloseIcon, LayersIcon, MicrophoneIcon, PlusIcon, SettingsIcon } from "./Icons";
 import { defaultOracleConfig } from "./OracleSettings";
 import { Select } from "./Select";
 import { SessionComposer } from "./SessionComposer";
@@ -145,6 +141,20 @@ function saveFabPosition(pos: Point) {
   writeStored(FAB_POS_KEY, JSON.stringify(pos));
 }
 
+/** Focus where the user was before opening the flyout, or the FAB if that's gone. */
+function focusReturnTarget(previous: HTMLElement | null, fab: HTMLElement | null) {
+  const target = previous?.isConnected === true ? previous : fab;
+  target?.focus();
+}
+
+/** Focus the flyout's first text field, or the flyout itself, unless focus is already inside. */
+function focusFlyout(flyout: HTMLElement) {
+  if (flyout.contains(document.activeElement)) return;
+  const focusable =
+    flyout.querySelector<HTMLElement>("textarea:not([disabled]), input:not([disabled])") ?? flyout;
+  focusable.focus();
+}
+
 type FlyoutTab = "chat" | "memory";
 type OracleFabStatus = "idle" | "working" | "waiting" | "unread";
 
@@ -181,6 +191,11 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const enabled = settings?.alphaFeatures.includes("oracle") === true;
 
   const [open, setOpen] = useState(false);
+  // True while the open flyout poofs away; it stays mounted until the puff clears.
+  const [closing, setClosing] = useState(false);
+  const closeTokenRef = useRef(0);
+  const flyoutRef = useRef<HTMLElement | null>(null);
+  const shown = open && !closing;
   const [viewport, setViewport] = useState<Size>(viewportSize);
   const [fabPos, setFabPos] = useState<Point>(() => loadFabPosition(viewportSize()));
   const [flyoutSize, setFlyoutSize] = useState<Size>(loadFlyoutSize);
@@ -203,7 +218,23 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const restoreFocusOnCloseRef = useRef(true);
   const wasOpenRef = useRef(false);
 
+  const fabCenter = (): Point => ({ x: fabPos.x + FAB_SIZE / 2, y: fabPos.y + FAB_SIZE / 2 });
+
+  const returnFocus = () => {
+    focusReturnTarget(returnFocusRef.current, fabRef.current);
+  };
+
   const openFlyout = () => {
+    if (closing) {
+      // Reopened mid-poof: keep the window instead.
+      closeTokenRef.current += 1;
+      if (flyoutRef.current !== null) {
+        cancelPoof(flyoutRef.current);
+        focusFlyout(flyoutRef.current);
+      }
+      setClosing(false);
+      return;
+    }
     returnFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     restoreFocusOnCloseRef.current = true;
@@ -211,16 +242,31 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   };
 
   const closeFlyout = (restoreFocus = true) => {
+    if (!open || closing) return;
     restoreFocusOnCloseRef.current = restoreFocus;
-    setOpen(false);
+    const flyout = flyoutRef.current;
+    const poof = flyout === null ? null : poofOut(flyout, fabCenter());
+    if (poof === null) {
+      setOpen(false);
+      return;
+    }
+    // The poofing window is inert, so hand focus back now rather than once it unmounts.
+    if (restoreFocus) returnFocus();
+    restoreFocusOnCloseRef.current = false;
+    closeTokenRef.current += 1;
+    const token = closeTokenRef.current;
+    setClosing(true);
+    void poof.then(() => {
+      if (token !== closeTokenRef.current) return;
+      setClosing(false);
+      setOpen(false);
+    });
   };
 
   useEffect(() => {
     if (wasOpenRef.current && !open) {
       if (restoreFocusOnCloseRef.current) {
-        const target =
-          returnFocusRef.current?.isConnected === true ? returnFocusRef.current : fabRef.current;
-        target?.focus();
+        focusReturnTarget(returnFocusRef.current, fabRef.current);
       }
       returnFocusRef.current = null;
     }
@@ -262,11 +308,11 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       event.key.toLowerCase() === "o"
     ) {
       event.preventDefault();
-      if (open) closeFlyout(true);
+      if (shown) closeFlyout(true);
       else openFlyout();
       return;
     }
-    if (event.key === "Escape" && open && !openDialog()) {
+    if (event.key === "Escape" && shown && !openDialog()) {
       event.preventDefault();
       closeFlyout(true);
     }
@@ -278,7 +324,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const fabStatus = oracleFabStatus(detail);
   const working = fabStatus === "working";
   const needsYou = fabStatus === "waiting" || fabStatus === "unread";
-  const fabLabelBase = open ? "Close Dingus the Oracle" : "Open Dingus the Oracle";
+  const fabLabelBase = shown ? "Close Dingus the Oracle" : "Open Dingus the Oracle";
   const fabAriaLabel =
     fabStatus === "working"
       ? `${fabLabelBase} (working)`
@@ -342,7 +388,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       suppressClickRef.current = false;
       return;
     }
-    if (open) closeFlyout(true);
+    if (shown) closeFlyout(true);
     else openFlyout();
   };
 
@@ -352,6 +398,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     <>
       {open && (
         <OracleFlyout
+          elementRef={flyoutRef}
+          origin={fabCenter()}
           box={flyout}
           viewport={viewport}
           settings={settings}
@@ -380,7 +428,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       <button
         ref={fabRef}
         type="button"
-        className={`oracle-fab${open ? " oracle-fab-open" : ""}${dragging ? " oracle-fab-dragging" : ""}${working ? " oracle-fab-working" : ""}${needsYou ? " oracle-fab-needs-you" : ""}`}
+        className={`oracle-fab${shown ? " oracle-fab-open" : ""}${dragging ? " oracle-fab-dragging" : ""}${working ? " oracle-fab-working" : ""}${needsYou ? " oracle-fab-needs-you" : ""}`}
         data-status={fabStatus}
         style={{
           left: `${String(fabPos.x)}px`,
@@ -389,7 +437,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
           height: `${String(FAB_SIZE)}px`,
         }}
         aria-label={fabAriaLabel}
-        aria-expanded={open}
+        aria-expanded={shown}
         title={fabTitle}
         onClick={onFabClick}
         onPointerDown={onPointerDown}
@@ -403,7 +451,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       >
         {(working || needsYou) && <span className="oracle-fab-aura" aria-hidden="true" />}
         <span className="oracle-fab-icon">
-          <OracleIcon size={FAB_SIZE} />
+          <Dingus size={FAB_SIZE} mood={working ? "thinking" : needsYou ? "calling" : "idle"} />
         </span>
       </button>
     </>
@@ -411,6 +459,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
 }
 
 function OracleFlyout({
+  elementRef: flyoutRef,
+  origin,
   box,
   viewport,
   settings,
@@ -421,6 +471,8 @@ function OracleFlyout({
   onClose,
   onOpenSettings,
 }: {
+  elementRef: RefObject<HTMLElement | null>;
+  origin: Point;
   box: ReturnType<typeof flyoutGeometry>;
   viewport: Size;
   settings: Settings;
@@ -436,16 +488,16 @@ function OracleFlyout({
   const [selection, setSelection] = useState<
     { kind: "latest" } | { kind: "new" } | { kind: "session"; id: SessionId }
   >({ kind: "latest" });
-  const flyoutRef = useRef<HTMLElement | null>(null);
+
+  // Poof in from the button once, when the flyout first mounts.
+  const originRef = useRef(origin);
+  useLayoutEffect(() => {
+    if (flyoutRef.current !== null) poofIn(flyoutRef.current, originRef.current);
+  }, [flyoutRef]);
 
   useEffect(() => {
-    const flyout = flyoutRef.current;
-    if (flyout === null || flyout.contains(document.activeElement)) return;
-    const focusable =
-      flyout.querySelector<HTMLElement>("textarea:not([disabled]), input:not([disabled])") ??
-      flyout;
-    focusable.focus();
-  }, []);
+    if (flyoutRef.current !== null) focusFlyout(flyoutRef.current);
+  }, [flyoutRef]);
   const resizeRef = useRef<{
     pointerId: number;
     handle: ResizeHandle;
@@ -535,8 +587,7 @@ function OracleFlyout({
       }}
     >
       <header className="oracle-flyout-header">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <OracleIcon size={22} />
+        <div className="flex min-w-0 flex-1 items-center">
           <div className="flex min-w-0 items-center gap-1.5">
             <h2 className="truncate text-sm font-semibold">Dingus the Oracle</h2>
             {(working || waiting || unread) && (
@@ -680,7 +731,7 @@ function OracleFlyout({
       {[verticalHandle, horizontalHandle, cornerHandle].map((handle) => (
         <div
           key={handle}
-          className={`oracle-resize-handle oracle-resize-${handle}`}
+          className={`oracle-resize-handle oracle-resize-${handle}${handle === cornerHandle ? " oracle-resize-corner" : ""}`}
           aria-hidden="true"
           onPointerDown={(event) => {
             startResize(handle, event);

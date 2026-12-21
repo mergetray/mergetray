@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dingus</title>
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--text);
+      }
+      #stage {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        cursor: grab;
+        touch-action: none;
+        user-select: none;
+      }
+      #stage canvas {
+        transition:
+          filter 0.8s ease-in-out,
+          transform 120ms ease;
+      }
+      #stage:active {
+        cursor: grabbing;
+      }
+      #bar {
+        position: fixed;
+        bottom: 24px;
+        left: 50%;
+        display: flex;
+        gap: 8px;
+        transform: translateX(-50%);
+      }
+      #bar button {
+        padding: 6px 12px;
+        border: 1px solid var(--border-strong);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--text);
+        font-size: 13px;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      #bar button:hover {
+        background: var(--surface-hover);
+      }
+      #bar button[aria-pressed="true"] {
+        background: var(--surface-selected);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage"></div>
+    <div id="bar">
+      <button id="idle" aria-pressed="true">Idle</button>
+      <button id="work" aria-pressed="false">Thinking</button>
+      <button id="call" aria-pressed="false">Needs you</button>
+      <button id="open" aria-pressed="false">Open</button>
+      <button id="whirl">Whirl</button>
+      <button id="front">Face front</button>
+      <button id="app-size" aria-pressed="false">App size</button>
+      <button id="theme"></button>
+    </div>
+    <script type="module">
+      import "/src/styles.css";
+      import { PCFShadowMap, WebGLRenderer } from "three";
+      import { createFade } from "/src/lib/dingus/fade.ts";
+      import { createDingusScene, DINGUS_BLEED } from "/src/lib/dingus/scene.ts";
+      import { createSpin } from "/src/lib/dingus/spin.ts";
+
+      const TAU = Math.PI * 2;
+      const el = (id) => document.getElementById(id);
+      const host = el("stage");
+      const renderer = new WebGLRenderer({ antialias: true, alpha: true });
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = PCFShadowMap;
+      renderer.setPixelRatio(Math.max(2, window.devicePixelRatio));
+      host.append(renderer.domElement);
+      const stage = createDingusScene(2048);
+      // His canvas in the app: a 60px button, with room round him to turn and glow.
+      const APP_SIZE = 60 * DINGUS_BLEED;
+      const largest = () => Math.min(window.innerWidth, window.innerHeight, 1100);
+      const appSize = el("app-size");
+      let size = largest();
+      const resize = (next) => {
+        size = Math.max(APP_SIZE * 0.5, Math.min(largest() * 1.6, next));
+        renderer.setSize(size, size);
+        stage.fit(size);
+        appSize.setAttribute("aria-pressed", String(Math.abs(size - APP_SIZE) < 0.5));
+      };
+      window.addEventListener("resize", () => resize(size));
+      resize(size);
+      window.addEventListener(
+        "wheel",
+        (event) => {
+          event.preventDefault();
+          // A trackpad pinch arrives as a wheel with ctrl held, in smaller steps.
+          resize(size * Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.002)));
+        },
+        { passive: false },
+      );
+      appSize.onclick = () =>
+        resize(appSize.getAttribute("aria-pressed") === "true" ? largest() : APP_SIZE);
+
+      const figure = stage.scene.children[0];
+      const spin = createSpin();
+      let yaw = 0;
+      let tilt = 0;
+      let yawSpeed = 0;
+      let tiltSpeed = 0;
+      let drag = null;
+      let homing = false;
+
+      // The states he has in the app, one at a time.
+      let mood = "idle";
+      const moods = {
+        idle: el("idle"),
+        thinking: el("work"),
+        calling: el("call"),
+        open: el("open"),
+      };
+      const setMood = (next) => {
+        mood = next;
+        spin.think(next === "thinking");
+        for (const [name, button] of Object.entries(moods))
+          button.setAttribute("aria-pressed", String(name === next));
+      };
+      for (const [name, button] of Object.entries(moods)) button.onclick = () => setMood(name);
+      // Open and dragging are drawn round him by CSS, as in the app.
+      const dress = () => {
+        const px = (n) => `${(n * size) / APP_SIZE}px`;
+        const outline =
+          mood === "open"
+            ? `drop-shadow(0 0 ${px(4)} var(--focus))`
+            : mood === "idle"
+              ? `drop-shadow(0 ${px(2)} ${px(3)} rgb(0 0 0 / 0.2))`
+              : "none";
+        renderer.domElement.style.filter = outline;
+        renderer.domElement.style.transform = drag ? "scale(1.04)" : "";
+      };
+      const limit = (value) => Math.max(-1.3, Math.min(1.3, value));
+
+      host.addEventListener("pointerdown", (event) => {
+        host.setPointerCapture(event.pointerId);
+        drag = { x: event.clientX, y: event.clientY, at: performance.now() };
+        yawSpeed = tiltSpeed = 0;
+        homing = false;
+      });
+      host.addEventListener("pointermove", (event) => {
+        if (!drag) return;
+        const now = performance.now();
+        const dt = Math.max(0.004, (now - drag.at) / 1000);
+        const dx = (event.clientX - drag.x) * 0.009;
+        const dy = (event.clientY - drag.y) * 0.009;
+        yaw += dx;
+        tilt = limit(tilt + dy);
+        yawSpeed = yawSpeed * 0.5 + (dx / dt) * 0.5;
+        tiltSpeed = tiltSpeed * 0.5 + (dy / dt) * 0.5;
+        drag = { x: event.clientX, y: event.clientY, at: now };
+      });
+      const release = () => {
+        // Held still before letting go: don't fling him.
+        if (drag && performance.now() - drag.at > 80) yawSpeed = tiltSpeed = 0;
+        drag = null;
+      };
+      host.addEventListener("pointerup", release);
+      host.addEventListener("pointercancel", release);
+
+      el("whirl").onclick = () => spin.whirl();
+      el("front").onclick = () => {
+        yaw -= Math.round(yaw / TAU) * TAU;
+        yawSpeed = tiltSpeed = 0;
+        homing = true;
+      };
+
+      const theme = el("theme");
+      const setTheme = (name) => {
+        document.documentElement.dataset.theme = name;
+        theme.textContent = name === "dark" ? "Light" : "Dark";
+      };
+      setTheme(window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      theme.onclick = () =>
+        setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+
+      let last = performance.now();
+      let shown = 0;
+      let speed = 0;
+      const thinkingFade = createFade();
+      const callingFade = createFade();
+      const tick = (now) => {
+        const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+        last = now;
+        if (homing) {
+          yaw *= Math.exp(-6 * dt);
+          tilt *= Math.exp(-6 * dt);
+        } else if (!drag) {
+          yaw += yawSpeed * dt;
+          tilt = limit(tilt + tiltSpeed * dt);
+          yawSpeed *= Math.exp(-1.6 * dt);
+          tiltSpeed *= Math.exp(-4 * dt);
+        }
+        const angle = yaw + spin.step(dt);
+        // The shortest way round, so finishing a full turn isn't read as a jump back.
+        const moved = Math.atan2(Math.sin(angle - shown), Math.cos(angle - shown));
+        shown = angle;
+        speed += (Math.min(12, Math.abs(moved) / dt) - speed) * Math.min(1, dt * 8);
+        figure.rotation.x = tilt;
+        const thinking = thinkingFade.step(mood === "thinking", dt);
+        const calling = callingFade.step(mood === "calling", dt);
+        if (calling > 0) stage.matchTheme(host);
+        dress();
+        stage.pose(angle, speed);
+        stage.animate(now / 1000, { thinking, calling, leap: spin.leap() });
+        stage.render(renderer, moved / dt);
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    </script>
+  </body>
+</html>

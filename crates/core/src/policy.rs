@@ -192,6 +192,7 @@ impl Action {
             | Action::UpdatePullRequest { stream_id, .. }
             | Action::CommitChanges { stream_id, .. }
             | Action::StageFiles { stream_id, .. }
+            | Action::EditPageStyles { stream_id, .. }
             | Action::UnstageFiles { stream_id, .. }
             | Action::EditContext { stream_id, .. }
             | Action::AcceptContextEdits { stream_id, .. }

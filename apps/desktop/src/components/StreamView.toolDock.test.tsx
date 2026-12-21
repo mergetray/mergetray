@@ -211,7 +211,7 @@ it("moves Tools out of the stream header and into the app View menu", async () =
 
 const DEFAULT = [
   ["*Sessions"],
-  ["*Context", "Build & Preview", "Code", "Pull Request", "Workflow", "Activity"],
+  ["*Context", "Design", "Code", "Pull Request", "Workflow", "Activity"],
 ];
 
 it("closes Sessions, remembers it, and reopens it for a session link", async () => {
@@ -299,7 +299,7 @@ it("arranges tools from the Tools menu", async () => {
   try {
     expect(groups(stream.host)).toEqual(DEFAULT);
     await chooseTool(stream.host, "Move tab right");
-    expect(groups(stream.host)[1]?.slice(0, 2)).toEqual(["Build & Preview", "*Context"]);
+    expect(groups(stream.host)[1]?.slice(0, 2)).toEqual(["Design", "*Context"]);
     await chooseTool(stream.host, "Move tab left");
     expect(groups(stream.host)).toEqual(DEFAULT);
 
@@ -307,13 +307,13 @@ it("arranges tools from the Tools menu", async () => {
     await chooseTool(stream.host, "Split right");
     expect(groups(stream.host)).toEqual([
       ["*Sessions"],
-      ["Context", "Build & Preview", "Code", "Workflow", "*Activity"],
+      ["Context", "Design", "Code", "Workflow", "*Activity"],
       ["*Pull Request"],
     ]);
     await chooseTool(stream.host, "Move to group with Activity");
     expect(groups(stream.host)).toEqual([
       ["*Sessions"],
-      ["Context", "Build & Preview", "Code", "Workflow", "Activity", "*Pull Request"],
+      ["Context", "Design", "Code", "Workflow", "Activity", "*Pull Request"],
     ]);
     await chooseTool(stream.host, "Split below");
     expect(groups(stream.host)).toHaveLength(3);
@@ -333,12 +333,12 @@ it("restores a split layout with the selected tool in each group", async () => {
   const first = await open(id);
   await chooseTool(first.host, "Pull Request");
   await chooseTool(first.host, "Split right");
-  pressTab(first.host, "Build & Preview");
+  pressTab(first.host, "Design");
   await settle();
   const arranged = groups(first.host);
   expect(arranged).toEqual([
     ["*Sessions"],
-    ["Context", "*Build & Preview", "Code", "Workflow", "Activity"],
+    ["Context", "*Design", "Code", "Workflow", "Activity"],
     ["*Pull Request"],
   ]);
   first.close();
@@ -482,6 +482,40 @@ it("leaves out tools it doesn't know and keeps the rest of a layout", async () =
   }
 });
 
+it("names restored tools as they're called now, not as a saved layout had them", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const first = await open(id);
+  await chooseTool(first.host, "Design");
+  first.close();
+
+  // A layout saved when Design was called Build & Preview.
+  const saved = rememberedToolLayout("workflow");
+  if (typeof saved !== "object" || saved === null || !("panels" in saved))
+    throw new Error("Expected a saved layout");
+  const panels = saved.panels;
+  if (typeof panels !== "object" || panels === null || !("design" in panels))
+    throw new Error("Expected Design in the saved layout");
+  const design = panels.design;
+  if (typeof design !== "object" || design === null)
+    throw new Error("Expected Design in the saved layout");
+  rememberToolLayout("workflow", {
+    ...saved,
+    panels: { ...panels, design: { ...design, title: "Build & Preview" } },
+  });
+  const reopened = await open(id);
+  try {
+    await chooseTool(reopened.host, "Design");
+    const labels = currentToolsMenu()
+      .filter((entry) => entry.type !== "separator")
+      .map((entry) => entry.label);
+    expect(labels).toContain("Hide Design");
+    expect(labels).not.toContain("Hide Build & Preview");
+  } finally {
+    reopened.close();
+  }
+});
+
 it("falls back to the built-in tools from a damaged layout", async () => {
   await setAlpha([]);
   const [id] = await streamIds();
@@ -501,7 +535,7 @@ it("falls back to the built-in tools from a damaged layout", async () => {
 
 const SPLIT = [
   ["*Sessions"],
-  ["Context", "Build & Preview", "Code", "Workflow", "*Activity"],
+  ["Context", "Design", "Code", "Workflow", "*Activity"],
   ["*Pull Request"],
 ];
 
@@ -604,13 +638,12 @@ it("resets a stream to the default, or to the built-in tools without one", async
   typeComment();
   await chooseTool(first.host, "Reset layout");
   expect(groups(first.host)).toEqual(DEFAULT);
-  expect(rememberedToolLayout("workflow")).toBeNull();
+  // What the reset shows is every stream's layout.
+  expect(rememberedToolLayout("workflow")).not.toBeNull();
   expect(comment()?.value).toBe("An unsent comment");
 
-  // Rearranging after a reset saves for the stream again.
   await chooseTool(first.host, "Pull Request");
   await chooseTool(first.host, "Hide Pull Request");
-  expect(rememberedToolLayout("workflow")).not.toBeNull();
   pressTab(first.host, "Context");
   await settle();
   const closed = groups(first.host);
@@ -628,7 +661,7 @@ it("resets a stream to the default, or to the built-in tools without one", async
   const again = await open(one);
   try {
     expect(groups(again.host)).toEqual(closed);
-    expect(rememberedToolLayout("workflow")).toBeNull();
+    expect(rememberedToolLayout("workflow")).not.toBeNull();
   } finally {
     again.close();
   }
@@ -665,6 +698,8 @@ it("restores an intentionally empty layout and falls back if every tool is retir
     second.close();
   }
 
+  // The reset saved its empty layout for every stream; drop it to open the default.
+  localStorage.removeItem(TOOL_LAYOUT_KEY);
   rememberDefaultToolLayout("workflow", withRetiredTool(defaultToolLayout("workflow")));
   const third = await open(three);
   try {
@@ -770,7 +805,7 @@ it.each([false, true])(
   },
 );
 
-it("keeps Build & Preview expanded while another group has focus", async () => {
+it("keeps Design expanded while another group has focus", async () => {
   await setAlpha(["expand_build_preview"]);
   const [id] = await streamIds();
   const maximized: boolean[] = [];
@@ -780,7 +815,7 @@ it("keeps Build & Preview expanded while another group has focus", async () => {
     },
   });
   try {
-    await chooseTool(stream.host, "Build & Preview");
+    await chooseTool(stream.host, "Design");
     expect(maximized.at(-1)).toBe(true);
     await chooseTool(stream.host, "Split right");
     pressTab(stream.host, "Code");
@@ -788,7 +823,7 @@ it("keeps Build & Preview expanded while another group has focus", async () => {
     expect(groups(stream.host)).toEqual([
       ["*Sessions"],
       ["Context", "*Code", "Pull Request", "Workflow", "Activity"],
-      ["*Build & Preview"],
+      ["*Design"],
     ]);
     expect(maximized.at(-1)).toBe(true);
 
@@ -937,12 +972,12 @@ it("undocks a panel into a window of its own", async () => {
   }
 });
 
-it("offers Undock for Build & Preview, whose view follows it", async () => {
+it("offers Undock for Design, whose view follows it", async () => {
   await setAlpha([]);
   const [one] = await streamIds();
   const stream = await open(one);
   try {
-    expect(tabMenu(stream.host, "Build & Preview").map((item) => item.textContent)).toEqual([
+    expect(tabMenu(stream.host, "Design").map((item) => item.textContent)).toEqual([
       "Hide panel",
       "Undock",
     ]);
@@ -1345,6 +1380,138 @@ it("saves undocked windows in the default, and opens them for streams that follo
     });
     await settle();
     expect(tabsIn(second.panelWindow.document)).toEqual(["Activity"]);
+    expect(docked(other.host)).not.toContain("Activity");
+  } finally {
+    other.close();
+  }
+});
+
+it("leaves every stream's layout alone when a stream closes, and keeps saving while open", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = await open(one, { strict: true });
+  await chooseTool(first.host, "Workflow");
+  await chooseTool(first.host, "Hide Workflow");
+  await chooseTool(first.host, "Reset layout");
+  const shown = groups(first.host);
+  expect(shown).toEqual(DEFAULT);
+  const saved = localStorage.getItem(TOOL_LAYOUT_KEY);
+  first.close();
+  // Taking the closed stream's dock down isn't a change to its layout.
+  expect(localStorage.getItem(TOOL_LAYOUT_KEY)).toBe(saved);
+
+  const second = await open(two, { strict: true });
+  try {
+    expect(groups(second.host)).toEqual(shown);
+    await chooseTool(second.host, "Workflow");
+    await chooseTool(second.host, "Hide Workflow");
+    expect(localStorage.getItem(TOOL_LAYOUT_KEY)).not.toBe(saved);
+  } finally {
+    second.close();
+  }
+});
+
+it("docks undocked panels back on reset, so every stream opens with what's on screen", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const { panelWindow, close } = fakePanelWindow();
+  const first = await open(one);
+  try {
+    const undock = tabMenu(first.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    await chooseTool(first.host, "Workflow");
+    await chooseTool(first.host, "Hide Workflow");
+    expect(docked(first.host)).not.toContain("Code");
+    expect(docked(first.host)).not.toContain("Workflow");
+
+    await chooseTool(first.host, "Reset layout");
+    expect(groups(first.host)).toEqual(DEFAULT);
+    expect(tabsIn(panelWindow.document)).toEqual([]);
+    expect(close).toHaveBeenCalled();
+    // What's on screen is now every stream's layout, with no windows.
+    expect(rememberedToolLayout("workflow")).not.toBeNull();
+    expect(JSON.stringify(rememberedToolLayout("workflow"))).not.toContain('"windows"');
+
+    await chooseTool(first.host, "Save layout as default");
+    expect(JSON.stringify(defaultToolLayout("workflow"))).not.toContain('"windows"');
+  } finally {
+    first.close();
+  }
+
+  const opened = vi.spyOn(window, "open");
+  opened.mockClear();
+  const other = await open(two);
+  try {
+    expect(groups(other.host)).toEqual(DEFAULT);
+    expect(opened).not.toHaveBeenCalled();
+  } finally {
+    other.close();
+  }
+  localStorage.removeItem(TOOL_LAYOUT_KEY);
+  const fresh = await open(two);
+  try {
+    expect(groups(fresh.host)).toEqual(DEFAULT);
+    expect(opened).not.toHaveBeenCalled();
+  } finally {
+    fresh.close();
+  }
+});
+
+it("keeps the default's undocked windows for every stream after a reset", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = fakePanelWindow();
+  const stream = await open(one);
+  try {
+    const undock = tabMenu(stream.host, "Activity").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      first.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    await chooseTool(stream.host, "Save layout as default");
+    await chooseTool(stream.host, "Workflow");
+    await chooseTool(stream.host, "Hide Workflow");
+
+    const reopened = fakePanelWindow();
+    await chooseTool(stream.host, "Reset layout");
+    expect(first.close).toHaveBeenCalled();
+    // The default's window is still opening: every stream's layout keeps it.
+    expect(JSON.stringify(rememberedToolLayout("workflow"))).toContain('"windows"');
+
+    act(() => {
+      reopened.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(reopened.panelWindow.document)).toEqual(["Activity"]);
+    expect(docked(stream.host)).toContain("Workflow");
+    expect(docked(stream.host)).not.toContain("Activity");
+    expect(JSON.stringify(rememberedToolLayout("workflow"))).toContain('"windows"');
+    act(() => {
+      closePanelWindows();
+    });
+    await settle();
+  } finally {
+    stream.close();
+  }
+
+  const next = fakePanelWindow();
+  const other = await open(two);
+  try {
+    act(() => {
+      next.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(next.panelWindow.document)).toEqual(["Activity"]);
+    expect(docked(other.host)).toContain("Workflow");
     expect(docked(other.host)).not.toContain("Activity");
   } finally {
     other.close();

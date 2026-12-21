@@ -114,10 +114,8 @@ impl Core {
             health.last_pass_at = Some(self.now());
             health.last_error = errors.pop();
         }
-        if pass.changed()
-            && let Some(notify) = &self.deps.on_change
-        {
-            (notify.0)();
+        if pass.changed() {
+            self.notify_change();
         }
         pass
     }
