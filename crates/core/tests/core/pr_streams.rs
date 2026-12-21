@@ -387,6 +387,14 @@ fn a_stack_is_one_top_level_stream_per_pull_request() {
             .base_pull_request,
         Some(middle)
     );
+    assert_eq!(
+        summary.status.pull_request.as_ref().unwrap().head_branch,
+        "c"
+    );
+    assert_eq!(
+        summary.status.pull_request.as_ref().unwrap().base_branch,
+        "b"
+    );
     assert!(!summary.status.pull_request.unwrap().can_merge);
     assert!(
         h.dispatch(Action::MergePullRequest {

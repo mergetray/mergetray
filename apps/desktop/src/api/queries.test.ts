@@ -720,7 +720,7 @@ it("skips diagrams, suggestions, drafts, telemetry, and prompt commands on state
   }
 });
 
-it("only invalidates stream and pull request queries when a snooze wakes", async () => {
+it("only invalidates stream queries when a snooze wakes", async () => {
   const { mockBackend } = await import("./mock");
   const sample = (await mockBackend.listStreams())[0];
   expect(sample).toBeDefined();
@@ -746,7 +746,6 @@ it("only invalidates stream and pull request queries when a snooze wakes", async
   const watched = {
     streams: watchQuery(client, queryKeys.streams),
     stream: watchQuery(client, queryKeys.stream(sample.stream.id)),
-    pulls: watchQuery(client, queryKeys.pullRequests),
     image: watchQuery(client, queryKeys.sessionImage("s", "a.png")),
     mermaid: watchQuery(client, ["mermaid", "graph TD; A-->B"]),
     environment: watchQuery(client, queryKeys.environment(sample.stream.id)),
@@ -760,7 +759,6 @@ it("only invalidates stream and pull request queries when a snooze wakes", async
     await act(() => vi.advanceTimersByTimeAsync(6_500));
     expect(watched.streams.fetcher).toHaveBeenCalledTimes(1);
     expect(watched.stream.fetcher).toHaveBeenCalledTimes(1);
-    expect(watched.pulls.fetcher).toHaveBeenCalledTimes(1);
     expect(watched.image.fetcher).not.toHaveBeenCalled();
     expect(watched.mermaid.fetcher).not.toHaveBeenCalled();
     expect(watched.environment.fetcher).not.toHaveBeenCalled();

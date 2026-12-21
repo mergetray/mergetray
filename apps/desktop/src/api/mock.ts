@@ -2825,6 +2825,8 @@ function mockStatus(stream: Stream): StreamStatus {
             author: pr.author,
             viewerIsAuthor: pr.viewerIsAuthor,
             state: pr.state,
+            headBranch: pr.headBranch,
+            baseBranch: pr.baseBranch,
             checks: pr.checks,
             reviewDecision: pr.reviewDecision,
             approvedBy: pr.approvedBy,

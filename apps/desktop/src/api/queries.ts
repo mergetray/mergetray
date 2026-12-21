@@ -54,7 +54,6 @@ export const queryKeys = {
   settings: ["settings"] as const,
   deviceIdentity: ["device-identity"] as const,
   remoteAccessState: ["remote-access-state"] as const,
-  pullRequests: ["pull-requests"] as const,
   streams: ["streams"] as const,
   oracleStream: ["oracle-stream"] as const,
   stream: (id: StreamId) => ["stream", id] as const,
@@ -109,9 +108,6 @@ export const useRemoteAccessState = () =>
     queryKey: queryKeys.remoteAccessState,
     queryFn: () => backend.remoteAccessState(),
   });
-
-export const usePullRequests = () =>
-  useQuery({ queryKey: queryKeys.pullRequests, queryFn: () => backend.listPullRequests() });
 
 function usePendingActions() {
   return useSyncExternalStore(pendingActions.subscribe, pendingActions.snapshot);
@@ -921,7 +917,7 @@ export function useBatchDispatch() {
 /** setTimeout's longest delay is about 24.8 days; wake at least daily instead. */
 const MAX_WAKE_DELAY = 24 * 60 * 60 * 1000;
 
-const SNOOZE_WAKE_VIEWS = [queryKeys.streams, ["stream"], queryKeys.pullRequests] as const;
+const SNOOZE_WAKE_VIEWS = [queryKeys.streams, ["stream"]] as const;
 
 /**
  * Refreshes stream views when the earliest timed snooze ends, a stream's or one
