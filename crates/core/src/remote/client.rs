@@ -192,6 +192,10 @@ pub enum RemoteClientError {
     },
     #[error("A device cannot connect to itself.")]
     SelfConnection,
+    #[error(
+        "Refusing to connect to {address} ({ip}) over unencrypted WebSocket. Use Tailscale, a private VPN address, or a loopback SSH tunnel."
+    )]
+    DisallowedAddress { address: String, ip: IpAddr },
     #[error("{0}")]
     Protocol(String),
     #[error("{0}")]
@@ -208,7 +212,9 @@ impl RemoteClientError {
                 existing_stream_id: None,
                 existing_repository_id: None,
             },
-            Self::UnexpectedHostIdentity { .. } | Self::SelfConnection => ApiError {
+            Self::UnexpectedHostIdentity { .. }
+            | Self::SelfConnection
+            | Self::DisallowedAddress { .. } => ApiError {
                 kind: ApiErrorKind::Invalid,
                 message: self.to_string(),
                 detail: None,
@@ -490,6 +496,26 @@ impl Write for ClientStream {
     }
 }
 
+/// Returns whether `ip` is on an allowed local, Tailscale, or private VPN route
+/// for unencrypted remote access WebSocket connections.
+fn is_allowed_remote_dial_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [first, second, _, _] = v4.octets();
+            let is_cgnat = first == 100 && (second & 0b1100_0000) == 64;
+            v4.is_loopback() || v4.is_private() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_allowed_remote_dial_ip(IpAddr::V4(mapped));
+            }
+            let [first, ..] = v6.segments();
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            v6.is_loopback() || is_ula
+        }
+    }
+}
+
 fn dial_tcp(
     address: &str,
     timeout: Duration,
@@ -510,6 +536,14 @@ fn dial_tcp(
         return Err(RemoteClientError::Transport(format!(
             "No network addresses found for `{address}`."
         )));
+    }
+    for socket_addr in &addrs {
+        if !is_allowed_remote_dial_ip(socket_addr.ip()) {
+            return Err(RemoteClientError::DisallowedAddress {
+                address: address.to_owned(),
+                ip: socket_addr.ip(),
+            });
+        }
     }
     let deadline = Instant::now() + timeout;
     let mut last_error: Option<io::Error> = None;
@@ -1450,12 +1484,11 @@ mod tests {
         let tcp = TcpStream::connect(addr).unwrap();
         let cancel = Arc::new(DialCancel::default());
         let stream = ClientStream::new(tcp, Instant::now() + Duration::from_secs(5), cancel);
-        let (mut client_ws, _resp) = tungstenite::client::client_with_config(
-            format!("ws://{addr}/"),
-            stream,
-            Some(ws_config()),
-        )
-        .unwrap();
+        let mut config = ws_config();
+        config.write_buffer_size = 0;
+        let (mut client_ws, _resp) =
+            tungstenite::client::client_with_config(format!("ws://{addr}/"), stream, Some(config))
+                .unwrap();
         let _server_ws = server_thread.join().unwrap();
         client_ws.get_mut().finish_handshake().unwrap();
 
@@ -1489,5 +1522,55 @@ mod tests {
         assert!(matches!(step, KeepaliveStep::PingSent));
         assert!(need_write_flush);
         assert!(awaiting_pong_since.is_some());
+    }
+
+    #[test]
+    fn dial_rejects_public_and_non_private_addresses_before_connecting() {
+        use std::net::Ipv6Addr;
+
+        // Allowed: loopback, Tailscale CGNAT/ULA, and RFC1918/ULA private VPN addresses.
+        for allowed in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 1, 2)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6("fd7a:115c:a1e0::1".parse().unwrap()),
+            IpAddr::V6("::ffff:100.64.0.1".parse().unwrap()),
+        ] {
+            assert!(
+                is_allowed_remote_dial_ip(allowed),
+                "expected {allowed} to be allowed"
+            );
+        }
+
+        // Rejected: public internet IPs, unspecified, multicast, link-local, mapped public.
+        for rejected in [
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255)),
+            IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1)),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("2606:4700:4700::1111".parse().unwrap()),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("::ffff:1.1.1.1".parse().unwrap()),
+        ] {
+            assert!(
+                !is_allowed_remote_dial_ip(rejected),
+                "expected {rejected} to be rejected"
+            );
+        }
+
+        let cancel = DialCancel::default();
+        let err = dial_tcp("1.1.1.1:47323", Duration::from_secs(1), &cancel).unwrap_err();
+        assert!(matches!(
+            err,
+            RemoteClientError::DisallowedAddress { ip, .. } if ip == IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))
+        ));
     }
 }

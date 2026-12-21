@@ -1267,6 +1267,10 @@ fn dial_saved_host(
             code: RemoteConnectionErrorCode::HostIdentityMismatch,
             message: "A device cannot connect to itself.".to_owned(),
         },
+        Err(error @ RemoteClientError::DisallowedAddress { .. }) => DialOutcome::Terminal {
+            code: RemoteConnectionErrorCode::ProtocolError,
+            message: error.to_string(),
+        },
         Err(RemoteClientError::Protocol(reason) | RemoteClientError::Transport(reason)) => {
             DialOutcome::Transient { reason }
         }
