@@ -26,7 +26,6 @@ import "dockview-react/dist/styles/dockview.css";
 import { createPortal } from "react-dom";
 import {
   defaultToolLayout,
-  forgetToolLayout,
   rememberDefaultToolLayout,
   rememberToolLayout,
   rememberedToolLayout,
@@ -1257,10 +1256,18 @@ export function restoreToolLayout(api: DockviewApi, tools: ToolSet, items: TabsI
   );
 }
 
-/** Forgets the shared layout, for every stream, and applies the default if there is one. */
+/**
+ * Closes the stream's undocked windows, taking their panels with them, and
+ * applies the default if there is one. Returns null without a default, so the
+ * caller builds the built-in arrangement. Save the result with
+ * `saveResetToolLayout` so every stream opens in it.
+ */
 export function resetToolLayout(api: DockviewApi, tools: ToolSet, items: TabsItem<string>[]) {
-  forgetToolLayout(tools);
-  return applyToolLayout(api, defaultToolLayout(tools), items);
+  const main = mainDockOf(api);
+  // Emptied windows close themselves (see `WindowDock`).
+  for (const dock of allDocks(main).slice(1))
+    for (const panel of [...dock.panels]) dock.removePanel(panel);
+  return applyToolLayout(main, defaultToolLayout(tools), items);
 }
 
 function serialize(api: DockviewApi) {
@@ -1272,6 +1279,23 @@ function serialize(api: DockviewApi) {
 
 export function saveToolLayout(api: DockviewApi, tools: ToolSet) {
   rememberToolLayout(tools, serialize(api));
+}
+
+/**
+ * Saves what a reset shows as every stream's layout. `restored` is what
+ * `resetToolLayout` returned. A default's undocked windows only start opening
+ * during the reset, and saving the dock now would leave them and their panels
+ * out, so a default with windows is saved as it is. Each window saves again
+ * once it has loaded.
+ */
+export function saveResetToolLayout(
+  api: DockviewApi,
+  tools: ToolSet,
+  restored: ReturnType<typeof resetToolLayout>,
+) {
+  const fallback = defaultToolLayout(tools);
+  if (restored !== null && savedWindows(fallback).length > 0) rememberToolLayout(tools, fallback);
+  else saveToolLayout(api, tools);
 }
 
 export function saveDefaultToolLayout(api: DockviewApi, tools: ToolSet) {
@@ -1553,12 +1577,15 @@ function WindowDock({
     docks.set(record.label, dock);
     mainDocks.set(dock.id, main);
     dockDocuments.set(dock.id, record.window.document);
+    // The main window may have saved as its panels moved here, before this
+    // window was registered and could be saved with it. Save it again.
+    if (!record.leaving) windowLayoutChanged(main);
     return () => {
       windowDocks.get(main.id)?.delete(record.label);
       mainDocks.delete(dock.id);
       dockDocuments.delete(dock.id);
     };
-  }, [dock, main, record.label, record.window]);
+  }, [dock, main, record]);
   // Remembers the arrangement when the stream closes, for the next one. A
   // layout effect's cleanup runs before Dockview takes its panels down.
   useLayoutEffect(() => {

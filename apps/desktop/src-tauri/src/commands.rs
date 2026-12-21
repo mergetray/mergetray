@@ -138,14 +138,20 @@ pub(crate) async fn remote_access_state(
 }
 
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri command extractor requires State by value"
-)]
-pub(crate) fn launch_telemetry_status(
-    status: State<'_, crate::telemetry::LaunchTelemetryStatus>,
-) -> crate::telemetry::LaunchTelemetryStatus {
-    status.inner().clone()
+pub(crate) async fn launch_telemetry_status(
+    core: State<'_, SharedCore>,
+    config: State<'_, crate::telemetry::TelemetryConfig>,
+) -> Result<crate::telemetry::LaunchTelemetryStatus, ApiError> {
+    let config = config.inner().clone();
+    blocking(&core, move |core| {
+        let install_id = core.telemetry_install_id()?;
+        Ok(crate::telemetry::status(
+            &config.version,
+            config.isolated,
+            install_id.as_deref(),
+        ))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -588,6 +594,14 @@ pub(crate) async fn pull_request_avatar(
     url: String,
 ) -> Result<String, ApiError> {
     blocking(&core, move |core| core.pull_request_avatar(&url)).await
+}
+
+#[tauri::command]
+pub(crate) async fn comment_image(
+    core: State<'_, SharedCore>,
+    url: String,
+) -> Result<String, ApiError> {
+    blocking(&core, move |core| core.comment_image(&url)).await
 }
 
 #[tauri::command]

@@ -28,7 +28,6 @@ use std::sync::{Arc, Mutex};
 
 use mergetray_core::queries::{BuildInfo, BuildKind};
 use mergetray_core::runtime::Runtime;
-use mergetray_core::settings::LaunchTelemetry;
 use mergetray_core::signals::AgentSignals;
 use mergetray_core::tools::env::ToolPaths;
 use mergetray_core::{ChangeNotifier, CoreDeps};
@@ -288,6 +287,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     deps.on_open = Some(links::open_handler(mailbox, handle.clone()));
     deps.signals = agent_signals(&database);
     deps.build = build_info();
+    deps.app_version = app.package_info().version.to_string();
     deps.updater = updater::configure(app)?;
     deps.on_change = Some(ChangeNotifier(Arc::new(move || {
         if let Err(error) = handle.emit(commands::STATE_CHANGED, ()) {
@@ -319,19 +319,23 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             format!("Could not open the webhook port at 127.0.0.1:{port}: {error}. {recovery}"),
         );
     }
+    if let Some(error) = runtime.remote_host_error() {
+        tracing::error!(%error, "could not start the remote access listener");
+        links::report_error(app.handle(), error);
+    }
     let inbox =
         linear_handoff::Inbox::start(database.with_extension("linear.sock"), app.handle().clone())?;
     let _previous = app.manage(inbox);
     let core = Arc::clone(runtime.core());
-    let setting_enabled = core
-        .settings()
-        .is_ok_and(|settings| settings.launch_telemetry == LaunchTelemetry::Enabled);
-    let version = app.package_info().version.to_string();
-    let telemetry_status = telemetry::status(&version, isolated);
-    let _previous = app.manage(telemetry_status.clone());
+    let telemetry_config = telemetry::TelemetryConfig {
+        version: app.package_info().version.to_string(),
+        isolated,
+    };
+    let _previous = app.manage(telemetry_config.clone());
     notifications::start(Arc::clone(&core), app.handle().clone());
     #[cfg(feature = "local-updater-test")]
     updater_smoke::start(Arc::clone(&core), app.handle().clone());
+    telemetry::start(Arc::clone(&core), telemetry_config);
     let _previous = app.manage(core);
     let _previous = app.manage(Mutex::new(runtime));
     // Registered last, so a link that launched the app finds the core. On
@@ -345,7 +349,6 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             event.urls().iter().map(ToString::to_string).collect(),
         );
     });
-    telemetry::record_launch(&telemetry_status, setting_enabled);
     Ok(())
 }
 
@@ -408,6 +411,7 @@ fn main() {
             commands::session_detail,
             commands::session_image,
             commands::pull_request_avatar,
+            commands::comment_image,
             commands::session_file_path,
             commands::reveal_path,
             commands::context_image,

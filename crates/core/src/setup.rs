@@ -188,9 +188,18 @@ impl Core {
         let mut claude = valid(tools.claude.as_deref()).or(current.claude);
         let mut pi = valid(tools.pi.as_deref()).or(current.pi);
         let mut agy = valid(tools.agy.as_deref()).or(current.agy);
-        let mut git = env::usable_git(valid(tools.git_path()).or(current_git), || {
-            env::xcode_developer_dir(&tools.path_env)
-        });
+        let cached_git = tools
+            .cached_git_path()
+            .filter(|path| env::is_executable(path));
+        let mut git = cached_git
+            .clone()
+            .or_else(|| {
+                env::usable_git(valid(tools.git_path()), || {
+                    env::xcode_developer_dir(&tools.path_env)
+                })
+            })
+            .or(current_git);
+        let mut git_path_env = tools.path_env.clone();
         let mut brew = env::find_executable(&tools.path_env, "brew");
         let mut effective_path = tools.path_env.clone();
 
@@ -208,10 +217,24 @@ impl Core {
             claude = claude.or(fresh.claude);
             pi = pi.or(fresh.pi);
             agy = agy.or(fresh.agy);
-            git = git
-                .or_else(|| env::usable_git(fresh_git, || env::xcode_developer_dir(&fresh_path)));
+            if git.is_none()
+                && let Some(fresh_git) = fresh_git
+            {
+                git = Some(fresh_git);
+                git_path_env = fresh.path_env;
+            }
             brew = brew.or_else(|| env::find_executable(&fresh_path, "brew"));
             effective_path = fresh_path;
+        }
+
+        if let Some(found_git) = &git {
+            if cached_git.as_ref() != Some(found_git)
+                && tools.git_path() != Some(found_git.as_path())
+            {
+                tools.cache_git(found_git.clone(), git_path_env);
+            }
+        } else {
+            tools.clear_cached_git();
         }
 
         DiscoveredTools {

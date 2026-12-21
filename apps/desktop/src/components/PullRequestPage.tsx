@@ -9,8 +9,7 @@ import { createBlockEditor, type BlockEditor } from "../lib/blockEditor";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { MergeIcon, PullRequestIcon } from "./Icons";
-import { Prose } from "./Prose";
-import { githubMarkdown } from "../lib/githubMarkdown";
+import { GitHubProse } from "./GitHubProse";
 import { submitOnEnter } from "../lib/submitShortcut";
 import { Avatar } from "./PullRequestTimeline";
 
@@ -192,7 +191,7 @@ export function PullRequestDocument({
               ) : s.body.trim() === "" ? (
                 <p className="detail-empty">No description.</p>
               ) : (
-                <Prose text={githubMarkdown(s.body)} />
+                <GitHubProse body={s.body} />
               )}
               {conflict && (
                 <div className="pr-text-conflict" role="status">
@@ -204,7 +203,7 @@ export function PullRequestDocument({
                   {s.body.trim() === "" ? (
                     <p className="detail-empty">No description.</p>
                   ) : (
-                    <Prose text={githubMarkdown(s.body)} />
+                    <GitHubProse body={s.body} />
                   )}
                 </div>
               )}

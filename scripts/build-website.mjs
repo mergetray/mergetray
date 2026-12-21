@@ -14,6 +14,32 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { fetchReleaseNotes, findUpdateBuild } from "./update-build.mjs";
 import { publishUpdate } from "./publish-update.mjs";
 
+const ANALYTICS_SNIPPET = `<script type="module">
+  if (location.hostname === "mergetray.com") {
+    const { init } = await import("/plausible.js");
+    init({ domain: "mergetray.com", fileDownloads: true });
+  }
+</script>`;
+
+const DEMO_FRAME_GUARD = `<script>if (window.self === window.top) location.replace("/");</script>`;
+
+export async function finalizeHtmlPages(output) {
+  for await (const path of glob("**/*.html", { cwd: output })) {
+    const page = new URL(path, output);
+    const html = await readFile(page, "utf8");
+    const isDemo = path.replaceAll("\\", "/").startsWith("demo/");
+    const updated = isDemo
+      ? html
+          .replace("<head>", `<head>\n    ${DEMO_FRAME_GUARD}`)
+          .replace(
+            "</head>",
+            `<meta name="robots" content="noindex" />\n</head>`,
+          )
+      : html.replace("</head>", `${ANALYTICS_SNIPPET}\n</head>`);
+    await writeFile(page, updated);
+  }
+}
+
 export async function writeSitemap(output, origin = "https://mergetray.com") {
   const urls = [];
   for await (const rawPath of glob("**/*.html", { cwd: output })) {
@@ -94,25 +120,13 @@ async function defaultBuildSite(output) {
     { recursive: true },
   );
 
-  // Track every published HTML page, including generated docs. Skip preview hosts.
+  // Track every published HTML page, including generated docs. Skip preview hosts
+  // and embedded /demo/ iframes.
   await cp(
     new URL(import.meta.resolve("@plausible-analytics/tracker")),
     new URL("plausible.js", output),
   );
-  const analytics = `<script type="module">
-  if (location.hostname === "mergetray.com") {
-    const { init } = await import("/plausible.js");
-    init({ domain: "mergetray.com" });
-  }
-</script>`;
-  for await (const path of glob("**/*.html", { cwd: output })) {
-    const page = new URL(path, output);
-    const html = await readFile(page, "utf8");
-    const extra = path.replaceAll("\\", "/").startsWith("demo/")
-      ? `<meta name="robots" content="noindex" />\n${analytics}`
-      : analytics;
-    await writeFile(page, html.replace("</head>", `${extra}\n</head>`));
-  }
+  await finalizeHtmlPages(output);
   await writeSitemap(output);
 }
 

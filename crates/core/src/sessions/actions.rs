@@ -296,8 +296,7 @@ impl Core {
         &self,
         environment: &Environment,
     ) -> Result<Vec<String>, CoreError> {
-        let tools = &self.deps.tools;
-        let git = tools.git()?;
+        let git = self.git()?;
         git.worktree_commit_writable_roots(Path::new(&environment.path))
             .map_err(CoreError::from)
     }
@@ -789,7 +788,12 @@ impl Core {
         starting.state_detail = None;
         starting.current_turn_id = None;
         starting.updated_at = self.now();
-        store::save_session_state(&conn, &starting)
+        store::save_session_state(&conn, &starting)?;
+        crate::workflows::attached::clear_stopped_detail(
+            &conn,
+            starting.stream_id,
+            starting.updated_at,
+        )
     }
 
     pub(crate) fn send_follow_up(

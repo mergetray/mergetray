@@ -17,7 +17,7 @@ const site = import.meta.env.DEV ? "http://127.0.0.1:8080" : "";
   <span>GitHub</span>
 </a>
 <a href={`${site}/updates/`}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 11-1.6-3.9M13.5 2.5v3h-3" /></svg><span>Updates</span></a>
-<a class="site-download" href={`${site}/updates/`} data-download><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.5 7l3.5 3.5L11.5 7M3 13.5h10" /></svg><span>Download</span></a>
+<a class="site-download" href={`${site}/updates/`} data-download="docs-header"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.5 7l3.5 3.5L11.5 7M3 13.5h10" /></svg><span>Download</span></a>
 {/* The site's download dialog: says what you're getting, then downloads it. */}
 <script is:inline type="module" src={`${site}/download.js`}></script>
 

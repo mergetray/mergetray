@@ -247,6 +247,8 @@ pub struct RepositoryInspection {
     /// The repository root, which may differ from the folder chosen.
     pub path: String,
     pub repo: Option<RepoRef>,
+    /// Whether the clone has an `origin` remote configured (even if not on `github.com`).
+    pub has_origin_remote: bool,
     pub default_branch: String,
     pub default_branch_source: DefaultBranchSource,
     pub existing_repository_id: Option<RepositoryId>,
@@ -688,29 +690,27 @@ impl Core {
             .ok_or_else(|| CoreError::invalid("The repository path must be valid UTF-8."))?
             .to_owned();
         let origin = git.origin_url(&root)?;
-        let repo = origin
-            .as_deref()
-            .map(|origin| {
-                parse_github_remote(origin).ok_or_else(|| {
-                    CoreError::invalid(format!(
-                        "The origin remote ({origin}) isn't a GitHub repository."
-                    ))
-                })
-            })
-            .transpose()?;
-        let (default_branch, default_branch_source) = if let Some(repo) = &repo {
-            match git.origin_head_branch(&root)? {
-                Some(branch) => (branch, DefaultBranchSource::OriginHead),
-                None => (
-                    self.deps.github.default_branch(repo)?,
-                    DefaultBranchSource::Github,
-                ),
-            }
+        let has_origin_remote = origin.is_some();
+        let repo = origin.as_deref().and_then(parse_github_remote);
+        let origin_head = if has_origin_remote {
+            git.origin_head_branch(&root)?
         } else {
-            let branch = git.current_branch(&root)?.ok_or_else(|| CoreError::invalid(
-                "Choose a local repository with a checked-out branch, rather than a detached HEAD.",
-            ))?;
-            (branch, DefaultBranchSource::LocalHead)
+            None
+        };
+        let (default_branch, default_branch_source) = match (origin_head, &repo) {
+            (Some(branch), _) => (branch, DefaultBranchSource::OriginHead),
+            (None, Some(repo)) => (
+                self.deps.github.default_branch(repo)?,
+                DefaultBranchSource::Github,
+            ),
+            (None, None) => {
+                let branch = git.current_branch(&root)?.ok_or_else(|| {
+                    CoreError::invalid(
+                        "Choose a repository with a checked-out branch, rather than a detached HEAD.",
+                    )
+                })?;
+                (branch, DefaultBranchSource::LocalHead)
+            }
         };
         let existing_repository_id = {
             let conn = self.lock()?;
@@ -724,6 +724,7 @@ impl Core {
         Ok(RepositoryInspection {
             path: root_text,
             repo,
+            has_origin_remote,
             default_branch,
             default_branch_source,
             existing_repository_id,
@@ -836,7 +837,7 @@ impl Core {
         };
         let git = self.git()?;
         inspection.health = environments::inspect_health(
-            git,
+            &git,
             &self.deps.worktrees_root,
             &inspection.environment,
             &repository,
@@ -1167,7 +1168,7 @@ impl Core {
 
     pub fn diagnostics(&self) -> Diagnostics {
         Diagnostics {
-            tools: self.deps.tools.clone(),
+            tools: self.deps.tools.snapshot(),
             database_path: self.database_path().map(|path| path.display().to_string()),
             build: self.deps.build.clone(),
             tool_activity: crate::tools::process::recent_activity(),

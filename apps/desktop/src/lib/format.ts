@@ -122,6 +122,7 @@ const ACTION_LABELS: Record<string, string> = {
   open_setup_terminal: "Opened setup terminal",
   close_setup_terminal: "Closed setup terminal",
   start_session: "Started a session",
+  name_session: "Named session",
   start_agent_task: "Started an agent task",
   start_local_review: "Started a local review",
   start_planning: "Started planning",

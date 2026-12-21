@@ -1,6 +1,6 @@
 //! App-wide preferences, saved through the action interface.
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -253,10 +253,33 @@ pub enum AgentPreference {
     },
 }
 
+pub(crate) fn ensure_telemetry_install_id(conn: &rusqlite::Connection) -> Result<(), CoreError> {
+    let _rows = conn.execute(
+        "UPDATE settings
+         SET telemetry_install_id = ?1
+         WHERE id = 1
+           AND launch_telemetry = 'enabled'
+           AND (telemetry_install_id IS NULL OR trim(telemetry_install_id) = '')",
+        [uuid::Uuid::new_v4().to_string()],
+    )?;
+    Ok(())
+}
+
 impl Core {
     pub fn settings(&self) -> Result<Settings, CoreError> {
         let conn = self.lock()?;
         Self::read_settings(&conn)
+    }
+
+    /// Returns the random anonymous installation ID used for telemetry pings,
+    /// or `None` when telemetry is disabled.
+    pub fn telemetry_install_id(&self) -> Result<Option<String>, CoreError> {
+        let conn = self.lock()?;
+        Ok(conn.query_row(
+            "SELECT telemetry_install_id FROM settings WHERE id = 1 AND launch_telemetry = 'enabled'",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten().filter(|id| !id.trim().is_empty()))
     }
 
     fn read_settings(conn: &rusqlite::Connection) -> Result<Settings, CoreError> {
@@ -369,7 +392,12 @@ impl Core {
                  allow_workflow_runs_mcp = ?15,
                  allow_workflow_configuration_mcp = ?16,
                  allow_automatic_full_access = ?17,
-                 oracle = ?18 WHERE id = 1",
+                 oracle = ?18,
+                 telemetry_install_id = CASE
+                     WHEN ?11 = 'enabled' THEN COALESCE(NULLIF(telemetry_install_id, ''), ?19)
+                     ELSE NULL
+                 END
+                 WHERE id = 1",
                 params![
                     settings.theme,
                     settings.notifications_enabled,
@@ -397,6 +425,7 @@ impl Core {
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()?,
+                    uuid::Uuid::new_v4().to_string(),
                 ],
             )?;
             Ok(ActionOutcome::SettingsSaved {

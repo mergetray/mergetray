@@ -32,28 +32,26 @@ To check yourself, open Settings → General.
 
 Before it updates, MergeTray shows how many terminals and streams are running. Updating interrupts running agents and terminals, and new actions and automatic steps wait while the app is replaced. Finish or stop any work you want to keep first.
 
-## App launch counts
+## Anonymous usage pings
 
-Launch counting is on by default in releases that support it. MergeTray sends
-one launch event with the app version to Plausible Analytics so we can count
-opens by version. The event contains no account details, installation ID,
-or workspace data.
-
-Plausible uses your IP address to estimate your location and calculate a daily
-visitor identifier. It does not store the raw IP address or use cookies or
-persistent identifiers. See [Plausible’s data policy](https://plausible.io/data-policy).
+Usage pings are on by default in releases that support them. MergeTray sends a
+ping on launch (and once every 24 hours while open) with a randomly generated
+installation ID and your app version so we can count active installs
+(DAU/WAU/MAU) and version adoption. No account details, IP addresses, hardware
+identifiers, or workspace data are collected or stored.
 
 To stop sharing, go to **Settings → General → Privacy** and turn off
-**Share anonymous app launch counts** (you can also inspect the exact JSON
-payload there), or set `DO_NOT_TRACK=1` or `MERGETRAY_TELEMETRY=0` in your
-environment. Launch counting is also disabled automatically in CI environments
-(`CI`, `GITHUB_ACTIONS`, etc.). Changes apply the next time you open MergeTray.
-Turning off launch counts does not disable update checks.
+**Share anonymous usage pings** (which clears your stored installation ID
+immediately; you can also inspect the exact JSON payload there), or set
+`DO_NOT_TRACK=1` or `MERGETRAY_TELEMETRY=0` in your environment. Pings are also
+disabled automatically in CI environments (`CI`, `GITHUB_ACTIONS`, etc.).
+Turning off telemetry does not disable update checks.
 
 ## Website analytics
 
-We use Plausible Analytics to count page views on mergetray.com, including the
-docs and updates pages. See [Plausible’s data policy](https://plausible.io/data-policy).
+We use Plausible Analytics to count page views and download clicks on
+mergetray.com, including the docs and updates pages. See
+[Plausible’s data policy](https://plausible.io/data-policy).
 
 ## Where MergeTray keeps things
 

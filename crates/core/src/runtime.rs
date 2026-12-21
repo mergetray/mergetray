@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use crate::error::CoreError;
 use crate::external_actions::ControlServer;
+use crate::remote::RemoteHostManager;
+use crate::remote_access::RemoteHostStatus;
 use crate::triggers::sources::http::HttpServer;
 use crate::{Core, CoreDeps};
 
@@ -43,6 +45,7 @@ pub struct Runtime {
     workers: Vec<JoinHandle<()>>,
     control: Option<ControlServer>,
     http: Option<HttpServer>,
+    remote_host: Option<RemoteHostManager>,
     webhook_error: Option<io::Error>,
 }
 
@@ -77,6 +80,7 @@ impl Runtime {
             workers: Vec::new(),
             control: None,
             http: None,
+            remote_host: None,
             webhook_error: None,
         };
         runtime.control = Some(
@@ -92,6 +96,11 @@ impl Runtime {
             Ok(server) => runtime.http = Some(server),
             Err(error) => runtime.webhook_error = Some(error),
         }
+        runtime.remote_host = Some(
+            RemoteHostManager::start(Arc::clone(&runtime.core), poll_tick).map_err(|error| {
+                CoreError::Invalid(format!("Could not start remote access manager: {error}"))
+            })?,
+        );
         runtime.spawn("pull-request-sync", move |core| {
             loop {
                 core.wait_for_sync_work(poll_tick);
@@ -140,7 +149,7 @@ impl Runtime {
         })?;
         runtime.spawn("stream-naming", |core| {
             while !core.is_stopping() {
-                if core.name_pending_streams() > 0 {
+                if core.name_pending() > 0 {
                     core.notify_change();
                 }
                 core.wait_for_naming_work(WORK_TICK);
@@ -188,6 +197,16 @@ impl Runtime {
         self.webhook_error.as_ref()
     }
 
+    /// Current nonfatal host-side remote access listener error, if remote access
+    /// is enabled and the listener could not bind (for example, Tailscale is
+    /// unavailable).
+    pub fn remote_host_error(&self) -> Option<String> {
+        match self.core.remote_host_status() {
+            RemoteHostStatus::Error { message } => Some(message),
+            RemoteHostStatus::Disabled | RemoteHostStatus::Listening { .. } => None,
+        }
+    }
+
     fn spawn(&mut self, name: &str, run: impl FnOnce(&Core) + Send + 'static) -> io::Result<()> {
         let core = Arc::clone(&self.core);
         self.workers.push(
@@ -222,6 +241,7 @@ impl Runtime {
         }
         drop(self.control.take());
         drop(self.http.take());
+        drop(self.remote_host.take());
         for worker in self.workers.drain(..) {
             if worker.join().is_err() {
                 tracing::error!("engine worker panicked");

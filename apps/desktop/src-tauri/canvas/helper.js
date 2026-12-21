@@ -1057,8 +1057,10 @@
     if (following) requestAnimationFrame(follow);
   };
 
-  window.addEventListener("message", ({ source, origin, data }) => {
-    if (source !== parent || origin !== canvas || data?.canvas !== true) return;
+  window.addEventListener("message", ({ isTrusted, source, origin, data }) => {
+    // The page's own scripts can make up a message that says it's from the
+    // canvas, but not one the browser sent.
+    if (!isTrusted || source !== parent || origin !== canvas || data?.canvas !== true) return;
     if (data.type === "full") setFull(data.height);
     else if (data.type === "using") using = data.on;
     else if (data.type === "click") {

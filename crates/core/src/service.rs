@@ -98,12 +98,15 @@ pub struct CoreDeps {
     /// Overrides the computer name used when creating a new database's device identity.
     /// `None` resolves the local computer's name from the OS.
     pub default_device_name: Option<String>,
+    /// Application version advertised in remote handshakes.
+    pub app_version: String,
 }
 
 impl CoreDeps {
     /// Real tools, `gh`-backed GitHub access, the system clock, and the user's shell.
-    pub fn system(tools: ToolPaths, worktrees_root: PathBuf) -> Self {
+    pub fn system(mut tools: ToolPaths, worktrees_root: PathBuf) -> Self {
         let shell = PathBuf::from(crate::tools::env::user_shell());
+        tools.enable_git_discovery(shell.clone());
         let github = GhCli::discovering(tools.gh.clone(), tools.path_env.clone(), shell.clone());
         Self {
             tools,
@@ -123,6 +126,7 @@ impl CoreDeps {
             setup_commands: crate::setup::AgentSetupCommands::default(),
             codex_home: crate::codex::default_codex_home(),
             default_device_name: None,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }
 }
@@ -205,6 +209,8 @@ pub struct Core {
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
     /// GitHub avatars fetched this run, for the pull request page.
     pub(crate) avatars: Mutex<crate::pulls::AvatarCache>,
+    /// Images in pull request comments fetched this run.
+    pub(crate) comment_images: Mutex<crate::pulls::CommentImageCache>,
     stopping: AtomicBool,
     terminal_events: Sender<TerminalMessage>,
     terminal_persister: Mutex<Option<thread::JoinHandle<()>>>,
@@ -218,9 +224,13 @@ pub struct Core {
     /// What the automation runner's last pass found.
     pub(crate) runner_health: Mutex<SchedulerHealth>,
     /// Streams waiting for a generated title.
-    pub(crate) naming: crate::stream_title::NamingQueue,
+    pub(crate) naming: crate::naming::NamingQueue,
     /// Where the loopback HTTP endpoint accepts deliveries, while it runs.
     pub(crate) http_address: Mutex<Option<std::net::SocketAddr>>,
+    /// Live status of this machine's host-side remote access WebSocket listener.
+    pub(crate) remote_host_status: Mutex<crate::remote_access::RemoteHostStatus>,
+    /// Broadcast and control hub for host-side remote WebSocket connections.
+    pub(crate) remote_hub: Arc<crate::remote::hub::RemoteHostHub>,
     /// Held while this process owns the database file; the OS releases it
     /// if the process dies. `None` for an in-memory database.
     _owner: Option<std::fs::File>,
@@ -254,6 +264,44 @@ fn install_event_hooks(
     conn.rollback_hook(Some(move || {
         inserted.store(false, Ordering::Release);
     }))?;
+    Ok(())
+}
+
+fn compose_change_notifier(
+    local_on_change: Option<ChangeNotifier>,
+    hub: Arc<crate::remote::hub::RemoteHostHub>,
+) -> ChangeNotifier {
+    ChangeNotifier(Arc::new(move || {
+        if let Some(notify) = &local_on_change {
+            (notify.0)();
+        }
+        hub.notify_state_changed();
+    }))
+}
+
+/// Ends what a previous run left going when it quit or crashed.
+fn settle_previous_run(conn: &mut Connection, now: Timestamp) -> Result<(), CoreError> {
+    let interrupted = db::fail_interrupted_actions(conn, now)?;
+    if interrupted > 0 {
+        tracing::warn!(
+            interrupted,
+            "marked actions from a previous run as interrupted"
+        );
+    }
+    let orphaned_sessions =
+        session_store::interrupt_active_sessions(conn, now, APP_QUIT_WHILE_WORKING)?;
+    if orphaned_sessions > 0 {
+        tracing::warn!(
+            orphaned_sessions,
+            "marked sessions from a previous run as interrupted"
+        );
+    }
+    crate::workflows::runs::recover(conn, now)?;
+    crate::workflows::attached::recover(conn, now)?;
+    let orphaned = db::end_orphaned_terminals(conn, now)?;
+    if orphaned > 0 {
+        tracing::warn!(orphaned, "marked terminals from a previous run as ended");
+    }
     Ok(())
 }
 
@@ -320,33 +368,14 @@ impl Core {
 
     fn from_connection(
         mut conn: Connection,
-        deps: CoreDeps,
+        mut deps: CoreDeps,
         database_path: Option<PathBuf>,
         owner: Option<std::fs::File>,
     ) -> Result<Self, CoreError> {
+        deps.tools.enable_git_discovery(deps.shell.clone());
         let now = deps.clock.now();
         let device_id = crate::device::require_identity(&conn)?.id;
-        let interrupted = db::fail_interrupted_actions(&conn, now)?;
-        if interrupted > 0 {
-            tracing::warn!(
-                interrupted,
-                "marked actions from a previous run as interrupted"
-            );
-        }
-        let orphaned_sessions =
-            session_store::interrupt_active_sessions(&conn, now, APP_QUIT_WHILE_WORKING)?;
-        if orphaned_sessions > 0 {
-            tracing::warn!(
-                orphaned_sessions,
-                "marked sessions from a previous run as interrupted"
-            );
-        }
-        crate::workflows::runs::recover(&mut conn, now)?;
-        crate::workflows::attached::recover(&mut conn, now)?;
-        let orphaned = db::end_orphaned_terminals(&conn, now)?;
-        if orphaned > 0 {
-            tracing::warn!(orphaned, "marked terminals from a previous run as ended");
-        }
+        settle_previous_run(&mut conn, now)?;
 
         prepare_private_folders(&deps, owner.is_some());
         crate::worktrees::empty_trash_on_start(&deps.worktrees_root);
@@ -355,10 +384,15 @@ impl Core {
         let conn = Arc::new(Mutex::new(conn));
         let runner_signal = Arc::new(RunnerSignal::default());
         let sync_signal = Arc::new(RunnerSignal::default());
+        let remote_hub = Arc::new(crate::remote::hub::RemoteHostHub::default());
+        let change_notifier = Some(compose_change_notifier(
+            deps.on_change.clone(),
+            Arc::clone(&remote_hub),
+        ));
         let sessions = Arc::new(SessionRuntime::new(
             Arc::clone(&conn),
             Arc::clone(&deps.clock),
-            deps.on_change.clone(),
+            change_notifier.clone(),
             Arc::clone(&runner_signal),
             Arc::clone(&sync_signal),
             deps.tools.clone(),
@@ -370,7 +404,7 @@ impl Core {
             conn: Arc::clone(&conn),
             terminals: Arc::clone(&terminals),
             clock: Arc::clone(&deps.clock),
-            on_change: deps.on_change.clone(),
+            on_change: change_notifier,
         };
         let persister_thread = thread::Builder::new()
             .name("terminal-persister".to_owned())
@@ -405,12 +439,15 @@ impl Core {
             pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
+            comment_images: Mutex::new(crate::pulls::CommentImageCache::default()),
             runner_signal,
             sync_signal,
             event_signal,
             runner_health: Mutex::new(SchedulerHealth::default()),
-            naming: crate::stream_title::NamingQueue::default(),
+            naming: crate::naming::NamingQueue::default(),
             http_address: Mutex::new(None),
+            remote_host_status: Mutex::new(crate::remote_access::RemoteHostStatus::Disabled),
+            remote_hub,
             _owner: owner,
             directory_owner: None,
             stopping,
@@ -444,6 +481,11 @@ impl Core {
         self.sync_signal.notify();
         self.event_signal.notify();
         self.naming.notify();
+        self.remote_hub.disconnect_all(
+            crate::remote::DisconnectCode::HostShuttingDown,
+            "The host is shutting down.",
+        );
+        self.remote_hub.notify_config_changed();
         // Agent processes belong to the app too. Record why sessions stopped
         // before the process goes, so the closing connection isn't a "failure".
         self.sessions.quitting.store(true, Ordering::SeqCst);
@@ -487,6 +529,18 @@ impl Core {
         if let Some(notify) = &self.deps.on_change {
             (notify.0)();
         }
+        self.remote_hub.notify_state_changed();
+    }
+
+    pub(crate) fn notify_local_change(&self) {
+        if let Some(notify) = &self.deps.on_change {
+            (notify.0)();
+        }
+    }
+
+    /// Application version advertised in remote handshakes.
+    pub fn app_version(&self) -> &str {
+        &self.deps.app_version
     }
 
     pub(crate) fn notify_events(&self) {
@@ -539,6 +593,18 @@ impl Core {
         observation: Option<CoreObservation>,
     ) -> Result<ActionOutcome, CoreError> {
         self.dispatch_internal(ActionId::generate(), actor, None, action, observation)
+    }
+
+    fn notify_remote_access_outcome(&self, outcome: &ActionOutcome) {
+        if let ActionOutcome::RemoteAccessConfigSaved { config } = outcome {
+            if !config.enabled {
+                self.remote_hub.disconnect_all(
+                    crate::remote::DisconnectCode::HostDisabled,
+                    "Remote access was turned off on this machine.",
+                );
+            }
+            self.remote_hub.notify_config_changed();
+        }
     }
 
     fn dispatch_internal(
@@ -633,6 +699,13 @@ impl Core {
             )
         {
             self.notify_change();
+        }
+        self.remote_hub.notify_state_changed();
+        if actor_device_id.is_some() {
+            self.notify_local_change();
+        }
+        if let Ok(outcome) = &result {
+            self.notify_remote_access_outcome(outcome);
         }
         if result.is_ok() && policy.wakes_runner {
             self.runner_signal.notify();
@@ -1067,7 +1140,7 @@ impl Core {
                 }
                 let approval_level =
                     self.resolve_agent_approval_level(actor, provider, approval_level)?;
-                self.start_session(
+                let outcome = self.start_session(
                     id,
                     &crate::sessions::SessionLaunch {
                         provider,
@@ -1083,8 +1156,24 @@ impl Core {
                         workflow_memory: false,
                         purpose: crate::sessions::LaunchPurpose::Chat,
                     },
-                )
+                )?;
+                // A person typed this prompt; a short generated title replaces
+                // its first line once the session is under way. Files sent with
+                // no text leave nothing to name, so they keep the default title.
+                if actor == Actor::Human
+                    && !prompt.trim().is_empty()
+                    && let ActionOutcome::SessionStarted { session, .. } = &outcome
+                {
+                    self.naming
+                        .push_session(session.id, &prompt, &session.title);
+                }
+                Ok(outcome)
             }
+            Action::NameSession {
+                session_id,
+                title,
+                replacing,
+            } => self.name_session(id, session_id, &title, &replacing),
             Action::SuggestSessionFollowUp {
                 session_id,
                 turn_id,
@@ -1683,6 +1772,57 @@ impl Core {
         })
     }
 
+    /// Why a repository can't be removed right now, if anything; otherwise its
+    /// archived streams. Checked before any worktree is deleted and again in
+    /// the removal's transaction.
+    fn repository_removal_check(
+        &self,
+        conn: &Connection,
+        repository_id: RepositoryId,
+    ) -> Result<Vec<StreamId>, CoreError> {
+        let open_streams = db::open_streams_in_repository(conn, repository_id)?;
+        let (routines, workflows) = crate::workflows::store::using_repository(conn, repository_id)?;
+        if !open_streams.is_empty() || !routines.is_empty() || !workflows.is_empty() {
+            return Err(CoreError::invalid(repository_removal_blocker_message(
+                open_streams.len(),
+                &routines,
+                &workflows,
+            )));
+        }
+        if let Some(unfinished) =
+            crate::workflows::store::unfinished_run_for_repository(conn, repository_id)?
+        {
+            let message = match unfinished {
+                crate::workflows::store::UnfinishedRepositoryRun::Executing => {
+                    "A routine run is still in progress for this repository. Wait for it to finish before removing the repository."
+                }
+                crate::workflows::store::UnfinishedRepositoryRun::QueuedOrWaiting => {
+                    "A routine run is still queued or waiting for this repository. Cancel it or let it finish before removing the repository."
+                }
+            };
+            return Err(CoreError::invalid(message));
+        }
+        let archived_stream_ids = db::archived_stream_ids_in_repository(conn, repository_id)?;
+        if db::has_working_session_in_streams(conn, &archived_stream_ids)? {
+            return Err(CoreError::invalid(
+                "An agent session is still running on an archived stream in this repository. Wait for it to finish or stop it before removing the repository.",
+            ));
+        }
+        let has_running_terminal = db::has_open_terminal_in_streams(conn, &archived_stream_ids)?
+            || archived_stream_ids.iter().try_fold(
+                false,
+                |found, &stream_id| -> Result<bool, CoreError> {
+                    Ok(found || !self.terminals.running_for_stream(stream_id)?.is_empty())
+                },
+            )?;
+        if has_running_terminal {
+            return Err(CoreError::invalid(
+                "A terminal is still running on an archived stream in this repository. Close it before removing the repository.",
+            ));
+        }
+        Ok(archived_stream_ids)
+    }
+
     fn remove_repository(
         &self,
         id: ActionId,
@@ -1690,51 +1830,22 @@ impl Core {
         remove_archived_streams: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let _removing = self.begin_removing_repository(repository_id)?;
+        let repository = {
+            let conn = self.lock()?;
+            let repository = db::require_repository(&conn, repository_id)?;
+            let _archived = self.repository_removal_check(&conn, repository_id)?;
+            repository
+        };
+        // Worktrees only move to the trash here; they're deleted once the
+        // removal commits, and put back if it doesn't (say, a stream was
+        // reopened meanwhile and the check below now refuses).
+        let staged = self.stage_repository_worktrees(&repository)?;
+        let worktrees_removed = staged.count();
         let mut archived_stream_ids = Vec::new();
         let mut archived_session_ids = Vec::new();
-        let outcome = self.commit(id, |tx| {
+        let committed = self.commit(id, |tx| {
             let repository = db::require_repository(tx, repository_id)?;
-            let open_streams = db::open_streams_in_repository(tx, repository_id)?;
-            let (routines, workflows) =
-                crate::workflows::store::using_repository(tx, repository_id)?;
-            if !open_streams.is_empty() || !routines.is_empty() || !workflows.is_empty() {
-                return Err(CoreError::invalid(repository_removal_blocker_message(
-                    open_streams.len(),
-                    &routines,
-                    &workflows,
-                )));
-            }
-            if let Some(unfinished) =
-                crate::workflows::store::unfinished_run_for_repository(tx, repository_id)?
-            {
-                let message = match unfinished {
-                    crate::workflows::store::UnfinishedRepositoryRun::Executing => {
-                        "A routine run is still in progress for this repository. Wait for it to finish before removing the repository."
-                    }
-                    crate::workflows::store::UnfinishedRepositoryRun::QueuedOrWaiting => {
-                        "A routine run is still queued or waiting for this repository. Cancel it or let it finish before removing the repository."
-                    }
-                };
-                return Err(CoreError::invalid(message));
-            }
-            archived_stream_ids = db::archived_stream_ids_in_repository(tx, repository_id)?;
-            if db::has_working_session_in_streams(tx, &archived_stream_ids)? {
-                return Err(CoreError::invalid(
-                    "An agent session is still running on an archived stream in this repository. Wait for it to finish or stop it before removing the repository.",
-                ));
-            }
-            let has_running_terminal = db::has_open_terminal_in_streams(tx, &archived_stream_ids)?
-                || archived_stream_ids.iter().try_fold(
-                    false,
-                    |found, &stream_id| -> Result<bool, CoreError> {
-                        Ok(found || !self.terminals.running_for_stream(stream_id)?.is_empty())
-                    },
-                )?;
-            if has_running_terminal {
-                return Err(CoreError::invalid(
-                    "A terminal is still running on an archived stream in this repository. Close it before removing the repository.",
-                ));
-            }
+            archived_stream_ids = self.repository_removal_check(tx, repository_id)?;
             archived_session_ids = db::session_ids_for_streams(tx, &archived_stream_ids)?;
             let now = self.now();
             let archived_streams_removed = if remove_archived_streams {
@@ -1759,14 +1870,26 @@ impl Core {
                         repo: repository.repo.clone(),
                         clone_path: repository.clone_path.clone(),
                         archived_streams_removed,
+                        worktrees_removed,
                     },
                 ),
             )?;
             Ok(ActionOutcome::RepositoryRemoved {
                 repository,
                 archived_streams_removed,
+                worktrees_removed,
             })
-        })?;
+        });
+        let outcome = match committed {
+            Ok(outcome) => {
+                self.finish_repository_worktrees(staged);
+                outcome
+            }
+            Err(error) => {
+                staged.restore();
+                return Err(error);
+            }
+        };
         for session_id in archived_session_ids {
             self.sessions.remove_headless(session_id);
             self.revoke_control_session(session_id);
@@ -1943,8 +2066,8 @@ impl Core {
             Some(title) => title,
             None if actor == Actor::Human => {
                 if let Some(source) = &source {
-                    crate::stream_title::clean_title(source.title())?
-                } else if let Ok(title) = crate::stream_title::clean_title(&intent) {
+                    crate::naming::clean_title(source.title())?
+                } else if let Ok(title) = crate::naming::clean_title(&intent) {
                     needs_name = true;
                     title
                 } else if repository_id.is_some() {
@@ -2122,7 +2245,7 @@ impl Core {
         title: &str,
         replacing: &str,
     ) -> Result<ActionOutcome, CoreError> {
-        let title = crate::stream_title::clean_title(title)?;
+        let title = crate::naming::clean_title(title)?;
         self.commit(id, |tx| {
             let mut stream = db::require_stream(tx, stream_id)?;
             if stream.title != replacing || stream.title == title {
@@ -2141,6 +2264,37 @@ impl Core {
                 ),
             )?;
             Ok(ActionOutcome::StreamEdited { stream })
+        })
+    }
+
+    fn name_session(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        title: &str,
+        replacing: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        let title = crate::naming::clean_title(title)?;
+        self.commit(id, |tx| {
+            let mut session = session_store::require_session(tx, session_id)?;
+            let stream = db::require_stream(tx, session.stream_id)?;
+            if session.title == replacing && session.title != title {
+                session.title.clone_from(&title);
+                session_store::save_session_title(tx, &session)?;
+                db::insert_event(
+                    tx,
+                    &self.event(
+                        id,
+                        Some(stream.id),
+                        stream.repository_id,
+                        EventPayload::SessionNamed { session_id, title },
+                    ),
+                )?;
+            }
+            Ok(ActionOutcome::SessionUpdated {
+                stream,
+                session: Box::new(session),
+            })
         })
     }
 

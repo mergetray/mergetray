@@ -13,7 +13,8 @@ import { EmptyState } from "./EmptyState";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
 import { FieldRow } from "./FieldRow";
-import { ArrowLeftIcon, ChevronIcon, FolderIcon, PlusIcon } from "./Icons";
+import { ArrowLeftIcon, FolderIcon, PlusIcon } from "./Icons";
+import { Menu } from "./Menu";
 import { RemoveRepositoryDialog } from "./RemoveRepositoryDialog";
 import { RepositoryAgentConfigDialog } from "./RepositoryAgentConfigDialog";
 import { Select } from "./Select";
@@ -29,6 +30,7 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
   const streams = useStreams().data ?? [];
   const workflows = useAttachedWorkflows();
   const [selectedId, setSelectedId] = useState<RepositoryId | null>(null);
+  const [removingId, setRemovingId] = useState<RepositoryId | null>(null);
 
   const countFor = (repositoryId: string) =>
     streams.filter(
@@ -43,6 +45,10 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
     selectedId === null
       ? undefined
       : repositories.find((view) => view.repository.id === selectedId);
+  const removing =
+    removingId === null
+      ? undefined
+      : repositories.find((view) => view.repository.id === removingId);
 
   if (selected !== undefined) {
     return (
@@ -93,7 +99,7 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
                 <th scope="col">Active streams</th>
                 <th scope="col">Default branch</th>
                 <th scope="col">
-                  <span className="sr-only">Open</span>
+                  <span className="sr-only">Actions</span>
                 </th>
               </tr>
             </thead>
@@ -130,8 +136,26 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
                     <td className="text-[var(--text-muted)] mono">
                       {view.repository.defaultBranch}
                     </td>
-                    <td className="repository-row-chevron-cell">
-                      <ChevronIcon className="repository-row-chevron" />
+                    <td
+                      className="repository-row-actions-cell"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                      }}
+                    >
+                      <Menu
+                        label={`Actions for ${repositoryLabel(view.repository)}`}
+                        icon={<span>…</span>}
+                        variant="ghost"
+                        align="end"
+                        items={[
+                          {
+                            label: "Remove repository…",
+                            onSelect: () => {
+                              setRemovingId(view.repository.id);
+                            },
+                          },
+                        ]}
+                      />
                     </td>
                   </tr>
                 );
@@ -139,6 +163,17 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
             </tbody>
           </table>
         </div>
+      )}
+      {removing !== undefined && (
+        <RemoveRepositoryDialog
+          repository={removing.repository}
+          onClose={() => {
+            setRemovingId(null);
+          }}
+          onRemoved={() => {
+            setRemovingId(null);
+          }}
+        />
       )}
     </div>
   );
@@ -156,7 +191,6 @@ function RepositoryDetail({
   const saveCommands = useDispatch();
   const saveFilters = useDispatch();
   const [editTrust, setEditTrust] = useState(false);
-  const [removing, setRemoving] = useState(false);
   const [launch, setLaunch] = useState(view.repository.launchCommand);
   const [checks, setChecks] = useState(view.repository.checksCommand);
   const [preview, setPreview] = useState(view.repository.previewCommand);
@@ -421,39 +455,6 @@ function RepositoryDetail({
           </div>
           {saveFilters.isError && <ErrorNotice error={apiErrorOf(saveFilters.error)} />}
         </form>
-      </SettingsGroup>
-
-      <SettingsGroup
-        id="repo-remove-heading"
-        title="Remove repository"
-        description="Stop tracking this repository in MergeTray. Your local clone stays on disk."
-      >
-        <div className="repository-setting-row">
-          <p className="text-[var(--text-muted)]">
-            Open streams and routines using this repository must be closed or archived first.
-          </p>
-          <Button
-            variant="outline"
-            size="standard"
-            onClick={() => {
-              setRemoving(true);
-            }}
-          >
-            Remove repository…
-          </Button>
-        </div>
-        {removing && (
-          <RemoveRepositoryDialog
-            repository={view.repository}
-            onClose={() => {
-              setRemoving(false);
-            }}
-            onRemoved={() => {
-              setRemoving(false);
-              onBack();
-            }}
-          />
-        )}
       </SettingsGroup>
     </div>
   );

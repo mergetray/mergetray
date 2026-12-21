@@ -64,7 +64,7 @@ enum Start {
     Tracking(String),
 }
 
-fn resolve_base(git: &Git<'_>, clone: &Path, base_ref: &str) -> Result<String, CoreError> {
+fn resolve_base(git: &Git, clone: &Path, base_ref: &str) -> Result<String, CoreError> {
     git.resolve_commit(clone, base_ref)?.ok_or_else(|| {
         CoreError::invalid(format!(
             "The base {base_ref} has no commit in this repository. Create a commit on that branch before creating a worktree."
@@ -112,7 +112,7 @@ fn refuse_if_in_use(
 /// anywhere. Forgets worktrees whose folders are gone first, so a deleted
 /// one doesn't hold the branch.
 fn existing_checkout(
-    git: &Git<'_>,
+    git: &Git,
     clone: &Path,
     branch: &str,
 ) -> Result<Option<GitWorktree>, CoreError> {
@@ -124,7 +124,7 @@ fn existing_checkout(
 }
 
 /// Checks that `clone` is the top of a git worktree.
-fn require_toplevel(git: &Git<'_>, clone: &Path) -> Result<(), CoreError> {
+fn require_toplevel(git: &Git, clone: &Path) -> Result<(), CoreError> {
     if git.toplevel(clone)?.canonicalize()? != clone.canonicalize()? {
         return Err(CoreError::invalid(
             "The directory is not the top of a git worktree.",
@@ -140,7 +140,7 @@ fn path_text(path: &Path) -> Result<String, CoreError> {
 }
 
 impl Core {
-    pub(crate) fn git(&self) -> Result<Git<'_>, CoreError> {
+    pub(crate) fn git(&self) -> Result<Git, CoreError> {
         Ok(self.deps.tools.git()?)
     }
 
@@ -385,7 +385,7 @@ impl Core {
     /// how to create it.
     fn plan_branch(
         &self,
-        git: &Git<'_>,
+        git: &Git,
         clone: &Path,
         stream: &Stream,
         repository: &Repository,
@@ -414,18 +414,28 @@ impl Core {
             (pr.head_branch, base_ref, base_commit, start)
         } else {
             // Every stream starts from its repository's default branch.
-            // GitHub repositories fetch it first; local repositories use its local tip.
-            let (base_ref, revision) = if repository.repo.is_some() {
+            // GitHub repositories fetch it first; local repositories use the
+            // local tip, or `origin/<branch>` if only the remote tracking ref exists.
+            let (base_ref, base_commit) = if repository.repo.is_some() {
                 git.fetch_origin_branch(clone, &repository.default_branch)?;
                 let base = format!("origin/{}", repository.default_branch);
-                (base.clone(), format!("refs/remotes/{base}"))
+                let commit = resolve_base(git, clone, &format!("refs/remotes/{base}"))?;
+                (base, commit)
             } else {
-                (
-                    repository.default_branch.clone(),
-                    format!("refs/heads/{}", repository.default_branch),
-                )
+                let local_ref = format!("refs/heads/{}", repository.default_branch);
+                if let Some(commit) = git.resolve_commit(clone, &local_ref)? {
+                    (repository.default_branch.clone(), commit)
+                } else {
+                    let remote_base = format!("origin/{}", repository.default_branch);
+                    let remote_ref = format!("refs/remotes/{remote_base}");
+                    if let Some(commit) = git.resolve_commit(clone, &remote_ref)? {
+                        (remote_base, commit)
+                    } else {
+                        let commit = resolve_base(git, clone, &local_ref)?;
+                        (repository.default_branch.clone(), commit)
+                    }
+                }
             };
-            let base_commit = resolve_base(git, clone, &revision)?;
             let branch = environments::branch_name(stream);
             if git.branch_exists(clone, &branch)? {
                 return Err(CoreError::Conflict {
@@ -466,12 +476,8 @@ impl Core {
             stream_id: Some(existing.stream_id),
             repository_id: Some(repository.id),
         };
-        match environments::inspect_health(
-            self.git()?,
-            &self.deps.worktrees_root,
-            &existing,
-            repository,
-        ) {
+        let git = self.git()?;
+        match environments::inspect_health(&git, &self.deps.worktrees_root, &existing, repository) {
             EnvironmentHealth::Ready => {
                 self.refresh_local_branch(&mut existing)?;
                 if existing.kind != EnvironmentKind::LocalCheckout {
@@ -850,7 +856,7 @@ impl Core {
         let clone = PathBuf::from(&repository.clone_path);
         let health = if environment.kind == EnvironmentKind::Worktree {
             Some(environments::inspect_health(
-                git,
+                &git,
                 &self.deps.worktrees_root,
                 &environment,
                 &repository,

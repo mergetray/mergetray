@@ -111,7 +111,7 @@
             </a>
             <a href="/docs/"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 2.5h9v6.5l-4 4.5h-5z" /><path d="M12.5 9h-4v4.5M5.5 5.5h5M5.5 8h2" /></svg><span>Docs</span></a>
             <a href="/updates/"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 11-1.6-3.9M13.5 2.5v3h-3" /></svg><span>Updates</span></a>
-            <a class="nav-cta" href="/updates/" data-download><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.5 7l3.5 3.5L11.5 7M3 13.5h10" /></svg><span>Download</span></a>
+            <a class="nav-cta" href="/updates/" data-download="header"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.5 7l3.5 3.5L11.5 7M3 13.5h10" /></svg><span>Download</span></a>
           </nav>
         </div>
       </header>
@@ -304,22 +304,21 @@
             <div class="beat-text">
               <h3>Privacy</h3>
               <p>
-                Official builds send a single launch count to Plausible: the version number, with no account, ID, cookie or code. Set <code>DO_NOT_TRACK=1</code> before you open it, or switch it off in Settings. The README has the details.
+                Official builds send a daily anonymous ping with a randomly generated installation ID and the version number—no account, IP address, hardware ID, cookie, or code. Set <code>DO_NOT_TRACK=1</code> before you open it, or switch it off in Settings. The README has the details.
               </p>
             </div>
             <div class="how-figure">
               <div class="privacy">
                 <p class="privacy-label">The only thing MergeTray sends</p>
-                <pre class="privacy-payload"><span class="pp-muted">POST https://plausible.io/api/event</span>
+                <pre class="privacy-payload"><span class="pp-muted">POST /ping</span>
 {
-  <span class="pp-key">"name"</span>: <span class="pp-str">"pageview"</span>,
-  <span class="pp-key">"domain"</span>: <span class="pp-str">"app.mergetray.com"</span>,
-  <span class="pp-key">"url"</span>: <span class="pp-str">"https://app.mergetray.com/versions/0.4.2"</span>
+  <span class="pp-key">"installId"</span>: <span class="pp-str">"550e8400-e29b-41d4-a716-446655440000"</span>,
+  <span class="pp-key">"version"</span>: <span class="pp-str">"0.4.2"</span>
 }</pre>
                 <ul class="privacy-facts">
-                  <li>No account details, installation ID, cookies or workspace data.</li>
+                  <li>No account details, IP address, hardware ID, cookies or workspace data.</li>
                   <li>Nothing from local, debug or CI builds.</li>
-                  <li>Off before launch with <code>DO_NOT_TRACK=1</code> or <code>MERGETRAY_TELEMETRY=0</code>, or anytime in Settings → General → Privacy.</li>
+                  <li>Off before launch with <code>DO_NOT_TRACK=1</code> or <code>MERGETRAY_TELEMETRY=0</code>, or anytime in Settings → General → Privacy (which clears the ID).</li>
                 </ul>
                 <a class="privacy-link" href="https://github.com/mergetray/mergetray#telemetry">Read about telemetry in the README ↗</a>
               </div>
@@ -341,7 +340,7 @@
           <p class="release-sub">
             For Apple Silicon Macs running macOS 14 or later.
           </p>
-          <a class="release-cta" href="/updates/" data-download>
+          <a class="release-cta" href="/updates/" data-download="bottom">
             <svg
               viewBox="0 0 16 16"
               width="18"

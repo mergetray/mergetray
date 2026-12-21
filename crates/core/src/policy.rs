@@ -428,7 +428,7 @@ impl Action {
                     ..HUMAN
                 }
             }
-            Action::TrackPullRequest { .. } => Policy {
+            Action::TrackPullRequest { .. } | Action::NameSession { .. } => Policy {
                 sync: true,
                 human: false,
                 ..HUMAN

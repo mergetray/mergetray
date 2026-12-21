@@ -166,6 +166,7 @@ let deviceIdentity: DeviceIdentity = {
 };
 let remoteAccessState: RemoteAccessState = {
   config: { enabled: false, port: 47323, updatedAt: 0 },
+  hostStatus: { state: "disabled" },
   activePairingCode: null,
   pairedDevices: [],
   remoteHosts: [],
@@ -2414,6 +2415,21 @@ function seedTheirPullRequest(
         }),
         mockEvent({
           kind: "comment",
+          actor: "coderabbitai",
+          actorIsBot: true,
+          editedAt: new Date(now - 3_420_000).toISOString(),
+          occurredAt: new Date(now - 3_430_000).toISOString(),
+          body: [
+            "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->",
+            "",
+            "> [!NOTE]",
+            '> <picture><source media="(prefers-color-scheme: dark)" srcset="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-dark.gif"><source media="(prefers-color-scheme: light)" srcset="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-light.gif"><img width="491" alt="CodeRabbit ASCII loading animation" src="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-light.gif"></picture>',
+            "> ",
+            "> Currently processing new changes in this PR. This may take a few minutes, please wait...",
+          ].join("\n"),
+        }),
+        mockEvent({
+          kind: "comment",
           actor: "vercel",
           actorIsBot: true,
           editedAt: new Date(now - 3_000_000).toISOString(),
@@ -3399,6 +3415,9 @@ function execute(action: Action, notify = true): ActionOutcome {
         remoteAccessState = {
           ...remoteAccessState,
           config: { enabled: action.enabled, port: nextPort, updatedAt: Date.now() },
+          hostStatus: action.enabled
+            ? { state: "listening", address: `100.64.0.1:${String(nextPort)}` }
+            : { state: "disabled" },
           activePairingCode: action.enabled ? remoteAccessState.activePairingCode : null,
         };
         return { type: "remote_access_config_saved", config: { ...remoteAccessState.config } };
@@ -3574,6 +3593,18 @@ function execute(action: Action, notify = true): ActionOutcome {
         const archived = streams.filter(
           (stream) => stream.repositoryId === action.repositoryId && stream.attention === "done",
         );
+        // Every worktree of the repository in MergeTray's folder goes, changes and all.
+        const keptWorktrees = archived.filter((stream) => {
+          const environment = environments.get(stream.id);
+          return environment?.state === "active" && environment.kind === "worktree";
+        }).length;
+        const strayCount = strayWorktrees.filter(
+          (entry) => entry.repositoryId === action.repositoryId && entry.kind === "orphaned",
+        ).length;
+        strayWorktrees = strayWorktrees.filter(
+          (entry) => entry.repositoryId !== action.repositoryId,
+        );
+        const worktreesRemoved = keptWorktrees + strayCount;
         let archivedStreamsRemoved = 0;
         if (action.removeArchivedStreams) {
           const removedIds = new Set(archived.map((stream) => stream.id));
@@ -3606,6 +3637,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           type: "repository_removed",
           repository: { ...view.repository },
           archivedStreamsRemoved,
+          worktreesRemoved,
         };
       }
       case "set_repository_agent_config_trust": {
@@ -3809,6 +3841,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         return { type: "stream_edited", stream: { ...stream } };
       }
       case "name_stream":
+      case "name_session":
       case "agent_edit_context":
         return fail({ kind: "invalid", message: "This actor cannot take this action." });
       case "edit_context": {
@@ -4704,6 +4737,19 @@ function execute(action: Action, notify = true): ActionOutcome {
             ? `${action.prompt.trim() || "Please inspect the attached files."}\n\nFiles to inspect:\n${action.files.join("\n")}`
             : action.prompt.trim(),
         );
+        // Plays MergeTray's naming pass: a short title replaces a long first line.
+        // A first line that's already short is kept.
+        const firstLine = m.session.title;
+        setTimeout(() => {
+          const words = firstLine.replace(/[.!?:;,]+$/, "").split(/\s+/);
+          if (words.length <= 5) return;
+          const shortened = words.slice(0, 5).join(" ");
+          const title = shortened.charAt(0).toUpperCase() + shortened.slice(1);
+          if (m.session.title !== firstLine) return;
+          m.session.title = title;
+          emit(null, stream, { type: "session_named", sessionId: m.session.id, title }, Date.now());
+          changed(m);
+        }, 1200);
         return {
           type: "session_started",
           stream: { ...stream },
@@ -7635,9 +7681,11 @@ export const mockBackend: Backend = {
     delay(() => ({
       state: { type: "local_build" as const },
       samplePayload: {
-        name: "pageview",
-        domain: "<plausible-site>",
-        url: `https://<plausible-site>/versions/${updateStatus.currentVersion}`,
+        installId:
+          settings.launchTelemetry === "enabled"
+            ? "550e8400-e29b-41d4-a716-446655440000"
+            : "<random-install-id>",
+        version: updateStatus.currentVersion,
       },
     })),
   updateStatus: () => delay(() => structuredClone(updateStatus)),
@@ -7897,13 +7945,13 @@ export const mockBackend: Backend = {
       if (!path.startsWith("/"))
         fail({ kind: "invalid", message: "Choose a folder by its full path." });
       const existing = repositories.find((view) => view.repository.clonePath === path);
+      const repo = existing?.repository.repo ?? null;
       return {
         path,
-        repo: existing?.repository.repo ?? null,
+        repo,
+        hasOriginRemote: repo !== null,
         defaultBranch: "main",
-        defaultBranchSource: existing?.repository.repo
-          ? ("origin_head" as const)
-          : ("local_head" as const),
+        defaultBranchSource: repo ? ("origin_head" as const) : ("local_head" as const),
         existingRepositoryId: existing?.repository.id ?? null,
       };
     }),
@@ -8024,6 +8072,17 @@ export const mockBackend: Backend = {
       let hue = 7;
       for (let i = 0; i < url.length; i += 1) hue = (hue * 31 + url.charCodeAt(i)) % 360;
       return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="hsl(${String(hue)} 55% 55%)"/><circle cx="32" cy="26" r="11" fill="#fff" opacity=".85"/><rect x="14" y="42" width="36" height="22" rx="11" fill="#fff" opacity=".85"/></svg>`)}`;
+    }),
+  commentImage: (url) =>
+    delay(() => {
+      // The core loads public https images; the mock draws a labeled placeholder.
+      if (!url.startsWith("https://"))
+        fail({
+          kind: "invalid",
+          message: `${url} isn't an https image address MergeTray can load`,
+        });
+      const name = url.split("/").pop() ?? url;
+      return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="491" height="120"><rect width="491" height="120" rx="8" fill="#2e3440"/><text x="245" y="66" font-family="monospace" font-size="16" text-anchor="middle" fill="#d8dee9">${name.replace(/[<>&"]/g, "")}</text></svg>`)}`;
     }),
   sessionImage: () =>
     Promise.resolve(

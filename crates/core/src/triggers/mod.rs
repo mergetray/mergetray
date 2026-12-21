@@ -662,9 +662,7 @@ impl Core {
                 external_id: None,
             },
         );
-        if let Some(notify) = &self.deps.on_change {
-            (notify.0)();
-        }
+        self.notify_change();
         result
     }
 

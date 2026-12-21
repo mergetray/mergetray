@@ -70,7 +70,7 @@ interface HomeProps {
   onNewStream: () => void;
   /** The sidebar's own New stream shows while it's open, so this page has one only when it's hidden. */
   sidebarOpen: boolean;
-  onRegisterRepository: () => void;
+  onRegisterRepository: (initialPath?: string) => void;
 }
 
 export type Mode = OverviewMode;

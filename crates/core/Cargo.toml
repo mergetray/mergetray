@@ -64,13 +64,14 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional =
 tokio = { version = "1.54.1", features = ["rt", "signal", "sync", "macros"], optional = true }
 toml = "1.1.6"
 ts-rs = { version = "12.0.1", features = ["uuid-impl", "serde-json-impl", "no-serde-warnings"] }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
 wait-timeout = "0.2.1"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs", "socket", "user"] }
-rustix = { version = "1.1.6", features = ["process", "system"] }
+rustix = { version = "1.1.6", features = ["event", "process", "system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 errno = "0.3.15"

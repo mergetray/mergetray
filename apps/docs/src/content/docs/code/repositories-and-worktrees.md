@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-Open **Settings → Repositories → Add repository**. Use **Choose…** to select an existing Git repository, or enter its folder path and select **Check**. Confirm the folder and default branch, then choose **Add repository**. A local repository works without a remote. Linking and opening pull requests needs a GitHub repository.
+Open **Settings → Repositories → Add repository**. Use **Choose…** to select an existing Git repository, or enter its folder path and select **Check**. Confirm the folder and default branch, then choose **Add repository**. Any local Git repository works, with no remote or a non-GitHub remote. Linking and opening pull requests needs a GitHub repository.
 
 Each repository card has a **Default workflow** menu for new streams and an **Agent project config** setting controlling whether Codex, Claude Code, Pi, and Antigravity can load repository settings, hooks, extensions, and MCP servers across its worktrees (repositories already trusted in `~/.codex/config.toml` are trusted automatically for Codex until overridden here). See [Run a workflow in a stream](/docs/workflows/run-a-workflow-in-a-stream/#switch-workflows-or-change-the-repository-default) and [Choose agents, models, and permissions](/docs/agents/choose-agents-models-and-permissions/).
 
@@ -23,4 +23,4 @@ For a local checkout or an existing worktree that the stream stopped using, choo
 
 ## Remove a repository
 
-Open **Settings → Repositories**, select the repository, and choose **Remove repository…**. MergeTray checks that no open streams, routines, or repository-scoped workflows still use it. Removing a repository stops tracking it in MergeTray and leaves your local Git clone on disk. Archived streams stay in MergeTray without a repository by default; check **Also remove all archived streams** to delete them and their history too.
+Open **Settings → Repositories**, open the **…** menu on the repository's row, and choose **Remove repository…**. MergeTray checks that no open streams, routines, or repository-scoped workflows still use it, then asks you to type the repository's name to confirm. Removing a repository stops tracking it in MergeTray and deletes all of its worktrees in MergeTray's worktrees folder, including any uncommitted changes in them. This can't be undone. Your local Git clone, its branches, and any worktrees you made outside MergeTray's folder stay on disk. Archived streams stay in MergeTray without a repository by default; check **Also remove all archived streams** to delete them and their history too.

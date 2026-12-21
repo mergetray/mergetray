@@ -1,0 +1,10 @@
+name = "mergetray-ping"
+main = "src/index.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mergetray-pings"
+database_id = "d3a39962-7596-4892-9a10-ef55bfbff859"
+migrations_dir = "migrations"

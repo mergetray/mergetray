@@ -308,10 +308,19 @@ async function open() {
   }
 }
 
+function trackEvent(name, props) {
+  if (typeof window.plausible === "function") {
+    window.plausible(name, props ? { props } : {});
+  }
+}
+
 document.addEventListener("click", (event) => {
   const link = event.target instanceof Element ? event.target.closest("a[data-download]") : null;
+  if (!link) return;
+  const location = link.getAttribute("data-download");
+  trackEvent("Download CTA", location ? { location } : undefined);
   // A modified click (new tab, new window) still goes to the updates page.
-  if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)
     return;
   event.preventDefault();
   void open();

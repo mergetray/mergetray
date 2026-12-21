@@ -32,7 +32,7 @@ import type { ReviewReplyId } from "../bindings/ReviewReplyId";
 import type { StreamId } from "../bindings/StreamId";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
-import { Prose } from "./Prose";
+import { GitHubProse } from "./GitHubProse";
 
 /** Open the session that wrote an agent comment or reply. */
 export const OpenCommentSession = createContext<((id: SessionId) => void) | null>(null);
@@ -462,7 +462,7 @@ function Message({
           </form>
         ) : (
           <div className="ct-body">
-            <Prose text={githubMarkdown(body)} />
+            <GitHubProse body={body} images={author.type === "github"} />
           </div>
         )}
         {deleting && (

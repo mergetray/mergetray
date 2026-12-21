@@ -1625,7 +1625,7 @@ pub(crate) fn link_session(
 
 /// Resuming or starting an agent in the stream supersedes a previous step's
 /// stopped error detail, while keeping any closed-PR gate intact.
-fn clear_stopped_detail(
+pub(crate) fn clear_stopped_detail(
     conn: &Connection,
     stream_id: StreamId,
     now: Timestamp,
@@ -1644,14 +1644,13 @@ fn clear_stopped_detail(
 /// session, once the step has ended, belong to the person.
 pub(crate) fn settle_for_session(
     conn: &Connection,
-    stream_id: StreamId,
     session_id: SessionId,
     state: SessionState,
     detail: Option<&str>,
     now: Timestamp,
 ) -> Result<(), CoreError> {
     if state.is_active() {
-        return clear_stopped_detail(conn, stream_id, now);
+        return Ok(());
     }
     let run: Option<StreamRun> = conn
         .query_row(
@@ -3236,7 +3235,6 @@ impl Core {
             let session = crate::sessions::store::require_session(tx, session.id)?;
             settle_for_session(
                 tx,
-                session.stream_id,
                 session.id,
                 session.state,
                 session.state_detail.as_deref(),

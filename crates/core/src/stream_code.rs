@@ -154,8 +154,26 @@ pub enum DiffLineKind {
 }
 
 pub(crate) struct Reader<'a> {
-    pub(crate) git: crate::tools::git::Git<'a>,
+    pub(crate) git: crate::tools::git::Git,
     pub(crate) worktree: &'a Path,
+}
+
+/// Resolves an environment's stored `base_ref`, preferring `refs/remotes/origin/...`
+/// when it names an `origin/` tracking ref so a local branch with the same name
+/// cannot shadow the remote tip.
+pub(crate) fn resolve_base_ref(
+    git: &crate::tools::git::Git,
+    worktree: &Path,
+    base_ref: &str,
+) -> Result<String, CoreError> {
+    if let Some(remote_branch) = base_ref.strip_prefix("origin/") {
+        let qualified = format!("refs/remotes/origin/{remote_branch}");
+        if let Some(commit) = git.resolve_commit(worktree, &qualified)? {
+            return Ok(commit);
+        }
+    }
+    git.resolve_commit(worktree, base_ref)?
+        .ok_or_else(|| CoreError::invalid(format!("Base branch {base_ref} is missing.")))
 }
 
 impl Reader<'_> {
@@ -226,12 +244,7 @@ impl Reader<'_> {
         if environment.kind == EnvironmentKind::LocalCheckout {
             return Ok(environment.base_commit.clone());
         }
-        let base = self
-            .git
-            .resolve_commit(self.worktree, &environment.base_ref)?
-            .ok_or_else(|| {
-                CoreError::invalid(format!("Base branch {} is missing.", environment.base_ref))
-            })?;
+        let base = resolve_base_ref(&self.git, self.worktree, &environment.base_ref)?;
         Ok(self.git.merge_base(self.worktree, &base, head)?)
     }
 
@@ -583,8 +596,12 @@ impl Core {
             (environment, repository)
         };
         let git = self.git()?;
-        let health =
-            environments::inspect_health(git, &self.deps.worktrees_root, &environment, &repository);
+        let health = environments::inspect_health(
+            &git,
+            &self.deps.worktrees_root,
+            &environment,
+            &repository,
+        );
         match checkout_health_error(&health, &environment, &repository) {
             None => Ok(Some(environment)),
             Some(detail) => Err(CoreError::invalid(detail)),
@@ -789,14 +806,21 @@ impl Core {
         stream: StreamId,
         observation: CachedGitObservation,
     ) -> bool {
-        let Ok(mut cache) = self.local_git.lock() else {
-            return false;
+        let changed = {
+            let Ok(mut cache) = self.local_git.lock() else {
+                return false;
+            };
+            if cache.get(&stream) == Some(&observation) {
+                false
+            } else {
+                let _previous = cache.insert(stream, observation);
+                true
+            }
         };
-        if cache.get(&stream) == Some(&observation) {
-            return false;
+        if changed {
+            self.remote_hub.notify_git_changed(stream);
         }
-        let _previous = cache.insert(stream, observation);
-        true
+        changed
     }
 
     pub(crate) fn cached_git_observation(&self, stream: StreamId) -> Option<CachedGitObservation> {

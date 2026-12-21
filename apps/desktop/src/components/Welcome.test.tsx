@@ -13,6 +13,7 @@ import type { RepositoryView } from "../bindings/RepositoryView";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
 import type { SetupStatus } from "../bindings/SetupStatus";
+import type { ToolAuthStatus } from "../bindings/ToolAuthStatus";
 import { applyAgentPreference } from "../lib/agentPreference";
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import { useDefaultAgentSync } from "../lib/useDefaultAgentSync";
@@ -38,13 +39,6 @@ function makeStatus(overrides: Partial<SetupStatus> = {}): SetupStatus {
     ...overrides,
   };
 }
-
-const NO_AGENTS: AgentTools = {
-  codex: null,
-  claude: null,
-  pi: null,
-  agy: null,
-};
 
 let host: HTMLDivElement;
 let root: Root;
@@ -81,38 +75,53 @@ async function settle(ms = 60) {
   });
 }
 
+function buttonByText(label: string): HTMLButtonElement | undefined {
+  return [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+}
+
 function Harness({ children }: { children: React.ReactNode }) {
   useDefaultAgentSync();
   return <>{children}</>;
 }
 
-async function setupBrandNewEnvironment() {
+async function setupBrandNewEnvironment({
+  initialStatus,
+  setupStatusDelayMs = 0,
+}: {
+  initialStatus?: Partial<SetupStatus>;
+  setupStatusDelayMs?: number;
+} = {}) {
   const baseSettings = await mockBackend.settings();
   let settings: Settings = { ...baseSettings, defaultAgent: null };
-  let installed: AgentTools = { ...NO_AGENTS };
+  let currentStatus = makeStatus({
+    codex: { path: null, auth: null },
+    claude: { path: null, auth: null },
+    pi: { path: null, auth: null },
+    agy: { path: null, auth: null },
+    ...initialStatus,
+  });
+  const startupAgents: AgentTools = {
+    codex: currentStatus.codex.path,
+    claude: currentStatus.claude.path,
+    pi: currentStatus.pi.path,
+    agy: currentStatus.agy.path,
+  };
   const dispatched: Action[] = [];
 
   const baseDiagnostics = await mockBackend.diagnostics();
   vi.spyOn(backend, "diagnostics").mockImplementation(() =>
     Promise.resolve({
       ...baseDiagnostics,
-      tools: { ...baseDiagnostics.tools, ...NO_AGENTS },
+      tools: { ...baseDiagnostics.tools, ...startupAgents },
     }),
   );
-  vi.spyOn(backend, "agentTools").mockImplementation(() => Promise.resolve({ ...installed }));
-  vi.spyOn(backend, "setupStatus").mockImplementation(() => {
-    const agent = (path: string | null) => ({
-      path,
-      auth: path === null ? null : ("signed_in" as const),
-    });
-    return Promise.resolve(
-      makeStatus({
-        codex: agent(installed.codex),
-        claude: agent(installed.claude),
-        pi: agent(installed.pi),
-        agy: agent(installed.agy),
-      }),
-    );
+  // agentTools stays at startup state to match Welcome, which only refetches setupStatus.
+  vi.spyOn(backend, "agentTools").mockImplementation(() => Promise.resolve({ ...startupAgents }));
+  vi.spyOn(backend, "setupStatus").mockImplementation(async () => {
+    if (setupStatusDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, setupStatusDelayMs));
+    }
+    return { ...currentStatus };
   });
   vi.spyOn(backend, "settings").mockImplementation(() => Promise.resolve({ ...settings }));
   vi.spyOn(backend, "runningSetupTerminals").mockImplementation(() => Promise.resolve([]));
@@ -128,11 +137,14 @@ async function setupBrandNewEnvironment() {
   return {
     dispatched,
     getSettings: () => settings,
-    install: async (provider: SessionProvider) => {
+    install: async (provider: SessionProvider, auth: ToolAuthStatus = "signed_in") => {
       const command = SESSION_PROVIDERS[provider].command;
-      installed = { ...installed, [command]: `/Users/demo/.local/bin/${command}` };
+      currentStatus = {
+        ...currentStatus,
+        [command]: { path: `/Users/demo/.local/bin/${command}`, auth },
+      };
+      // Mirror Welcome's useOnboardingSetup().refetch(), which only refreshes setupStatus.
       await act(async () => {
-        await client.invalidateQueries({ queryKey: queryKeys.agentTools });
         await client.invalidateQueries({ queryKey: queryKeys.setupStatus });
       });
       await settle();
@@ -144,8 +156,13 @@ function mountWelcome(
   status: SetupStatus,
   {
     repositories = [],
+    onRegisterRepository = () => undefined,
     onNewStream = () => undefined,
-  }: { repositories?: RepositoryView[]; onNewStream?: () => void } = {},
+  }: {
+    repositories?: RepositoryView[];
+    onRegisterRepository?: (initialPath?: string) => void;
+    onNewStream?: () => void;
+  } = {},
 ) {
   let currentStatus = status;
   vi.spyOn(backend, "setupStatus").mockImplementation(() => Promise.resolve(currentStatus));
@@ -169,7 +186,7 @@ function mountWelcome(
       <QueryClientProvider client={viewClient}>
         <Welcome
           repositories={repositories}
-          onRegisterRepository={() => undefined}
+          onRegisterRepository={onRegisterRepository}
           onNewStream={onNewStream}
         />
       </QueryClientProvider>,
@@ -382,7 +399,7 @@ it("surfaces missing Git in Step 2 and blocks choosing a repository until Git is
   }
 });
 
-it("surfaces unsigned or missing GitHub CLI without blocking local-only repository setup", async () => {
+it("surfaces unsigned or missing GitHub CLI without blocking repository setup", async () => {
   const dispatched: Action[] = [];
   vi.spyOn(backend, "dispatch").mockImplementation((action) => {
     dispatched.push(action);
@@ -416,8 +433,15 @@ it("surfaces unsigned or missing GitHub CLI without blocking local-only reposito
     const ghCard = repoStep.querySelector('article[aria-label="GitHub CLI"]');
     if (!ghCard) throw new Error("Expected GitHub CLI card");
     expect(ghCard.textContent).toContain("Not signed in");
+    expect(ghCard.textContent).toContain(
+      "Optional. Needed for GitHub issues, pull requests, GitHub triggers, and GitHub clones without origin/HEAD.",
+    );
+    expect(ghCard.textContent).not.toContain("local-only");
 
-    // Local-only repos stay unblocked even when gh isn't signed in.
+    expect(repoStep.textContent).toContain("Git repository");
+    expect(repoStep.textContent).not.toContain("Local repository");
+
+    // Non-GitHub and local repos stay unblocked even when gh isn't signed in.
     const chooseFolder = findButton(repoStep, "Choose a folder");
     expect(chooseFolder.disabled).toBe(false);
 
@@ -595,6 +619,75 @@ it("keeps the auto-selected default agent when a second agent is installed later
   expect(cardFor("codex").querySelector('[role="radio"]')?.textContent).toContain("Make default");
 });
 
+it("prefers a ready/signed-in agent over an earlier signed-out agent when multiple are installed", async () => {
+  const env = await setupBrandNewEnvironment({
+    initialStatus: {
+      codex: { path: "/Users/demo/.local/bin/codex", auth: "signed_out" },
+      claude: { path: "/Users/demo/.local/bin/claude", auth: "signed_in" },
+    },
+    setupStatusDelayMs: 25,
+  });
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <Harness>
+          <Welcome
+            repositories={[]}
+            onRegisterRepository={() => undefined}
+            onNewStream={() => undefined}
+          />
+        </Harness>
+      </QueryClientProvider>,
+    );
+  });
+  await settle(100);
+
+  expect(env.getSettings().defaultAgent).toBe("claude_code");
+  expect(env.dispatched).toEqual([
+    {
+      type: "set_agent_preference",
+      preference: { type: "default_agent", provider: "claude_code" },
+    },
+  ]);
+
+  const claudeRadio = cardFor("claude_code").querySelector<HTMLButtonElement>('[role="radio"]');
+  expect(claudeRadio?.getAttribute("aria-checked")).toBe("true");
+  expect(claudeRadio?.textContent).toContain("Default agent");
+  expect(cardFor("codex").querySelector('[role="radio"]')).toBeNull();
+});
+
+it("shows the default-agent indicator when the selected default agent is installed but signed out", async () => {
+  const env = await setupBrandNewEnvironment();
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <Harness>
+          <Welcome
+            repositories={[]}
+            onRegisterRepository={() => undefined}
+            onNewStream={() => undefined}
+          />
+        </Harness>
+      </QueryClientProvider>,
+    );
+  });
+  await settle();
+
+  await env.install("claude_code", "signed_out");
+
+  expect(env.getSettings().defaultAgent).toBe("claude_code");
+  const claudeCard = cardFor("claude_code");
+  expect(claudeCard.getAttribute("data-selected")).toBe("true");
+  expect(claudeCard.textContent).toContain("Not signed in");
+  expect(claudeCard.textContent).toContain("Sign in via terminal");
+
+  const radio = claudeCard.querySelector<HTMLButtonElement>('[role="radio"]');
+  expect(radio).not.toBeNull();
+  expect(radio?.getAttribute("aria-checked")).toBe("true");
+  expect(radio?.disabled).toBe(true);
+  expect(radio?.textContent).toContain("Default agent");
+});
+
 const NO_AGENT_STATUS = makeStatus({ claude: { path: null, auth: null } });
 const CODEX_ONLY_STATUS = makeStatus({
   codex: { path: "/usr/local/bin/codex", auth: "signed_in" },
@@ -699,5 +792,68 @@ it("enables Step 3 once an agent and repository are ready, with copy matching st
     expect(onNewStream).toHaveBeenCalledTimes(1);
   } finally {
     view.cleanup();
+  }
+});
+
+it("opens the folder picker directly from Choose a folder and forwards the chosen path", async () => {
+  const pickFolder = vi.spyOn(backend, "pickFolder").mockResolvedValue("/Users/dev/code/app");
+  const onRegisterRepository = vi.fn<(initialPath?: string) => void>();
+  const { cleanup } = mountWelcome(CODEX_ONLY_STATUS, { onRegisterRepository });
+  await settle();
+  try {
+    const button = buttonByText("Choose a folder");
+    expect(button).toBeDefined();
+    expect(button?.disabled).toBe(false);
+
+    act(() => {
+      button?.click();
+    });
+    await settle(40);
+
+    expect(pickFolder).toHaveBeenCalledTimes(1);
+    expect(onRegisterRepository).toHaveBeenCalledWith("/Users/dev/code/app");
+  } finally {
+    cleanup();
+  }
+});
+
+it("does nothing when the folder picker is cancelled", async () => {
+  const pickFolder = vi.spyOn(backend, "pickFolder").mockResolvedValue(null);
+  const onRegisterRepository = vi.fn<(initialPath?: string) => void>();
+  const { cleanup } = mountWelcome(CODEX_ONLY_STATUS, { onRegisterRepository });
+  await settle();
+  try {
+    act(() => {
+      buttonByText("Choose a folder")?.click();
+    });
+    await settle(40);
+
+    expect(pickFolder).toHaveBeenCalledTimes(1);
+    expect(onRegisterRepository).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+  }
+});
+
+it("shows picker errors with a manual path fallback", async () => {
+  vi.spyOn(backend, "pickFolder").mockRejectedValue(new Error("Dialog unavailable"));
+  const onRegisterRepository = vi.fn<(initialPath?: string) => void>();
+  const { cleanup } = mountWelcome(CODEX_ONLY_STATUS, { onRegisterRepository });
+  await settle();
+  try {
+    act(() => {
+      buttonByText("Choose a folder")?.click();
+    });
+    await settle(40);
+
+    expect(document.body.textContent).toContain("Dialog unavailable");
+    expect(onRegisterRepository).not.toHaveBeenCalled();
+
+    act(() => {
+      buttonByText("Enter path manually")?.click();
+    });
+    expect(onRegisterRepository).toHaveBeenCalledWith();
+  } finally {
+    cleanup();
   }
 });

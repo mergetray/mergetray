@@ -2,6 +2,7 @@
 node_modules/
 dist/
 .astro/
+.wrangler/
 .DS_Store
 *.log
 apps/desktop/src-tauri/gen/schemas/

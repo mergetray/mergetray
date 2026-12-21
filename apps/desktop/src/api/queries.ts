@@ -44,6 +44,7 @@ export const queryKeys = {
     ["prompt-files", id, provider, search] as const,
   sessionImage: (id: SessionId | null, href: string) => ["session-image", id, href] as const,
   pullRequestAvatar: (url: string | null) => ["pull-request-avatar", url] as const,
+  commentImage: (url: string) => ["comment-image", url] as const,
   appUpdateStatus: ["app-update-status"] as const,
   sessionSuggestion: (id: SessionId, turnId: string | undefined) =>
     ["session-suggestion", id, turnId] as const,
@@ -389,11 +390,12 @@ export const useAgentTools = (enabled = true) =>
   });
 
 /** Live onboarding status of coding agents, Git, and GitHub CLI. */
-export const useSetupStatus = () =>
+export const useSetupStatus = (enabled = true) =>
   useQuery({
     queryKey: queryKeys.setupStatus,
     queryFn: () => backend.setupStatus(),
     refetchOnWindowFocus: "always",
+    enabled,
   });
 
 /** Setup terminals whose shell is still running, refreshed when one ends. */
@@ -478,6 +480,16 @@ export const useSessionImage = (sessionId: SessionId | null, href: string, enabl
     staleTime: Infinity,
   });
 
+/** An image in a pull request comment, loaded by the core, as a data URL. */
+export const useCommentImage = (url: string, enabled: boolean) =>
+  useQuery({
+    queryKey: queryKeys.commentImage(url),
+    queryFn: () => backend.commentImage(url),
+    enabled,
+    retry: false,
+    staleTime: Infinity,
+  });
+
 /** A GitHub avatar as a data URL; null while it loads, or when there's none. */
 export const usePullRequestAvatar = (url: string | null) =>
   useQuery({
@@ -531,8 +543,8 @@ const overlaidViews = [queryKeys.streams, ["stream"], queryKeys.settings] as con
 const NEVER_INVALIDATE_QUERIES = new Set<string>([
   queryKeys.sessionImage(null, "")[0],
   queryKeys.pullRequestAvatar(null)[0],
+  queryKeys.commentImage("")[0],
   "mermaid",
-  queryKeys.launchTelemetryStatus[0],
   queryKeys.sessionSuggestion("", undefined)[0],
   queryKeys.pullRequestDraft("")[0],
 ]);
@@ -556,6 +568,8 @@ const REVIEWERS_ACTIONS = new Set<Action["type"]>([
 ]);
 /** Actions that can change app update status. */
 const APP_UPDATE_ACTIONS = new Set<Action["type"]>(["check_for_updates", "update_and_restart"]);
+/** Actions that can change launch telemetry status (such as clearing or creating the install ID). */
+const LAUNCH_TELEMETRY_ACTIONS = new Set<Action["type"]>(["set_settings"]);
 /** Actions that can change discovered local agent CLIs. */
 const AGENT_TOOLS_ACTIONS = new Set<Action["type"]>(["close_setup_terminal"]);
 /** Actions that can change git worktree or environment inspection state. */
@@ -657,6 +671,7 @@ function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Actio
   if (head === queryKeys.mergeMethods("")[0]) return MERGE_METHODS_ACTIONS.has(action.type);
   if (head === queryKeys.reviewers("")[0]) return REVIEWERS_ACTIONS.has(action.type);
   if (head === queryKeys.appUpdateStatus[0]) return APP_UPDATE_ACTIONS.has(action.type);
+  if (head === queryKeys.launchTelemetryStatus[0]) return LAUNCH_TELEMETRY_ACTIONS.has(action.type);
   if (head === queryKeys.agentTools[0] || head === queryKeys.setupStatus[0])
     return AGENT_TOOLS_ACTIONS.has(action.type);
   if (head === "workflow-validation") return WORKFLOW_VALIDATION_ACTIONS.has(action.type);
@@ -943,6 +958,7 @@ const STATE_REFRESH_SKIP = new Set<string>([
   queryKeys.agentTools[0],
   queryKeys.setupStatus[0],
   queryKeys.appUpdateStatus[0],
+  queryKeys.launchTelemetryStatus[0],
   queryKeys.observationTools[0],
   queryKeys.mergeMethods("")[0],
   queryKeys.reviewers("")[0],

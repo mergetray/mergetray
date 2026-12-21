@@ -99,13 +99,14 @@ secure storage. GitHub secrets cannot be read back. Losing the key requires a
 manual installation of a build with a replacement public key. Never generate a
 fresh key on every build or commit a private key.
 
-## App launch counts
+## Anonymous usage pings
 
-To enable launch counting in release builds, add a dedicated site in Plausible
-and set the repository Actions variable `MERGETRAY_PLAUSIBLE_SITE` to its site
-domain (a hostname without a scheme or path). Leave the variable empty to ship
-with counting disabled. Use the Pages report's total pageviews for each
-`/versions/<version>` path to count launches by build.
+To enable usage pings in release builds, deploy the Cloudflare Worker in
+`workers/ping/` and set the repository Actions variable
+`MERGETRAY_TELEMETRY_URL` to its `/ping` endpoint (for example,
+`https://mergetray-ping.<subdomain>.workers.dev/ping`). Leave the variable empty
+to ship with telemetry disabled. See `workers/ping/README.md` for deployment and
+D1 query examples (DAU, WAU, MAU, and version breakdown).
 
 ## Apple signing credentials
 

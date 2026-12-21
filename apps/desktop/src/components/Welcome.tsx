@@ -1,3 +1,4 @@
+import { useMutation } from "@tanstack/react-query";
 import {
   useEffect,
   useLayoutEffect,
@@ -14,6 +15,7 @@ import type { SetupStatus } from "../bindings/SetupStatus";
 import type { SetupTarget } from "../bindings/SetupTarget";
 import type { TerminalId } from "../bindings/TerminalId";
 import type { ToolSetupStatus } from "../bindings/ToolSetupStatus";
+import { isAgentReady } from "../lib/agentPreference";
 import { AGENTS, type Agent } from "../lib/sessionProviders";
 import { AGENT_SPOOFS } from "../lib/agentSpoof";
 import { repositoryLabel } from "../lib/repository";
@@ -38,13 +40,9 @@ const GITHUB_CLI_SETUP_URL = "https://cli.github.com";
 
 interface WelcomeProps {
   repositories: RepositoryView[];
-  onRegisterRepository: () => void;
+  onRegisterRepository: (initialPath?: string) => void;
   onNewStream: () => void;
   creatingStream?: boolean;
-}
-
-function isAgentReady(tool: ToolSetupStatus): boolean {
-  return tool.path !== null && tool.auth !== "signed_out";
 }
 
 /** First run, until the first stream: connect an agent, add a repository, create a stream. */
@@ -74,6 +72,15 @@ export function Welcome({
   const streamBlockedBy =
     agentBlockedBy ?? (repositoryStep !== "done" ? "Add a repository first." : null);
   const only = repositories.length === 1 ? repositories[0]?.repository : undefined;
+  const chooseFolder = useMutation({
+    mutationFn: () => backend.pickFolder(),
+    onSuccess: (selected) => {
+      if (selected !== null) onRegisterRepository(selected);
+    },
+  });
+  const pickRepository = () => {
+    chooseFolder.mutate();
+  };
 
   return (
     <div className="welcome">
@@ -99,6 +106,18 @@ export function Welcome({
         </Step>
 
         <Step number={2} state={repositoryStep} id="welcome-repository" title="Add a repository">
+          {chooseFolder.isError && (
+            <ErrorNotice
+              error={apiErrorOf(chooseFolder.error)}
+              action={{
+                label: "Enter path manually",
+                onClick: () => {
+                  chooseFolder.reset();
+                  onRegisterRepository();
+                },
+              }}
+            />
+          )}
           {status !== undefined && (
             <>
               <GitSetupCard git={status.git} onCheck={refetch} />
@@ -112,11 +131,12 @@ export function Welcome({
           {repositories.length === 0 ? (
             <StepCard
               icon={<FolderIcon />}
-              title="Local repository"
-              detail="Choose a local Git repository on this Mac."
+              title="Git repository"
+              detail="Choose an existing Git repository on this Mac."
               action="Choose a folder"
+              loading={chooseFolder.isPending}
               blockedBy={repoBlockedBy}
-              onClick={onRegisterRepository}
+              onClick={pickRepository}
             />
           ) : (
             <StepCard
@@ -133,8 +153,9 @@ export function Welcome({
               }
               action="Add another"
               actionIcon={<PlusIcon />}
+              loading={chooseFolder.isPending}
               blockedBy={repoBlockedBy}
-              onClick={onRegisterRepository}
+              onClick={pickRepository}
             />
           )}
         </Step>
@@ -394,7 +415,7 @@ function AgentCard({
             Sign in
           </Button>
         )}
-        {(ready || (!installed && selected)) && (
+        {(ready || selected) && (
           <button
             type="button"
             role="radio"
@@ -628,7 +649,10 @@ function GithubCliSetupCard({
       </span>
       <div className="welcome-card-body">
         <h3>GitHub CLI</h3>
-        <p>Optional for local-only repos. Needed for GitHub issues and pull requests.</p>
+        <p>
+          Optional. Needed for GitHub issues, pull requests, GitHub triggers, and GitHub clones
+          without origin/HEAD.
+        </p>
       </div>
       <div className="welcome-card-side">
         {signedIn ? (

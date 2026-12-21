@@ -329,3 +329,51 @@ fn conflicts_have_readable_worktree_diffs_and_are_identified_in_each_git_lens() 
         );
     }
 }
+
+#[test]
+fn remote_base_ref_prefers_origin_tracking_ref_over_shadowing_local_branch() {
+    let h = harness();
+    let dir = make_repo(Some("https://gitlab.com/acme/shadowed-base.git"), true);
+    let stale_commit = git_output(dir.path(), &["rev-parse", "HEAD"]);
+    // Create a local branch literally named `origin/main` at the older commit.
+    git(dir.path(), &["branch", "origin/main", &stale_commit]);
+    // Advance `main` and `refs/remotes/origin/main` to a newer upstream commit.
+    std::fs::write(dir.path().join("upstream.txt"), "upstream\n").unwrap();
+    git(dir.path(), &["add", "upstream.txt"]);
+    let remote_tip = commit(dir.path(), "Upstream commit");
+    git(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/main", &remote_tip],
+    );
+    git(dir.path(), &["checkout", "-q", "-b", "working"]);
+    git(dir.path(), &["branch", "-D", "main"]);
+
+    let ActionOutcome::RepositoryRegistered { repository } = h
+        .dispatch(Action::RegisterRepository {
+            path: path_of(&dir),
+        })
+        .unwrap()
+    else {
+        panic!("expected repository");
+    };
+    let stream = h.create("Shadowed base", Some(repository.id), None);
+    let (environment, _) = h.ensure(stream).unwrap();
+    assert_eq!(environment.base_ref, "origin/main");
+    assert_eq!(environment.base_commit, remote_tip);
+
+    let worktree = Path::new(&environment.path);
+    std::fs::write(worktree.join("feature.ts"), "export const ok = true;\n").unwrap();
+    git(worktree, &["add", "feature.ts"]);
+    let stream_commit = commit(worktree, "Stream commit");
+
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(code.base_branch, "origin/main");
+    assert_eq!(code.base_commit, remote_tip);
+    assert_eq!(code.commits.len(), 1);
+    assert_eq!(code.commits.first().unwrap().sha, stream_commit);
+    assert_eq!(paths(&h, stream, CodeScope::Branch), ["feature.ts"]);
+}

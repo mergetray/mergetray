@@ -91,46 +91,40 @@ test("release-drafter.yml guards draft release creation to mergetray/mergetray",
   );
 });
 
-test("ci.yml gates rustfmt on Linux, guards Blacksmith macOS CI to non-fork mergetray runs, and keeps the required `check` status", async () => {
+test("ci.yml supports merge_group, guards Blacksmith runners to non-fork mergetray runs, and keeps the required `check` status", async () => {
   const content = await readFile(new URL("ci.yml", workflowsDir), "utf8");
   const { LANES } = await import("./ci-changes.mjs");
 
   // A top-level paths filter would leave skipped PRs waiting for `check` forever.
   const triggers = content.slice(content.indexOf("\non:"), content.indexOf("\npermissions:"));
   assert.doesNotMatch(triggers, /paths(-ignore)?:/);
+  assert.match(triggers, /\n  pull_request:\n/);
+  assert.match(triggers, /\n  merge_group:\n/);
+  assert.doesNotMatch(
+    triggers,
+    /\n  push:\n/,
+    "Expected ci.yml not to duplicate merge_group checks on push to main",
+  );
 
   assert.match(content, /\n  changes:\n    runs-on: ubuntu-/);
+  assert.doesNotMatch(
+    content,
+    /\n  rustfmt:\n/,
+    "Expected rust-desktop to run without a separate serial rustfmt gate job",
+  );
 
-  // rustfmt runs on Linux before requesting a macOS runner for the desktop Rust lane.
-  assert.match(
-    content,
-    /\n  rustfmt:\n    needs: changes\n    if: needs\.changes\.outputs\.rust-desktop == 'true'\n/,
-    "Expected a rustfmt job gated on the rust-desktop lane output",
-  );
-  assert.match(
-    content,
-    /\.\/scripts\/check\.sh --lane rustfmt\n/,
-    "Expected the rustfmt job to run ./scripts/check.sh --lane rustfmt",
-  );
-  const rustfmtJob = content.slice(
-    content.indexOf("\n  rustfmt:\n"),
-    content.indexOf("\n  rust-desktop:\n"),
-  );
-  const rustfmtRunner = rustfmtJob.match(/\n    runs-on: (\S+)/)?.[1];
-  assert.ok(
-    rustfmtRunner?.startsWith("ubuntu-"),
-    `Expected rustfmt to run on Linux, got: ${rustfmtRunner}`,
-  );
+  const blacksmithMacos =
+    "${{ github.repository == 'mergetray/mergetray' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'mergetray/mergetray') && 'blacksmith-6vcpu-macos-26' || 'macos-15' }}";
+  const blacksmithLinux =
+    "${{ github.repository == 'mergetray/mergetray' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'mergetray/mergetray') && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-26.04' }}";
 
   for (const lane of LANES) {
-    const expectedNeeds =
-      lane === "rust-desktop" ? "\\[changes, rustfmt\\]" : "changes";
     assert.match(
       content,
       new RegExp(
-        `\\n  ${lane}:\\n    needs: ${expectedNeeds}\\n    if: needs\\.changes\\.outputs\\.${lane} == 'true'\\n`,
+        `\\n  ${lane}:\\n    needs: changes\\n    if: needs\\.changes\\.outputs\\.${lane} == 'true'\\n`,
       ),
-      `Expected a ${lane} job gated on ${lane === "rust-desktop" ? "[changes, rustfmt]" : "changes"}`,
+      `Expected a ${lane} job gated on changes`,
     );
     assert.match(
       content,
@@ -139,22 +133,34 @@ test("ci.yml gates rustfmt on Linux, guards Blacksmith macOS CI to non-fork merg
     );
     const job = content.slice(content.indexOf(`\n  ${lane}:\n`));
     const runner = job.match(/\n    runs-on: ([^\n]+)/)?.[1];
-    assert.ok(
+    const expected =
       lane === "rust-desktop"
-        ? runner ===
-            "${{ github.repository == 'mergetray/mergetray' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'mergetray/mergetray') && 'blacksmith-6vcpu-macos-26' || 'macos-15' }}"
-        : runner?.startsWith("ubuntu-"),
-      `Unexpected runner for ${lane}: ${runner}`,
-    );
+        ? runner === blacksmithMacos
+        : lane === "rust-core" || lane === "desktop"
+          ? runner === blacksmithLinux
+          : runner?.startsWith("ubuntu-");
+    assert.ok(expected, `Unexpected runner for ${lane}: ${runner}`);
   }
 
   assert.match(
     content,
     new RegExp(
-      `\\n  check:\\n    if: always\\(\\)\\n    needs: \\[changes, rustfmt, ${LANES.join(", ")}\\]\\n    runs-on: ubuntu-`,
+      `\\n  check:\\n    if: always\\(\\)\\n    needs: \\[changes, ${LANES.join(", ")}\\]\\n    runs-on: ubuntu-`,
     ),
-    "Expected a `check` gate job that always runs after rustfmt and every lane",
+    "Expected a `check` gate job that always runs after every lane",
   );
+});
+
+test("codeql.yml runs post-merge and on a schedule without blocking pull requests or merge groups", async () => {
+  const content = await readFile(new URL("codeql.yml", workflowsDir), "utf8");
+  const triggers = content.slice(content.indexOf("\non:"), content.indexOf("\npermissions:"));
+  assert.match(triggers, /\n  push:\n    branches: \[main\]\n/);
+  assert.match(triggers, /\n  schedule:\n/);
+  assert.doesNotMatch(triggers, /\n  pull_request:\n/);
+  assert.doesNotMatch(triggers, /\n  merge_group:\n/);
+  assert.match(content, /language: \[rust, javascript-typescript, actions\]/);
+  assert.doesNotMatch(content, /\bpython\b/);
+  assert.match(content, /build-mode: none/);
 });
 
 test("retry-ci.yml retries timed-out macOS CI runs safely from the default branch with a retry cap", async () => {

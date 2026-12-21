@@ -668,6 +668,30 @@ it("scopes environment and stream-code invalidation to affected actions and stre
   }
 });
 
+it("invalidates launchTelemetryStatus only after set_settings settles", async () => {
+  vi.useFakeTimers();
+  dispatch.mockImplementationOnce(async () => {
+    await delay(100);
+    return { type: "settings_saved", settings };
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const watched = watchQuery(client, queryKeys.launchTelemetryStatus);
+  try {
+    const mutation = new MutationObserver(client, dispatchOptions(client));
+    const pending = mutation.mutate({ type: "set_settings", settings });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(watched.fetcher).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(50);
+    await pending;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(watched.fetcher).toHaveBeenCalledTimes(1);
+  } finally {
+    watched.stop();
+    client.clear();
+  }
+});
+
 it("skips diagrams, suggestions, drafts, telemetry, and prompt commands on state refresh while refreshing open file autocomplete", async () => {
   vi.useFakeTimers();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

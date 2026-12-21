@@ -1,11 +1,12 @@
 import { DescriptionList } from "./DescriptionList";
 import { BoxFootnote, Box } from "./Box";
 import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { apiErrorOf, backend } from "../api";
 import { useDispatch } from "../api/queries";
 import type { RepositoryId } from "../bindings/RepositoryId";
+import { repositoryFolderName } from "../lib/repository";
 import { Modal } from "./Modal";
 import { Button } from "./Button";
 import { TextInput } from "./TextInput";
@@ -13,14 +14,29 @@ import { ErrorNotice } from "./ErrorNotice";
 import { BranchIcon, FolderIcon } from "./Icons";
 
 interface RegisterRepositoryDialogProps {
+  initialPath?: string;
   onClose: () => void;
   onRegistered: (id: RepositoryId) => void;
 }
 
-export function RegisterRepositoryDialog({ onClose, onRegistered }: RegisterRepositoryDialogProps) {
-  const [path, setPath] = useState("");
+export function RegisterRepositoryDialog({
+  initialPath,
+  onClose,
+  onRegistered,
+}: RegisterRepositoryDialogProps) {
+  const [path, setPath] = useState(initialPath ?? "");
   const inspect = useMutation({ mutationFn: (value: string) => backend.inspectRepository(value) });
   const dispatch = useDispatch();
+  const { mutate: runInspect } = inspect;
+  const initialInspected = useRef(false);
+
+  useEffect(() => {
+    if (initialInspected.current) return;
+    initialInspected.current = true;
+    if (initialPath !== undefined && initialPath.trim() !== "") {
+      runInspect(initialPath);
+    }
+  }, [initialPath, runInspect]);
 
   const inspectPath = (value: string) => {
     setPath(value);
@@ -79,7 +95,7 @@ export function RegisterRepositoryDialog({ onClose, onRegistered }: RegisterRepo
         <TextInput
           className="grow"
           mono
-          autoFocus
+          autoFocus={initialPath === undefined}
           label="Repository folder"
           placeholder="/Users/you/code/repo"
           value={path}
@@ -102,15 +118,13 @@ export function RegisterRepositoryDialog({ onClose, onRegistered }: RegisterRepo
         >
           Choose…
         </Button>
-        {!inspection && path.trim() !== "" && (
+        {!inspection && !inspect.isPending && path.trim() !== "" && (
           <Button
-            loading={inspect.isPending}
             variant="outline"
             size="large"
             onClick={() => {
               inspectPath(path);
             }}
-            disabled={inspect.isPending}
           >
             Check
           </Button>
@@ -125,11 +139,16 @@ export function RegisterRepositoryDialog({ onClose, onRegistered }: RegisterRepo
           <DescriptionList density="compact">
             <dt>Repository</dt>
             <dd>
-              <strong>
-                {inspection.repo
-                  ? `${inspection.repo.owner}/${inspection.repo.name}`
-                  : "Local repository"}
-              </strong>
+              {inspection.repo ? (
+                <strong>{`${inspection.repo.owner}/${inspection.repo.name}`}</strong>
+              ) : (
+                <>
+                  <strong>{repositoryFolderName(inspection.path)}</strong>{" "}
+                  <span className="text-[var(--text-muted)]">
+                    ({inspection.hasOriginRemote ? "non-GitHub remote" : "no origin remote"})
+                  </span>
+                </>
+              )}
             </dd>
             <dt>Default branch</dt>
             <dd>

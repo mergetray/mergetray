@@ -113,6 +113,7 @@ pub struct Invocation {
     stdin: Option<StdinData>,
     env: Vec<(String, Option<String>)>,
     cancellation: Option<Cancellation>,
+    max_stdout: Option<usize>,
 }
 
 /// Text written to a program's standard input. It may carry a secret (such
@@ -137,6 +138,7 @@ impl Invocation {
             stdin: None,
             env: Vec::new(),
             cancellation: None,
+            max_stdout: None,
         }
     }
 
@@ -186,6 +188,15 @@ impl Invocation {
         self
     }
 
+    /// Stops the program, and fails, as soon as its standard output passes
+    /// `bytes`, so output from a source that isn't trusted (an image address
+    /// anyone can put in a comment) can't fill memory.
+    #[must_use]
+    pub const fn max_stdout(mut self, bytes: usize) -> Self {
+        self.max_stdout = Some(bytes);
+        self
+    }
+
     fn check_cancelled(&self, program: &str) -> Result<(), ToolError> {
         if self
             .cancellation
@@ -194,6 +205,21 @@ impl Invocation {
         {
             return Err(ToolError::Cancelled {
                 program: program.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fails once the run was cancelled or its output passed `max_stdout`.
+    fn check_stopped(&self, program: &str, overflow: &AtomicBool) -> Result<(), ToolError> {
+        self.check_cancelled(program)?;
+        if overflow.load(Ordering::SeqCst) {
+            return Err(ToolError::Output {
+                program: program.to_owned(),
+                detail: format!(
+                    "output was larger than {} bytes",
+                    self.max_stdout.unwrap_or_default()
+                ),
             });
         }
         Ok(())
@@ -306,8 +332,13 @@ impl Invocation {
 
         // Drain both pipes on their own threads so a large output cannot fill a
         // pipe buffer and deadlock the child while we wait on it.
-        let stdout_reader = child.stdout.take().map(spawn_reader);
-        let stderr_reader = child.stderr.take().map(spawn_reader);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let stdout_limit = self.max_stdout.map(|limit| (limit, Arc::clone(&overflow)));
+        let stdout_reader = child
+            .stdout
+            .take()
+            .map(|pipe| spawn_reader(pipe, stdout_limit));
+        let stderr_reader = child.stderr.take().map(|pipe| spawn_reader(pipe, None));
         let stdin_writer = child
             .stdin
             .take()
@@ -315,13 +346,13 @@ impl Invocation {
             .map(|(mut pipe, data)| thread::spawn(move || pipe.write_all(data.0.as_bytes())));
 
         let status = loop {
-            if let Err(error) = self.check_cancelled(&program) {
+            if let Err(error) = self.check_stopped(&program, &overflow) {
                 kill_group(&child);
                 let _wait = child.wait();
                 return Err(error);
             }
             let remaining = self.timeout.saturating_sub(start.elapsed());
-            let wait = if self.cancellation.is_some() {
+            let wait = if self.cancellation.is_some() || self.max_stdout.is_some() {
                 remaining.min(Duration::from_millis(25))
             } else {
                 remaining
@@ -360,7 +391,7 @@ impl Invocation {
                 .as_ref()
                 .is_some_and(|writer| !writer.is_finished())
         {
-            if let Err(error) = self.check_cancelled(&program) {
+            if let Err(error) = self.check_stopped(&program, &overflow) {
                 kill_group(&child);
                 return Err(error);
             }
@@ -380,6 +411,8 @@ impl Invocation {
             let _written = writer.join();
         }
         let stdout = join_reader(stdout_reader, &program)?;
+        // The program may have exited on its own once the reader stopped.
+        self.check_stopped(&program, &overflow)?;
         let stderr = String::from_utf8_lossy(&join_reader(stderr_reader, &program)?).into_owned();
         // Text output, for failure messages, is filled in by `output`.
         Ok((
@@ -429,10 +462,28 @@ impl Invocation {
 
 type Reader = thread::JoinHandle<std::io::Result<Vec<u8>>>;
 
-fn spawn_reader(mut pipe: impl Read + Send + 'static) -> Reader {
+/// Reads a pipe to its end on its own thread. With a limit, it stops reading
+/// once more than `limit` bytes arrive, drops what it read, and raises the
+/// flag so the caller stops the program.
+fn spawn_reader(
+    mut pipe: impl Read + Send + 'static,
+    limit: Option<(usize, Arc<AtomicBool>)>,
+) -> Reader {
     thread::spawn(move || {
         let mut buffer = Vec::new();
-        let _bytes = pipe.read_to_end(&mut buffer)?;
+        match limit {
+            None => {
+                let _bytes = pipe.read_to_end(&mut buffer)?;
+            }
+            Some((limit, overflow)) => {
+                let most = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+                let _bytes = pipe.by_ref().take(most).read_to_end(&mut buffer)?;
+                if buffer.len() > limit {
+                    buffer = Vec::new();
+                    overflow.store(true, Ordering::SeqCst);
+                }
+            }
+        }
         Ok(buffer)
     })
 }
@@ -493,6 +544,28 @@ mod tests {
         assert!(dir.path().join("started").exists());
         std::thread::sleep(std::time::Duration::from_secs(1));
         assert!(!dir.path().join("finished").exists());
+    }
+
+    #[test]
+    fn max_stdout_stops_a_program_whose_output_runs_past_it() {
+        let started = std::time::Instant::now();
+        let result = Invocation::new(std::path::Path::new("/bin/sh"), "/usr/bin:/bin")
+            .args(["-c", "yes"])
+            .max_stdout(1024)
+            .timeout(std::time::Duration::from_secs(10))
+            .run_bytes();
+        assert!(
+            matches!(result, Err(super::ToolError::Output { .. })),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let within = Invocation::new(std::path::Path::new("/bin/sh"), "/usr/bin:/bin")
+            .args(["-c", "printf 12345"])
+            .max_stdout(5)
+            .run_bytes()
+            .unwrap();
+        assert_eq!(within, b"12345");
     }
 
     #[test]

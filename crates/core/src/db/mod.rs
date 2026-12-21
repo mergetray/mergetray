@@ -42,6 +42,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0013_semi_automatic_archives_merged.sql"),
     include_str!("migrations/0014_device_identity.sql"),
     include_str!("migrations/0015_remote_access.sql"),
+    include_str!("migrations/0016_telemetry_install_id.sql"),
+    include_str!("migrations/0017_semi_automatic_fix_sessions.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -100,6 +102,7 @@ pub(crate) fn open_for_core(
         None => open_in_memory()?,
     };
     let _identity = crate::device::ensure_identity(&conn, default_device_name, now)?;
+    crate::settings::ensure_telemetry_install_id(&conn)?;
     Ok(conn)
 }
 
@@ -1709,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_0013_makes_semi_automatic_archive_merged_streams() {
+    fn semi_automatic_upgrades_saved_approved_and_active_definitions() {
         const MANUAL: &str = "00000000-0000-7002-8000-000000000001";
         const SEMI: &str = "00000000-0000-7002-8000-000000000002";
         const SAVED: &str = "SELECT definition_json FROM workflows WHERE id = ?1";
@@ -1721,7 +1724,7 @@ mod tests {
         let manual = json_row(&conn, SAVED, MANUAL);
         assert_eq!(merged_resolves(&semi), Some(false));
         assert_eq!(merged_resolves(&manual), Some(false));
-        // A person renamed the shipped step, so it isn't the shipped one.
+        // An edited workflow keeps its session choices.
         let mut renamed = semi.clone();
         for node in renamed["nodes"].as_array_mut().unwrap() {
             if node["id"] == "merged" {
@@ -1739,13 +1742,13 @@ mod tests {
                 "active-semi",
                 SEMI,
                 true,
-                serde_json::json!({ "definition": semi }),
+                serde_json::json!({ "revision": 1, "definition": semi }),
             ),
             (
                 "ended-semi",
                 SEMI,
                 false,
-                serde_json::json!({ "definition": semi }),
+                serde_json::json!({ "revision": 1, "definition": semi }),
             ),
             (
                 "manual",
@@ -1757,7 +1760,7 @@ mod tests {
                 "renamed",
                 SEMI,
                 true,
-                serde_json::json!({ "definition": renamed }),
+                serde_json::json!({ "revision": 2, "definition": renamed }),
             ),
             ("switching", MANUAL, true, switching.clone()),
             ("ended-switching", MANUAL, false, switching),
@@ -1768,14 +1771,12 @@ mod tests {
 
         migrate(&mut conn).unwrap();
 
-        assert_eq!(merged_resolves(&json_row(&conn, SAVED, SEMI)), Some(true));
+        let saved = json_row(&conn, SAVED, SEMI);
+        assert_eq!(merged_resolves(&saved), Some(true));
+        assert_eq!(saved, json_row(&conn, APPROVED, SEMI));
         assert_eq!(
             merged_resolves(&json_row(&conn, SAVED, MANUAL)),
             Some(false)
-        );
-        assert_eq!(
-            merged_resolves(&json_row(&conn, APPROVED, SEMI)),
-            Some(true)
         );
         assert_eq!(
             merged_resolves(&json_row(&conn, APPROVED, MANUAL)),
@@ -1792,17 +1793,17 @@ mod tests {
         }
         let switched = json_row(&conn, RUN, "switching");
         assert_eq!(merged_resolves(&switched["definition"]), Some(false));
-        assert_eq!(
-            merged_resolves(&switched["switchTo"]["definition"]),
-            Some(true)
-        );
+        assert_eq!(switched["switchTo"]["definition"], saved);
         // Nothing else in a rewritten run changes.
         let mut expected = runs[0].3.clone();
         for node in expected["definition"]["nodes"].as_array_mut().unwrap() {
             if node["id"] == "merged" {
                 node["body"]["resolveStream"] = true.into();
+            } else if node["id"] == "fix" || node["id"] == "pr-fix" {
+                node["body"]["sessionFrom"] = "build".into();
             }
         }
+        assert_eq!(saved, expected["definition"]);
         assert_eq!(json_row(&conn, RUN, "active-semi"), expected);
     }
 

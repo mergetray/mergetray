@@ -44,7 +44,7 @@ fn unnamed_stream_is_created_at_once_and_named_afterwards() {
     assert_eq!(stream.title, "reply Investigate checkout");
     assert_eq!(h.core.action_log(1).unwrap()[0].kind, "create_stream");
 
-    assert_eq!(h.core.name_pending_streams(), 1);
+    assert_eq!(h.core.name_pending(), 1);
     let detail = h.detail(stream.id);
     assert_eq!(detail.summary.stream.title, "Investigate checkout");
     assert!(detail.events.iter().any(|event| matches!(
@@ -55,7 +55,7 @@ fn unnamed_stream_is_created_at_once_and_named_afterwards() {
     assert_eq!(action.kind, "name_stream");
     assert_eq!(action.actor, ActorKind::Sync);
     assert_eq!(action.status, ActionStatus::Succeeded);
-    assert_eq!(h.core.name_pending_streams(), 0);
+    assert_eq!(h.core.name_pending(), 0);
 }
 
 #[test]
@@ -69,6 +69,12 @@ fn registers_a_github_clone_with_log_and_event() {
     assert_eq!(view.repository.to_string(), "acme/widgets");
     assert_eq!(view.repository.default_branch, "main");
     assert_eq!(view.health, RepositoryHealth::Ok);
+    let inspection = h
+        .core
+        .inspect_repository(&view.repository.clone_path)
+        .unwrap();
+    assert!(inspection.has_origin_remote);
+    assert_eq!(inspection.repo, view.repository.repo);
 
     let log = h.core.action_log(10).unwrap();
     assert_eq!(log.len(), 1);
@@ -84,7 +90,8 @@ fn rejects_folders_that_are_not_registrable_clones() {
     let plain = tempfile::tempdir().unwrap();
     let detached = make_repo(None, false);
     git(detached.path(), &["checkout", "--detach", "-q"]);
-    let gitlab = make_repo(Some("https://gitlab.com/acme/widgets.git"), true);
+    let detached_non_github = make_repo(Some("https://gitlab.com/acme/widgets.git"), false);
+    git(detached_non_github.path(), &["checkout", "--detach", "-q"]);
     let main = make_repo(Some("https://github.com/acme/widgets.git"), true);
     let worktree_parent = tempfile::tempdir().unwrap();
     let worktree = worktree_parent.path().join("wt");
@@ -103,7 +110,7 @@ fn rejects_folders_that_are_not_registrable_clones() {
     for (path, expected) in [
         (path_of(&plain), "not a git repository"),
         (path_of(&detached), "checked-out branch"),
-        (path_of(&gitlab), "isn't a GitHub repository"),
+        (path_of(&detached_non_github), "checked-out branch"),
         (worktree.to_str().unwrap().to_owned(), "linked git worktree"),
         ("relative/path".to_owned(), "full path"),
         ("/definitely/not/here".to_owned(), "no folder"),

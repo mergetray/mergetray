@@ -117,7 +117,7 @@ type Modal =
       failed?: ApiError;
     }
   | { kind: "quick-stream"; defaultRepositoryId: RepositoryId | null }
-  | { kind: "register-repository" }
+  | { kind: "register-repository"; initialPath?: string }
   | null;
 
 const VIEW_KEY = "mergetray.view";
@@ -728,8 +728,12 @@ export function App() {
         onNewStream={() => {
           openNewStream();
         }}
-        onRegisterRepository={() => {
-          setModal({ kind: "register-repository" });
+        onRegisterRepository={(initialPath) => {
+          setModal(
+            initialPath === undefined
+              ? { kind: "register-repository" }
+              : { kind: "register-repository", initialPath },
+          );
         }}
       />
     );
@@ -757,6 +761,11 @@ export function App() {
           {chrome}
         </div>
       )}
+      {
+        // With the sidebar hidden, the window buttons get a bar of their own across
+        // the top. It stays mounted, collapsed, so showing and hiding it can animate.
+        backend.kind !== "mock" && <div className="app-titlebar" data-tauri-drag-region />
+      }
       <div className="sidebar-slot" inert={!sidebarOpen}>
         <Sidebar
           creatingStream={createStream.isPending}
@@ -880,6 +889,7 @@ export function App() {
       )}
       {modal?.kind === "register-repository" && (
         <RegisterRepositoryDialog
+          {...(modal.initialPath === undefined ? {} : { initialPath: modal.initialPath })}
           onClose={() => {
             setModal(null);
           }}

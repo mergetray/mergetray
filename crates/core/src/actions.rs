@@ -271,8 +271,9 @@ pub enum Action {
     RegisterRepository {
         path: String,
     },
-    /// Remove a registered repository from MergeTray. Leaves its local clone on
-    /// disk. Refused while the repository has open streams or unarchived
+    /// Remove a registered repository from MergeTray. Deletes its worktrees in
+    /// MergeTray's folder, uncommitted changes included; leaves its local clone
+    /// and branches on disk. Refused while the repository has open streams or unarchived
     /// routines or workflows. Keeps archived streams by default unless
     /// `remove_archived_streams` is set.
     RemoveRepository {
@@ -679,6 +680,14 @@ pub enum Action {
         model: Option<String>,
         /// A reasoning effort the model supports; `None` uses its default.
         effort: Option<String>,
+    },
+    /// Replace the first-line title of a session a person started by typing
+    /// with a generated one. Skipped if the title is no longer `replacing`.
+    /// Only MergeTray's own naming takes this action.
+    NameSession {
+        session_id: SessionId,
+        title: String,
+        replacing: String,
     },
     /// Send another message to an idle session, resuming it if needed.
     SendFollowUp {
@@ -1327,6 +1336,7 @@ impl Action {
             | Self::OpenSetupTerminal { .. }
             | Self::CloseSetupTerminal { .. }
             | Self::StartSession { .. }
+            | Self::NameSession { .. }
             | Self::SendFollowUp { .. }
             | Self::RetrySession { .. }
             | Self::SuggestSessionFollowUp { .. }
@@ -1471,6 +1481,8 @@ pub enum ActionOutcome {
     RepositoryRemoved {
         repository: Repository,
         archived_streams_removed: u32,
+        /// Worktree folders deleted from MergeTray's folder.
+        worktrees_removed: u32,
     },
     RepositoryCommandsSaved {
         repository: Repository,

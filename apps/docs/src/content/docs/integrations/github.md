@@ -9,7 +9,7 @@ Run `gh auth status` in a terminal and check which GitHub account is active. Mer
 
 ## Connect a repository
 
-In **Settings → Repositories → Add repository**, choose your local Git clone. Check that the dialog shows the expected GitHub owner and repository before adding it. If it shows **Local repository**, check the clone’s remote with `git remote -v`. A local folder alone gives MergeTray no GitHub repository to query.
+In **Settings → Repositories → Add repository**, choose your local Git clone. Check that the dialog shows the expected GitHub owner and repository before adding it. If it shows **(non-GitHub remote)** or **(no origin remote)** instead, check the clone’s `origin` remote with `git remote -v`. MergeTray only links repositories whose `origin` remote points to `github.com`.
 
 Select that repository when creating a stream. Open **Context** to link an issue or **Pull Request** to link a PR by number. If a linked PR looks out of date, choose **Refresh**. If GitHub reports an access error, check that the active account can open the repository and retry. [Link issues and pull requests](/docs/code/link-issues-and-pull-requests/)
 
