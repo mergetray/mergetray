@@ -581,3 +581,159 @@ it("displays live connection states and supports disconnect, connect, re-pair, a
     cleanup();
   }
 });
+
+it("keeps the saved device name visible while deviceIdentity refetch is still pending", async () => {
+  let resolveRefresh: ((device: DeviceIdentity) => void) | undefined;
+  let identityCalls = 0;
+  vi.spyOn(backend, "deviceIdentity").mockImplementation(() => {
+    identityCalls += 1;
+    if (identityCalls === 1) return Promise.resolve(baseDevice());
+    return new Promise<DeviceIdentity>((resolve) => {
+      resolveRefresh = resolve;
+    });
+  });
+  vi.spyOn(backend, "remoteAccessState").mockResolvedValue(baseAccessState());
+  vi.spyOn(backend, "remoteConnections").mockResolvedValue([]);
+  vi.spyOn(backend, "tailscaleDiscovery").mockResolvedValue(baseDiscovery());
+  vi.spyOn(backend, "dispatch").mockImplementation((action) => {
+    if (action.type === "rename_device") {
+      return Promise.resolve({
+        type: "device_renamed",
+        device: { id: "dev-local", name: action.name },
+      });
+    }
+    throw new Error(`unexpected action ${action.type}`);
+  });
+
+  const { host, cleanup } = await mountPanel();
+  try {
+    const input = inputByLabel("Device name", host);
+    const save = buttonByText("Save", host);
+    if (!input || !save) throw new Error("missing device name controls");
+
+    setInputValue(input, "Studio Mac");
+    act(() => {
+      save.click();
+    });
+    await flush();
+
+    // Even before the invalidated deviceIdentity() refetch resolves, the input keeps the saved name.
+    expect(resolveRefresh).toBeDefined();
+    expect(input.value).toBe("Studio Mac");
+    expect(save.disabled).toBe(true);
+
+    resolveRefresh?.({ id: "dev-local", name: "Studio Mac" });
+    await flush();
+    expect(input.value).toBe("Studio Mac");
+  } finally {
+    cleanup();
+  }
+});
+
+it("preserves pending state on one host when starting an operation on another host", async () => {
+  const now = Date.now();
+  let connections: RemoteHostConnectionStatus[] = [
+    {
+      deviceId: "dev-a",
+      name: "Host A",
+      address: "100.64.0.2:47323",
+      tailscaleNodeId: null,
+      state: { state: "disconnected" },
+      lastConnectedAt: now - 60_000,
+      hasCachedStreams: false,
+    },
+    {
+      deviceId: "dev-b",
+      name: "Host B",
+      address: "100.64.0.3:47323",
+      tailscaleNodeId: null,
+      state: { state: "connected", address: "100.64.0.3:47323" },
+      lastConnectedAt: now - 10_000,
+      hasCachedStreams: false,
+    },
+  ];
+  let resolveConnectA: ((status: RemoteHostConnectionStatus) => void) | undefined;
+  let resolveDisconnectB: ((status: RemoteHostConnectionStatus) => void) | undefined;
+
+  vi.spyOn(backend, "deviceIdentity").mockResolvedValue(baseDevice());
+  vi.spyOn(backend, "remoteAccessState").mockResolvedValue(baseAccessState());
+  vi.spyOn(backend, "remoteConnections").mockImplementation(() =>
+    Promise.resolve(structuredClone(connections)),
+  );
+  vi.spyOn(backend, "tailscaleDiscovery").mockResolvedValue(baseDiscovery());
+  vi.spyOn(backend, "connectRemoteHost").mockImplementation(
+    (deviceId) =>
+      new Promise<RemoteHostConnectionStatus>((resolve) => {
+        if (deviceId !== "dev-a") throw new Error(`unexpected connect ${deviceId}`);
+        resolveConnectA = resolve;
+      }),
+  );
+  vi.spyOn(backend, "disconnectRemoteHost").mockImplementation(
+    (deviceId) =>
+      new Promise<RemoteHostConnectionStatus>((resolve) => {
+        if (deviceId !== "dev-b") throw new Error(`unexpected disconnect ${deviceId}`);
+        resolveDisconnectB = resolve;
+      }),
+  );
+
+  const { host, cleanup } = await mountPanel();
+  try {
+    const connectA = buttonByText("Connect", host);
+    const disconnectB = buttonByText("Disconnect", host);
+    if (!connectA || !disconnectB) throw new Error("missing host action buttons");
+
+    // Start connecting Host A
+    act(() => {
+      connectA.click();
+    });
+    await flush();
+    expect(connectA.disabled).toBe(true);
+    expect(connectA.getAttribute("aria-busy")).toBe("true");
+    expect(disconnectB.disabled).toBe(false);
+
+    // Start disconnecting Host B while Host A is still connecting
+    act(() => {
+      disconnectB.click();
+    });
+    await flush();
+
+    // Both Host A and Host B remain busy and disabled independently
+    expect(connectA.disabled).toBe(true);
+    expect(connectA.getAttribute("aria-busy")).toBe("true");
+    expect(disconnectB.disabled).toBe(true);
+    expect(disconnectB.getAttribute("aria-busy")).toBe("true");
+
+    // Resolve Host B first; Host A must stay busy until its own promise resolves
+    const hostBDisconnected: RemoteHostConnectionStatus = {
+      deviceId: "dev-b",
+      name: "Host B",
+      address: "100.64.0.3:47323",
+      tailscaleNodeId: null,
+      state: { state: "disconnected" },
+      lastConnectedAt: now - 10_000,
+      hasCachedStreams: false,
+    };
+    connections = connections.map((c) => (c.deviceId === "dev-b" ? hostBDisconnected : c));
+    resolveDisconnectB?.(hostBDisconnected);
+    await flush();
+
+    expect(connectA.disabled).toBe(true);
+    expect(connectA.getAttribute("aria-busy")).toBe("true");
+
+    // Resolve Host A
+    const hostAConnected: RemoteHostConnectionStatus = {
+      deviceId: "dev-a",
+      name: "Host A",
+      address: "100.64.0.2:47323",
+      tailscaleNodeId: null,
+      state: { state: "connected", address: "100.64.0.2:47323" },
+      lastConnectedAt: now,
+      hasCachedStreams: false,
+    };
+    connections = connections.map((c) => (c.deviceId === "dev-a" ? hostAConnected : c));
+    resolveConnectA?.(hostAConnected);
+    await flush();
+  } finally {
+    cleanup();
+  }
+});

@@ -890,6 +890,11 @@ export function dispatchOptions(
               : undefined,
           ),
     }),
+    onSuccess: (outcome) => {
+      if (outcome.type === "device_renamed") {
+        client.setQueryData(queryKeys.deviceIdentity, outcome.device);
+      }
+    },
     onError: (_error, _action, token) => {
       if (token?.optimistic !== undefined) pendingActions.remove(token.optimistic);
     },

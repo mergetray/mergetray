@@ -163,16 +163,12 @@ export function RemoteAccessSettings() {
   const revokeDevice = useDispatch();
   const removeHost = useDispatch();
 
-  const connectHost = useConnectRemoteHost();
-  const disconnectHost = useDisconnectRemoteHost();
-
   const [nameDraft, setNameDraft] = useState<string | null>(null);
   const [generatedCode, setGeneratedCode] = useState<GeneratedPairingCode | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [pairTarget, setPairTarget] = useState<PairModalTarget | null>(null);
   const [revokingDevice, setRevokingDevice] = useState<PairedDevice | null>(null);
   const [removingHost, setRemovingHost] = useState<RemoteHostConnectionStatus | null>(null);
-  const [busyHostId, setBusyHostId] = useState<string | null>(null);
 
   const device = deviceQuery.data;
   const accessState = stateQuery.data;
@@ -542,9 +538,6 @@ export function RemoteAccessSettings() {
         description="Remote computers paired with this Mac."
       >
         <div className="flex flex-col gap-2.5">
-          {connectHost.isError && <ErrorNotice error={apiErrorOf(connectHost.error)} />}
-          {disconnectHost.isError && <ErrorNotice error={apiErrorOf(disconnectHost.error)} />}
-
           {connectionsQuery.isPending ? (
             <Spinner label="Loading remote connections" />
           ) : connections.length === 0 ? (
@@ -555,130 +548,19 @@ export function RemoteAccessSettings() {
             />
           ) : (
             <ul className="m-0 flex list-none flex-col gap-2 p-0">
-              {connections.map((conn) => {
-                const badge = connectionStatusBadge(conn.state);
-                const hostBusy =
-                  busyHostId === conn.deviceId &&
-                  (connectHost.isPending || disconnectHost.isPending);
-                const canConnect =
-                  conn.state.state === "disconnected" ||
-                  conn.state.state === "offline" ||
-                  conn.state.state === "reconnecting" ||
-                  conn.state.state === "error";
-                const canDisconnect =
-                  conn.state.state === "connected" ||
-                  conn.state.state === "connecting" ||
-                  conn.state.state === "reconnecting" ||
-                  conn.state.state === "offline";
-                const showRePair = needsRePair(conn.state);
-                const addressLabel =
-                  conn.state.state === "connected"
-                    ? conn.state.address
-                    : (conn.address ?? (conn.tailscaleNodeId !== null ? "Tailscale" : null));
-
-                return (
-                  <li
-                    key={conn.deviceId}
-                    className="flex flex-col gap-2 rounded-[var(--radius)] border border-solid border-[var(--border)] bg-[var(--surface)] px-3 py-2.5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <MonitorIcon className="shrink-0 text-[var(--text-muted)]" />
-                        <div className="flex min-w-0 flex-col">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="truncate font-medium">{conn.name}</span>
-                            <Badge tone={badge.tone}>
-                              {badge.spinning ? <StatusSpinner /> : <StatusDot tone={badge.tone} />}
-                              {badge.label}
-                            </Badge>
-                          </div>
-                          <span className="text-[12px] text-[var(--text-muted)]">
-                            {addressLabel !== null && <span className="mono">{addressLabel}</span>}
-                            {conn.lastConnectedAt !== null && (
-                              <>
-                                {addressLabel !== null ? " · " : ""}
-                                Last connected {relativeTime(conn.lastConnectedAt)}
-                              </>
-                            )}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {showRePair && (
-                          <Button
-                            variant="outline"
-                            size="compact"
-                            disabled={hostBusy}
-                            onClick={() => {
-                              openRePairForHost(conn);
-                            }}
-                          >
-                            Re-pair
-                          </Button>
-                        )}
-                        {canConnect && (
-                          <Button
-                            variant="outline"
-                            size="compact"
-                            loading={hostBusy && connectHost.isPending}
-                            disabled={hostBusy}
-                            onClick={() => {
-                              disconnectHost.reset();
-                              setBusyHostId(conn.deviceId);
-                              connectHost.mutate(conn.deviceId, {
-                                onSettled: () => {
-                                  setBusyHostId(null);
-                                },
-                              });
-                            }}
-                          >
-                            {conn.state.state === "error" ? "Retry" : "Connect"}
-                          </Button>
-                        )}
-                        {canDisconnect && (
-                          <Button
-                            variant="outline"
-                            size="compact"
-                            loading={hostBusy && disconnectHost.isPending}
-                            disabled={hostBusy}
-                            onClick={() => {
-                              connectHost.reset();
-                              setBusyHostId(conn.deviceId);
-                              disconnectHost.mutate(conn.deviceId, {
-                                onSettled: () => {
-                                  setBusyHostId(null);
-                                },
-                              });
-                            }}
-                          >
-                            Disconnect
-                          </Button>
-                        )}
-                        <Button
-                          variant="ghost"
-                          size="compact"
-                          disabled={hostBusy}
-                          onClick={() => {
-                            removeHost.reset();
-                            setRemovingHost(conn);
-                          }}
-                        >
-                          Remove
-                        </Button>
-                      </div>
-                    </div>
-
-                    {(conn.state.state === "reconnecting" || conn.state.state === "offline") && (
-                      <p className="text-[12px] text-[var(--text-muted)]">{conn.state.reason}</p>
-                    )}
-                    {conn.state.state === "error" && (
-                      <Notice tone="danger" size="compact">
-                        <p>{conn.state.message}</p>
-                      </Notice>
-                    )}
-                  </li>
-                );
-              })}
+              {connections.map((conn) => (
+                <RemoteHostRow
+                  key={conn.deviceId}
+                  conn={conn}
+                  onRePair={() => {
+                    openRePairForHost(conn);
+                  }}
+                  onRemove={() => {
+                    removeHost.reset();
+                    setRemovingHost(conn);
+                  }}
+                />
+              ))}
             </ul>
           )}
         </div>
@@ -858,6 +740,114 @@ export function RemoteAccessSettings() {
         </Modal>
       )}
     </div>
+  );
+}
+
+function RemoteHostRow({
+  conn,
+  onRePair,
+  onRemove,
+}: {
+  conn: RemoteHostConnectionStatus;
+  onRePair: () => void;
+  onRemove: () => void;
+}) {
+  const connectHost = useConnectRemoteHost();
+  const disconnectHost = useDisconnectRemoteHost();
+
+  const badge = connectionStatusBadge(conn.state);
+  const hostBusy = connectHost.isPending || disconnectHost.isPending;
+  const canConnect =
+    conn.state.state === "disconnected" ||
+    conn.state.state === "offline" ||
+    conn.state.state === "reconnecting" ||
+    conn.state.state === "error";
+  const canDisconnect =
+    conn.state.state === "connected" ||
+    conn.state.state === "connecting" ||
+    conn.state.state === "reconnecting" ||
+    conn.state.state === "offline";
+  const showRePair = needsRePair(conn.state);
+  const addressLabel =
+    conn.state.state === "connected"
+      ? conn.state.address
+      : (conn.address ?? (conn.tailscaleNodeId !== null ? "Tailscale" : null));
+
+  return (
+    <li className="flex flex-col gap-2 rounded-[var(--radius)] border border-solid border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <MonitorIcon className="shrink-0 text-[var(--text-muted)]" />
+          <div className="flex min-w-0 flex-col">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="truncate font-medium">{conn.name}</span>
+              <Badge tone={badge.tone}>
+                {badge.spinning ? <StatusSpinner /> : <StatusDot tone={badge.tone} />}
+                {badge.label}
+              </Badge>
+            </div>
+            <span className="text-[12px] text-[var(--text-muted)]">
+              {addressLabel !== null && <span className="mono">{addressLabel}</span>}
+              {conn.lastConnectedAt !== null && (
+                <>
+                  {addressLabel !== null ? " · " : ""}
+                  Last connected {relativeTime(conn.lastConnectedAt)}
+                </>
+              )}
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {showRePair && (
+            <Button variant="outline" size="compact" disabled={hostBusy} onClick={onRePair}>
+              Re-pair
+            </Button>
+          )}
+          {canConnect && (
+            <Button
+              variant="outline"
+              size="compact"
+              loading={connectHost.isPending}
+              disabled={hostBusy}
+              onClick={() => {
+                disconnectHost.reset();
+                connectHost.mutate(conn.deviceId);
+              }}
+            >
+              {conn.state.state === "error" ? "Retry" : "Connect"}
+            </Button>
+          )}
+          {canDisconnect && (
+            <Button
+              variant="outline"
+              size="compact"
+              loading={disconnectHost.isPending}
+              disabled={hostBusy}
+              onClick={() => {
+                connectHost.reset();
+                disconnectHost.mutate(conn.deviceId);
+              }}
+            >
+              Disconnect
+            </Button>
+          )}
+          <Button variant="ghost" size="compact" disabled={hostBusy} onClick={onRemove}>
+            Remove
+          </Button>
+        </div>
+      </div>
+
+      {(conn.state.state === "reconnecting" || conn.state.state === "offline") && (
+        <p className="text-[12px] text-[var(--text-muted)]">{conn.state.reason}</p>
+      )}
+      {conn.state.state === "error" && (
+        <Notice tone="danger" size="compact">
+          <p>{conn.state.message}</p>
+        </Notice>
+      )}
+      {connectHost.isError && <ErrorNotice error={apiErrorOf(connectHost.error)} />}
+      {disconnectHost.isError && <ErrorNotice error={apiErrorOf(disconnectHost.error)} />}
+    </li>
   );
 }
 
