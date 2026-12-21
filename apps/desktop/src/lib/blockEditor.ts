@@ -30,6 +30,8 @@ import {
 import { changedBlocks, sectionBlocks } from "./aiEdits";
 import { sectionAt } from "./contextComments";
 import { highlightCode } from "./codeHighlight";
+import { currentColorScheme } from "./colorScheme";
+import { htmlBlockPreview } from "./htmlBlock";
 import { EMOJI } from "./emoji";
 import { listenForGlobalKeydown } from "./globalKeydown";
 
@@ -310,6 +312,8 @@ interface BlockEditorOptions {
   placeholder?: string;
   /** Upload images and show uploaded ones. Without it, images are embedded by link only. */
   images?: ImageStore;
+  /** An https image in raw HTML as an address an `<img>` shows. Without it, they show their alt text. */
+  remoteImages?: (url: string) => Promise<string>;
   /**
    * Comment on the selected text. With it, the selection's toolbar has a
    * Comment button; `section` is the heading the text is under.
@@ -811,6 +815,8 @@ export function createBlockEditor(
   let dropLine: HTMLElement | null = null;
   // Uploaded images' paths, and what shows each.
   const shownImages = new Map<string, string>();
+  // Raw HTML's https images, by address, as they show.
+  const remoteShown = new Map<string, Promise<string>>();
   const cleanups: (() => void)[] = [];
 
   host.style.position = "relative";
@@ -890,6 +896,8 @@ export function createBlockEditor(
         <figcaption class="cap" contenteditable="true" data-ed="cap">${b.cap}</figcaption></figure></div>`;
     }
     if (b.type === "table") return `${head}${tableHtml(b)}</div>`;
+    if (b.type === "html")
+      return `${head}<div class="raw-html">${htmlBlockPreview(b.body, currentColorScheme(), options.remoteImages !== undefined)}</div></div>`;
     let pre = "";
     let post = "";
     if (b.type === "footnote")
@@ -996,6 +1004,7 @@ export function createBlockEditor(
       if (b.type === "toggle") mountNested(el, b);
       if (b.type === "math") paintMath(b);
       if (b.type === "image") paintImage(b);
+      if (b.type === "html") paintRemoteImages(el);
     });
     decorate();
     root.classList.toggle("blocksel", selected.size > 0);
@@ -1174,6 +1183,26 @@ export function createBlockEditor(
       },
     );
   }
+  function paintRemoteImages(el: HTMLElement) {
+    const load = options.remoteImages;
+    if (!load) return;
+    el.querySelectorAll<HTMLImageElement>("img[data-remote]").forEach((img) => {
+      const url = img.dataset["remote"] ?? "";
+      let shown = remoteShown.get(url);
+      if (!shown) {
+        shown = load(url);
+        remoteShown.set(url, shown);
+      }
+      shown.then(
+        (src) => {
+          img.src = src;
+        },
+        (error: unknown) => {
+          img.title = error instanceof Error ? error.message : "The image couldn't be shown";
+        },
+      );
+    });
+  }
   function mountNested(el: HTMLElement, b: Block) {
     const body = el.querySelector<HTMLElement>(":scope > .tg-body");
     if (!body) return;
@@ -1182,6 +1211,7 @@ export function createBlockEditor(
       label: `${plainText(b.html) || "Collapsible section"} contents`,
       scrollArea: options.scrollArea ?? null,
       ...(options.images ? { images: options.images } : {}),
+      ...(options.remoteImages ? { remoteImages: options.remoteImages } : {}),
       ...(options.inDialog === true ? { inDialog: true } : {}),
       onChange: (md) => {
         // Undo swaps in copies of the blocks, so find the current one.
@@ -1628,6 +1658,7 @@ export function createBlockEditor(
       else if (b.type === "toggle") h += `<details><summary>${b.html}</summary></details>`;
       else if (b.type === "footnote") h += `<p>[^${escapeHtml(b.fn)}]: ${b.html}</p>`;
       else if (b.type === "divider") h += "<hr>";
+      else if (b.type === "html") h += htmlBlockPreview(b.body, currentColorScheme(), false);
       else if (b.type === "image") {
         const caption = escapeHtml(plainText(b.cap));
         if (isLinkedImage(b.src))
@@ -3319,6 +3350,13 @@ export function createBlockEditor(
       if (e.clientY < lastEl.getBoundingClientRect().bottom || !selection()?.isCollapsed) return;
       if (last.type === "p" && isEmpty(last)) setCaret(ceOf(last.id), 0);
       else insertAfter(last.id, makeBlock("p"));
+      return;
+    }
+    // Raw HTML isn't edited in place, so its links open on a plain click.
+    const rawLink = closestIn(e.target, ".raw-html a");
+    if (rawLink instanceof HTMLAnchorElement) {
+      e.preventDefault();
+      void backend.openUrl(rawLink.href);
       return;
     }
     const link = closestIn(e.target, ".ce a, .cell a, .cap a");

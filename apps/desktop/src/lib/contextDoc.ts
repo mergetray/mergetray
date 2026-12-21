@@ -31,7 +31,9 @@ export type BlockType =
   | "footnote"
   | "toggle"
   | "divider"
-  | "image";
+  | "image"
+  /** Raw HTML, as bots write it on GitHub: shown as GitHub shows it, saved as it was. */
+  | "html";
 
 /** A table column's alignment; null is the default (left). */
 type Align = "left" | "center" | "right" | null;
@@ -63,7 +65,7 @@ export interface Block {
   align: Align[];
   /** A footnote's label: the `1` of `[^1]`. */
   fn: string;
-  /** A collapsible section's contents, as markdown. */
+  /** A collapsible section's contents, as markdown; raw HTML's source. */
   body: string;
   /** Whether a collapsible section shows its contents. */
   open: boolean;
@@ -73,6 +75,8 @@ export interface Block {
    * as they were. Bots like CodeRabbit mark their sections with them.
    */
   hidden: string;
+  /** Raw HTML that broke into the paragraph before it: saved on the next line, not after a blank one. */
+  tight: boolean;
 }
 
 export const HEADING_TYPES: ReadonlySet<BlockType> = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
@@ -206,6 +210,7 @@ export function makeBlock(
     body: "",
     open: false,
     hidden: "",
+    tight: false,
     ...extra,
   };
 }
@@ -600,11 +605,57 @@ const HEADING_LEVEL: Partial<Record<BlockType, number>> = {
 };
 const HEADING_OF = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
 
+/** A line that starts with a tag, opening or closing. */
+const HTML_START = /^ {0,3}<\/?([a-z][a-z0-9-]*)(?=[\s/>]|$)/i;
+/** Tags that start something other than raw HTML: text's underlines and breaks, and collapsibles. */
+const NOT_RAW_HTML = new Set(["u", "br", "details", "summary"]);
+/** CommonMark's HTML block type 1: these run to their closing tag, blank lines and all. */
+const HTML_VERBATIM = /^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)/i;
+const HTML_VERBATIM_END = /<\/(?:pre|script|style|textarea)>/i;
+/** CommonMark's HTML block type 6: block-level tags, which also interrupt a paragraph. */
+const HTML_BLOCK_TAGS = new Set(
+  (
+    "address article aside base basefont blockquote body caption center col colgroup dd " +
+    "dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 " +
+    "h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol " +
+    "optgroup option p param search section table tbody td tfoot th thead title tr track ul"
+  ).split(" "),
+);
+const HTML_BLOCK_TAG = /^ {0,3}<\/?([a-z][a-z0-9]*)(?=[\s>]|\/>|$)/i;
+/** CommonMark's HTML block type 7: a line that's one complete open or close tag, alone. */
+const HTML_LONE_TAG =
+  /^ {0,3}(?:<([a-z][a-z0-9-]*)(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>|<\/([a-z][a-z0-9-]*)\s*>)\s*$/i;
+/** Images in a paragraph's raw HTML, which text can't show. */
+const HTML_IMAGE = /<(?:img|picture|video)\b/i;
+
+/**
+ * How `line` starts raw HTML, as GitHub reads it: `verbatim` runs to its closing tag, `block`
+ * to a blank line. `interrupting` is when a paragraph is open, which only block-level tags
+ * and the verbatim ones can break into. Beyond CommonMark, a line that starts with a tag and
+ * shows an image (a bot's badge) is kept as raw HTML too, so it's drawn and not rewritten,
+ * even right under a line of text.
+ */
+function rawHtmlStart(line: string, interrupting: boolean): "verbatim" | "block" | null {
+  if (HTML_VERBATIM.test(line)) return "verbatim";
+  const block = HTML_BLOCK_TAG.exec(line)?.[1]?.toLowerCase();
+  if (block !== undefined && HTML_BLOCK_TAGS.has(block)) return "block";
+  const tag = HTML_START.exec(line)?.[1]?.toLowerCase();
+  if (tag === undefined || NOT_RAW_HTML.has(tag)) return null;
+  if (HTML_IMAGE.test(line)) return "block";
+  if (interrupting) return null;
+  const lone = HTML_LONE_TAG.exec(line);
+  return lone && !/^(?:pre|script|style|textarea)$/i.test(lone[1] ?? lone[2] ?? "")
+    ? "block"
+    : null;
+}
+
 /** A paragraph that would read back as something else gets a backslash. */
 function escapeLineStart(md: string): string {
   if (/^\d+[.)]\s/.test(md)) return md.replace(/^(\d+)([.)])/, "$1\\$2");
   if (/^([-*_])(\s*\1){2,}\s*$/.test(md)) return `\\${md}`;
   if (/^(#{1,6}(\s|$)|[-+]\s|>|~~~|\[[ xX]?\]\s|\$\$|<details|!\[|\|)/i.test(md)) return `\\${md}`;
+  // Text that would read back as raw HTML.
+  if (rawHtmlStart(md, false) !== null) return `\\${md}`;
   return md;
 }
 
@@ -717,6 +768,9 @@ export function toMarkdown(blocks: readonly Block[]): string {
       case "divider":
         line = "---";
         break;
+      case "html":
+        line = b.body;
+        break;
       case "image":
         line = `![${plainText(b.cap)}](${b.src.startsWith("data:") ? "" : imageDestination(b.src)})`;
         break;
@@ -729,7 +783,8 @@ export function toMarkdown(blocks: readonly Block[]): string {
       ((isList &&
         LIST_TYPES.has(prev.type) &&
         (b.lvl > 0 || (b.type === "numbered") === (prev.type === "numbered"))) ||
-        (b.type === "footnote" && prev.type === "footnote"));
+        (b.type === "footnote" && prev.type === "footnote") ||
+        (b.type === "html" && b.tight));
     const gap = prev === null ? "" : tight ? "\n" : "\n\n";
     out += (b.hidden === "" ? gap : hiddenMarkdown(b.hidden, prev === null, line === "")) + line;
     prev = b;
@@ -919,6 +974,27 @@ export function fromMarkdown(markdown: string): Block[] {
         tex.push(l);
       }
       out.push(makeBlock("math", escapeHtml(tex.join("\n"))));
+      continue;
+    }
+    const rawHtml = rawHtmlStart(raw, currentPara() !== null);
+    if (rawHtml !== null) {
+      // Raw HTML runs to a blank line (or a verbatim tag's close), as GitHub reads it, and is
+      // kept exactly as written, on the paragraph's next line if it broke into one.
+      const tight = currentPara() !== null;
+      flush();
+      const html: string[] = [];
+      if (rawHtml === "verbatim") {
+        for (; i < lines.length; i += 1) {
+          const l = lines[i] ?? "";
+          html.push(l);
+          if (HTML_VERBATIM_END.test(l)) break;
+        }
+      } else {
+        for (; i < lines.length && (lines[i] ?? "").trim() !== ""; i += 1)
+          html.push(lines[i] ?? "");
+        i -= 1;
+      }
+      out.push(makeBlock("html", "", { body: html.join("\n"), tight }));
       continue;
     }
     if ((m = DETAILS.exec(line))) {

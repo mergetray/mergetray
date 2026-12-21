@@ -489,6 +489,21 @@ export const useCommentImage = (url: string, enabled: boolean) =>
     staleTime: Infinity,
   });
 
+/** Load a GitHub image through the core, from the cache `useCommentImage` fills. */
+export function useLoadCommentImage(): (url: string) => Promise<string> {
+  const client = useQueryClient();
+  return useCallback(
+    (url: string) =>
+      client.query({
+        queryKey: queryKeys.commentImage(url),
+        queryFn: () => backend.commentImage(url),
+        retry: false,
+        staleTime: Infinity,
+      }),
+    [client],
+  );
+}
+
 /** A GitHub avatar as a data URL; null while it loads, or when there's none. */
 export const usePullRequestAvatar = (url: string | null) =>
   useQuery({
