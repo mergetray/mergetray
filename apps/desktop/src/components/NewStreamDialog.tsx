@@ -5,7 +5,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, useRepositories, useStreams } from "../api/queries";
+import { useDispatch, useRepositories, useStreamDevice, useStreams } from "../api/queries";
 import type { ApiError } from "../bindings/ApiError";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
@@ -65,7 +65,6 @@ export function NewStreamDialog({
   onClose,
   onCreated,
 }: NewStreamDialogProps) {
-  const repositories = useRepositories();
   const streams = useStreams();
   const dispatch = useDispatch();
   const [agent] = useState(() => rememberedAgent());
@@ -79,6 +78,8 @@ export function NewStreamDialog({
     handoff ? undefined : defaults.repositoryId,
   );
   const [parentId, setParentId] = useState<StreamId | null>(defaults.parentId);
+  const parentDeviceId = useStreamDevice(parentId);
+  const repositories = useRepositories(parentDeviceId);
   const [localCheckout, setLocalCheckout] = useState(false);
   const [startWork, setStartWork] = useState(false);
   const [createdId, setCreatedId] = useState<StreamId | null>(null);
@@ -94,7 +95,10 @@ export function NewStreamDialog({
   );
 
   const resolve = useMutation({
-    mutationFn: (input: string) => backend.resolveSource(input, selectedRepositoryId),
+    mutationFn: (input: string) =>
+      parentDeviceId === undefined
+        ? backend.resolveSource(input, selectedRepositoryId)
+        : backend.resolveSource(input, selectedRepositoryId, parentDeviceId),
     onSuccess: (resolution: SourceResolution) => {
       const facts = sourceFacts(resolution.source);
       setTitle(facts.title);
@@ -324,7 +328,19 @@ export function NewStreamDialog({
                 fill
                 value={parentId ?? NONE}
                 onChange={(next) => {
-                  setParentId(next === NONE ? null : next);
+                  const nextParentId = next === NONE ? null : next;
+                  const previousParent =
+                    parentId === null
+                      ? undefined
+                      : streams.data?.find((s) => s.stream.id === parentId);
+                  const nextParent =
+                    nextParentId === null
+                      ? undefined
+                      : streams.data?.find((s) => s.stream.id === nextParentId);
+                  setParentId(nextParentId);
+                  if (previousParent?.deviceId !== nextParent?.deviceId) {
+                    setRepositoryId(nextParent?.stream.repositoryId ?? null);
+                  }
                 }}
                 options={[
                   { value: NONE, label: "Top level" },
@@ -352,6 +368,7 @@ export function NewStreamDialog({
                 provider={agent}
                 choice={choice}
                 allowDefault
+                {...(parentDeviceId === undefined ? {} : { deviceId: parentDeviceId })}
                 onChange={setChoice}
                 disabled={dispatch.isPending}
               />

@@ -1125,6 +1125,11 @@
   background: var(--read-bg);
 }
 
+.tree-row-offline {
+  opacity: 0.55;
+  color: var(--text-muted);
+}
+
 .tree-row-unread .tree-text > :first-child {
   font-weight: 600;
 }
@@ -3291,6 +3296,25 @@ button.action-summary:hover .action-chevron {
 .tree-next {
   color: var(--text-faint);
   font-size: 11px;
+}
+
+.tree-offline {
+  color: var(--text-muted);
+}
+
+.tree-device {
+  flex: none;
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
 }
 
 .row.wrap {
@@ -7062,6 +7086,23 @@ button.action-summary:hover .action-chevron {
 }
 .overview-read {
   background: var(--read-bg);
+}
+.overview-offline {
+  opacity: 0.55;
+  color: var(--text-muted);
+}
+.overview-device {
+  flex: none;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overview-offline-note {
+  color: var(--text-muted);
+}
+.stream-device-badge {
+  flex: none;
 }
 .overview-unread .overview-title {
   font-weight: 650;

@@ -1,13 +1,13 @@
 import { useMemo } from "react";
 import { apiErrorOf } from "../api";
-import { useActionLog, useStreams } from "../api/queries";
+import { useActionLog, useLocalStreams } from "../api/queries";
 import type { StreamId } from "../bindings/StreamId";
 import { ErrorNotice } from "./ErrorNotice";
 import { ActionList } from "./StreamView";
 
 export function ActionLogPanel({ onSelectStream }: { onSelectStream: (id: StreamId) => void }) {
   const log = useActionLog();
-  const streams = useStreams();
+  const streams = useLocalStreams();
   const streamTitles = useMemo(
     () => new Map((streams.data ?? []).map(({ stream }) => [stream.id, stream.title])),
     [streams.data],

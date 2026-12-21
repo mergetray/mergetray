@@ -1,5 +1,6 @@
-import { useModels, useSettings } from "../api/queries";
+import { useModels, useSettings, useStreamDeviceContext } from "../api/queries";
 import { effortLabel, findModel, modelLabel, modelOptions } from "../lib/modelOptions";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import { Select, type SelectOption } from "./Select";
 
@@ -22,6 +23,8 @@ interface ModelPickerProps {
   size?: "standard" | "large";
   /** Share the container's width between the selects. */
   fill?: boolean;
+  /** Explicit remote device override; defaults to surrounding stream context when present. */
+  deviceId?: DeviceId;
 }
 
 /** Model and effort selects. Hidden when the agent can't list its models. */
@@ -33,9 +36,12 @@ export function ModelPicker({
   disabled = false,
   size,
   fill = false,
+  deviceId,
 }: ModelPickerProps) {
-  const models = useModels(provider, value.model);
-  const settings = useSettings();
+  const contextDeviceId = useStreamDeviceContext();
+  const targetDevice = deviceId ?? contextDeviceId;
+  const models = useModels(provider, value.model, targetDevice);
+  const settings = useSettings(targetDevice);
   if (!models.data || models.data.length === 0 || !settings.data) return null;
   const list = models.data;
   const selected = findModel(list, value.model) ?? list.find((model) => model.isDefault);
