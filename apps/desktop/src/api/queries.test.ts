@@ -28,11 +28,19 @@ const dispatch = vi.hoisted(() => vi.fn<Backend["dispatch"]>());
 const streamDetail = vi.hoisted(() => vi.fn<Backend["streamDetail"]>());
 const onStateChanged = vi.hoisted(() => vi.fn<Backend["onStateChanged"]>());
 const onStreamGitChanged = vi.hoisted(() => vi.fn<Backend["onStreamGitChanged"]>());
+const onStreamFilesChanged = vi.hoisted(() => vi.fn<Backend["onStreamFilesChanged"]>());
 vi.mock("./index", async () => {
   const { mockBackend } = await import("./mock");
   const { apiErrorOf } = await import("./backend");
   return {
-    backend: { ...mockBackend, dispatch, streamDetail, onStateChanged, onStreamGitChanged },
+    backend: {
+      ...mockBackend,
+      dispatch,
+      streamDetail,
+      onStateChanged,
+      onStreamGitChanged,
+      onStreamFilesChanged,
+    },
     apiErrorOf,
   };
 });
@@ -55,6 +63,7 @@ afterEach(() => {
   streamDetail.mockReset();
   onStateChanged.mockReset();
   onStreamGitChanged.mockReset();
+  onStreamFilesChanged.mockReset();
   for (const entry of actionFeedback.snapshot()) actionFeedback.dismiss(entry.id);
   vi.useRealTimers();
 });
@@ -352,7 +361,40 @@ it("does not poll streamDetail every 15 seconds while focused", async () => {
   }
 });
 
+it("re-reads a stream's diff as soon as the Design tab writes to its files", async () => {
+  let wrote: (streamId: string) => void = () => undefined;
+  onStateChanged.mockResolvedValue(() => undefined);
+  onStreamGitChanged.mockResolvedValue(() => undefined);
+  onStreamFilesChanged.mockImplementation((listener) => {
+    wrote = listener;
+    return Promise.resolve(() => undefined);
+  });
+  const client = new QueryClient();
+  const keys = [
+    queryKeys.streamCode("a", { type: "branch" }),
+    queryKeys.streamCode("a", { type: "uncommitted" }),
+    queryKeys.environment("a"),
+    queryKeys.streamCode("b", { type: "branch" }),
+  ];
+  for (const key of keys) client.setQueryData(key, null);
+  mount(client, () => {
+    useStateChangeSubscription();
+    return null;
+  });
+  await act(() => delay(0));
+  act(() => {
+    wrote("a");
+  });
+  expect(keys.map((key) => client.getQueryState(key)?.isInvalidated)).toEqual([
+    true,
+    true,
+    true,
+    false,
+  ]);
+});
+
 it("invalidates only the affected stream immediately when onStreamGitChanged fires", async () => {
+  onStreamFilesChanged.mockResolvedValue(() => undefined);
   vi.useFakeTimers();
   let emitGitChanged: ((streamId: string) => void) | undefined;
   onStateChanged.mockResolvedValue(() => undefined);

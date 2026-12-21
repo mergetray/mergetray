@@ -81,7 +81,7 @@ pub(crate) fn request(handle: &tauri::AppHandle) {
             "Quit".to_owned(),
             "Cancel".to_owned(),
         ));
-    // Look up the Window, not a WebviewWindow: when Build & Preview adds a child
+    // Look up the Window, not a WebviewWindow: when Design adds a child
     // webview to "main", Tauri stops reporting it from `get_webview_window`.
     if let Some(window) = handle.get_window("main").filter(|window| {
         window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)

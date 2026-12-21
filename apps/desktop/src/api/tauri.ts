@@ -11,8 +11,10 @@ import type { TerminalEvent } from "../bindings/TerminalEvent";
 
 import { BackendError, toApiError, type Backend, type PanelWindowPlace } from "./backend";
 
+const PREVIEW_CURSOR = "preview-cursor";
 const STATE_CHANGED = "mergetray://state-changed";
 const STREAM_GIT_CHANGED = "mergetray://stream-git-changed";
+const STREAM_FILES_CHANGED = "mergetray://stream-files-changed";
 const LINEAR_HANDOFF = "mergetray://linear-handoff";
 const LINK = "mergetray://link";
 const TOOL_MENU = "mergetray://tool-menu";
@@ -129,6 +131,11 @@ export const tauriBackend: Backend = {
     open: (url, bounds) => call("preview_view_open", { url, bounds }),
     place: (bounds) => call("preview_view_place", { bounds }),
     go: (go) => call("preview_view_go", { go }),
+    canvasPort: () => call("preview_canvas_port"),
+    onCursor: (listener) =>
+      listen<string>(PREVIEW_CURSOR, ({ payload }) => {
+        listener(payload);
+      }),
     url: () => call("preview_view_url"),
     close: () => call("preview_view_close"),
   },
@@ -162,6 +169,11 @@ export const tauriBackend: Backend = {
   },
   async onStreamGitChanged(listener) {
     return listen<string>(STREAM_GIT_CHANGED, ({ payload }) => {
+      listener(payload);
+    });
+  },
+  async onStreamFilesChanged(listener) {
+    return listen<string>(STREAM_FILES_CHANGED, ({ payload }) => {
       listener(payload);
     });
   },

@@ -198,6 +198,8 @@ pub struct Core {
     pub(crate) sync_schedule: Mutex<crate::pulls::SyncSchedule>,
     /// Serializes outbound review comment syncs, including inline and batch requests.
     pub(crate) review_comment_sync: Mutex<()>,
+    /// One style write at a time for each stream; the next one waits its turn.
+    pub(crate) style_writes: Mutex<HashMap<StreamId, Arc<Mutex<()>>>>,
     pub(crate) syncing_replies:
         Mutex<HashMap<crate::ids::ReviewReplyId, crate::ids::ReviewCommentId>>,
     /// Which pull request observation is newest, so overlapping refreshes
@@ -277,6 +279,32 @@ fn compose_change_notifier(
     }))
 }
 
+/// Ends what a previous run left going when it quit or crashed.
+fn settle_previous_run(conn: &mut Connection, now: Timestamp) -> Result<(), CoreError> {
+    let interrupted = db::fail_interrupted_actions(conn, now)?;
+    if interrupted > 0 {
+        tracing::warn!(
+            interrupted,
+            "marked actions from a previous run as interrupted"
+        );
+    }
+    let orphaned_sessions =
+        session_store::interrupt_active_sessions(conn, now, APP_QUIT_WHILE_WORKING)?;
+    if orphaned_sessions > 0 {
+        tracing::warn!(
+            orphaned_sessions,
+            "marked sessions from a previous run as interrupted"
+        );
+    }
+    crate::workflows::runs::recover(conn, now)?;
+    crate::workflows::attached::recover(conn, now)?;
+    let orphaned = db::end_orphaned_terminals(conn, now)?;
+    if orphaned > 0 {
+        tracing::warn!(orphaned, "marked terminals from a previous run as ended");
+    }
+    Ok(())
+}
+
 fn prepare_private_folders(deps: &CoreDeps, owned: bool) {
     let launch_dir = deps.chats_root.with_file_name("launch");
     let token_dir = deps.signals.as_ref().map(AgentSignals::token_dir);
@@ -347,27 +375,7 @@ impl Core {
         deps.tools.enable_git_discovery(deps.shell.clone());
         let now = deps.clock.now();
         let device_id = crate::device::require_identity(&conn)?.id;
-        let interrupted = db::fail_interrupted_actions(&conn, now)?;
-        if interrupted > 0 {
-            tracing::warn!(
-                interrupted,
-                "marked actions from a previous run as interrupted"
-            );
-        }
-        let orphaned_sessions =
-            session_store::interrupt_active_sessions(&conn, now, APP_QUIT_WHILE_WORKING)?;
-        if orphaned_sessions > 0 {
-            tracing::warn!(
-                orphaned_sessions,
-                "marked sessions from a previous run as interrupted"
-            );
-        }
-        crate::workflows::runs::recover(&mut conn, now)?;
-        crate::workflows::attached::recover(&mut conn, now)?;
-        let orphaned = db::end_orphaned_terminals(&conn, now)?;
-        if orphaned > 0 {
-            tracing::warn!(orphaned, "marked terminals from a previous run as ended");
-        }
+        settle_previous_run(&mut conn, now)?;
 
         prepare_private_folders(&deps, owner.is_some());
         crate::worktrees::empty_trash_on_start(&deps.worktrees_root);
@@ -426,6 +434,7 @@ impl Core {
             viewer: Mutex::new(None),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
             review_comment_sync: Mutex::new(()),
+            style_writes: Mutex::default(),
             syncing_replies: Mutex::default(),
             pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),
@@ -970,6 +979,12 @@ impl Core {
                 paths,
                 complete,
             } => self.report_review_coverage(id, session_id, &paths, complete),
+            Action::EditPageStyles {
+                stream_id,
+                rule,
+                changes,
+                written,
+            } => self.edit_page_styles(id, stream_id, &rule, &changes, written.as_ref()),
             Action::StageFiles { stream_id, paths } => {
                 self.stage_files(id, stream_id, &paths, true)
             }

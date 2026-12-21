@@ -30,6 +30,7 @@ pub mod local_socket;
 pub mod metrics;
 mod naming;
 pub mod notifications;
+pub mod page_styles;
 mod pi;
 mod policy;
 pub mod previews;

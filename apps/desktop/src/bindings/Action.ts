@@ -40,6 +40,8 @@ import type { StreamRunChoice } from "./StreamRunChoice";
 import type { StreamRunId } from "./StreamRunId";
 import type { StreamWorkflowStage } from "./StreamWorkflowStage";
 import type { StreamWorkflowTemplate } from "./StreamWorkflowTemplate";
+import type { StyleChange } from "./StyleChange";
+import type { StyleRule } from "./StyleRule";
 import type { TaskDefinitionId } from "./TaskDefinitionId";
 import type { TaskParameter } from "./TaskParameter";
 import type { TerminalId } from "./TerminalId";
@@ -50,6 +52,7 @@ import type { TriggerSourceInput } from "./TriggerSourceInput";
 import type { WorkflowDefinition } from "./WorkflowDefinition";
 import type { WorkflowId } from "./WorkflowId";
 import type { WorkflowRunId } from "./WorkflowRunId";
+import type { WrittenStyles } from "./WrittenStyles";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 /**
@@ -79,7 +82,7 @@ quote: string | null, body: string, } | { "type": "edit_context_comment", stream
 /**
  * A person's correction to this preview's saved cleanup command.
  */
-teardownCommand: string | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
+teardownCommand: string | null, } | { "type": "edit_page_styles", streamId: StreamId, rule: StyleRule, changes: Array<StyleChange>, written: WrittenStyles | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
 /**
  * The agent; actions logged before Claude Code could start here meant Codex.
  */

@@ -236,7 +236,7 @@ export function App() {
   const toggleSidebar = () => {
     setSidebarOpen(flipSidebar);
   };
-  // Build and Preview hides the sidebar without saving that, and leaving it
+  // Design hides the sidebar without saving that, and leaving it
   // puts back whatever was showing when it opened.
   const sidebarBeforePreview = useRef<boolean | null>(null);
   const maximizePreview = (maximized: boolean) => {

@@ -42,7 +42,7 @@ fn requested_spot(url: &Url) -> Option<(Option<String>, f64, f64)> {
 }
 
 /// The window's id: the one the dock chose, so the interface can name the
-/// window (to place Build & Preview's view in it), or a new one.
+/// window (to place Design's view in it), or a new one.
 fn window_id(url: &Url) -> String {
     url.query_pairs()
         .find(|(key, _)| key == "window")
@@ -209,7 +209,7 @@ pub(crate) async fn window_under_pointer(app: AppHandle) -> Result<PointerSpot, 
     let failed =
         |error: tauri::Error| ApiError::internal(format!("Couldn't find the pointer: {error}"));
     let cursor = app.cursor_position().map_err(failed)?;
-    // Windows, not webview windows: a window holding the Build & Preview
+    // Windows, not webview windows: a window holding the Design
     // view has two webviews, and Tauri doesn't count it as a webview window.
     let mut windows: Vec<_> = app
         .windows()
@@ -266,7 +266,7 @@ pub(crate) fn open(
     url: Url,
     features: NewWindowFeatures,
 ) -> NewWindowResponse<tauri::Wry> {
-    // The main window's own page, which the Build & Preview view shares the
+    // The main window's own page, which the Design view shares the
     // window with.
     let Some(main) = app.get_webview("main") else {
         return NewWindowResponse::Deny;

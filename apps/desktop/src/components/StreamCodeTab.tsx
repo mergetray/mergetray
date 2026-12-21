@@ -44,6 +44,8 @@ import { ErrorNotice } from "./ErrorNotice";
 import { Spinner } from "./Spinner";
 import { CheckoutPullRequest, uncheckedPullRequest } from "./CheckoutPullRequest";
 import { Modal } from "./Modal";
+import type { TypedRow } from "../lib/typedDiff";
+import { useCardMotion, useHandEdits, useTypedRows } from "./useHandEdits";
 import { useFindingNavigation, type FindingTarget } from "./useFindingNavigation";
 import { CommitDialog } from "./CommitDialog";
 
@@ -137,6 +139,11 @@ export function StreamCodeTab({
   // lens loads, the last one stays, dimmed, instead of remounting twice.
   const [listScope, setListScope] = useState(scope);
   if (!code.isPlaceholderData && listScope !== scope) setListScope(scope);
+  const hand = useHandEdits(
+    streamId,
+    JSON.stringify([streamId, listScope]),
+    code.data?.files ?? NO_FILES,
+  );
   const queryClient = useQueryClient();
   // Hovering a lens reads it ahead, so picking it is instant.
   const preview = (next: CodeScope) => {
@@ -212,6 +219,11 @@ export function StreamCodeTab({
     ? liveFiles(listed, live.edits, live.now)
     : listed.map((file) => ({ file, live: null }));
   const files = rows.map((row) => row.file);
+  // A file whose last change was just undone stays until it has closed.
+  const cards: { file: CodeFile; live: LiveEdit | null; leaving?: boolean }[] = [...rows];
+  if (!onlyComments)
+    for (const { file, at } of hand.leaving)
+      cards.splice(at, 0, { file, live: null, leaving: true });
   const additions = files.reduce((n, file) => n + file.additions, 0);
   const deletions = files.reduce((n, file) => n + file.deletions, 0);
   const included = files.filter((file) => !data.excludedPaths.includes(file.path));
@@ -408,7 +420,7 @@ export function StreamCodeTab({
                 }}
               />
             )}
-            {rows.length === 0 ? (
+            {cards.length === 0 ? (
               <p className="code-empty">
                 {onlyComments
                   ? "No comments on this branch’s changes."
@@ -424,9 +436,13 @@ export function StreamCodeTab({
                 aria-busy={code.isPlaceholderData}
                 key={JSON.stringify(listScope)}
               >
-                {rows.map(({ file, live: edit }) => (
+                {cards.map(({ file, live: edit, leaving = false }) => (
                   <FileDiff
                     key={file.path}
+                    edits={hand.typed.get(file.path) ?? 0}
+                    entering={hand.entering.has(file.path)}
+                    leaving={leaving}
+                    onSettled={hand.settled}
                     streamId={streamId}
                     file={file}
                     live={edit}
@@ -482,6 +498,7 @@ export function StreamCodeTab({
 }
 
 const NOT_WRITING = { edits: [], now: 0 };
+const NO_FILES: readonly CodeFile[] = [];
 
 /** What each lens says when it has nothing to show. */
 const EMPTY: Record<CodeScope["type"], string> = {
@@ -831,9 +848,10 @@ function History({
         )}
       </div>
       <ol className="hx-list">
-        {withUncommitted && data.uncommittedFiles > 0 && (
+        {withUncommitted && (
           <HistoryRow
             kind="wip"
+            away={data.uncommittedFiles === 0}
             selected={false}
             onSelect={() => {
               onScope({ type: "uncommitted" });
@@ -1016,7 +1034,10 @@ function HistoryRow({
   onSelect,
   label,
   meta,
+  away = false,
 }: {
+  /** There's nothing for it to show: it closes, and opens again when there is. */
+  away?: boolean;
   kind: "all" | "wip" | "commit" | "base";
   selected: boolean;
   onSelect?: () => void;
@@ -1024,7 +1045,11 @@ function HistoryRow({
   meta?: ReactNode;
 }) {
   return (
-    <li className={`hx-row hx-${kind}${selected ? " hx-selected" : ""}`}>
+    <li
+      className={`hx-row hx-${kind}${selected ? " hx-selected" : ""}${away ? " hx-away" : ""}`}
+      aria-hidden={away || undefined}
+      inert={away}
+    >
       <button
         type="button"
         className="hx-sel"
@@ -1093,12 +1118,13 @@ const scrolls = (element: HTMLElement) =>
 
 /**
  * Whether an element is within a couple of screens of view, and its height
- * when it last left: what stands in for it until it comes back.
+ * when it last left: what stands in for it until it comes back. One that was
+ * `drawn` a moment ago starts in view.
  */
-function useNearView<T extends HTMLElement>() {
+function useNearView<T extends HTMLElement>(drawn = false) {
   const ref = useRef<T>(null);
   const [view, setView] = useState<{ near: boolean; height: number | null }>(() => ({
-    near: typeof IntersectionObserver === "undefined",
+    near: drawn || typeof IntersectionObserver === "undefined",
     height: null,
   }));
   useEffect(() => {
@@ -1141,6 +1167,13 @@ interface FileFoldRequest {
 }
 
 interface FileDiffProps {
+  /** How many of someone's own edits have been typed into this file. */
+  edits: number;
+  /** The file just got its first change by hand, or lost its last. */
+  entering: boolean;
+  leaving: boolean;
+  /** The card has finished opening or closing. */
+  onSettled: (path: string) => void;
   onCollapse: (path: string) => void;
   findingTarget: FindingTarget | null;
   arrival: FindingTarget | null;
@@ -1246,6 +1279,10 @@ function FileDiffCard({
   findingTarget,
   arrival,
   onCollapse,
+  edits,
+  entering,
+  leaving,
+  onSettled,
 }: FileDiffProps) {
   const target = file.comments.some((comment) => comment.id === findingTarget?.id)
     ? findingTarget
@@ -1329,6 +1366,26 @@ function FileDiffCard({
     () => diffChunks(file, expanded, allOpen, new Set(threads.keys())),
     [file, expanded, allOpen, threads],
   );
+  const items = useMemo(() => chunks.flat(), [chunks]);
+  // Comments sit between the rows, so a file with some just changes.
+  const { rows: typedRows, typing: beingTyped } = useTypedRows(items, {
+    edits,
+    entering,
+    leaving,
+    still: file.isNew || live !== null || file.comments.length > 0 || draft !== null,
+  });
+  const [typedOnce, setTypedOnce] = useState(false);
+  if (typedRows !== null && !typedOnce) setTypedOnce(true);
+  const card = useRef<HTMLDetailsElement>(null);
+  const [arrived] = useState(entering);
+  const settle = useCallback(() => {
+    onSettled(file.path);
+  }, [onSettled, file.path]);
+  useCardMotion(
+    card,
+    leaving ? (beingTyped ? null : "out") : entering && arrived ? "in" : null,
+    settle,
+  );
   const canOpenAll =
     !file.isNew &&
     (allOpen ||
@@ -1340,9 +1397,10 @@ function FileDiffCard({
 
   return (
     <details
+      ref={card}
       className={typing && live.before === null ? "dfile dfile-arriving" : "dfile"}
       data-path={file.path}
-      open={open || typing}
+      open={open || typing || typedRows !== null}
       onToggle={(event) => {
         const next = event.currentTarget.open;
         if (next === open) return;
@@ -1467,8 +1525,12 @@ function FileDiffCard({
             aria-label={`Diff for ${file.path}`}
           >
             <div className="code-in">
-              {chunks.map((items, index) => (
+              {typedRows !== null && (
+                <TypedRows rows={typedRows} language={language} opening={entering} />
+              )}
+              {(typedRows === null ? chunks : []).map((items, index) => (
                 <DiffChunk
+                  drawn={typedOnce}
                   // Opening or closing everything changes every chunk's height.
                   key={`${String(index)}:${String(allOpen)}:${String(expanded.size)}`}
                   items={items}
@@ -1570,8 +1632,54 @@ function TypingDiff({
   );
 }
 
+/** A file's rows while someone's own edit is typed into them. */
+function TypedRows({
+  rows,
+  language,
+  opening,
+}: {
+  rows: TypedRow[];
+  language: string;
+  /** The whole card is opening, so its rows don't as well. */
+  opening: boolean;
+}) {
+  const body = useRef<HTMLDivElement>(null);
+  const [whole] = useState(opening);
+  // Bring the line being typed into view, unless it's there already.
+  const writing = rows.find((row) => row.caret !== null)?.id;
+  useEffect(() => {
+    if (writing === undefined) return;
+    const line = body.current?.querySelector(".typing-at");
+    const view = line?.closest(".stream-tab-scroll")?.getBoundingClientRect();
+    if (!line || !view) return;
+    const { top, bottom } = line.getBoundingClientRect();
+    if (top < view.top + 48 || bottom > view.bottom - 24)
+      line.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+  }, [writing]);
+  return (
+    <div className="typed-rows" ref={body}>
+      {rows.map(({ id, item, motion, caret }) => {
+        const moves = motion === null || (whole && motion === "in") ? "" : ` row-${motion}`;
+        return item.kind === "line" ? (
+          <Line key={id} line={item.line} language={language} caretAt={caret} moves={moves} />
+        ) : (
+          <GapRow
+            key={id}
+            label={item.label}
+            moves={moves}
+            {...(item.kind === "gap" && { hidden: item.lines.length, onExpand: nothing })}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+const nothing = () => undefined;
+
 /** A run of a file's rows, drawn while it's near the screen. */
 const DiffChunk = memo(function DiffChunk({
+  drawn,
   items,
   language,
   onExpand,
@@ -1582,6 +1690,8 @@ const DiffChunk = memo(function DiffChunk({
   onDraft,
   onPosted,
 }: {
+  /** These rows were on screen a moment ago, so they're drawn right away. */
+  drawn: boolean;
   items: DiffItem[];
   language: string;
   onExpand: (key: string) => void;
@@ -1592,7 +1702,7 @@ const DiffChunk = memo(function DiffChunk({
   onDraft: (draft: CommentDraft | null) => void;
   onPosted: (id: string) => void;
 }) {
-  const { ref, near, height } = useNearView<HTMLDivElement>();
+  const { ref, near, height } = useNearView<HTMLDivElement>(drawn);
   // Keep interacted chunks mounted so scrolling preserves comment drafts.
   const [interacted, setInteracted] = useState(false);
   const targeted =
@@ -1672,13 +1782,16 @@ function GapRow({
   label,
   onExpand,
   hidden,
+  moves = "",
 }: {
+  /** The class for how it's moving, if it is. */
+  moves?: string;
   label: string;
   onExpand?: () => void;
   hidden?: number;
 }) {
   return (
-    <div className="l gx">
+    <div className={`l gx${moves}`}>
       <span className="gxb">
         {onExpand && (
           <button
@@ -1703,7 +1816,13 @@ const Line = memo(function Line({
   language,
   onComment,
   caret = false,
+  caretAt = null,
+  moves = "",
 }: {
+  /** How many characters come before the cursor, while an edit is typed into it. */
+  caretAt?: number | null;
+  /** The class for how it's moving, if it is. */
+  moves?: string;
   line: CodeLine;
   language: string;
   /** Opens a new comment on this line. */
@@ -1712,10 +1831,15 @@ const Line = memo(function Line({
   caret?: boolean;
 }) {
   // A line partway typed changes every frame; keep it out of the shared cache.
-  const html = caret ? highlightCode(line.text, language).html : highlightLine(line.text, language);
+  const partway = caret || caretAt !== null;
+  const html = partway
+    ? highlightCode(line.text, language).html
+    : highlightLine(line.text, language);
   const kind = line.kind === "addition" ? " p" : line.kind === "deletion" ? " m" : "";
   return (
-    <div className={`l${kind}${caret ? " typing" : ""}`}>
+    <div
+      className={`l${kind}${caret ? " typing" : ""}${caretAt === null ? "" : " typing-at"}${moves}`}
+    >
       <span className="n">{line.oldLine}</span>
       <span className="n">{line.newLine}</span>
       <span className="dmk">
@@ -1736,6 +1860,22 @@ const Line = memo(function Line({
         )}
       </span>
       <code className="tx" dangerouslySetInnerHTML={{ __html: html }} />
+      {caretAt !== null && (
+        <i
+          className="typed-caret"
+          style={{
+            left: `calc(var(--nw) * 2 + 24px + ${String(columnsBefore(line.text, caretAt))}ch)`,
+          }}
+        />
+      )}
     </div>
   );
 });
+
+/** How wide the first characters of a line are, with tabs as wide as the browser draws them. */
+function columnsBefore(text: string, count: number): number {
+  let columns = 0;
+  for (const char of Array.from(text).slice(0, count))
+    columns += char === "\t" ? 8 - (columns % 8) : 1;
+  return columns;
+}
