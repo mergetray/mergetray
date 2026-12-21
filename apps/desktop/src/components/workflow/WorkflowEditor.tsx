@@ -349,7 +349,10 @@ function WorkflowEditor({
       }}
     >
       {/* "deep", like the stream's header: anywhere that isn't a control drags and zooms the window. */}
-      <header className="main-toolbar stream-toolbar workflow-toolbar" data-tauri-drag-region="deep">
+      <header
+        className="main-toolbar stream-toolbar workflow-toolbar"
+        data-tauri-drag-region="deep"
+      >
         {chrome}
         <div className="stream-heading-row">
           <h1 className="stream-title" title={definition.name}>
