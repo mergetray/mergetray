@@ -486,6 +486,7 @@ impl Core {
             "The host is shutting down.",
         );
         self.remote_hub.notify_config_changed();
+        self.remote_hub.notify_remote_hosts_changed();
         // Agent processes belong to the app too. Record why sessions stopped
         // before the process goes, so the closing connection isn't a "failure".
         self.sessions.quitting.store(true, Ordering::SeqCst);
@@ -604,6 +605,11 @@ impl Core {
                 );
             }
             self.remote_hub.notify_config_changed();
+        } else if matches!(
+            outcome,
+            ActionOutcome::RemoteHostSaved { .. } | ActionOutcome::RemoteHostRemoved { .. }
+        ) {
+            self.remote_hub.notify_remote_hosts_changed();
         }
     }
 

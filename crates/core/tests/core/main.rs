@@ -46,6 +46,7 @@ mod pull_request_page;
 mod pulls;
 mod reading;
 mod remote_access;
+mod remote_client;
 mod remote_host;
 mod repositories;
 mod request;
