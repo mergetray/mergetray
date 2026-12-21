@@ -101,13 +101,17 @@ export function createDingusScene(shadowSize = 1024) {
       aura.fit(across);
     },
     /** Readies the graphics card in the background, so the first frames don't freeze the app. */
-    prepare: (renderer: WebGLRenderer) =>
-      Promise.all([
-        renderer.compileAsync(scene, camera),
-        renderer.compileAsync(aura.behind, camera),
-        renderer.compileAsync(aura.before, camera),
-        blur.prepare(renderer),
-      ]),
+    prepare(renderer: WebGLRenderer) {
+      // The glow is hidden until he thinks or calls, and three.js skips hidden scenes.
+      // It gathers what to compile right away, so it can be hidden again before the wait.
+      const glows = [aura.behind, aura.before].map((glow) => {
+        glow.visible = true;
+        const ready = renderer.compileAsync(glow, camera);
+        glow.visible = false;
+        return ready;
+      });
+      return Promise.all([renderer.compileAsync(scene, camera), ...glows, blur.prepare(renderer)]);
+    },
     /** Draws him to the canvas, smeared as if turning at `rate` (radians a second). */
     render(renderer: WebGLRenderer, rate: number) {
       const angle = model.figure.rotation.y;
@@ -170,7 +174,15 @@ export async function mountDingus(
   stage.fit(size * DINGUS_BLEED);
   canvas.className = "dingus-canvas";
   canvas.addEventListener("webglcontextlost", onLost);
-  await stage.prepare(renderer);
+  try {
+    await stage.prepare(renderer);
+  } catch (error) {
+    canvas.removeEventListener("webglcontextlost", onLost);
+    stage.dispose();
+    renderer.dispose();
+    renderer.forceContextLoss();
+    throw error;
+  }
   host.append(canvas);
 
   let frame: number | null = null;
@@ -189,7 +201,6 @@ export async function mountDingus(
   const fidgeting = () => !still.matches && document.hasFocus();
   const draw = () => {
     stage.pose(angle, speed);
-    if (calling.value() > 0) stage.matchTheme(host);
     stage.animate(idle, {
       thinking: thinking.value(),
       calling: calling.value(),
@@ -228,6 +239,7 @@ export async function mountDingus(
     frame = requestAnimationFrame(tick);
   };
   const refresh = () => {
+    stage.matchTheme(host);
     spin.think(mood === "thinking" && !still.matches);
     if (still.matches) {
       // Hold still, but keep the glow: it's how you can tell his mood.
@@ -239,6 +251,12 @@ export async function mountDingus(
       draw();
     } else if (mood !== "idle" || spin.moving() || fidgeting()) wake();
   };
+  // The theme changes rarely, so its color is read on a mood or theme change, not every frame.
+  const themes = new MutationObserver(() => {
+    stage.matchTheme(host);
+    if (still.matches) draw();
+  });
+  themes.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   still.addEventListener("change", refresh);
   window.addEventListener("focus", refresh);
   draw();
@@ -257,6 +275,7 @@ export async function mountDingus(
     },
     dispose() {
       if (frame !== null) cancelAnimationFrame(frame);
+      themes.disconnect();
       still.removeEventListener("change", refresh);
       window.removeEventListener("focus", refresh);
       canvas.removeEventListener("webglcontextlost", onLost);
