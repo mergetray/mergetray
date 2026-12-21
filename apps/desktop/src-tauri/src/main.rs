@@ -15,6 +15,7 @@ mod notifications;
 mod panel_window;
 mod preview_view;
 mod quit;
+mod remote;
 mod telemetry;
 mod updater;
 #[cfg(feature = "local-updater-test")]
@@ -331,6 +332,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "local-updater-test")]
     updater_smoke::start(Arc::clone(&core), app.handle().clone());
     telemetry::start(Arc::clone(&core), telemetry_config);
+    let remote_router = remote::RemoteRouter::start(Arc::clone(&core), app.handle().clone())?;
+    let _previous = app.manage(remote_router);
     let _previous = app.manage(core);
     let _previous = app.manage(Mutex::new(runtime));
     // Registered last, so a link that launched the app finds the core. On
@@ -345,6 +348,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         );
     });
     Ok(())
+}
+
+fn on_run_event(handle: &tauri::AppHandle, event: &RunEvent) {
+    // The shell owns the remote router and runtime for as long as the app runs.
+    if let RunEvent::Exit = event {
+        if let Some(router) = handle.try_state::<remote::RemoteRouter>() {
+            router.shutdown();
+        }
+        if let Some(runtime) = handle.try_state::<Mutex<Runtime>>()
+            && let Ok(mut runtime) = runtime.lock()
+        {
+            runtime.shutdown();
+        }
+    }
 }
 
 fn main() {
@@ -372,6 +389,10 @@ fn main() {
             commands::settings,
             commands::device_identity,
             commands::remote_access_state,
+            commands::remote_connections,
+            commands::pair_remote_host,
+            commands::connect_remote_host,
+            commands::disconnect_remote_host,
             commands::launch_telemetry_status,
             commands::update_status,
             commands::list_streams,
@@ -443,15 +464,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    app.run(|handle, event| {
-        // The shell owns the runtime for as long as the app runs.
-        if let RunEvent::Exit = event
-            && let Some(runtime) = handle.try_state::<Mutex<Runtime>>()
-            && let Ok(mut runtime) = runtime.lock()
-        {
-            runtime.shutdown();
-        }
-    });
+    app.run(|handle, event| on_run_event(handle, &event));
 }
 #[cfg(test)]
 mod tests {
