@@ -1583,7 +1583,7 @@ function WindowDock({
       mainDocks.delete(dock.id);
       dockDocuments.delete(dock.id);
     };
-  }, [dock, main, record.label, record.window]);
+  }, [dock, main, record]);
   // Remembers the arrangement when the stream closes, for the next one. A
   // layout effect's cleanup runs before Dockview takes its panels down.
   useLayoutEffect(() => {
