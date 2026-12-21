@@ -27,3 +27,35 @@ export function windowLabelOf(doc: Document): string {
   if (view === null || view === window) return MAIN_WINDOW;
   return labels.get(view) ?? MAIN_WINDOW;
 }
+
+/**
+ * The smallest undocked window that's usable, in points. Rust holds windows
+ * to the same minimum (`panel_window.rs`).
+ */
+export const MIN_PANEL_WINDOW_WIDTH = 240;
+export const MIN_PANEL_WINDOW_HEIGHT = 160;
+/** The size a window opens at when its own is missing or too small. */
+export const DEFAULT_PANEL_WINDOW_WIDTH = 640;
+export const DEFAULT_PANEL_WINDOW_HEIGHT = 480;
+
+/**
+ * The size to open or save an undocked window at: `width` and `height`, or
+ * the default when either is missing or too small (a panel that was hidden
+ * or collapsed when it was undocked, or a window that had no size when it
+ * was saved), so a window never opens too small to see.
+ */
+export function panelWindowSize(
+  width: number | undefined,
+  height: number | undefined,
+): { width: number; height: number } {
+  const usable =
+    width !== undefined &&
+    height !== undefined &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width >= MIN_PANEL_WINDOW_WIDTH &&
+    height >= MIN_PANEL_WINDOW_HEIGHT;
+  return usable
+    ? { width, height }
+    : { width: DEFAULT_PANEL_WINDOW_WIDTH, height: DEFAULT_PANEL_WINDOW_HEIGHT };
+}
