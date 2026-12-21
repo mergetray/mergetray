@@ -63,13 +63,6 @@ export function rememberToolLayout(tools: ToolSet, layout: unknown): void {
   store({ ...load(), [tools]: layout });
 }
 
-/** Forgets the arranged layout, so every stream follows the default again. */
-export function forgetToolLayout(tools: ToolSet): void {
-  const layouts = load();
-  if (layouts[tools] === undefined) return;
-  store(Object.fromEntries(Object.entries(layouts).filter(([key]) => key !== tools)));
-}
-
 function loadDefaults(): Layouts {
   return parseLayouts(readStored(DEFAULT_TOOL_LAYOUT_KEY)) ?? {};
 }

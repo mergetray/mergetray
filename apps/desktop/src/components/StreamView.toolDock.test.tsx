@@ -604,13 +604,12 @@ it("resets a stream to the default, or to the built-in tools without one", async
   typeComment();
   await chooseTool(first.host, "Reset layout");
   expect(groups(first.host)).toEqual(DEFAULT);
-  expect(rememberedToolLayout("workflow")).toBeNull();
+  // What the reset shows is every stream's layout.
+  expect(rememberedToolLayout("workflow")).not.toBeNull();
   expect(comment()?.value).toBe("An unsent comment");
 
-  // Rearranging after a reset saves for the stream again.
   await chooseTool(first.host, "Pull Request");
   await chooseTool(first.host, "Hide Pull Request");
-  expect(rememberedToolLayout("workflow")).not.toBeNull();
   pressTab(first.host, "Context");
   await settle();
   const closed = groups(first.host);
@@ -628,7 +627,7 @@ it("resets a stream to the default, or to the built-in tools without one", async
   const again = await open(one);
   try {
     expect(groups(again.host)).toEqual(closed);
-    expect(rememberedToolLayout("workflow")).toBeNull();
+    expect(rememberedToolLayout("workflow")).not.toBeNull();
   } finally {
     again.close();
   }
@@ -665,6 +664,8 @@ it("restores an intentionally empty layout and falls back if every tool is retir
     second.close();
   }
 
+  // The reset saved its empty layout for every stream; drop it to open the default.
+  localStorage.removeItem(TOOL_LAYOUT_KEY);
   rememberDefaultToolLayout("workflow", withRetiredTool(defaultToolLayout("workflow")));
   const third = await open(three);
   try {
@@ -1345,6 +1346,138 @@ it("saves undocked windows in the default, and opens them for streams that follo
     });
     await settle();
     expect(tabsIn(second.panelWindow.document)).toEqual(["Activity"]);
+    expect(docked(other.host)).not.toContain("Activity");
+  } finally {
+    other.close();
+  }
+});
+
+it("leaves every stream's layout alone when a stream closes, and keeps saving while open", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = await open(one, { strict: true });
+  await chooseTool(first.host, "Workflow");
+  await chooseTool(first.host, "Hide Workflow");
+  await chooseTool(first.host, "Reset layout");
+  const shown = groups(first.host);
+  expect(shown).toEqual(DEFAULT);
+  const saved = localStorage.getItem(TOOL_LAYOUT_KEY);
+  first.close();
+  // Taking the closed stream's dock down isn't a change to its layout.
+  expect(localStorage.getItem(TOOL_LAYOUT_KEY)).toBe(saved);
+
+  const second = await open(two, { strict: true });
+  try {
+    expect(groups(second.host)).toEqual(shown);
+    await chooseTool(second.host, "Workflow");
+    await chooseTool(second.host, "Hide Workflow");
+    expect(localStorage.getItem(TOOL_LAYOUT_KEY)).not.toBe(saved);
+  } finally {
+    second.close();
+  }
+});
+
+it("docks undocked panels back on reset, so every stream opens with what's on screen", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const { panelWindow, close } = fakePanelWindow();
+  const first = await open(one);
+  try {
+    const undock = tabMenu(first.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    await chooseTool(first.host, "Workflow");
+    await chooseTool(first.host, "Hide Workflow");
+    expect(docked(first.host)).not.toContain("Code");
+    expect(docked(first.host)).not.toContain("Workflow");
+
+    await chooseTool(first.host, "Reset layout");
+    expect(groups(first.host)).toEqual(DEFAULT);
+    expect(tabsIn(panelWindow.document)).toEqual([]);
+    expect(close).toHaveBeenCalled();
+    // What's on screen is now every stream's layout, with no windows.
+    expect(rememberedToolLayout("workflow")).not.toBeNull();
+    expect(JSON.stringify(rememberedToolLayout("workflow"))).not.toContain('"windows"');
+
+    await chooseTool(first.host, "Save layout as default");
+    expect(JSON.stringify(defaultToolLayout("workflow"))).not.toContain('"windows"');
+  } finally {
+    first.close();
+  }
+
+  const opened = vi.spyOn(window, "open");
+  opened.mockClear();
+  const other = await open(two);
+  try {
+    expect(groups(other.host)).toEqual(DEFAULT);
+    expect(opened).not.toHaveBeenCalled();
+  } finally {
+    other.close();
+  }
+  localStorage.removeItem(TOOL_LAYOUT_KEY);
+  const fresh = await open(two);
+  try {
+    expect(groups(fresh.host)).toEqual(DEFAULT);
+    expect(opened).not.toHaveBeenCalled();
+  } finally {
+    fresh.close();
+  }
+});
+
+it("keeps the default's undocked windows for every stream after a reset", async () => {
+  await setAlpha([]);
+  const [one, two] = await streamIds();
+  const first = fakePanelWindow();
+  const stream = await open(one);
+  try {
+    const undock = tabMenu(stream.host, "Activity").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      first.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    await chooseTool(stream.host, "Save layout as default");
+    await chooseTool(stream.host, "Workflow");
+    await chooseTool(stream.host, "Hide Workflow");
+
+    const reopened = fakePanelWindow();
+    await chooseTool(stream.host, "Reset layout");
+    expect(first.close).toHaveBeenCalled();
+    // The default's window is still opening: every stream's layout keeps it.
+    expect(JSON.stringify(rememberedToolLayout("workflow"))).toContain('"windows"');
+
+    act(() => {
+      reopened.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(reopened.panelWindow.document)).toEqual(["Activity"]);
+    expect(docked(stream.host)).toContain("Workflow");
+    expect(docked(stream.host)).not.toContain("Activity");
+    expect(JSON.stringify(rememberedToolLayout("workflow"))).toContain('"windows"');
+    act(() => {
+      closePanelWindows();
+    });
+    await settle();
+  } finally {
+    stream.close();
+  }
+
+  const next = fakePanelWindow();
+  const other = await open(two);
+  try {
+    act(() => {
+      next.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(next.panelWindow.document)).toEqual(["Activity"]);
+    expect(docked(other.host)).toContain("Workflow");
     expect(docked(other.host)).not.toContain("Activity");
   } finally {
     other.close();

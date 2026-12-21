@@ -15,7 +15,7 @@ Each tab has a **⋮** button: always on the selected tab, and on the others whe
 
 Every stream uses the same tool layout, remembered on this device, including tab order, pane sizes, and closed tools. Rearranging the tools in one stream changes them in all of them, and your arrangement comes back when you restart MergeTray.
 
-To keep a layout to come back to, arrange the tools and choose **View → Save layout as default**. Choose **View → Reset layout** to return every stream to the default, or to the built-in layout if you haven’t saved one. The default is kept on this device. If a layout includes a tool MergeTray no longer has, streams open with the rest of the layout.
+To keep a layout to come back to, arrange the tools and choose **View → Save layout as default**. Choose **View → Reset layout** to return every stream to the default, or to the built-in layout if you haven’t saved one. Resetting also docks any undocked panels back into the main window. The default is kept on this device. If a layout includes a tool MergeTray no longer has, streams open with the rest of the layout.
 
 ## Open the page
 
