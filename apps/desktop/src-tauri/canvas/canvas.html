@@ -1540,6 +1540,8 @@
           const changes = step.changes.map(({ before, after, ...each }) => ({ ...each, value: back ? before : after }));
           ask({ type: "replay", changes: back ? changes.reverse() : changes });
         }
+        // The app asks before closing the canvas, which ends any write still waiting.
+        window.mergetraySave = () => code.flush();
         window.mergetrayUndo = (way) => {
           if (document.activeElement === page) ask({ type: "history", way });
           else if (draft?.edited && draft.field === document.activeElement && (way === "undo" ? draft.field.value !== draft.was : draft.redos > 0)) {

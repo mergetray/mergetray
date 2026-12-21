@@ -9,6 +9,9 @@
 //! it goes and hides it while anything (a menu, a dialog) would cover it.
 //! It gets no IPC: the app's capabilities cover only its own pages.
 
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
 use mergetray_core::error::{ApiError, ApiErrorKind};
 use serde::Deserialize;
 use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse, WebviewBuilder};
@@ -151,13 +154,44 @@ pub(crate) async fn preview_view_url(app: AppHandle) -> Result<Option<String>, A
     }
 }
 
+/// How long closing waits for the canvas's style writes to reach the file.
+const SAVE_WAIT: Duration = Duration::from_secs(2);
+
 /// Closes the view, ending its page. The next open starts a new one.
+/// The canvas first writes the style changes it was pausing on, since closing
+/// the view ends them.
 #[tauri::command]
 pub(crate) async fn preview_view_close(app: AppHandle) -> Result<(), ApiError> {
-    match app.get_webview(LABEL) {
-        Some(view) => view.close().map_err(|error| failed(&error)),
-        None => Ok(()),
+    let Some(view) = app.get_webview(LABEL) else {
+        return Ok(());
+    };
+    view.hide().map_err(|error| failed(&error))?;
+    let saving = view.clone();
+    let _waited = tauri::async_runtime::spawn_blocking(move || saved(&saving)).await;
+    view.close().map_err(|error| failed(&error))
+}
+
+/// Asks the canvas to write what's waiting until it says nothing is, or
+/// `SAVE_WAIT` passes. A page that isn't the canvas has nothing to write.
+fn saved(view: &Webview) {
+    let deadline = Instant::now() + SAVE_WAIT;
+    while Instant::now() < deadline {
+        let (tell, answer) = mpsc::channel();
+        let asked = view.eval_with_callback("window.mergetraySave?.() === true", move |said| {
+            let _sent = tell.send(said == "true");
+        });
+        if let Err(error) = asked {
+            tracing::warn!(%error, "could not ask the canvas to write its changes");
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match answer.recv_timeout(left) {
+            Ok(true) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(false) => return,
+            Err(_) => break,
+        }
     }
+    tracing::warn!("closed the canvas before its style changes were written");
 }
 
 fn place(app: &AppHandle, view: &Webview, bounds: Option<&Bounds>) -> Result<(), ApiError> {

@@ -1398,5 +1398,15 @@ window.createCode = ({ ask, stream, page }) => {
     unwritten.clear();
     draw();
   }
-  return { write, about, tell };
+  /** Writes what's waiting now, rather than after the pause. Says whether
+   * anything is still on its way to the file. */
+  function flush() {
+    for (const book of books.values())
+      if (book.due && !book.saving) {
+        clearTimeout(book.timer);
+        save(book);
+      }
+    return [...books.values()].some((book) => book.due || book.saving || book.again);
+  }
+  return { write, about, tell, flush };
 };
