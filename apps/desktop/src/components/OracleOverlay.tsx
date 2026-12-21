@@ -158,8 +158,7 @@ function focusReturnTarget(previous: HTMLElement | null, fab: HTMLElement | null
 function focusFlyout(flyout: HTMLElement) {
   if (flyout.contains(document.activeElement)) return;
   const focusable =
-    flyout.querySelector<HTMLElement>("textarea:not([disabled]), input:not([disabled])") ??
-    flyout;
+    flyout.querySelector<HTMLElement>("textarea:not([disabled]), input:not([disabled])") ?? flyout;
   focusable.focus();
 }
 
