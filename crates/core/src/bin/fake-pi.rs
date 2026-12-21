@@ -465,6 +465,27 @@ impl Pi {
         ));
     }
 
+    fn steer_turn(&mut self, lines: &mut impl Iterator<Item = String>) {
+        let id = self.call("read", &json!({ "path": "slow.txt" }));
+        let Some(line) = lines.next() else {
+            std::process::exit(0);
+        };
+        let command: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|_| fail_process("invalid steering command", 4));
+        if command.get("type").and_then(Value::as_str) != Some("steer") {
+            fail_process(&format!("expected steer, got {line}"), 4);
+        }
+        let message = command
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| fail_process("missing steering text", 4))
+            .to_owned();
+        response(&command, "steer", &json!({ "disposition": "queued" }));
+        self.result(&id, "read", "slow contents", false, true, &Value::Null);
+        self.user(&message);
+        self.say(&message);
+    }
+
     fn settle(aborted: bool) {
         emit(&json!({ "type": "agent_end", "messages": [], "willRetry": false }));
         emit(&json!({ "type": "agent_settled", "aborted": aborted }));
@@ -474,7 +495,19 @@ impl Pi {
         emit(&json!({ "type": "agent_start" }));
         emit(&json!({ "type": "turn_start" }));
         self.user(text);
-        let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
+        let scripted = text
+            .split_once("\n\nReturn only a single JSON object matching this JSON Schema")
+            .map_or(text, |(prefix, _)| prefix);
+        if scripted.contains("Prepare this branch to open a pull request") {
+            let draft = json!({
+                "title": "Prepared pull request",
+                "body": "## Summary\nPrepared with repository guidance.\n\n## Testing\n- Ran repository checks."
+            });
+            self.say(&draft.to_string());
+            Self::settle(false);
+            return;
+        }
+        let (verb, rest) = scripted.split_once(' ').unwrap_or((scripted, ""));
         match verb {
             "reply" => self.say(rest),
             "question" => self.question(rest, lines),
@@ -526,26 +559,7 @@ impl Pi {
                 emit(&json!({ "type": "auto_retry_end", "success": true, "attempt": 1 }));
                 self.say("Recovered");
             }
-            "steer" => {
-                let id = self.call("read", &json!({ "path": "slow.txt" }));
-                let Some(line) = lines.next() else {
-                    std::process::exit(0);
-                };
-                let command: Value = serde_json::from_str(&line)
-                    .unwrap_or_else(|_| fail_process("invalid steering command", 4));
-                if command.get("type").and_then(Value::as_str) != Some("steer") {
-                    fail_process(&format!("expected steer, got {line}"), 4);
-                }
-                let message = command
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_else(|| fail_process("missing steering text", 4))
-                    .to_owned();
-                response(&command, "steer", &json!({ "disposition": "queued" }));
-                self.result(&id, "read", "slow contents", false, true, &Value::Null);
-                self.user(&message);
-                self.say(&message);
-            }
+            "steer" => self.steer_turn(lines),
             text if text.starts_with("wait ") => {
                 let gate = text
                     .strip_prefix("wait ")

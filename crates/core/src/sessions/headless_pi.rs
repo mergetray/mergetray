@@ -101,6 +101,15 @@ impl Core {
             let _launch_files = (&brief, &mcp, &config);
             runtime.on_pi(process, incoming, &normalizer);
         });
+        let result_schema = (!resume)
+            .then(|| {
+                session
+                    .task
+                    .as_ref()
+                    .and_then(AgentTask::result_schema)
+                    .map(ToString::to_string)
+            })
+            .flatten();
         let process = PiProcess::spawn(
             &Spawn {
                 exe: &exe,
@@ -110,10 +119,22 @@ impl Core {
             },
             session.id,
             generation,
+            result_schema,
             handler,
         )
         .inspect_err(|_| self.revoke_control_session(session.id))?;
         self.sessions.pi.insert(Arc::clone(&process));
+        self.record_pi_startup_state(session, environment, resume, &process)?;
+        Ok(process)
+    }
+
+    fn record_pi_startup_state(
+        &self,
+        session: &Session,
+        environment: &Environment,
+        resume: bool,
+        process: &PiProcess,
+    ) -> Result<(), CoreError> {
         let started = process
             .request(json!({ "type": "get_state" }), STARTUP_TIMEOUT)
             .map_err(CoreError::from)
@@ -147,7 +168,7 @@ impl Core {
             state.get("thinkingLevel").and_then(Value::as_str),
         )?;
         self.sessions.changed(session.id);
-        Ok(process)
+        Ok(())
     }
 }
 
@@ -171,18 +192,13 @@ impl HeadlessProvider for PiProcess {
         core.spawn_pi(session, environment, resume)
     }
 
-    fn validate_task(task: Option<&AgentTask>) -> Result<(), CoreError> {
-        if task.and_then(AgentTask::result_schema).is_some() {
-            return Err(CoreError::invalid(
-                "Pi structured output is not implemented. Use Codex or Claude Code for typed task results.",
-            ));
-        }
-        Ok(())
-    }
-
     fn start_turn(&self, core: &Core, text: &str) -> Result<bool, CoreError> {
+        let message = self.prompt_for_turn(text);
         let data = self
-            .request(json!({ "type": "prompt", "message": text }), ACCEPT_TIMEOUT)
+            .request(
+                json!({ "type": "prompt", "message": message }),
+                ACCEPT_TIMEOUT,
+            )
             .inspect_err(|error| {
                 if matches!(error, PiError::Timeout(_)) {
                     // It may still run the prompt later; nothing would record it.
@@ -252,7 +268,28 @@ impl SessionRuntime {
                     .lock()
                     .map_or_default(|mut normalizer| normalizer.observe(&message))
                     .into_iter()
-                    .try_for_each(|observation| self.apply_observation(session_id, observation)),
+                    .try_for_each(|observation| {
+                        if let crate::claude::stream::Observation::Item {
+                            item:
+                                super::SessionItem::AgentMessage {
+                                    text,
+                                    final_answer: true,
+                                },
+                            ..
+                        } = &observation
+                            && let Some(conn) = self.writable()?
+                            && let Some(turn_id) =
+                                store::require_session(&conn, session_id)?.current_turn_id
+                        {
+                            super::results::capture(
+                                &conn,
+                                session_id,
+                                &turn_id,
+                                super::results::unwrap_json_fence(text),
+                            )?;
+                        }
+                        self.apply_observation(session_id, observation)
+                    }),
             },
             Incoming::Closed { reason } => self.pi_closed(process, &reason, normalizer),
         };

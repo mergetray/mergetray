@@ -525,6 +525,46 @@ impl Server {
         }
     }
 
+    fn ordinary_or_prepare_pr_turn(
+        &mut self,
+        thread: &str,
+        turn: &str,
+        text: &str,
+        params: &Value,
+    ) {
+        let Some(schema) = params.get("outputSchema") else {
+            self.run_turn(thread, turn, text);
+            return;
+        };
+        if schema
+            .pointer("/properties/title/type")
+            .and_then(Value::as_str)
+            == Some("string")
+            && schema
+                .pointer("/properties/body/type")
+                .and_then(Value::as_str)
+                == Some("string")
+        {
+            if text.contains("Prepare this branch to open a pull request") {
+                let draft = json!({
+                    "title": "Prepared pull request",
+                    "body": "## Summary\nPrepared with repository guidance.\n\n## Testing\n- Ran repository checks."
+                });
+                self.answer(thread, turn, &draft.to_string());
+                self.finish(thread, turn, "completed", None);
+            } else {
+                self.run_turn(thread, turn, text);
+            }
+        } else {
+            self.finish(
+                thread,
+                turn,
+                "failed",
+                Some("Unexpected outputSchema on an ordinary turn"),
+            );
+        }
+    }
+
     fn contract_turn(&mut self, thread: &str, turn: &str, text: &str, params: &Value) {
         if let Ok(input) = serde_json::from_str::<Value>(text)
             && input.get("workflow").is_some()
@@ -572,16 +612,7 @@ impl Server {
             }
         }
         let Some(script) = text.strip_prefix("contract ") else {
-            if params.get("outputSchema").is_some() {
-                self.finish(
-                    thread,
-                    turn,
-                    "failed",
-                    Some("Unexpected outputSchema on an ordinary turn"),
-                );
-            } else {
-                self.run_turn(thread, turn, text);
-            }
+            self.ordinary_or_prepare_pr_turn(thread, turn, text, params);
             return;
         };
         let Some(Ok(script)) = serde_json::Deserializer::from_str(script)

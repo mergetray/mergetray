@@ -1382,6 +1382,20 @@ impl Core {
             Action::PruneWorktrees { repository_id } => self.prune_worktrees(id, repository_id),
             Action::CleanUpWorktrees { force } => self.clean_up_worktrees(id, actor, force),
             Action::EndSession { session_id } => self.end_session(id, session_id),
+            Action::PreparePullRequest {
+                stream_id,
+                provider,
+                model,
+                effort,
+                approval_level,
+            } => self.prepare_pull_request(
+                id,
+                stream_id,
+                provider,
+                model.as_deref(),
+                effort.as_deref(),
+                approval_level,
+            ),
             Action::CreatePullRequest {
                 stream_id,
                 title,

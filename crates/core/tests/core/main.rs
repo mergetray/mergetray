@@ -40,6 +40,7 @@ mod oracle;
 mod page_styles;
 mod planning;
 mod pr_streams;
+mod prepare_pull_request;
 mod previews;
 mod pull_request_page;
 mod pulls;

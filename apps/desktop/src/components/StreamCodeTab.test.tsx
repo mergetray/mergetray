@@ -139,6 +139,7 @@ const detail: StreamDetail = {
   terminals: [],
   sessions: [],
   pullRequest: null,
+  pullRequestPreparation: null,
   pullRequestNeedsYou: false,
   fixedReviewThreads: 0,
   reviewActions: [],

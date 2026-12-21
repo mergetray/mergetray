@@ -44,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0015_remote_access.sql"),
     include_str!("migrations/0016_telemetry_install_id.sql"),
     include_str!("migrations/0017_semi_automatic_fix_sessions.sql"),
+    include_str!("migrations/0018_prepare_pr_step.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -1719,7 +1720,7 @@ mod tests {
         const APPROVED: &str =
             "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
         const RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
-        let mut conn = connection_at_version(12);
+        let conn = connection_at_version(12);
         let semi = json_row(&conn, SAVED, SEMI);
         let manual = json_row(&conn, SAVED, MANUAL);
         assert_eq!(merged_resolves(&semi), Some(false));
@@ -1769,7 +1770,11 @@ mod tests {
             insert_stream_run(&conn, stream, workflow, *active, json);
         }
 
-        migrate(&mut conn).unwrap();
+        // Through 0017; 0018 then inserts a Prepare PR step.
+        for migration in MIGRATIONS.get(12..17).unwrap() {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 17_i64).unwrap();
 
         let saved = json_row(&conn, SAVED, SEMI);
         assert_eq!(merged_resolves(&saved), Some(true));

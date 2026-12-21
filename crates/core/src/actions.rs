@@ -869,6 +869,24 @@ pub enum Action {
         stream_id: StreamId,
         number: u32,
     },
+    /// Prepare the stream's branch to open a pull request: run an agent in the
+    /// worktree to follow repository instructions, run checks, and draft the
+    /// pull request title and description.
+    PreparePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        effort: Option<String>,
+        stream_id: StreamId,
+    },
     /// Push the stream's branch, create a pull request, and attach it. With
     /// `commit_remaining`, uncommitted files are committed first, with the
     /// title as the message.
@@ -1360,6 +1378,7 @@ impl Action {
             | Self::EndSession { .. }
             | Self::AttachPullRequest { .. }
             | Self::LinkPullRequest { .. }
+            | Self::PreparePullRequest { .. }
             | Self::CreatePullRequest { .. }
             | Self::TrackPullRequest { .. }
             | Self::RefreshPullRequest { .. }

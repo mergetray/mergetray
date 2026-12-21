@@ -158,6 +158,7 @@ const ACTION_LABELS: Record<string, string> = {
   resolve_review_threads: "Resolved review threads",
   address_pull_request_comments: "Started addressing kept comments",
   open_pull_request: "Opened a pull request",
+  prepare_pull_request: "Started preparing a pull request",
   create_pull_request: "Created a pull request",
   edit_pull_request: "Edited the pull request",
   mark_pull_request_ready: "Marked ready for review",
