@@ -185,6 +185,9 @@ async fn run(directory: PathBuf) -> Result<(), Error> {
     if let Some(error) = runtime.webhook_error() {
         tracing::error!(%error, "could not open the HTTP trigger port");
     }
+    if let Some(error) = runtime.remote_host_error() {
+        tracing::error!(%error, "could not start the remote access listener");
+    }
     let (input, requests) = input_channel::channel(1);
     // This thread owns no engine state. A signal can stop the engine even
     // when the client leaves stdin open without completing its next line.

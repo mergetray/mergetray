@@ -13,7 +13,7 @@ use crate::actions::{Action, ActionOutcome, ActionRecord, Actor};
 use crate::context::ContextVersion;
 use crate::device::DeviceIdentity;
 use crate::error::CoreError;
-use crate::ids::{RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId};
+use crate::ids::{DeviceId, RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId};
 use crate::metrics::{Metrics, MetricsQuery};
 use crate::previews::StreamPreview;
 use crate::pulls::{MergeMethods, PullRequest, PullRequestDraft};
@@ -305,18 +305,39 @@ impl Response {
     }
 }
 
+/// Caller provenance and per-connection context for [`Core::handle_with_context`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestContext {
+    /// Authenticated remote client device ID, recorded as `actor_device_id` on
+    /// dispatched actions.
+    pub actor_device_id: Option<DeviceId>,
+    /// Per-connection focus slot so remote `FocusStream` requests combine
+    /// additively with local focus and other remote connections.
+    pub focus_slot: Option<u64>,
+}
+
 impl Core {
     /// Executes one core-backed [`Request`]. State changes via
     /// [`Request::Dispatch`] always run as [`Actor::Human`].
+    pub fn handle(&self, request: Request) -> Result<Response, CoreError> {
+        self.handle_with_context(request, RequestContext::default())
+    }
+
+    /// Executes one core-backed [`Request`] with caller provenance and optional
+    /// per-connection remote focus slot.
     #[expect(
         clippy::too_many_lines,
         reason = "single exhaustive dispatch table over every Request variant"
     )]
-    pub fn handle(&self, request: Request) -> Result<Response, CoreError> {
+    pub fn handle_with_context(
+        &self,
+        request: Request,
+        context: RequestContext,
+    ) -> Result<Response, CoreError> {
         Ok(match request {
-            Request::Dispatch { action } => {
-                Response::ActionOutcome(Box::new(self.dispatch(Actor::Human, *action)?))
-            }
+            Request::Dispatch { action } => Response::ActionOutcome(Box::new(
+                self.dispatch_with_device(Actor::Human, context.actor_device_id, *action)?,
+            )),
             Request::Settings => Response::Settings(Box::new(self.settings()?)),
             Request::DeviceIdentity => Response::DeviceIdentity(self.device_identity()?),
             Request::RemoteAccessState => {
@@ -421,7 +442,11 @@ impl Core {
                 Response::Unit
             }
             Request::FocusStream { stream_id } => {
-                self.focus_stream(stream_id);
+                if let Some(slot) = context.focus_slot {
+                    self.set_remote_focus(slot, stream_id);
+                } else {
+                    self.focus_stream(stream_id);
+                }
                 Response::Unit
             }
             Request::ObservationTools => Response::ObservationTools(self.observation_tools()?),

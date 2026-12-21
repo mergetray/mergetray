@@ -166,6 +166,7 @@ let deviceIdentity: DeviceIdentity = {
 };
 let remoteAccessState: RemoteAccessState = {
   config: { enabled: false, port: 47323, updatedAt: 0 },
+  hostStatus: { state: "disabled" },
   activePairingCode: null,
   pairedDevices: [],
   remoteHosts: [],
@@ -3414,6 +3415,9 @@ function execute(action: Action, notify = true): ActionOutcome {
         remoteAccessState = {
           ...remoteAccessState,
           config: { enabled: action.enabled, port: nextPort, updatedAt: Date.now() },
+          hostStatus: action.enabled
+            ? { state: "listening", address: `100.64.0.1:${String(nextPort)}` }
+            : { state: "disabled" },
           activePairingCode: action.enabled ? remoteAccessState.activePairingCode : null,
         };
         return { type: "remote_access_config_saved", config: { ...remoteAccessState.config } };

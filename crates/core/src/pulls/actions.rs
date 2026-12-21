@@ -1,6 +1,6 @@
 //! Pull request actions and the background sync that feeds them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 
@@ -47,8 +47,10 @@ pub(crate) struct SyncSchedule {
     pub mention_checked: HashMap<String, Timestamp>,
     pub last_mention_search: Option<Timestamp>,
     pub focused: Option<StreamId>,
-    /// A stream just brought into view: check it on the next pass.
-    pub focus_pending: Option<StreamId>,
+    /// Additive per-connection focus from connected remote clients.
+    pub remote_focused: HashMap<u64, StreamId>,
+    /// Streams just brought into view: check them on the next pass.
+    pub focus_pending: HashSet<StreamId>,
     pub pull_request_checked: HashMap<PullRequestId, Timestamp>,
     pub discovery_checked: HashMap<StreamId, Timestamp>,
     pub repository_listed: HashMap<RepositoryId, Timestamp>,
@@ -58,6 +60,18 @@ pub(crate) struct SyncSchedule {
     /// comment `updatedAt` permanently sits 1s after `issue.updatedAt` still
     /// skips steady-state full fetches after its first verification.
     pub issue_probes: HashMap<crate::ids::LinkId, crate::tools::github::IssueProbe>,
+}
+
+impl SyncSchedule {
+    pub(crate) fn focused_streams(&self) -> HashSet<StreamId> {
+        let mut streams =
+            HashSet::with_capacity(self.remote_focused.len() + usize::from(self.focused.is_some()));
+        if let Some(local) = self.focused {
+            let _inserted = streams.insert(local);
+        }
+        streams.extend(self.remote_focused.values().copied());
+        streams
+    }
 }
 
 /// When each open pull request last changed, from recorded events.
@@ -1260,12 +1274,12 @@ impl Core {
     fn sync_linked_issues(&self, report: &mut SyncReport) {
         let now = self.now();
         let (focused, checked) = match self.sync_schedule.lock() {
-            Ok(schedule) => (schedule.focused, schedule.issue_checked.clone()),
+            Ok(schedule) => (schedule.focused_streams(), schedule.issue_checked.clone()),
             Err(_poisoned) => return,
         };
         let due = match self
             .lock()
-            .and_then(|conn| due_linked_issues(&conn, now, focused, &checked))
+            .and_then(|conn| due_linked_issues(&conn, now, &focused, &checked))
         {
             Ok(due) => due,
             Err(error) => {
@@ -1394,8 +1408,8 @@ impl Core {
         }
     }
 
-    /// Records which stream the person is looking at, so its pull requests are
-    /// polled most often, and checks it on the next pass.
+    /// Records which stream the local person is looking at, so its pull requests
+    /// are polled most often, and checks it on the next pass.
     pub fn focus_stream(&self, stream_id: Option<StreamId>) {
         let Ok(mut schedule) = self.sync_schedule.lock() else {
             return;
@@ -1403,7 +1417,7 @@ impl Core {
         schedule.focused = stream_id;
         if let Some(stream_id) = stream_id {
             let _forgotten = schedule.discovery_checked.remove(&stream_id);
-            schedule.focus_pending = Some(stream_id);
+            let _inserted = schedule.focus_pending.insert(stream_id);
         }
         drop(schedule);
         if let Some(stream_id) = stream_id {
@@ -1412,6 +1426,41 @@ impl Core {
                 tracing::warn!(%error, %stream_id, "Could not queue Workflow session activity");
             }
         }
+    }
+
+    /// Sets or clears one remote connection's focused stream additively alongside
+    /// the local focus and other remote connections.
+    pub fn set_remote_focus(&self, connection_id: u64, stream_id: Option<StreamId>) {
+        let Ok(mut schedule) = self.sync_schedule.lock() else {
+            return;
+        };
+        if let Some(stream_id) = stream_id {
+            let _previous = schedule.remote_focused.insert(connection_id, stream_id);
+            let _forgotten = schedule.discovery_checked.remove(&stream_id);
+            let _inserted = schedule.focus_pending.insert(stream_id);
+        } else {
+            let _removed = schedule.remote_focused.remove(&connection_id);
+        }
+        drop(schedule);
+        if let Some(stream_id) = stream_id {
+            self.sync_signal.notify();
+            if let Err(error) = self.queue_planning_activity(stream_id) {
+                tracing::warn!(%error, %stream_id, "Could not queue Workflow session activity");
+            }
+        }
+    }
+
+    /// Removes a disconnected remote client's focus slot without affecting local
+    /// or other remote clients' focused streams.
+    pub fn clear_remote_focus(&self, connection_id: u64) {
+        self.set_remote_focus(connection_id, None);
+    }
+
+    /// All streams currently focused locally or by any connected remote client.
+    pub fn focused_streams(&self) -> HashSet<StreamId> {
+        self.sync_schedule
+            .lock()
+            .map_or_default(|schedule| schedule.focused_streams())
     }
 
     /// One sync pass: list each repository's open pull requests and give new
@@ -1633,7 +1682,7 @@ impl Core {
                 return;
             }
         };
-        let mut attached = std::collections::HashSet::new();
+        let mut attached = HashSet::new();
         for opened in opened {
             if self.is_stopping() {
                 break;
@@ -1933,9 +1982,9 @@ impl Core {
                 .sync_schedule
                 .lock()
                 .map_err(|_poisoned| CoreError::LockPoisoned)?;
-            let focus_pending = schedule.focus_pending.take();
+            let focus_pending = std::mem::take(&mut schedule.focus_pending);
             (
-                schedule.focused,
+                schedule.focused_streams(),
                 focus_pending,
                 schedule.pull_request_checked.clone(),
                 schedule.discovery_checked.clone(),
@@ -1964,11 +2013,11 @@ impl Core {
         let mut pull_requests = Vec::new();
         for pull_request in inputs.open {
             let heat = schedule::Heat {
-                focused: focused == Some(pull_request.stream_id),
+                focused: focused.contains(&pull_request.stream_id),
                 last_change: inputs.pr_changes.get(&pull_request.id).copied(),
             };
             let interval = schedule::pull_request_interval(&pull_request.snapshot, heat, now);
-            let just_focused = focus_pending == Some(pull_request.stream_id);
+            let just_focused = focus_pending.contains(&pull_request.stream_id);
             if just_focused || is_due(pr_checked.get(&pull_request.id), interval) {
                 let interval = budget_for(interval);
                 if just_focused || is_due(pr_checked.get(&pull_request.id), interval) {
@@ -1985,7 +2034,7 @@ impl Core {
                 .get(&stream_id)
                 .is_some_and(|completed| last_checked.is_some_and(|checked| completed > checked));
             let heat = schedule::Heat {
-                focused: focused == Some(stream_id),
+                focused: focused.contains(&stream_id),
                 last_change: last_session,
             };
             let base = schedule::discovery_interval(heat, now);
@@ -2213,7 +2262,7 @@ fn stack_moves(
 fn due_linked_issues(
     conn: &rusqlite::Connection,
     now: Timestamp,
-    focused: Option<StreamId>,
+    focused: &HashSet<StreamId>,
     checked: &HashMap<crate::ids::LinkId, Timestamp>,
 ) -> Result<Vec<DueLinkedIssue>, CoreError> {
     let due_ids: Vec<crate::ids::LinkId> = {
@@ -2227,7 +2276,7 @@ fn due_linked_issues(
             let link_id: crate::ids::LinkId = row.get(0)?;
             let stream_id: StreamId = row.get(1)?;
             let fetched_at: Timestamp = row.get(2)?;
-            let interval = if focused == Some(stream_id) {
+            let interval = if focused.contains(&stream_id) {
                 schedule::WARM
             } else {
                 schedule::ISSUE

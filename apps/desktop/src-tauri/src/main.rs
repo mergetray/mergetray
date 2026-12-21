@@ -282,6 +282,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     deps.on_open = Some(links::open_handler(mailbox, handle.clone()));
     deps.signals = agent_signals(&database);
     deps.build = build_info();
+    deps.app_version = app.package_info().version.to_string();
     deps.updater = updater::configure(app)?;
     deps.on_change = Some(ChangeNotifier(Arc::new(move || {
         if let Err(error) = handle.emit(commands::STATE_CHANGED, ()) {
@@ -312,6 +313,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             app.handle(),
             format!("Could not open the webhook port at 127.0.0.1:{port}: {error}. {recovery}"),
         );
+    }
+    if let Some(error) = runtime.remote_host_error() {
+        tracing::error!(%error, "could not start the remote access listener");
+        links::report_error(app.handle(), error);
     }
     let inbox =
         linear_handoff::Inbox::start(database.with_extension("linear.sock"), app.handle().clone())?;

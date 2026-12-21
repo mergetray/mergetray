@@ -44,6 +44,7 @@ mod pull_request_page;
 mod pulls;
 mod reading;
 mod remote_access;
+mod remote_host;
 mod repositories;
 mod request;
 mod review_comments;
@@ -985,6 +986,7 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
         },
         codex_home: Some(worktrees_root.join(".codex-home")),
         default_device_name: None,
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
     }
 }
 

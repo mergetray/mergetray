@@ -98,6 +98,8 @@ pub struct CoreDeps {
     /// Overrides the computer name used when creating a new database's device identity.
     /// `None` resolves the local computer's name from the OS.
     pub default_device_name: Option<String>,
+    /// Application version advertised in remote handshakes.
+    pub app_version: String,
 }
 
 impl CoreDeps {
@@ -124,6 +126,7 @@ impl CoreDeps {
             setup_commands: crate::setup::AgentSetupCommands::default(),
             codex_home: crate::codex::default_codex_home(),
             default_device_name: None,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }
 }
@@ -222,6 +225,10 @@ pub struct Core {
     pub(crate) naming: crate::naming::NamingQueue,
     /// Where the loopback HTTP endpoint accepts deliveries, while it runs.
     pub(crate) http_address: Mutex<Option<std::net::SocketAddr>>,
+    /// Live status of this machine's host-side remote access WebSocket listener.
+    pub(crate) remote_host_status: Mutex<crate::remote_access::RemoteHostStatus>,
+    /// Broadcast and control hub for host-side remote WebSocket connections.
+    pub(crate) remote_hub: Arc<crate::remote::hub::RemoteHostHub>,
     /// Held while this process owns the database file; the OS releases it
     /// if the process dies. `None` for an in-memory database.
     _owner: Option<std::fs::File>,
@@ -256,6 +263,18 @@ fn install_event_hooks(
         inserted.store(false, Ordering::Release);
     }))?;
     Ok(())
+}
+
+fn compose_change_notifier(
+    local_on_change: Option<ChangeNotifier>,
+    hub: Arc<crate::remote::hub::RemoteHostHub>,
+) -> ChangeNotifier {
+    ChangeNotifier(Arc::new(move || {
+        if let Some(notify) = &local_on_change {
+            (notify.0)();
+        }
+        hub.notify_state_changed();
+    }))
 }
 
 fn prepare_private_folders(deps: &CoreDeps, owned: bool) {
@@ -357,10 +376,15 @@ impl Core {
         let conn = Arc::new(Mutex::new(conn));
         let runner_signal = Arc::new(RunnerSignal::default());
         let sync_signal = Arc::new(RunnerSignal::default());
+        let remote_hub = Arc::new(crate::remote::hub::RemoteHostHub::default());
+        let change_notifier = Some(compose_change_notifier(
+            deps.on_change.clone(),
+            Arc::clone(&remote_hub),
+        ));
         let sessions = Arc::new(SessionRuntime::new(
             Arc::clone(&conn),
             Arc::clone(&deps.clock),
-            deps.on_change.clone(),
+            change_notifier.clone(),
             Arc::clone(&runner_signal),
             Arc::clone(&sync_signal),
             deps.tools.clone(),
@@ -372,7 +396,7 @@ impl Core {
             conn: Arc::clone(&conn),
             terminals: Arc::clone(&terminals),
             clock: Arc::clone(&deps.clock),
-            on_change: deps.on_change.clone(),
+            on_change: change_notifier,
         };
         let persister_thread = thread::Builder::new()
             .name("terminal-persister".to_owned())
@@ -413,6 +437,8 @@ impl Core {
             runner_health: Mutex::new(SchedulerHealth::default()),
             naming: crate::naming::NamingQueue::default(),
             http_address: Mutex::new(None),
+            remote_host_status: Mutex::new(crate::remote_access::RemoteHostStatus::Disabled),
+            remote_hub,
             _owner: owner,
             directory_owner: None,
             stopping,
@@ -446,6 +472,11 @@ impl Core {
         self.sync_signal.notify();
         self.event_signal.notify();
         self.naming.notify();
+        self.remote_hub.disconnect_all(
+            crate::remote::DisconnectCode::HostShuttingDown,
+            "The host is shutting down.",
+        );
+        self.remote_hub.notify_config_changed();
         // Agent processes belong to the app too. Record why sessions stopped
         // before the process goes, so the closing connection isn't a "failure".
         self.sessions.quitting.store(true, Ordering::SeqCst);
@@ -489,6 +520,18 @@ impl Core {
         if let Some(notify) = &self.deps.on_change {
             (notify.0)();
         }
+        self.remote_hub.notify_state_changed();
+    }
+
+    pub(crate) fn notify_local_change(&self) {
+        if let Some(notify) = &self.deps.on_change {
+            (notify.0)();
+        }
+    }
+
+    /// Application version advertised in remote handshakes.
+    pub fn app_version(&self) -> &str {
+        &self.deps.app_version
     }
 
     pub(crate) fn notify_events(&self) {
@@ -541,6 +584,18 @@ impl Core {
         observation: Option<CoreObservation>,
     ) -> Result<ActionOutcome, CoreError> {
         self.dispatch_internal(ActionId::generate(), actor, None, action, observation)
+    }
+
+    fn notify_remote_access_outcome(&self, outcome: &ActionOutcome) {
+        if let ActionOutcome::RemoteAccessConfigSaved { config } = outcome {
+            if !config.enabled {
+                self.remote_hub.disconnect_all(
+                    crate::remote::DisconnectCode::HostDisabled,
+                    "Remote access was turned off on this machine.",
+                );
+            }
+            self.remote_hub.notify_config_changed();
+        }
     }
 
     fn dispatch_internal(
@@ -635,6 +690,13 @@ impl Core {
             )
         {
             self.notify_change();
+        }
+        self.remote_hub.notify_state_changed();
+        if actor_device_id.is_some() {
+            self.notify_local_change();
+        }
+        if let Ok(outcome) = &result {
+            self.notify_remote_access_outcome(outcome);
         }
         if result.is_ok() && policy.wakes_runner {
             self.runner_signal.notify();

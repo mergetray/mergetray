@@ -3,8 +3,9 @@ import type { ActivePairingCode } from "./ActivePairingCode";
 import type { PairedDevice } from "./PairedDevice";
 import type { RemoteAccessConfig } from "./RemoteAccessConfig";
 import type { RemoteHost } from "./RemoteHost";
+import type { RemoteHostStatus } from "./RemoteHostStatus";
 
 /**
  * Snapshot of this machine's host and client remote-access state.
  */
-export type RemoteAccessState = { config: RemoteAccessConfig, activePairingCode: ActivePairingCode | null, pairedDevices: Array<PairedDevice>, remoteHosts: Array<RemoteHost>, };
+export type RemoteAccessState = { config: RemoteAccessConfig, hostStatus: RemoteHostStatus, activePairingCode: ActivePairingCode | null, pairedDevices: Array<PairedDevice>, remoteHosts: Array<RemoteHost>, };
