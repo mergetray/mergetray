@@ -13,7 +13,7 @@ pub use client::{
 };
 pub use host::{RemoteBinder, RemoteHost, RemoteHostManager, bind_tailscale_listener};
 pub use manager::{
-    RemoteClientManager, RemoteConnectionErrorCode, RemoteConnectionState,
+    RemoteClientManager, RemoteConnectionChange, RemoteConnectionErrorCode, RemoteConnectionState,
     RemoteHostConnectionStatus, RemoteManagerEvent, RemoteManagerEventSink, RemoteManagerOptions,
     RemotePairTarget,
 };

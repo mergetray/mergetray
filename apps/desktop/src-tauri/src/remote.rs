@@ -11,13 +11,39 @@ use mergetray_core::Core;
 use mergetray_core::error::{ApiError, CoreError};
 use mergetray_core::ids::DeviceId;
 use mergetray_core::remote::{
-    RemoteClientManager, RemoteHostConnectionStatus, RemoteManagerEvent, RemoteManagerEventSink,
-    RemoteManagerOptions, RemotePairTarget,
+    RemoteClientManager, RemoteConnectionChange, RemoteHostConnectionStatus, RemoteManagerEvent,
+    RemoteManagerEventSink, RemoteManagerOptions, RemotePairTarget,
 };
 use mergetray_core::request::{Request, Response};
 use tauri::{AppHandle, Emitter};
 
-use crate::commands::{STATE_CHANGED, STREAM_GIT_CHANGED};
+use crate::commands::{REMOTE_CONNECTION_CHANGED, STATE_CHANGED, STREAM_GIT_CHANGED};
+
+/// Translates one [`RemoteManagerEvent`] into the Tauri event name and JSON
+/// payload expected by the webview.
+fn forward_manager_event(event: RemoteManagerEvent, emit: &impl Fn(&str, serde_json::Value)) {
+    match event {
+        RemoteManagerEvent::StateChanged { device_id } => {
+            tracing::debug!(%device_id, "forwarding remote state change to interface");
+            emit(STATE_CHANGED, serde_json::Value::Null);
+        }
+        RemoteManagerEvent::StreamGitChanged {
+            device_id,
+            stream_id,
+        } => {
+            tracing::debug!(%device_id, %stream_id, "forwarding remote git change to interface");
+            if let Ok(payload) = serde_json::to_value(stream_id) {
+                emit(STREAM_GIT_CHANGED, payload);
+            }
+        }
+        RemoteManagerEvent::ConnectionStatusChanged { device_id, state } => {
+            tracing::debug!(%device_id, ?state, "forwarding remote connection status change to interface");
+            if let Ok(payload) = serde_json::to_value(RemoteConnectionChange { device_id, state }) {
+                emit(REMOTE_CONNECTION_CHANGED, payload);
+            }
+        }
+    }
+}
 
 /// Routes core-backed Tauri commands to either the local [`Core`] or a
 /// connected remote host managed by [`RemoteClientManager`].
@@ -31,25 +57,12 @@ impl RemoteRouter {
     /// Starts the desktop remote connection manager and forwards remote change
     /// notices to the Tauri webview.
     pub(crate) fn start(local: Arc<Core>, handle: AppHandle) -> Result<Self, CoreError> {
-        let sink: RemoteManagerEventSink = Arc::new(move |event| match event {
-            RemoteManagerEvent::StateChanged { device_id } => {
-                tracing::debug!(%device_id, "forwarding remote state change to interface");
-                if let Err(error) = handle.emit(STATE_CHANGED, ()) {
-                    tracing::warn!(%error, "could not notify interface of remote state change");
+        let sink: RemoteManagerEventSink = Arc::new(move |event| {
+            forward_manager_event(event, &|name, payload| {
+                if let Err(error) = handle.emit(name, payload) {
+                    tracing::warn!(%error, event = name, "could not notify interface of remote event");
                 }
-            }
-            RemoteManagerEvent::StreamGitChanged {
-                device_id,
-                stream_id,
-            } => {
-                tracing::debug!(%device_id, %stream_id, "forwarding remote git change to interface");
-                if let Err(error) = handle.emit(STREAM_GIT_CHANGED, stream_id) {
-                    tracing::warn!(%error, "could not notify interface of remote git change");
-                }
-            }
-            RemoteManagerEvent::ConnectionStatusChanged { device_id, state } => {
-                tracing::debug!(%device_id, ?state, "remote connection status changed");
-            }
+            });
         });
         Self::start_with_sink(local, RemoteManagerOptions::default(), sink)
     }
@@ -378,5 +391,55 @@ mod tests {
         router.shutdown();
         local_core.shutdown();
         remote_core.shutdown();
+    }
+
+    #[test]
+    fn forward_manager_event_emits_connection_status_changed_payload() {
+        use mergetray_core::ids::StreamId;
+        use mergetray_core::remote::RemoteConnectionChange;
+
+        use crate::commands::{REMOTE_CONNECTION_CHANGED, STATE_CHANGED, STREAM_GIT_CHANGED};
+
+        let emitted = Mutex::new(Vec::<(String, serde_json::Value)>::new());
+        let emit = |event: &str, payload: serde_json::Value| {
+            emitted.lock().unwrap().push((event.to_owned(), payload));
+        };
+
+        let device_id = DeviceId::generate();
+        let stream_id = StreamId::generate();
+        let connected = RemoteConnectionState::Connected {
+            address: "100.64.0.2:47323".to_owned(),
+        };
+
+        super::forward_manager_event(RemoteManagerEvent::StateChanged { device_id }, &emit);
+        super::forward_manager_event(
+            RemoteManagerEvent::StreamGitChanged {
+                device_id,
+                stream_id,
+            },
+            &emit,
+        );
+        super::forward_manager_event(
+            RemoteManagerEvent::ConnectionStatusChanged {
+                device_id,
+                state: connected.clone(),
+            },
+            &emit,
+        );
+
+        let recorded = emitted.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, STATE_CHANGED);
+        assert_eq!(recorded[1].0, STREAM_GIT_CHANGED);
+        assert_eq!(recorded[1].1, serde_json::to_value(stream_id).unwrap());
+        assert_eq!(recorded[2].0, REMOTE_CONNECTION_CHANGED);
+        assert_eq!(
+            recorded[2].1,
+            serde_json::to_value(RemoteConnectionChange {
+                device_id,
+                state: connected,
+            })
+            .unwrap()
+        );
     }
 }

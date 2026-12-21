@@ -49,6 +49,7 @@ pub enum SettingsSection {
     General,
     Agents,
     Repositories,
+    RemoteAccess,
     Triggers,
     Worktrees,
     Terminals,
@@ -57,10 +58,11 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::Agents,
         Self::Repositories,
+        Self::RemoteAccess,
         Self::Triggers,
         Self::Worktrees,
         Self::Terminals,
@@ -73,6 +75,7 @@ impl SettingsSection {
             Self::General => "general",
             Self::Agents => "agents",
             Self::Repositories => "repositories",
+            Self::RemoteAccess => "remote-access",
             Self::Triggers => "triggers",
             Self::Worktrees => "worktrees",
             Self::Terminals => "terminals",
@@ -684,6 +687,12 @@ mod tests {
         assert!(error(&format!("mergetray://stream/{STREAM}/more")).contains("Name one stream"));
         assert!(error(&format!("mergetray://stream/{STREAM}?x=1")).contains("no query"));
         assert!(error("mergetray://settings/secrets").contains("no section secrets"));
+        assert_eq!(
+            parse("mergetray://settings/remote-access").unwrap(),
+            Link::Open(OpenTarget::Settings {
+                section: Some(SettingsSection::RemoteAccess),
+            })
+        );
         assert!(error("mergetray://hook").contains("Name one trigger"));
         assert!(error("mergetray://hook/abc?token=t").contains("Not a trigger ID"));
         let twice = format!("mergetray://hook/{TRIGGER}?token=a&token=b");

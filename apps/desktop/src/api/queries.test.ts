@@ -18,8 +18,11 @@ import {
   MODELS_STALE_MS,
   queryKeys,
   requestStateRefresh,
+  useConnectRemoteHost,
+  useDisconnectRemoteHost,
   useDispatch,
   useModels,
+  usePairRemoteHost,
   useSnoozeWakeups,
   useStateChangeSubscription,
   useStreamDetail,
@@ -33,6 +36,10 @@ const listModels = vi.hoisted(() => vi.fn<Backend["listModels"]>());
 const onStateChanged = vi.hoisted(() => vi.fn<Backend["onStateChanged"]>());
 const onStreamGitChanged = vi.hoisted(() => vi.fn<Backend["onStreamGitChanged"]>());
 const onStreamFilesChanged = vi.hoisted(() => vi.fn<Backend["onStreamFilesChanged"]>());
+const onRemoteConnectionChanged = vi.hoisted(() => vi.fn<Backend["onRemoteConnectionChanged"]>());
+const pairRemoteHost = vi.hoisted(() => vi.fn<Backend["pairRemoteHost"]>());
+const connectRemoteHost = vi.hoisted(() => vi.fn<Backend["connectRemoteHost"]>());
+const disconnectRemoteHost = vi.hoisted(() => vi.fn<Backend["disconnectRemoteHost"]>());
 vi.mock("./index", async () => {
   const { mockBackend } = await import("./mock");
   const { apiErrorOf } = await import("./backend");
@@ -45,6 +52,10 @@ vi.mock("./index", async () => {
       onStateChanged,
       onStreamGitChanged,
       onStreamFilesChanged,
+      onRemoteConnectionChanged,
+      pairRemoteHost,
+      connectRemoteHost,
+      disconnectRemoteHost,
     },
     apiErrorOf,
   };
@@ -70,6 +81,10 @@ afterEach(() => {
   onStateChanged.mockReset();
   onStreamGitChanged.mockReset();
   onStreamFilesChanged.mockReset();
+  onRemoteConnectionChanged.mockReset();
+  pairRemoteHost.mockReset();
+  connectRemoteHost.mockReset();
+  disconnectRemoteHost.mockReset();
   for (const entry of actionFeedback.snapshot()) actionFeedback.dismiss(entry.id);
   vi.useRealTimers();
 });
@@ -371,6 +386,7 @@ it("re-reads a stream's diff as soon as the Design tab writes to its files", asy
   let wrote: (streamId: string) => void = () => undefined;
   onStateChanged.mockResolvedValue(() => undefined);
   onStreamGitChanged.mockResolvedValue(() => undefined);
+  onRemoteConnectionChanged.mockResolvedValue(() => undefined);
   onStreamFilesChanged.mockImplementation((listener) => {
     wrote = listener;
     return Promise.resolve(() => undefined);
@@ -401,6 +417,7 @@ it("re-reads a stream's diff as soon as the Design tab writes to its files", asy
 
 it("invalidates only the affected stream immediately when onStreamGitChanged fires", async () => {
   onStreamFilesChanged.mockResolvedValue(() => undefined);
+  onRemoteConnectionChanged.mockResolvedValue(() => undefined);
   vi.useFakeTimers();
   let emitGitChanged: ((streamId: string) => void) | undefined;
   onStateChanged.mockResolvedValue(() => undefined);
@@ -709,6 +726,7 @@ it("skips diagrams, suggestions, drafts, telemetry, and prompt commands on state
     draft: watchQuery(client, queryKeys.pullRequestDraft("a")),
     promptCommands: watchQuery(client, queryKeys.promptCommands("a", "codex")),
     promptFiles: watchQuery(client, queryKeys.promptFiles("a", "codex", "")),
+    tailscaleDiscovery: watchQuery(client, queryKeys.tailscaleDiscovery),
   };
   try {
     requestStateRefresh(client);
@@ -720,6 +738,7 @@ it("skips diagrams, suggestions, drafts, telemetry, and prompt commands on state
     expect(watched.telemetry.fetcher).not.toHaveBeenCalled();
     expect(watched.draft.fetcher).not.toHaveBeenCalled();
     expect(watched.promptCommands.fetcher).not.toHaveBeenCalled();
+    expect(watched.tailscaleDiscovery.fetcher).not.toHaveBeenCalled();
   } finally {
     for (const entry of Object.values(watched)) entry.stop();
     client.clear();
@@ -846,4 +865,109 @@ it("rechecks an old model list when the window regains focus", async () => {
   await focusAfter(MODELS_STALE_MS);
   expect(listModels).toHaveBeenCalledTimes(2);
   client.clear();
+});
+
+it("invalidates remote connection queries immediately when onRemoteConnectionChanged fires", async () => {
+  let emitRemoteChange:
+    ((change: { deviceId: string; state: { state: "disconnected" } }) => void) | undefined;
+  onStateChanged.mockResolvedValue(() => undefined);
+  onStreamGitChanged.mockResolvedValue(() => undefined);
+  onStreamFilesChanged.mockResolvedValue(() => undefined);
+  onRemoteConnectionChanged.mockImplementation((listener) => {
+    emitRemoteChange = (change) => {
+      listener(change);
+    };
+    return Promise.resolve(() => {
+      emitRemoteChange = undefined;
+    });
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const connections = watchQuery(client, queryKeys.remoteConnections);
+  const accessState = watchQuery(client, queryKeys.remoteAccessState);
+  const streams = watchQuery(client, queryKeys.streams);
+
+  mount(client, () => {
+    useStateChangeSubscription();
+    return null;
+  });
+  try {
+    await act(() => delay(0));
+    act(() => {
+      emitRemoteChange?.({ deviceId: "studio-1", state: { state: "disconnected" } });
+    });
+    await act(() => delay(0));
+    expect(connections.fetcher).toHaveBeenCalledTimes(1);
+    expect(accessState.fetcher).toHaveBeenCalledTimes(1);
+    expect(streams.fetcher).not.toHaveBeenCalled();
+  } finally {
+    connections.stop();
+    accessState.stop();
+    streams.stop();
+    client.clear();
+  }
+});
+
+it("invalidates remote connection queries after pair, connect, and disconnect mutations", async () => {
+  const hostStatus = {
+    deviceId: "studio-1",
+    name: "Studio",
+    address: "100.64.0.2:47323",
+    tailscaleNodeId: "node-studio",
+    state: { state: "connected" as const, address: "100.64.0.2:47323" },
+    lastConnectedAt: 1000,
+    hasCachedStreams: false,
+  };
+  pairRemoteHost.mockResolvedValue(hostStatus);
+  connectRemoteHost.mockResolvedValue(hostStatus);
+  disconnectRemoteHost.mockResolvedValue({
+    ...hostStatus,
+    state: { state: "disconnected" as const },
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const connections = watchQuery(client, queryKeys.remoteConnections);
+  const accessState = watchQuery(client, queryKeys.remoteAccessState);
+  let pairFn:
+    | ((args: { target: { kind: "address"; address: string }; code: string }) => Promise<unknown>)
+    | undefined;
+  let connectFn: ((deviceId: string) => Promise<unknown>) | undefined;
+  let disconnectFn: ((deviceId: string) => Promise<unknown>) | undefined;
+
+  mount(client, () => {
+    const pair = usePairRemoteHost();
+    const connect = useConnectRemoteHost();
+    const disconnect = useDisconnectRemoteHost();
+    pairFn = pair.mutateAsync;
+    connectFn = connect.mutateAsync;
+    disconnectFn = disconnect.mutateAsync;
+    return null;
+  });
+
+  try {
+    await act(async () => {
+      await pairFn?.({
+        target: { kind: "address", address: "100.64.0.2:47323" },
+        code: "ABCD-EFGH",
+      });
+    });
+    expect(connections.fetcher).toHaveBeenCalledTimes(1);
+    expect(accessState.fetcher).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await disconnectFn?.("studio-1");
+    });
+    expect(connections.fetcher).toHaveBeenCalledTimes(2);
+    expect(accessState.fetcher).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await connectFn?.("studio-1");
+    });
+    expect(connections.fetcher).toHaveBeenCalledTimes(3);
+    expect(accessState.fetcher).toHaveBeenCalledTimes(3);
+  } finally {
+    connections.stop();
+    accessState.stop();
+    client.clear();
+  }
 });

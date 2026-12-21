@@ -3,4 +3,4 @@
 /**
  * A tab in Settings, as named in `mergetray://settings/<section>`.
  */
-export type SettingsSection = "general" | "agents" | "repositories" | "triggers" | "worktrees" | "terminals" | "completed" | "action-log";
+export type SettingsSection = "general" | "agents" | "repositories" | "remote-access" | "triggers" | "worktrees" | "terminals" | "completed" | "action-log";

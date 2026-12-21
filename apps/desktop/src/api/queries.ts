@@ -22,6 +22,8 @@ import type { Stream } from "../bindings/Stream";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Action } from "../bindings/Action";
+import type { DeviceId } from "../bindings/DeviceId";
+import type { RemotePairTarget } from "../bindings/RemotePairTarget";
 import type { TriggerId } from "../bindings/TriggerId";
 import type { SessionId } from "../bindings/SessionId";
 import type { StreamId } from "../bindings/StreamId";
@@ -55,6 +57,8 @@ export const queryKeys = {
   settings: ["settings"] as const,
   deviceIdentity: ["device-identity"] as const,
   remoteAccessState: ["remote-access-state"] as const,
+  remoteConnections: ["remote-connections"] as const,
+  tailscaleDiscovery: ["tailscale-discovery"] as const,
   streams: ["streams"] as const,
   oracleStream: ["oracle-stream"] as const,
   stream: (id: StreamId) => ["stream", id] as const,
@@ -109,6 +113,55 @@ export const useRemoteAccessState = () =>
     queryKey: queryKeys.remoteAccessState,
     queryFn: () => backend.remoteAccessState(),
   });
+
+export const useRemoteConnections = () =>
+  useQuery({
+    queryKey: queryKeys.remoteConnections,
+    queryFn: () => backend.remoteConnections(),
+  });
+
+/** Live Tailscale status and discovered tailnet peers. Rechecked on focus or manual refresh. */
+export const useTailscaleDiscovery = (enabled = true) =>
+  useQuery({
+    queryKey: queryKeys.tailscaleDiscovery,
+    queryFn: () => backend.tailscaleDiscovery(),
+    refetchOnWindowFocus: "always",
+    enabled,
+  });
+
+export function usePairRemoteHost() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ target, code }: { target: RemotePairTarget; code: string }) =>
+      backend.pairRemoteHost(target, code),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.remoteConnections });
+      void client.invalidateQueries({ queryKey: queryKeys.remoteAccessState });
+    },
+  });
+}
+
+export function useConnectRemoteHost() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (deviceId: DeviceId) => backend.connectRemoteHost(deviceId),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.remoteConnections });
+      void client.invalidateQueries({ queryKey: queryKeys.remoteAccessState });
+    },
+  });
+}
+
+export function useDisconnectRemoteHost() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (deviceId: DeviceId) => backend.disconnectRemoteHost(deviceId),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.remoteConnections });
+      void client.invalidateQueries({ queryKey: queryKeys.remoteAccessState });
+    },
+  });
+}
 
 function usePendingActions() {
   return useSyncExternalStore(pendingActions.subscribe, pendingActions.snapshot);
@@ -608,6 +661,13 @@ const APP_UPDATE_ACTIONS = new Set<Action["type"]>(["check_for_updates", "update
 const LAUNCH_TELEMETRY_ACTIONS = new Set<Action["type"]>(["set_settings"]);
 /** Actions that can change discovered local agent CLIs. */
 const AGENT_TOOLS_ACTIONS = new Set<Action["type"]>(["close_setup_terminal"]);
+/** Actions that can change Tailscale host/client status. */
+const TAILSCALE_DISCOVERY_ACTIONS = new Set<Action["type"]>(["set_remote_access_config"]);
+/** Actions that can change the saved remote hosts list. */
+const REMOTE_CONNECTIONS_ACTIONS = new Set<Action["type"]>([
+  "save_remote_host",
+  "remove_remote_host",
+]);
 /** Actions that can change git worktree or environment inspection state. */
 const ENVIRONMENT_ACTIONS = new Set<Action["type"]>([
   "create_stream",
@@ -711,6 +771,8 @@ function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Actio
   if (head === queryKeys.launchTelemetryStatus[0]) return LAUNCH_TELEMETRY_ACTIONS.has(action.type);
   if (head === queryKeys.agentTools[0] || head === queryKeys.setupStatus[0])
     return AGENT_TOOLS_ACTIONS.has(action.type);
+  if (head === queryKeys.tailscaleDiscovery[0]) return TAILSCALE_DISCOVERY_ACTIONS.has(action.type);
+  if (head === queryKeys.remoteConnections[0]) return REMOTE_CONNECTIONS_ACTIONS.has(action.type);
   if (head === "workflow-validation") return WORKFLOW_VALIDATION_ACTIONS.has(action.type);
   if (head === queryKeys.environment("")[0]) {
     return ENVIRONMENT_ACTIONS.has(action.type) && matchesActionStream(queryKey, action);
@@ -994,6 +1056,7 @@ const STATE_REFRESH_SKIP = new Set<string>([
   queryKeys.models("codex")[0],
   queryKeys.agentTools[0],
   queryKeys.setupStatus[0],
+  queryKeys.tailscaleDiscovery[0],
   queryKeys.appUpdateStatus[0],
   queryKeys.launchTelemetryStatus[0],
   queryKeys.observationTools[0],
@@ -1055,6 +1118,7 @@ export function useStateChangeSubscription() {
     let unsubscribeState: (() => void) | null = null;
     let unsubscribeGit: (() => void) | null = null;
     let unsubscribeFiles: (() => void) | null = null;
+    let unsubscribeRemoteConnection: (() => void) | null = null;
     let cancelled = false;
     void backend
       .onStateChanged(() => {
@@ -1084,11 +1148,21 @@ export function useStateChangeSubscription() {
         if (cancelled) stop();
         else unsubscribeFiles = stop;
       });
+    void backend
+      .onRemoteConnectionChanged(() => {
+        void client.invalidateQueries({ queryKey: queryKeys.remoteConnections });
+        void client.invalidateQueries({ queryKey: queryKeys.remoteAccessState });
+      })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unsubscribeRemoteConnection = stop;
+      });
     return () => {
       cancelled = true;
       unsubscribeState?.();
       unsubscribeGit?.();
       unsubscribeFiles?.();
+      unsubscribeRemoteConnection?.();
     };
   }, [client]);
 }

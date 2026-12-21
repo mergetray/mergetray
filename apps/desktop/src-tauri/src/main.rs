@@ -398,6 +398,7 @@ fn main() {
             commands::pair_remote_host,
             commands::connect_remote_host,
             commands::disconnect_remote_host,
+            commands::tailscale_discovery,
             commands::launch_telemetry_status,
             commands::update_status,
             commands::list_streams,

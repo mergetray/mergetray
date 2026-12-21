@@ -7,8 +7,13 @@ import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
 import type { ContextVersion } from "../bindings/ContextVersion";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
+import type { RemoteConnectionChange } from "../bindings/RemoteConnectionChange";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
+import type { RemotePairTarget } from "../bindings/RemotePairTarget";
+import type { TailscaleDiscovery } from "../bindings/TailscaleDiscovery";
 import type { ApiError } from "../bindings/ApiError";
 import type { AgentTools } from "../bindings/AgentTools";
 import type { SetupStatus } from "../bindings/SetupStatus";
@@ -142,6 +147,11 @@ export interface Backend {
   settings(): Promise<Settings>;
   deviceIdentity(): Promise<DeviceIdentity>;
   remoteAccessState(): Promise<RemoteAccessState>;
+  remoteConnections(): Promise<RemoteHostConnectionStatus[]>;
+  tailscaleDiscovery(): Promise<TailscaleDiscovery>;
+  pairRemoteHost(target: RemotePairTarget, code: string): Promise<RemoteHostConnectionStatus>;
+  connectRemoteHost(deviceId: DeviceId): Promise<RemoteHostConnectionStatus>;
+  disconnectRemoteHost(deviceId: DeviceId): Promise<RemoteHostConnectionStatus>;
   launchTelemetryStatus(): Promise<LaunchTelemetryStatus>;
   updateStatus(): Promise<import("../bindings/UpdateStatus").UpdateStatus>;
   listRepositories(): Promise<RepositoryView[]>;
@@ -274,6 +284,10 @@ export interface Backend {
   onStreamGitChanged(listener: (streamId: StreamId) => void): Promise<() => void>;
   /** Fires with a stream's ID when the Design tab writes to its files. */
   onStreamFilesChanged(listener: (streamId: StreamId) => void): Promise<() => void>;
+  /** Fires when a saved remote host's live connection state changes. */
+  onRemoteConnectionChanged(
+    listener: (change: RemoteConnectionChange) => void,
+  ): Promise<() => void>;
   /**
    * Receives views to open (from `mergetray://` links, `mergetray open`, a
    * clicked notification, or the app menu) and how a delivery or a bad link

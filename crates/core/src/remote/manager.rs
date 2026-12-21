@@ -119,6 +119,16 @@ pub enum RemotePairTarget {
     Address { address: String },
 }
 
+/// Webview/transport payload emitted when a remote host's live connection state
+/// changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RemoteConnectionChange {
+    pub device_id: DeviceId,
+    pub state: RemoteConnectionState,
+}
+
 /// Events emitted by [`RemoteClientManager`] to its transport host (e.g. Tauri shell).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteManagerEvent {

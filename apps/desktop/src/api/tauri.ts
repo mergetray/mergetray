@@ -7,6 +7,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type { SessionEvent } from "../bindings/SessionEvent";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
 import type { LinkEvent } from "../bindings/LinkEvent";
+import type { RemoteConnectionChange } from "../bindings/RemoteConnectionChange";
 import type { TerminalEvent } from "../bindings/TerminalEvent";
 
 import { BackendError, toApiError, type Backend, type PanelWindowPlace } from "./backend";
@@ -15,6 +16,7 @@ const PREVIEW_CURSOR = "preview-cursor";
 const STATE_CHANGED = "mergetray://state-changed";
 const STREAM_GIT_CHANGED = "mergetray://stream-git-changed";
 const STREAM_FILES_CHANGED = "mergetray://stream-files-changed";
+const REMOTE_CONNECTION_CHANGED = "mergetray://remote-connection-changed";
 const LINEAR_HANDOFF = "mergetray://linear-handoff";
 const LINK = "mergetray://link";
 const TOOL_MENU = "mergetray://tool-menu";
@@ -39,6 +41,11 @@ export const tauriBackend: Backend = {
   settings: () => call("settings"),
   deviceIdentity: () => call("device_identity"),
   remoteAccessState: () => call("remote_access_state"),
+  remoteConnections: () => call("remote_connections"),
+  tailscaleDiscovery: () => call("tailscale_discovery"),
+  pairRemoteHost: (target, code) => call("pair_remote_host", { target, code }),
+  connectRemoteHost: (deviceId) => call("connect_remote_host", { deviceId }),
+  disconnectRemoteHost: (deviceId) => call("disconnect_remote_host", { deviceId }),
   launchTelemetryStatus: () => call("launch_telemetry_status"),
   updateStatus: () => call("update_status"),
   listRepositories: () => call("list_repositories"),
@@ -174,6 +181,11 @@ export const tauriBackend: Backend = {
   },
   async onStreamFilesChanged(listener) {
     return listen<string>(STREAM_FILES_CHANGED, ({ payload }) => {
+      listener(payload);
+    });
+  },
+  async onRemoteConnectionChanged(listener) {
+    return listen<RemoteConnectionChange>(REMOTE_CONNECTION_CHANGED, ({ payload }) => {
       listener(payload);
     });
   },
