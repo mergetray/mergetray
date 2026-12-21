@@ -8831,6 +8831,23 @@ button.overview-context:hover {
   filter: blur(2px);
 }
 
+/* Dingus's window coming and going in a puff of magic (lib/poof.ts). */
+.poof-puff-magic {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, #8b5cf6 55%, var(--text-muted)) 0%,
+    color-mix(in srgb, color-mix(in srgb, #8b5cf6 35%, var(--text-muted)) 30%, transparent) 55%,
+    transparent 72%
+  );
+  filter: blur(4px);
+}
+
+.poof-sparkle {
+  position: absolute;
+  background: radial-gradient(circle, #fff7d6 0%, #fbbf24 45%, var(--accent) 100%);
+  clip-path: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%);
+}
+
 /* A group's "No streams." line: the height a last row closes to (lib/poof.ts), fading in. */
 .group-empty {
   height: 20px;
@@ -15017,64 +15034,98 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-resize-n {
   top: 0;
-  right: 12px;
-  left: 12px;
-  height: 6px;
+  right: 18px;
+  left: 18px;
+  height: 8px;
   cursor: ns-resize;
 }
 
 .oracle-resize-s {
-  right: 12px;
+  right: 18px;
   bottom: 0;
-  left: 12px;
-  height: 6px;
+  left: 18px;
+  height: 8px;
   cursor: ns-resize;
 }
 
 .oracle-resize-e {
-  top: 12px;
+  top: 18px;
   right: 0;
-  bottom: 12px;
-  width: 6px;
+  bottom: 18px;
+  width: 8px;
   cursor: ew-resize;
 }
 
 .oracle-resize-w {
-  top: 12px;
-  bottom: 12px;
+  top: 18px;
+  bottom: 18px;
   left: 0;
-  width: 6px;
+  width: 8px;
   cursor: ew-resize;
 }
 
 .oracle-resize-ne {
   top: 0;
   right: 0;
-  width: 14px;
-  height: 14px;
   cursor: nesw-resize;
 }
 
 .oracle-resize-nw {
   top: 0;
   left: 0;
-  width: 14px;
-  height: 14px;
   cursor: nwse-resize;
 }
 
 .oracle-resize-se {
   right: 0;
   bottom: 0;
-  width: 14px;
-  height: 14px;
   cursor: nwse-resize;
 }
 
 .oracle-resize-sw {
   bottom: 0;
   left: 0;
-  width: 14px;
-  height: 14px;
   cursor: nesw-resize;
+}
+
+/* The free corner shows a small diagonal grip so resizing is discoverable. */
+.oracle-resize-corner {
+  width: 18px;
+  height: 18px;
+}
+
+.oracle-resize-corner::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  opacity: 0.45;
+  transition: opacity 120ms ease;
+  background: linear-gradient(
+    var(--oracle-grip-angle),
+    transparent 0 45%,
+    var(--text-muted) 45% 52%,
+    transparent 52% 68%,
+    var(--text-muted) 68% 75%,
+    transparent 75%
+  );
+}
+
+.oracle-resize-corner:hover::after {
+  opacity: 1;
+}
+
+.oracle-resize-se.oracle-resize-corner::after {
+  --oracle-grip-angle: 135deg;
+}
+
+.oracle-resize-sw.oracle-resize-corner::after {
+  --oracle-grip-angle: 225deg;
+}
+
+.oracle-resize-ne.oracle-resize-corner::after {
+  --oracle-grip-angle: 45deg;
+}
+
+.oracle-resize-nw.oracle-resize-corner::after {
+  --oracle-grip-angle: 315deg;
 }
