@@ -7,7 +7,8 @@
 //! (`stream_workflow`), and only pull request facts move a run: an open one
 //! to the Pull request stage, a merged one to the end, and a closed one to
 //! the person. Before there's a pull request, edits and commits change the
-//! stage shown without moving the run.
+//! stage shown without moving the run. Closing the stream ends its run;
+//! reopening it attaches the same workflow again where the run was.
 //!
 //! These runs are separate from `runs`, whose runs are short and share one
 //! workflow's failures, deadline, and place in the queue. Here, a step that
@@ -25,7 +26,7 @@ use super::{
 use crate::actions::{Action, ActionOutcome, Actor, AttentionChange};
 use crate::code_reviews::ReviewStatus;
 use crate::db::{self, SESSION_WORKING_STATES, WORKFLOW_EXECUTING_STATUSES};
-use crate::domain::{Stream, text_enum};
+use crate::domain::{Attention, Stream, text_enum};
 use crate::error::CoreError;
 use crate::events::{Event, EventPayload};
 use crate::ids::{
@@ -1547,6 +1548,13 @@ fn settle(
             )
         ));
     }
+    // A run that closed its own stream carries on with its automatic steps,
+    // but nothing waits for a person on a closed stream.
+    if run.state == StreamRunState::NeedsYou
+        && db::require_stream(conn, run.stream_id)?.attention == Attention::Done
+    {
+        return end_closed(conn, action_id, run, now);
+    }
     save(conn, run, action_id, now)
 }
 
@@ -1741,11 +1749,128 @@ fn shell_free_fix_provider(
     Ok(None)
 }
 
+/// How a run that its stream's closing ended says so.
+const CLOSED: &str = "The stream was closed.";
+
+/// Ends the stream's run when the stream closes (Done, cancelled or
+/// archived), so nothing waits on a stream nobody is working on. A step still
+/// running is interrupted: it may have done some of its work. A run whose own
+/// step is closing the stream (Mark done, or an end step that resolves it) is
+/// left to record that step's outcome and carry on.
+pub(crate) fn end_for_closed_stream(
+    conn: &Connection,
+    action_id: Option<ActionId>,
+    stream_id: StreamId,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    let Some(mut run) = active(conn, stream_id)? else {
+        return Ok(());
+    };
+    if run.state == StreamRunState::Running && closes_own_stream(&run) {
+        return Ok(());
+    }
+    end_closed(conn, action_id, &mut run, now)
+}
+
+fn end_closed(
+    conn: &Connection,
+    action_id: Option<ActionId>,
+    run: &mut StreamRun,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    if run.running_step().is_some() {
+        run.end_step(StreamStepStatus::Interrupted, Some(CLOSED.to_owned()), now);
+    }
+    run.finish(Some(CLOSED.to_owned()), now);
+    save(conn, run, action_id, now)
+}
+
+/// Whether the run's current step is the one that marks its stream Done.
+fn closes_own_stream(run: &StreamRun) -> bool {
+    run.active_node().ok().flatten().is_some_and(|node| {
+        matches!(
+            node.body,
+            NodeBody::DirectAction {
+                action: super::DirectActionKind::MarkStreamDone
+            } | NodeBody::End {
+                resolve_stream: true,
+                ..
+            }
+        )
+    })
+}
+
+/// When a stream reopens, attaches the workflow its closing ended again, at
+/// the step it was on (or the start of that step's stage), from the
+/// workflow's approved version. It waits for a person: the stream was closed
+/// in between. Nothing is attached if the workflow is off or no longer fits.
+pub(crate) fn resume_after_reopen(
+    conn: &Connection,
+    action_id: Option<ActionId>,
+    stream: &Stream,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    if active(conn, stream.id)?.is_some() {
+        return Ok(());
+    }
+    let Some(last) = conn
+        .query_row(
+            "SELECT run_json FROM stream_runs WHERE stream_id = ?1
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            [stream.id],
+            |row| db::json_column::<StreamRun>(row, 0),
+        )
+        .optional()?
+        .filter(|run| {
+            run.state == StreamRunState::Finished && run.detail.as_deref() == Some(CLOSED)
+        })
+    else {
+        return Ok(());
+    };
+    if store::require(conn, last.workflow_id)?.state != WorkflowState::Enabled {
+        return Ok(());
+    }
+    let Some(approved) = approved(conn, last.workflow_id)?
+        .filter(|approved| approved.definition.matches_repository(stream.repository_id))
+    else {
+        return Ok(());
+    };
+    let node = if has_flow(&approved.definition) {
+        let same = last
+            .cursor
+            .as_deref()
+            .filter(|cursor| place(&approved.definition, cursor).is_some());
+        let Some(node) = same.or_else(|| {
+            starting_node(
+                &approved.definition,
+                last.stage().unwrap_or(WorkflowStage::Planning),
+            )
+        }) else {
+            return Ok(());
+        };
+        Some(node.to_owned())
+    } else {
+        None
+    };
+    let mut fresh = StreamRun::new(stream.id, approved, node.as_deref(), now);
+    fresh.state = StreamRunState::NeedsYou;
+    fresh.origin = last.origin;
+    fresh.held = last.held;
+    fresh.unchecked_fixes = last.unchecked_fixes;
+    fresh.planning_session_id = last.planning_session_id;
+    insert(conn, &fresh, action_id, now)
+}
+
 /// After a restart, a step that was running may have done its work, so it's
 /// never started again without a person. Everything else picks up in place.
+/// Runs left on closed streams by earlier versions end now.
 pub(crate) fn recover(conn: &mut Connection, now: Timestamp) -> Result<(), CoreError> {
     let transaction = conn.transaction()?;
     for mut run in all_active(&transaction)? {
+        if db::require_stream(&transaction, run.stream_id)?.attention == Attention::Done {
+            end_closed(&transaction, None, &mut run, now)?;
+            continue;
+        }
         if run.state != StreamRunState::Running {
             continue;
         }
@@ -2558,14 +2683,39 @@ impl Core {
                     .is_some(),
             );
         }
-        if run.state != StreamRunState::Ready || waiting_reason(&*self.lock()?, &run)?.is_some() {
+        if run.state != StreamRunState::Ready {
+            return Ok(false);
+        }
+        if waiting_reason(&*self.lock()?, &run)?.is_some() {
+            self.end_waiting_on_closed_stream(&run)?;
             return Ok(false);
         }
         let Some(node) = run.active_node()? else {
             return Ok(false);
         };
         let (_, waiting) = self.check_pull(run.stream_id, &node.body)?;
-        Ok(waiting.is_none())
+        if waiting.is_some() {
+            self.end_waiting_on_closed_stream(&run)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// A run that closed its own stream carries on with its automatic steps,
+    /// but one that would have to wait ends: nothing waits on a closed stream.
+    fn end_waiting_on_closed_stream(&self, observed: &StreamRun) -> Result<(), CoreError> {
+        let now = self.now();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut run = load(&tx, observed.id)?;
+        if run.state == StreamRunState::Ready
+            && run.visit == observed.visit
+            && db::require_stream(&tx, run.stream_id)?.attention == Attention::Done
+        {
+            end_closed(&tx, None, &mut run, now)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Follows the tracked facts or, if they haven't changed, claims the
@@ -3422,7 +3572,7 @@ fn next_automatic_state_action_with_context(
     let stream = db::require_stream(conn, run.stream_id)?;
     let snoozes = crate::snooze::load_tree(conn, now, run.stream_id)?;
     let attention = crate::snooze::effective_attention(&stream, snoozes.get(&run.stream_id));
-    if attention != crate::domain::Attention::Active {
+    if attention != Attention::Active {
         return Ok(None);
     }
     if let Some(environment) = db::environment_for_stream(conn, run.stream_id)?

@@ -230,6 +230,9 @@ impl SessionRuntime {
                 continue;
             };
             db::update_stream(tx, &stream)?;
+            if from == Attention::Done {
+                crate::workflows::attached::resume_after_reopen(tx, action_id, &stream, now)?;
+            }
             let mut event = self.event(
                 session,
                 EventPayload::AttentionChanged {

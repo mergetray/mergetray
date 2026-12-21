@@ -312,6 +312,9 @@ pub(crate) fn wake_for_result(
         now,
     ) {
         crate::db::update_stream(conn, &stream)?;
+        if from == Attention::Done {
+            crate::workflows::attached::resume_after_reopen(conn, action_id, &stream, now)?;
+        }
         crate::db::insert_event(
             conn,
             &crate::events::Event {
