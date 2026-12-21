@@ -160,6 +160,27 @@ fn after(source: &str, at: usize) -> usize {
     }
 }
 
+/// The words of `value`, split on space outside brackets and strings, so
+/// `rgb(0, 0, 0)` is one.
+fn words(value: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cursor = 0;
+    let mut start = 0;
+    while cursor <= value.len() {
+        let letter = letter_at(value, cursor);
+        if letter.is_none_or(char::is_whitespace) {
+            if start < cursor {
+                words.push(value.get(start..cursor)?.to_owned());
+            }
+            start = cursor + letter.map_or(1, char::len_utf8);
+            cursor = start;
+        } else {
+            cursor = after(value, cursor);
+        }
+    }
+    Some(words)
+}
+
 fn letter_at(source: &str, at: usize) -> Option<char> {
     source.get(at..)?.chars().next()
 }
@@ -431,21 +452,7 @@ impl Family {
 
     /// Each part's value in the shorthand `value`, when it's written plainly.
     fn split(&self, value: &str) -> Option<Vec<String>> {
-        let mut words = Vec::new();
-        let mut cursor = 0;
-        let mut start = 0;
-        while cursor <= value.len() {
-            let letter = letter_at(value, cursor);
-            if letter.is_none_or(char::is_whitespace) {
-                if start < cursor {
-                    words.push(value.get(start..cursor)?.to_owned());
-                }
-                start = cursor + letter.map_or(1, char::len_utf8);
-                cursor = start;
-            } else {
-                cursor = after(value, cursor);
-            }
-        }
+        let words = words(value)?;
         // `10px / 20px` has two radii a corner, and a variable or `inherit`
         // may stand for any number of them.
         let unclear = |word: &String| {
@@ -840,12 +847,12 @@ fn set_to(body: &str, property: &str) -> Option<String> {
     }
     let part = if one.name == "border" {
         // As `one_border` writes it: width, style, color.
-        let words: Vec<_> = value.split(' ').collect();
+        let words = words(&value).unwrap_or_default();
         ["-width", "-style", "-color"]
             .iter()
             .position(|end| property.ends_with(end))
             .filter(|_| words.len() == 3)
-            .and_then(|at| words.get(at).map(|&word| word.to_owned()))
+            .and_then(|at| words.get(at).cloned())
     } else {
         Family::named(&one.name, property).and_then(|family| {
             let at = family.parts.iter().position(|part| *part == property)?;
@@ -1766,6 +1773,23 @@ mod tests {
         let width = |now| since("border: 2px solid #F00;", now, "border-top-width", "2px");
         assert!(width("border: 5px solid #F00;"));
         assert!(!width("border: 2px solid #00F;"));
+        // A color with spaces in it is still one word.
+        for color in ["rgb(0, 0, 0)", "rgb(0 0 0 / 50%)"] {
+            let ours = format!("border: 2px solid {color};");
+            let side = |now: &str, part: &str, value: &str| since(&ours, now, part, value);
+            assert!(side("border: 2px solid red;", "border-top-color", color));
+            assert!(!side("border: 5px solid red;", "border-top-style", "solid"));
+            assert!(side(
+                &format!("border: 5px solid {color};"),
+                "border-top-width",
+                "2px"
+            ));
+            assert!(!side(
+                &format!("border: 2px dashed {color};"),
+                "border-top-color",
+                color
+            ));
+        }
         // What's newly asked for goes in, whatever anyone else did.
         assert!(!since(
             "margin: 4px 1px 1px;",
