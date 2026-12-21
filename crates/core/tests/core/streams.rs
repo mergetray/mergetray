@@ -44,7 +44,7 @@ fn unnamed_stream_is_created_at_once_and_named_afterwards() {
     assert_eq!(stream.title, "reply Investigate checkout");
     assert_eq!(h.core.action_log(1).unwrap()[0].kind, "create_stream");
 
-    assert_eq!(h.core.name_pending_streams(), 1);
+    assert_eq!(h.core.name_pending(), 1);
     let detail = h.detail(stream.id);
     assert_eq!(detail.summary.stream.title, "Investigate checkout");
     assert!(detail.events.iter().any(|event| matches!(
@@ -55,7 +55,7 @@ fn unnamed_stream_is_created_at_once_and_named_afterwards() {
     assert_eq!(action.kind, "name_stream");
     assert_eq!(action.actor, ActorKind::Sync);
     assert_eq!(action.status, ActionStatus::Succeeded);
-    assert_eq!(h.core.name_pending_streams(), 0);
+    assert_eq!(h.core.name_pending(), 0);
 }
 
 #[test]

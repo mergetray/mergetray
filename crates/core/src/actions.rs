@@ -671,6 +671,14 @@ pub enum Action {
         /// A reasoning effort the model supports; `None` uses its default.
         effort: Option<String>,
     },
+    /// Replace the first-line title of a session a person started by typing
+    /// with a generated one. Skipped if the title is no longer `replacing`.
+    /// Only MergeTray's own naming takes this action.
+    NameSession {
+        session_id: SessionId,
+        title: String,
+        replacing: String,
+    },
     /// Send another message to an idle session, resuming it if needed.
     SendFollowUp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1317,6 +1325,7 @@ impl Action {
             | Self::OpenSetupTerminal { .. }
             | Self::CloseSetupTerminal { .. }
             | Self::StartSession { .. }
+            | Self::NameSession { .. }
             | Self::SendFollowUp { .. }
             | Self::RetrySession { .. }
             | Self::SuggestSessionFollowUp { .. }

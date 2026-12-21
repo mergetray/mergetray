@@ -203,7 +203,7 @@ fn parse(answer: &str) -> Result<PullRequestDraft, CoreError> {
     let answer = answer.trim();
     let (title, body) = answer.split_once('\n').unwrap_or((answer, ""));
     Ok(PullRequestDraft {
-        title: crate::stream_title::clean_title(title)?,
+        title: crate::naming::clean_title(title)?,
         body: body.trim().to_owned(),
     })
 }

@@ -3824,6 +3824,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         return { type: "stream_edited", stream: { ...stream } };
       }
       case "name_stream":
+      case "name_session":
       case "agent_edit_context":
         return fail({ kind: "invalid", message: "This actor cannot take this action." });
       case "edit_context": {
@@ -4717,6 +4718,19 @@ function execute(action: Action, notify = true): ActionOutcome {
             ? `${action.prompt.trim() || "Please inspect the attached files."}\n\nFiles to inspect:\n${action.files.join("\n")}`
             : action.prompt.trim(),
         );
+        // Plays MergeTray's naming pass: a short title replaces a long first line.
+        // A first line that's already short is kept.
+        const firstLine = m.session.title;
+        setTimeout(() => {
+          const words = firstLine.replace(/[.!?:;,]+$/, "").split(/\s+/);
+          if (words.length <= 5) return;
+          const shortened = words.slice(0, 5).join(" ");
+          const title = shortened.charAt(0).toUpperCase() + shortened.slice(1);
+          if (m.session.title !== firstLine) return;
+          m.session.title = title;
+          emit(null, stream, { type: "session_named", sessionId: m.session.id, title }, Date.now());
+          changed(m);
+        }, 1200);
         return {
           type: "session_started",
           stream: { ...stream },
