@@ -1254,7 +1254,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
 };
 
 /* Writes what's changed in the inspector into the CSS it comes from. */
-window.createCode = ({ ask, stream, page }) => {
+window.createCode = ({ ask, headers, stream, page, frame }) => {
   const said = document.getElementById("unwritten");
   const PAUSE = 220; // so dragging a value doesn't write every step
   const books = new Map(); // each rule written to: its changes, and how it was
@@ -1263,14 +1263,16 @@ window.createCode = ({ ask, stream, page }) => {
   let shared = null; // the rule last written to, when it's for other elements too
   let failed = "";
   const unwritten = new Map();
-  const local = () => {
-    const host = URL.canParse(page()) ? new URL(page()).hostname : "";
+  const onThisMac = (address) => {
+    const host = address && URL.canParse(address) ? new URL(address).hostname : "";
     return /^(.+\.)?localhost$|^127\.0\.0\.1$/.test(host);
   };
+  // The page, and the site the frame actually shows it from.
+  const local = () => onThisMac(page()) && onThisMac(frame());
   async function post(body, keepalive = false) {
     const answer = await fetch("/styles", {
       method: "POST",
-      headers: { "X-Canvas": "1" },
+      headers,
       body: JSON.stringify({ streamId: stream(), ...body }),
       keepalive,
     });

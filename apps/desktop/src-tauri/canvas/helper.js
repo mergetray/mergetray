@@ -2,19 +2,27 @@
 // scripts. It acts only in the canvas's frame, where it tells the canvas what
 // the page is doing. Nothing is added to the person's code.
 (() => {
-  if (window.parent === window || window.name !== "mergetray-canvas") return;
+  const CANVAS_PORT = "{{canvas port}}";
+  // The page's own scripts can post to the canvas too, and can replace
+  // `window.parent`; this key, which they can't read, says it's the helper.
+  // Anything on this Mac can reach the canvas's port, so the canvas sends the
+  // key with what it asks of the app, and the canvas page doesn't carry it.
+  const KEY = "{{canvas key}}";
+  const isCanvas = ({ protocol, hostname, port }) =>
+    protocol === "http:" && (hostname === "127.0.0.1" || /(^|\.)localhost$/.test(hostname)) && port === CANVAS_PORT;
+  if (window.parent === window) {
+    // The canvas itself, on its port here. Its page is another site, so the
+    // page's scripts can't read this.
+    if (isCanvas(location)) Object.defineProperty(window, "mergetrayCanvasKey", { value: KEY });
+    return;
+  }
+  if (window.name !== "mergetray-canvas") return;
   // The frame's empty start, or the browser's own error page, isn't the page.
   if (location.protocol !== "http:" && location.protocol !== "https:") return;
   // Another site can put a page in a frame with this name too. It must not be
   // able to read the page or change it, so only MergeTray's own canvas counts.
-  const CANVAS_PORT = "{{canvas port}}";
   const canvas = window.parent === window.top ? location.ancestorOrigins?.[0] : "";
-  const { protocol, hostname, port } = new URL(canvas || "about:blank");
-  const onThisMac = hostname === "127.0.0.1" || /(^|\.)localhost$/.test(hostname);
-  if (protocol !== "http:" || !onThisMac || port !== CANVAS_PORT) return;
-  // The page's own scripts can post to the canvas too, and can replace
-  // `window.parent`; this key, which they can't read, says it's the helper.
-  const KEY = "{{canvas key}}";
+  if (!isCanvas(new URL(canvas || "about:blank"))) return;
   const parent = window.parent;
   const tell = (message) => parent.postMessage({ ...message, canvas: true, key: KEY }, canvas);
   const root = document.documentElement;

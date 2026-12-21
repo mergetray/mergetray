@@ -1204,9 +1204,11 @@ function fitToolLayout(
   )
     return layout;
 
-  const savedPanels = Object.entries(layout.panels).filter(([id]) =>
-    items.some((item) => item.value === id),
-  );
+  // Each tool keeps its current name, not the one the layout was saved with.
+  const savedPanels = Object.entries(layout.panels).flatMap(([id, panel]) => {
+    const item = items.find((candidate) => candidate.value === id);
+    return item ? [[id, { ...panel, title: item.label }] as const] : [];
+  });
   const known = new Set(savedPanels.map(([id]) => id));
   const groups = new Set<string>();
   const [root] = fitNode(layout.grid.root, known, groups);

@@ -482,6 +482,40 @@ it("leaves out tools it doesn't know and keeps the rest of a layout", async () =
   }
 });
 
+it("names restored tools as they're called now, not as a saved layout had them", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const first = await open(id);
+  await chooseTool(first.host, "Design");
+  first.close();
+
+  // A layout saved when Design was called Build & Preview.
+  const saved = rememberedToolLayout("workflow");
+  if (typeof saved !== "object" || saved === null || !("panels" in saved))
+    throw new Error("Expected a saved layout");
+  const panels = saved.panels;
+  if (typeof panels !== "object" || panels === null || !("design" in panels))
+    throw new Error("Expected Design in the saved layout");
+  const design = panels.design;
+  if (typeof design !== "object" || design === null)
+    throw new Error("Expected Design in the saved layout");
+  rememberToolLayout("workflow", {
+    ...saved,
+    panels: { ...panels, design: { ...design, title: "Build & Preview" } },
+  });
+  const reopened = await open(id);
+  try {
+    await chooseTool(reopened.host, "Design");
+    const labels = currentToolsMenu()
+      .filter((entry) => entry.type !== "separator")
+      .map((entry) => entry.label);
+    expect(labels).toContain("Hide Design");
+    expect(labels).not.toContain("Hide Build & Preview");
+  } finally {
+    reopened.close();
+  }
+});
+
 it("falls back to the built-in tools from a damaged layout", async () => {
   await setAlpha([]);
   const [id] = await streamIds();

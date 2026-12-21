@@ -32,10 +32,12 @@ const PROPERTIES_STYLE: &str = include_str!("../canvas/properties.css");
 const HELPER: &str = include_str!("../canvas/helper.js");
 /// Where the helper has the canvas's port.
 const CANVAS_PORT: &str = "{{canvas port}}";
-/// Where the helper and the canvas have the key the helper signs its messages
-/// with. The page's own scripts can post to the canvas from the same frame, but
-/// can't read the helper or the canvas, so they can't send what only a person
-/// working in the canvas should, such as styles to write.
+/// Where the helper has the key that it signs its messages with and hands to
+/// the canvas, which sends it with every request here. The page's own scripts
+/// can post to the canvas from the same frame, and anything on this Mac can
+/// reach this port, but neither can read the helper, so neither can send what
+/// only a person working in the canvas should, such as styles to write. The
+/// canvas page itself doesn't carry the key, since anyone here can read it.
 const CANVAS_KEY: &str = "{{canvas key}}";
 
 /// The key, new each time the app opens.
@@ -202,9 +204,16 @@ fn answer(
         .strip_prefix("GET ")
         .and_then(|rest| rest.split(' ').next())
         .unwrap_or_default();
-    // Another site can't send this header here without asking first, and
-    // nothing here says yes.
-    let asked = head.iter().find_map(|line| header(line, "x-canvas"));
+    // Another site can't send these headers here without asking first, and
+    // nothing here says yes. Only the canvas knows the key.
+    let keyed = head
+        .iter()
+        .find_map(|line| header(line, "x-canvas-key"))
+        .is_some_and(|key| key == *KEY);
+    let asked = head
+        .iter()
+        .find_map(|line| header(line, "x-canvas"))
+        .filter(|_| keyed);
     let mut sent = Vec::new();
     let styles = request.starts_with("POST /styles ") && asked.is_some();
     if styles {
@@ -221,7 +230,7 @@ fn answer(
             Err(error) => ("422 Unprocessable Content", error.message),
         }
     } else if path == "/" {
-        ("200 OK", PAGE.replace(CANVAS_KEY, &KEY))
+        ("200 OK", PAGE.to_owned())
     } else if path == "/properties.js" {
         ("200 OK", PROPERTIES.to_owned())
     } else if path == "/properties.css" {
@@ -499,7 +508,7 @@ mod tests {
 
     use mergetray_core::error::ApiError;
 
-    use super::{CANVAS_KEY, CANVAS_PORT, head_for_canvas, helper_for, serve};
+    use super::{CANVAS_KEY, CANVAS_PORT, KEY, head_for_canvas, helper_for, serve};
 
     fn no_styles(_: &[u8]) -> Result<String, ApiError> {
         Err(ApiError::internal("nothing to write"))
@@ -534,10 +543,12 @@ mod tests {
             .map(|(key, _)| key.to_owned())
             .unwrap();
         assert!(key.len() >= 32, "{key}");
+        // Anyone on this Mac can read the canvas page, so it doesn't carry
+        // the key: the helper hands it to the canvas in the preview view.
         let port = serve(|_| (), no_styles).unwrap();
         let page = get(port, "/");
-        assert!(!page.contains(CANVAS_KEY));
-        assert!(page.contains(&format!("const KEY = \"{key}\";")), "{page}");
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+        assert!(!page.contains(&key), "{page}");
     }
 
     #[test]
@@ -592,12 +603,15 @@ mod tests {
         answer
     }
 
-    const ASKED: &str = "X-Canvas: 1\r\n";
+    /// What the canvas sends: that it's asking, and the key.
+    fn asked(said: &str) -> String {
+        format!("X-Canvas: {said}\r\nX-Canvas-Key: {}\r\n", *KEY)
+    }
 
     #[test]
     fn a_page_that_allows_framing_is_opened_directly() {
         let page = dev_server("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n");
-        let answer = open(serve(|_| (), no_styles).unwrap(), page, ASKED);
+        let answer = open(serve(|_| (), no_styles).unwrap(), page, &asked("1"));
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
         assert!(answer.ends_with("\r\n\r\n"), "{answer}");
     }
@@ -608,7 +622,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'\r\n",
         );
         let canvas = serve(|_| (), no_styles).unwrap();
-        let answer = open(canvas, page, ASKED);
+        let answer = open(canvas, page, &asked("1"));
         let through: u16 = answer.rsplit("\r\n").next().unwrap().parse().unwrap();
         let shown = get(through, "/team?x=1");
         assert!(!shown.contains("X-Frame-Options"), "{shown}");
@@ -620,7 +634,7 @@ mod tests {
         );
         assert!(shown.contains("GET /team?x=1 HTTP/1.1\r\n"), "{shown}");
         // Asking again doesn't open another.
-        assert_eq!(open(canvas, page, ASKED), answer);
+        assert_eq!(open(canvas, page, &asked("1")), answer);
     }
 
     #[test]
@@ -628,8 +642,8 @@ mod tests {
         // A redirect may not carry the rule that the page it leads to does.
         let page = dev_server("HTTP/1.1 302 Found\r\nLocation: /in\r\n");
         let canvas = serve(|_| (), no_styles).unwrap();
-        assert!(open(canvas, page, ASKED).ends_with("\r\n\r\n"));
-        let answer = open(canvas, page, "X-Canvas: refused\r\n");
+        assert!(open(canvas, page, &asked("1")).ends_with("\r\n\r\n"));
+        let answer = open(canvas, page, &asked("refused"));
         let through: u16 = answer.rsplit("\r\n").next().unwrap().parse().unwrap();
         assert!(get(through, "/").contains("Location: /in\r\n"));
     }
@@ -639,10 +653,16 @@ mod tests {
         let page = dev_server("HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\n");
         let canvas = serve(|_| (), no_styles).unwrap();
         assert!(open(canvas, page, "").starts_with("HTTP/1.1 404 "));
+        // Nor can anything else on this Mac without the key.
+        assert!(open(canvas, page, "X-Canvas: 1\r\n").starts_with("HTTP/1.1 404 "));
+        assert!(
+            open(canvas, page, "X-Canvas: 1\r\nX-Canvas-Key: guess\r\n")
+                .starts_with("HTTP/1.1 404 ")
+        );
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let stopped = free.local_addr().unwrap().port();
         drop(free);
-        assert!(open(canvas, stopped, ASKED).starts_with("HTTP/1.1 503 "));
+        assert!(open(canvas, stopped, &asked("1")).starts_with("HTTP/1.1 503 "));
         // One that hangs up partway through its answer is broken, not starting.
         let broken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = broken.local_addr().unwrap().port();
@@ -651,7 +671,7 @@ mod tests {
                 let _sent = stream.write_all(b"HTTP/1.1 200");
             }
         });
-        let answer = open(canvas, port, ASKED);
+        let answer = open(canvas, port, &asked("1"));
         assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
     }
 
@@ -695,12 +715,16 @@ mod tests {
             answer
         };
         assert!(!send("", "fine").contains("written"));
-        let written = send(ASKED, "fine");
+        // The header alone isn't enough: anything on this Mac can send it.
+        assert!(!send("X-Canvas: 1\r\n", "fine").contains("written"));
+        let wrong = "X-Canvas: 1\r\nX-Canvas-Key: guess\r\n";
+        assert!(!send(wrong, "fine").contains("written"));
+        let written = send(&asked("1"), "fine");
         assert!(
             written.starts_with("HTTP/1.1 200 ") && written.ends_with("written"),
             "{written}"
         );
-        let refused = send(ASKED, "other");
+        let refused = send(&asked("1"), "other");
         assert!(
             refused.starts_with("HTTP/1.1 422 ") && refused.ends_with("not written"),
             "{refused}"
@@ -725,8 +749,9 @@ mod tests {
             answer
         };
         assert!(say("grab", "").starts_with("HTTP/1.1 404 "));
-        assert!(say("url(x)", ASKED).starts_with("HTTP/1.1 404 "));
-        assert!(say("zoom-in", ASKED).starts_with("HTTP/1.1 200 "));
+        assert!(say("grab", "X-Canvas: 1\r\n").starts_with("HTTP/1.1 404 "));
+        assert!(say("url(x)", &asked("1")).starts_with("HTTP/1.1 404 "));
+        assert!(say("zoom-in", &asked("1")).starts_with("HTTP/1.1 200 "));
         assert_eq!(heard.try_iter().collect::<Vec<_>>(), ["zoom-in"]);
     }
 }

@@ -391,8 +391,16 @@
     <p id="note" role="status" hidden>This page didn't load on the canvas. It may not allow being embedded.</p>
     <script>
       (() => {
-        // What the helper in the page signs its messages with.
-        const KEY = "{{canvas key}}";
+        // What the helper in the page signs its messages with, and what the app
+        // asks for with each request. The helper, which the app runs here
+        // first, hands it over; without it, the canvas trusts nothing.
+        const KEY = typeof window.mergetrayCanvasKey === "string" ? window.mergetrayCanvasKey : null;
+        const HEADERS = { "X-Canvas": "1", "X-Canvas-Key": KEY ?? "" };
+        // The site of the page in the frame, as its helper last said. What the
+        // canvas tells the page goes only there, not to whatever the frame
+        // shows by the time it arrives.
+        let pageOrigin = null;
+        const toPage = (message) => pageOrigin && page.contentWindow.postMessage({ canvas: true, ...message }, pageOrigin);
         // The sizes each device comes in. The first is the one it starts at.
         const SIZES = {
           desktop: [
@@ -478,11 +486,7 @@
           const [, width, screen] = preset();
           return [width, state.full ? Math.max(screen, height) : screen];
         };
-        const tellFull = () =>
-          page.contentWindow.postMessage(
-            { canvas: true, type: "full", height: state.full ? preset()[2] : 0 },
-            "*",
-          );
+        const tellFull = () => toPage({ type: "full", height: state.full ? preset()[2] : 0 });
         // The frame on its way to another size. Its real size moves too, not
         // only its scale, so the page flows through its layouts on the way.
         let morphing = null;
@@ -898,7 +902,7 @@
             height: box.height + out.top + out.bottom,
           });
         }
-        const ask = (message) => page.contentWindow.postMessage({ canvas: true, ...message }, "*");
+        const ask = toPage;
         const inspect = (mark, at) => ask({ type: "inspect", mark, at });
         const inspectRow = (mark, id) => ask({ type: "inspect", mark, id });
         const inPage = (x, y) => ({ x: (x - view.x) / view.zoom, y: (y - view.y) / view.zoom });
@@ -1244,7 +1248,7 @@
             drawMarks();
           },
         });
-        const code = createCode({ ask, stream: () => state.stream, page: () => state.page });
+        const code = createCode({ ask, headers: HEADERS, stream: () => state.stream, page: () => state.page, frame: () => pageOrigin });
         $("collapse").addEventListener("click", () => ask({ type: "collapse" }));
         $("shut").addEventListener("click", () => inspect("selected", null));
         /** The arrow keys walk the tree: up and down, into what's open and back out. */
@@ -1294,7 +1298,7 @@
           while (told !== cursor) {
             told = cursor;
             try {
-              await fetch(`/cursor?${told}`, { headers: { "X-Canvas": "1" } });
+              await fetch(`/cursor?${told}`, { headers: HEADERS });
             } catch {
               // Only looks: the pointer may flicker.
             }
@@ -1621,13 +1625,14 @@
         /* What the page says, from helper.js inside it */
         addEventListener("message", ({ source, origin, data }) => {
           // Only the helper knows the key; the page's own scripts post from here too.
-          if (source !== page.contentWindow || data?.canvas !== true || data.key !== KEY) return;
+          if (KEY === null || source !== page.contentWindow || data?.canvas !== true || data.key !== KEY) return;
           // A page that refused to be embedded is empty and has no origin, but
           // the desktop app's web view still runs the helper in it.
           if (origin === "null") {
             if (data.type === "location") refused(data.url);
             return;
           }
+          pageOrigin = origin;
           if (data.type === "ready") {
             ready = true;
             if (using) ask({ type: "using", on: true });
@@ -1730,7 +1735,7 @@
           const began = performance.now();
           const knock = () =>
             fetch(`/open?page=${encodeURIComponent(target.href)}`, {
-              headers: { "X-Canvas": retry ? "refused" : "1" },
+              headers: { ...HEADERS, "X-Canvas": retry ? "refused" : "1" },
             });
           try {
             let answer = await knock();
