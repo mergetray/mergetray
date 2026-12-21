@@ -2,7 +2,6 @@
 
 use std::io::{ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::mpsc;
 
 use mergetray_core::ChangeNotifier;
@@ -15,6 +14,7 @@ use mergetray_core::remote::protocol::{
 use mergetray_core::remote_access::RemoteHostStatus;
 use mergetray_core::request::{Request, RequestContext, Response};
 use mergetray_core::runtime::{Runtime, Timing};
+use mergetray_core::test_support::write_executable;
 use serde_json::json;
 use tungstenite::{Message, WebSocket};
 
@@ -259,8 +259,7 @@ fn create_pairing_code(core: &Core) -> String {
 
 fn write_fake_tailscale(dir: &Path, name: &str, body: &str) -> PathBuf {
     let script = dir.join(name);
-    std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
     script
 }
 

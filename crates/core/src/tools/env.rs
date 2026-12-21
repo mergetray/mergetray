@@ -558,6 +558,7 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::write_executable;
     #[test]
     fn only_the_variables_cargo_sets_for_a_run_are_dropped() {
         for injected in [
@@ -615,8 +616,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let write_fake_shell = |name: &str, body: &str| {
             let path = dir.path().join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&path, body).unwrap();
             path
         };
 
@@ -700,16 +700,14 @@ PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
     fn tailscale_falls_back_to_an_executable_app_bundle_only_when_missing_from_path() {
         let dir = tempfile::tempdir().unwrap();
         let on_path = dir.path().join("tailscale");
-        std::fs::write(&on_path, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&on_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&on_path, "#!/bin/sh\n").unwrap();
 
         let non_exec_bundle = dir.path().join("non-exec-tailscale");
         std::fs::write(&non_exec_bundle, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&non_exec_bundle, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let exec_bundle = dir.path().join("Tailscale");
-        std::fs::write(&exec_bundle, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&exec_bundle, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&exec_bundle, "#!/bin/sh\n").unwrap();
 
         let missing_bundle = dir.path().join("missing-tailscale");
 
@@ -737,8 +735,7 @@ PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
         let developer = tempfile::tempdir().unwrap();
 
         let stub = stub_dir.path().join("git");
-        std::fs::write(&stub, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&stub, "#!/bin/sh\n").unwrap();
 
         let stub_only_path = stub_dir.path().display().to_string();
         let mut dev_calls = 0;
@@ -754,8 +751,7 @@ PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
 
         // When a later PATH entry has a real git binary, skip the unresolved stub and pick it.
         let homebrew_git = homebrew_dir.path().join("git");
-        std::fs::write(&homebrew_git, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&homebrew_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&homebrew_git, "#!/bin/sh\n").unwrap();
         let combined_path = format!(
             "{}:{}",
             stub_dir.path().display(),
@@ -770,8 +766,7 @@ PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
         // Once developer tools provide git, the stub resolves to that binary.
         let real = developer.path().join("usr/bin/git");
         std::fs::create_dir_all(real.parent().unwrap()).unwrap();
-        std::fs::write(&real, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&real, "#!/bin/sh\n").unwrap();
         assert_eq!(
             find_usable_git_for_stub(&combined_path, Some(&stub), || {
                 Some(developer.path().to_path_buf())
@@ -797,16 +792,14 @@ PATH="/custom/zsh/bin:/usr/bin" /bin/sh -c "$2"
 
         // Install into first_dir after startup -> immediately discovered and cached.
         let first_git = first_dir.path().join("git");
-        std::fs::write(&first_git, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&first_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&first_git, "#!/bin/sh\n").unwrap();
         assert!(tools.git().is_ok());
         assert_eq!(tools.snapshot().git_path(), Some(first_git.as_path()));
 
         // Remove first_git and install into second_dir -> re-discovers second_git.
         std::fs::remove_file(&first_git).unwrap();
         let second_git = second_dir.path().join("git");
-        std::fs::write(&second_git, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&second_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&second_git, "#!/bin/sh\n").unwrap();
         assert!(tools.git().is_ok());
         assert_eq!(tools.snapshot().git_path(), Some(second_git.as_path()));
 

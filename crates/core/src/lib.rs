@@ -54,6 +54,8 @@ pub mod status;
 pub mod stream_code;
 pub mod stream_workflow;
 pub mod terminals;
+#[cfg(any(test, feature = "test-fakes"))]
+pub mod test_support;
 pub mod time;
 pub mod tools;
 pub mod triggers;

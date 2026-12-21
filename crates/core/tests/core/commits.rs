@@ -160,7 +160,7 @@ fn committing_from_the_staged_lens_commits_the_index_as_it_is() {
 
 #[test]
 fn selected_commit_failure_preserves_the_index_and_reports_the_git_error() {
-    use std::os::unix::fs::PermissionsExt;
+    use mergetray_core::test_support::write_executable;
     let h = harness();
     let (stream, path, _fixture) = worktree(&h, "commit-hook");
     std::fs::write(path.join("chosen.ts"), "base\n").unwrap();
@@ -177,12 +177,11 @@ fn selected_commit_failure_preserves_the_index_and_reports_the_git_error() {
     let hooks = path.join("test-hooks");
     std::fs::create_dir(&hooks).unwrap();
     let hook = hooks.join("pre-commit");
-    std::fs::write(
+    write_executable(
         &hook,
         "#!/bin/sh\necho 'hook rejected commit' >&2\nexit 1\n",
     )
     .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     git(
         &path,
         &["config", "core.hooksPath", hooks.to_str().unwrap()],

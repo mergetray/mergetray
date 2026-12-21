@@ -1282,7 +1282,7 @@ fn purging_archived_parent_recomputes_surviving_child_parent_relation() {
 
 #[test]
 fn a_stream_cant_move_while_its_worktree_is_being_prepared() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use mergetray_core::test_support::write_executable;
     let h = harness();
     let first = h.register_clone("prepare-first");
     let second = h.register_clone("prepare-second");
@@ -1294,7 +1294,7 @@ fn a_stream_cant_move_while_its_worktree_is_being_prepared() {
     let started = dir.path().join("started");
     let gate = dir.path().join("gate");
     let wrapper = dir.path().join("upload-pack");
-    std::fs::write(
+    write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -f '{}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\nexec git-upload-pack \"$@\"\n",
@@ -1303,7 +1303,6 @@ fn a_stream_cant_move_while_its_worktree_is_being_prepared() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     git(
         &first.clone,
         &[
