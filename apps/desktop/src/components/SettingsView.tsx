@@ -53,7 +53,7 @@ const shortcuts = {
     ["Choose a command or file in a prompt", "/ or @"],
     ["Navigate prompt options", "↑ / ↓"],
     ["Accept a prompt option / close the picker", "Return or Tab / Esc"],
-    ["Accept a suggested prompt / dismiss it", "Tab / Esc"],
+    ["Accept a suggested prompt / dismiss it", "Tab or → / Esc"],
     ["Resize the focused sidebar divider", "← / →"],
     ["Resize the docked terminal from its divider (hold Shift for larger steps)", "↑ / ↓"],
     ["Post or save a review comment / cancel editing", "⌘↩ or ⌃↩ / Esc"],

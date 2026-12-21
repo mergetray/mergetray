@@ -135,11 +135,15 @@ export function PromptInput({
             !event.altKey &&
             !event.shiftKey
           ) {
-            if (event.key === "Tab" || event.key === "Escape") {
+            // → accepts too, as in Claude Code. Handling it here may also stop
+            // macOS WebKit from inserting the arrow's function-key glyph (U+F703),
+            // the suspected (unconfirmed) source of the square in the composer.
+            const accept = event.key === "Tab" || event.key === "ArrowRight";
+            if (accept || event.key === "Escape") {
               event.preventDefault();
               event.stopPropagation();
               setDismissedTurn(ghost.turnId);
-              if (event.key === "Tab") onChange(ghost.text);
+              if (accept) onChange(ghost.text);
               return;
             }
           }
@@ -182,7 +186,7 @@ export function PromptInput({
       />
       {ghost && (
         <p id={`${menuId}-suggestion`} className="composer-hint" aria-live="polite">
-          Suggested follow-up · Tab to accept · Esc to dismiss
+          Suggested follow-up · Tab or → to accept · Esc to dismiss
         </p>
       )}
       {open && (
