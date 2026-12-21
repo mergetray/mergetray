@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement, useEffect, type ReactNode } from "react";
+import { act, createElement, useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   MutationObserver,
@@ -8,15 +8,18 @@ import {
   QueryObserver,
 } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
+import type { ModelOption } from "../bindings/ModelOption";
 import type { Settings } from "../bindings/Settings";
 import type { Stream } from "../bindings/Stream";
 import type { Backend } from "./backend";
 import {
   dispatchOptions,
   GIT_REFRESH_MS,
+  MODELS_STALE_MS,
   queryKeys,
   requestStateRefresh,
   useDispatch,
+  useModels,
   useSnoozeWakeups,
   useStateChangeSubscription,
   useStreamDetail,
@@ -26,6 +29,7 @@ import { actionFeedback } from "./actionFeedback";
 
 const dispatch = vi.hoisted(() => vi.fn<Backend["dispatch"]>());
 const streamDetail = vi.hoisted(() => vi.fn<Backend["streamDetail"]>());
+const listModels = vi.hoisted(() => vi.fn<Backend["listModels"]>());
 const onStateChanged = vi.hoisted(() => vi.fn<Backend["onStateChanged"]>());
 const onStreamGitChanged = vi.hoisted(() => vi.fn<Backend["onStreamGitChanged"]>());
 const onStreamFilesChanged = vi.hoisted(() => vi.fn<Backend["onStreamFilesChanged"]>());
@@ -37,6 +41,7 @@ vi.mock("./index", async () => {
       ...mockBackend,
       dispatch,
       streamDetail,
+      listModels,
       onStateChanged,
       onStreamGitChanged,
       onStreamFilesChanged,
@@ -61,6 +66,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   dispatch.mockReset();
   streamDetail.mockReset();
+  listModels.mockReset();
   onStateChanged.mockReset();
   onStreamGitChanged.mockReset();
   onStreamFilesChanged.mockReset();
@@ -766,4 +772,78 @@ it("only invalidates stream queries when a snooze wakes", async () => {
     for (const entry of Object.values(watched)) entry.stop();
     client.clear();
   }
+});
+
+function opusModel(version: string): ModelOption {
+  return {
+    id: "opus",
+    displayName: `Opus ${version}`,
+    resolvedId: `claude-opus-${version.replace(".", "-")}`,
+    isDefault: true,
+    efforts: [],
+    defaultEffort: null,
+  };
+}
+
+it("rechecks the model list once for each model it doesn't know", async () => {
+  vi.useFakeTimers();
+  listModels.mockResolvedValue([opusModel("5.5")]);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let choose: (model: string | null) => void = () => undefined;
+  const host = document.createElement("div");
+  mount(
+    client,
+    () => {
+      const [model, setModel] = useState<string | null>("claude-opus-5-5[1m]");
+      choose = setModel;
+      // Two pickers for the same session ask once between them.
+      useModels("claude_code", model);
+      return useModels("claude_code", model).data?.[0]?.displayName;
+    },
+    host,
+  );
+  const settle = () => act(() => vi.advanceTimersByTimeAsync(10));
+  await settle();
+  expect(host.textContent).toBe("Opus 5.5");
+  expect(listModels).toHaveBeenCalledTimes(1);
+
+  // Claude Code updated: a session reports a model the list doesn't have.
+  listModels.mockResolvedValue([opusModel("5.6")]);
+  act(() => {
+    choose("claude-opus-5-6");
+  });
+  await settle();
+  expect(host.textContent).toBe("Opus 5.6");
+  expect(listModels).toHaveBeenCalledTimes(2);
+
+  // An old pinned model stays unknown, so it's only asked about once.
+  for (const model of ["claude-opus-4-6", null, "claude-opus-4-6"]) {
+    act(() => {
+      choose(model);
+    });
+    await settle();
+  }
+  expect(listModels).toHaveBeenCalledTimes(3);
+  client.clear();
+});
+
+it("rechecks an old model list when the window regains focus", async () => {
+  vi.useFakeTimers();
+  listModels.mockResolvedValue([opusModel("5.5")]);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  });
+  mount(client, () => useModels("claude_code").data?.[0]?.displayName);
+  const focusAfter = async (ms: number) => {
+    await act(() => vi.advanceTimersByTimeAsync(ms));
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await act(() => vi.advanceTimersByTimeAsync(10));
+  };
+  await focusAfter(MODELS_STALE_MS / 2);
+  expect(listModels).toHaveBeenCalledTimes(1);
+  await focusAfter(MODELS_STALE_MS);
+  expect(listModels).toHaveBeenCalledTimes(2);
+  client.clear();
 });
