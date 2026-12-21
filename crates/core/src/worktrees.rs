@@ -412,6 +412,40 @@ pub(crate) fn empty_trash_on_start(worktrees_root: &Path) {
     empty_trash_later(leftovers);
 }
 
+/// A removed repository's worktrees, set aside but not yet deleted, so the
+/// removal can still be undone if its transaction doesn't commit.
+#[must_use = "finish or restore staged worktrees"]
+pub(crate) struct StagedRepositoryWorktrees {
+    clone: PathBuf,
+    clone_readable: bool,
+    /// Original path and where it waits in the trash.
+    moved: Vec<(PathBuf, PathBuf)>,
+    /// Folders that couldn't be moved, to delete where they are.
+    in_place: Vec<PathBuf>,
+}
+
+impl StagedRepositoryWorktrees {
+    /// How many worktree folders the removal deletes.
+    pub(crate) fn count(&self) -> u32 {
+        u32::try_from(self.moved.len().saturating_add(self.in_place.len())).unwrap_or(u32::MAX)
+    }
+
+    /// Puts moved worktrees back where they were, after the removal failed.
+    /// Git's records of them were never pruned, so they work as before.
+    pub(crate) fn restore(self) {
+        for (original, trash) in self.moved {
+            if let Err(error) = std::fs::rename(&trash, &original) {
+                tracing::error!(
+                    %error,
+                    original = %original.display(),
+                    trash = %trash.display(),
+                    "couldn't put a worktree back after repository removal failed; move it back by hand before MergeTray restarts"
+                );
+            }
+        }
+    }
+}
+
 /// A path for comparing: resolved when it exists (so `/var` and `/private/var` match).
 pub(crate) fn resolved(path: &Path) -> PathBuf {
     path.canonicalize()
@@ -927,6 +961,124 @@ impl Core {
 
     pub(crate) fn repository(&self, repository_id: RepositoryId) -> Result<Repository, CoreError> {
         db::require_repository(&*self.lock()?, repository_id)
+    }
+
+    /// Sets aside every worktree of a repository that is being removed, from
+    /// MergeTray's own folder: archived streams' kept worktrees and orphans,
+    /// uncommitted changes and all. Worktrees outside the folder are never
+    /// touched, and branches stay in the clone. Works without the clone too,
+    /// from the streams' records.
+    ///
+    /// Nothing is deleted yet: folders are moved to the trash, and those that
+    /// can't be moved are only noted. Call [`Self::finish_repository_worktrees`]
+    /// once the removal commits, or [`StagedRepositoryWorktrees::restore`] if it
+    /// doesn't. Fails only before anything has moved.
+    pub(crate) fn stage_repository_worktrees(
+        &self,
+        repository: &Repository,
+    ) -> Result<StagedRepositoryWorktrees, CoreError> {
+        let root = resolved(&self.deps.worktrees_root);
+        let trash = root.join(TRASH_DIR);
+        let clone = PathBuf::from(&repository.clone_path);
+        let git = self.git()?;
+        let in_root =
+            |path: &Path| path != root && path.starts_with(&root) && !path.starts_with(&trash);
+
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let clone_readable = match git.worktrees(&clone) {
+            Ok(listed) => {
+                paths.extend(
+                    listed
+                        .into_iter()
+                        .filter(|worktree| !worktree.main)
+                        .map(|worktree| resolved(&worktree.path)),
+                );
+                true
+            }
+            Err(error) => {
+                tracing::info!(%error, repository = %repository, "couldn't list the clone's worktrees; using stream records");
+                false
+            }
+        };
+        {
+            let conn = self.lock()?;
+            let mut statement = conn.prepare(
+                "SELECT path FROM environments WHERE repository_id = ?1 AND kind = 'worktree'",
+            )?;
+            let recorded = statement
+                .query_map(rusqlite::params![repository.id], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            paths.extend(recorded.iter().map(|path| resolved(Path::new(path))));
+        }
+        let mut seen = HashSet::new();
+        paths.retain(|path| in_root(path) && path.exists() && seen.insert(path.clone()));
+
+        let mut staged = StagedRepositoryWorktrees {
+            clone,
+            clone_readable,
+            moved: Vec::new(),
+            in_place: Vec::new(),
+        };
+        for path in paths {
+            let name = path
+                .file_name()
+                .map_or_else(|| "worktree".into(), |name| name.to_string_lossy());
+            let target = trash.join(format!("{name}-{}", uuid::Uuid::new_v4().simple()));
+            let renamed = crate::fs_security::ensure_private_dir(&trash)
+                .and_then(|()| std::fs::rename(&path, &target));
+            match renamed {
+                Ok(()) => staged.moved.push((path, target)),
+                Err(error) => {
+                    tracing::info!(%error, path = %path.display(), "couldn't move a worktree to the trash; it will be removed in place");
+                    staged.in_place.push(path);
+                }
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Deletes worktrees set aside by [`Self::stage_repository_worktrees`],
+    /// once the repository's removal has committed. Keeps going past failures,
+    /// logging each, since the removal can no longer be undone.
+    pub(crate) fn finish_repository_worktrees(&self, staged: StagedRepositoryWorktrees) {
+        let StagedRepositoryWorktrees {
+            clone,
+            clone_readable,
+            moved,
+            in_place,
+        } = staged;
+        let git = if clone_readable {
+            match self.git() {
+                Ok(git) => Some(git),
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't run git to clean up a removed repository's worktrees");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        for path in &in_place {
+            let removed_by_git = git.as_ref().is_some_and(|git| {
+                git.remove_worktree(&clone, path, true)
+                    .inspect_err(|error| {
+                        tracing::info!(%error, path = %path.display(), "git wouldn't remove a worktree; deleting its folder");
+                    })
+                    .is_ok()
+            });
+            if !removed_by_git && let Err(error) = remove_trash_entry(path) {
+                tracing::warn!(%error, path = %path.display(), "couldn't delete a removed repository's worktree");
+            }
+        }
+        if let Some(git) = &git
+            && !(moved.is_empty() && in_place.is_empty())
+            && let Err(error) = git.prune_worktrees(&clone)
+        {
+            tracing::warn!(%error, "couldn't prune a removed repository's worktree records");
+        }
+        empty_trash_later(moved.into_iter().map(|(_original, trash)| trash).collect());
     }
 
     /// Removes a worktree no stream uses, from MergeTray's folder, when it has

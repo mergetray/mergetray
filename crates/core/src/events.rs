@@ -108,6 +108,8 @@ pub enum EventPayload {
         repo: Option<RepoRef>,
         clone_path: String,
         archived_streams_removed: u32,
+        #[serde(default)]
+        worktrees_removed: u32,
     },
     RepositoryCommandsUpdated,
     RepositoryAgentConfigTrustUpdated,
