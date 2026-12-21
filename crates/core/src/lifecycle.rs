@@ -195,6 +195,12 @@ impl Core {
                 parent.snooze_scope = None;
                 parent.updated_at = self.now();
                 db::update_stream(tx, &parent)?;
+                crate::workflows::attached::resume_after_reopen(
+                    tx,
+                    Some(id),
+                    &parent,
+                    parent.updated_at,
+                )?;
                 db::insert_event(
                     tx,
                     &self.event(

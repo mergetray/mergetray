@@ -349,8 +349,14 @@ pub struct StreamStatus {
     /// Still being planned: it's in Planning until someone builds it or a
     /// pull request is attached. Otherwise it's delivery work.
     pub planning: bool,
-    /// Personal, unsnoozed work that is open or has unread results.
+    /// Personal, unsnoozed work that is open, or done with unread results
+    /// from after it closed.
     pub in_inbox: bool,
+    /// When the latest unread source happened. Closing settles what came
+    /// before, though it stays unread.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) latest_unread_at: Option<Timestamp>,
     /// Deferral, apart from lifecycle and from every other signal.
     pub snooze: SnoozeStatus,
     pub execution: Vec<SessionActivity>,
@@ -368,7 +374,16 @@ impl StreamStatus {
     pub(crate) fn in_inbox(&self) -> bool {
         self.involvement == Involvement::Yours
             && self.snooze.effective.is_none()
-            && (self.lifecycle.state == LifecycleState::Open || !self.unread_sources.is_empty())
+            && (self.lifecycle.state == LifecycleState::Open || self.unread_since_closing())
+    }
+
+    /// An unknown closing time settles nothing.
+    fn unread_since_closing(&self) -> bool {
+        !self.unread_sources.is_empty()
+            && self
+                .lifecycle
+                .changed_at
+                .is_none_or(|closed| self.latest_unread_at.is_some_and(|at| at > closed))
     }
 
     pub(crate) fn action_priority(&self) -> u16 {
@@ -658,6 +673,7 @@ pub(crate) fn project(
             Underway::Nothing
         },
         in_inbox: false,
+        latest_unread_at: None,
         execution: facts
             .sessions
             .iter()

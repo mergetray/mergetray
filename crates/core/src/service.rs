@@ -2591,9 +2591,16 @@ impl Core {
                 if attention == Attention::Snoozed {
                     stream.woken_at = stream.woken_at.map(|woken| woken.min(now.plus_millis(-1)));
                 }
+                // A reason-only change keeps when the stream closed: what
+                // closing settled, and what came after it, stay as they were.
+                let closed_at = stream
+                    .closure
+                    .as_ref()
+                    .filter(|_| closure_changed)
+                    .map_or(now, |closure| closure.closed_at);
                 stream.closure = (attention == Attention::Done).then(|| StreamClosure {
                     reason,
-                    closed_at: now,
+                    closed_at,
                     closed_by: Some(actor.kind()),
                 });
                 stream.updated_at = now;
@@ -2613,8 +2620,12 @@ impl Core {
                     ),
                 )?;
             }
+            if from != Attention::Done && attention == Attention::Done {
+                crate::workflows::attached::end_for_closed_stream(tx, Some(id), stream.id, now)?;
+            }
             if from == Attention::Done && attention != Attention::Done {
                 self.reopen_work_ancestors(tx, id, &stream)?;
+                crate::workflows::attached::resume_after_reopen(tx, Some(id), &stream, now)?;
             }
             Ok(ActionOutcome::AttentionSet { stream })
         })?;
