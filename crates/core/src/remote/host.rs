@@ -39,6 +39,9 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 /// Maximum concurrent in-flight `Core::handle_with_context` requests per connection.
 const MAX_IN_FLIGHT_REQUESTS: usize = 8;
 
+/// Maximum inbound frames drained before yielding back to outbound/disconnect handling.
+const MAX_INBOUND_FRAMES_PER_TURN: usize = 32;
+
 /// Total deadline for the HTTP upgrade + initial `ClientMessage::Hello` exchange.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -812,18 +815,24 @@ fn read_and_validate_hello(
 fn authenticate_hello(
     core: &Core,
     hello: ValidatedHello,
-) -> Result<(DeviceId, Option<String>), (HelloErrorCode, String)> {
-    let issued_token = match hello.auth {
+) -> Result<(DeviceId, Option<String>, String), (HelloErrorCode, String)> {
+    let (issued_token, token_hash) = match hello.auth {
         HelloAuth::Pair { code } => core
             .redeem_pairing_code(&code, hello.device_id, &hello.device_name)
-            .map(|grant| Some(grant.token))
+            .map(|grant| {
+                let hash = crate::remote_access::hash_device_token(&grant.token);
+                (Some(grant.token), hash)
+            })
             .map_err(|error| (HelloErrorCode::PairingFailed, error.to_string()))?,
         HelloAuth::Token { token } => core
             .authenticate_remote_device(hello.device_id, &token, Some(&hello.device_name))
-            .map(|_paired| None)
+            .map(|_paired| {
+                let hash = crate::remote_access::hash_device_token(&token);
+                (None, hash)
+            })
             .map_err(|error| (HelloErrorCode::AuthFailed, error.to_string()))?,
     };
-    Ok((hello.device_id, issued_token))
+    Ok((hello.device_id, issued_token, token_hash))
 }
 
 fn perform_handshake(
@@ -832,89 +841,75 @@ fn perform_handshake(
     conn_id: u64,
     ws: &mut WebSocket<HandshakeDeadlineStream>,
 ) -> Option<AuthenticatedPeer> {
-    let hello = match read_and_validate_hello(core, ws) {
-        Ok(hello) => hello,
-        Err((error_code, message)) => {
-            let message = if is_host_stopping(core, stopping) {
-                "The host is shutting down.".to_owned()
-            } else {
-                message
-            };
+    match try_perform_handshake(core, stopping, conn_id, ws) {
+        Ok(peer) => Some(peer),
+        Err(Some((error_code, message))) => {
             send_hello_error_and_close(ws, core, stopping, error_code, message);
-            return None;
+            None
         }
-    };
-    if is_host_stopping(core, stopping) {
-        send_hello_error_and_close(
-            ws,
-            core,
-            stopping,
-            HelloErrorCode::ProtocolError,
-            "The host is shutting down.",
-        );
-        return None;
+        Err(None) => None,
     }
-    let (device_id, issued_token) = match authenticate_hello(core, hello) {
-        Ok(authed) => authed,
-        Err((error_code, message)) => {
-            send_hello_error_and_close(ws, core, stopping, error_code, message);
-            return None;
-        }
-    };
-    let host_identity = match core.device_identity() {
-        Ok(identity) => identity,
-        Err(error) => {
-            send_hello_error_and_close(
-                ws,
-                core,
-                stopping,
-                HelloErrorCode::ProtocolError,
-                error.to_string(),
-            );
-            return None;
-        }
-    };
-    let Ok((wake_tx, wake_rx)) = nonblocking_wake_pair() else {
-        send_hello_error_and_close(
-            ws,
-            core,
-            stopping,
-            HelloErrorCode::ProtocolError,
-            "Could not initialize remote connection state.",
-        );
-        return None;
-    };
+}
 
-    let control = Arc::new(ConnectionControl::new(device_id, wake_tx));
+fn try_perform_handshake(
+    core: &Core,
+    stopping: &AtomicBool,
+    conn_id: u64,
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
+) -> Result<AuthenticatedPeer, Option<(HelloErrorCode, String)>> {
+    let hello = read_and_validate_hello(core, ws).map_err(|(error_code, message)| {
+        let message = if is_host_stopping(core, stopping) {
+            "The host is shutting down.".to_owned()
+        } else {
+            message
+        };
+        Some((error_code, message))
+    })?;
+    if is_host_stopping(core, stopping) {
+        return Err(Some((
+            HelloErrorCode::ProtocolError,
+            "The host is shutting down.".to_owned(),
+        )));
+    }
+    let (device_id, issued_token, token_hash) = authenticate_hello(core, hello).map_err(Some)?;
+    let host_identity = core
+        .device_identity()
+        .map_err(|error| Some((HelloErrorCode::ProtocolError, error.to_string())))?;
+    let (wake_tx, wake_rx) = nonblocking_wake_pair().map_err(|_io| {
+        Some((
+            HelloErrorCode::ProtocolError,
+            "Could not initialize remote connection state.".to_owned(),
+        ))
+    })?;
+
+    let control = Arc::new(ConnectionControl::new(
+        device_id,
+        token_hash.clone(),
+        wake_tx,
+    ));
     core.remote_hub
         .register_connection(conn_id, Arc::clone(&control));
 
-    // Re-check shutdown and authorization after registering so a concurrent
-    // listener stop, revocation, or host disable cannot race past
-    // `register_connection`.
+    // Re-check shutdown and credential authorization after registering so a
+    // concurrent listener stop, revocation, token rotation, or host disable
+    // cannot race past `register_connection`.
     if is_host_stopping(core, stopping) {
         core.remote_hub.unregister_connection(conn_id);
-        send_hello_error_and_close(
-            ws,
-            core,
-            stopping,
+        return Err(Some((
             HelloErrorCode::ProtocolError,
-            "The host is shutting down.",
-        );
-        return None;
+            "The host is shutting down.".to_owned(),
+        )));
     }
-    let still_authorized =
-        !control.is_disconnected() && core.is_remote_device_authorized(device_id).unwrap_or(false);
+    let still_authorized = !control.is_disconnected()
+        && core
+            .is_remote_device_authorized(device_id, &token_hash)
+            .unwrap_or(false);
     if !still_authorized {
         core.remote_hub.unregister_connection(conn_id);
-        send_hello_error_and_close(
-            ws,
-            core,
-            stopping,
+        return Err(Some((
             HelloErrorCode::AuthFailed,
-            "This device is not paired or has been revoked.",
-        );
-        return None;
+            "This device is not paired or has been revoked.".to_owned(),
+        )));
     }
 
     let ok_frame = ServerMessage::HelloOk {
@@ -925,14 +920,14 @@ fn perform_handshake(
     };
     let Ok(text) = serde_json::to_string(&ok_frame) else {
         core.remote_hub.unregister_connection(conn_id);
-        return None;
+        return Err(None);
     };
     if ws.send(Message::text(text)).is_err() {
         core.remote_hub.unregister_connection(conn_id);
-        return None;
+        return Err(None);
     }
 
-    Some(AuthenticatedPeer {
+    Ok(AuthenticatedPeer {
         device_id,
         control,
         wake_rx,
@@ -1132,6 +1127,12 @@ fn handle_client_text(
     }
 }
 
+enum InboundStep {
+    Drained,
+    Yield,
+    CloseConnection,
+}
+
 fn drain_inbound(
     core: &Arc<Core>,
     conn_id: u64,
@@ -1140,12 +1141,15 @@ fn drain_inbound(
     in_flight: &Arc<AtomicUsize>,
     workers: &mut Vec<JoinHandle<()>>,
     need_write_flush: &mut bool,
-) -> OutboundStep {
-    loop {
+) -> InboundStep {
+    for _ in 0..MAX_INBOUND_FRAMES_PER_TURN {
+        if authed.control.is_disconnected() {
+            return InboundStep::Yield;
+        }
         match ws.read() {
             Ok(Message::Text(text)) => {
                 if authed.control.is_disconnected() {
-                    return OutboundStep::Continue;
+                    return InboundStep::Yield;
                 }
                 handle_client_text(
                     core,
@@ -1163,27 +1167,28 @@ fn drain_inbound(
             Ok(Message::Pong(_)) => {}
             Ok(Message::Close(_)) => {
                 flush_and_close_blocking(ws);
-                return OutboundStep::CloseConnection;
+                return InboundStep::CloseConnection;
             }
             Ok(Message::Binary(_) | Message::Frame(_)) => {
                 authed.control.disconnect(
                     DisconnectCode::ProtocolError,
                     "Binary WebSocket frames are not supported.",
                 );
-                return OutboundStep::Continue;
+                return InboundStep::Yield;
             }
             Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
-                return OutboundStep::Continue;
+                return InboundStep::Drained;
             }
             Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
-                return OutboundStep::CloseConnection;
+                return InboundStep::CloseConnection;
             }
             Err(error) => {
                 tracing::debug!(conn_id, %error, "remote WebSocket connection ended");
-                return OutboundStep::CloseConnection;
+                return InboundStep::CloseConnection;
             }
         }
     }
+    InboundStep::Yield
 }
 
 fn run_authenticated_connection(
@@ -1219,19 +1224,18 @@ fn run_authenticated_connection(
             break;
         }
 
-        if matches!(
-            drain_inbound(
-                core,
-                conn_id,
-                &mut ws,
-                &authed,
-                &in_flight,
-                &mut cleanup.workers,
-                &mut need_write_flush,
-            ),
-            OutboundStep::CloseConnection
+        match drain_inbound(
+            core,
+            conn_id,
+            &mut ws,
+            &authed,
+            &in_flight,
+            &mut cleanup.workers,
+            &mut need_write_flush,
         ) {
-            break;
+            InboundStep::CloseConnection => break,
+            InboundStep::Yield => continue,
+            InboundStep::Drained => {}
         }
 
         if authed.control.has_pending() || authed.control.is_disconnected() {

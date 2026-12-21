@@ -1485,3 +1485,95 @@ fn re_pairing_disconnects_previous_session_for_same_device() {
     core.shutdown();
     assert_eq!(Arc::strong_count(&core), 1);
 }
+
+fn spawn_pong_flooder(
+    ws: &TestWs,
+) -> (
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let mut writer = ws.get_ref().try_clone().unwrap();
+    // Masked empty Pong frame (FIN=1, opcode=0xA, MASK=1, len=0, mask=0).
+    let pong_chunk = [0x8A_u8, 0x80, 0x00, 0x00, 0x00, 0x00].repeat(64);
+    let handle = std::thread::spawn(move || {
+        while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+            if writer.write_all(&pong_chunk).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    (stop, handle)
+}
+
+#[test]
+fn revocation_and_shutdown_disconnect_peer_flooding_pong_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(
+        Core::open(
+            &dir.path().join("host.sqlite"),
+            deps(
+                Arc::new(FakeGitHub::default()),
+                Arc::new(ManualClock::new(Timestamp::from_millis(50_000))),
+                dir.path(),
+            ),
+        )
+        .unwrap(),
+    );
+    enable_host(&core);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut host = RemoteHost::serve_listener(Arc::clone(&core), listener).unwrap();
+    let addr = host.address();
+
+    let client_id = DeviceId::generate();
+    let (mut ws, _host, _token) = pair_over_ws(
+        addr,
+        core.app_version(),
+        client_id,
+        "Pong Flooder",
+        create_pairing_code(&core),
+    );
+    let (stop_a, flooder_a) = spawn_pong_flooder(&ws);
+    std::thread::sleep(Duration::from_millis(30));
+    let _revoked = core
+        .dispatch(
+            Actor::Human,
+            Action::RevokePairedDevice {
+                device_id: client_id,
+            },
+        )
+        .unwrap();
+    expect_disconnected(&mut ws, DisconnectCode::Revoked);
+    stop_a.store(true, std::sync::atomic::Ordering::Release);
+    flooder_a.join().unwrap();
+    drop(ws);
+
+    // Also verify host shutdown is not starved by a Pong-flooding peer.
+    let (mut ws_b, _host, _token_b) = pair_over_ws(
+        addr,
+        core.app_version(),
+        DeviceId::generate(),
+        "Pong Flooder 2",
+        create_pairing_code(&core),
+    );
+    let (stop_b, flooder_b) = spawn_pong_flooder(&ws_b);
+    std::thread::sleep(Duration::from_millis(30));
+    let (stopped_tx, stopped_rx) = mpsc::channel();
+    let stop_thread = std::thread::spawn(move || {
+        host.shutdown();
+        let _sent = stopped_tx.send(());
+    });
+    stopped_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("host shutdown must not be starved by inbound Pong flood");
+    stop_thread.join().unwrap();
+    expect_disconnected(&mut ws_b, DisconnectCode::HostShuttingDown);
+    stop_b.store(true, std::sync::atomic::Ordering::Release);
+    flooder_b.join().unwrap();
+    drop(ws_b);
+
+    core.shutdown();
+    assert_eq!(Arc::strong_count(&core), 1);
+}

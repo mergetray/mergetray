@@ -592,12 +592,6 @@ impl Core {
                 );
             }
             self.remote_hub.notify_config_changed();
-        } else if let ActionOutcome::PairedDeviceRevoked { device } = outcome {
-            self.remote_hub.disconnect_device(
-                device.device_id,
-                crate::remote::DisconnectCode::Revoked,
-                "This device was revoked on the host.",
-            );
         }
     }
 
