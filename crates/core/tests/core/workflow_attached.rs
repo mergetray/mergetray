@@ -1944,7 +1944,13 @@ fn a_workflow_that_closes_its_own_stream_keeps_its_steps() {
         resolve_stream: true,
         handoff: None,
     };
-    let (mut steps, edges) = line(vec![agent("build", "reply built", Stage::Build, true, true)]);
+    let (mut steps, edges) = line(vec![agent(
+        "build",
+        "reply built",
+        Stage::Build,
+        true,
+        true,
+    )]);
     let _plain_end = steps.pop();
     steps.push(end);
     let wf = approved(&h, repo, (steps, edges));
@@ -2043,10 +2049,7 @@ fn an_automatic_step_that_would_wait_after_mark_done_ends_the_run() {
         run.state == State::Finished
     });
     let ended = run(&h, stream);
-    assert_eq!(
-        h.detail(stream).summary.stream.attention,
-        Attention::Done
-    );
+    assert_eq!(h.detail(stream).summary.stream.attention, Attention::Done);
     assert_eq!(ended.detail.as_deref(), Some("The stream was closed."));
     assert_eq!(ended.cursor.as_deref(), Some("respond"));
     assert!(ended.steps.iter().all(|step| step.node_id != "respond"));
