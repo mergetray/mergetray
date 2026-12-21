@@ -20,7 +20,7 @@ use mergetray_core::Core;
 use mergetray_core::actions::{Action, ActionOutcome, Actor};
 use mergetray_core::error::{ApiError, ApiErrorKind};
 use mergetray_core::ids::StreamId;
-use mergetray_core::page_styles::{StyleChange, StyleRule, WrittenStyles};
+use mergetray_core::page_styles::{StyleChange, StyleEdit, StyleRule, WrittenStyles};
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, Url};
 
@@ -230,33 +230,52 @@ fn write_styles(app: &AppHandle, asked: &[u8]) -> Result<String, ApiError> {
         return serde_json::to_string(&edits)
             .map_err(|error| ApiError::internal(error.to_string()));
     };
-    let turn = asked.turn.map(|turn| TURNS.begin(turn));
-    let written = asked
-        .after
-        .and_then(|turn| TURNS.wait_for(&turn, TIMEOUT))
-        .or(asked.written);
-    let outcome = app.state::<Arc<Core>>().dispatch(
-        Actor::Human,
-        Action::EditPageStyles {
-            stream_id,
-            rule,
-            changes: asked.changes,
-            written,
-        },
-    );
-    if let (Some(turn), Ok(ActionOutcome::PageStylesEdited { edit, .. })) = (turn, &outcome) {
-        turn.end(edit.styles.clone());
-    }
-    if let Err(error) = app.emit(ACTION_DISPATCHED, ()) {
-        tracing::warn!(%error, "could not report a dispatched action");
-    }
-    let ActionOutcome::PageStylesEdited { edit, .. } = outcome? else {
-        return Err(ApiError::internal("The styles weren't written."));
-    };
+    let edit = in_turn(&TURNS, asked.turn, asked.after, asked.written, |written| {
+        let edit = edit_styles(
+            &app.state::<Arc<Core>>(),
+            Action::EditPageStyles {
+                stream_id,
+                rule,
+                changes: asked.changes,
+                written,
+            },
+        );
+        if let Err(error) = app.emit(ACTION_DISPATCHED, ()) {
+            tracing::warn!(%error, "could not report a dispatched action");
+        }
+        edit
+    })?;
     if let Err(error) = app.emit(STREAM_FILES_CHANGED, stream_id) {
         tracing::warn!(%error, "could not report updated stream files");
     }
     serde_json::to_string(&edit).map_err(|error| ApiError::internal(error.to_string()))
+}
+
+fn edit_styles(core: &Core, action: Action) -> Result<StyleEdit, ApiError> {
+    let ActionOutcome::PageStylesEdited { edit, .. } = core.dispatch(Actor::Human, action)? else {
+        return Err(ApiError::internal("The styles weren't written."));
+    };
+    Ok(edit)
+}
+
+/// Makes the write called `turn`, on top of the one it follows, if any, or
+/// else of `written`.
+fn in_turn(
+    turns: &Turns,
+    turn: Option<String>,
+    after: Option<String>,
+    written: Option<WrittenStyles>,
+    write: impl FnOnce(Option<WrittenStyles>) -> Result<StyleEdit, ApiError>,
+) -> Result<StyleEdit, ApiError> {
+    let turn = turn.map(|turn| turns.begin(turn));
+    let written = after
+        .and_then(|after| turns.wait_for(&after, TIMEOUT))
+        .or(written);
+    let edit = write(written)?;
+    if let Some(turn) = turn {
+        turn.end(edit.styles.clone());
+    }
+    Ok(edit)
 }
 
 /// Listens on a free local port, answering each connection on its own thread:
@@ -619,12 +638,18 @@ fn read_head(from: &mut impl BufRead) -> std::io::Result<Vec<Vec<u8>>> {
 mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use mergetray_core::CoreDeps;
     use mergetray_core::error::ApiError;
-    use mergetray_core::page_styles::WrittenStyles;
+    use mergetray_core::page_styles::{StyleChange, StyleRule, WrittenStyles};
+    use mergetray_core::tools::env::{PathSource, ToolPaths};
 
-    use super::{CANVAS_KEY, CANVAS_PORT, KEY, Turns, head_for_canvas, helper_for, serve};
+    use super::{
+        Action, ActionOutcome, Actor, CANVAS_KEY, CANVAS_PORT, Core, KEY, StreamId, TIMEOUT, Turns,
+        edit_styles, head_for_canvas, helper_for, in_turn, serve,
+    };
 
     fn no_styles(_: &[u8]) -> Result<String, ApiError> {
         Err(ApiError::internal("nothing to write"))
@@ -880,6 +905,127 @@ mod tests {
         assert_eq!(turns.wait_for("1", short), None);
         slow.end(styles("color: red;"));
         assert_eq!(turns.wait_for("3", short), Some(styles("color: red;")));
+    }
+
+    /// Runs git away from the contributor's own settings.
+    fn git(dir: &Path, args: &[&str]) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Build git fixtures independently of the application wrapper"
+        )]
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    /// A stream whose worktree has `css` in `style.css`: the core, the stream,
+    /// and the file.
+    fn site(root: &Path, css: &str) -> (Core, StreamId, PathBuf) {
+        let (origin, clone) = (root.join("origin.git"), root.join("clone"));
+        let url = "https://github.com/acme/site";
+        let paths = (origin.to_str().unwrap(), clone.to_str().unwrap());
+        git(root, &["init", "-q", "-b", "main", paths.1]);
+        std::fs::write(clone.join("style.css"), css).unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", "initial"]);
+        git(root, &["clone", "-q", "--bare", paths.1, paths.0]);
+        git(&clone, &["remote", "add", "origin", url]);
+        let instead = format!("url.{}.insteadOf", paths.0);
+        git(&clone, &["config", &instead, url]);
+        git(&clone, &["fetch", "-q", "origin"]);
+
+        let path = std::env::var("PATH").unwrap();
+        let mut tools = ToolPaths::from_path_env(&path, PathSource::Fallback, None);
+        tools.isolate_git_config();
+        // Never the real ones.
+        tools.gh = None;
+        tools.codex = None;
+        tools.claude = None;
+        tools.pi = None;
+        tools.agy = None;
+        tools.tailscale = None;
+        let mut deps = CoreDeps::system(tools, root.join("worktrees"));
+        deps.codex_home = None;
+        let core = Core::open_in_memory(deps).unwrap();
+        let act = |action| core.dispatch(Actor::Human, action).unwrap();
+        let ActionOutcome::RepositoryRegistered { repository } = act(Action::RegisterRepository {
+            path: paths.1.to_owned(),
+        }) else {
+            panic!("expected a repository");
+        };
+        let ActionOutcome::StreamCreated { stream } = act(Action::CreateStream {
+            title: "Site".to_owned(),
+            intent: String::new(),
+            repository_id: Some(repository.id),
+            parent_id: None,
+            source: None,
+            local_checkout: false,
+        }) else {
+            panic!("expected a stream");
+        };
+        let ActionOutcome::EnvironmentReady { environment, .. } = act(Action::EnsureEnvironment {
+            stream_id: stream.id,
+        }) else {
+            panic!("expected a worktree");
+        };
+        let file = PathBuf::from(environment.path).join("style.css");
+        (core, stream.id, file)
+    }
+
+    #[test]
+    fn a_reset_sent_while_reloading_undoes_a_slow_save() {
+        const CSS: &str = ".card {\n  color: red;\n}\n";
+        let dir = tempfile::tempdir().unwrap();
+        let (core, stream_id, file) = site(&dir.path().canonicalize().unwrap(), CSS);
+        let write = |changes: Vec<StyleChange>, written| {
+            let rule = StyleRule {
+                sheet: "/style.css".to_owned(),
+                path: vec![".card".to_owned()],
+                index: 0,
+                zero: Vec::new(),
+            };
+            let action = Action::EditPageStyles {
+                stream_id,
+                rule,
+                changes,
+                written,
+            };
+            edit_styles(&core, action)
+        };
+        let turns = Turns::new();
+        let (begun, beginning) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let save = scope.spawn(|| {
+                in_turn(&turns, Some("1".to_owned()), None, None, |written| {
+                    begun.send(()).unwrap();
+                    std::thread::sleep(TIMEOUT + Duration::from_millis(300));
+                    let tan = StyleChange {
+                        property: "color".to_owned(),
+                        value: Some("tan".to_owned()),
+                    };
+                    let edit = write(vec![tan], written);
+                    assert!(std::fs::read_to_string(&file).unwrap().contains("tan"));
+                    edit
+                })
+            });
+            beginning.recv().unwrap();
+            // What the canvas sends as it goes: nothing left changed, and no
+            // word yet of what the save wrote (see `properties.test.js`).
+            let reset = in_turn(&turns, None, Some("1".to_owned()), None, |written| {
+                write(Vec::new(), written)
+            });
+            let _reset = reset.unwrap();
+            let _saved = save.join().unwrap().unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), CSS);
     }
 
     #[test]

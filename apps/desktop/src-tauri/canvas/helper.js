@@ -890,6 +890,8 @@
     if (back) {
       for (const { names, home } of editsOf(element)) {
         if (!names.includes(name)) continue;
+        // Undo is for one rule. Another, such as another size's, keeps its edit.
+        if (!step && !(at?.path && placeOf(at) === placeOf(home))) continue;
         names.splice(names.indexOf(name), 1);
         writes.push({ name, value: null, home });
       }

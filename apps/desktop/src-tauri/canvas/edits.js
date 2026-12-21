@@ -23,7 +23,9 @@ globalThis.createEdits = () => {
       return message.changes.some(
         (each) =>
           each.name === name &&
-          (value === null || (value === each.value && placeOf(home) !== undefined && placeOf(home) === placeOf(each.home))),
+          (value === null || value === each.value) &&
+          placeOf(home) !== undefined &&
+          placeOf(home) === placeOf(each.home),
       );
     const { changes } = message;
     if (Object.hasOwn(changes, name)) return value === null || value === changes[name];

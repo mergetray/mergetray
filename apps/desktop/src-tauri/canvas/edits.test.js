@@ -67,6 +67,14 @@ describe("what a page may write for a person's edit", () => {
     expect(through({ type: "replay", changes: [{ name: "color", value: "red", home: null }] }, [write("color", "red")])).toEqual([]);
   });
 
+  it("undoes the edit to one rule, not to another one with the same property", () => {
+    const undo = { type: "replay", changes: [{ name: "color", value: null, home: card }] };
+    expect(through(undo, [write("color", null, other), write("color", null)])).toEqual([write("color", null)]);
+    // Nor when what's undone wasn't in a rule, or goes back to a value.
+    expect(through({ type: "replay", changes: [{ name: "color", value: null, home: null }] }, [write("color", null)])).toEqual([]);
+    expect(through({ type: "replay", changes: [{ name: "color", value: "red", home: card }] }, [write("color", null, other)])).toEqual([]);
+  });
+
   it("passes on why something isn't written", () => {
     const why = write("#text", "hi", { why: "only styles are written to code" });
     expect(through(style, [why])).toEqual([why]);
