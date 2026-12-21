@@ -28,6 +28,12 @@ const REPO: Repository = {
 beforeEach(() => {
   localStorage.clear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  // happy-dom has no Popover API; the row menu opens in the top layer.
+  for (const method of ["showPopover", "hidePopover"])
+    Object.defineProperty(HTMLElement.prototype, method, {
+      configurable: true,
+      value: () => undefined,
+    });
 });
 
 afterEach(() => {
