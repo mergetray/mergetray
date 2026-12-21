@@ -18,6 +18,7 @@ path: Array<string>,
 index: number, 
 /**
  * Sides and corners that are 0 here unless this rule sets them, so a
- * shorthand may say so.
+ * shorthand may say so; and `border-image` when nothing sets it here, so
+ * `border`, which takes it out, may be written.
  */
 zero: Array<string>, };

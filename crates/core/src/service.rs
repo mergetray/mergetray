@@ -194,6 +194,8 @@ pub struct Core {
     pub(crate) sync_schedule: Mutex<crate::pulls::SyncSchedule>,
     /// Serializes outbound review comment syncs, including inline and batch requests.
     pub(crate) review_comment_sync: Mutex<()>,
+    /// One style write at a time for each stream; the next one waits its turn.
+    pub(crate) style_writes: Mutex<HashMap<StreamId, Arc<Mutex<()>>>>,
     pub(crate) syncing_replies:
         Mutex<HashMap<crate::ids::ReviewReplyId, crate::ids::ReviewCommentId>>,
     /// Which pull request observation is newest, so overlapping refreshes
@@ -398,6 +400,7 @@ impl Core {
             viewer: Mutex::new(None),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
             review_comment_sync: Mutex::new(()),
+            style_writes: Mutex::default(),
             syncing_replies: Mutex::default(),
             pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),

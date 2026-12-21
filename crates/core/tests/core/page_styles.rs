@@ -225,3 +225,220 @@ fn putting_back_stops_at_the_last_commit() {
     let _reset = edit(&h, stream, sheet, &[], Some(written)).unwrap();
     assert_eq!(git(&root, &["status", "--porcelain"]), "");
 }
+
+#[test]
+fn writes_to_two_rules_at_once_both_land() {
+    let h = harness();
+    let (_fixture, stream, root) = site(&h);
+    let file = root.join("apps/website/style.css");
+    let write = |selector: &str, property: &str, value: &str| {
+        h.core.dispatch(
+            Actor::Human,
+            Action::EditPageStyles {
+                stream_id: stream,
+                rule: StyleRule {
+                    sheet: "/style.css".to_owned(),
+                    path: vec![selector.to_owned()],
+                    index: 0,
+                    zero: Vec::new(),
+                },
+                changes: vec![StyleChange {
+                    property: property.to_owned(),
+                    value: Some(value.to_owned()),
+                }],
+                written: None,
+            },
+        )
+    };
+    for round in 0..10 {
+        let start = std::sync::Barrier::new(2);
+        let (body, tagline) = std::thread::scope(|scope| {
+            let body = scope.spawn(|| {
+                let _leader = start.wait();
+                write(":root", "--body", &format!("#{round}{round}{round}"))
+            });
+            let tagline = scope.spawn(|| {
+                let _leader = start.wait();
+                write(".tagline", "opacity", &format!("0.{round}"))
+            });
+            (body.join().unwrap(), tagline.join().unwrap())
+        });
+        let _body = body.unwrap();
+        let _tagline = tagline.unwrap();
+        let css = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            css.contains(&format!("--body: #{round}{round}{round};")),
+            "{css}"
+        );
+        assert!(css.contains(&format!("opacity: 0.{round};")), "{css}");
+    }
+}
+
+#[test]
+fn a_change_made_since_stays_when_another_is_written() {
+    let h = harness();
+    let (_fixture, stream, root) = site(&h);
+    let file = root.join("apps/website/style.css");
+    let first = edit(&h, stream, "/style.css", &[("color", "blue")], None).unwrap();
+    // Someone else makes it green.
+    let theirs = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("color: blue", "color: green");
+    std::fs::write(&file, &theirs).unwrap();
+    // The page still asks for blue along with what's new.
+    let both = [("color", "blue"), ("opacity", "0.5")];
+    let second = edit(&h, stream, "/style.css", &both, Some(first.styles)).unwrap();
+    let css = std::fs::read_to_string(&file).unwrap();
+    assert!(css.contains("color: green;"), "{css}");
+    assert!(css.contains("opacity: 0.5;"), "{css}");
+    // The page is told blue is no longer its to write.
+    assert_eq!(second.skipped, ["color"]);
+    // Nor is it put back as the page's after a reload.
+    let edits = h.core.page_style_edits(stream).unwrap();
+    let [kept] = edits.as_slice() else {
+        panic!("expected one rule: {edits:?}");
+    };
+    let names: Vec<_> = kept
+        .changes
+        .iter()
+        .map(|one| one.property.as_str())
+        .collect();
+    assert_eq!(names, ["opacity"]);
+    // Asking for something new still changes it.
+    let third = [("color", "red"), ("opacity", "0.5")];
+    let _third = edit(&h, stream, "/style.css", &third, Some(second.styles)).unwrap();
+    let css = std::fs::read_to_string(&file).unwrap();
+    assert!(css.contains("color: red;"), "{css}");
+}
+
+#[test]
+fn resetting_keeps_what_was_committed_since() {
+    let h = harness();
+    let (_fixture, stream, root) = site(&h);
+    let file = root.join("apps/website/style.css");
+    let _output = git(&root, &["add", "."]);
+    let _output = git(&root, &["commit", "-m", "Add the site"]);
+    let first = edit(&h, stream, "/style.css", &[("color", "blue")], None).unwrap();
+    let ours = [("color", "blue"), ("opacity", "0.5")];
+    let second = edit(&h, stream, "/style.css", &ours, Some(first.styles)).unwrap();
+    // Both are committed, while the canvas is still open.
+    let _output = git(&root, &["commit", "-am", "Make it blue"]);
+    let committed = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(h.core.page_style_edits(stream).unwrap(), []);
+    // Reset from the canvas leaves what's committed.
+    let reset = edit(&h, stream, "/style.css", &[], Some(second.styles)).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), committed);
+    // A change after the commit is all that can be put back, after a reload too.
+    let more = [
+        ("color", "blue"),
+        ("opacity", "0.5"),
+        ("margin-top", "20px"),
+    ];
+    let _third = edit(&h, stream, "/style.css", &more, Some(reset.styles)).unwrap();
+    let edits = h.core.page_style_edits(stream).unwrap();
+    let [kept] = edits.as_slice() else {
+        panic!("expected one rule: {edits:?}");
+    };
+    let names: Vec<_> = kept
+        .changes
+        .iter()
+        .map(|one| one.property.as_str())
+        .collect();
+    assert_eq!(names, ["margin-top"]);
+    let _reset = edit(&h, stream, "/style.css", &[], Some(kept.written.clone())).unwrap();
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_committed_removal_is_not_offered_to_reset() {
+    let h = harness();
+    let (_fixture, stream, root) = site(&h);
+    let _output = git(&root, &["add", "."]);
+    let _output = git(&root, &["commit", "-m", "Add the site"]);
+    let change = |property: &str, value: Option<&str>| StyleChange {
+        property: property.to_owned(),
+        value: value.map(str::to_owned),
+    };
+    let edit_with = |changes: Vec<StyleChange>, written: Option<WrittenStyles>| {
+        let action = Action::EditPageStyles {
+            stream_id: stream,
+            rule: StyleRule {
+                sheet: "/style.css".to_owned(),
+                path: vec![".tagline".to_owned()],
+                index: 0,
+                zero: Vec::new(),
+            },
+            changes,
+            written,
+        };
+        match h.dispatch(action).unwrap() {
+            ActionOutcome::PageStylesEdited { edit, .. } => edit,
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    };
+    let first = edit_with(vec![change("margin", None)], None);
+    assert!(
+        !std::fs::read_to_string(root.join("apps/website/style.css"))
+            .unwrap()
+            .contains("margin")
+    );
+    let _output = git(&root, &["commit", "-am", "No margin"]);
+    // A change after the commit, in the same rule, keeps the rule listed.
+    let _second = edit_with(
+        vec![change("margin", None), change("opacity", Some("0.5"))],
+        Some(first.styles),
+    );
+    let edits = h.core.page_style_edits(stream).unwrap();
+    let [kept] = edits.as_slice() else {
+        panic!("expected one rule: {edits:?}");
+    };
+    let names: Vec<_> = kept
+        .changes
+        .iter()
+        .map(|one| one.property.as_str())
+        .collect();
+    assert_eq!(names, ["opacity"]);
+    let _reset = edit_with(Vec::new(), Some(kept.written.clone()));
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn taking_out_a_side_of_a_shorthand_is_offered_to_reset() {
+    let h = harness();
+    let (_fixture, stream, root) = site(&h);
+    let file = root.join("apps/website/style.css");
+    let _output = git(&root, &["add", "."]);
+    let _output = git(&root, &["commit", "-m", "Add the site"]);
+    let rule = StyleRule {
+        sheet: "/style.css".to_owned(),
+        path: vec![".tagline".to_owned()],
+        index: 0,
+        zero: Vec::new(),
+    };
+    let action = Action::EditPageStyles {
+        stream_id: stream,
+        rule,
+        changes: vec![StyleChange {
+            property: "margin-top".to_owned(),
+            value: None,
+        }],
+        written: None,
+    };
+    let ActionOutcome::PageStylesEdited { .. } = h.dispatch(action).unwrap() else {
+        panic!("expected an edit");
+    };
+    let css = std::fs::read_to_string(&file).unwrap();
+    assert!(!css.contains("margin: 14px 0 0"), "{css}");
+    let edits = h.core.page_style_edits(stream).unwrap();
+    let [kept] = edits.as_slice() else {
+        panic!("expected one rule: {edits:?}");
+    };
+    let names: Vec<_> = kept
+        .changes
+        .iter()
+        .map(|one| one.property.as_str())
+        .collect();
+    assert_eq!(names, ["margin-top"]);
+    let _reset = edit(&h, stream, "/style.css", &[], Some(kept.written.clone())).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), SHEET);
+}

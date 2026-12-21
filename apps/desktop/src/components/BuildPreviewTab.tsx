@@ -850,7 +850,13 @@ function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
       doc.removeEventListener("animationend", schedule, true);
       doc.removeEventListener("visibilitychange", schedule);
       clearInterval(poll);
-      inOrder(() => view.close());
+      // Keep how the canvas was left, which the poll may not have seen yet.
+      const leaving = located.current;
+      inOrder(async () => {
+        const url = await view.url().catch(() => null);
+        if (url !== null && url !== last) leaving(url);
+        await view.close();
+      });
     };
   }, [view]);
   return (

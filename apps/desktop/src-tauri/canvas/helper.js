@@ -12,7 +12,11 @@
   const { protocol, hostname, port } = new URL(canvas || "about:blank");
   const onThisMac = hostname === "127.0.0.1" || /(^|\.)localhost$/.test(hostname);
   if (protocol !== "http:" || !onThisMac || port !== CANVAS_PORT) return;
-  const tell = (message) => window.parent.postMessage({ canvas: true, ...message }, canvas);
+  // The page's own scripts can post to the canvas too, and can replace
+  // `window.parent`; this key, which they can't read, says it's the helper.
+  const KEY = "{{canvas key}}";
+  const parent = window.parent;
+  const tell = (message) => parent.postMessage({ ...message, canvas: true, key: KEY }, canvas);
   const root = document.documentElement;
 
   // Hold Z to zoom the canvas. While this page has the keyboard, pass it on.
@@ -600,12 +604,19 @@
     ["padding-top", "padding-right", "padding-bottom", "padding-left"],
     ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"],
   ];
-  /** The sides or corners next to `name` that are 0 unless `best` sets them. */
+  /** The sides or corners next to `name` that are 0 unless `best` sets them,
+   * or, for a border, `border-image` when none is shown, since `border` takes it out. */
   const zeroOf = (name, best) => {
+    const border = /^border-(top|right|bottom|left)-(width|style|color)$/.test(name);
     const sides = SIDES.find((each) => each.includes(name));
-    if (!sides) return [];
+    if (!border && !sides) return [];
     const elements = [...document.querySelectorAll(best.selector)];
     if (elements.length > 12) return [];
+    if (border) {
+      const shown = (element) => getComputedStyle(element).getPropertyValue("border-image-source") !== "none";
+      // A selector that matches nothing here, like `::before`, can't be checked.
+      return elements.length && !elements.some(shown) ? ["border-image"] : [];
+    }
     return elements.reduce((left, element) => {
       const style = getComputedStyle(element);
       const others = rulesFor(element, true).filter(({ rule }) => rule !== best.rule);
@@ -614,13 +625,21 @@
       return left.filter((side) => style.getPropertyValue(side) === "0px" && !sets(side));
     }, sides);
   };
-  const homes = new WeakMap(); // element -> Map of property -> where it goes
+  let homes = new WeakMap(); // element -> Map of property -> where it goes
+  let homesFor = "";
+  /** Where a change to `name` on `element` goes now. Which rules apply can
+   * change with the page's size, its stylesheets, and the element's class. */
   const homeOf = (element, name) => {
+    const now = `${innerWidth}x${innerHeight} ${document.styleSheets.length}`;
+    if (now !== homesFor) [homes, homesFor] = [new WeakMap(), now];
     const known = homes.get(element) ?? new Map();
     homes.set(element, known);
-    if (!known.has(name)) {
+    const key = `${name} ${element.id} ${element.getAttribute("class")}`;
+    if (!known.has(key)) {
       let home = { why: "no CSS rule is only about this element" };
-      if (changed.get(element)?.get(name)?.[0]) home = { why: "it's set in the element's own style attribute" };
+      // What the element's own style attribute had before any change here.
+      const own = changed.get(element)?.has(name) ? changed.get(element).get(name)[0] : element.style.getPropertyValue(name);
+      if (own) home = { why: "it's set in the element's own style attribute" };
       else {
         const rules = rulesFor(element);
         const setting = rules.filter(({ rule }) => [...rule.style].includes(name));
@@ -645,12 +664,12 @@
           };
         if (best) ruleAt.set(home, best.rule);
       }
-      known.set(name, home);
+      known.set(key, home);
     }
-    return known.get(name);
+    return known.get(key);
   };
   const ruleAt = new WeakMap(); // where a change goes -> the page's own rule
-  const taken = new WeakMap(); // element -> the values taken out of its rules
+  const taken = new WeakMap(); // element -> the rules values were taken out of, and the values
   // What's been written to rules, also before this page loaded.
   let edited = [];
   const editsOf = (element) => {
@@ -685,7 +704,7 @@
       for (const [name, was] of before) {
         if (/^[@#]/.test(name) || name.startsWith("transition")) continue;
         const now = [style.getPropertyValue(name), style.getPropertyPriority(name)];
-        if (!now[0] || now[1] !== "important" || !homes.get(element)?.get(name)?.path) continue;
+        if (!now[0] || now[1] !== "important" || !ruled(element, name)) continue;
         if (!quiet) style.setProperty("transition", "none", "important");
         quiet = true;
         const shown = computed.getPropertyValue(name);
@@ -711,13 +730,25 @@
     const home = /^[@#]/.test(name) ? null : homeOf(element, name);
     return home?.path ? home : null;
   };
-  const asked = (element, name) => {
-    const home = ruled(element, name);
-    return (home ? asks.get(placeOf(home))?.values : ownAsks.get(element))?.get(name) ?? null;
+  /** What `name` was asked to be where `home` is, or on the element itself. */
+  const askedAt = (element, name, home) =>
+    (home ? asks.get(placeOf(home))?.values : ownAsks.get(element))?.get(name) ?? null;
+  /** The selector a rule's elements match, nesting included. */
+  const selectorAt = (place) => {
+    const key = placeOf(place);
+    const found = [];
+    for (const sheet of document.styleSheets) {
+      try {
+        if (!sheet.disabled) rulesOf(sheet, found);
+      } catch {
+        // From another site.
+      }
+    }
+    return found.find((each) => placeOf(each.place) === key)?.selector ?? null;
   };
   const valuesOf = (rule) => {
     const key = placeOf(rule);
-    if (!asks.has(key)) asks.set(key, { selector: rule.path.at(-1), values: new Map() });
+    if (!asks.has(key)) asks.set(key, { selector: selectorAt(rule) ?? rule.path.at(-1), values: new Map() });
     return asks.get(key).values;
   };
   /** Elements with a change on them, and everything those are in. */
@@ -742,12 +773,16 @@
     return { own, within };
   };
   let step = null;
-  const change = (element, name, value, typed = false) => {
+  /** Changes a value where `at` says, or where it goes now. */
+  const change = (element, name, value, typed = false, at = undefined) => {
+    const home = at === undefined ? ruled(element, name) : at;
     const names = step?.get(element) ?? new Map();
     step?.set(element, names);
-    if (!names.has(name)) names.set(name, asked(element, name));
-    const now = makeChange(element, name, value, typed);
-    const home = ruled(element, name);
+    if (!names.has(name)) names.set(name, { before: askedAt(element, name, home), home });
+    // Without a rule, it's the element's own, even if a rule would take it now.
+    const fresh = home || /^[@#]/.test(name) ? null : homeOf(element, name);
+    const own = fresh?.path ? { why: "it's set in the element's own style attribute" } : fresh;
+    const now = makeChange(element, name, value, typed, home ?? own);
     if (home) valuesOf(home).set(name, now);
     else ownAsks.set(element, (ownAsks.get(element) ?? new Map()).set(name, now));
   };
@@ -757,10 +792,14 @@
     make();
     const changes = [...step].flatMap(([element, names]) => {
       touched.set(idOf(element), element);
-      return [...names].map(([name, before]) => {
-        const home = ruled(element, name);
-        return { load: LOAD, id: idOf(element), name, before, after: asked(element, name), home };
-      });
+      return [...names].map(([name, { before, home }]) => ({
+        load: LOAD,
+        id: idOf(element),
+        name,
+        before,
+        after: askedAt(element, name, home),
+        home,
+      }));
     });
     step = null;
     tellTreeSoon();
@@ -774,14 +813,18 @@
       let element = load === LOAD ? touched.get(id) : null;
       if (!element?.isConnected && home) {
         try {
-          element = document.querySelector(home.path.at(-1));
+          // The whole rule, not only its last selector: `#a .card` and `#b .card` are both `.card`.
+          const selector = selectorAt(home);
+          element = selector ? document.querySelector(selector) : null;
         } catch {
           element = null;
         }
       }
       if (element?.isConnected) {
         if (value === null) grown.get(element)?.delete(name);
-        change(element, name, value, true);
+        // Back where it was changed, even once the page's size picks another rule.
+        const live = home && ruled(element, name);
+        change(element, name, value, true, live && placeOf(live) === placeOf(home) ? live : home);
         shown ??= element;
       } else if (home) writes.push({ name, value, home: { ...home, others: 0 } }); // on another page
     }
@@ -791,13 +834,14 @@
     }
   };
   /** Makes the change, and says what the value is now asked to be. */
-  const makeChange = (element, name, value, typed) => {
+  const makeChange = (element, name, value, typed, at = undefined) => {
     const before = changed.get(element) ?? new Map();
     changed.set(element, before);
     setting.element = null;
-    const clear = value === "" && !/^[@#]/.test(name);
+    const home = /^[@#]/.test(name) ? null : at === undefined ? homeOf(element, name) : at;
+    const clear = value === "" && home;
     if (clear) {
-      const { path, set } = homeOf(element, name);
+      const { path, set } = home;
       // Not set where changes go, so there's only the change to put back.
       if (path && !set) value = null;
     }
@@ -832,7 +876,6 @@
     } else {
       const { style } = element;
       if (!before.has(name)) before.set(name, [style.getPropertyValue(name), style.getPropertyPriority(name)]);
-      const home = homeOf(element, name);
       // Picked what it is without being set: nothing to write. A typed 0 is one.
       if (!typed && home.set === false && value === home.shown) now = null;
       writes.push({ name, value: now, home });
@@ -841,10 +884,12 @@
       taken.set(element, out);
       if (clear) {
         style.removeProperty(name);
-        if (rule && !out.has(name)) out.set(name, [rule.style.getPropertyValue(name), rule.style.getPropertyPriority(name)]);
+        if (rule && !out.has(name)) out.set(name, [rule, rule.style.getPropertyValue(name), rule.style.getPropertyPriority(name)]);
         rule?.style.removeProperty(name);
       } else if (out.has(name)) {
-        if (back) rule?.style.setProperty(name, ...out.get(name));
+        // Back into the rule it came out of, whichever applies now.
+        const [from, ...was] = out.get(name);
+        if (back) from.style.setProperty(name, ...was);
         out.delete(name);
       }
       if (clear) {
@@ -857,7 +902,7 @@
         // for the file to show what it was.
         const current = home.path && rulesFor(element).find(({ place }) => placeOf(place) === placeOf(home))?.rule;
         if (current && !home.set) current.style.removeProperty(name);
-        else if (current && current.style.getPropertyValue(name) !== home.was)
+        else if (current && home.was !== undefined && current.style.getPropertyValue(name) !== home.was)
           current.style.setProperty(name, home.was, current.style.getPropertyPriority(name));
       }
     }
@@ -1005,7 +1050,7 @@
   };
 
   window.addEventListener("message", ({ source, origin, data }) => {
-    if (source !== window.parent || origin !== canvas || data?.canvas !== true) return;
+    if (source !== parent || origin !== canvas || data?.canvas !== true) return;
     if (data.type === "full") setFull(data.height);
     else if (data.type === "using") using = data.on;
     else if (data.type === "click") {

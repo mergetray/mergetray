@@ -391,6 +391,8 @@
     <p id="note" role="status" hidden>This page didn't load on the canvas. It may not allow being embedded.</p>
     <script>
       (() => {
+        // What the helper in the page signs its messages with.
+        const KEY = "{{canvas key}}";
         // The sizes each device comes in. The first is the one it starts at.
         const SIZES = {
           desktop: [
@@ -1489,11 +1491,20 @@
         addEventListener("pointerdown", () => (held = ++presses), true);
         for (const type of ["pointerup", "pointercancel"]) addEventListener(type, () => (held = 0), true);
         addEventListener("focusin", ({ target }) => (draft = typing({ target }) ? { field: target, was: target.value } : null), true);
-        addEventListener("input", ({ target }) => draft?.field === target && (draft.edited = true), true);
+        addEventListener(
+          "input",
+          ({ target, inputType }) => {
+            if (draft?.field !== target) return;
+            draft.edited = true;
+            // New typing ends what the field could redo.
+            if (inputType !== "historyUndo" && inputType !== "historyRedo") draft.redos = 0;
+          },
+          true,
+        );
         addEventListener(
           "keydown",
           ({ key, target }) => {
-            if (key === "Enter" && draft?.field === target) draft.edited = false;
+            if (key === "Enter" && draft?.field === target) Object.assign(draft, { edited: false, redos: 0 });
           },
           true,
         );
@@ -1531,9 +1542,11 @@
         }
         window.mergetrayUndo = (way) => {
           if (document.activeElement === page) ask({ type: "history", way });
-          else if (draft?.edited && draft.field === document.activeElement && draft.field.value !== draft.was)
+          else if (draft?.edited && draft.field === document.activeElement && (way === "undo" ? draft.field.value !== draft.was : draft.redos > 0)) {
+            // The field's own typing goes back and forth first, redo included.
             document.execCommand(way);
-          else stepBack(way);
+            draft.redos = Math.max(0, (draft.redos ?? 0) + (way === "undo" ? 1 : -1));
+          } else stepBack(way);
         };
 
         /* The zoom menu: pick one, or type an amount. */
@@ -1605,7 +1618,8 @@
 
         /* What the page says, from helper.js inside it */
         addEventListener("message", ({ source, origin, data }) => {
-          if (source !== page.contentWindow || data?.canvas !== true) return;
+          // Only the helper knows the key; the page's own scripts post from here too.
+          if (source !== page.contentWindow || data?.canvas !== true || data.key !== KEY) return;
           // A page that refused to be embedded is empty and has no origin, but
           // the desktop app's web view still runs the helper in it.
           if (origin === "null") {

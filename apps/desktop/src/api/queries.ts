@@ -27,6 +27,7 @@ import type { SessionId } from "../bindings/SessionId";
 import type { StreamId } from "../bindings/StreamId";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { CodeScope } from "../bindings/CodeScope";
+import { noteHandEdit } from "../lib/handEdits";
 import { utcOffsetMinutes } from "../lib/metrics";
 import { backend } from "./index";
 import { actionFeedback } from "./actionFeedback";
@@ -1038,4 +1039,3 @@ export function useStateChangeSubscription() {
     };
   }, [client]);
 }
-import { noteHandEdit } from "../lib/handEdits";

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use mergetray_core::Core;
@@ -32,6 +32,14 @@ const PROPERTIES_STYLE: &str = include_str!("../canvas/properties.css");
 const HELPER: &str = include_str!("../canvas/helper.js");
 /// Where the helper has the canvas's port.
 const CANVAS_PORT: &str = "{{canvas port}}";
+/// Where the helper and the canvas have the key the helper signs its messages
+/// with. The page's own scripts can post to the canvas from the same frame, but
+/// can't read the helper or the canvas, so they can't send what only a person
+/// working in the canvas should, such as styles to write.
+const CANVAS_KEY: &str = "{{canvas key}}";
+
+/// The key, new each time the app opens.
+static KEY: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().simple().to_string());
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// A dev server may build a page the first time it's asked for.
@@ -84,7 +92,9 @@ pub(crate) fn helper() -> Result<String, ApiError> {
 }
 
 fn helper_for(port: u16) -> String {
-    HELPER.replace(CANVAS_PORT, &port.to_string())
+    HELPER
+        .replace(CANVAS_PORT, &port.to_string())
+        .replace(CANVAS_KEY, &KEY)
 }
 
 /// Style changes a person made in the canvas's inspector, for one CSS rule.
@@ -211,7 +221,7 @@ fn answer(
             Err(error) => ("422 Unprocessable Content", error.message),
         }
     } else if path == "/" {
-        ("200 OK", PAGE.to_owned())
+        ("200 OK", PAGE.replace(CANVAS_KEY, &KEY))
     } else if path == "/properties.js" {
         ("200 OK", PROPERTIES.to_owned())
     } else if path == "/properties.css" {
@@ -489,7 +499,7 @@ mod tests {
 
     use mergetray_core::error::ApiError;
 
-    use super::{CANVAS_PORT, head_for_canvas, helper_for, serve};
+    use super::{CANVAS_KEY, CANVAS_PORT, head_for_canvas, helper_for, serve};
 
     fn no_styles(_: &[u8]) -> Result<String, ApiError> {
         Err(ApiError::internal("nothing to write"))
@@ -510,6 +520,24 @@ mod tests {
         let script = helper_for(4821);
         assert!(script.contains("const CANVAS_PORT = \"4821\";"));
         assert!(!script.contains(CANVAS_PORT));
+    }
+
+    #[test]
+    fn only_the_helper_and_the_canvas_share_the_key() {
+        // A page's own scripts can post to the canvas too; only the helper,
+        // run before them, knows the key the canvas checks.
+        let script = helper_for(4821);
+        assert!(!script.contains(CANVAS_KEY));
+        let key = script
+            .split_once("const KEY = \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(key, _)| key.to_owned())
+            .unwrap();
+        assert!(key.len() >= 32, "{key}");
+        let port = serve(|_| (), no_styles).unwrap();
+        let page = get(port, "/");
+        assert!(!page.contains(CANVAS_KEY));
+        assert!(page.contains(&format!("const KEY = \"{key}\";")), "{page}");
     }
 
     #[test]

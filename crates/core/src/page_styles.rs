@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -29,7 +30,8 @@ pub struct StyleRule {
     /// Which one it is, among rules in the stylesheet with the same path.
     pub index: u32,
     /// Sides and corners that are 0 here unless this rule sets them, so a
-    /// shorthand may say so.
+    /// shorthand may say so; and `border-image` when nothing sets it here, so
+    /// `border`, which takes it out, may be written.
     #[serde(default)]
     pub zero: Vec<String>,
 }
@@ -50,6 +52,10 @@ pub struct StyleChange {
 pub struct WrittenStyles {
     pub original: String,
     pub current: String,
+    /// The commit the worktree was at when `original` was read. A commit
+    /// since then is where putting back stops.
+    #[serde(default)]
+    pub head: Option<String>,
 }
 
 /// A rule after its styles were written.
@@ -62,6 +68,10 @@ pub struct StyleEdit {
     /// The line the rule starts on.
     pub line: u32,
     pub styles: WrittenStyles,
+    /// Properties asked for again as they were written before, though someone
+    /// has changed them since, so theirs stayed. They're no longer the page's.
+    #[serde(default)]
+    pub skipped: Vec<String>,
 }
 
 /// What's been changed in a rule and can still be put back.
@@ -80,6 +90,8 @@ struct Logged {
     /// What the page said it had written before, when it knew.
     before: Option<WrittenStyles>,
     styles: WrittenStyles,
+    /// The changes that weren't written, because someone else's stayed.
+    skipped: Vec<String>,
 }
 
 enum Item {
@@ -364,30 +376,6 @@ const FAMILIES: &[Family] = &[
         parts: &["top", "right", "bottom", "left"],
     },
     Family {
-        name: "margin-block",
-        parts: &["margin-top", "margin-bottom"],
-    },
-    Family {
-        name: "margin-inline",
-        parts: &["margin-left", "margin-right"],
-    },
-    Family {
-        name: "padding-block",
-        parts: &["padding-top", "padding-bottom"],
-    },
-    Family {
-        name: "padding-inline",
-        parts: &["padding-left", "padding-right"],
-    },
-    Family {
-        name: "inset-block",
-        parts: &["top", "bottom"],
-    },
-    Family {
-        name: "inset-inline",
-        parts: &["left", "right"],
-    },
-    Family {
         name: "border-radius",
         parts: &[
             "border-top-left-radius",
@@ -504,6 +492,22 @@ fn covers(name: &str, property: &str) -> bool {
     if Family::named(name, property).is_some() {
         return true;
     }
+    // Which sides `inline` and `block` mean depends on the page's direction
+    // and writing mode, so they may set any of them.
+    let logical = ["margin", "padding", "inset"].into_iter().find(|base| {
+        name.strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with("-inline") || rest.starts_with("-block"))
+    });
+    if let Some(base) = logical {
+        let side = if base == "inset" {
+            Some(property)
+        } else {
+            property
+                .strip_prefix(base)
+                .and_then(|rest| rest.strip_prefix('-'))
+        };
+        return side.is_some_and(|side| ["top", "right", "bottom", "left"].contains(&side));
+    }
     match name {
         "border" => property.starts_with("border-") && !property.ends_with("-radius"),
         "flex-flow" => matches!(property, "flex-direction" | "flex-wrap"),
@@ -570,13 +574,15 @@ fn apply(body: &str, changes: &[StyleChange], zero: &[String]) -> Result<String,
         };
         let value = &short(property, value);
         let declarations = declared(&body);
-        let own = declarations.iter().rposition(|one| one.name == *property);
-        let over = declarations
+        // The one that wins: the last `!important` one, or else the last.
+        let setting = |one: &&Declaration| one.name == *property || covers(&one.name, property);
+        let last = declarations
             .iter()
-            .rposition(|one| covers(&one.name, property));
-        let last = own.max(over).and_then(|at| declarations.get(at));
+            .filter(setting)
+            .rfind(|one| one.important)
+            .or_else(|| declarations.iter().rfind(setting));
         if let Some(one) = last {
-            let replacement = if own > over {
+            let replacement = if one.name == *property {
                 Some(value.clone())
             } else {
                 Family::named(&one.name, property).and_then(|family| {
@@ -605,7 +611,10 @@ fn apply(body: &str, changes: &[StyleChange], zero: &[String]) -> Result<String,
     for family in FAMILIES {
         body = together(body, family, changes, zero);
     }
-    Ok(one_border(body, changes))
+    if zero.iter().any(|one| one == "border-image") {
+        body = one_border(body, changes);
+    }
+    Ok(body)
 }
 
 /// A value without what it can do without: `0` for `0px`, `#FFF` for `#FFFFFF`.
@@ -726,7 +735,8 @@ fn merge(body: &str, declarations: &[&Declaration], line: &str) -> String {
 }
 
 /// `body` with a border's width, style, and color as one `border`, when all
-/// sides are alike and a change was to one of them.
+/// sides are alike and a change was to one of them. Only for an element with
+/// no `border-image`, which `border` takes out.
 fn one_border(body: String, changes: &[StyleChange]) -> String {
     const PARTS: [&str; 3] = ["border-width", "border-style", "border-color"];
     let asked = |name: &str| changes.iter().any(|change| covers(name, &change.property));
@@ -814,38 +824,65 @@ fn cut(body: &str, one: &Declaration) -> String {
     body
 }
 
+/// The last value `body` declares for `name`, and whether it's `!important`.
+fn value_of(body: &str, name: &str) -> Option<(String, bool)> {
+    declared(body)
+        .iter()
+        .rfind(|one| one.name == name)
+        .map(|one| (text(body, &one.value), one.important))
+}
+
 /// `now`, the contents of a rule, with what `written` changed put back, except
-/// for values that have changed again since.
-fn without(now: &str, written: &WrittenStyles) -> String {
-    if now == written.current {
+/// for values that have changed again since, or that are in `committed`, the
+/// rule as a commit since `written` has it.
+fn without(now: &str, written: &WrittenStyles, committed: Option<&str>) -> String {
+    if now == written.current && committed.is_none() {
         return written.original.clone();
     }
-    let value = |body: &str, name: &str| {
-        declared(body)
-            .iter()
-            .rfind(|one| one.name == name)
-            .map(|one| (text(body, &one.value), one.important))
-    };
+    let value = value_of;
     let mut now = now.to_owned();
     for Declaration { name, .. } in declared(&written.current) {
         let ours = value(&written.current, &name);
         let before = value(&written.original, &name);
-        if ours == before || value(&now, &name) != ours {
+        let kept = committed.is_some_and(|committed| value(committed, &name) == ours);
+        if ours == before || value(&now, &name) != ours || kept {
             continue;
         }
         let declarations = declared(&now);
         let Some(one) = declarations.iter().rfind(|one| one.name == name) else {
             continue;
         };
-        if let Some((value, _)) = before {
-            now.replace_range(one.value.clone(), &value);
-        } else {
-            now = cut(&now, one);
+        let count = |body: &str| declared(body).iter().filter(|one| one.name == name).count();
+        // Added to win over something else: the original is still there.
+        let added = count(&written.current) > count(&written.original)
+            && count(&now) == count(&written.current);
+        match before {
+            Some((value, important)) if !added => {
+                // How it wins goes back too.
+                let tail = if one.closed {
+                    one.end.saturating_sub(1)
+                } else {
+                    one.end
+                };
+                let range = if important == one.important {
+                    one.value.clone()
+                } else {
+                    one.value.start..tail
+                };
+                let important = if important && !one.important {
+                    " !important"
+                } else {
+                    ""
+                };
+                now.replace_range(range, &format!("{value}{important}"));
+            }
+            _ => now = cut(&now, one),
         }
     }
-    // What was taken out goes back, unless it's been set again.
+    // What was taken out goes back, unless it's been set again or committed out.
     for Declaration { name, .. } in declared(&written.original) {
-        if value(&written.current, &name).is_some() || value(&now, &name).is_some() {
+        let kept = committed.is_some_and(|committed| value(committed, &name).is_none());
+        if value(&written.current, &name).is_some() || value(&now, &name).is_some() || kept {
             continue;
         }
         if let Some((value, important)) = value(&written.original, &name) {
@@ -858,6 +895,25 @@ fn without(now: &str, written: &WrittenStyles) -> String {
         }
     }
     now
+}
+
+/// The properties `changes` ask for as `written` left them, though someone has
+/// changed them in `now` since. The page asks again for everything it changed,
+/// so these aren't new; the other change stays.
+fn changed_since(now: &str, written: &WrittenStyles, changes: &[StyleChange]) -> Vec<String> {
+    let value = |body: &str, name: &str| value_of(body, name).map(|(value, _)| value);
+    changes
+        .iter()
+        .filter(|change| {
+            let ours = value(&written.current, &change.property);
+            let asked = change
+                .value
+                .as_ref()
+                .map(|value| short(&change.property, value));
+            ours == asked && value(now, &change.property) != ours
+        })
+        .map(|change| change.property.clone())
+        .collect()
 }
 
 /// `end`, or the end of the last comment after it on its line, which belongs to it.
@@ -958,6 +1014,9 @@ fn trail(writes: &[Logged], committed: Option<&str>) -> Option<StyleEdits> {
             }
             _ => earlier.clear(),
         }
+        edits
+            .changes
+            .retain(|one| !write.skipped.contains(&one.property));
         if said != Some(&start) {
             start.clone_from(&write.styles.original);
         }
@@ -969,6 +1028,43 @@ fn trail(writes: &[Logged], committed: Option<&str>) -> Option<StyleEdits> {
         found = Some(edits);
     }
     found
+}
+
+/// The commit the worktree is at, when it has one.
+fn head(reader: &Reader<'_>) -> Option<String> {
+    reader
+        .command(&["rev-parse", "--verify", "--quiet", "HEAD"])
+        .run()
+        .ok()
+        .map(|shown| shown.stdout.trim().to_owned())
+        .filter(|head| !head.is_empty())
+}
+
+/// What's between a rule's braces in a commit.
+fn rule_at(reader: &Reader<'_>, commit: &str, file: &str, rule: &StyleRule) -> Option<String> {
+    let shown = reader
+        .command(&["show", &format!("{commit}:{file}")])
+        .run()
+        .ok()?;
+    let (_, body) = find(&shown.stdout, rule)?;
+    Some(text(&shown.stdout, &body))
+}
+
+/// The rule as committed, when a commit since `written` changed it.
+fn committed_since(
+    reader: &Reader<'_>,
+    file: &str,
+    rule: &StyleRule,
+    written: &WrittenStyles,
+    head: Option<&str>,
+) -> Option<String> {
+    let then = written.head.as_deref()?;
+    let now = head?;
+    if then == now {
+        return None;
+    }
+    let committed = rule_at(reader, now, file, rule)?;
+    (rule_at(reader, then, file, rule).as_ref() != Some(&committed)).then_some(committed)
 }
 
 /// How many folders and names two paths end with in common.
@@ -1011,6 +1107,7 @@ impl Core {
             git: self.git()?,
             worktree: &root,
         };
+        let head = head(&reader);
         let mut edits = Vec::new();
         for writes in rules {
             let Some(rule) = writes.last().map(|write| &write.rule) else {
@@ -1024,22 +1121,39 @@ impl Core {
                 continue;
             };
             let now = text(&source, &body);
-            let committed = reader
-                .command(&["show", &format!("HEAD:{file}")])
-                .run()
-                .ok()
-                .and_then(|shown| {
-                    let (_, body) = find(&shown.stdout, rule)?;
-                    Some(text(&shown.stdout, &body))
-                });
+            let committed = head
+                .as_deref()
+                .and_then(|head| rule_at(&reader, head, &file, rule));
             if committed.as_ref() == Some(&now) {
                 continue;
             }
-            if let Some(found) = trail(&writes, committed.as_deref())
-                && without(&now, &found.written) != now
-            {
-                edits.push(found);
+            let Some(mut found) = trail(&writes, committed.as_deref()) else {
+                continue;
+            };
+            let since = committed_since(&reader, &file, rule, &found.written, head.as_deref());
+            if without(&now, &found.written, since.as_deref()) == now {
+                continue;
             }
+            // What's committed as the page has it can't be put back. Nor can a
+            // removal `without` leaves out: one the original lacks too, or one
+            // committed since the write. A shorthand sets its longhands too.
+            if let Some(committed) = &committed {
+                let sets = |body: &str, property: &str| {
+                    declared(body)
+                        .iter()
+                        .any(|one| one.name == property || covers(&one.name, property))
+                };
+                found.changes.retain(|change| {
+                    if change.value.is_none() {
+                        let original = sets(&found.written.original, &change.property);
+                        let theirs = sets(committed, &change.property);
+                        return original && (theirs || since.is_none());
+                    }
+                    let theirs = value_of(committed, &change.property);
+                    theirs.is_none() || theirs != value_of(&found.written.current, &change.property)
+                });
+            }
+            edits.push(found);
         }
         Ok(edits)
     }
@@ -1055,6 +1169,15 @@ impl Core {
         changes: &[StyleChange],
         written: Option<&WrittenStyles>,
     ) -> Result<ActionOutcome, CoreError> {
+        // Several rules can change at once; each write waits for the last.
+        let turn = Arc::clone(
+            self.style_writes
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)?
+                .entry(stream_id)
+                .or_default(),
+        );
+        let _turn = turn.lock().map_err(|_poisoned| CoreError::LockPoisoned)?;
         let _preparing = self.begin_preparing(stream_id)?;
         let environment = self
             .code_checkout(stream_id)?
@@ -1069,11 +1192,23 @@ impl Core {
         let (start, body) = find(&source, rule)
             .ok_or_else(|| CoreError::invalid(format!("This rule isn't in {file}.")))?;
         let now = text(&source, &body);
-        let original = match written {
-            Some(written) => without(&now, written),
-            None => now.clone(),
+        let head = head(&reader);
+        let (original, skipped) = match written {
+            Some(written) => {
+                let committed = committed_since(&reader, &file, rule, written, head.as_deref());
+                (
+                    without(&now, written, committed.as_deref()),
+                    changed_since(&now, written, changes),
+                )
+            }
+            None => (now.clone(), Vec::new()),
         };
-        let current = apply(&original, changes, &rule.zero)?;
+        let kept: Vec<StyleChange> = changes
+            .iter()
+            .filter(|change| !skipped.contains(&change.property))
+            .cloned()
+            .collect();
+        let current = apply(&original, &kept, &rule.zero)?;
         if current != now {
             let mut next = source.clone();
             next.replace_range(body, &current);
@@ -1088,7 +1223,12 @@ impl Core {
         let edit = StyleEdit {
             file,
             line: u32::try_from(line).unwrap_or(u32::MAX),
-            styles: WrittenStyles { original, current },
+            styles: WrittenStyles {
+                original,
+                current,
+                head,
+            },
+            skipped,
         };
         self.commit(id, |_tx| {
             Ok(ActionOutcome::PageStylesEdited { stream_id, edit })
@@ -1127,6 +1267,7 @@ fn logged(conn: &rusqlite::Connection, stream_id: StreamId) -> Result<Vec<Logged
             changes,
             before: written,
             styles: edit.styles,
+            skipped: edit.skipped,
         });
     }
     Ok(writes)
@@ -1271,6 +1412,29 @@ mod tests {
     }
 
     #[test]
+    fn changes_the_declaration_that_wins() {
+        // `!important` wins over what comes after it.
+        assert_eq!(
+            changed("color: red !important; color: blue;", &[("color", "green")]),
+            "color: green !important; color: blue;"
+        );
+        assert_eq!(
+            changed(
+                "margin: 0 !important; margin-top: 2px;",
+                &[("margin-top", "4px")]
+            ),
+            "margin: 4px 0 0 !important; margin-top: 2px;"
+        );
+        assert_eq!(
+            changed(
+                "margin-top: 1px !important; margin: 0;",
+                &[("margin-top", "4px")]
+            ),
+            "margin-top: 4px !important; margin: 0;"
+        );
+    }
+
+    #[test]
     fn adds_what_the_rule_does_not_set_yet_in_its_own_layout() {
         assert_eq!(
             changed(
@@ -1358,7 +1522,7 @@ mod tests {
         // Another rule may set the left and right, so leave them to it.
         assert_eq!(
             changed(body, &ends),
-            "\n  color: red;\n  padding-block: 12px;\n"
+            "\n  color: red;\n  padding-top: 12px;\n  padding-bottom: 12px;\n"
         );
         assert_eq!(
             shortened(body, &[("padding-top", "12px")], &PADDING),
@@ -1371,7 +1535,7 @@ mod tests {
                 &[("padding-top", "")],
                 &PADDING
             ),
-            "\n  padding-inline: 2px;\n  padding-bottom: 3px;\n"
+            "\n  padding-right: 2px;\n  padding-bottom: 3px;\n  padding-left: 2px;\n"
         );
     }
 
@@ -1386,10 +1550,6 @@ mod tests {
             shortened(body, &[("color", "blue")], &PADDING),
             body.replace("red", "blue")
         );
-        assert_eq!(
-            changed("\n  padding-block: 12px;\n", &[("padding-top", "4px")]),
-            "\n  padding-block: 4px 12px;\n"
-        );
         // Not when that would lose a comment or change what wins.
         let noted = "\n  padding-top: 12px; /* why */\n";
         assert_eq!(
@@ -1400,6 +1560,34 @@ mod tests {
         assert_eq!(
             shortened(loud, &[("padding-bottom", "4px")], &PADDING),
             "\n  padding-top: 12px !important;\n  padding-bottom: 4px;\n"
+        );
+    }
+
+    #[test]
+    fn logical_sides_are_left_as_written() {
+        // Which side `inline` and `block` mean depends on the page's direction
+        // and writing mode, so a side is set after them, never in them.
+        assert_eq!(
+            changed("margin-inline: 2px 4px;", &[("margin-left", "9px")]),
+            "margin-inline: 2px 4px; margin-left: 9px;"
+        );
+        assert_eq!(
+            changed("\n  padding-block: 12px;\n", &[("padding-top", "4px")]),
+            "\n  padding-block: 12px;\n  padding-top: 4px;\n"
+        );
+        // Nor are sides on either side of one written together past it.
+        let body = "\n  padding-top: 1px;\n  padding-inline: 2px;\n  padding-bottom: 1px;\n";
+        assert_eq!(
+            shortened(body, &[("padding-left", "3px")], &PADDING),
+            "\n  padding-top: 1px;\n  padding-inline: 2px;\n  padding-bottom: 1px;\n  padding-left: 3px;\n"
+        );
+        assert_eq!(
+            shortened(
+                "\n  inset-inline: 0;\n",
+                &[("top", "0"), ("bottom", "0")],
+                &[]
+            ),
+            "\n  inset-inline: 0;\n  top: 0;\n  bottom: 0;\n"
         );
     }
 
@@ -1418,7 +1606,15 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.as_str(), *value))
             .collect();
-        assert_eq!(changed("", &all), " border: 2px solid #F00; ");
+        assert_eq!(
+            shortened("", &all, &["border-image"]),
+            " border: 2px solid #F00; "
+        );
+        // `border` also takes out a `border-image` that another rule may set.
+        assert_eq!(
+            changed("", &all),
+            " border-width: 2px; border-style: solid; border-color: #F00; "
+        );
         assert_eq!(
             changed("", all.get(..8).unwrap()),
             " border-width: 2px; border-style: solid; "
@@ -1445,7 +1641,7 @@ mod tests {
         // The other sides stay.
         assert_eq!(
             changed(body, &[("margin-top", "")]),
-            "\n  color: red; /* why */\n  margin-inline: 2px;\n  margin-bottom: 3px;\n  border: 1px solid;\n"
+            "\n  color: red; /* why */\n  margin-right: 2px;\n  margin-bottom: 3px;\n  margin-left: 2px;\n  border: 1px solid;\n"
         );
         let sides = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
         assert_eq!(
@@ -1471,12 +1667,45 @@ mod tests {
         let written = WrittenStyles {
             original: original.to_owned(),
             current: current.clone(),
+            head: None,
         };
-        assert_eq!(without(&current, &written), original);
+        assert_eq!(without(&current, &written, None), original);
         let theirs = current.replace("top: 0", "top: 9px");
         assert_eq!(
-            without(&theirs, &written),
+            without(&theirs, &written, None),
             "\n  top: 9px;\n  color: red;\n  margin: 1px 2px;\n"
+        );
+    }
+
+    #[test]
+    fn resetting_puts_back_what_wins_too() {
+        // An override added after what it beats goes; the original stays.
+        let original = "\n  background-color: red;\n  background: none !important;\n  top: 0;\n";
+        let current = changed(original, &[("background-color", "blue")]);
+        assert_eq!(
+            current,
+            "\n  background-color: red;\n  background: none !important;\n  top: 0;\n  background-color: blue !important;\n"
+        );
+        let written = WrittenStyles {
+            original: original.to_owned(),
+            current: current.clone(),
+            head: None,
+        };
+        let theirs = current.replace("top: 0", "top: 9px");
+        assert_eq!(
+            without(&theirs, &written, None),
+            original.replace("top: 0", "top: 9px")
+        );
+        // A value changed along with how it wins gets both back.
+        let original = "\n  color: red;\n  top: 0;\n";
+        let written = WrittenStyles {
+            original: original.to_owned(),
+            current: "\n  color: blue !important;\n  top: 0;\n".to_owned(),
+            head: None,
+        };
+        assert_eq!(
+            without("\n  color: blue !important;\n  top: 9px;\n", &written, None),
+            "\n  color: red;\n  top: 9px;\n"
         );
     }
 

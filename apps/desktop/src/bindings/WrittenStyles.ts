@@ -3,4 +3,9 @@
 /**
  * What's between a rule's braces, before any change and as last written.
  */
-export type WrittenStyles = { original: string, current: string, };
+export type WrittenStyles = { original: string, current: string, 
+/**
+ * The commit the worktree was at when `original` was read. A commit
+ * since then is where putting back stops.
+ */
+head: string | null, };

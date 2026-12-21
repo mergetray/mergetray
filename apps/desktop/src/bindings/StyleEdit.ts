@@ -12,4 +12,9 @@ file: string,
 /**
  * The line the rule starts on.
  */
-line: number, styles: WrittenStyles, };
+line: number, styles: WrittenStyles, 
+/**
+ * Properties asked for again as they were written before, though someone
+ * has changed them since, so theirs stayed. They're no longer the page's.
+ */
+skipped: Array<string>, };

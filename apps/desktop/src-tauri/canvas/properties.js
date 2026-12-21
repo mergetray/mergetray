@@ -205,9 +205,11 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       send(changes, true);
     };
     const nudge = (from, by) => {
-      const parts = number(from) ?? (step ? ["", "0", ""] : null);
+      // An angle is shown in degrees, as `90°`.
+      const degrees = /°\s*$/.test(from);
+      const parts = number(from.replace(/°\s*$/, "")) ?? (step ? ["", "0", ""] : null);
       if (!parts) return null;
-      return round(Math.min(high, Math.max(low, Number(parts[1]) + by))) + parts[2];
+      return round(Math.min(high, Math.max(low, Number(parts[1]) + by))) + (degrees ? "°" : parts[2]);
     };
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !(tall && event.shiftKey)) {
@@ -1265,20 +1267,24 @@ window.createCode = ({ ask, stream, page }) => {
     const host = URL.canParse(page()) ? new URL(page()).hostname : "";
     return /^(.+\.)?localhost$|^127\.0\.0\.1$/.test(host);
   };
-  async function post(body) {
+  async function post(body, keepalive = false) {
     const answer = await fetch("/styles", {
       method: "POST",
       headers: { "X-Canvas": "1" },
       body: JSON.stringify({ streamId: stream(), ...body }),
+      keepalive,
     });
     if (!answer.ok) throw new Error(await answer.text());
     return answer.json();
   }
-  /** Tells the page what can be put back. */
+  /** Tells the page what can be put back. Only a page from this Mac gets the
+   * stream's changes; another site in the frame could read them. */
   const tell = () =>
     ask({
       type: "edited",
-      rules: [...books.values()].filter(({ changes }) => changes.size).map(({ rule, changes }) => ({ rule, names: [...changes.keys()], values: [...changes.values()] })),
+      rules: local()
+        ? [...books.values()].filter(({ changes }) => changes.size).map(({ rule, changes }) => ({ rule, names: [...changes.keys()], values: [...changes.values()] }))
+        : [],
     });
 
   // What was written before this canvas opened, so it can still be put back.
@@ -1318,10 +1324,26 @@ window.createCode = ({ ask, stream, page }) => {
       book.element = selected;
       shared = others > 0 ? { others, name: path.at(-1) } : null;
       clearTimeout(book.timer);
+      book.due = true;
       book.timer = setTimeout(() => save(book), PAUSE);
     }
     draw();
   }
+  /** The request that writes what's changed in `book`. */
+  const asking = (book) => ({
+    rule: book.rule,
+    changes: [...book.changes].map(([property, value]) => ({ property, value: value === "" ? null : value })),
+    written: book.written,
+  });
+  // A reload or a way out ends the pause before a write. Send what's left anyway.
+  addEventListener("pagehide", () => {
+    for (const book of books.values()) {
+      if (!book.due && !book.again) continue;
+      clearTimeout(book.timer);
+      book.due = book.again = false;
+      post(asking(book), true).catch(() => {});
+    }
+  });
 
   async function save(book) {
     if (book.saving) {
@@ -1330,11 +1352,13 @@ window.createCode = ({ ask, stream, page }) => {
     }
     book.saving = true;
     await opened;
+    book.due = false;
     const sent = new Map(book.changes);
     try {
-      const changes = [...sent].map(([property, value]) => ({ property, value: value === "" ? null : value }));
-      const { styles } = await post({ rule: book.rule, changes, written: book.written });
+      const { styles, skipped = [] } = await post(asking(book));
       book.written = styles;
+      // Someone changed these since; theirs stays, so they're no longer this page's.
+      for (const name of skipped) if (book.changes.get(name) === sent.get(name)) book.changes.delete(name);
       if (styles.current === styles.original)
         for (const [name, value] of sent) if (book.changes.get(name) === value) book.changes.delete(name);
       if (!book.changes.size) book.written = null;

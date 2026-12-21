@@ -321,6 +321,7 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/mergetray-check.XXXXXX")
 lane_pids=""
+lane_pid_list=""
 stop_lanes() {
   for pid in $lane_pids; do
     kill -TERM -- "-$pid" 2>/dev/null || true
@@ -506,7 +507,31 @@ start_lane() {
     mv "$work/$lane.status.tmp" "$work/$lane.status"
   } &
   lane_pids="$lane_pids $!"
+  lane_pid_list="$lane_pid_list $lane:$!"
   set +m
+}
+
+# lane_status LANE: prints LANE's exit status, or nothing while it's still
+# running. A lane that ended without recording one (say, the disk was full)
+# failed.
+lane_status() {
+  local lane=$1 entry pid=""
+  if [ -f "$work/$lane.status" ]; then
+    cat "$work/$lane.status"
+    return
+  fi
+  for entry in $lane_pid_list; do
+    if [ "${entry%%:*}" = "$lane" ]; then pid=${entry#*:}; fi
+  done
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    # It may have recorded one just before ending.
+    if [ -f "$work/$lane.status" ]; then
+      cat "$work/$lane.status"
+    else
+      echo "The $lane checks ended without recording a result." >&2
+      echo 1
+    fi
+  fi
 }
 
 # finish: prints the summary of failed steps and exits.
@@ -537,7 +562,7 @@ if [ -n "$selected_lanes" ]; then
     start_lane "$lane"
     wait $lane_pids || true
     lane_pids=""
-    status=$(cat "$work/$lane.status")
+    status=$(lane_status "$lane")
     if [ "$status" -eq 0 ] && { [ "$lane" = rust ] || [ "$lane" = rust-core ]; }; then
       copy_bindings
       check "bindings are committed and current" bindings_current || status=$?
@@ -572,10 +597,11 @@ remaining="rust js"
 while [ -n "$remaining" ]; do
   still=""
   for lane in $remaining; do
-    if [ -f "$work/$lane.status" ]; then
+    status=$(lane_status "$lane")
+    if [ -n "$status" ]; then
       printf '\n\033[1;34m━━ %s checks ━━\033[0m\n' "$(title "$lane")"
       cat "$work/$lane.log"
-      if [ "$(cat "$work/$lane.status")" != 0 ]; then
+      if [ "$status" != 0 ]; then
         failed_lanes="$failed_lanes $lane"
       fi
     else
