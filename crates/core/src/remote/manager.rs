@@ -18,8 +18,9 @@ use crate::ids::{DeviceId, StreamId};
 use crate::pulls::PullRequest;
 use crate::queries::StreamSummary;
 use crate::remote::client::{
-    ClientOptions, RemoteClient, RemoteClientError, RemoteClientIdentity, RemoteClientNotice,
-    RemoteDisconnect, resolve_host_dial_address, resolve_tailscale_peer_address,
+    ClientOptions, DialCancel, RemoteClient, RemoteClientError, RemoteClientIdentity,
+    RemoteClientNotice, RemoteDisconnect, resolve_host_dial_address,
+    resolve_tailscale_peer_address,
 };
 use crate::remote::protocol::{DisconnectCode, HelloErrorCode};
 use crate::remote_access::{
@@ -211,6 +212,7 @@ struct HostSharedState {
     active: Option<(u64, Arc<RemoteClient>)>,
     cache: HostCache,
     focused_stream: Option<StreamId>,
+    focus_seq: u64,
     commands: Vec<HostCommand>,
     disconnected_notice: Option<(u64, RemoteDisconnect)>,
     stopping: bool,
@@ -219,10 +221,42 @@ struct HostSharedState {
 struct HostEntry {
     device_id: DeviceId,
     state: Mutex<HostSharedState>,
+    /// Serializes `FocusStream` requests (live and reconnect replays) so an
+    /// older refocus thread cannot overwrite a newer focus update on the host.
+    /// Lock ordering: always `focus_sync` before `state`.
+    focus_sync: Mutex<()>,
     wake: Condvar,
-    cancel_dial: Arc<AtomicBool>,
+    cancel_dial: Arc<DialCancel>,
     next_conn_gen: AtomicU64,
     thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn shutdown_api_error() -> ApiError {
+    ApiError {
+        kind: ApiErrorKind::Tool,
+        message: "Remote access manager is shutting down.".to_owned(),
+        detail: None,
+        existing_stream_id: None,
+        existing_repository_id: None,
+    }
+}
+
+fn settle_stopped_commands(commands: Vec<HostCommand>) {
+    for command in commands {
+        match command {
+            HostCommand::ConnectNow { reply } => {
+                let _sent = reply.send(Err(shutdown_api_error()));
+            }
+            HostCommand::InstallPaired { client, reply, .. } => {
+                client.close();
+                drop(reply);
+            }
+            HostCommand::DisconnectNow { reply } => {
+                drop(reply);
+            }
+            HostCommand::CredentialsChanged(_) | HostCommand::Stop => {}
+        }
+    }
 }
 
 impl HostEntry {
@@ -247,20 +281,26 @@ impl HostEntry {
     }
 
     fn send_command(&self, command: HostCommand) {
-        let client_to_close = if let Ok(mut locked) = self.state.lock() {
-            let client = if matches!(command, HostCommand::Stop) {
+        let (client_to_close, rejected_commands) = if let Ok(mut locked) = self.state.lock() {
+            if matches!(command, HostCommand::Stop) {
                 locked.stopping = true;
-                self.cancel_dial.store(true, Ordering::Release);
-                locked.active.take().map(|(_, client)| client)
+                self.cancel_dial.cancel();
+                let client = locked.active.take().map(|(_, client)| client);
+                let queued = std::mem::take(&mut locked.commands);
+                locked.commands.push(command);
+                self.wake.notify_all();
+                (client, queued)
+            } else if locked.stopping {
+                (None, vec![command])
             } else {
-                None
-            };
-            locked.commands.push(command);
-            self.wake.notify_all();
-            client
+                locked.commands.push(command);
+                self.wake.notify_all();
+                (None, Vec::new())
+            }
         } else {
-            None
+            (None, vec![command])
         };
+        settle_stopped_commands(rejected_commands);
         if let Some(client) = client_to_close {
             client.close();
         }
@@ -332,6 +372,25 @@ struct ManagerInner {
     /// live client is installed before reconciliation runs for that device.
     reconcile_lock: Mutex<()>,
     stopping: Arc<AtomicBool>,
+    cancel_pair: Arc<DialCancel>,
+}
+
+/// Ensures any host supervisors started during [`RemoteClientManager::start`]
+/// are stopped and joined if a later startup step returns an error.
+struct StartupGuard(Option<Arc<ManagerInner>>);
+
+impl StartupGuard {
+    fn disarm(&mut self) {
+        let _disarmed = self.0.take();
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.take() {
+            inner.shutdown_all_hosts();
+        }
+    }
 }
 
 /// Manages outbound WebSocket connections to all saved remote hosts, handling
@@ -366,7 +425,9 @@ impl RemoteClientManager {
             hosts: Mutex::new(HashMap::new()),
             reconcile_lock: Mutex::new(()),
             stopping: Arc::new(AtomicBool::new(false)),
+            cancel_pair: Arc::new(DialCancel::default()),
         });
+        let mut startup_guard = StartupGuard(Some(Arc::clone(&inner)));
         inner.reconcile_saved_hosts()?;
 
         let worker_inner = Arc::clone(&inner);
@@ -394,6 +455,7 @@ impl RemoteClientManager {
                 CoreError::Invalid(format!("Could not start remote client reconciler: {error}"))
             })?;
 
+        startup_guard.disarm();
         Ok(Self {
             inner,
             reconciler: Mutex::new(Some(reconciler)),
@@ -489,7 +551,7 @@ impl RemoteClientManager {
             code,
             self.inner.options.client,
             on_notice,
-            &self.inner.stopping,
+            &self.inner.cancel_pair,
         )
         .map_err(|error| error.to_api_error())?;
 
@@ -661,17 +723,24 @@ impl RemoteClientManager {
     pub fn request(&self, device_id: DeviceId, request: Request) -> Result<Response, ApiError> {
         let entry = self.require_host_entry(device_id)?;
 
-        // Remember stream focus per remote host so it is re-applied after reconnect.
-        if let Request::FocusStream { stream_id } = &request
-            && let Ok(mut locked) = entry.state.lock()
-        {
-            locked.focused_stream = *stream_id;
-        }
+        // Serialize `FocusStream` requests with reconnect focus replays so a
+        // delayed replay cannot overwrite a newer focus update on the host.
+        let _focus_guard = if matches!(request, Request::FocusStream { .. }) {
+            Some(entry.focus_sync.lock().map_err(|_poison| {
+                ApiError::internal("Remote focus lock was poisoned.".to_owned())
+            })?)
+        } else {
+            None
+        };
 
         let (active_client, host_name, state_snapshot, cached_fallback) = {
-            let locked = entry.state.lock().map_err(|_poison| {
+            let mut locked = entry.state.lock().map_err(|_poison| {
                 ApiError::internal("Remote host lock was poisoned.".to_owned())
             })?;
+            if let Request::FocusStream { stream_id } = &request {
+                locked.focused_stream = *stream_id;
+                locked.focus_seq = locked.focus_seq.wrapping_add(1);
+            }
             let fallback = cached_response_for(&request, &locked.cache);
             (
                 locked.active.as_ref().map(|(_, client)| Arc::clone(client)),
@@ -725,20 +794,7 @@ impl RemoteClientManager {
 
     /// Stops all remote connections, wakes background supervisors, and joins all threads.
     pub fn shutdown(&self) {
-        self.inner.stopping.store(true, Ordering::Release);
-        self.inner.core.remote_hub.notify_remote_hosts_changed();
-
-        let entries: Vec<Arc<HostEntry>> = self
-            .inner
-            .hosts
-            .lock()
-            .map_or_default(|mut map| map.drain().map(|(_, entry)| entry).collect());
-        for entry in &entries {
-            entry.send_command(HostCommand::Stop);
-        }
-        for entry in entries {
-            entry.stop_and_join();
-        }
+        self.inner.shutdown_all_hosts();
 
         let reconciler = self.reconciler.lock().ok().and_then(|mut slot| slot.take());
         if let Some(handle) = reconciler
@@ -768,6 +824,23 @@ impl Drop for RemoteClientManager {
 }
 
 impl ManagerInner {
+    fn shutdown_all_hosts(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.cancel_pair.cancel();
+        self.core.remote_hub.notify_remote_hosts_changed();
+
+        let entries: Vec<Arc<HostEntry>> = self
+            .hosts
+            .lock()
+            .map_or_default(|mut map| map.drain().map(|(_, entry)| entry).collect());
+        for entry in &entries {
+            entry.send_command(HostCommand::Stop);
+        }
+        for entry in entries {
+            entry.stop_and_join();
+        }
+    }
+
     fn reconcile_saved_hosts(self: &Arc<Self>) -> Result<(), CoreError> {
         let _guard = self
             .reconcile_lock
@@ -851,12 +924,14 @@ impl ManagerInner {
                 active,
                 cache: HostCache::default(),
                 focused_stream: None,
+                focus_seq: 0,
                 commands: Vec::new(),
                 disconnected_notice: None,
                 stopping: false,
             }),
+            focus_sync: Mutex::new(()),
             wake: Condvar::new(),
-            cancel_dial: Arc::new(AtomicBool::new(false)),
+            cancel_dial: Arc::new(DialCancel::default()),
             next_conn_gen: AtomicU64::new(initial_gen),
             thread: Mutex::new(None),
         });
@@ -1225,17 +1300,32 @@ fn set_host_state(
     }
 }
 
-fn reapply_focus_if_needed(entry: &HostEntry, client: &Arc<RemoteClient>) {
-    let focused = entry
-        .state
-        .lock()
-        .ok()
-        .and_then(|locked| locked.focused_stream);
-    if let Some(stream_id) = focused {
+fn reapply_focus_if_needed(entry: &Arc<HostEntry>, client: &Arc<RemoteClient>, conn_gen: u64) {
+    let snapshot = entry.state.lock().ok().and_then(|locked| {
+        locked
+            .focused_stream
+            .map(|stream_id| (locked.focus_seq, stream_id))
+    });
+    if let Some((expected_seq, stream_id)) = snapshot {
+        let entry = Arc::clone(entry);
         let client = Arc::clone(client);
         let _spawned = thread::Builder::new()
             .name(format!("remote-refocus-{}", entry.device_id))
             .spawn(move || {
+                let Ok(_focus_guard) = entry.focus_sync.lock() else {
+                    return;
+                };
+                let still_current = entry.state.lock().is_ok_and(|locked| {
+                    locked.focus_seq == expected_seq
+                        && locked.focused_stream == Some(stream_id)
+                        && locked
+                            .active
+                            .as_ref()
+                            .is_some_and(|(generation, _)| *generation == conn_gen)
+                });
+                if !still_current {
+                    return;
+                }
                 let _ignored = client.request(Request::FocusStream {
                     stream_id: Some(stream_id),
                 });
@@ -1372,7 +1462,7 @@ fn run_host_supervisor(
                         RemoteConnectionState::Connected { address },
                         true,
                     );
-                    reapply_focus_if_needed(entry, &client);
+                    reapply_focus_if_needed(entry, &client, conn_gen);
                     if let Ok(status) = entry.status() {
                         for waiter in pending_connect_replies.drain(..) {
                             let _sent = waiter.send(Ok(status.clone()));
@@ -1563,7 +1653,7 @@ fn run_host_supervisor(
                         RemoteConnectionState::Connected { address },
                         true,
                     );
-                    reapply_focus_if_needed(entry, &client);
+                    reapply_focus_if_needed(entry, &client, conn_gen);
                     if let Ok(status) = entry.status() {
                         for waiter in pending_connect_replies.drain(..) {
                             let _sent = waiter.send(Ok(status.clone()));
@@ -1704,23 +1794,22 @@ fn run_host_supervisor(
     }
 
     // Cleanup on exit.
-    let active = entry
+    let (active, queued) = entry
         .state
         .lock()
         .ok()
-        .and_then(|mut locked| locked.active.take())
-        .map(|(_, c)| c);
+        .map_or((None, Vec::new()), |mut locked| {
+            locked.stopping = true;
+            let active = locked.active.take().map(|(_, c)| c);
+            let queued = std::mem::take(&mut locked.commands);
+            (active, queued)
+        });
+    settle_stopped_commands(queued);
     if let Some(client) = active {
         client.close();
     }
     for waiter in pending_connect_replies.drain(..) {
-        let _sent = waiter.send(Err(ApiError {
-            kind: ApiErrorKind::Tool,
-            message: "Remote access manager is shutting down.".to_owned(),
-            detail: None,
-            existing_stream_id: None,
-            existing_repository_id: None,
-        }));
+        let _sent = waiter.send(Err(shutdown_api_error()));
     }
 }
 
@@ -1766,5 +1855,124 @@ mod tests {
                 "port": 47323
             })
         );
+    }
+
+    fn dummy_host_credentials() -> RemoteHostCredentials {
+        let now = Timestamp::from_millis(10_000);
+        RemoteHostCredentials {
+            host: RemoteHost {
+                device_id: DeviceId::generate(),
+                name: "Studio".to_owned(),
+                address: Some("127.0.0.1:47323".to_owned()),
+                tailscale_node_id: None,
+                paired_at: now,
+                last_connected_at: None,
+                updated_at: now,
+            },
+            token: "token-value-long-enough-1234".to_owned(),
+        }
+    }
+
+    #[test]
+    fn send_command_settles_queued_and_post_stop_replies() {
+        let creds = dummy_host_credentials();
+        let entry = HostEntry {
+            device_id: creds.host.device_id,
+            state: Mutex::new(HostSharedState {
+                host: creds.host.clone(),
+                fingerprint: CredentialFingerprint::from_credentials(&creds),
+                state: RemoteConnectionState::Connecting,
+                active: None,
+                cache: HostCache::default(),
+                focused_stream: None,
+                focus_seq: 0,
+                commands: Vec::new(),
+                disconnected_notice: None,
+                stopping: false,
+            }),
+            focus_sync: Mutex::new(()),
+            wake: Condvar::new(),
+            cancel_dial: Arc::new(DialCancel::default()),
+            next_conn_gen: AtomicU64::new(0),
+            thread: Mutex::new(None),
+        };
+
+        let (connect_tx, connect_rx) = mpsc::channel();
+        let (disconnect_tx, disconnect_rx) = mpsc::channel();
+        entry.send_command(HostCommand::ConnectNow { reply: connect_tx });
+        entry.send_command(HostCommand::DisconnectNow {
+            reply: disconnect_tx,
+        });
+
+        // Stop settles every already-queued command immediately.
+        entry.send_command(HostCommand::Stop);
+        assert!(connect_rx.try_recv().unwrap().is_err());
+        assert!(matches!(
+            disconnect_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+
+        // Commands sent after Stop are rejected and settled immediately without queueing.
+        let (late_connect_tx, late_connect_rx) = mpsc::channel();
+        let (late_disconnect_tx, late_disconnect_rx) = mpsc::channel();
+        entry.send_command(HostCommand::ConnectNow {
+            reply: late_connect_tx,
+        });
+        entry.send_command(HostCommand::DisconnectNow {
+            reply: late_disconnect_tx,
+        });
+        assert!(late_connect_rx.try_recv().unwrap().is_err());
+        assert!(matches!(
+            late_disconnect_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn startup_guard_stops_created_supervisors_and_releases_core_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = crate::tools::env::ToolPaths::from_path_env(
+            "/usr/bin:/bin",
+            crate::tools::env::PathSource::Fallback,
+            None,
+        );
+        let mut deps = crate::CoreDeps::system(tools, dir.path().to_path_buf());
+        deps.default_device_name = Some("Laptop".to_owned());
+        let core = Arc::new(Core::open_in_memory(deps).unwrap());
+        let unused = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_addr = unused.local_addr().unwrap();
+        drop(unused);
+        let _saved = core
+            .dispatch(
+                Actor::Human,
+                Action::SaveRemoteHost {
+                    device_id: DeviceId::generate(),
+                    name: "Studio".to_owned(),
+                    address: Some(closed_addr.to_string()),
+                    tailscale_node_id: None,
+                    token: Some("token-value-long-enough-1234".to_owned()),
+                },
+            )
+            .unwrap();
+
+        {
+            let inner = Arc::new(ManagerInner {
+                core: Arc::clone(&core),
+                options: RemoteManagerOptions::default(),
+                on_event: Arc::new(|_| {}),
+                hosts: Mutex::new(HashMap::new()),
+                reconcile_lock: Mutex::new(()),
+                stopping: Arc::new(AtomicBool::new(false)),
+                cancel_pair: Arc::new(DialCancel::default()),
+            });
+            let _guard = StartupGuard(Some(Arc::clone(&inner)));
+            inner.reconcile_saved_hosts().unwrap();
+            assert_eq!(inner.hosts.lock().unwrap().len(), 1);
+            // Simulate a startup error after reconciliation: `_guard` drops without `disarm()`.
+        }
+
+        // All supervisor threads must have stopped and dropped their `Arc<Core>` handles.
+        assert_eq!(Arc::strong_count(&core), 1);
+        core.shutdown();
     }
 }

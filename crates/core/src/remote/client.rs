@@ -352,17 +352,72 @@ pub fn resolve_host_dial_address(
     ))
 }
 
+/// Cancellation handle that also interrupts any blocking handshake socket I/O
+/// immediately by shutting down registered `TcpStream` handles.
+#[derive(Debug, Default)]
+pub(crate) struct DialCancel {
+    cancelled: AtomicBool,
+    next_id: AtomicU64,
+    sockets: Mutex<HashMap<u64, TcpStream>>,
+}
+
+impl DialCancel {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let pending: Vec<TcpStream> = self
+            .sockets
+            .lock()
+            .map_or_default(|mut map| map.drain().map(|(_, stream)| stream).collect());
+        for stream in pending {
+            let _shutdown = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn register(self: &Arc<Self>, stream: TcpStream) -> Option<DialSocketGuard> {
+        let Ok(mut sockets) = self.sockets.lock() else {
+            return None;
+        };
+        if self.is_cancelled() {
+            let _shutdown = stream.shutdown(Shutdown::Both);
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _prev = sockets.insert(id, stream);
+        Some(DialSocketGuard {
+            cancel: Arc::clone(self),
+            id,
+        })
+    }
+}
+
+struct DialSocketGuard {
+    cancel: Arc<DialCancel>,
+    id: u64,
+}
+
+impl Drop for DialSocketGuard {
+    fn drop(&mut self) {
+        if let Ok(mut sockets) = self.cancel.sockets.lock() {
+            let _removed = sockets.remove(&self.id);
+        }
+    }
+}
+
 /// Wraps a `TcpStream` so HTTP upgrade and the initial `Hello` exchange share
 /// one absolute deadline and immediate cancellation.
 #[derive(Debug)]
 struct ClientStream {
     stream: TcpStream,
     deadline: Option<Instant>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<DialCancel>,
 }
 
 impl ClientStream {
-    const fn new(stream: TcpStream, deadline: Instant, cancelled: Arc<AtomicBool>) -> Self {
+    const fn new(stream: TcpStream, deadline: Instant, cancelled: Arc<DialCancel>) -> Self {
         Self {
             stream,
             deadline: Some(deadline),
@@ -388,7 +443,7 @@ impl ClientStream {
         let Some(deadline) = self.deadline else {
             return Ok(None);
         };
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.cancelled.is_cancelled() {
             return Err(io::Error::new(
                 ErrorKind::ConnectionAborted,
                 "Connection attempt was cancelled.",
@@ -438,9 +493,9 @@ impl Write for ClientStream {
 fn dial_tcp(
     address: &str,
     timeout: Duration,
-    cancelled: &AtomicBool,
+    cancelled: &DialCancel,
 ) -> Result<(TcpStream, SocketAddr), RemoteClientError> {
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.is_cancelled() {
         return Err(RemoteClientError::Transport(
             "Connection attempt was cancelled.".to_owned(),
         ));
@@ -459,7 +514,7 @@ fn dial_tcp(
     let deadline = Instant::now() + timeout;
     let mut last_error: Option<io::Error> = None;
     for socket_addr in addrs {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.is_cancelled() {
             return Err(RemoteClientError::Transport(
                 "Connection attempt was cancelled.".to_owned(),
             ));
@@ -637,13 +692,24 @@ struct HandshakeSuccess {
     raw_socket: TcpStream,
 }
 
+fn cancel_or_transport(
+    cancelled: &DialCancel,
+    detail: impl FnOnce() -> String,
+) -> RemoteClientError {
+    if cancelled.is_cancelled() {
+        RemoteClientError::Transport("Connection attempt was cancelled.".to_owned())
+    } else {
+        RemoteClientError::Transport(detail())
+    }
+}
+
 fn perform_client_handshake(
     address: &str,
     identity: &RemoteClientIdentity,
     expected_host_id: Option<DeviceId>,
     auth: HelloAuth,
     options: &ClientOptions,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &Arc<DialCancel>,
 ) -> Result<HandshakeSuccess, RemoteClientError> {
     let normalized = validate_host_port(address)
         .map_err(|error| RemoteClientError::Transport(error.to_string()))?;
@@ -652,13 +718,21 @@ fn perform_client_handshake(
     let raw_socket = stream.try_clone().map_err(|error| {
         RemoteClientError::Transport(format!("Could not clone remote socket: {error}"))
     })?;
+    let cancel_socket = stream.try_clone().map_err(|error| {
+        RemoteClientError::Transport(format!("Could not clone remote socket: {error}"))
+    })?;
+    let Some(_cancel_guard) = cancelled.register(cancel_socket) else {
+        return Err(RemoteClientError::Transport(
+            "Connection attempt was cancelled.".to_owned(),
+        ));
+    };
 
     let deadline = Instant::now() + options.handshake_timeout;
     let bounded = ClientStream::new(stream, deadline, Arc::clone(cancelled));
     let url = format!("ws://{normalized}/");
     let (mut ws, _http_response) =
         tungstenite::client::client_with_config(url, bounded, Some(ws_config())).map_err(
-            |error| RemoteClientError::Transport(format!("WebSocket upgrade failed: {error}")),
+            |error| cancel_or_transport(cancelled, || format!("WebSocket upgrade failed: {error}")),
         )?;
 
     let hello = ClientMessage::Hello {
@@ -671,10 +745,18 @@ fn perform_client_handshake(
     let text = serde_json::to_string(&hello)
         .map_err(|error| RemoteClientError::Protocol(format!("Could not encode hello: {error}")))?;
     ws.send(Message::text(text)).map_err(|error| {
-        RemoteClientError::Transport(format!("Could not send hello handshake: {error}"))
+        cancel_or_transport(cancelled, || {
+            format!("Could not send hello handshake: {error}")
+        })
     })?;
 
-    let reply = read_hello_reply(&mut ws)?;
+    let reply = read_hello_reply(&mut ws).map_err(|error| {
+        if cancelled.is_cancelled() {
+            RemoteClientError::Transport("Connection attempt was cancelled.".to_owned())
+        } else {
+            error
+        }
+    })?;
     match reply {
         ServerMessage::HelloOk {
             protocol_version,
@@ -743,7 +825,7 @@ impl RemoteClient {
         options: ClientOptions,
         on_notice: RemoteNoticeSink,
     ) -> Result<(Self, PairedHostInfo), RemoteClientError> {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(DialCancel::default());
         Self::pair_with_cancel(address, identity, code, options, on_notice, &cancelled)
     }
 
@@ -753,7 +835,7 @@ impl RemoteClient {
         code: &str,
         options: ClientOptions,
         on_notice: RemoteNoticeSink,
-        cancelled: &Arc<AtomicBool>,
+        cancelled: &Arc<DialCancel>,
     ) -> Result<(Self, PairedHostInfo), RemoteClientError> {
         let trimmed_code = code.trim();
         if trimmed_code.is_empty() {
@@ -806,7 +888,7 @@ impl RemoteClient {
         options: ClientOptions,
         on_notice: RemoteNoticeSink,
     ) -> Result<(Self, DeviceIdentity, String), RemoteClientError> {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(DialCancel::default());
         Self::connect_with_token_cancel(
             address,
             identity,
@@ -825,7 +907,7 @@ impl RemoteClient {
         token: &str,
         options: ClientOptions,
         on_notice: RemoteNoticeSink,
-        cancelled: &Arc<AtomicBool>,
+        cancelled: &Arc<DialCancel>,
     ) -> Result<(Self, DeviceIdentity, String), RemoteClientError> {
         let success = perform_client_handshake(
             address,
@@ -962,6 +1044,9 @@ impl RemoteClient {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut state) = self.shared.io.lock() {
                     let _removed = state.pending.remove(&id);
+                    state.outbound.retain(|message| {
+                        !matches!(message, ClientMessage::Request { id: queued, .. } if *queued == id)
+                    });
                 }
                 Err(ApiError {
                     kind: ApiErrorKind::Tool,
@@ -1192,10 +1277,14 @@ fn check_keepalive(
             reason: "Could not encode keepalive ping.".to_owned(),
         });
     };
-    if let Err(error) = ws.write(Message::text(text)) {
-        return KeepaliveStep::Close(RemoteDisconnect::Transport {
-            reason: format!("Could not send keepalive ping: {error}"),
-        });
+    match ws.write(Message::text(text)) {
+        Ok(()) => {}
+        Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+        Err(error) => {
+            return KeepaliveStep::Close(RemoteDisconnect::Transport {
+                reason: format!("Could not send keepalive ping: {error}"),
+            });
+        }
     }
     *need_write_flush = true;
     *awaiting_pong_since = Some(now);
@@ -1299,5 +1388,106 @@ fn run_client_loop(
     };
     if let Some(reported) = shared.finish_close(final_reason) {
         on_notice(RemoteClientNotice::Disconnected(reported));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
+
+    use super::*;
+
+    #[test]
+    fn timed_out_request_is_removed_from_outbound_queue_when_unsent() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw_socket = TcpStream::connect(addr).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let (wake_tx, _wake_rx) = nonblocking_wake_pair().unwrap();
+
+        let shared = Arc::new(ClientShared {
+            io: Mutex::new(ClientIoState::new()),
+            wake_tx,
+            closed: AtomicBool::new(false),
+            closing_local: AtomicBool::new(false),
+            raw_socket,
+        });
+        // Construct a client with no running I/O thread so the queued request remains unsent.
+        let client = RemoteClient {
+            host: DeviceIdentity {
+                id: DeviceId::generate(),
+                name: "Studio".to_owned(),
+            },
+            connected_address: addr.to_string(),
+            request_timeout: Duration::from_millis(10),
+            next_request_id: AtomicU64::new(1),
+            shared: Arc::clone(&shared),
+            thread: Mutex::new(None),
+        };
+
+        let err = client
+            .request_with_timeout(Request::ListStreams, Duration::from_millis(5))
+            .unwrap_err();
+        assert_eq!(err.kind, ApiErrorKind::Tool);
+
+        let state = shared.io.lock().unwrap();
+        assert!(state.pending.is_empty());
+        assert!(
+            state.outbound.is_empty(),
+            "unsent timed-out request must be removed from outbound queue"
+        );
+    }
+
+    #[test]
+    fn keepalive_ping_treats_would_block_as_non_fatal() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            tungstenite::accept(stream).unwrap()
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let cancel = Arc::new(DialCancel::default());
+        let stream = ClientStream::new(tcp, Instant::now() + Duration::from_secs(5), cancel);
+        let (mut client_ws, _resp) = tungstenite::client::client_with_config(
+            format!("ws://{addr}/"),
+            stream,
+            Some(ws_config()),
+        )
+        .unwrap();
+        let _server_ws = server_thread.join().unwrap();
+        client_ws.get_mut().finish_handshake().unwrap();
+
+        // Fill the non-blocking socket's kernel send buffer so the next write hits WouldBlock.
+        let payload = "x".repeat(64 * 1024);
+        let mut hit_would_block = false;
+        for _ in 0..256 {
+            match client_ws.write(Message::text(payload.clone())) {
+                Ok(()) => {}
+                Err(WsError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {
+                    hit_would_block = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected write error while filling send buffer: {err}"),
+            }
+        }
+        assert!(hit_would_block, "expected non-blocking send buffer to fill");
+
+        let mut awaiting_pong_since = None;
+        let mut ping_seq = 0;
+        let mut need_write_flush = false;
+        let step = check_keepalive(
+            &mut client_ws,
+            Instant::now().checked_sub(Duration::from_secs(60)).unwrap(),
+            &mut awaiting_pong_since,
+            &mut ping_seq,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            &mut need_write_flush,
+        );
+        assert!(matches!(step, KeepaliveStep::PingSent));
+        assert!(need_write_flush);
+        assert!(awaiting_pong_since.is_some());
     }
 }

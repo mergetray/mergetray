@@ -409,12 +409,22 @@ fn manager_hides_brief_reconnect_blip_within_grace_period() {
 
     assert!(
         wait_until(Duration::from_secs(3), || {
-            matches!(
-                manager.connection_status(host_id).unwrap().map(|s| s.state),
-                Some(RemoteConnectionState::Connected { .. })
-            )
+            let reconnected = events.lock().unwrap().iter().any(|event| {
+                matches!(
+                    event,
+                    RemoteManagerEvent::ConnectionStatusChanged {
+                        device_id,
+                        state: RemoteConnectionState::Connected { .. },
+                    } if *device_id == host_id
+                )
+            });
+            reconnected
+                && matches!(
+                    manager.request(host_id, Request::DeviceIdentity),
+                    Ok(Response::DeviceIdentity(id)) if id.id == host_id
+                )
         }),
-        "client should reconnect after brief blip"
+        "client should reconnect and serve live requests after brief blip"
     );
     let blip_states: Vec<_> = events
         .lock()
@@ -1238,4 +1248,213 @@ fn manager_shutdown_does_not_deadlock_while_host_streams_notices() {
     let _stop = stop_tx.send(());
     server.join().unwrap();
     client_core.shutdown();
+}
+
+#[test]
+fn manager_shutdown_interrupts_hung_handshake_promptly() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host_id = DeviceId::generate();
+    let (hello_seen_tx, hello_seen_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let _hello = ws.read().unwrap();
+        let _seen = hello_seen_tx.send(());
+        // Intentionally never reply to Hello until the test releases the server.
+        let _released = release_rx.recv_timeout(Duration::from_secs(10));
+    });
+
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_core = open_core(client_dir.path(), "Laptop", None);
+    let _saved = client_core
+        .dispatch(
+            Actor::Human,
+            Action::SaveRemoteHost {
+                device_id: host_id,
+                name: "Hung Studio".to_owned(),
+                address: Some(addr.to_string()),
+                tailscale_node_id: None,
+                token: Some("token-value-long-enough-1234".to_owned()),
+            },
+        )
+        .unwrap();
+
+    let mut options = fast_manager_options(addr.port());
+    options.client.handshake_timeout = Duration::from_secs(10);
+    let manager =
+        RemoteClientManager::start(Arc::clone(&client_core), options, Arc::new(|_| {})).unwrap();
+
+    hello_seen_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("hung server should receive Hello frame");
+
+    let started = Instant::now();
+    manager.shutdown();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown should interrupt pending handshake I/O promptly, took {elapsed:?}"
+    );
+
+    let _released = release_tx.send(());
+    server.join().unwrap();
+    client_core.shutdown();
+}
+
+#[test]
+fn manager_shutdown_settles_concurrent_connect_and_disconnect_calls() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host_id = DeviceId::generate();
+    let (hello_seen_tx, hello_seen_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let _hello = ws.read().unwrap();
+        let _seen = hello_seen_tx.send(());
+        let _released = release_rx.recv_timeout(Duration::from_secs(10));
+    });
+
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_core = open_core(client_dir.path(), "Laptop", None);
+    let _saved = client_core
+        .dispatch(
+            Actor::Human,
+            Action::SaveRemoteHost {
+                device_id: host_id,
+                name: "Slow Studio".to_owned(),
+                address: Some(addr.to_string()),
+                tailscale_node_id: None,
+                token: Some("token-value-long-enough-1234".to_owned()),
+            },
+        )
+        .unwrap();
+
+    let mut options = fast_manager_options(addr.port());
+    options.client.handshake_timeout = Duration::from_secs(10);
+    let manager = Arc::new(
+        RemoteClientManager::start(Arc::clone(&client_core), options, Arc::new(|_| {})).unwrap(),
+    );
+    hello_seen_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("server should receive Hello frame");
+
+    // Queue both a connect_host and a disconnect_host while the supervisor is busy dialing,
+    // then immediately shut down the manager and ensure every caller settles promptly.
+    let (connect_done_tx, connect_done_rx) = mpsc::channel();
+    let m1 = Arc::clone(&manager);
+    let t1 = std::thread::spawn(move || {
+        let _res = m1.connect_host(host_id);
+        let _sent = connect_done_tx.send(());
+    });
+    let (disconnect_done_tx, disconnect_done_rx) = mpsc::channel();
+    let m2 = Arc::clone(&manager);
+    let t2 = std::thread::spawn(move || {
+        let _res = m2.disconnect_host(host_id);
+        let _sent = disconnect_done_tx.send(());
+    });
+    std::thread::sleep(Duration::from_millis(30));
+
+    manager.shutdown();
+
+    assert!(
+        connect_done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "connect_host should settle on shutdown"
+    );
+    assert!(
+        disconnect_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .is_ok(),
+        "disconnect_host should settle on shutdown"
+    );
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let _released = release_tx.send(());
+    server.join().unwrap();
+    client_core.shutdown();
+}
+
+#[test]
+fn manager_orders_focus_clear_after_reconnect_without_stale_replay() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let host_core = open_core(host_dir.path(), "Studio", None);
+    let ActionOutcome::StreamCreated { stream } = host_core
+        .dispatch(Actor::Human, create_stream_action("Focused stream"))
+        .unwrap()
+    else {
+        panic!("expected StreamCreated");
+    };
+    let host = start_host(&host_core);
+    let host_addr = host.address();
+    let host_id = host_core.device_id();
+
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_core = open_core(client_dir.path(), "Laptop", None);
+    let events = Arc::new(Mutex::new(Vec::<RemoteManagerEvent>::new()));
+    let sink_events = Arc::clone(&events);
+    let manager = RemoteClientManager::start(
+        Arc::clone(&client_core),
+        fast_manager_options(host_addr.port()),
+        Arc::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+        }),
+    )
+    .unwrap();
+    pair_by_address(&manager, &host_core, host_addr);
+
+    let Response::Unit = manager
+        .request(
+            host_id,
+            Request::FocusStream {
+                stream_id: Some(stream.id),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Unit");
+    };
+    assert!(host_core.focused_streams().contains(&stream.id));
+
+    // Drop and restart host; as soon as Connected arrives, immediately clear focus.
+    events.lock().unwrap().clear();
+    drop(host);
+    assert!(wait_until(Duration::from_secs(2), || {
+        !host_core.focused_streams().contains(&stream.id)
+    }));
+    let host = start_host_on(&host_core, host_addr);
+    assert!(wait_until(Duration::from_secs(3), || {
+        events.lock().unwrap().iter().any(|event| {
+            matches!(
+                event,
+                RemoteManagerEvent::ConnectionStatusChanged {
+                    device_id,
+                    state: RemoteConnectionState::Connected { .. },
+                } if *device_id == host_id
+            )
+        })
+    }));
+
+    let Response::Unit = manager
+        .request(host_id, Request::FocusStream { stream_id: None })
+        .unwrap()
+    else {
+        panic!("expected Unit");
+    };
+    // Give any background refocus thread time to run and verify it never restores stale focus.
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !host_core.focused_streams().contains(&stream.id),
+        "stale refocus replay must not overwrite a newer FocusStream(None)"
+    );
+
+    manager.shutdown();
+    drop(host);
+    client_core.shutdown();
+    host_core.shutdown();
 }
