@@ -144,28 +144,50 @@ pub fn bind_tailscale_listener(core: &Core, port: u16) -> Result<TcpListener, St
 /// Tracks unauthenticated sockets currently in HTTP upgrade or `Hello` exchange
 /// so [`RemoteHost::stop_with`] can interrupt them without waiting for timeouts.
 #[derive(Debug, Default)]
+struct PendingHandshakesState {
+    closed: bool,
+    sockets: HashMap<u64, TcpStream>,
+}
+
+#[derive(Debug, Default)]
 struct PendingHandshakes {
-    sockets: Mutex<HashMap<u64, TcpStream>>,
+    state: Mutex<PendingHandshakesState>,
 }
 
 impl PendingHandshakes {
-    fn register(&self, conn_id: u64, stream: TcpStream) {
-        if let Ok(mut sockets) = self.sockets.lock() {
-            let _previous = sockets.insert(conn_id, stream);
+    /// Registers an unauthenticated socket so [`Self::interrupt_all`] can
+    /// unblock its handshake reads. Returns `false` if interruption has
+    /// already started.
+    fn register(&self, conn_id: u64, stream: TcpStream) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.closed {
+            return false;
         }
+        let _previous = state.sockets.insert(conn_id, stream);
+        true
     }
 
-    fn unregister(&self, conn_id: u64) {
-        if let Ok(mut sockets) = self.sockets.lock() {
-            let _removed = sockets.remove(&conn_id);
-        }
+    /// Removes `conn_id` from the interruptible handshake set. Returns `true`
+    /// only if the socket was removed before [`Self::interrupt_all`] could
+    /// take ownership of it and shut down its read half.
+    fn unregister(&self, conn_id: u64) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let removed = state.sockets.remove(&conn_id).is_some();
+        !state.closed && removed
     }
 
     fn interrupt_all(&self) {
-        let sockets: Vec<TcpStream> = self
-            .sockets
-            .lock()
-            .map_or_default(|mut map| map.drain().map(|(_, stream)| stream).collect());
+        let sockets: Vec<TcpStream> = match self.state.lock() {
+            Ok(mut state) => {
+                state.closed = true;
+                state.sockets.drain().map(|(_, stream)| stream).collect()
+            }
+            Err(_) => Vec::new(),
+        };
         for stream in sockets {
             let _shutdown = stream.shutdown(Shutdown::Read);
         }
@@ -175,11 +197,32 @@ impl PendingHandshakes {
 struct HandshakeSocketGuard {
     pending: Arc<PendingHandshakes>,
     conn_id: u64,
+    armed: bool,
+}
+
+impl HandshakeSocketGuard {
+    fn register(pending: &Arc<PendingHandshakes>, conn_id: u64, stream: TcpStream) -> Option<Self> {
+        pending.register(conn_id, stream).then(|| Self {
+            pending: Arc::clone(pending),
+            conn_id,
+            armed: true,
+        })
+    }
+
+    /// Transitions the connection out of the interruptible handshake set.
+    /// Returns `true` iff the socket was removed before `interrupt_all` could
+    /// shut down its read half.
+    fn disarm(mut self) -> bool {
+        self.armed = false;
+        self.pending.unregister(self.conn_id)
+    }
 }
 
 impl Drop for HandshakeSocketGuard {
     fn drop(&mut self) {
-        self.pending.unregister(self.conn_id);
+        if self.armed {
+            let _unregistered = self.pending.unregister(self.conn_id);
+        }
     }
 }
 
@@ -210,7 +253,7 @@ impl HandshakeDeadlineStream {
         }
     }
 
-    fn prepare_close_write(&mut self, timeout: Duration) {
+    fn prepare_blocking_write(&mut self, timeout: Duration) {
         self.deadline = None;
         self.remaining_read_bytes = None;
         let _blocking = self.stream.set_nonblocking(false);
@@ -411,8 +454,8 @@ impl RemoteHost {
     pub fn stop_with(&mut self, code: DisconnectCode, reason: &str) {
         self.stopping.store(true, Ordering::Release);
         wake_tx_notify(&self.stop_wake);
-        self.pending_handshakes.interrupt_all();
         self.core.remote_hub.disconnect_all(code, reason);
+        self.pending_handshakes.interrupt_all();
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
@@ -652,10 +695,10 @@ fn serve_connection(
     let Ok(cancel_handle) = stream.try_clone() else {
         return;
     };
-    pending_handshakes.register(conn_id, cancel_handle);
-    let handshake_guard = HandshakeSocketGuard {
-        pending: Arc::clone(pending_handshakes),
-        conn_id,
+    let Some(handshake_guard) =
+        HandshakeSocketGuard::register(pending_handshakes, conn_id, cancel_handle)
+    else {
+        return;
     };
     if is_host_stopping(core, stopping) {
         return;
@@ -685,10 +728,9 @@ fn serve_connection(
         }
     };
 
-    let Some(authed) = perform_handshake(core, stopping, conn_id, &mut ws) else {
+    let Some(authed) = perform_handshake(core, stopping, conn_id, handshake_guard, &mut ws) else {
         return;
     };
-    drop(handshake_guard);
 
     run_authenticated_connection(core, conn_id, ws, authed);
 }
@@ -705,7 +747,7 @@ fn send_hello_error_and_close(
     } else {
         CLOSE_FLUSH_TIMEOUT
     };
-    ws.get_mut().prepare_close_write(timeout);
+    ws.get_mut().prepare_blocking_write(timeout);
     let frame = ServerMessage::HelloError {
         code: error_code,
         message: message.into(),
@@ -839,9 +881,10 @@ fn perform_handshake(
     core: &Core,
     stopping: &AtomicBool,
     conn_id: u64,
+    handshake_guard: HandshakeSocketGuard,
     ws: &mut WebSocket<HandshakeDeadlineStream>,
 ) -> Option<AuthenticatedPeer> {
-    match try_perform_handshake(core, stopping, conn_id, ws) {
+    match try_perform_handshake(core, stopping, conn_id, handshake_guard, ws) {
         Ok(peer) => Some(peer),
         Err(Some((error_code, message))) => {
             send_hello_error_and_close(ws, core, stopping, error_code, message);
@@ -855,6 +898,7 @@ fn try_perform_handshake(
     core: &Core,
     stopping: &AtomicBool,
     conn_id: u64,
+    handshake_guard: HandshakeSocketGuard,
     ws: &mut WebSocket<HandshakeDeadlineStream>,
 ) -> Result<AuthenticatedPeer, Option<(HelloErrorCode, String)>> {
     let hello = read_and_validate_hello(core, ws).map_err(|(error_code, message)| {
@@ -865,7 +909,12 @@ fn try_perform_handshake(
         };
         Some((error_code, message))
     })?;
-    if is_host_stopping(core, stopping) {
+    // Leave the interruptible pending-handshake set as soon as the blocking
+    // handshake read completes so a concurrent host stop cannot call
+    // `Shutdown::Read` on a socket that is about to send `HelloOk` and enter
+    // `run_authenticated_connection`.
+    let handshake_uninterrupted = handshake_guard.disarm();
+    if !handshake_uninterrupted || is_host_stopping(core, stopping) {
         return Err(Some((
             HelloErrorCode::ProtocolError,
             "The host is shutting down.".to_owned(),
@@ -922,6 +971,13 @@ fn try_perform_handshake(
         core.remote_hub.unregister_connection(conn_id);
         return Err(None);
     };
+    // Commit to writing `HelloOk` with a bounded blocking timeout without
+    // aborting on `stopping`: if a host stop races between `write` and `flush`
+    // inside `ws.send`, aborting here would drop the socket after the client
+    // already received `HelloOk`, skipping `ServerMessage::Disconnected`. Any
+    // concurrent stop queues `Disconnected` via `remote_hub`, which
+    // `run_authenticated_connection` drains first.
+    ws.get_mut().prepare_blocking_write(CLOSE_FLUSH_TIMEOUT);
     if ws.send(Message::text(text)).is_err() {
         core.remote_hub.unregister_connection(conn_id);
         return Err(None);
@@ -968,7 +1024,7 @@ impl Drop for ConnectionCleanup {
 }
 
 fn flush_and_close_blocking(ws: &mut WebSocket<HandshakeDeadlineStream>) {
-    ws.get_mut().prepare_close_write(CLOSE_FLUSH_TIMEOUT);
+    ws.get_mut().prepare_blocking_write(CLOSE_FLUSH_TIMEOUT);
     let _close = ws.close(None);
     let _flush = ws.flush();
 }
@@ -1372,5 +1428,127 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "empty continuation flood was not bounded promptly: {elapsed:?}"
         );
+    }
+
+    fn read_server_message(ws: &mut WebSocket<TcpStream>) -> ServerMessage {
+        let frame = ws.read().unwrap();
+        let Message::Text(text) = frame else {
+            panic!("expected server text frame, got {frame:?}");
+        };
+        serde_json::from_str(text.as_str()).unwrap()
+    }
+
+    #[test]
+    fn pending_handshake_interrupt_after_hello_ok_does_not_drop_disconnected_frame() {
+        use crate::CoreDeps;
+        use crate::actions::{Action, ActionOutcome, Actor};
+        use crate::tools::env::{PathSource, ToolPaths};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(
+            Core::open_in_memory(CoreDeps::system(
+                ToolPaths::from_path_env("", PathSource::Fallback, None),
+                dir.path().to_path_buf(),
+            ))
+            .unwrap(),
+        );
+        let _enabled = core
+            .dispatch(
+                Actor::Human,
+                Action::SetRemoteAccessConfig {
+                    enabled: true,
+                    port: None,
+                },
+            )
+            .unwrap();
+        let client_id = DeviceId::generate();
+        let ActionOutcome::PairingCodeCreated { code, .. } = core
+            .dispatch(Actor::Human, Action::CreatePairingCode)
+            .unwrap()
+        else {
+            panic!("expected PairingCodeCreated");
+        };
+        let token = core
+            .redeem_pairing_code(&code, client_id, "Laptop")
+            .unwrap()
+            .token;
+        let app_version = core.app_version().to_owned();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (mut ws, _resp) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+            let hello = serde_json::to_string(&ClientMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                app_version,
+                device_id: client_id,
+                device_name: "Laptop".to_owned(),
+                auth: HelloAuth::Token { token },
+            })
+            .unwrap();
+            ws.send(Message::text(hello)).unwrap();
+            let first = read_server_message(&mut ws);
+            assert!(
+                matches!(first, ServerMessage::HelloOk { .. }),
+                "expected HelloOk, got {first:?}"
+            );
+            let second = read_server_message(&mut ws);
+            assert!(
+                matches!(
+                    second,
+                    ServerMessage::Disconnected {
+                        code: DisconnectCode::HostShuttingDown,
+                        ..
+                    }
+                ),
+                "expected HostShuttingDown Disconnected frame, got {second:?}"
+            );
+        });
+
+        let (server_stream, _) = listener.accept().unwrap();
+        let pending = Arc::new(PendingHandshakes::default());
+        let conn_id = 42;
+        let handshake_guard =
+            HandshakeSocketGuard::register(&pending, conn_id, server_stream.try_clone().unwrap())
+                .unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let bounded = HandshakeDeadlineStream::new(
+            server_stream,
+            Instant::now() + HANDSHAKE_TIMEOUT,
+            MAX_HANDSHAKE_RAW_BYTES,
+            Arc::clone(&stopping),
+        );
+        let mut ws = tungstenite::accept_with_config(bounded, Some(ws_config())).unwrap();
+
+        let authed = perform_handshake(&core, &stopping, conn_id, handshake_guard, &mut ws)
+            .expect("handshake should succeed");
+
+        // Simulate `stop_with` setting `stopping = true` and interrupting pending
+        // handshakes right after `HelloOk` was sent, before `disconnect_all` runs.
+        stopping.store(true, Ordering::Release);
+        assert!(
+            ws.get_mut().flush().is_ok(),
+            "HelloOk write/flush path must not abort once stopping flips"
+        );
+        pending.interrupt_all();
+
+        let conn_core = Arc::clone(&core);
+        let conn_thread = thread::spawn(move || {
+            run_authenticated_connection(&conn_core, conn_id, ws, authed);
+        });
+        thread::sleep(Duration::from_millis(25));
+        core.remote_hub.disconnect_all(
+            DisconnectCode::HostShuttingDown,
+            "The host is shutting down.",
+        );
+
+        conn_thread.join().unwrap();
+        client.join().unwrap();
+        core.shutdown();
     }
 }
