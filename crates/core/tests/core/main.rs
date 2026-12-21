@@ -141,10 +141,10 @@ struct FakeGitHub {
     api: Mutex<HashMap<String, Result<serde_json::Value, String>>>,
     /// REST paths read, in order.
     api_reads: Mutex<Vec<String>>,
-    /// Avatar images by address.
-    avatars: Mutex<HashMap<String, Vec<u8>>>,
-    /// Avatar addresses fetched, in order.
-    avatar_reads: Mutex<Vec<String>>,
+    /// Images (avatars and comment images) by address.
+    images: Mutex<HashMap<String, Vec<u8>>>,
+    /// Image addresses fetched, in order.
+    image_reads: Mutex<Vec<String>>,
     listing_blocked: std::sync::atomic::AtomicBool,
     listing_calls: std::sync::atomic::AtomicUsize,
     rate_limit_calls: std::sync::atomic::AtomicUsize,
@@ -296,9 +296,9 @@ impl GitHub for FakeGitHub {
         Ok("tester".to_owned())
     }
 
-    fn avatar(&self, url: &str) -> Result<Vec<u8>, SourceError> {
-        self.avatar_reads.lock().unwrap().push(url.to_owned());
-        self.avatars
+    fn image(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+        self.image_reads.lock().unwrap().push(url.to_owned());
+        self.images
             .lock()
             .unwrap()
             .get(url)

@@ -2414,6 +2414,21 @@ function seedTheirPullRequest(
         }),
         mockEvent({
           kind: "comment",
+          actor: "coderabbitai",
+          actorIsBot: true,
+          editedAt: new Date(now - 3_420_000).toISOString(),
+          occurredAt: new Date(now - 3_430_000).toISOString(),
+          body: [
+            "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->",
+            "",
+            "> [!NOTE]",
+            '> <picture><source media="(prefers-color-scheme: dark)" srcset="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-dark.gif"><source media="(prefers-color-scheme: light)" srcset="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-light.gif"><img width="491" alt="CodeRabbit ASCII loading animation" src="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-light.gif"></picture>',
+            "> ",
+            "> Currently processing new changes in this PR. This may take a few minutes, please wait...",
+          ].join("\n"),
+        }),
+        mockEvent({
+          kind: "comment",
           actor: "vercel",
           actorIsBot: true,
           editedAt: new Date(now - 3_000_000).toISOString(),
@@ -8022,6 +8037,17 @@ export const mockBackend: Backend = {
       let hue = 7;
       for (let i = 0; i < url.length; i += 1) hue = (hue * 31 + url.charCodeAt(i)) % 360;
       return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="hsl(${String(hue)} 55% 55%)"/><circle cx="32" cy="26" r="11" fill="#fff" opacity=".85"/><rect x="14" y="42" width="36" height="22" rx="11" fill="#fff" opacity=".85"/></svg>`)}`;
+    }),
+  commentImage: (url) =>
+    delay(() => {
+      // The core loads public https images; the mock draws a labeled placeholder.
+      if (!url.startsWith("https://"))
+        fail({
+          kind: "invalid",
+          message: `${url} isn't an https image address MergeTray can load`,
+        });
+      const name = url.split("/").pop() ?? url;
+      return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="491" height="120"><rect width="491" height="120" rx="8" fill="#2e3440"/><text x="245" y="66" font-family="monospace" font-size="16" text-anchor="middle" fill="#d8dee9">${name.replace(/[<>&"]/g, "")}</text></svg>`)}`;
     }),
   sessionImage: () =>
     Promise.resolve(

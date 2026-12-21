@@ -76,6 +76,7 @@ export const tauriBackend: Backend = {
   resizeTerminal: (terminalId, rows, cols) => call("resize_terminal", { terminalId, rows, cols }),
   sessionImage: (sessionId, path) => call("session_image", { sessionId, path }),
   pullRequestAvatar: (url) => call("pull_request_avatar", { url }),
+  commentImage: (url) => call("comment_image", { url }),
   sessionFilePath: (sessionId, path) => call("session_file_path", { sessionId, path }),
   contextImage: (streamId, path) => call("context_image", { streamId, path }),
   sessionDetail: (sessionId) => call("session_detail", { sessionId }),

@@ -587,6 +587,14 @@ pub(crate) async fn pull_request_avatar(
 }
 
 #[tauri::command]
+pub(crate) async fn comment_image(
+    core: State<'_, SharedCore>,
+    url: String,
+) -> Result<String, ApiError> {
+    blocking(&core, move |core| core.comment_image(&url)).await
+}
+
+#[tauri::command]
 pub(crate) async fn session_image(
     core: State<'_, SharedCore>,
     session_id: SessionId,

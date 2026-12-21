@@ -174,6 +174,12 @@ fn session_and_diagnostics_wire_samples(
             json!({"method": "pull_request_avatar", "url": "https://avatars.githubusercontent.com/u/1"}),
         ),
         (
+            Request::CommentImage {
+                url: "https://example.com/a.gif".to_owned(),
+            },
+            json!({"method": "comment_image", "url": "https://example.com/a.gif"}),
+        ),
+        (
             Request::SessionFilePath {
                 session_id,
                 path: "src/lib.rs".to_owned(),
@@ -620,6 +626,13 @@ fn core_handle_propagates_errors_for_missing_records_and_invalid_assets() {
         h.core
             .handle(Request::PullRequestAvatar {
                 url: "https://example.invalid/avatar.png".to_owned(),
+            })
+            .is_err()
+    );
+    assert!(
+        h.core
+            .handle(Request::CommentImage {
+                url: "https://127.0.0.1/a.gif".to_owned(),
             })
             .is_err()
     );

@@ -27,8 +27,7 @@ import {
   PullRequestIcon,
 } from "./Icons";
 import { Menu } from "./Menu";
-import { Prose } from "./Prose";
-import { githubMarkdown } from "../lib/githubMarkdown";
+import { GitHubProse } from "./GitHubProse";
 import { StatusSpinner } from "./StatusDot";
 
 /** Which open review threads a person kept for an agent to address. */
@@ -282,7 +281,7 @@ function Thread({ thread }: { thread: ReviewThread }) {
           )}
           <div className="prc-body">
             <b>{thread.author ?? "Someone"}</b>
-            <Prose text={githubMarkdown(thread.body)} />
+            <GitHubProse body={thread.body} />
             {thread.comments > 1 && (
               <span className="prp-time">
                 {thread.comments - 1} {thread.comments === 2 ? "reply" : "replies"}
@@ -382,7 +381,7 @@ function TimelineEntry({
         <Card item={item} verb="commented">
           {item.body !== "" && (
             <div className="prp-card-b">
-              <Prose text={githubMarkdown(item.body)} />
+              <GitHubProse body={item.body} />
             </div>
           )}
         </Card>
@@ -407,7 +406,7 @@ function TimelineEntry({
         >
           {item.body !== "" && (
             <div className="prp-card-b">
-              <Prose text={githubMarkdown(item.body)} />
+              <GitHubProse body={item.body} />
             </div>
           )}
           {threads.length > 0 && (

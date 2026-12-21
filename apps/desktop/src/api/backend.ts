@@ -192,6 +192,8 @@ export interface Backend {
   sessionImage(sessionId: SessionId, path: string): Promise<string>;
   /** A GitHub avatar, from a pull request snapshot's `avatars`, as a data URL. */
   pullRequestAvatar(url: string): Promise<string>;
+  /** An https image in a pull request comment, fetched by the core, as a data URL. */
+  commentImage(url: string): Promise<string>;
   /** Resolves a Markdown file link inside a session to a verified path in its worktree. */
   sessionFilePath(sessionId: SessionId, path: string): Promise<string>;
   /** One of the stream's context images (from `add_context_image`) as a data URL. */

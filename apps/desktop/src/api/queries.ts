@@ -43,6 +43,7 @@ export const queryKeys = {
     ["prompt-files", id, provider, search] as const,
   sessionImage: (id: SessionId | null, href: string) => ["session-image", id, href] as const,
   pullRequestAvatar: (url: string | null) => ["pull-request-avatar", url] as const,
+  commentImage: (url: string) => ["comment-image", url] as const,
   appUpdateStatus: ["app-update-status"] as const,
   sessionSuggestion: (id: SessionId, turnId: string | undefined) =>
     ["session-suggestion", id, turnId] as const,
@@ -478,6 +479,16 @@ export const useSessionImage = (sessionId: SessionId | null, href: string, enabl
     staleTime: Infinity,
   });
 
+/** An image in a pull request comment, loaded by the core, as a data URL. */
+export const useCommentImage = (url: string, enabled: boolean) =>
+  useQuery({
+    queryKey: queryKeys.commentImage(url),
+    queryFn: () => backend.commentImage(url),
+    enabled,
+    retry: false,
+    staleTime: Infinity,
+  });
+
 /** A GitHub avatar as a data URL; null while it loads, or when there's none. */
 export const usePullRequestAvatar = (url: string | null) =>
   useQuery({
@@ -531,6 +542,7 @@ const overlaidViews = [queryKeys.streams, ["stream"], queryKeys.settings] as con
 const NEVER_INVALIDATE_QUERIES = new Set<string>([
   queryKeys.sessionImage(null, "")[0],
   queryKeys.pullRequestAvatar(null)[0],
+  queryKeys.commentImage("")[0],
   "mermaid",
   queryKeys.launchTelemetryStatus[0],
   queryKeys.sessionSuggestion("", undefined)[0],
