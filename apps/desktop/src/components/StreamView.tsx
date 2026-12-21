@@ -85,6 +85,7 @@ import {
   resetToolLayout,
   restoreToolLayout,
   saveDefaultToolLayout,
+  saveResetToolLayout,
   saveToolLayout,
 } from "./StreamToolDock";
 import { type TabsItem } from "./Tabs";
@@ -771,7 +772,10 @@ export function StreamView({
   const resetLayout = () => {
     if (!dock) return;
     layoutWatch.current?.dispose();
-    arrangeTools(dock, resetToolLayout(dock, "workflow", tabItems), "context");
+    const restored = resetToolLayout(dock, "workflow", tabItems);
+    arrangeTools(dock, restored, "context");
+    // Every stream opens in what the reset shows.
+    saveResetToolLayout(dock, "workflow", restored);
     refreshTools();
     watchLayout(dock);
   };

@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { beforeEach, expect, it } from "vitest";
 import {
-  forgetToolLayout,
   LEGACY_TOOL_LAYOUTS_KEY,
   rememberToolLayout,
   rememberedToolLayout,
@@ -16,8 +15,6 @@ it("keeps one layout for every stream", () => {
   rememberToolLayout("workflow", { first: true });
   rememberToolLayout("workflow", { second: true });
   expect(rememberedToolLayout("workflow")).toEqual({ second: true });
-  forgetToolLayout("workflow");
-  expect(rememberedToolLayout("workflow")).toBeNull();
 });
 
 it("starts from the most recently arranged stream's layout", () => {
