@@ -138,6 +138,14 @@ pub(crate) fn latest_finished_turn(
         .optional()?)
 }
 
+pub(crate) fn turn_count(conn: &Connection, session_id: SessionId) -> Result<i64, CoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM session_turns WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Records the model and effort a session runs with. `None` leaves a value as is.
 pub(crate) fn save_session_model(
     conn: &Connection,

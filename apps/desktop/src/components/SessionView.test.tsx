@@ -296,7 +296,7 @@ it("shows why a queued message wasn't sent and sends it again", async () => {
   ];
   await mountSession();
   const [held, behind] = host.querySelectorAll(".queued-message");
-  expect(held?.textContent).toContain("Not sent");
+  expect(held?.textContent).toContain("Held");
   expect(held?.textContent).toContain("Folder is missing.");
   expect(behind?.textContent).toContain("Queued · paused");
   const sendAgain = [...host.querySelectorAll("button")].filter(
@@ -306,7 +306,11 @@ it("shows why a queued message wasn't sent and sends it again", async () => {
   await update(() => {
     sendAgain[0]?.click();
   });
-  expect(mutate).toHaveBeenCalledWith({ type: "send_queued_message", sessionId: "session" });
+  expect(mutate).toHaveBeenCalledWith({
+    type: "send_queued_message",
+    sessionId: "session",
+    messageId: "held",
+  });
 });
 
 it("does not re-render the composer when streaming tokens arrive", async () => {

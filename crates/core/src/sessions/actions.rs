@@ -17,7 +17,7 @@ use super::{
 };
 use crate::actions::ActionOutcome;
 use crate::claude::process::ClaudeProcess;
-use crate::codex::rpc::RpcConnection;
+use crate::codex::rpc::{RpcConnection, RpcError};
 use crate::codex::{self, REQUEST_TIMEOUT};
 use crate::db;
 use crate::domain::{Environment, EnvironmentState, Stream};
@@ -52,6 +52,13 @@ pub(super) fn usable_environment_on(
             "This session's working folder is missing or unusable. Restore it before continuing.",
         )),
     }
+}
+
+/// Why a queued message is held when its send failed after it may have arrived.
+fn maybe_delivered(error: &CoreError) -> String {
+    format!(
+        "The agent may already have this message. Check the transcript before sending it again. ({error})"
+    )
 }
 
 pub(super) fn prompt_with_files(
@@ -249,7 +256,10 @@ impl Core {
         for session_id in ready {
             if let Err(error) = self.dispatch(
                 crate::actions::Actor::Automation,
-                crate::actions::Action::SendQueuedMessage { session_id },
+                crate::actions::Action::SendQueuedMessage {
+                    session_id,
+                    message_id: None,
+                },
             ) {
                 tracing::warn!(%session_id, %error, "couldn't send queued session message");
             }
@@ -261,14 +271,31 @@ impl Core {
         &self,
         id: ActionId,
         session_id: SessionId,
+        message_id: Option<&str>,
     ) -> Result<ActionOutcome, CoreError> {
         let admission = self.sessions.follow_up_admission(session_id)?;
         let _admission = admission.lock()?;
-        let queued = {
+        let (queued, turns_before) = {
             let conn = self.lock()?;
             let session = store::require_session(&conn, session_id)?;
-            let queued = store::next_queued_message(&conn, session_id)?
-                .ok_or_else(|| CoreError::invalid("No queued message is waiting."))?;
+            let queued = if let Some(message_id) = message_id {
+                store::queued_messages(&conn, session_id)?
+                    .into_iter()
+                    .find(|message| message.id == message_id)
+                    .ok_or_else(|| {
+                        CoreError::invalid("That queued message was already sent or removed.")
+                    })?
+            } else {
+                let next = store::next_queued_message(&conn, session_id)?
+                    .ok_or_else(|| CoreError::invalid("No queued message is waiting."))?;
+                // It can have been held since the runner chose this session.
+                if next.send_error.is_some() {
+                    return Err(CoreError::invalid(
+                        "This queued message is held until a person sends it again.",
+                    ));
+                }
+                next
+            };
             // The failed send can have left the session failed too, so sending a
             // held message again only needs a session that isn't busy.
             let ready = session.state == SessionState::Idle
@@ -279,7 +306,7 @@ impl Core {
                 ));
             }
             store::claim_queued_message(&conn, &queued.id)?;
-            queued
+            (queued, store::turn_count(&conn, session_id)?)
         };
         let sent = self.send_follow_up_admitted(
             id,
@@ -296,10 +323,28 @@ impl Core {
         {
             let conn = self.lock()?;
             match &sent {
+                // The send stands even if the message can't be taken off the queue.
                 Ok(_) => {
-                    let _removed = store::cancel_queued_message(&conn, session_id, &queued.id)?;
+                    if let Err(error) = store::cancel_queued_message(&conn, session_id, &queued.id)
+                    {
+                        store::hold_queued_message(&conn, &queued.id, &maybe_delivered(&error))?;
+                    }
                 }
-                Err(error) => store::hold_queued_message(&conn, &queued.id, &error.to_string())?,
+                Err(error) => {
+                    let delivered = matches!(
+                        error,
+                        CoreError::Codex(RpcError::Timeout { method, .. }) if method == "turn/start"
+                    ) || store::require_session(&conn, session_id)?
+                        .state
+                        .is_active()
+                        || store::turn_count(&conn, session_id)? > turns_before;
+                    let reason = if delivered {
+                        maybe_delivered(error)
+                    } else {
+                        error.to_string()
+                    };
+                    store::hold_queued_message(&conn, &queued.id, &reason)?;
+                }
             }
         }
         self.sessions.changed(session_id);

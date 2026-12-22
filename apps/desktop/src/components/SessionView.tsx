@@ -889,7 +889,7 @@ function SessionContent({
               <div className="queued-message" key={queued.id}>
                 <span className="queued-message-badge">
                   {queued.sendError !== null
-                    ? "Not sent"
+                    ? "Held"
                     : !queueHeld &&
                         (active || (session.state === "idle" && session.endedAt === null))
                       ? "Queued"
@@ -904,7 +904,11 @@ function SessionContent({
                     size="compact"
                     disabled={dispatch.isPending}
                     onClick={() => {
-                      dispatch.mutate({ type: "send_queued_message", sessionId });
+                      dispatch.mutate({
+                        type: "send_queued_message",
+                        sessionId,
+                        messageId: queued.id,
+                      });
                     }}
                   >
                     Send again

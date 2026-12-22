@@ -1266,7 +1266,10 @@ impl Core {
                 session_id,
                 message_id,
             } => self.cancel_queued_message(id, session_id, &message_id),
-            Action::SendQueuedMessage { session_id } => self.send_queued_message(id, session_id),
+            Action::SendQueuedMessage {
+                session_id,
+                message_id,
+            } => self.send_queued_message(id, session_id, message_id.as_deref()),
             Action::InterruptSession { session_id } => self.interrupt_session(id, session_id),
             Action::ResolveApproval {
                 approval_id,

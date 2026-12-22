@@ -1389,6 +1389,12 @@ function previewAddress(
   return scriptPreviewTurn(outcome, play);
 }
 
+function promptWithFiles(prompt: string, files: string[]) {
+  return files.length > 0
+    ? `${prompt.trim() || "Please inspect the attached files."}\n\nFiles to inspect:\n${files.join("\n")}`
+    : prompt.trim();
+}
+
 function runTurn(m: MockSession, text: string) {
   let stream: Stream | undefined = findStream(m.session.streamId);
   while (stream !== undefined) {
@@ -4857,12 +4863,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           viewers: new Map(),
         };
         mockSessions.unshift(m);
-        runTurn(
-          m,
-          action.files.length > 0
-            ? `${action.prompt.trim() || "Please inspect the attached files."}\n\nFiles to inspect:\n${action.files.join("\n")}`
-            : action.prompt.trim(),
-        );
+        runTurn(m, promptWithFiles(action.prompt, action.files));
         // Plays MergeTray's naming pass: a short title replaces a long first line.
         // A first line that's already short is kept.
         const firstLine = m.session.title;
@@ -5278,9 +5279,18 @@ function execute(action: Action, notify = true): ActionOutcome {
         const m = findMockSession(action.sessionId);
         if (isActiveSession(m.session) || m.session.endedAt !== null)
           fail({ kind: "invalid", message: "This session is not ready for a queued message." });
-        const next = queuedMessages.get(action.sessionId)?.shift();
-        if (!next) return fail({ kind: "invalid", message: "No queued message is waiting." });
-        runTurn(m, next.text);
+        const list = queuedMessages.get(action.sessionId) ?? [];
+        const sent = list.find((entry) => entry.id === action.messageId);
+        if (!sent)
+          return fail({
+            kind: "invalid",
+            message: "That queued message was already sent or removed.",
+          });
+        queuedMessages.set(
+          action.sessionId,
+          list.filter((entry) => entry !== sent),
+        );
+        runTurn(m, promptWithFiles(sent.text, sent.files));
         return {
           type: "session_updated",
           stream: { ...findStream(m.session.streamId) },
