@@ -2676,9 +2676,9 @@ impl Core {
     /// Plan's is working in the stream's environment. Either may be building.
     fn building_now(tx: &Connection, stream_id: StreamId) -> Result<bool, CoreError> {
         use crate::workflows::attached::{self, StreamRunState};
-        if attached::active(tx, stream_id)?
-            .is_some_and(|run| matches!(run.state, StreamRunState::Ready | StreamRunState::Running))
-        {
+        if attached::active(tx, stream_id)?.is_some_and(|run| {
+            matches!(run.state(), StreamRunState::Ready | StreamRunState::Running)
+        }) {
             return Ok(true);
         }
         let Some(environment) = db::environment_for_stream(tx, stream_id)? else {

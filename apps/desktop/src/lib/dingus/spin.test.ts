@@ -18,23 +18,34 @@ describe("createSpin", () => {
     expect(spin.step(1)).toBe(0);
   });
 
-  it("whirls through one full turn and stops facing front", () => {
+  it.each([2, 3])("whirls through %i full turns and stops facing front", (turns) => {
     const spin = createSpin(forward);
-    spin.whirl();
+    spin.whirl(turns);
     expect(spin.moving()).toBe(true);
-    const angles = run(spin, 3);
-    expect(Math.max(...angles)).toBeGreaterThan(TAU * 0.95);
-    expect(Math.max(...angles)).toBeLessThanOrEqual(TAU);
+    const angles = run(spin, 4);
+    expect(Math.max(...angles)).toBeGreaterThan(TAU * turns * 0.95);
+    expect(Math.max(...angles)).toBeLessThanOrEqual(TAU * turns);
     expect(angles.at(-1)).toBe(0);
     expect(spin.moving()).toBe(false);
   });
 
-  it("does not restart a whirl already under way", () => {
+  it("picks a way round at random each time he's asked to whirl", () => {
+    const spin = createSpin(() => 0.9);
+    spin.whirl(2);
+    const angles = run(spin, 4);
+    expect(Math.min(...angles)).toBeLessThan(-TAU * 1.9);
+    expect(Math.max(...angles)).toBe(0);
+  });
+
+  it("does not restart or grow a whirl already under way", () => {
     const spin = createSpin(forward);
-    spin.whirl();
+    spin.whirl(2);
     const before = run(spin, 0.4).at(-1) ?? 0;
-    spin.whirl();
+    spin.whirl(2);
+    spin.whirl(3);
     expect(spin.step(1 / 60)).toBeGreaterThan(before);
+    const angles = run(spin, 4);
+    expect(Math.max(...angles)).toBeLessThanOrEqual(TAU * 2);
   });
 
   it("breaks into a fast whirl now and then while thinking, facing front in between", () => {

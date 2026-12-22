@@ -371,16 +371,16 @@ fn workflow_progress_json(detail: &crate::queries::StreamDetail) -> Value {
             "workflowName": run.definition.name,
             "revision": run.revision,
             "newerVersion": detail.attached_workflow.newer_version,
-            "state": run.state,
+            "state": run.state(),
             "cursor": run.cursor,
             "currentStep": detail.attached_workflow.now,
-            "activeStateAction": run.active_state_action,
-            "detail": run.detail,
-            "held": run.held,
+            "activeStateAction": run.active_state_action(),
+            "detail": run.detail(),
+            "held": run.held(),
             "stopsNext": detail.attached_workflow.stops_next,
             "steps": steps,
             "startedAt": run.started_at,
-            "finishedAt": run.finished_at,
+            "finishedAt": run.finished_at(),
         })
     });
     json!({
@@ -852,8 +852,8 @@ fn list_pending_approvals(
             "streamTitle": stream_title,
             "nodeId": node.map(|n| n.id.as_str()),
             "stepLabel": node.map(|n| n.label.as_str()),
-            "detail": run.detail,
-            "held": run.held,
+            "detail": run.detail(),
+            "held": run.held(),
             "humanOnly": !run.is_retryable_flow_agent_step(),
         }));
     }

@@ -869,22 +869,7 @@ function SessionContent({
       </div>
 
       <div className="session-footer">
-        {pending.length > 0 && (
-          <div className="session-pending">
-            {pending.map((approval) =>
-              approval.kind === "question" ? (
-                <QuestionCard key={approval.id} approval={approval} agent={agent} />
-              ) : (
-                <ApprovalCard
-                  key={approval.id}
-                  approval={approval}
-                  agent={agent}
-                  canApproveForSession={codex || session.provider === "antigravity"}
-                />
-              ),
-            )}
-          </div>
-        )}
+        <PendingApprovals session={session} approvals={pending} />
 
         {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
 
@@ -1418,6 +1403,35 @@ function DiffCounts({ totals }: { totals: Pick<ChangeTotals, "additions" | "dele
       )}
       {totals.deletions > 0 && <span className="diff-delete">−{totals.deletions}</span>}
     </span>
+  );
+}
+
+/** A session's open approvals and questions, answered in place. */
+export function PendingApprovals({
+  session,
+  approvals,
+}: {
+  session: Session;
+  approvals: readonly Approval[];
+}) {
+  if (approvals.length === 0) return null;
+  const agent = SESSION_PROVIDERS[session.provider].name;
+  const canApproveForSession = session.provider === "codex" || session.provider === "antigravity";
+  return (
+    <div className="session-pending">
+      {approvals.map((approval) =>
+        approval.kind === "question" ? (
+          <QuestionCard key={approval.id} approval={approval} agent={agent} />
+        ) : (
+          <ApprovalCard
+            key={approval.id}
+            approval={approval}
+            agent={agent}
+            canApproveForSession={canApproveForSession}
+          />
+        ),
+      )}
+    </div>
   );
 }
 

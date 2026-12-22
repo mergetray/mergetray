@@ -143,6 +143,62 @@ pub(crate) async fn preview_view_go(app: AppHandle, go: Go) -> Result<(), ApiErr
     view.eval(script).map_err(|error| failed(&error))
 }
 
+/// A colour from the interface's theme.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub(crate) struct Rgb {
+    red: u8,
+    green: u8,
+    blue: u8,
+}
+
+/// Fades a layer of `color` in over the page, or, with `None`, fades it out.
+/// The interface veils the page before hiding it under Dingus or a dialog,
+/// and lifts the veil once it shows the page again, so the page fades rather
+/// than blinking out. It's the page's own layer because a native view can't
+/// be faded from the interface.
+#[tauri::command]
+pub(crate) async fn preview_view_veil(app: AppHandle, color: Option<Rgb>) -> Result<(), ApiError> {
+    match app.get_webview(LABEL) {
+        Some(view) => view
+            .eval(veil_script(color))
+            .map_err(|error| failed(&error)),
+        None => Ok(()),
+    }
+}
+
+const VEIL: &str = r#"(() => {
+  const color = COLOR;
+  const id = "__mergetray_veil";
+  let veil = document.getElementById(id);
+  if (color === null) {
+    if (veil === null) return;
+    veil.style.opacity = "0";
+    setTimeout(() => {
+      if (veil.style.opacity === "0") veil.remove();
+    }, 200);
+    return;
+  }
+  if (veil === null) {
+    veil = document.createElement("div");
+    veil.id = id;
+    veil.setAttribute("aria-hidden", "true");
+    veil.style.cssText =
+      "position:fixed;inset:0;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity 150ms ease";
+    document.documentElement.appendChild(veil);
+    veil.getBoundingClientRect();
+  }
+  veil.style.background = color;
+  veil.style.opacity = "1";
+})()"#;
+
+fn veil_script(color: Option<Rgb>) -> String {
+    let color = color.map_or_else(
+        || "null".to_owned(),
+        |Rgb { red, green, blue }| format!("\"rgb({red}, {green}, {blue})\""),
+    );
+    VEIL.replace("COLOR", &color)
+}
+
 /// The page's address, including in-page routes (`pushState`). `None` when
 /// no view is open.
 #[tauri::command]
@@ -347,10 +403,26 @@ mod tests {
     use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse};
 
     use super::{
-        Bounds, DEBUG_DATA_STORE_ID, PreviewDataStore, RELEASE_DATA_STORE_ID, data_store_for_os,
-        draws_under_title_bar, in_points, new_window_decision, parse_macos_major_version,
-        permission_decision, space_above, web_address,
+        Bounds, DEBUG_DATA_STORE_ID, PreviewDataStore, RELEASE_DATA_STORE_ID, Rgb,
+        data_store_for_os, draws_under_title_bar, in_points, new_window_decision,
+        parse_macos_major_version, permission_decision, space_above, veil_script, web_address,
     };
+
+    #[test]
+    fn the_veil_fades_in_over_the_page_in_the_given_colour() {
+        let script = veil_script(Some(Rgb {
+            red: 20,
+            green: 20,
+            blue: 22,
+        }));
+        assert!(script.contains("const color = \"rgb(20, 20, 22)\";"));
+        assert!(script.contains("opacity 150ms"));
+    }
+
+    #[test]
+    fn lifting_the_veil_fades_it_out() {
+        assert!(veil_script(None).contains("const color = null;"));
+    }
 
     #[test]
     fn bounds_measured_in_a_zoomed_page_become_points() {

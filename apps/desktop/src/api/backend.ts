@@ -109,10 +109,22 @@ export interface PanelWindowPlace {
   height: number;
 }
 
+/** A theme colour for the native preview view. */
+export interface PreviewColor {
+  red: number;
+  green: number;
+  blue: number;
+}
+
 export interface PreviewView {
   /** Opens `url`, creating the view if needed. Opening the current page reloads it. */
   open(url: string, bounds: PreviewBounds | null): Promise<void>;
   place(bounds: PreviewBounds | null): Promise<void>;
+  /**
+   * Fades a layer of `color` in over the page, or with `null` fades it out,
+   * so the page fades rather than blinking out when it hides.
+   */
+  veil(color: PreviewColor | null): Promise<void>;
   go(go: "back" | "forward" | "reload"): Promise<void>;
   /** The local port serving the canvas, which the view can show a page on. */
   canvasPort(): Promise<number>;

@@ -5,8 +5,9 @@ import { apiErrorOf, backend } from "../api";
 import type { PreviewBounds, PreviewView } from "../api/backend";
 import { windowLabelOf } from "../lib/panelWindows";
 import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "../lib/previewCanvas";
+import { FADE_MS, fadingEdges, overlapsAny, rgbOf } from "../lib/previewBounds";
 import { readStored, writeStored } from "../lib/storage";
-import { useDispatch, useStreamPreviews } from "../api/queries";
+import { useDispatch, useSessionDetail, useStreamPreviews } from "../api/queries";
 import { rememberedAddressKey, selectedServer } from "../lib/servers";
 import type { ServerId } from "../bindings/ServerId";
 import type { ServerPreview } from "../bindings/ServerPreview";
@@ -34,6 +35,7 @@ import { SegmentedControl } from "./SegmentedControl";
 import { Spinner } from "./Spinner";
 import { TextInput } from "./TextInput";
 import { ExplodedModule } from "./ExplodedModule";
+import { PendingApprovals } from "./SessionView";
 
 interface BuildPreviewTabProps {
   detail: StreamDetail;
@@ -334,6 +336,7 @@ export function BuildPreviewTab({
   }
   const notice = (
     <>
+      {setupSession && <SetupApprovals sessionId={setupSession.sessionId} />}
       {state?.state === "cleanup_required" && selected && (
         <PreviewCleanup
           key={selected.server.id}
@@ -382,6 +385,20 @@ export function BuildPreviewTab({
       notice={notice}
       empty={empty}
     />
+  );
+}
+
+/** What the setup agent is waiting on, such as saving the servers it found. */
+function SetupApprovals({ sessionId }: { sessionId: SessionId }) {
+  const detail = useSessionDetail(sessionId);
+  if (!detail.data) return null;
+  const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
+  // No empty box, so the tab's gap doesn't add space for nothing.
+  if (pending.length === 0) return null;
+  return (
+    <div className="preview-approvals">
+      <PendingApprovals session={detail.data.summary.session} approvals={pending} />
+    </div>
   );
 }
 
@@ -970,11 +987,15 @@ interface NativePageProps {
 /**
  * Keeps the native view's place in the layout. The view is drawn above the
  * interface, so it follows this box as the layout moves, and hides while
- * anything else (a menu, a dialog) is drawn over the box.
+ * anything else (a menu, a dialog, Dingus) is drawn over the box. Under Dingus
+ * or a dialog it fades out to the box's theme colour first, and fades back in
+ * once it shows again.
  */
 function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
   const slot = useRef<HTMLDivElement>(null);
   const placed = useRef("");
+  // Whether the page is under its veil, faded out to the theme colour.
+  const veiled = useRef(false);
   const located = useRef(onLocation);
   // Why opening this page failed; kept with the attempt so a new one clears it.
   const [failed, setFailed] = useState<{ attempt: string; error: unknown } | null>(null);
@@ -987,7 +1008,7 @@ function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
   });
   useEffect(() => {
     if (src === null) return;
-    const bounds = slot.current ? visibleBounds(slot.current) : null;
+    const bounds = slot.current ? placement(slot.current).bounds : null;
     placed.current = JSON.stringify(bounds);
     inOrder(
       () => view.open(src, bounds),
@@ -1027,11 +1048,25 @@ function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
     let frame = 0;
     const syncBounds = () => {
       frame = 0;
-      const bounds = slot.current ? visibleBounds(slot.current) : null;
+      const { bounds, fade } = slot.current ? placement(slot.current) : HIDDEN;
       const key = JSON.stringify(bounds);
-      if (key !== placed.current) {
-        placed.current = key;
-        inOrder(() => view.place(bounds));
+      if (key === placed.current) return;
+      placed.current = key;
+      const color =
+        fade && slot.current ? rgbOf(frames.getComputedStyle(slot.current).backgroundColor) : null;
+      if (bounds === null && color !== null) {
+        veiled.current = true;
+        inOrder(async () => {
+          await view.veil(color);
+          await new Promise((done) => frames.setTimeout(done, FADE_MS));
+          await view.place(null);
+        });
+        return;
+      }
+      inOrder(() => view.place(bounds));
+      if (bounds !== null && veiled.current) {
+        veiled.current = false;
+        inOrder(() => view.veil(null));
       }
     };
     const schedule = () => {
@@ -1091,20 +1126,31 @@ function NativePage({ view, src, load, style, onLocation }: NativePageProps) {
     };
   }, [view]);
   return (
-    <div ref={slot} className="design-frame" style={{ ...style, cursor }}>
+    <div ref={slot} className="design-frame design-frame-native" style={{ ...style, cursor }}>
       {failed?.attempt === attempt && <ErrorNotice error={apiErrorOf(failed.error)} />}
     </div>
   );
 }
 
+interface Placement {
+  /** Where to draw the view, or `null` to hide it. */
+  bounds: PreviewBounds | null;
+  /** Whether to fade the page out before hiding it: Dingus or a dialog covers it. */
+  fade: boolean;
+}
+
+const HIDDEN: Placement = { bounds: null, fade: false };
+
 /**
  * Where the native view can be drawn over `slot`: the part of it inside the
- * stage, or `null` when none of it shows or something covers it. Points across
- * the box are hit-tested, since an overlay there would sit under the view, and
- * open popovers (menus, pickers) are checked whole, since a small one can fall
+ * stage, or `null` bounds when none of it shows or something covers it.
+ * `[data-preview-fade]` overlays (Dingus, a dialog's backdrop) are checked
+ * first, so the page fades under them. Then points across the box are
+ * hit-tested, since an overlay there would sit under the view, and open
+ * popovers (menus, pickers) are checked whole, since a small one can fall
  * between those points.
  */
-function visibleBounds(slot: HTMLElement): PreviewBounds | null {
+function placement(slot: HTMLElement): Placement {
   // In an undocked panel's window, the slot is in that window's document.
   const document = slot.ownerDocument;
   const box = slot.getBoundingClientRect();
@@ -1113,7 +1159,9 @@ function visibleBounds(slot: HTMLElement): PreviewBounds | null {
   const top = Math.round(Math.max(box.top, stage.top));
   const width = Math.round(Math.min(box.right, stage.right)) - left;
   const height = Math.round(Math.min(box.bottom, stage.bottom)) - top;
-  if (width < 1 || height < 1) return null;
+  if (width < 1 || height < 1) return HIDDEN;
+  if (overlapsAny({ left, top, width, height }, fadingEdges(document)))
+    return { bounds: null, fade: true };
   for (const popover of document.querySelectorAll(":popover-open")) {
     const over = popover.getBoundingClientRect();
     if (
@@ -1122,13 +1170,16 @@ function visibleBounds(slot: HTMLElement): PreviewBounds | null {
       over.top < top + height &&
       over.bottom > top
     )
-      return null;
+      return HIDDEN;
   }
   for (const fx of [0.02, 0.5, 0.98])
     for (const fy of [0.02, 0.5, 0.98])
-      if (document.elementFromPoint(left + width * fx, top + height * fy) !== slot) return null;
+      if (document.elementFromPoint(left + width * fx, top + height * fy) !== slot) return HIDDEN;
   const viewportHeight = document.defaultView?.innerHeight ?? document.documentElement.clientHeight;
-  return { window: windowLabelOf(document), x: left, y: top, width, height, viewportHeight };
+  return {
+    bounds: { window: windowLabelOf(document), x: left, y: top, width, height, viewportHeight },
+    fade: false,
+  };
 }
 
 function webAddress(url: URL): boolean {

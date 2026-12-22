@@ -4336,6 +4336,13 @@ button.action-summary:hover .action-chevron {
   background: white;
 }
 
+/* Shows while the native view is hidden under a dialog, a menu or Dingus.
+   The theme's surface (white in light mode, the dark panel colour in dark
+   mode); the page fades out to this same colour before it hides. */
+.design-frame-native {
+  background: var(--surface);
+}
+
 .sessions-head {
   container: sessions-head / inline-size;
   display: flex;
@@ -15383,6 +15390,16 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-resize-nw.oracle-resize-corner::after {
   --oracle-grip-angle: 315deg;
+}
+
+/* The setup agent's open approval, answered from the Design tab. Capped so a long command or
+   several cards scroll inside it (.session-pending scrolls) rather than squeezing the page. */
+.preview-approvals {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 60%;
+  padding: 12px;
 }
 
 .server-table {

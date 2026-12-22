@@ -398,7 +398,7 @@ fn list_workflow_runs(
         .collect::<Result<Vec<_>, _>>()?;
     let mut stream_runs = Vec::new();
     for run in sr_rows {
-        if active_only && !is_stream_run_active(run.state) {
+        if active_only && !run.is_active() {
             continue;
         }
         if !can_read_stream_run(&conn, root_id, run.stream_id, scope.cross_stream_reads)? {
@@ -498,8 +498,7 @@ fn stream_run_mutation_response(
     requested_workflow_id: Option<WorkflowId>,
 ) -> Result<Value, CoreError> {
     let queued_switch = requested_workflow_id.is_some_and(|requested| {
-        run.switch_to
-            .as_ref()
+        run.switch_to()
             .is_some_and(|next| next.definition.id == requested)
     });
     let mut response =
@@ -512,8 +511,8 @@ fn stream_run_mutation_response(
                     "id": run.id,
                     "streamId": run.stream_id,
                     "workflowId": run.workflow_id,
-                    "state": run.state,
-                    "switchToWorkflowId": run.switch_to.as_ref().map(|next| next.definition.id),
+                    "state": run.state(),
+                    "switchToWorkflowId": run.switch_to().map(|next| next.definition.id),
                     "detailsRedacted": true,
                 },
                 "pendingHumanReview": Value::Null,
@@ -555,13 +554,6 @@ const fn is_workflow_run_active(status: WorkflowRunStatus) -> bool {
             | WorkflowRunStatus::Running
             | WorkflowRunStatus::Waiting
             | WorkflowRunStatus::Review
-    )
-}
-
-const fn is_stream_run_active(state: StreamRunState) -> bool {
-    matches!(
-        state,
-        StreamRunState::Ready | StreamRunState::Running | StreamRunState::NeedsYou
     )
 }
 
@@ -618,7 +610,7 @@ fn pending_stream_human_gate(
     scope: SessionToolScope,
     run: &StreamRun,
 ) -> Result<Value, CoreError> {
-    if run.state != StreamRunState::NeedsYou {
+    if run.state() != StreamRunState::NeedsYou {
         return Ok(Value::Null);
     }
     let node = run.cursor_node();
@@ -647,8 +639,8 @@ fn pending_stream_human_gate(
         "label": node.map(|node| node.label.as_str()),
         "nodeKind": node.map(|node| node_kind(&node.body)),
         "task": task,
-        "detail": run.detail,
-        "held": run.held,
+        "detail": run.detail(),
+        "held": run.held(),
         "humanOnly": !structurally_retryable,
         "retryableByAgent": retryable_by_agent,
     }))
@@ -742,14 +734,14 @@ fn stream_run_summary(
         "cursor": run.cursor,
         "currentNodeLabel": current_node.map(|node| node.label.as_str()),
         "currentNodeKind": current_node.map(|node| node_kind(&node.body)),
-        "activeStateAction": run.active_state_action,
-        "switchToWorkflowId": run.switch_to.as_ref().map(|next| next.definition.id),
+        "activeStateAction": run.active_state_action(),
+        "switchToWorkflowId": run.switch_to().map(|next| next.definition.id),
         "visit": run.visit,
-        "state": run.state,
-        "detail": run.detail,
-        "held": run.held,
+        "state": run.state(),
+        "detail": run.detail(),
+        "held": run.held(),
         "startedAt": run.started_at,
-        "finishedAt": run.finished_at,
+        "finishedAt": run.finished_at(),
         "pendingHumanGate": pending_stream_human_gate(conn, root_id, scope, run)?,
     }))
 }
@@ -777,16 +769,16 @@ fn stream_run_detail(
             "revision": run.revision,
             "cursor": run.cursor,
             "currentNode": current_node,
-            "activeStateAction": run.active_state_action,
-            "switchToWorkflowId": run.switch_to.as_ref().map(|next| next.definition.id),
+            "activeStateAction": run.active_state_action(),
+            "switchToWorkflowId": run.switch_to().map(|next| next.definition.id),
             "visit": run.visit,
-            "state": run.state,
-            "detail": run.detail,
-            "held": run.held,
-            "personStarted": run.person_started,
+            "state": run.state(),
+            "detail": run.detail(),
+            "held": run.held(),
+            "personStarted": run.person_started(),
             "steps": run.steps,
             "startedAt": run.started_at,
-            "finishedAt": run.finished_at,
+            "finishedAt": run.finished_at(),
         },
         "pendingHumanReview": Value::Null,
         "pendingHumanGate": pending_stream_human_gate(conn, root_id, scope, run)?,
