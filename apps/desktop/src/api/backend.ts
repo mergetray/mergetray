@@ -82,6 +82,9 @@ export type ToolMenuEntry =
   | { type: "heading"; label: string }
   | { type: "separator" };
 
+/** A change to the app's zoom level (`zoom.rs` `Step`). */
+export type ZoomStep = "in" | "out" | "reset";
+
 /**
  * Which of the app's windows is under the pointer (`main`, or an undocked
  * panel's), and where in it from its content's top left. With no window,
@@ -313,6 +316,15 @@ export interface Backend {
   onLinearHandoff(listener: (handoff: LinearHandoff) => void): Promise<() => void>;
   /** Replaces the app's View menu entries (empty when no stream is open). */
   setToolsMenu(entries: ToolMenuEntry[]): Promise<void>;
+  /**
+   * The app's zoom level (1 is actual size), from View → Zoom In and Zoom
+   * Out. Always 1 in the browser mock, where the browser does its own zoom.
+   */
+  interfaceZoom(): Promise<number>;
+  /** Subscribes to the app's zoom level changing. Never fires in the browser mock. */
+  onZoom(listener: (level: number) => void): Promise<() => void>;
+  /** Zooms every window in, out, or back to actual size, as the View menu does. */
+  zoom(step: ZoomStep): Promise<void>;
   /** Subscribes to clicks on the app's View menu items. */
   onToolMenu(listener: (id: string) => void): Promise<() => void>;
 }
