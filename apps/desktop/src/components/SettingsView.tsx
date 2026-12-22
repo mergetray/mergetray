@@ -35,6 +35,7 @@ const shortcuts = {
     ["Next stream that needs you", "⌘J"],
     ["Back / forward", "⌘[ / ⌘]"],
     ["Show or hide the sidebar", "⌘B"],
+    ["Zoom in / out / actual size", "⌘+ or ⌘= / ⌘- / ⌘0"],
     ["Toggle Dingus the Oracle (Alpha)", "⌘⇧O"],
     ["Search stream titles and intents", "/"],
     ["Open the first stream search result", "Return"],
