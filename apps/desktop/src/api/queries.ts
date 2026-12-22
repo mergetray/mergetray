@@ -888,16 +888,18 @@ export function useEnvironmentInspection(streamId: StreamId, enabled: boolean) {
 /** Check startup output frequently until its address has been observed. */
 const PREVIEW_STARTING_MS = 1000;
 
-export function useStreamPreview(streamId: StreamId) {
+export function useStreamPreviews(streamId: StreamId) {
   const deviceId = useStreamDevice(streamId);
   return useQuery({
     queryKey: queryKeys.preview(streamId, deviceId),
     queryFn: () =>
       deviceId === undefined
-        ? backend.streamPreview(streamId)
-        : backend.streamPreview(streamId, deviceId),
+        ? backend.streamPreviews(streamId)
+        : backend.streamPreviews(streamId, deviceId),
     refetchInterval: (query) =>
-      query.state.data?.state === "starting" ? PREVIEW_STARTING_MS : false,
+      query.state.data?.servers.some((preview) => preview.state.state === "starting")
+        ? PREVIEW_STARTING_MS
+        : false,
   });
 }
 
@@ -1360,6 +1362,7 @@ const ENVIRONMENT_ACTIONS = new Set<Action["type"]>([
   "remove_repository",
   "set_repository_excluded_files",
   "run_repository_command",
+  "start_preview",
   "close_terminal",
   "resolve_approval",
 ]);

@@ -424,7 +424,7 @@ fn main() {
             commands::inspect_repository,
             commands::resolve_source,
             commands::inspect_environment,
-            commands::stream_preview,
+            commands::stream_previews,
             commands::attach_terminal,
             commands::detach_terminal,
             commands::write_terminal,

@@ -1,11 +1,13 @@
 ---
 title: Design
-description: Start a stream’s web preview, change its styles on a canvas, and stop its resources.
+description: Start a stream’s web servers, change its styles on a canvas, and stop their resources.
 sidebar:
   order: 4
 ---
 
-Open **Design** in the stream and choose **Start**. MergeTray runs the repository’s preview command in the stream’s working folder. If the command hasn’t been set, an agent looks for one. Choose **Show session** to follow setup. When setup finds a command, the preview starts.
+Open **Design** in the stream and choose **Start**. The first time, an agent works out what the repository can run: each web page it serves, such as a web app and its docs, becomes a **server** with its own command. Choose **Show session** to follow setup, and approve what it finds. If it finds one server, it starts. With several, Design lists them with what each runs, and you choose **Start** on the one you want.
+
+A stream can run several servers at once. With more than one, the button beside **Address** shows which server’s page you’re looking at. Choose it to switch to another server; each keeps its own page and address. **Start**, **Shutdown**, and **Show output** act on the server you’re looking at.
 
 Design keeps your layout by default. To give the tools more room by temporarily hiding the sidebar, turn on **Expand Design** under **Settings → General → Alpha**. Your layout comes back when Design is no longer showing.
 
@@ -19,7 +21,7 @@ To keep a layout to come back to, arrange the tools and choose **View → Save l
 
 ## Open the page
 
-MergeTray uses the configured preview URL or looks for an address in the server’s output. If the page hasn’t appeared, choose **Show output** and check whether the server started and which address it printed. Choose **Open detected URL** when offered, or enter an HTTP or HTTPS URL in **Address**. You can also enter an address for a server you already have running.
+MergeTray uses the server’s configured URL or looks for an address in its output. If the page hasn’t appeared, choose **Show output** and check whether the server started and which address it printed. Choose **Open detected URL** when offered, or enter an HTTP or HTTPS URL in **Address**. You can also enter an address for a server you already have running.
 
 ## Look around on the canvas
 
@@ -43,10 +45,14 @@ MergeTray writes plain CSS files in the stream's working folder, for pages serve
 
 Some sites don’t allow being shown inside another page. MergeTray handles this for `http://` pages on your Mac by loading them through another local port, so the page starts without anything it saved in local storage, though cookies still work. Other sites that don’t allow it won’t load on the canvas.
 
-## Set the command for a repository
+## Set the servers for a repository
 
-Under **Settings → Repositories**, enter the project’s **Preview command**. Supply a **Preview URL** if the server doesn’t print its address. For a foreground server, leave **Preview teardown command** empty. If startup creates containers, give the teardown command a way to stop just this stream’s containers, such as a Compose project named with `MERGETRAY_STREAM_ID`. Choose **Save commands**.
+Under **Settings → Repositories**, open the repository and find **Servers**. Each row is one server: a **Name**, the **Command** that starts it, an optional **Teardown**, and an optional **URL** for a server that doesn’t print its address. Choose **Add server** for another one, then **Save servers**. Commands run in the stream’s working folder with `MERGETRAY_STREAM_ID`, `MERGETRAY_BRANCH`, and `MERGETRAY_SERVER` (the server’s name) set. Give servers ports that don’t collide with each other or with other streams.
 
-## Stop the preview
+For a foreground server, leave **Teardown** empty. If startup creates containers, give the teardown a way to stop just this stream’s containers, such as a Compose project named with `MERGETRAY_STREAM_ID`.
 
-Choose **Shutdown** when you’re done. It stops the preview process and runs the configured cleanup command. Archiving the stream also runs cleanup. If cleanup fails, read the output under **Preview resources**, correct the stream’s teardown command if needed, and choose **Teardown** there.
+To have an agent work out the servers again, choose **Rediscover**. It opens a new stream where the agent looks, and you approve what it finds. Until you do, the current servers still start in every stream. A server keeps its place when the agent keeps its name.
+
+## Stop a server
+
+Choose **Shutdown** when you’re done. It stops the server you’re looking at and runs its teardown. Archiving the stream stops all of its servers. If cleanup fails, read the output under the server’s resources, correct the stream’s teardown command if needed, and choose **Teardown** there. Other servers aren’t affected.

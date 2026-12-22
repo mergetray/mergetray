@@ -799,20 +799,17 @@ impl Core {
                 repository_id,
                 launch_command,
                 checks_command,
-                preview_command,
-                preview_teardown_command,
-                preview_url,
-            } => self.set_repository_commands(
-                id,
+            } => {
+                self.set_repository_commands(id, repository_id, [&launch_command, &checks_command])
+            }
+            Action::SetRepositoryServers {
                 repository_id,
-                [
-                    &launch_command,
-                    &checks_command,
-                    &preview_command,
-                    &preview_teardown_command,
-                    &preview_url,
-                ],
-            ),
+                servers,
+            } => self.set_repository_servers(id, repository_id, &servers),
+            Action::RediscoverPreviewServers {
+                repository_id,
+                provider,
+            } => self.rediscover_preview_servers(id, actor, repository_id, provider),
             Action::SetRepositoryAgentConfigTrust {
                 repository_id,
                 trusted,
@@ -1116,10 +1113,17 @@ impl Core {
                 cols,
             } => self.run_repository_command(id, stream_id, command, rows, cols),
             Action::CloseTerminal { terminal_id } => self.close_terminal(id, terminal_id),
+            Action::StartPreview {
+                stream_id,
+                server_id,
+                rows,
+                cols,
+            } => self.start_preview(id, stream_id, server_id, (rows, cols)),
             Action::StopPreview {
                 stream_id,
+                server_id,
                 teardown_command,
-            } => self.stop_preview(id, stream_id, teardown_command.as_deref()),
+            } => self.stop_preview(id, stream_id, server_id, teardown_command.as_deref()),
             Action::SetUpPreview {
                 stream_id,
                 provider,
@@ -1756,9 +1760,6 @@ impl Core {
             checks_command: String::new(),
             excluded_files: Vec::new(),
             merge_method: None,
-            preview_command: String::new(),
-            preview_teardown_command: String::new(),
-            preview_url: String::new(),
             preview_unavailable: String::new(),
             agent_config_trusted: None,
         };
@@ -1927,38 +1928,16 @@ impl Core {
         &self,
         id: ActionId,
         repository_id: RepositoryId,
-        [
-            launch_command,
-            checks_command,
-            preview_command,
-            preview_teardown_command,
-            preview_url,
-        ]: [&str; 5],
+        [launch_command, checks_command]: [&str; 2],
     ) -> Result<ActionOutcome, CoreError> {
         self.commit(id, |tx| {
             let mut repository = db::require_repository(tx, repository_id)?;
-            let preview_url = preview_url.trim();
-            if !preview_url.is_empty() && crate::previews::web_url(preview_url).is_none() {
-                return Err(CoreError::invalid(
-                    "Preview URL must be an http:// or https:// address.",
-                ));
-            }
-            preview_url.clone_into(&mut repository.preview_url);
             launch_command
                 .trim()
                 .clone_into(&mut repository.launch_command);
             checks_command
                 .trim()
                 .clone_into(&mut repository.checks_command);
-            preview_command
-                .trim()
-                .clone_into(&mut repository.preview_command);
-            if !repository.preview_command.is_empty() {
-                repository.preview_unavailable.clear();
-            }
-            preview_teardown_command
-                .trim()
-                .clone_into(&mut repository.preview_teardown_command);
             db::update_repository_commands(tx, &repository)?;
             db::insert_event(
                 tx,
@@ -2048,6 +2027,24 @@ impl Core {
             )?;
             Ok(ActionOutcome::RepositoryExcludedFilesSaved { repository })
         })
+    }
+
+    /// Creates a stream in `repository_id`, the way a person would.
+    pub(crate) fn create_stream_for(
+        &self,
+        id: ActionId,
+        actor: Actor,
+        title: &str,
+        repository_id: RepositoryId,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.create_stream(
+            id,
+            actor,
+            (title, ""),
+            (Some(repository_id), None),
+            None,
+            false,
+        )
     }
 
     fn create_stream(
@@ -2465,7 +2462,7 @@ impl Core {
 
     /// Deletes a stream nobody has put anything in. Its events and read marks
     /// go with it; the action log keeps what was done.
-    fn discard_stream(
+    pub(crate) fn discard_stream(
         &self,
         id: ActionId,
         stream_id: StreamId,
@@ -2587,7 +2584,7 @@ impl Core {
         // Hold the same per-stream claim as preview start/stop until closing
         // commits, so another start cannot slip in after cleanup.
         let _preview_claim = (attention == Attention::Done)
-            .then(|| self.claim_preview_operation(stream_id))
+            .then(|| self.claim_preview_operation(stream_id, None))
             .transpose()?;
         if attention == Attention::Done {
             {
@@ -2597,7 +2594,7 @@ impl Core {
                     self.check_for_closing(&tx, actor, stream_id)?;
                 }
             }
-            self.tear_down_preview(id, stream_id)?;
+            self.tear_down_preview(id, stream_id, None)?;
         }
         let outcome = self.commit(id, |tx| {
             let mut stream = db::require_stream(tx, stream_id)?;

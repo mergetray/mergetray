@@ -167,7 +167,10 @@ export function SettingsView({
       ) : tab === "agents" ? (
         <AgentSettings />
       ) : tab === "repositories" ? (
-        <RepositoriesPanel onRegisterRepository={onRegisterRepository} />
+        <RepositoriesPanel
+          onRegisterRepository={onRegisterRepository}
+          onOpenStream={onSelectStream}
+        />
       ) : tab === "worktrees" ? (
         <WorktreesPanel onSelectStream={onSelectStream} />
       ) : tab === "terminals" ? (

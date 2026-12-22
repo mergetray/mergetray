@@ -994,7 +994,7 @@ fn cached_response_for(request: &Request, cache: &HostCache) -> Option<Response>
         | Request::InspectRepository { .. }
         | Request::ResolveSource { .. }
         | Request::InspectEnvironment { .. }
-        | Request::StreamPreview { .. }
+        | Request::StreamPreviews { .. }
         | Request::DetachTerminal { .. }
         | Request::WriteTerminal { .. }
         | Request::ResizeTerminal { .. }
@@ -1058,7 +1058,7 @@ fn update_cache_from_response(entry: &HostEntry, response: &Response) {
         | Response::RepositoryInspection(_)
         | Response::SourceResolution(_)
         | Response::EnvironmentInspection(_)
-        | Response::StreamPreview(_)
+        | Response::StreamPreviews(_)
         | Response::SessionImage(_)
         | Response::PullRequestAvatar(_)
         | Response::CommentImage(_)

@@ -4210,6 +4210,26 @@ button.action-summary:hover .action-chevron {
   align-self: stretch;
 }
 
+/* Detecting, the server table, and a starting or running server: the module
+   stays above them, scaled into whatever height they leave, so they always
+   show in full. `safe` keeps the top reachable when they alone are taller
+   than the tab. */
+.preview-stage {
+  justify-content: safe center;
+  min-height: 0;
+}
+
+.preview-stage > .exploded-module-fill,
+.preview-stage > .exploded-fallback-fill {
+  flex: 1 1 0;
+  align-self: stretch;
+  min-height: 0;
+}
+
+.preview-stage > :not(.exploded-module-fill, .exploded-fallback-fill) {
+  flex: none;
+}
+
 .preview-empty strong {
   margin-top: 8px;
   color: var(--text);
@@ -15334,4 +15354,116 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-resize-nw.oracle-resize-corner::after {
   --oracle-grip-angle: 315deg;
+}
+
+.server-table {
+  table-layout: fixed;
+}
+
+.server-table td {
+  padding: 6px 8px;
+  vertical-align: middle;
+}
+
+.server-table td > *,
+.server-table td input {
+  width: 100%;
+  min-width: 0;
+}
+
+.server-table th {
+  padding: 9px 8px;
+}
+
+.server-table th:first-child {
+  width: 20%;
+}
+
+.server-table th:last-child {
+  width: 44px;
+}
+
+/* ---- Design servers -------------------------------------------------------- */
+
+.server-switch {
+  display: inline-flex;
+  max-width: 10rem;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-faint);
+  opacity: 0.6;
+}
+
+.server-dot[data-state="running"] {
+  background: var(--done);
+  opacity: 1;
+}
+
+.server-dot[data-state="starting"] {
+  background: var(--done);
+  opacity: 1;
+  animation: server-dot-pulse 1.2s ease-in-out infinite;
+}
+
+.server-dot[data-state="cleanup_required"] {
+  background: var(--danger);
+  opacity: 1;
+}
+
+@keyframes server-dot-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .server-dot[data-state="starting"] {
+    animation: none;
+  }
+}
+
+.server-list {
+  width: min(100%, 720px);
+  color: var(--text);
+  text-align: left;
+}
+
+.server-list tr[aria-current="true"] .server-list-name {
+  font-weight: 600;
+}
+
+.server-list td:first-child {
+  white-space: nowrap;
+}
+
+.server-list-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.server-list-command {
+  max-width: 320px;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-list td:last-child {
+  width: 1%;
+  text-align: right;
 }

@@ -45,6 +45,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0016_telemetry_install_id.sql"),
     include_str!("migrations/0017_semi_automatic_fix_sessions.sql"),
     include_str!("migrations/0018_prepare_pr_step.sql"),
+    include_str!("migrations/0019_repository_servers.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -238,7 +239,7 @@ pub(crate) fn parse_json<T: DeserializeOwned>(index: usize, text: &str) -> rusql
 
 // ---- repositories ----------------------------------------------------------------
 
-pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_command, preview_unavailable, preview_teardown_command, preview_url, agent_config_trusted";
+pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_unavailable, agent_config_trusted";
 
 pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
     Ok(Repository {
@@ -260,11 +261,8 @@ pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository>
             .get::<_, Option<String>>(9)?
             .as_deref()
             .and_then(crate::pulls::MergeMethod::from_name),
-        preview_command: row.get(10)?,
-        preview_unavailable: row.get(11)?,
-        preview_teardown_command: row.get(12)?,
-        preview_url: row.get(13)?,
-        agent_config_trusted: row.get(14)?,
+        preview_unavailable: row.get(10)?,
+        agent_config_trusted: row.get(11)?,
     })
 }
 
@@ -292,15 +290,12 @@ pub(crate) fn update_repository_commands(
     repository: &Repository,
 ) -> Result<(), CoreError> {
     let _rows = conn.execute(
-        "UPDATE repositories SET launch_command = ?2, checks_command = ?3, preview_command = ?4, preview_unavailable = ?5, preview_teardown_command = ?6, preview_url = ?7 WHERE id = ?1",
+        "UPDATE repositories SET launch_command = ?2, checks_command = ?3, preview_unavailable = ?4 WHERE id = ?1",
         params![
             repository.id,
             repository.launch_command,
             repository.checks_command,
-            repository.preview_command,
             repository.preview_unavailable,
-            repository.preview_teardown_command,
-            repository.preview_url
         ],
     )?;
     Ok(())
