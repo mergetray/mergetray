@@ -171,6 +171,7 @@ it("always shows the page on the canvas", async () => {
       return Promise.resolve();
     }),
     place: vi.fn(() => Promise.resolve()),
+    veil: vi.fn(() => Promise.resolve()),
     go: vi.fn(() => Promise.resolve()),
     url: () => Promise.resolve(location),
     close: vi.fn(() => Promise.resolve()),
