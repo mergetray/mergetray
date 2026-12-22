@@ -32,13 +32,13 @@ Change a stream's title (defaults to this session's stream). Leaves intent, bran
 
 **Session** · open world · `(reference, streamId?)`
 
-Attach a GitHub issue to a stream (defaults to this session's stream). Accepts a URL, owner/repo#number, or #number in a repository stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+Attach a GitHub issue to a stream (defaults to this session's stream). Accepts a URL, owner/repo#number, or #number in a repository stream. An Issue stream becomes a Delivery, since the linked issue is already written. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
 
 ### `create_child_stream`
 
-**Session** · `(approvalLevel?, effort?, intent, model?, parentStreamId?, provider?, repositoryId?, startWork?, title)`
+**Session** · `(approvalLevel?, effort?, intent, kind?, model?, parentStreamId?, provider?, repositoryId?, startWork?, title)`
 
-Create a child stream under this session's stream tree (or under any stream when cross-stream orchestration MCP access is enabled in Settings → Agents). Omit repositoryId to inherit the parent stream's repository, or pass a repository ID from list_repositories. Set startWork to true to start a session for the child's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). If starting fails, the child is still created and startError explains why.
+Create a child stream under this session's stream tree (or under any stream when cross-stream orchestration MCP access is enabled in Settings → Agents). Omit repositoryId to inherit the parent stream's repository, or pass a repository ID from list_repositories. Set startWork to true to start a session for the child's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). The stream is a Delivery, which builds, unless kind is issue, which only plans. If starting fails, the child is still created and startError explains why.
 
 ### `list_child_streams`
 
@@ -110,9 +110,9 @@ List registered repositories with their IDs, GitHub owner/name (if any), clone p
 
 ### `create_stream`
 
-**CrossStreamOrchestration** · `(approvalLevel?, effort?, intent, model?, provider?, repositoryId?, startWork?, title)`
+**CrossStreamOrchestration** · `(approvalLevel?, effort?, intent, kind?, model?, provider?, repositoryId?, startWork?, title)`
 
-Create a new top-level stream in a registered repository or without a repository for cross-repo work. Requires cross-stream orchestration MCP access in Settings → Agents. Set startWork to true to start a session for the stream's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). If starting fails, the stream is still created and startError explains why.
+Create a new top-level stream in a registered repository or without a repository for cross-repo work. Requires cross-stream orchestration MCP access in Settings → Agents. Set startWork to true to start a session for the stream's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). The stream is a Delivery, which builds, unless kind is issue, which only plans. If starting fails, the stream is still created and startError explains why.
 
 ### `set_stream_note`
 
@@ -130,7 +130,7 @@ Set or clear (empty string) a stream's one-line work type label, such as Epic or
 
 **Ordinary** · `(kind, streamId?)`
 
-Make a stream an Issue (plans: documents a problem or writes a plan; Delivery sub-streams build it) or a Delivery (builds and ships a change). New streams are Issues unless they come from a GitHub issue, sit under an Issue, or start work when created. Delivery to Issue is refused once the stream has commits ahead of its base, uncommitted changes or a pull request, or while it's building. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+Make a stream an Issue (plans: documents a problem or writes a plan; Delivery sub-streams build it) or a Delivery (builds and ships a change). Streams agents create are Deliveries unless they ask for an Issue; linking an issue or attaching a pull request makes a stream a Delivery. Delivery to Issue is refused once the stream has commits ahead of its base, uncommitted changes or a pull request, or while it's building. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
 
 ### `set_stream_involvement`
 

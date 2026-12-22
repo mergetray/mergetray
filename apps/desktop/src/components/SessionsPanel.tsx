@@ -609,6 +609,8 @@ function NewSession({
   const tools = useDiagnostics().data?.tools;
   const { stream } = detail.summary;
   const moving = waitingOnRepositoryMove(repositoryMoveOf(move), stream.repositoryId);
+  // The core reads the stream's repository and Type when the session starts.
+  const holding = moving || setKind.isPending;
   const issueUnavailable = useIssueUnavailable(detail);
   // Issue plans; Delivery starts an ordinary session, which may build.
   const planning = stream.kind === "issue";
@@ -639,7 +641,7 @@ function NewSession({
   const [launching, setLaunching] = useState(false);
   const [launchKeepRepository, setLaunchKeepRepository] = useState(false);
   const start = () => {
-    if (dispatch.isPending || moving || (prompt.trim() === "" && files.length === 0)) return;
+    if (dispatch.isPending || holding || (prompt.trim() === "" && files.length === 0)) return;
     const composer = composerRef.current;
     const panel = windowRef.current;
     takeNew(stream.id);
@@ -766,7 +768,7 @@ function NewSession({
               }
               label="Prompt"
               action={planning ? "Start planning" : "Start session"}
-              disabled={dispatch.isPending || moving}
+              disabled={dispatch.isPending || holding}
               submitting={dispatch.isPending}
               allowDefault
               autoFocus

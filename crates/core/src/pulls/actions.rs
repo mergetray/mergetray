@@ -276,6 +276,9 @@ impl Core {
                 store::delete(tx, &own)?;
             }
             also(tx)?;
+            // Its work ships, so the stream delivers it.
+            let mut stream = db::require_stream(tx, stream.id)?;
+            self.make_delivery(tx, id, &mut stream)?;
             store::insert(tx, &pull_request)?;
             db::insert_event(
                 tx,
@@ -290,11 +293,11 @@ impl Core {
                     },
                 ),
             )?;
-            self.record_initial_mention(tx, id, stream, &pull_request)?;
+            self.record_initial_mention(tx, id, &stream, &pull_request)?;
             crate::workflows::attached::attach_for_pull_request(
                 tx,
                 Some(id),
-                stream,
+                &stream,
                 &pull_request.snapshot,
                 now,
             )?;
@@ -339,6 +342,9 @@ impl Core {
                 }
                 store::move_to_stream(tx, pull.id, stream_id)?;
                 pull.stream_id = stream_id;
+                // Its work ships, so the stream delivers it.
+                let mut stream = db::require_stream(tx, stream_id)?;
+                self.make_delivery(tx, id, &mut stream)?;
                 db::insert_event(
                     tx,
                     &self.event(

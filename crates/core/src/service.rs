@@ -2672,6 +2672,33 @@ impl Core {
         })
     }
 
+    /// Turns an Issue stream that took on work to ship, such as a linked issue
+    /// or a pull request, into a Delivery stream. Changes nothing on one that
+    /// already is.
+    pub(crate) fn make_delivery(
+        &self,
+        tx: &Connection,
+        id: ActionId,
+        stream: &mut Stream,
+    ) -> Result<(), CoreError> {
+        let to = crate::domain::StreamKind::Delivery;
+        let from = std::mem::replace(&mut stream.kind, to);
+        if from == to {
+            return Ok(());
+        }
+        stream.updated_at = self.now();
+        db::update_stream(tx, stream)?;
+        db::insert_event(
+            tx,
+            &self.event(
+                id,
+                Some(stream.id),
+                stream.repository_id,
+                EventPayload::StreamKindChanged { from, to },
+            ),
+        )
+    }
+
     /// Whether a workflow step is starting or running, or a session other than
     /// Plan's is working in the stream's environment. Either may be building.
     fn building_now(tx: &Connection, stream_id: StreamId) -> Result<bool, CoreError> {
@@ -2958,23 +2985,9 @@ impl Core {
                 });
             }
             stream.updated_at = self.now();
-            // A linked issue is already written; the stream delivers it.
-            let from = std::mem::replace(&mut stream.kind, crate::domain::StreamKind::Delivery);
             db::update_stream(tx, &stream)?;
-            if from != stream.kind {
-                db::insert_event(
-                    tx,
-                    &self.event(
-                        id,
-                        Some(stream.id),
-                        stream.repository_id,
-                        EventPayload::StreamKindChanged {
-                            from,
-                            to: stream.kind,
-                        },
-                    ),
-                )?;
-            }
+            // A linked issue is already written; the stream delivers it.
+            self.make_delivery(tx, id, &mut stream)?;
             let link = self.insert_link(tx, id, &stream, source, LinkRole::Related)?;
             Ok(ActionOutcome::SourceLinked {
                 stream,

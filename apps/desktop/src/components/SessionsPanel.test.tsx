@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { backend } from "../api";
 import { mockBackend } from "../api/mock";
 import type { Session } from "../bindings/Session";
 import { rememberTab } from "../lib/streamTabs";
@@ -218,5 +219,91 @@ it("shows a spinner for a working session in the switcher, and a dot otherwise",
   } finally {
     stream.close();
     await mockBackend.dispatch({ type: "interrupt_session", sessionId: working.id });
+  }
+});
+
+it("holds the first message until a new Type has saved", async () => {
+  const created = await mockBackend.dispatch({
+    type: "create_stream",
+    title: "Type then send",
+    intent: "",
+    repositoryId: null,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+  });
+  if (created.type !== "stream_created") throw new Error("Expected a stream");
+  const { id } = created.stream;
+  // Hold the save, so the message could overtake it.
+  let release: () => void = () => undefined;
+  const saved = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const dispatch = backend.dispatch.bind(backend);
+  const sent: string[] = [];
+  vi.spyOn(backend, "dispatch").mockImplementation(async (action, ...rest) => {
+    sent.push(action.type);
+    if (action.type === "set_stream_kind") await saved;
+    return dispatch(action, ...rest);
+  });
+
+  rememberTab(id, "sessions");
+  const client = new QueryClient();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <StreamView
+          chrome={null}
+          streamId={id}
+          onSelectStream={() => undefined}
+          onLeaving={() => () => undefined}
+          onOpenWorkflow={() => undefined}
+          onOpenWorkflowRun={() => undefined}
+          onMaximizePreview={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  try {
+    await settle();
+    const text = host.querySelector<HTMLTextAreaElement>(".session-start-composer textarea");
+    if (!text) throw new Error("Expected the composer");
+    act(() => {
+      Reflect.set(HTMLTextAreaElement.prototype, "value", "Build it", text);
+      text.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const submit = (name: string) =>
+      [...host.querySelectorAll<HTMLButtonElement>(".composer-send")].find((button) =>
+        button.textContent.includes(name),
+      );
+    expect(submit("Start planning")?.disabled).toBe(false);
+
+    const delivery = [...host.querySelectorAll<HTMLElement>("[role=radio]")].find((radio) =>
+      radio.textContent.startsWith("Delivery"),
+    );
+    act(() => {
+      delivery?.click();
+    });
+    await settle(50);
+    expect(sent).toContain("set_stream_kind");
+    expect(submit("Start session")?.disabled).toBe(true);
+    act(() => {
+      text.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle(50);
+    expect(sent).not.toContain("start_session");
+
+    release();
+    await settle();
+    expect(submit("Start session")?.disabled).toBe(false);
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    client.clear();
+    host.remove();
   }
 });

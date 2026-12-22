@@ -680,7 +680,8 @@ fn enter_build_from_planning(
 }
 
 /// Automatically moves a Planning or manually-entered Build run into Agent review
-/// once Workflow suggestions observes a completed build.
+/// once Workflow suggestions observes a completed build. An Issue stays at
+/// Planning whatever its sessions do.
 pub(crate) fn advance_from_completed_build(
     conn: &Connection,
     stream_id: StreamId,
@@ -690,7 +691,10 @@ pub(crate) fn advance_from_completed_build(
     let Some(mut run) = active(conn, stream_id)? else {
         return Ok(AutoAdvance::Unchanged);
     };
-    if run.state() != StreamRunState::NeedsYou || run.held() {
+    if run.state() != StreamRunState::NeedsYou
+        || run.held()
+        || db::require_stream(conn, stream_id)?.kind == crate::domain::StreamKind::Issue
+    {
         return Ok(AutoAdvance::Unchanged);
     }
     let working: bool = conn.query_row(

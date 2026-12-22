@@ -135,8 +135,10 @@ destructive and open-world hints describe tools to clients and grant no rights.
   streams plan; create a Delivery sub-stream to build", and a chat session's
   brief tells it to plan and use `create_child_stream` instead. A new stream
   is an Issue unless it comes from a linked GitHub issue or sits under an
-  Issue; `create_stream`/`create_child_stream` with `startWork` create a
-  Delivery stream so the start isn't refused.
+  Issue; `create_stream`/`create_child_stream` create a Delivery stream unless
+  given `kind: "issue"`, so `start_session` can build it later, and refuse
+  `startWork` with `kind: "issue"`. Linking an issue (`attach_issue`) or
+  attaching a pull request turns an Issue stream into a Delivery.
 - Workflow runs via MCP require `allow_workflow_runs_mcp`. Agents can start
   only enabled/approved routines and stream workflows, cannot start, retry, or
   cancel workflows that use Full access, and cannot answer human review gates

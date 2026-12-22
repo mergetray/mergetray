@@ -3085,6 +3085,7 @@ function newDeliveryStream(issue: Stream): CallToAction {
       parentId: issue.id,
       source: null,
       localCheckout: false,
+      kind: "delivery",
     },
   };
 }

@@ -8,6 +8,7 @@ use mergetray_core::domain::StreamKind;
 use mergetray_core::readiness::CallToAction;
 use mergetray_core::sessions::{SessionItem, SessionProvider, SessionState};
 use mergetray_core::stream_workflow::StreamWorkflowStage;
+use mergetray_core::workflows::attached::StreamRunState;
 
 use super::*;
 
@@ -480,4 +481,184 @@ fn a_chat_in_an_issue_is_told_to_plan_not_to_build() {
         "{}",
         chat.brief
     );
+}
+
+/// Workflow suggestions decides an ordinary session finished a build.
+fn finished_build_leaves_an_issue_in_planning(workflow: &str) {
+    let h = harness();
+    let fixture = h.register_clone("issue-finished-build");
+    let stream = h.create("Importer", Some(fixture.repository), None);
+    let mut settings = h.core.settings().unwrap();
+    settings.workflow_classifier = Some(mergetray_core::settings::WorkflowClassifier {
+        provider: SessionProvider::Codex,
+        model: Some("fake-fast".to_owned()),
+        effort: Some("low".to_owned()),
+    });
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+    let workflow_id = h
+        .detail(stream)
+        .attached_workflow
+        .choices
+        .iter()
+        .find(|choice| choice.name == workflow)
+        .unwrap()
+        .workflow_id;
+    let _attached = h
+        .dispatch(Action::AttachWorkflow {
+            stream_id: stream,
+            workflow_id,
+        })
+        .unwrap();
+    let _issue = set_kind(&h, stream, StreamKind::Issue).unwrap();
+    let (session, _) = h
+        .start_session(
+            stream,
+            "reply The requested change is implemented and all checks passed",
+        )
+        .unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let environment = h.environment(stream);
+    std::fs::write(Path::new(&environment.path).join("feature.txt"), "built").unwrap();
+
+    h.core.focus_stream(Some(stream));
+    h.core.classify_workflow_turns().unwrap();
+
+    let detail = h.detail(stream);
+    assert_eq!(
+        detail.stream_workflow.session_activity,
+        Some(mergetray_core::stream_workflow::WorkflowSessionActivity::BuildComplete)
+    );
+    let run = detail.attached_workflow.run.unwrap();
+    assert_eq!(run.cursor.as_deref(), Some("planning"));
+    assert_eq!(run.state(), StreamRunState::NeedsYou);
+    assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+}
+
+#[test]
+fn a_finished_build_never_moves_an_issue_to_review() {
+    finished_build_leaves_an_issue_in_planning("Manual");
+}
+
+#[test]
+fn a_finished_build_never_queues_a_review_of_an_issue() {
+    finished_build_leaves_an_issue_in_planning("Semi-automatic");
+}
+
+#[test]
+fn attaching_a_pull_request_makes_an_issue_stream_delivery() {
+    for state in [PullRequestState::Open, PullRequestState::Merged] {
+        let h = harness();
+        let (_fixture, stream) = issue_stream(&h, "issue-attach-pr");
+        let environment = h.environment(stream);
+        let number = h
+            .github
+            .add_pull_request(&environment.branch, "main", "Ship it", false);
+        h.github
+            .update_pull_request(number, |pull| pull.state = state);
+        let ActionOutcome::PullRequestRecorded {
+            stream: attached, ..
+        } = h
+            .dispatch(Action::AttachPullRequest {
+                stream_id: stream,
+                number: Some(number),
+            })
+            .unwrap()
+        else {
+            panic!("expected PullRequestRecorded");
+        };
+        assert_eq!(attached.kind, StreamKind::Delivery);
+        assert_eq!(
+            kind_changes(&h, stream)
+                .iter()
+                .filter(|change| **change == (StreamKind::Issue, StreamKind::Delivery))
+                .count(),
+            1
+        );
+        let detail = h.detail(stream);
+        assert!(
+            !detail
+                .attached_workflow
+                .actions
+                .iter()
+                .any(|action| action.label == "New delivery stream")
+        );
+        if state == PullRequestState::Merged {
+            assert_eq!(
+                detail.summary.readiness.rule,
+                mergetray_core::readiness::RuleId::PrMerged
+            );
+        }
+    }
+}
+
+#[test]
+fn linking_a_tracked_pull_request_makes_an_issue_stream_delivery() {
+    let h = harness();
+    let (_fixture, stream) = issue_stream(&h, "issue-link-pr");
+    let number = h
+        .github
+        .add_pull_request("elsewhere", "main", "Ship it", false);
+    // Sync gives it a stream of its own first.
+    let _report = h.core.sync_pull_requests();
+    let _linked = h
+        .dispatch(Action::LinkPullRequest {
+            stream_id: stream,
+            number,
+        })
+        .unwrap();
+    assert_eq!(h.detail(stream).summary.stream.kind, StreamKind::Delivery);
+}
+
+#[test]
+fn agents_create_delivery_streams_they_can_start_later_unless_they_ask_for_an_issue() {
+    use super::external_actions::{body, read_thread_token, tool};
+    use serde_json::json;
+
+    let h = harness();
+    h.set_cross_stream_and_automation_mcp(true);
+    let fixture = h.register_clone("mcp-kinds");
+    let root = h.create("Root", Some(fixture.repository), None);
+    let (coordinator, _) = h.start_session(root, "reply Coordinator").unwrap();
+    let _idle = h.wait_for_state(coordinator.id, SessionState::Idle);
+    let token = read_thread_token(&sessions::thread_start_params(&coordinator));
+    let socket = h.worktrees.path().join("signals.control.sock");
+    let _server =
+        mergetray_core::external_actions::ControlServer::start(Arc::clone(&h.core), socket.clone())
+            .unwrap();
+
+    for name in ["create_child_stream", "create_stream"] {
+        let created = body(&tool(
+            &socket,
+            &token,
+            name,
+            &json!({"title": "API fix", "intent": "Fix it", "repositoryId": fixture.repository}),
+        ));
+        assert_eq!(created["kind"], "delivery", "{name}: {created}");
+        let started = body(&tool(
+            &socket,
+            &token,
+            "start_session",
+            &json!({"streamId": created["id"]}),
+        ));
+        assert!(started["sessionId"].is_string(), "{name}: {started}");
+
+        let issue = body(&tool(
+            &socket,
+            &token,
+            name,
+            &json!({"title": "Plan", "intent": "Plan it", "repositoryId": fixture.repository, "kind": "issue"}),
+        ));
+        assert_eq!(issue["kind"], "issue", "{name}: {issue}");
+
+        // Starting work builds, so this is refused before anything is created.
+        let before = h.core.list_streams().unwrap().len();
+        let refused = tool(
+            &socket,
+            &token,
+            name,
+            &json!({"title": "No", "intent": "No", "repositoryId": fixture.repository, "kind": "issue", "startWork": true}),
+        );
+        assert_eq!(refused["result"]["isError"], true, "{name}: {refused}");
+        assert_eq!(h.core.list_streams().unwrap().len(), before);
+    }
 }
