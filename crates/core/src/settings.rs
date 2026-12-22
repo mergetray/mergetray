@@ -41,6 +41,17 @@ text_enum!(
 );
 
 text_enum!(
+    /// Which builds the app offers as updates.
+    #[derive(Default)]
+    UpdateChannel {
+        #[default]
+        Stable => "stable",
+        /// Builds of main, made before the next release.
+        Preview => "preview",
+    }
+);
+
+text_enum!(
     /// An agent button whose session behavior can be chosen per repository.
     SessionAction {
         StreamWork => "stream_work",
@@ -126,6 +137,8 @@ pub struct Settings {
     pub session_reuse: Vec<SessionReuse>,
     #[serde(default)]
     pub launch_telemetry: LaunchTelemetry,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
 }
 
 /// The model used to interpret completed Workflow session turns.
@@ -290,7 +303,7 @@ impl Core {
                     automatic_step_limit, approval_levels,
                     allow_cross_stream_reads_mcp, allow_cross_stream_orchestration_mcp,
                     allow_workflow_runs_mcp, allow_workflow_configuration_mcp,
-                    allow_automatic_full_access, oracle
+                    allow_automatic_full_access, oracle, update_channel
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -300,6 +313,7 @@ impl Core {
                     color_vision: row.get(9)?,
                     notifications_enabled: row.get(1)?,
                     launch_telemetry: row.get(12)?,
+                    update_channel: row.get(22)?,
                     notification_sound: row.get(2)?,
                     notify_when_focused: row.get(3)?,
                     activity_snooze_days: row.get(4)?,
@@ -379,7 +393,9 @@ impl Core {
         settings: &Settings,
     ) -> Result<ActionOutcome, CoreError> {
         validate_settings(settings)?;
-        self.commit(action_id, |tx| {
+        let mut channel_changed = false;
+        let outcome = self.commit(action_id, |tx| {
+            channel_changed = Self::read_settings(tx)?.update_channel != settings.update_channel;
             let _rows = tx.execute(
                 "UPDATE settings SET theme = ?1, notifications_enabled = ?2,
                  notification_sound = ?3, notify_when_focused = ?4,
@@ -396,7 +412,8 @@ impl Core {
                  telemetry_install_id = CASE
                      WHEN ?11 = 'enabled' THEN COALESCE(NULLIF(telemetry_install_id, ''), ?19)
                      ELSE NULL
-                 END
+                 END,
+                 update_channel = ?20
                  WHERE id = 1",
                 params![
                     settings.theme,
@@ -426,12 +443,17 @@ impl Core {
                         .map(serde_json::to_string)
                         .transpose()?,
                     uuid::Uuid::new_v4().to_string(),
+                    settings.update_channel,
                 ],
             )?;
             Ok(ActionOutcome::SettingsSaved {
                 settings: Self::read_settings(tx)?,
             })
-        })
+        })?;
+        if channel_changed {
+            self.forget_available_update()?;
+        }
+        Ok(outcome)
     }
 }
 

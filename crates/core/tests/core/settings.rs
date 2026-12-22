@@ -2,7 +2,7 @@ use super::*;
 use mergetray_core::sessions::{ApprovalLevel, SessionProvider};
 use mergetray_core::settings::{
     AgentApprovalLevel, AgentPreference, AlphaFeature, ColorVision, HiddenModel, LaunchTelemetry,
-    ModelSelection, Settings, ThemeMode,
+    ModelSelection, Settings, ThemeMode, UpdateChannel,
 };
 
 #[test]
@@ -90,6 +90,7 @@ fn settings_survive_reopening_the_database() {
         color_vision: ColorVision::RedGreen,
         notifications_enabled: true,
         launch_telemetry: LaunchTelemetry::Disabled,
+        update_channel: UpdateChannel::Preview,
         notification_sound: false,
         notify_when_focused: true,
         automatic_step_limit: 2,
