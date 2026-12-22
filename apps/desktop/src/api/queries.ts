@@ -646,6 +646,16 @@ function usePendingActions() {
   return useSyncExternalStore(pendingActions.subscribe, pendingActions.snapshot);
 }
 
+/**
+ * Whether a new Type is still saving for this stream, from any control. Saves
+ * can finish out of order, so only one runs at a time.
+ */
+export function useStreamKindSaving(streamId: StreamId): boolean {
+  return usePendingActions().some(
+    (action) => action.type === "set_stream_kind" && action.streamId === streamId,
+  );
+}
+
 /** Local-only stream list for local surfaces (Settings, Workflows, Action Log). */
 export function useLocalStreams() {
   const client = useQueryClient();

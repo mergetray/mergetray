@@ -662,3 +662,102 @@ fn agents_create_delivery_streams_they_can_start_later_unless_they_ask_for_an_is
         assert_eq!(h.core.list_streams().unwrap().len(), before);
     }
 }
+
+#[test]
+fn becoming_an_issue_saves_planning_when_no_stage_was_saved() {
+    let mut h = harness();
+    let database = h.worktrees.path().join("issue-no-stage.sqlite");
+    tasks::reopen(&mut h, &database);
+    let stream = h.create("Importer", None, None);
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    let _rows = conn
+        .execute(
+            "DELETE FROM stream_workflows WHERE stream_id = ?1",
+            [stream],
+        )
+        .unwrap();
+
+    let _issue = set_kind(&h, stream, StreamKind::Issue).unwrap();
+    let saved: String = conn
+        .query_row(
+            "SELECT stage FROM stream_workflows WHERE stream_id = ?1",
+            [stream],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, "planning");
+}
+
+/// The Type can change while a build is still making its worktree or opening
+/// its agent, after the first check has passed.
+#[test]
+fn a_build_that_loses_a_race_with_the_type_never_starts() {
+    for provider in [SessionProvider::Codex, SessionProvider::ClaudeCode] {
+        let mut h = harness();
+        let database = h.worktrees.path().join("issue-race.sqlite");
+        tasks::reopen(&mut h, &database);
+        let fixture = h.register_clone("issue-race");
+        let stream = h.create("Importer", Some(fixture.repository), None);
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER race AFTER INSERT ON environments
+             BEGIN UPDATE streams SET kind = 'issue' WHERE id = NEW.stream_id; END;",
+        )
+        .unwrap();
+
+        let error = ApiError::from(
+            h.dispatch(Action::StartStreamWork {
+                stream_id: stream,
+                provider,
+                rows: 0,
+                cols: 0,
+                model: None,
+                effort: None,
+                approval_level: None,
+            })
+            .unwrap_err(),
+        );
+        assert_eq!(error.message, ISSUES_PLAN);
+        let detail = h.detail(stream);
+        assert_eq!(detail.summary.stream.kind, StreamKind::Issue);
+        assert!(detail.sessions.is_empty(), "{:?}", detail.sessions);
+        assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
+        assert_eq!(h.log("start_stream_work")[0].status, ActionStatus::Failed);
+    }
+}
+
+#[test]
+fn a_plan_session_is_marked_in_the_streams_sessions() {
+    let h = harness();
+    let (_fixture, stream) = issue_stream(&h, "issue-plan-mark");
+    let ActionOutcome::SessionStarted { session: plan, .. } = h
+        .dispatch(Action::StartPlanning {
+            approval_level: None,
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            prompt: "reply Planned".to_owned(),
+            files: Vec::new(),
+        })
+        .unwrap()
+    else {
+        panic!("Plan starts a session");
+    };
+    let _idle = h.wait_for_state(plan.id, SessionState::Idle);
+    let (chat, _) = h.start_session(stream, "reply Hello").unwrap();
+    let _idle = h.wait_for_state(chat.id, SessionState::Idle);
+
+    let detail = h.detail(stream);
+    let planning = |id| {
+        detail
+            .sessions
+            .iter()
+            .find(|summary| summary.session.id == id)
+            .unwrap()
+            .planning
+    };
+    assert!(planning(plan.id));
+    assert!(!planning(chat.id));
+    assert!(h.core.session_detail(plan.id).unwrap().summary.planning);
+}

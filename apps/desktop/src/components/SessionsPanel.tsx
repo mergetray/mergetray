@@ -13,6 +13,7 @@ import {
   useSettings,
   useStreamCode,
   useStreamDeviceContext,
+  useStreamKindSaving,
 } from "../api/queries";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { RepositoryCommand } from "../bindings/RepositoryCommand";
@@ -610,7 +611,9 @@ function NewSession({
   const { stream } = detail.summary;
   const moving = waitingOnRepositoryMove(repositoryMoveOf(move), stream.repositoryId);
   // The core reads the stream's repository and Type when the session starts.
-  const holding = moving || setKind.isPending;
+  // Context can change the Type too, so this isn't only `setKind`'s own save.
+  const savingKind = useStreamKindSaving(stream.id);
+  const holding = moving || savingKind;
   const issueUnavailable = useIssueUnavailable(detail);
   // Issue plans; Delivery starts an ordinary session, which may build.
   const planning = stream.kind === "issue";
@@ -719,7 +722,7 @@ function NewSession({
             variant="cards"
             className="session-start-kind"
             value={stream.kind}
-            disabled={launching || dispatch.isPending}
+            disabled={launching || dispatch.isPending || savingKind}
             options={STREAM_KIND_OPTIONS.map((option) =>
               option.value === "issue" && issueUnavailable !== null
                 ? { ...option, description: issueUnavailable, disabled: true }

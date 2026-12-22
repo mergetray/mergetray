@@ -941,6 +941,9 @@ function hasUnread(m: MockSession): boolean {
   );
 }
 
+/** Sessions Plan started or continued. */
+const planningSessions = new Set<string>();
+
 function sessionSummary(m: MockSession): SessionSummary {
   const messages = m.items.flatMap((r) => (r.item.type === "agent_message" ? [r.item.text] : []));
   return {
@@ -956,6 +959,7 @@ function sessionSummary(m: MockSession): SessionSummary {
     pendingApprovals: m.approvals.filter((a) => a.status === "pending").length,
     reviewed:
       m.session.reviewedTurnId !== null && m.session.reviewedTurnId === reviewTurn(m)?.turnId,
+    planning: planningSessions.has(m.session.id),
   };
 }
 
@@ -1388,6 +1392,14 @@ function previewAddress(
         effort: null,
       });
   return scriptPreviewTurn(outcome, play);
+}
+
+/** Like the core's `make_delivery`: an Issue that takes on work to ship delivers it. */
+function makeDelivery(actionId: string, stream: Stream, now: number) {
+  if (stream.kind === "delivery") return;
+  stream.kind = "delivery";
+  stream.updatedAt = now;
+  emit(actionId, stream, { type: "stream_kind_changed", from: "issue", to: "delivery" }, now);
 }
 
 function promptWithFiles(prompt: string, files: string[]) {
@@ -3110,6 +3122,7 @@ function continueTask(
   model: string | null = null,
   effort: string | null = null,
   approvalLevel?: ApprovalLevel,
+  files: string[] = [],
 ): ActionOutcome | null {
   const stream = findStream(streamId);
   if (
@@ -3156,7 +3169,7 @@ function continueTask(
         type: "send_follow_up",
         sessionId: session.session.id,
         text: prompt,
-        files: [],
+        files,
         model,
         effort,
         ...(approvalLevel === undefined ? {} : { approvalLevel }),
@@ -4318,15 +4331,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         links.push(link);
         stream.updatedAt = now;
         // As in the core: a linked issue is already written; the stream delivers it.
-        if (stream.kind === "issue") {
-          stream.kind = "delivery";
-          emit(
-            actionId,
-            stream,
-            { type: "stream_kind_changed", from: "issue", to: "delivery" },
-            now,
-          );
-        }
+        makeDelivery(actionId, stream, now);
         emit(
           actionId,
           stream,
@@ -5149,6 +5154,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           const reference = `${issue.repo.owner}/${issue.repo.name}#${String(issue.number)}`;
           prompt = `Implement ${reference} (${snapshot.url}). Follow the repository instructions, run the relevant checks, and leave your changes uncommitted for review.`;
         }
+        const files = action.type === "start_planning" ? action.files : [];
         const continued = continueTask(
           action.type === "start_issue_work" ? "issue_work" : "stream_work",
           stream.id,
@@ -5158,15 +5164,18 @@ function execute(action: Action, notify = true): ActionOutcome {
           action.model ?? null,
           action.effort ?? null,
           action.approvalLevel,
+          files,
         );
-        const endPlanning = () => {
-          if (action.type !== "start_planning" && isPlanning(stream.id))
-            streamWorkflows.set(stream.id, { template: "deliver", stage: "implement" });
+        const settlePlanning = (outcome: ActionOutcome) => {
+          if (action.type !== "start_planning") {
+            if (isPlanning(stream.id))
+              streamWorkflows.set(stream.id, { template: "deliver", stage: "implement" });
+          } else if (outcome.type === "session_started" || outcome.type === "session_updated") {
+            planningSessions.add(outcome.session.id);
+          }
+          return outcome;
         };
-        if (continued) {
-          endPlanning();
-          return continued;
-        }
+        if (continued) return settlePlanning(continued);
         if (action.type !== "start_planning") attachedMock.build(stream.id);
         const started = execute({
           type: "start_session",
@@ -5174,13 +5183,12 @@ function execute(action: Action, notify = true): ActionOutcome {
           provider: action.provider,
           streamId: action.streamId,
           prompt,
-          files: action.type === "start_planning" ? action.files : [],
+          files,
           model: action.model ?? null,
           ...(action.approvalLevel === undefined ? {} : { approvalLevel: action.approvalLevel }),
           effort: action.effort ?? null,
         });
-        endPlanning();
-        return started;
+        return settlePlanning(started);
       }
       case "respond_to_issue_comment": {
         const stream = findStream(action.streamId);
@@ -5241,7 +5249,7 @@ function execute(action: Action, notify = true): ActionOutcome {
             m.session.provider === "claude_code" ? claudeModel(action.model) : action.model;
         if (action.effort !== null) m.session.reasoningEffort = action.effort;
         if (action.approvalLevel !== undefined) m.session.approvalLevel = action.approvalLevel;
-        runTurn(m, action.text.trim());
+        runTurn(m, promptWithFiles(action.text, action.files));
         return {
           type: "session_updated",
           stream: { ...findStream(m.session.streamId) },
@@ -5611,6 +5619,7 @@ function execute(action: Action, notify = true): ActionOutcome {
             },
           };
           mockPulls.push(created);
+          makeDelivery(actionId, stream, now);
           return {
             type: "pull_request_recorded",
             stream: { ...stream },

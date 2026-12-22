@@ -2659,7 +2659,7 @@ impl Core {
                     stream.updated_at,
                 )?;
                 if crate::stream_workflow::stored_decision(tx, stream_id)?
-                    .is_some_and(|stage| stage != crate::stream_workflow::StreamWorkflowStage::Planning)
+                    .is_none_or(|stage| stage != crate::stream_workflow::StreamWorkflowStage::Planning)
                 {
                     self.record_workflow_decision(
                         tx,

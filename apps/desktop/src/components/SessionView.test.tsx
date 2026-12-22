@@ -47,6 +47,7 @@ const detail: SessionDetail = {
     turns: 0,
     pendingApprovals: 0,
     reviewed: false,
+    planning: false,
     session: {
       id: "session",
       streamId: "stream",

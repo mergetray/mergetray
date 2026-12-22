@@ -2435,6 +2435,11 @@ impl Core {
             {
                 return Ok(None);
             }
+            // The Type may have changed since the caller checked it.
+            crate::stream_workflow::refuse_building_an_issue(
+                &db::require_stream(&tx, stream_id)?,
+                StreamWorkflowStage::Implement,
+            )?;
             let mut run = before.clone();
             run.release();
             if human_started {
@@ -2988,6 +2993,10 @@ fn next_automatic_state_action_with_context(
         return Ok(None);
     }
     let stream = db::require_stream(conn, run.stream_id)?;
+    // An Issue only plans: nothing builds, reviews or ships it on its own.
+    if stream.kind == crate::domain::StreamKind::Issue {
+        return Ok(None);
+    }
     let snoozes = crate::snooze::load_tree(conn, now, run.stream_id)?;
     let attention = crate::snooze::effective_attention(&stream, snoozes.get(&run.stream_id));
     if attention != Attention::Active {

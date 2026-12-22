@@ -25,6 +25,7 @@ export function issueUnavailable({
   commits,
   uncommitted,
   building,
+  inspection,
 }: {
   kind: StreamKind;
   hasPullRequest: boolean;
@@ -33,6 +34,8 @@ export function issueUnavailable({
   uncommitted: number | null;
   /** A workflow step or a session other than Plan's is working. */
   building: boolean;
+  /** Whether the worktree's changes are known yet; "ready" without a worktree. */
+  inspection: "ready" | "pending" | "failed";
 }): string | null {
   if (kind === "issue") return null;
   if (hasPullRequest) return "Has a pull request";
@@ -40,5 +43,7 @@ export function issueUnavailable({
     return `Has ${String(commits)} commit${commits === 1 ? "" : "s"}`;
   if (uncommitted !== null && uncommitted > 0) return "Has uncommitted changes";
   if (building) return "Building right now";
+  if (inspection === "pending") return "Checking for changes…";
+  if (inspection === "failed") return "Couldn't check for changes";
   return null;
 }

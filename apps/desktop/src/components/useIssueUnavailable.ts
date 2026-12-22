@@ -5,20 +5,21 @@ import { issueUnavailable } from "../lib/streamKind";
 /** Why this stream can't become an Issue right now, or null if it can. */
 export function useIssueUnavailable(detail: StreamDetail): string | null {
   const { stream } = detail.summary;
-  const inspection = useEnvironmentInspection(
-    stream.id,
-    stream.kind === "delivery" && detail.environment !== null,
-  );
+  const inspects = stream.kind === "delivery" && detail.environment !== null;
+  const inspection = useEnvironmentInspection(stream.id, inspects);
   const run = detail.attachedWorkflow.run;
   // Matches the core: a session waiting for approval or input still counts.
-  // Plan's own session may keep working: it doesn't build.
+  // Plan's own sessions may keep working: they don't build.
+  const planning = new Set(
+    detail.sessions.filter((summary) => summary.planning).map(({ session }) => session.id),
+  );
   const building =
     run?.state === "ready" ||
     run?.state === "running" ||
     detail.summary.status.completion.some(
       (blocker) =>
         (blocker.kind === "executing" || blocker.kind === "awaiting_input") &&
-        blocker.sessionId !== run?.planningSessionId,
+        !planning.has(blocker.sessionId),
     );
   return issueUnavailable({
     kind: stream.kind,
@@ -26,5 +27,11 @@ export function useIssueUnavailable(detail: StreamDetail): string | null {
     commits: inspection.data?.commitsAheadOfBase ?? null,
     uncommitted: inspection.data?.changedPaths ?? null,
     building,
+    inspection:
+      !inspects || inspection.data !== undefined
+        ? "ready"
+        : inspection.isError
+          ? "failed"
+          : "pending",
   });
 }

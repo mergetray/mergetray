@@ -290,6 +290,15 @@ it("holds the first message until a new Type has saved", async () => {
     await settle(50);
     expect(sent).toContain("set_stream_kind");
     expect(submit("Start session")?.disabled).toBe(true);
+    // A second pick would race the first, so Type waits too.
+    const issue = [...host.querySelectorAll<HTMLElement>("[role=radio]")].find((radio) =>
+      radio.textContent.startsWith("Issue"),
+    );
+    act(() => {
+      issue?.click();
+    });
+    await settle(50);
+    expect(sent.filter((type) => type === "set_stream_kind")).toHaveLength(1);
     act(() => {
       text.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });

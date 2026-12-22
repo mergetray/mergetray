@@ -1,4 +1,4 @@
-import { useDispatch } from "../api/queries";
+import { useDispatch, useStreamKindSaving } from "../api/queries";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { STREAM_KIND_OPTIONS, streamKindLabel } from "../lib/streamKind";
 import { Menu } from "./Menu";
@@ -17,6 +17,7 @@ export function StreamKindProp({
 }) {
   const { stream } = detail.summary;
   const unavailable = useIssueUnavailable(detail);
+  const saving = useStreamKindSaving(stream.id);
   return (
     <span className="doc-prop">
       <span className="doc-prop-key">Type</span>
@@ -24,7 +25,7 @@ export function StreamKindProp({
         <Menu
           variant="ghost"
           size="compact"
-          disabled={dispatch.isPending}
+          disabled={dispatch.isPending || saving}
           title="Change type"
           label={streamKindLabel(stream.kind)}
           items={STREAM_KIND_OPTIONS.map(({ value, label, description }) => {

@@ -164,6 +164,10 @@ pub struct SessionSummary {
     pub pending_approvals: u32,
     /// A person marked the latest finished turn as reviewed.
     pub reviewed: bool,
+    /// Plan's session: it writes the plan, so its work isn't a build. Missing
+    /// from a device running an earlier version.
+    #[serde(default)]
+    pub planning: bool,
 }
 
 /// Everything the session view shows.
@@ -1490,6 +1494,11 @@ fn summarize_session(conn: &Connection, session: Session) -> Result<SessionSumma
     let latest_turn = session_store::latest_finished_turn(conn, session.id)?;
     Ok(SessionSummary {
         reviewed: latest_turn.is_some() && latest_turn == session.reviewed_turn_id,
+        planning: crate::workflows::attached::is_planning_session(
+            conn,
+            session.stream_id,
+            session.id,
+        )?,
         pending_approvals: session_store::pending_approval_count(conn, session.id)?,
         session,
         last_message: outline.last_message,
@@ -1514,6 +1523,11 @@ fn summarize_session_from_loaded(
         .count();
     Ok(SessionSummary {
         reviewed: latest_turn.is_some() && latest_turn == session.reviewed_turn_id,
+        planning: crate::workflows::attached::is_planning_session(
+            conn,
+            session.stream_id,
+            session.id,
+        )?,
         pending_approvals: u32::try_from(pending_approvals).unwrap_or(u32::MAX),
         session,
         last_message: outline.last_message,

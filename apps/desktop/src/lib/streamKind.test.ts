@@ -8,6 +8,7 @@ const delivery = {
   commits: 0,
   uncommitted: 0,
   building: false,
+  inspection: "ready",
 } as const;
 
 describe("issueUnavailable", () => {
@@ -33,6 +34,21 @@ describe("issueUnavailable", () => {
     expect(issueUnavailable({ ...delivery, building: true })).toBe("Building right now");
   });
 
+  it("waits for the worktree to be checked before allowing Issue", () => {
+    const unknown = { ...delivery, commits: null, uncommitted: null };
+    expect(issueUnavailable({ ...unknown, inspection: "pending" })).toBe("Checking for changes…");
+    expect(issueUnavailable({ ...unknown, inspection: "failed" })).toBe(
+      "Couldn't check for changes",
+    );
+    // What's already known explains it better.
+    expect(issueUnavailable({ ...unknown, inspection: "pending", hasPullRequest: true })).toBe(
+      "Has a pull request",
+    );
+    expect(issueUnavailable({ ...unknown, inspection: "pending", building: true })).toBe(
+      "Building right now",
+    );
+  });
+
   it("never disables Issue on a stream that is already one", () => {
     expect(
       issueUnavailable({
@@ -41,6 +57,7 @@ describe("issueUnavailable", () => {
         commits: 2,
         uncommitted: 1,
         building: true,
+        inspection: "pending",
       }),
     ).toBe(null);
   });
