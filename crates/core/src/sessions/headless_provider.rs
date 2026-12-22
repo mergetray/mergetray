@@ -403,8 +403,9 @@ impl Core {
                     } else {
                         let has_runnable_queued = session.state == SessionState::Idle
                             && session.ended_at.is_none()
-                            && store::next_queued_message(&conn, session_id)
-                                .is_ok_and(|queued| queued.is_some());
+                            && store::next_queued_message(&conn, session_id).is_ok_and(|queued| {
+                                queued.is_some_and(|message| message.send_error.is_none())
+                            });
                         !has_runnable_queued
                     }
                 }

@@ -950,6 +950,257 @@ fn manager_auto_connects_saved_hosts_on_startup_and_reconciles_address_updates()
 }
 
 #[test]
+fn corrected_address_reconnects_a_host_stopped_by_an_error_but_not_a_disconnected_one() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let host_core = open_core(host_dir.path(), "Studio", None);
+    let host = start_host(&host_core);
+    let host_id = host_core.device_id();
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_core = open_core(other_dir.path(), "Other", None);
+    let other = start_host(&other_core);
+
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_core = open_core(client_dir.path(), "Laptop", None);
+    let grant = host_core
+        .redeem_pairing_code(
+            &create_pairing_code(&host_core),
+            client_core.device_id(),
+            "Laptop",
+        )
+        .unwrap();
+    let save = |address: SocketAddr, token: Option<String>| {
+        let _saved = client_core
+            .dispatch(
+                Actor::Human,
+                Action::SaveRemoteHost {
+                    device_id: host_id,
+                    name: "Studio".to_owned(),
+                    address: Some(address.to_string()),
+                    tailscale_node_id: None,
+                    token,
+                },
+            )
+            .unwrap();
+    };
+    // The saved address belongs to a device that never paired with this one.
+    save(other.address(), Some(grant.token));
+    let manager = RemoteClientManager::start(
+        Arc::clone(&client_core),
+        fast_manager_options(host.address().port()),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    assert!(wait_for_state(&manager, host_id, |state| matches!(
+        state,
+        RemoteConnectionState::Error {
+            code: RemoteConnectionErrorCode::AuthFailed,
+            ..
+        }
+    )));
+
+    save(host.address(), None);
+    assert!(
+        wait_for_state(&manager, host_id, |state| matches!(
+            state,
+            RemoteConnectionState::Connected { .. }
+        )),
+        "correcting the address should reconnect a host stopped by an error"
+    );
+
+    let _disconnected = manager.disconnect_host(host_id).unwrap();
+    let other_address = other.address().to_string();
+    save(other.address(), None);
+    assert!(wait_until(Duration::from_secs(3), || {
+        manager
+            .connection_status(host_id)
+            .unwrap()
+            .is_some_and(|status| status.address.as_ref() == Some(&other_address))
+    }));
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        manager.connection_status(host_id).unwrap().unwrap().state,
+        RemoteConnectionState::Disconnected,
+        "a host the person disconnected stays disconnected"
+    );
+
+    manager.shutdown();
+    drop(host);
+    drop(other);
+    client_core.shutdown();
+    host_core.shutdown();
+    other_core.shutdown();
+}
+
+fn save_host(core: &Core, device_id: DeviceId, address: &str, token: Option<String>) {
+    let _saved = core
+        .dispatch(
+            Actor::Human,
+            Action::SaveRemoteHost {
+                device_id,
+                name: "Studio".to_owned(),
+                address: Some(address.to_owned()),
+                tailscale_node_id: None,
+                token,
+            },
+        )
+        .unwrap();
+}
+
+/// Waits until the manager has queued every host change saved so far. One pass
+/// can add the first marker before it reaches an older host, so the second
+/// marker shows that pass finished.
+fn wait_for_reconcile(core: &Core, manager: &RemoteClientManager, token: &str) {
+    for _marker in 0..2 {
+        let marker = DeviceId::generate();
+        save_host(core, marker, "127.0.0.1:1", Some(token.to_owned()));
+        assert!(wait_until(Duration::from_secs(10), || {
+            manager.connection_status(marker).unwrap().is_some()
+        }));
+    }
+}
+
+#[test]
+fn reverting_an_address_while_the_host_is_dialing_skips_the_superseded_one() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let host_core = open_core(host_dir.path(), "Studio", None);
+    enable_host(&host_core);
+    let host_id = host_core.device_id();
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_core = open_core(client_dir.path(), "Laptop", None);
+    let token = host_core
+        .redeem_pairing_code(
+            &create_pairing_code(&host_core),
+            client_core.device_id(),
+            "Laptop",
+        )
+        .unwrap()
+        .token;
+    // Neither answers: the first keeps the supervisor dialing until its
+    // connection is dropped, and the second must never be dialed.
+    let hung = TcpListener::bind("127.0.0.1:0").unwrap();
+    let superseded = TcpListener::bind("127.0.0.1:0").unwrap();
+    superseded.set_nonblocking(true).unwrap();
+    let hung_address = hung.local_addr().unwrap().to_string();
+    save_host(&client_core, host_id, &hung_address, Some(token.clone()));
+    let mut options = fast_manager_options(hung.local_addr().unwrap().port());
+    options.client.handshake_timeout = Duration::from_secs(60);
+    let manager =
+        RemoteClientManager::start(Arc::clone(&client_core), options, Arc::new(|_| {})).unwrap();
+    let (dialing, _peer) = hung.accept().unwrap();
+    hung.set_nonblocking(true).unwrap();
+
+    let superseded_address = superseded.local_addr().unwrap().to_string();
+    save_host(&client_core, host_id, &superseded_address, None);
+    wait_for_reconcile(&client_core, &manager, &token);
+    save_host(&client_core, host_id, &hung_address, None);
+    wait_for_reconcile(&client_core, &manager, &token);
+    drop(dialing);
+
+    let mut redialing = None;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            redialing = hung.accept().ok();
+            redialing.is_some()
+        }),
+        "the reverted address should be dialed again"
+    );
+    assert_eq!(
+        superseded.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the superseded address should never be dialed"
+    );
+    assert_eq!(
+        manager.connection_status(host_id).unwrap().unwrap().address,
+        Some(hung_address)
+    );
+    manager.shutdown();
+    client_core.shutdown();
+    host_core.shutdown();
+}
+
+#[test]
+fn an_address_saved_behind_a_pairing_can_be_changed_back() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let host_core = open_core(host_dir.path(), "Studio", None);
+    let host = start_host(&host_core);
+    let host_address = host.address().to_string();
+    let host_id = host_core.device_id();
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_core = open_core(client_dir.path(), "Laptop", None);
+    let token = host_core
+        .redeem_pairing_code(
+            &create_pairing_code(&host_core),
+            client_core.device_id(),
+            "Laptop",
+        )
+        .unwrap()
+        .token;
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    save_host(
+        &client_core,
+        host_id,
+        &first.local_addr().unwrap().to_string(),
+        Some(token.clone()),
+    );
+    let mut options = fast_manager_options(host.address().port());
+    options.client.handshake_timeout = Duration::from_secs(60);
+    let manager =
+        RemoteClientManager::start(Arc::clone(&client_core), options, Arc::new(|_| {})).unwrap();
+    let (dialing, _peer) = first.accept().unwrap();
+
+    let code = create_pairing_code(&host_core);
+    std::thread::scope(|scope| {
+        let pairing = scope.spawn(|| {
+            manager
+                .pair_host(
+                    RemotePairTarget::Address {
+                        address: host_address.clone(),
+                    },
+                    &code,
+                )
+                .unwrap()
+        });
+        // Pairing has saved its details and queues them behind the dial.
+        assert!(wait_until(Duration::from_secs(10), || {
+            client_core
+                .list_remote_host_credentials()
+                .unwrap()
+                .iter()
+                .any(|saved| {
+                    saved.host.device_id == host_id && saved.host.last_connected_at.is_some()
+                })
+        }));
+        save_host(
+            &client_core,
+            host_id,
+            &second.local_addr().unwrap().to_string(),
+            None,
+        );
+        wait_for_reconcile(&client_core, &manager, &token);
+        drop(dialing);
+        let _paired = pairing.join().unwrap();
+    });
+
+    let (redialing, _peer) = second.accept().unwrap();
+    save_host(&client_core, host_id, &host_address, None);
+    wait_for_reconcile(&client_core, &manager, &token);
+    drop(redialing);
+    assert!(
+        wait_for_state(&manager, host_id, |state| matches!(
+            state,
+            RemoteConnectionState::Connected { address } if *address == host_address
+        )),
+        "changing the address back should reconnect to it"
+    );
+
+    manager.shutdown();
+    drop(host);
+    client_core.shutdown();
+    host_core.shutdown();
+}
+
+#[test]
 fn client_request_times_out_cleanly_when_server_does_not_reply() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();

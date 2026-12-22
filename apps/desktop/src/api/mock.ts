@@ -33,6 +33,7 @@ import type { ToolAuthStatus } from "../bindings/ToolAuthStatus";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionAction } from "../bindings/SessionAction";
 import type { PullRequestPreparation } from "../bindings/PullRequestPreparation";
+import type { QueuedMessage } from "../bindings/QueuedMessage";
 import type { ReadSource } from "../bindings/ReadSource";
 import type { SessionDetail } from "../bindings/SessionDetail";
 /**
@@ -780,10 +781,7 @@ function notify(m: MockSession, event: SessionEvent) {
   for (const viewer of m.viewers.values()) viewer(event);
 }
 const refillResumes = new Map<string, number>();
-const queuedMessages = new Map<
-  string,
-  { id: string; text: string; files: string[]; createdAt: number }[]
->();
+const queuedMessages = new Map<string, QueuedMessage[]>();
 
 const contextMock = mockContext(fail);
 const threadsMock = mockContextComments(fail);
@@ -1390,6 +1388,12 @@ function previewAddress(
         effort: null,
       });
   return scriptPreviewTurn(outcome, play);
+}
+
+function promptWithFiles(prompt: string, files: string[]) {
+  return files.length > 0
+    ? `${prompt.trim() || "Please inspect the attached files."}\n\nFiles to inspect:\n${files.join("\n")}`
+    : prompt.trim();
 }
 
 function runTurn(m: MockSession, text: string) {
@@ -4862,12 +4866,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           viewers: new Map(),
         };
         mockSessions.unshift(m);
-        runTurn(
-          m,
-          action.files.length > 0
-            ? `${action.prompt.trim() || "Please inspect the attached files."}\n\nFiles to inspect:\n${action.files.join("\n")}`
-            : action.prompt.trim(),
-        );
+        runTurn(m, promptWithFiles(action.prompt, action.files));
         // Plays MergeTray's naming pass: a short title replaces a long first line.
         // A first line that's already short is kept.
         const firstLine = m.session.title;
@@ -5249,6 +5248,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           id: messageId,
           text: action.text.trim(),
           files: [...action.files],
+          sendError: null,
           createdAt: now,
         });
         queuedMessages.set(action.sessionId, list);
@@ -5278,11 +5278,28 @@ function execute(action: Action, notify = true): ActionOutcome {
           session: { ...m.session },
         };
       }
-      case "send_queued_message":
-        return fail({
-          kind: "invalid",
-          message: "Only the automation runner can take this action.",
-        });
+      case "send_queued_message": {
+        const m = findMockSession(action.sessionId);
+        if (isActiveSession(m.session) || m.session.endedAt !== null)
+          fail({ kind: "invalid", message: "This session is not ready for a queued message." });
+        const list = queuedMessages.get(action.sessionId) ?? [];
+        const sent = list.find((entry) => entry.id === action.messageId);
+        if (!sent)
+          return fail({
+            kind: "invalid",
+            message: "That queued message was already sent or removed.",
+          });
+        queuedMessages.set(
+          action.sessionId,
+          list.filter((entry) => entry !== sent),
+        );
+        runTurn(m, promptWithFiles(sent.text, sent.files));
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
       case "interrupt_session": {
         const m = findMockSession(action.sessionId);
         const turn = m.turns.find((t) => t.turnId === m.session.currentTurnId);

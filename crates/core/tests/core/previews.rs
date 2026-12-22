@@ -1015,6 +1015,8 @@ fn a_database_from_before_servers_moves_its_preview_and_running_preview_to_one_s
         conn.execute_batch(&format!(
             "DROP TABLE stream_previews;
              DROP TABLE repository_servers;
+             ALTER TABLE session_queued_messages DROP COLUMN sending;
+             ALTER TABLE session_queued_messages DROP COLUMN send_error;
              ALTER TABLE settings DROP COLUMN update_channel;
              CREATE TABLE stream_previews (
                  stream_id        TEXT PRIMARY KEY NOT NULL REFERENCES streams (id),

@@ -298,6 +298,13 @@ fn settle_previous_run(conn: &mut Connection, now: Timestamp) -> Result<(), Core
             "marked sessions from a previous run as interrupted"
         );
     }
+    let held_messages = session_store::hold_interrupted_sends(conn)?;
+    if held_messages > 0 {
+        tracing::warn!(
+            held_messages,
+            "held queued messages a previous run was sending"
+        );
+    }
     crate::workflows::runs::recover(conn, now)?;
     crate::workflows::attached::recover(conn, now)?;
     let orphaned = db::end_orphaned_terminals(conn, now)?;
@@ -1259,7 +1266,10 @@ impl Core {
                 session_id,
                 message_id,
             } => self.cancel_queued_message(id, session_id, &message_id),
-            Action::SendQueuedMessage { session_id } => self.send_queued_message(id, session_id),
+            Action::SendQueuedMessage {
+                session_id,
+                message_id,
+            } => self.send_queued_message(id, session_id, message_id.as_deref()),
             Action::InterruptSession { session_id } => self.interrupt_session(id, session_id),
             Action::ResolveApproval {
                 approval_id,
