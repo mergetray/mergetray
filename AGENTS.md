@@ -40,7 +40,7 @@ Debug builds store data in `mergetray-dev.sqlite` under `~/Library/Application S
 7. **The core owns external observations.** PR snapshots fetched from `gh` retain their fetch time; provider adapters normalize session notifications and hook reports into session records. Keep these facts apart from the user's editable fields. Callers request a refresh or operation rather than supplying replacement observations.
 8. **Report broken state; never paper over it.** A missing clone or worktree is an error the user sees, not a silent switch to another checkout. Show real tool errors (`ApiError.detail`) instead of guessing.
 9. **Shell out to `git` and `gh`** using the resolved paths in `ToolPaths`, through `tools::process::Invocation`, which sets a timeout and disables prompts.
-10. **Migrations are append-only.** Never edit a shipped migration; add `NNNN_name.sql` and list it in `db::MIGRATIONS`.
+10. **Migrations are append-only.** Never edit or remove a migration once it is on main, even before a release: preview builds have already run it on real data. Add `NNNN_name.sql` and list it in `db::MIGRATIONS`.
 11. **High-volume streams (PTY output, agent tokens) use Tauri channels**, not events.
 12. **Types crossing to the interface serialize camelCase.** Structs use `#[serde(rename_all = "camelCase")]`; tagged enums with fields use `rename_all = "snake_case", rename_all_fields = "camelCase"` (snake_case tags, camelCase fields). Missing `rename_all_fields` silently produces snake_case fields; the generated TypeScript types will show it.
 
