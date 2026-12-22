@@ -187,17 +187,17 @@ pub(crate) fn inspect_health(
         }
         Err(error) => return unrecognized(&error.to_string()),
     }
-    let same_repository = git.common_dir(&real_path).and_then(|common| {
+    let paths = git.toplevel_and_common_dir(&real_path).and_then(|paths| {
         git.common_dir(Path::new(&repository.clone_path))
-            .map(|clone| common == clone)
+            .map(|clone| (paths, clone))
     });
-    match same_repository {
-        Ok(true) => {}
-        Ok(false) => return unrecognized("The directory now belongs to a different repository."),
-        Err(error) => return unrecognized(&error.to_string()),
-    }
-    match git.toplevel(&real_path) {
-        Ok(top) if top.canonicalize().is_ok_and(|top| top == real_path) => EnvironmentHealth::Ready,
+    match paths {
+        Ok(((_top, common), clone)) if common != clone => {
+            unrecognized("The directory now belongs to a different repository.")
+        }
+        Ok(((top, _common), _clone)) if top.canonicalize().is_ok_and(|top| top == real_path) => {
+            EnvironmentHealth::Ready
+        }
         Ok(_) => unrecognized("The directory is not the top of a git worktree."),
         Err(error) => unrecognized(&error.to_string()),
     }
