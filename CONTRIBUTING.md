@@ -50,7 +50,8 @@ The MergeTray desktop app currently supports **macOS 14 (Sonoma) or later only**
 
 4. Update guides in `apps/docs` if your change affects user-facing behavior.
 
-5. Run the full quality gate before committing or opening a pull request:
+5. Run the tests relevant to your change before committing. CI runs the full
+   quality gate on every pull request; to run it locally:
 
    ```sh
    ./scripts/check.sh

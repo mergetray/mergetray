@@ -5407,7 +5407,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           });
         const provider: SessionProvider = action.provider ?? settings.defaultAgent ?? "codex";
         const prompt =
-          "Prepare this branch to open a pull request. Follow the repository's instructions, run any required checks, and draft the PR title and description.";
+          "Draft a pull request for this branch: inspect the changes and the PR template, then return the title and description. Don't run checks or edit files.";
         const outcome = execute({
           type: "start_session",
           executionPolicy: { kind: "ordinary" },
