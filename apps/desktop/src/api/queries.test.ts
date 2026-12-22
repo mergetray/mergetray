@@ -164,6 +164,7 @@ const settings: Settings = {
   snoozeMorningHour: 8,
   alphaFeatures: [],
   launchTelemetry: "enabled",
+  updateChannel: "stable",
   hiddenModels: [],
   modelSelections: [],
   approvalLevels: [],

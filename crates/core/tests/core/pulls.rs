@@ -127,7 +127,7 @@ fn sync_records_changes_as_events_and_readiness_follows() {
     let _sha = commit(Path::new(&environment.path), "work");
     let pr = h.open_pr(stream, "Ship it").unwrap();
     let number = pr.snapshot.number;
-    assert!(!h.detail(stream).pull_request_needs_you);
+    assert!(h.detail(stream).pull_request_needs_you);
     let actions_before = h.core.action_log(1000).unwrap().len();
 
     // Nothing changed on GitHub: sync records nothing.
@@ -158,6 +158,7 @@ fn sync_records_changes_as_events_and_readiness_follows() {
         pr.checks.failing.clear();
         pr.approved_by = vec!["ana".to_owned()];
         pr.review_decision = Some(ReviewDecision::Approved);
+        pr.merge_state = "clean".to_owned();
     });
     let _report = h.core.sync_pull_requests();
     assert_eq!(
@@ -188,7 +189,7 @@ fn sync_records_changes_as_events_and_readiness_follows() {
         h.next_action(stream),
         (
             ReadinessCategory::NeedsYou,
-            "#1 merged into main: archive the stream".to_owned()
+            "Read pull request updates".to_owned()
         )
     );
     assert!(!h.detail(stream).pull_request_needs_you);
@@ -969,6 +970,16 @@ fn a_pull_request_awaiting_review_offers_review_and_merge_when_github_allows() {
             pull_request_id: pr.id,
         })
         .unwrap();
+    let unread = h.detail(stream).summary.status.unread_sources;
+    if !unread.is_empty() {
+        let _read = h
+            .dispatch(Action::SetSourcesRead {
+                stream_id: stream,
+                sources: unread,
+                read: true,
+            })
+            .unwrap();
+    }
     let detail = h.detail(stream);
     assert_eq!(detail.summary.readiness.rule, RuleId::PrAwaitingReview);
     assert_eq!(

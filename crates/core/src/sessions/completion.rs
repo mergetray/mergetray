@@ -293,8 +293,9 @@ impl Core {
         if let Some(repository_id) = stream.repository_id {
             let repository = self.repository(repository_id)?;
             let git = self.git()?;
-            if git.toplevel(&path)?.canonicalize()? != path.canonicalize()?
-                || git.common_dir(&path)? != git.common_dir(Path::new(&repository.clone_path))?
+            let (toplevel, common_dir) = git.toplevel_and_common_dir(&path)?;
+            if toplevel.canonicalize()? != path.canonicalize()?
+                || common_dir != git.common_dir(Path::new(&repository.clone_path))?
             {
                 return Err(CoreError::invalid(format!(
                     "Working folder is no longer a worktree of this repository: {}",

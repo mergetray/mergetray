@@ -498,7 +498,7 @@ impl Pi {
         let scripted = text
             .split_once("\n\nReturn only a single JSON object matching this JSON Schema")
             .map_or(text, |(prefix, _)| prefix);
-        if scripted.contains("Prepare this branch to open a pull request") {
+        if scripted.contains("Draft a pull request for this branch") {
             let draft = json!({
                 "title": "Prepared pull request",
                 "body": "## Summary\nPrepared with repository guidance.\n\n## Testing\n- Ran repository checks."

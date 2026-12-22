@@ -370,6 +370,9 @@ pub struct StreamStatus {
     pub delivery: Option<DeliveryPhase>,
     pub pull_request: Option<PullRequestStatus>,
     pub descendants: DescendantStatus,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) winner_category: Option<ReadinessCategory>,
 }
 
 impl StreamStatus {
@@ -425,20 +428,6 @@ impl StreamStatus {
                 .any(|a| a.responsible == Responsibility::You && a.handled_by.is_none())
     }
 
-    pub(crate) fn awaiting_input(&self) -> bool {
-        self.pending_actions.iter().any(|a| {
-            matches!(
-                a.rule,
-                RuleId::ApprovalPending | RuleId::SessionNeedsInput | RuleId::WorktreeBroken
-            )
-        }) || self.execution.iter().any(|s| {
-            matches!(
-                s.state,
-                SessionState::WaitingForApproval | SessionState::WaitingForInput
-            )
-        })
-    }
-
     pub(crate) fn working(&self) -> bool {
         self.underway == Underway::Workflow
             || self
@@ -457,22 +446,20 @@ impl StreamStatus {
         self.in_inbox = self.in_inbox();
         self.group = if self.involvement == Involvement::Team {
             None
+        } else if self.lifecycle.state == LifecycleState::Done {
+            Some(
+                if !self.unread_sources.is_empty() || !self.unread_sessions.is_empty() {
+                    InboxGroup::NeedsYou
+                } else {
+                    InboxGroup::Idle
+                },
+            )
         } else {
-            Some(if self.awaiting_input() {
-                InboxGroup::NeedsYou
-            } else if self.working() {
-                InboxGroup::Working
-            } else if self.actionable()
-                || !self.unread_sources.is_empty()
-                || !self.unread_sessions.is_empty()
-                || (self.underway == Underway::Planning
-                    && self.lifecycle.state == LifecycleState::Open)
-            {
-                InboxGroup::NeedsYou
-            } else if self.waiting() {
-                InboxGroup::Waiting
-            } else {
-                InboxGroup::Idle
+            Some(match self.winner_category {
+                Some(ReadinessCategory::NeedsYou) => InboxGroup::NeedsYou,
+                Some(ReadinessCategory::Working) => InboxGroup::Working,
+                Some(ReadinessCategory::Waiting) => InboxGroup::Waiting,
+                Some(ReadinessCategory::Quiet | ReadinessCategory::Done) | None => InboxGroup::Idle,
             })
         };
     }
@@ -524,67 +511,6 @@ pub(crate) fn attach_pull_request(
     } else {
         phase(pr)
     });
-    if pr.state == PullRequestState::Open && base_blocks(base) {
-        status
-            .pending_actions
-            .retain(|a| !matches!(a.rule, RuleId::PrReadyToMerge | RuleId::PrAutoMerge));
-        if let Some(base) = base {
-            let closed = base.snapshot.state == PullRequestState::Closed;
-            let label = if closed {
-                format!(
-                    "Resolve base PR #{} closed without merge",
-                    base.snapshot.number
-                )
-            } else {
-                format!("Wait for #{} to merge", base.snapshot.number)
-            };
-            let target = ReadinessTarget::PullRequest {
-                number: pr.number,
-                url: pr.url.clone(),
-                can_merge: false,
-                merge_queue_enabled: pr.merge_queue_enabled,
-            };
-            status.pending_actions.push(PendingAction {
-                category: if closed && pr.is_yours() {
-                    ReadinessCategory::NeedsYou
-                } else {
-                    ReadinessCategory::Waiting
-                },
-                stable_key: format!(
-                    "{}:{}:base:{}:{:?}",
-                    pr.url, pr.head_sha, base.snapshot.number, base.snapshot.state
-                ),
-                rule: RuleId::PrBaseNotMerged,
-                priority: RuleId::PrBaseNotMerged.priority(),
-                label,
-                target,
-                responsible: if closed && pr.is_yours() {
-                    Responsibility::You
-                } else {
-                    Responsibility::External {
-                        process: format!("PR #{}", base.snapshot.number),
-                    }
-                },
-                handled_by: None,
-                actions: vec![CallToAction::OpenPullRequest {
-                    number: pr.number,
-                    url: pr.url.clone(),
-                }],
-            });
-        }
-    }
-    for pending in &mut status.pending_actions {
-        if let ReadinessTarget::PullRequest {
-            can_merge: allowed, ..
-        } = &mut pending.target
-        {
-            *allowed = can_merge;
-        }
-        if !can_merge {
-            pending.actions.retain(|button| !matches!(button, CallToAction::RunAction { action, .. } if matches!(action.as_ref(), crate::actions::Action::MergePullRequest { .. })));
-        }
-    }
-    status.pending_actions.sort_by_key(|a| a.priority);
     status.pull_request = Some(PullRequestStatus {
         repo: pull.repo.clone(),
         number: pr.number,
@@ -614,41 +540,25 @@ pub(crate) fn attach_pull_request(
     status.regroup();
 }
 
-/// All actionable conditions and tracked waits, without legacy winner suppression.
+/// Derive stream status from the unified readiness candidate list.
 pub(crate) fn project(
     facts: &Facts<'_>,
     catalog: Option<&crate::tasks::TaskCatalog>,
 ) -> StreamStatus {
-    let mut candidates = Vec::new();
-    readiness::input_rules(facts, &mut candidates);
-    readiness::local_comment_rules(facts, &mut candidates);
-    readiness::local_change_rules(facts, &mut candidates);
-    readiness::workflow_stopped_rule(facts, &mut candidates);
-    candidates.extend(readiness::workflow_results(facts));
-    for comment in &facts.awaiting_comments {
-        candidates.push(readiness::result(
-            ReadinessCategory::NeedsYou,
-            "Reply or start a session".to_owned(),
-            RuleId::IssueCommentAwaitsYou,
-            ReadinessTarget::IssueComment {
-                link_id: comment.link_id,
-                comment_id: comment.comment_id.clone(),
-                number: comment.number,
-                url: comment.url.clone(),
-            },
-        ));
-    }
-    for pr in facts
-        .pull_requests
-        .iter()
-        .filter(|pr| pr.state == PullRequestState::Open)
-    {
-        facts.github_review_sync_rule(pr, &mut candidates);
-        pr_candidates(pr, facts.fixed_review_threads, &mut candidates);
-    }
-    let pending_actions = candidates
+    let all = readiness::candidates(facts);
+    let winner = readiness::winner(&all);
+    let pending_actions = all
         .into_iter()
-        .map(|candidate| pending(facts, candidate, catalog))
+        .filter(|candidate| {
+            matches!(
+                candidate.readiness.category,
+                ReadinessCategory::NeedsYou | ReadinessCategory::Waiting
+            ) && !matches!(
+                candidate.readiness.rule,
+                RuleId::Planning | RuleId::UnreadUpdates | RuleId::SessionFinished
+            )
+        })
+        .map(|candidate| pending(facts, candidate.readiness, catalog))
         .collect();
     let mut status = StreamStatus {
         // Closure details and completion blockers are filled in from the
@@ -690,7 +600,7 @@ pub(crate) fn project(
             })
             .collect(),
         snooze: SnoozeStatus::default(),
-        unread_sources: Vec::new(),
+        unread_sources: facts.unread_sources.clone(),
         unread_sessions: facts
             .sessions
             .iter()
@@ -708,79 +618,11 @@ pub(crate) fn project(
         }),
         pull_request: None,
         descendants: DescendantStatus::default(),
+        winner_category: Some(winner.category),
     };
     status.pending_actions.sort_by_key(|a| a.priority);
     status.regroup();
     status
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "These matches override defaults for selected readiness rules."
-)]
-fn pr_candidates(pr: &PullRequestSnapshot, fixed: u32, out: &mut Vec<Readiness>) {
-    let mut candidates = Vec::new();
-    readiness::pull_request_rules_fixed_here(pr, fixed, &mut candidates);
-    let has_review = pr.approved_by_a_person()
-        || !pr.changes_requested_by.is_empty()
-        || pr.review_decision == Some(ReviewDecision::ChangesRequested);
-    candidates.retain(|c| match c.rule {
-        RuleId::PrReadyToMerge | RuleId::PrAutoMerge | RuleId::PrNotYours => false,
-        RuleId::PrReviewNotRequested => {
-            !pr.is_draft
-                && !has_review
-                && pr.checks.state != crate::pulls::ChecksState::Pending
-                && !readiness::can_merge(pr)
-        }
-        _ => true,
-    });
-    for candidate in &mut candidates {
-        if candidate.rule == RuleId::PrReviewNotRequested {
-            candidate.category = ReadinessCategory::NeedsYou;
-            candidate.next_action = format!("Request review on #{}", pr.number);
-        }
-    }
-    if pr.is_yours()
-        && readiness::can_merge(pr)
-        && (pr.auto_merge || !pr.review_requested_from_a_person())
-    {
-        candidates.push(readiness::result(
-            if pr.auto_merge {
-                ReadinessCategory::Waiting
-            } else {
-                ReadinessCategory::NeedsYou
-            },
-            if pr.auto_merge {
-                format!("Wait for auto-merge of #{}", pr.number)
-            } else {
-                format!("Merge #{}", pr.number)
-            },
-            if pr.auto_merge {
-                RuleId::PrAutoMerge
-            } else {
-                RuleId::PrReadyToMerge
-            },
-            ReadinessTarget::PullRequest {
-                number: pr.number,
-                url: pr.url.clone(),
-                can_merge: true,
-                merge_queue_enabled: pr.merge_queue_enabled,
-            },
-        ));
-    } else if !readiness::can_merge(pr) && candidates.is_empty() {
-        candidates.push(readiness::result(
-            ReadinessCategory::Waiting,
-            format!("Wait for merge eligibility on #{}", pr.number),
-            RuleId::PrMergeBlocked,
-            ReadinessTarget::PullRequest {
-                number: pr.number,
-                url: pr.url.clone(),
-                can_merge: false,
-                merge_queue_enabled: pr.merge_queue_enabled,
-            },
-        ));
-    }
-    out.extend(candidates);
 }
 
 #[expect(

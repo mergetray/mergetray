@@ -1701,7 +1701,22 @@ fn populate_summary(
             pull.repo.owner, pull.repo.name, pull.snapshot.number
         ));
     }
-    let facts = inputs.facts(summary);
+    let mut facts = inputs.facts(summary);
+    let stored_base;
+    let base = if let Some(pull) = primary_pull {
+        if let Some(by_head) = pulls_by_head {
+            by_head
+                .get(&(&pull.repo, pull.snapshot.base_branch.as_str()))
+                .and_then(|pulls| pulls.iter().rev().copied().find(|base| base.id != pull.id))
+        } else {
+            stored_base = pull_store::stack_base(conn, pull)?;
+            stored_base.as_ref()
+        }
+    } else {
+        None
+    };
+    facts.base_pull_request = base.map(|b| (b.snapshot.number, b.snapshot.state));
+    facts.unread_sources.clone_from(&summary.unread_sources);
     let mut status = crate::status::project(&facts, Some(catalog));
     status.lifecycle = crate::status::LifecycleStatus::of(&summary.stream);
     status.recently_finished = status
@@ -1716,15 +1731,6 @@ fn populate_summary(
         );
     }
     if let Some(pull) = primary_pull {
-        let stored_base;
-        let base = if let Some(by_head) = pulls_by_head {
-            by_head
-                .get(&(&pull.repo, pull.snapshot.base_branch.as_str()))
-                .and_then(|pulls| pulls.iter().rev().copied().find(|base| base.id != pull.id))
-        } else {
-            stored_base = pull_store::stack_base(conn, pull)?;
-            stored_base.as_ref()
-        };
         crate::status::attach_pull_request(&mut status, pull, base, facts.fixed_review_threads);
     }
     for action in &mut status.pending_actions {
@@ -1986,6 +1992,8 @@ fn base_summaries(
             rereview_threads: 0,
             github_resolution_pending: false,
             agent_review: None,
+            base_pull_request: None,
+            unread_sources: Vec::new(),
         };
         let unread = unread_sources.remove(&stream.id).unwrap_or_default();
         let latest_unread_at = unread.iter().filter_map(|timed| timed.at).max();
@@ -2536,6 +2544,8 @@ impl ReadinessInputs {
                 .get(&stream.id)
                 .map_or(0, |fixed| fixed.by_rereview),
             github_resolution_pending: self.github_resolutions_pending.contains(&stream.id),
+            base_pull_request: None,
+            unread_sources: Vec::new(),
             open_work: self
                 .progress
                 .get(&stream.id)
@@ -2935,6 +2945,7 @@ mod tests {
 
     #[test]
     fn stream_detail_summarizes_only_the_target_tree() {
+        use readiness::RuleId;
         let mut conn = many_streams();
         conn.execute_batch(
             r#"INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
@@ -3002,7 +3013,7 @@ mod tests {
         assert_eq!(ids, (21..=30).map(stream_id).collect::<Vec<_>>());
         for summary in &tree {
             if summary.stream.id == stream_id(23) {
-                assert_eq!(summary.readiness.rule, readiness::RuleId::PrReadyToMerge);
+                assert_eq!(summary.readiness.rule, RuleId::PrReviewNotRequested);
                 assert_eq!(
                     summary
                         .status
@@ -3014,10 +3025,7 @@ mod tests {
                 );
             } else if [stream_id(21), stream_id(22)].contains(&summary.stream.id) {
                 // Work in stream 23 answers its ancestors' comments even without its own issue link.
-                assert_ne!(
-                    summary.readiness.rule,
-                    readiness::RuleId::IssueCommentAwaitsYou
-                );
+                assert_ne!(summary.readiness.rule, RuleId::IssueCommentAwaitsYou);
             } else {
                 assert!(matches!(
                     &summary.readiness.target,

@@ -78,9 +78,18 @@ down active agent sessions and terminals, and restarts the app.
 
 Replacing `MergeTray.app` manually leaves
 `~/Library/Application Support/com.mergetray.app/` and `~/.mergetray/worktrees`
-in place. Database migrations have no automatic rollback, so quit the app and
-back up `~/Library/Application Support/com.mergetray.app/` before updating. Do
-not run an older app against a newer database schema.
+in place. Database migrations have no automatic rollback, and an older app
+refuses to open a newer database schema.
+
+Before migrating, the app copies the database to
+`~/Library/Application Support/com.mergetray.app/backups/mergetray/schema-<version>.sqlite`
+and keeps the last two schema versions. If the copy fails, the app reports it and
+does not migrate. On APFS the copy is a clone: it starts out sharing the
+database's disk space and takes more only as the database changes. To go back,
+quit MergeTray, move `mergetray.sqlite` and any `mergetray.sqlite-wal` and
+`mergetray.sqlite-shm` aside, copy the backup to `mergetray.sqlite`, and install
+the matching older build. Everything recorded since the backup is lost.
+Worktrees and GitHub are not rolled back.
 
 The updater signature authenticates packages but is separate from Apple signing.
 CI requires a Developer ID Application certificate and notarization credentials.
@@ -98,6 +107,36 @@ Protect and back up the private signing key in a password manager or equivalent
 secure storage. GitHub secrets cannot be read back. Losing the key requires a
 manual installation of a build with a replacement public key. Never generate a
 fresh key on every build or commit a private key.
+
+## Preview builds
+
+The Preview channel offers builds of `main` before they are released. It is the
+same app, with the same bundle identifier, data, and worktrees, reading a
+different feed. People choose it in Settings → General → App updates.
+
+Manually run **Actions → Build macOS preview → Run workflow** on `main` to
+publish one. Merges do not trigger it. It signs and notarizes exactly as a
+release does (both use `.github/actions/build-macos-app`), but skips the full
+check, which the merge queue already ran. It uploads the package and
+`latest.json` to the GitHub prerelease tagged `preview`, and never touches the
+website, the stable feed, or the latest release. The `preview` tag stays on the
+first commit published; the release notes name the current one.
+
+- Feed: `https://github.com/mergetray/mergetray/releases/download/preview/latest.json`
+- Version: `0.3.<latest Build macOS app run number + 1>-preview.<preview run number>`
+
+That version sorts after every stable build started so far and before the next
+one. So a preview moves on to the next release, and is never offered an older
+one. Start a new run instead of rerunning an old one: the workflow refuses to
+publish a commit older than the latest stable build or an existing newer preview.
+
+Going back to Stable takes effect at the next release, because a preview has
+usually migrated the database. Fix a bad preview by fixing `main` and publishing
+another. For the same reason, a migration counts as shipped once it is on `main`.
+
+To start using previews before a release has the Channel setting, quit
+MergeTray, download the package from the `preview` release, and replace the app
+in Applications. Then choose Preview in Settings.
 
 ## Anonymous usage pings
 

@@ -13,6 +13,7 @@ import type { SettingsSection } from "../bindings/SettingsSection";
 import type { StreamId } from "../bindings/StreamId";
 import type { ColorVision } from "../bindings/ColorVision";
 import type { ThemeMode } from "../bindings/ThemeMode";
+import type { UpdateChannel } from "../bindings/UpdateChannel";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
 import { defaultOracleConfig, OracleSettings } from "./OracleSettings";
@@ -91,6 +92,15 @@ const themes: { value: ThemeMode; label: string }[] = [
 const visions: { value: ColorVision; label: string }[] = [
   { value: "standard", label: "Standard" },
   { value: "red_green", label: "Red-green safe (protanopia, deuteranopia)" },
+];
+
+const channels: { value: UpdateChannel; label: string; description: string }[] = [
+  { value: "stable", label: "Stable", description: "Releases." },
+  {
+    value: "preview",
+    label: "Preview",
+    description: "Builds of main before release. You can’t go back until the next release.",
+  },
 ];
 
 const snoozeDays = [1, 3, 7, 14, 30, 90, 365].map((days) => ({
@@ -199,7 +209,20 @@ function GeneralSettings() {
       {save.isError && <ErrorNotice error={apiErrorOf(save.error)} />}
       {settings && (
         <>
-          <AppUpdates />
+          <AppUpdates>
+            <fieldset disabled={busy}>
+              <legend>Channel</legend>
+              <RadioGroup
+                value={settings.updateChannel}
+                onChange={(updateChannel) => {
+                  change({ ...settings, updateChannel });
+                }}
+                options={channels}
+                label="Channel"
+                disabled={busy}
+              />
+            </fieldset>
+          </AppUpdates>
           <SettingsGroup
             id="appearance-heading"
             title="Appearance"

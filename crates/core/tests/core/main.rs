@@ -74,7 +74,7 @@ mod worktrees;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use mergetray_core::actions::{
@@ -1050,12 +1050,16 @@ fn commit(dir: &Path, message: &str) -> String {
 
 /// Creates a clone-like repository with the given origin and, optionally, `origin/HEAD`.
 fn make_repo(origin: Option<&str>, origin_head: bool) -> TempDir {
+    static SNAPSHOT: LazyLock<Snapshot> = LazyLock::new(|| {
+        Snapshot::of(|path| {
+            git(path, &["init", "-q", "-b", "main"]);
+            configure_fixture(path);
+            let _sha = commit(path, "init");
+        })
+    });
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    git(path, &["init", "-q", "-b", "main"]);
-    git(path, &["config", "user.name", "Test"]);
-    git(path, &["config", "user.email", "test@example.com"]);
-    let _sha = commit(path, "init");
+    SNAPSHOT.write(path, &[]);
     if let Some(origin) = origin {
         git(path, &["remote", "add", "origin", origin]);
         if origin_head {
@@ -1071,6 +1075,76 @@ fn make_repo(origin: Option<&str>, origin_head: bool) -> TempDir {
         }
     }
     dir
+}
+
+/// Gives a fixture repository a test identity, and stops git from starting
+/// background maintenance after every commit, fetch and push.
+fn configure_fixture(repo: &Path) {
+    git(repo, &["config", "user.name", "Test"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
+    git(repo, &["config", "receive.autogc", "false"]);
+}
+
+/// A small directory held in memory. Tests write copies of it instead of each
+/// starting the same couple of dozen git processes to build it again.
+struct Snapshot {
+    root: String,
+    directories: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl Snapshot {
+    fn of(build: impl FnOnce(&Path)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        build(&root);
+        let mut snapshot = Self {
+            root: root.to_str().unwrap().to_owned(),
+            directories: Vec::new(),
+            files: Vec::new(),
+        };
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path.strip_prefix(&root).unwrap().to_owned();
+                if entry.file_type().unwrap().is_dir() {
+                    snapshot.directories.push(relative);
+                    pending.push(path);
+                } else if path.extension().is_none_or(|kind| kind != "sample") {
+                    // Git's sample hooks do nothing, and are most of a new repository.
+                    snapshot
+                        .files
+                        .push((relative, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        snapshot
+    }
+
+    /// Writes a copy into `target`. Git config files get `target` in place of
+    /// the path the snapshot was made at, and then each of `replacements`.
+    fn write(&self, target: &Path, replacements: &[(&str, &str)]) {
+        for directory in &self.directories {
+            std::fs::create_dir_all(target.join(directory)).unwrap();
+        }
+        for (relative, contents) in &self.files {
+            let path = target.join(relative);
+            if relative.file_name().is_some_and(|name| name == "config") {
+                let mut config = String::from_utf8(contents.clone())
+                    .unwrap()
+                    .replace(&self.root, target.to_str().unwrap());
+                for (from, to) in replacements {
+                    config = config.replace(from, to);
+                }
+                std::fs::write(path, config).unwrap();
+            } else {
+                std::fs::write(path, contents).unwrap();
+            }
+        }
+    }
 }
 
 fn path_of(dir: &TempDir) -> String {
@@ -1091,6 +1165,31 @@ struct CloneFixture {
     clone: PathBuf,
     _dir: TempDir,
 }
+
+/// The GitHub URL in [`CLONE_SNAPSHOT`], replaced in each copy.
+const SNAPSHOT_URL: &str = "https://github.com/acme/snapshot-placeholder";
+
+/// The directories of a [`CloneFixture`]: `origin.git`, `seed` and `clone`.
+static CLONE_SNAPSHOT: LazyLock<Snapshot> = LazyLock::new(|| {
+    Snapshot::of(|root| {
+        let origin = root.join("origin.git");
+        let seed = root.join("seed");
+        let clone = root.join("clone");
+        let origin_path = origin.to_str().unwrap();
+        git(root, &["init", "-q", "--bare", "-b", "main", origin_path]);
+        configure_fixture(&origin);
+        git(root, &["init", "-q", "-b", "main", seed.to_str().unwrap()]);
+        configure_fixture(&seed);
+        let _sha = commit(&seed, "initial");
+        git(&seed, &["remote", "add", "origin", origin_path]);
+        git(&seed, &["push", "-q", "origin", "main"]);
+        git(root, &["clone", "-q", origin_path, clone.to_str().unwrap()]);
+        configure_fixture(&clone);
+        git(&clone, &["config", "remote.origin.url", SNAPSHOT_URL]);
+        let rewrite = format!("url.{origin_path}.insteadOf");
+        git(&clone, &["config", &rewrite, SNAPSHOT_URL]);
+    })
+});
 
 impl CloneFixture {
     /// Pushes a new commit to origin's main from elsewhere, making the clone stale.
@@ -1144,47 +1243,11 @@ impl Harness {
     fn register_clone(&self, name: &str) -> CloneFixture {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let origin = root.join("origin.git");
         let seed = root.join("seed");
         let clone = root.join("clone");
-        let github_url = format!("https://github.com/acme/{name}");
-        git(
+        CLONE_SNAPSHOT.write(
             &root,
-            &[
-                "init",
-                "-q",
-                "--bare",
-                "-b",
-                "main",
-                origin.to_str().unwrap(),
-            ],
-        );
-        git(&root, &["init", "-q", "-b", "main", seed.to_str().unwrap()]);
-        let _sha = commit(&seed, "initial");
-        git(
-            &seed,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        );
-        git(&seed, &["push", "-q", "origin", "main"]);
-        git(
-            &root,
-            &[
-                "clone",
-                "-q",
-                origin.to_str().unwrap(),
-                clone.to_str().unwrap(),
-            ],
-        );
-        git(&clone, &["config", "user.name", "Test"]);
-        git(&clone, &["config", "user.email", "test@example.com"]);
-        git(&clone, &["config", "remote.origin.url", &github_url]);
-        git(
-            &clone,
-            &[
-                "config",
-                &format!("url.{}.insteadOf", origin.display()),
-                &github_url,
-            ],
+            &[(SNAPSHOT_URL, &format!("https://github.com/acme/{name}"))],
         );
         let repository = match self
             .dispatch(Action::RegisterRepository {

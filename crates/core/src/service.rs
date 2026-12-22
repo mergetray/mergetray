@@ -173,7 +173,7 @@ pub struct Core {
     pub(crate) device_id: DeviceId,
     pub(crate) action_gate: RwLock<()>,
     pub(crate) updates: Mutex<crate::updates::UpdateStatus>,
-    pub(crate) update_check: Mutex<Option<Timestamp>>,
+    pub(crate) update_check: Mutex<Option<(Timestamp, crate::settings::UpdateChannel)>>,
     pub(crate) deps: CoreDeps,
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) codex: CodexServer,

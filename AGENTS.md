@@ -17,7 +17,8 @@ pnpm dev:docs         # the public docs (apps/docs) at http://127.0.0.1:4321/doc
 pnpm build:app        # build MergeTray.app (release; uses the real database)
 pnpm install:app      # install a local build; refuses to replace a different installed version
 pnpm bindings         # regenerate TypeScript types after changing Rust types
-./scripts/check.sh    # everything below; must pass before every commit (CI runs it as --lane rustfmt/rust-core/rust-desktop/desktop/website/licenses)
+./scripts/check.sh --changed   # optional: every check your changes need, chosen like pull request CI
+./scripts/check.sh    # every check (CI runs it as --lane rust-core/rust-desktop/desktop/website/licenses)
 cargo test -p mergetray-core --test live_github -- --ignored   # live gh checks
 cargo test -p mergetray-core --test live_codex -- --ignored    # one real Codex turn
 cargo test -p mergetray-core --test live_claude -- --ignored   # real Claude Code, interactively
@@ -39,7 +40,7 @@ Debug builds store data in `mergetray-dev.sqlite` under `~/Library/Application S
 7. **The core owns external observations.** PR snapshots fetched from `gh` retain their fetch time; provider adapters normalize session notifications and hook reports into session records. Keep these facts apart from the user's editable fields. Callers request a refresh or operation rather than supplying replacement observations.
 8. **Report broken state; never paper over it.** A missing clone or worktree is an error the user sees, not a silent switch to another checkout. Show real tool errors (`ApiError.detail`) instead of guessing.
 9. **Shell out to `git` and `gh`** using the resolved paths in `ToolPaths`, through `tools::process::Invocation`, which sets a timeout and disables prompts.
-10. **Migrations are append-only.** Never edit a shipped migration; add `NNNN_name.sql` and list it in `db::MIGRATIONS`.
+10. **Migrations are append-only.** Never edit or remove a migration once it is on main, even before a release: preview builds have already run it on real data. Add `NNNN_name.sql` and list it in `db::MIGRATIONS`.
 11. **High-volume streams (PTY output, agent tokens) use Tauri channels**, not events.
 12. **Types crossing to the interface serialize camelCase.** Structs use `#[serde(rename_all = "camelCase")]`; tagged enums with fields use `rename_all = "snake_case", rename_all_fields = "camelCase"` (snake_case tags, camelCase fields). Missing `rename_all_fields` silently produces snake_case fields; the generated TypeScript types will show it.
 
@@ -68,7 +69,7 @@ Use plain words and short sentences. Name things for what they are ("Intent", "S
 ## Testing
 
 - Core behavior is tested in Rust (`crates/core/tests/core/`, rooted at `crates/core/tests/core/main.rs`) against real temporary git repositories, with fakes for GitHub and the clock. New actions need tests there, including the failure paths and the action log entries.
-- Core tests each cost tens of git processes. `scripts/check.sh` targets 75% of local CPU cores across a multi-slot lock pool (1 slot below 16 cores, 2 on 16+ cores, 3 on 24+ cores; override with `CHECK_CPU_PERCENT=<1-100>`, `CHECK_MAX_CONCURRENT=<N>`, or `CHECK_NO_LOCK=1`), sizing each run from the slots active when it starts (so runs starting together stay within the budget), and caps test threads at ten solo—scaling down to `12 / active_slots` when starting tests concurrently—because more is slower on macOS; a plain `cargo test --workspace` isn't capped. Rust tests isolate git calls from the contributor's `~/.gitconfig` (`ToolPaths::isolate_git_config`, `Git::with_isolated_config`, and `git_command`). Keep new tests off shared ports and global state, or they fail intermittently.
+- Core tests each cost tens of git processes, which is most of what a check costs a laptop. Start from `make_repo` or `register_clone`, which copy a prebuilt repository, rather than building one with git. `scripts/check.sh` targets 75% of local CPU cores across a multi-slot lock pool (1 slot below 16 cores, 2 on 16+ cores, 3 on 24+ cores; override with `CHECK_CPU_PERCENT=<1-100>`, `CHECK_MAX_CONCURRENT=<N>`, or `CHECK_NO_LOCK=1`), sizing each run from the slots active when it starts (so runs starting together stay within the budget), and caps test threads at ten solo—scaling down to `12 / active_slots` when starting tests concurrently—because more is slower on macOS; a plain `cargo test --workspace` isn't capped. Rust tests isolate git calls from the contributor's `~/.gitconfig` (`ToolPaths::isolate_git_config`, `Git::with_isolated_config`, and `git_command`). Keep new tests off shared ports and global state, or they fail intermittently.
 - Never write unit tests after writing code. If you want to add a unit test, do so BEFORE writing the code, taking a TDD approach.
 - Tests never call the real Claude Code either: `ToolPaths::claude` is the fake `claude`. In print mode (`-p --input-format stream-json`) it answers each prompt in stream-json (`reply …`, `think …`, `run …`, `edit …`, `create …`, `plan`, `search …`, `deny …`, `fail`, `hang`, `crash`). When Claude Code's stream-json changes, check it live (`live_claude`) and update `src/claude/` and the fake.
 - Tests never call the real Pi either: `ToolPaths::pi` is the fake `pi`, which speaks `--mode rpc` JSONL and plays MergeTray's Pi extension (it asks before `edit`/`write` outside the working folder; commands run without a question). Its prompts are scripted by text (`reply …`, `think …`, `run …`, `edit …`, `create …`, `outside …`, `deny …`, `fail`, `retry`, `steer`, `hang`, `crash`). When Pi's RPC changes, check it live (`live_pi`) and update `src/pi/` and the fake.
@@ -80,7 +81,7 @@ Use plain words and short sentences. Name things for what they are ("Intent", "S
 
 ## Working agreements
 
-- Run `./scripts/check.sh` before every commit. A passing run also covers opening or updating a pull request with that same tree; rerun after any file changes or merge. Commit only when it passes.
+- Before committing, run the tests relevant to your change (and `cargo fmt` on Rust you touched). CI runs the checks a pull request's changes need, and the merge queue runs all of them. To check more before pushing, `./scripts/check.sh --changed` picks the same checks as pull request CI (`scripts/ci-changes.mjs`), and `./scripts/check.sh` runs everything.
 - Commit `apps/desktop/src/bindings` exactly as `pnpm bindings` emits it. These files are intentionally excluded from Prettier; never format them, including with editor actions or explicit Prettier commands.
 - Commit generated bindings along with the Rust change that produced them.
 - Before opening a pull request, check the public docs in `apps/docs` and update any guides affected by user-facing changes.

@@ -769,9 +769,8 @@ impl Core {
             }));
         }
         if path.exists() {
-            if resolved(&git.toplevel(path)?) != target
-                || git.common_dir(path)? != git.common_dir(clone)?
-            {
+            let (toplevel, common_dir) = git.toplevel_and_common_dir(path)?;
+            if resolved(&toplevel) != target || common_dir != git.common_dir(clone)? {
                 return Ok(Some(
                     "the directory no longer belongs to this repository".to_owned(),
                 ));

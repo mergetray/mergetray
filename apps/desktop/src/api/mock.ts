@@ -193,6 +193,7 @@ let settings: Settings = {
   allowAutomaticFullAccess: true,
   alphaFeatures: [],
   launchTelemetry: "enabled",
+  updateChannel: "stable",
   hiddenModels: [],
   modelSelections: [],
   approvalLevels: [],
@@ -3472,7 +3473,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           phase: "available",
           error: null,
           update: {
-            version: "0.2.100",
+            version: settings.updateChannel === "preview" ? "0.2.101-preview.4" : "0.2.100",
             notes:
               "## Version 0.2.100\n\n- Render **release notes** as Markdown.\n- Show the installed version in the footer.\n\n## Version 0.2.99\n\n- Keep notes for every skipped update.\n\n## Version 0.2.98\n\n- Already installed.",
           },
@@ -3483,6 +3484,8 @@ function execute(action: Action, notify = true): ActionOutcome {
         return { type: "update_status_changed", status: updateStatus };
       }
       case "set_settings":
+        if (action.settings.updateChannel !== settings.updateChannel)
+          updateStatus = { ...updateStatus, phase: "idle", update: null, error: null };
         settings = withAgentPreferences(settings, action.settings);
         return { type: "settings_saved", settings };
       case "set_agent_preference":
@@ -5479,7 +5482,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           });
         const provider: SessionProvider = action.provider ?? settings.defaultAgent ?? "codex";
         const prompt =
-          "Prepare this branch to open a pull request. Follow the repository's instructions, run any required checks, and draft the PR title and description.";
+          "Draft a pull request for this branch: inspect the changes and the PR template, then return the title and description. Don't run checks or edit files.";
         const outcome = execute({
           type: "start_session",
           executionPolicy: { kind: "ordinary" },

@@ -32,6 +32,14 @@ To check yourself, open Settings → General.
 
 Before it updates, MergeTray shows how many terminals and streams are running. Updating interrupts running agents and terminals, and new actions and automatic steps wait while the app is replaced. Finish or stop any work you want to keep first.
 
+### Try preview builds
+
+Previews are builds of MergeTray's main branch, made before the next release. They get fixes and features sooner, and break more often.
+
+To get them, open Settings → General and set **Channel** to **Preview**. You still choose when to update.
+
+You keep the same streams, settings, and worktrees. If you switch back to **Stable**, you stay on your current preview until the next release comes out.
+
 ## Anonymous usage pings
 
 Usage pings are on by default in releases that support them. MergeTray sends a
@@ -63,5 +71,5 @@ mergetray.com, including the docs and updates pages. See
 Updating or replacing the app leaves both in place. Upgrading from an earlier build that used `~/Library/Application Support/com.harvitronix.mergetray/` copies and migrates your database automatically on launch, leaving the old folder untouched as a backup.
 
 :::tip
-Back up the app data folder before you update. An update can change the database, and an older build can't open a newer database.
+An update can change the database, and an older build can't open a newer one. MergeTray copies the database to `backups` in the app data folder before it does this, and keeps the last two copies.
 :::
