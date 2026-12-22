@@ -1,9 +1,8 @@
 -- Prepare PR only drafts: it no longer runs checks, edits files, or commits.
--- Bump the shipped Prepare PR shared
--- node to a new revision with the new instructions (only while it still has
--- the text 0018 seeded), then sync steps and State -> Action entries linked to
--- it that still carry the old text in saved workflows, their approved copies,
--- active runs, and queued switches.
+-- Bump the shipped Prepare PR shared node to a new revision with the new
+-- instructions (only while it still has the text 0018 seeded), then sync steps
+-- and State -> Action entries linked to it that still carry the old text in
+-- saved workflows, their approved copies, active runs, and queued switches.
 
 CREATE TEMP TABLE prepare_pr_text (
     old TEXT NOT NULL,
