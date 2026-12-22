@@ -754,6 +754,17 @@ function RemoteHostRow({
 }) {
   const connectHost = useConnectRemoteHost();
   const disconnectHost = useDisconnectRemoteHost();
+  const { isError: connectFailed, reset: resetConnect } = connectHost;
+  const { isError: disconnectFailed, reset: resetDisconnect } = disconnectHost;
+
+  useEffect(() => {
+    if (conn.state.state === "connected" && connectFailed) {
+      resetConnect();
+    }
+    if (conn.state.state === "disconnected" && disconnectFailed) {
+      resetDisconnect();
+    }
+  }, [conn.state.state, connectFailed, disconnectFailed, resetConnect, resetDisconnect]);
 
   const badge = connectionStatusBadge(conn.state);
   const hostBusy = connectHost.isPending || disconnectHost.isPending;

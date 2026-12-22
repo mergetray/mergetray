@@ -32,6 +32,7 @@ import type { AttentionChange } from "../bindings/AttentionChange";
 import type { CodeScope } from "../bindings/CodeScope";
 import type { DeviceId } from "../bindings/DeviceId";
 import type { PullRequestId } from "../bindings/PullRequestId";
+import type { RemoteAccessState } from "../bindings/RemoteAccessState";
 import type { RemotePairTarget } from "../bindings/RemotePairTarget";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
@@ -1619,6 +1620,22 @@ export function dispatchOptions(
     onSuccess: (outcome) => {
       if (outcome.type === "device_renamed") {
         client.setQueryData(queryKeys.deviceIdentity, outcome.device);
+      } else if (outcome.type === "pairing_code_created") {
+        client.setQueryData<RemoteAccessState>(queryKeys.remoteAccessState, (current) =>
+          current === undefined
+            ? current
+            : {
+                ...current,
+                activePairingCode: {
+                  createdAt: outcome.createdAt,
+                  expiresAt: outcome.expiresAt,
+                },
+              },
+        );
+      } else if (outcome.type === "pairing_code_cancelled") {
+        client.setQueryData<RemoteAccessState>(queryKeys.remoteAccessState, (current) =>
+          current === undefined ? current : { ...current, activePairingCode: null },
+        );
       }
     },
     onError: (_error, _action, token) => {

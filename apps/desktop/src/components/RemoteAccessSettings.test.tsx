@@ -737,3 +737,152 @@ it("preserves pending state on one host when starting an operation on another ho
     cleanup();
   }
 });
+
+it("shows a generated pairing code immediately even if remoteAccessState refetch fails, then hides it once consumed", async () => {
+  const now = Date.now();
+  let accessStateCalls = 0;
+  let nextState: RemoteAccessState = baseAccessState({
+    config: { enabled: true, port: 47323, updatedAt: now },
+    hostStatus: { state: "listening", address: "100.64.0.1:47323" },
+  });
+  vi.spyOn(backend, "deviceIdentity").mockResolvedValue(baseDevice());
+  vi.spyOn(backend, "remoteAccessState").mockImplementation(() => {
+    accessStateCalls += 1;
+    // Second call (the post-dispatch refetch) fails so the cache must hold the created code directly.
+    if (accessStateCalls === 2) {
+      return Promise.reject(
+        new BackendError({
+          kind: "tool",
+          message: "Temporary read error",
+          detail: null,
+          existingStreamId: null,
+          existingRepositoryId: null,
+        }),
+      );
+    }
+    return Promise.resolve(structuredClone(nextState));
+  });
+  vi.spyOn(backend, "remoteConnections").mockResolvedValue([]);
+  vi.spyOn(backend, "tailscaleDiscovery").mockResolvedValue(baseDiscovery());
+  vi.spyOn(backend, "dispatch").mockImplementation((action) => {
+    if (action.type === "create_pairing_code") {
+      return Promise.resolve({
+        type: "pairing_code_created",
+        code: "FAST-CODE",
+        createdAt: now,
+        expiresAt: now + 5 * 60_000,
+      });
+    }
+    throw new Error(`unexpected action ${action.type}`);
+  });
+
+  const { host, client, cleanup } = await mountPanel();
+  try {
+    const generate = buttonByText("Generate pairing code", host);
+    if (!generate) throw new Error("missing Generate pairing code button");
+
+    act(() => {
+      generate.click();
+    });
+    await flush();
+
+    expect(host.textContent).toContain("FAST-CODE");
+    expect(host.textContent).toContain("Expires in");
+
+    // A later authoritative refresh reporting the code was consumed hides it again.
+    nextState = { ...nextState, activePairingCode: null };
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["remote-access-state"] });
+    });
+    await flush();
+    expect(host.textContent).not.toContain("FAST-CODE");
+  } finally {
+    cleanup();
+  }
+});
+
+it("clears a stale Connect error when the host recovers to connected", async () => {
+  const now = Date.now();
+  let connections: RemoteHostConnectionStatus[] = [
+    {
+      deviceId: "dev-studio",
+      name: "Studio",
+      address: "100.64.0.2:47323",
+      tailscaleNodeId: null,
+      state: { state: "offline", reason: "Connection refused" },
+      lastConnectedAt: now - 60_000,
+      hasCachedStreams: false,
+    },
+  ];
+  vi.spyOn(backend, "deviceIdentity").mockResolvedValue(baseDevice());
+  vi.spyOn(backend, "remoteAccessState").mockResolvedValue(baseAccessState());
+  vi.spyOn(backend, "remoteConnections").mockImplementation(() =>
+    Promise.resolve(structuredClone(connections)),
+  );
+  vi.spyOn(backend, "tailscaleDiscovery").mockResolvedValue(baseDiscovery());
+  vi.spyOn(backend, "connectRemoteHost").mockRejectedValueOnce(
+    new BackendError({
+      kind: "tool",
+      message: "Studio is unreachable right now.",
+      detail: null,
+      existingStreamId: null,
+      existingRepositoryId: null,
+    }),
+  );
+
+  const { host, client, cleanup } = await mountPanel();
+  try {
+    const connect = buttonByText("Connect", host);
+    if (!connect) throw new Error("missing Connect button");
+
+    act(() => {
+      connect.click();
+    });
+    await flush();
+
+    // Error stays visible while the host is still offline.
+    expect(host.textContent).toContain("Studio is unreachable right now.");
+
+    // Background reconnect succeeds: error disappears once state is connected.
+    connections = [
+      {
+        deviceId: "dev-studio",
+        name: "Studio",
+        address: "100.64.0.2:47323",
+        tailscaleNodeId: null,
+        state: { state: "connected", address: "100.64.0.2:47323" },
+        lastConnectedAt: Date.now(),
+        hasCachedStreams: false,
+      },
+    ];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["remote-connections"] });
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Connected");
+    expect(host.textContent).not.toContain("Studio is unreachable right now.");
+
+    // If it later disconnects again, the cleared error does not reappear.
+    connections = [
+      {
+        deviceId: "dev-studio",
+        name: "Studio",
+        address: "100.64.0.2:47323",
+        tailscaleNodeId: null,
+        state: { state: "disconnected" },
+        lastConnectedAt: Date.now(),
+        hasCachedStreams: false,
+      },
+    ];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["remote-connections"] });
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Disconnected");
+    expect(host.textContent).not.toContain("Studio is unreachable right now.");
+  } finally {
+    cleanup();
+  }
+});
