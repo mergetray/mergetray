@@ -61,7 +61,7 @@ const RULES = [
   [/^apps\/desktop\//, ["desktop", "website"]],
   [/^apps\/(website|docs)\//, ["website"]],
   // Script tests cover the scripts and the other workflows.
-  [/^(scripts\/|\.github\/workflows\/)/, ["website"]],
+  [/^(scripts\/|\.github\/(workflows|actions)\/)/, ["website"]],
 
   // Documentation and repository metadata need no checks.
   [/^docs\//, []],
