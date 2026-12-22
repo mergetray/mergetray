@@ -119,12 +119,34 @@ impl Git {
 
     /// Whether `path` is a linked worktree rather than a main checkout.
     pub fn is_linked_worktree(&self, path: &Path) -> Result<bool, ToolError> {
-        let git_dir = self.stdout(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
-        let common_dir = self.stdout(
-            path,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
+        let (git_dir, common_dir) = self.two_paths(path, "--git-dir", "--git-common-dir")?;
         Ok(git_dir != common_dir)
+    }
+
+    /// [`Self::toplevel`] and [`Self::common_dir`] from one git process.
+    pub fn toplevel_and_common_dir(&self, path: &Path) -> Result<(PathBuf, String), ToolError> {
+        let (toplevel, common_dir) = self.two_paths(path, "--show-toplevel", "--git-common-dir")?;
+        Ok((PathBuf::from(toplevel), common_dir))
+    }
+
+    /// Asks `rev-parse` for two absolute paths at once.
+    fn two_paths(
+        &self,
+        repo: &Path,
+        first: &str,
+        second: &str,
+    ) -> Result<(String, String), ToolError> {
+        let ask = |flags: &[&str]| {
+            let mut args = vec!["rev-parse", "--path-format=absolute"];
+            args.extend(flags);
+            self.stdout(repo, &args)
+        };
+        let both = ask(&[first, second])?;
+        match both.split_once('\n') {
+            Some((one, two)) if !two.contains('\n') => Ok((one.to_owned(), two.to_owned())),
+            // A path with a newline in it makes the joint answer ambiguous.
+            _ => Ok((ask(&[first])?, ask(&[second])?)),
+        }
     }
 
     pub fn is_bare(&self, path: &Path) -> Result<bool, ToolError> {
@@ -217,11 +239,7 @@ impl Git {
         &self,
         worktree: &Path,
     ) -> Result<Vec<String>, ToolError> {
-        let common_dir = self.common_dir(worktree)?;
-        let git_dir = self.stdout(
-            worktree,
-            &["rev-parse", "--path-format=absolute", "--git-dir"],
-        )?;
+        let (git_dir, common_dir) = self.two_paths(worktree, "--git-dir", "--git-common-dir")?;
         let common_path = Path::new(&common_dir);
         let mut roots = vec![common_path.join("objects").to_string_lossy().into_owned()];
         // In a linked worktree, grant only the files commit, merge and rebase
@@ -820,6 +838,43 @@ mod tests {
 
     fn test_git(path_env: &str) -> Git {
         Git::new(Path::new("git"), path_env).with_isolated_config()
+    }
+
+    #[test]
+    fn combined_path_lookups_match_the_single_ones() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path_env = std::env::var("PATH")?;
+        let git = test_git(&path_env);
+        // A newline is legal in a path and is also what separates git's answers.
+        for name in ["plain", "with space", "line\nbreak"] {
+            let clone = dir.path().join(name);
+            let worktree = dir.path().join(format!("{name} worktree"));
+            let _init = git
+                .base()
+                .args(["init", "-q", "-b", "main"])
+                .arg(clone.to_string_lossy())
+                .run()?;
+            let _commit = git
+                .in_repo(&clone)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["commit", "-q", "--allow-empty", "-m", "init"])
+                .run()?;
+            let _worktree = git
+                .in_repo(&clone)
+                .args(["worktree", "add", "-q", "-b", "other"])
+                .arg(worktree.to_string_lossy())
+                .run()?;
+            for path in [&clone, &worktree] {
+                assert_eq!(
+                    git.toplevel_and_common_dir(path)?,
+                    (git.toplevel(path)?, git.common_dir(path)?),
+                );
+            }
+            assert!(!git.is_linked_worktree(&clone)?);
+            assert!(git.is_linked_worktree(&worktree)?);
+        }
+        assert!(git.toplevel_and_common_dir(dir.path()).is_err());
+        Ok(())
     }
 
     #[test]
