@@ -1,14 +1,16 @@
 // @vitest-environment happy-dom
-import { act } from "react";
+import { act, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Action } from "../bindings/Action";
 import type { SessionDetail } from "../bindings/SessionDetail";
 import type { SessionEvent } from "../bindings/SessionEvent";
+import type { SessionComposer } from "./SessionComposer";
 import { SessionView } from "./SessionView";
 
 const mutate = vi.fn<(action: Action) => void>();
+const mutateAsync = vi.fn<(action: Action) => Promise<unknown>>();
 let onSessionEvent: ((event: SessionEvent) => void) | undefined;
 vi.mock("../api", () => ({
   backend: {
@@ -22,11 +24,15 @@ vi.mock("../api", () => ({
 vi.mock("../api/queries", async (original) => ({
   ...(await original<typeof import("../api/queries")>()),
   useSessionDetail: () => ({ data: detail, isSuccess: true, isPending: false, isError: false }),
-  useDispatch: () => ({ mutate, isPending: false }),
+  useDispatch: () => ({ mutate, mutateAsync, isPending: false }),
 }));
 const composerRender = vi.fn(() => null);
+let composer: ComponentProps<typeof SessionComposer>;
 vi.mock("./SessionComposer", () => ({
-  SessionComposer: () => composerRender(),
+  SessionComposer: (props: ComponentProps<typeof SessionComposer>) => {
+    composer = props;
+    return composerRender();
+  },
 }));
 
 const detail: SessionDetail = {
@@ -154,6 +160,7 @@ afterEach(async () => {
   detail.summary.session.state = "working";
   detail.summary.session.currentTurnId = null;
   mutate.mockReset();
+  mutateAsync.mockReset();
   composerRender.mockClear();
   onSessionEvent = undefined;
   localStorage.clear();
@@ -400,4 +407,109 @@ it("keeps the turn subtree mounted when the active turn finishes", async () => {
 
   expect(toggleButton()?.textContent).toBe("Diagram");
   client.clear();
+});
+
+/** Types and sends a message whose dispatch settles when the test says so. */
+async function sendMessage(text: string) {
+  let resolve: (outcome: unknown) => void = () => undefined;
+  let reject: (error: Error) => void = () => undefined;
+  mutateAsync.mockReturnValueOnce(
+    new Promise((onSent, onFailed) => {
+      resolve = onSent;
+      reject = onFailed;
+    }),
+  );
+  await update(() => {
+    composer.onTextChange(text);
+  });
+  await update(() => {
+    composer.onSubmit();
+  });
+  return { resolve, reject };
+}
+const remount = async () => {
+  await update(() => {
+    root.unmount();
+  });
+  await mountSession();
+};
+const messages = () =>
+  [...host.querySelectorAll(".message-user .prompt-content")].map((node) => node.textContent);
+
+it("shows a follow-up at once and swaps in the recorded message", async () => {
+  detail.summary.session.state = "idle";
+  await remount();
+  const sent = await sendMessage("Now add tests");
+  expect(messages()).toEqual(["Now add tests"]);
+  expect(host.textContent).toContain("Starting Codex…");
+  expect(composer.text).toBe("");
+  expect(composer.disabled).toBe(true);
+
+  // Leaving and coming back while it's still sending keeps it.
+  await remount();
+  expect(messages()).toEqual(["Now add tests"]);
+  expect(composer.disabled).toBe(true);
+
+  await update(() => {
+    sent.resolve({});
+  });
+  expect(messages()).toEqual(["Now add tests"]);
+
+  // Codex reports the turn before the message in it.
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.summary.session.state = "working";
+  detail.summary.session.currentTurnId = "turn";
+  await remount();
+  expect(messages()).toEqual(["Now add tests"]);
+  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(1);
+
+  detail.items = [
+    {
+      itemId: "prompt",
+      turnId: "turn",
+      completedAt: 1,
+      item: { type: "user_message", text: "Now add tests" },
+    },
+  ];
+  await remount();
+  expect(messages()).toEqual(["Now add tests"]);
+});
+
+it("takes back a follow-up that failed to send, even after leaving the session", async () => {
+  detail.summary.session.state = "idle";
+  await remount();
+  const sent = await sendMessage("Now add tests");
+  await update(() => {
+    root.unmount();
+  });
+  await update(() => {
+    sent.reject(new Error("The worktree is missing."));
+  });
+  await mountSession();
+  expect(messages()).toEqual([]);
+  expect(composer.text).toBe("Now add tests");
+  expect(composer.disabled).toBe(false);
+  await update(() => {
+    composer.onTextChange("");
+  });
+});
+
+it("shows a steer inside the turn it steers", async () => {
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.summary.session.currentTurnId = "turn";
+  await remount();
+  const sent = await sendMessage("Use the release build");
+  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(1);
+  expect(messages()).toEqual(["Use the release build"]);
+  await update(() => {
+    sent.reject(new Error("Codex is not running."));
+  });
+  expect(messages()).toEqual([]);
+  await update(() => {
+    composer.onTextChange("");
+  });
 });

@@ -5220,10 +5220,10 @@ function execute(action: Action, notify = true): ActionOutcome {
             message:
               "Antigravity doesn't support steering mid-turn. Queue the message for the next turn instead.",
           });
-        // In the website's demo, a visitor steering the agent hears back from it.
         const turnId = m.session.currentTurnId;
+        if (turnId !== null) addItem(m, turnId, { type: "user_message", text: action.text.trim() });
+        // In the website's demo, a visitor steering the agent hears back from it.
         if (WEBSITE_DEMO && turnId !== null) {
-          addItem(m, turnId, { type: "user_message", text: action.text });
           setTimeout(() => {
             addItem(m, turnId, { type: "agent_message", text: demoReply(), finalAnswer: false });
             changed(m);
