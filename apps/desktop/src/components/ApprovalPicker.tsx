@@ -1,5 +1,6 @@
-import { useSettings } from "../api/queries";
+import { useSettings, useStreamDeviceContext } from "../api/queries";
 import type { ApprovalLevel } from "../bindings/ApprovalLevel";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import { configuredApproval } from "../lib/agentPreference";
 import { approvalOptions, defaultApproval } from "../lib/approvalPreference";
@@ -17,6 +18,7 @@ export function ApprovalPicker({
   fill = false,
   preserveLabel = false,
   selectionPrefix = "Approval · ",
+  deviceId,
 }: {
   provider: SessionProvider;
   value: ApprovalLevel | undefined;
@@ -27,8 +29,10 @@ export function ApprovalPicker({
   fill?: boolean;
   preserveLabel?: boolean;
   selectionPrefix?: string;
+  deviceId?: DeviceId;
 }) {
-  const settings = useSettings().data;
+  const contextDeviceId = useStreamDeviceContext();
+  const settings = useSettings(deviceId ?? contextDeviceId).data;
   const choices = approvalOptions[provider];
   const fallback = allowDefault
     ? ""
@@ -58,6 +62,7 @@ export function SessionOptions({
   disabled,
   size,
   observation = false,
+  deviceId,
 }: {
   provider: SessionProvider;
   choice: SessionChoice;
@@ -66,6 +71,7 @@ export function SessionOptions({
   disabled: boolean;
   size?: "standard" | "large";
   observation?: boolean;
+  deviceId?: DeviceId;
 }) {
   return (
     <>
@@ -75,6 +81,7 @@ export function SessionOptions({
         allowDefault={allowDefault}
         disabled={disabled}
         {...(size === undefined ? {} : { size })}
+        {...(deviceId === undefined ? {} : { deviceId })}
         onChange={(model) => {
           onChange({ ...choice, ...model });
         }}
@@ -87,6 +94,7 @@ export function SessionOptions({
             disabled={disabled}
             preserveLabel
             {...(size === undefined ? {} : { size })}
+            {...(deviceId === undefined ? {} : { deviceId })}
             onChange={(approvalLevel) => {
               onChange({ ...choice, approvalLevel });
             }}

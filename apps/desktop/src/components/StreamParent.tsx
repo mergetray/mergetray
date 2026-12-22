@@ -1,5 +1,5 @@
 import { apiErrorOf } from "../api";
-import { useDispatch, useRepositories, useStreams } from "../api/queries";
+import { useDispatch, useRepositories, useStreamDeviceContext, useStreams } from "../api/queries";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
 import { canChangeRepository, repositoryLabel } from "../lib/repository";
@@ -21,8 +21,9 @@ export function StreamParent({
   onSelectStream: (id: StreamId) => void;
 }) {
   const { stream } = detail.summary;
+  const deviceId = useStreamDeviceContext();
   const streams = useStreams();
-  const repositories = useRepositories();
+  const repositories = useRepositories(deviceId);
   const movable = canChangeRepository(detail);
   const repoLabel =
     detail.repository === null ? "No repository" : repositoryLabel(detail.repository.repository);
@@ -31,7 +32,8 @@ export function StreamParent({
   const below = new Set(detail.descendants.map((item) => item.summary.stream.id));
   const candidates = (streams.data ?? [])
     .filter(
-      ({ stream: other, effectiveAttention }) =>
+      ({ stream: other, effectiveAttention, deviceId: otherDeviceId }) =>
+        otherDeviceId === detail.summary.deviceId &&
         other.id !== stream.id &&
         other.id !== parent?.id &&
         !below.has(other.id) &&

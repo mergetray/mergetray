@@ -7759,6 +7759,18 @@ export const mockBackend: Backend = {
   settings: () => delay(() => settings),
   deviceIdentity: () => delay(() => ({ ...deviceIdentity })),
   remoteAccessState: () => delay(() => structuredClone(remoteAccessState)),
+  remoteConnections: () =>
+    delay(() =>
+      remoteAccessState.remoteHosts.map((host) => ({
+        deviceId: host.deviceId,
+        name: host.name,
+        address: host.address,
+        tailscaleNodeId: host.tailscaleNodeId,
+        state: { state: "disconnected" as const },
+        lastConnectedAt: host.lastConnectedAt,
+        hasCachedStreams: false,
+      })),
+    ),
   launchTelemetryStatus: () =>
     delay(() => ({
       state: { type: "local_build" as const },

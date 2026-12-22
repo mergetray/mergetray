@@ -12,7 +12,7 @@ import {
 } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch } from "../api/queries";
+import { useDispatch, useStreamDeviceContext } from "../api/queries";
 import type { ApiError } from "../bindings/ApiError";
 import type { ContextProposal } from "../bindings/ContextProposal";
 import type { ContextProposalId } from "../bindings/ContextProposalId";
@@ -257,6 +257,7 @@ function IssueBar({
   onSelect: (key: string) => void;
 }) {
   const { stream } = detail.summary;
+  const deviceId = useStreamDeviceContext();
   const [reference, setReference] = useState("");
   const [adding, setAdding] = useState(false);
   // While linking: what the bar is reading, then the link that just landed.
@@ -268,7 +269,10 @@ function IssueBar({
   const link = useMutation({
     mutationFn: async ({ input, first }: { input: string; first: boolean }) => {
       setReading({ reference: input, facts: null });
-      const resolution = await backend.resolveSource(input, stream.repositoryId);
+      const resolution =
+        deviceId === undefined
+          ? await backend.resolveSource(input, stream.repositoryId)
+          : await backend.resolveSource(input, stream.repositoryId, deviceId);
       if (resolution.linkedStreams.some((s) => s.stream.id === stream.id))
         throw new Error("This stream already links that issue.");
       const facts = sourceFacts(resolution.source);
@@ -508,6 +512,7 @@ function DocEditor({
   const editing = useRef(selected);
   const linked = useRef(keys);
   const flushNow = useRef<() => void>(() => undefined);
+  const deviceId = useStreamDeviceContext();
   const dispatch = useDispatch();
   const { mutateAsync } = dispatch;
   useEffect(() => {
@@ -539,7 +544,10 @@ function DocEditor({
       } catch (error) {
         if (apiErrorOf(error).kind !== "conflict") throw error;
         // Someone saved since this editor loaded: keep both when you changed different sections.
-        const current = await backend.streamDetail(streamId);
+        const current =
+          deviceId === undefined
+            ? await backend.streamDetail(streamId)
+            : await backend.streamDetail(streamId, deviceId);
         const theirs = { text: current.summary.stream.intent, revision: current.context.revision };
         const merged = mergeContext(saved.current.text, next, theirs.text);
         if (merged === null) {
@@ -551,7 +559,7 @@ function DocEditor({
         if (merged !== next) show(merged);
       }
     },
-    [mutateAsync, streamId, show],
+    [mutateAsync, streamId, deviceId, show],
   );
   // A failure shows through `dispatch`, and the draft stays held.
   const settle = useCallback((attempt: Promise<string | null>) => {
@@ -594,13 +602,15 @@ function DocEditor({
       upload: () => keepImages(backend.pickImages()),
       show: async (path) => {
         try {
-          return await backend.contextImage(streamId, path);
+          return deviceId === undefined
+            ? await backend.contextImage(streamId, path)
+            : await backend.contextImage(streamId, path, deviceId);
         } catch (error) {
           throw new Error(apiErrorOf(error).message, { cause: error });
         }
       },
     }),
-    [keepImages, streamId],
+    [keepImages, streamId, deviceId],
   );
 
   // Files dropped on the doc from Finder are added as images where they were dropped.

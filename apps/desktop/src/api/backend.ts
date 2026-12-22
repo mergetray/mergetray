@@ -7,8 +7,10 @@ import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
 import type { ContextVersion } from "../bindings/ContextVersion";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
 import type { ApiError } from "../bindings/ApiError";
 import type { AgentTools } from "../bindings/AgentTools";
 import type { SetupStatus } from "../bindings/SetupStatus";
@@ -138,26 +140,27 @@ interface LaunchTelemetryStatus {
 export interface Backend {
   readonly kind: "tauri" | "mock";
   /** The only way to change state. Logged in Rust with actor `human`. */
-  dispatch(action: Action): Promise<ActionOutcome>;
-  settings(): Promise<Settings>;
+  dispatch(action: Action, deviceId?: DeviceId): Promise<ActionOutcome>;
+  settings(deviceId?: DeviceId): Promise<Settings>;
   deviceIdentity(): Promise<DeviceIdentity>;
   remoteAccessState(): Promise<RemoteAccessState>;
+  remoteConnections(): Promise<RemoteHostConnectionStatus[]>;
   launchTelemetryStatus(): Promise<LaunchTelemetryStatus>;
   updateStatus(): Promise<import("../bindings/UpdateStatus").UpdateStatus>;
-  listRepositories(): Promise<RepositoryView[]>;
+  listRepositories(deviceId?: DeviceId): Promise<RepositoryView[]>;
   /** The merge methods the stream's repository allows, and the one Merge uses. */
-  listMergeMethods(streamId: StreamId): Promise<MergeMethods>;
+  listMergeMethods(streamId: StreamId, deviceId?: DeviceId): Promise<MergeMethods>;
   /** An agent's title and description for the stream's pull request. Writes nothing. */
-  draftPullRequest(streamId: StreamId): Promise<PullRequestDraft>;
+  draftPullRequest(streamId: StreamId, deviceId?: DeviceId): Promise<PullRequestDraft>;
   /** People who can be asked to review the stream's pull request. */
-  listReviewers(streamId: StreamId): Promise<string[]>;
-  listPullRequests(): Promise<PullRequest[]>;
-  listStreams(): Promise<StreamSummary[]>;
+  listReviewers(streamId: StreamId, deviceId?: DeviceId): Promise<string[]>;
+  listPullRequests(deviceId?: DeviceId): Promise<PullRequest[]>;
+  listStreams(deviceId?: DeviceId): Promise<StreamSummary[]>;
   oracleStream(): Promise<StreamDetail | null>;
-  streamCode(streamId: StreamId, scope: CodeScope): Promise<StreamCode | null>;
-  streamDetail(streamId: StreamId): Promise<StreamDetail>;
+  streamCode(streamId: StreamId, scope: CodeScope, deviceId?: DeviceId): Promise<StreamCode | null>;
+  streamDetail(streamId: StreamId, deviceId?: DeviceId): Promise<StreamDetail>;
   /** The stream's context doc versions, newest first. */
-  contextHistory(streamId: StreamId): Promise<ContextVersion[]>;
+  contextHistory(streamId: StreamId, deviceId?: DeviceId): Promise<ContextVersion[]>;
   /** Triggers, with their sources and the variables they offer. */
   listTriggers(): Promise<TriggerSummary[]>;
   /** A trigger's newest `limit` deliveries and what each did. */
@@ -165,13 +168,16 @@ export interface Backend {
   /** Every shared node once, with the workflows that use it. */
   sharedNodes(): Promise<import("../bindings/SharedNodeView").SharedNodeView[]>;
   /** Every workflow a person can attach to a stream. */
-  attachedWorkflows(): Promise<
-    import("../bindings/AttachedWorkflowSummary").AttachedWorkflowSummary[]
-  >;
+  attachedWorkflows(
+    deviceId?: DeviceId,
+  ): Promise<import("../bindings/AttachedWorkflowSummary").AttachedWorkflowSummary[]>;
   /** Every saved workflow the editor can open, and what's left to fix in each. */
-  listWorkflows(): Promise<WorkflowView[]>;
-  streamWorkflowRuns(streamId: StreamId): Promise<import("../bindings/WorkflowRun").WorkflowRun[]>;
-  workflow(workflowId: WorkflowId): Promise<WorkflowView>;
+  listWorkflows(deviceId?: DeviceId): Promise<WorkflowView[]>;
+  streamWorkflowRuns(
+    streamId: StreamId,
+    deviceId?: DeviceId,
+  ): Promise<import("../bindings/WorkflowRun").WorkflowRun[]>;
+  workflow(workflowId: WorkflowId, deviceId?: DeviceId): Promise<WorkflowView>;
   validateWorkflow(definition: WorkflowDefinition): Promise<WorkflowProblem[]>;
   exportWorkflow(workflowId: WorkflowId): Promise<string>;
   saveWorkflowYaml(workflowId: WorkflowId): Promise<boolean>;
@@ -180,10 +186,17 @@ export interface Backend {
   /** Counts over a period, where work waits now, and what the agents used. */
   metrics(query: MetricsQuery): Promise<Metrics>;
   inspectRepository(path: string): Promise<RepositoryInspection>;
-  resolveSource(input: string, repositoryId: RepositoryId | null): Promise<SourceResolution>;
-  inspectEnvironment(streamId: StreamId): Promise<EnvironmentInspection | null>;
+  resolveSource(
+    input: string,
+    repositoryId: RepositoryId | null,
+    deviceId?: DeviceId,
+  ): Promise<SourceResolution>;
+  inspectEnvironment(
+    streamId: StreamId,
+    deviceId?: DeviceId,
+  ): Promise<EnvironmentInspection | null>;
   /** The stream's preview server, for the Design tab. */
-  streamPreview(streamId: StreamId): Promise<StreamPreview>;
+  streamPreview(streamId: StreamId, deviceId?: DeviceId): Promise<StreamPreview>;
   /**
    * Streams a terminal to `onEvent`: its scrollback first, then live output
    * (or the saved output and exit, if it has ended).
@@ -191,37 +204,52 @@ export interface Backend {
   attachTerminal(
     terminalId: TerminalId,
     onEvent: (event: TerminalEvent) => void,
+    deviceId?: DeviceId,
   ): Promise<number | null>;
   /** Detaches the viewer that got `token`; a newer viewer stays attached. */
-  detachTerminal(terminalId: TerminalId, token: number): Promise<void>;
-  writeTerminal(terminalId: TerminalId, data: string): Promise<void>;
-  resizeTerminal(terminalId: TerminalId, rows: number, cols: number): Promise<void>;
-  sessionImage(sessionId: SessionId, path: string): Promise<string>;
+  detachTerminal(terminalId: TerminalId, token: number, deviceId?: DeviceId): Promise<void>;
+  writeTerminal(terminalId: TerminalId, data: string, deviceId?: DeviceId): Promise<void>;
+  resizeTerminal(
+    terminalId: TerminalId,
+    rows: number,
+    cols: number,
+    deviceId?: DeviceId,
+  ): Promise<void>;
+  sessionImage(sessionId: SessionId, path: string, deviceId?: DeviceId): Promise<string>;
   /** A GitHub avatar, from a pull request snapshot's `avatars`, as a data URL. */
-  pullRequestAvatar(url: string): Promise<string>;
+  pullRequestAvatar(url: string, deviceId?: DeviceId): Promise<string>;
   /** An https image in a pull request comment, fetched by the core, as a data URL. */
-  commentImage(url: string): Promise<string>;
+  commentImage(url: string, deviceId?: DeviceId): Promise<string>;
   /** Resolves a Markdown file link inside a session to a verified path in its worktree. */
-  sessionFilePath(sessionId: SessionId, path: string): Promise<string>;
+  sessionFilePath(sessionId: SessionId, path: string, deviceId?: DeviceId): Promise<string>;
   /** One of the stream's context images (from `add_context_image`) as a data URL. */
-  contextImage(streamId: StreamId, path: string): Promise<string>;
-  sessionDetail(sessionId: SessionId): Promise<SessionDetail>;
+  contextImage(streamId: StreamId, path: string, deviceId?: DeviceId): Promise<string>;
+  sessionDetail(sessionId: SessionId, deviceId?: DeviceId): Promise<SessionDetail>;
   /**
    * Streams a session's live updates to `onEvent`: text being written now,
    * then deltas, finished items, and change notices. Returns a detach token.
    */
-  attachSession(sessionId: SessionId, onEvent: (event: SessionEvent) => void): Promise<number>;
-  detachSession(sessionId: SessionId, token: number): Promise<void>;
+  attachSession(
+    sessionId: SessionId,
+    onEvent: (event: SessionEvent) => void,
+    deviceId?: DeviceId,
+  ): Promise<number>;
+  detachSession(sessionId: SessionId, token: number, deviceId?: DeviceId): Promise<void>;
   /** Says which stream is on screen so its pull requests are polled most often. */
-  focusStream(streamId: StreamId | null): Promise<void>;
+  focusStream(streamId: StreamId | null, deviceId?: DeviceId): Promise<void>;
   /** Models an agent offers. Starts Codex if needed. */
-  observationTools(): Promise<ObservationTool[]>;
-  listModels(provider: SessionProvider): Promise<ModelOption[]>;
-  promptCommands(streamId: StreamId, provider: SessionProvider): Promise<PromptCommand[]>;
+  observationTools(deviceId?: DeviceId): Promise<ObservationTool[]>;
+  listModels(provider: SessionProvider, deviceId?: DeviceId): Promise<ModelOption[]>;
+  promptCommands(
+    streamId: StreamId,
+    provider: SessionProvider,
+    deviceId?: DeviceId,
+  ): Promise<PromptCommand[]>;
   searchPromptFiles(
     streamId: StreamId,
     provider: SessionProvider,
     query: string,
+    deviceId?: DeviceId,
   ): Promise<PromptFile[]>;
   diagnostics(): Promise<Diagnostics>;
   /** Looks for Codex and Claude Code again, so one installed since startup is found. */

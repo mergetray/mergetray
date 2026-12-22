@@ -3,7 +3,7 @@ import { apiErrorOf } from "../api";
 import {
   useAttachedWorkflows,
   useDispatch,
-  useStreams,
+  useLocalStreams,
   useWorkflows,
   useWorktrees,
 } from "../api/queries";
@@ -71,7 +71,7 @@ export function RemoveRepositoryDialog({
   onClose: () => void;
   onRemoved: () => void;
 }) {
-  const streams = useStreams();
+  const streams = useLocalStreams();
   const workflows = useWorkflows();
   const attachedWorkflows = useAttachedWorkflows();
   const worktrees = useWorktrees();
