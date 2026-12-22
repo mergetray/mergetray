@@ -25,6 +25,7 @@ import {
   setMockCodeChanges,
 } from "./mockCode";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
+import { promptText } from "../lib/pendingMessages";
 import { repositoryLabel, repositoryName } from "../lib/repository";
 import type { AgentTools } from "../bindings/AgentTools";
 import type { SetupStatus } from "../bindings/SetupStatus";
@@ -5168,7 +5169,7 @@ function execute(action: Action, notify = true): ActionOutcome {
             m.session.provider === "claude_code" ? claudeModel(action.model) : action.model;
         if (action.effort !== null) m.session.reasoningEffort = action.effort;
         if (action.approvalLevel !== undefined) m.session.approvalLevel = action.approvalLevel;
-        runTurn(m, action.text.trim());
+        runTurn(m, promptText(action.text, action.files));
         return {
           type: "session_updated",
           stream: { ...findStream(m.session.streamId) },
@@ -5221,7 +5222,8 @@ function execute(action: Action, notify = true): ActionOutcome {
               "Antigravity doesn't support steering mid-turn. Queue the message for the next turn instead.",
           });
         const turnId = m.session.currentTurnId;
-        if (turnId !== null) addItem(m, turnId, { type: "user_message", text: action.text.trim() });
+        if (turnId !== null)
+          addItem(m, turnId, { type: "user_message", text: promptText(action.text, action.files) });
         // In the website's demo, a visitor steering the agent hears back from it.
         if (WEBSITE_DEMO && turnId !== null) {
           setTimeout(() => {

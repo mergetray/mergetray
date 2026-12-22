@@ -7,6 +7,8 @@ import type { Action } from "../bindings/Action";
 import type { SessionDetail } from "../bindings/SessionDetail";
 import type { SessionEvent } from "../bindings/SessionEvent";
 import type { SessionComposer } from "./SessionComposer";
+import { pendingMessages } from "../lib/pendingMessages";
+import { queryKeys } from "../api/queries";
 import { SessionView } from "./SessionView";
 
 const mutate = vi.fn<(action: Action) => void>();
@@ -98,11 +100,11 @@ const scroll = (value: number) => {
   scroller.dispatchEvent(new Event("scroll"));
 };
 
-async function mountSession(sessions = [detail.summary.session]) {
+async function mountSession(sessions = [detail.summary.session], client = new QueryClient()) {
   root = createRoot(host);
   await update(() => {
     root.render(
-      <QueryClientProvider client={new QueryClient()}>
+      <QueryClientProvider client={client}>
         <SessionView
           sessionId="session"
           sessions={sessions}
@@ -509,6 +511,69 @@ it("shows a steer inside the turn it steers", async () => {
     sent.reject(new Error("Codex is not running."));
   });
   expect(messages()).toEqual([]);
+  await update(() => {
+    composer.onTextChange("");
+  });
+});
+
+it("keeps the transcript's fetch time when a live item joins it", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  const client = new QueryClient();
+  const key = queryKeys.session("session");
+  client.setQueryData(key, detail, { updatedAt: 5 });
+  await mountSession(undefined, client);
+  await update(() =>
+    onSessionEvent?.({
+      type: "item_completed",
+      record: {
+        itemId: "late",
+        turnId: "turn",
+        completedAt: 2,
+        item: { type: "reasoning", summary: "Late" },
+      },
+    }),
+  );
+  expect(client.getQueryData<SessionDetail>(key)?.items).toHaveLength(1);
+  // The summary is still the one fetched then, so it can't settle a newer send.
+  expect(client.getQueryState(key)?.dataUpdatedAt).toBe(5);
+  client.clear();
+});
+
+it("shows every follow-up whose turn hasn't been reported", async () => {
+  detail.summary.session.state = "idle";
+  await remount();
+  const first = await sendMessage("First");
+  await update(() => {
+    first.resolve({});
+  });
+  const second = await sendMessage("Second");
+  expect(messages()).toEqual(["First", "Second"]);
+  await update(() => {
+    second.reject(new Error("Codex is still working."));
+  });
+  expect(messages()).toEqual(["First"]);
+  await update(() => {
+    composer.onTextChange("");
+    pendingMessages.clear("session");
+  });
+});
+
+it("shows a message sent while the session starts, before it has a turn", async () => {
+  detail.summary.session.state = "starting";
+  detail.turns = [
+    { turnId: "old", status: "completed", startedAt: 1, completedAt: 2, error: null },
+  ];
+  detail.items = [
+    { itemId: "p", turnId: "old", completedAt: 1, item: { type: "user_message", text: "Before" } },
+  ];
+  await remount();
+  const sent = await sendMessage("One more thing");
+  expect(messages()).toEqual(["Before", "One more thing"]);
+  await update(() => {
+    sent.reject(new Error("This session has no active turn to steer."));
+  });
   await update(() => {
     composer.onTextChange("");
   });

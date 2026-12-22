@@ -20,7 +20,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import { pendingMessages, promptText, unconfirmed } from "../lib/pendingMessages";
+import { pendingMessages, promptText, turnOf, unconfirmed } from "../lib/pendingMessages";
 import { arrived, isArriving } from "../lib/sessionLaunch";
 
 import { apiErrorOf, backend } from "../api";
@@ -242,10 +242,14 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
               ? current
               : { streaming, running };
           });
-          client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
-            old && !old.items.some((record) => record.itemId === event.record.itemId)
-              ? { ...old, items: [...old.items, event.record] }
-              : old,
+          client.setQueryData<{ items: SessionItemRecord[] }>(
+            key,
+            (old) =>
+              old && !old.items.some((record) => record.itemId === event.record.itemId)
+                ? { ...old, items: [...old.items, event.record] }
+                : old,
+            // The rest of the detail is as old as its last fetch.
+            { updatedAt: client.getQueryState(key)?.dataUpdatedAt ?? 0 },
           );
           break;
         case "changed":
@@ -580,10 +584,15 @@ function SessionContent({
   // follow-up's own turn can be reported before the message in it.
   const { waitingByTurn, starting } = useMemo(() => {
     const byTurn = new Map<string, SessionItemRecord[]>();
-    let starting: { turn: SessionTurn; records: SessionItemRecord[] } | null = null;
+    const unplaced: SessionItemRecord[] = [];
     for (const message of waiting) {
       const turnId =
-        message.steers ?? transcript?.turns.find((turn) => !message.known.has(turn.turnId))?.turnId;
+        transcript &&
+        turnOf(message, {
+          turns: transcript.turns,
+          items: transcript.items,
+          currentTurnId: transcript.summary.session.currentTurnId,
+        });
       const record: SessionItemRecord = {
         itemId: message.id,
         turnId: turnId ?? message.id,
@@ -591,22 +600,26 @@ function SessionContent({
         completedAt: message.sentAt,
       };
       if (turnId === undefined) {
-        starting = {
-          turn: {
-            turnId: message.id,
-            status: "in_progress",
-            error: null,
-            startedAt: message.sentAt,
-            completedAt: null,
-          },
-          records: [record],
-        };
+        unplaced.push(record);
       } else {
         byTurn.set(turnId, [...(byTurn.get(turnId) ?? itemsByTurn.get(turnId) ?? []), record]);
       }
     }
+    const first = unplaced[0];
+    const starting: { turn: SessionTurn; records: SessionItemRecord[] } | null = first
+      ? {
+          turn: {
+            turnId: first.itemId,
+            status: "in_progress",
+            error: null,
+            startedAt: first.completedAt,
+            completedAt: null,
+          },
+          records: unplaced,
+        }
+      : null;
     return { waitingByTurn: byTurn, starting };
-  }, [waiting, transcript?.turns, itemsByTurn]);
+  }, [waiting, transcript, itemsByTurn]);
   const questionsByTurn = useMemo(() => {
     const turns = new Map<string, Approval[]>();
     for (const approval of detail.data?.approvals ?? []) {
@@ -747,13 +760,14 @@ function SessionContent({
       return;
     }
     followLatest();
+    const steers = active ? session.currentTurnId : null;
     const pendingId = pendingMessages.add(sessionId, {
       text: promptText(draft, files),
-      steers: active ? session.currentTurnId : null,
+      steers,
       known: new Set(
-        active
-          ? detail.data.items.map((record) => record.itemId)
-          : detail.data.turns.map((turn) => turn.turnId),
+        steers === null
+          ? detail.data.turns.map((turn) => turn.turnId)
+          : detail.data.items.map((record) => record.itemId),
       ),
     });
     // The promise settles even after this view unmounts, unlike mutate's callbacks.
@@ -771,8 +785,12 @@ function SessionContent({
               effort: picked.effort !== current.effort ? picked.effort : null,
             },
       )
-      .then(() => {
-        pendingMessages.accept(sessionId, pendingId);
+      .then((outcome) => {
+        pendingMessages.accept(
+          sessionId,
+          pendingId,
+          outcome.type === "session_updated" ? outcome.session.currentTurnId : null,
+        );
         if (!active) rememberApproval(session.provider, approvalLevel);
       })
       .catch(() => {

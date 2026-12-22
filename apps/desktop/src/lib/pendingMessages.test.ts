@@ -1,7 +1,14 @@
 import { expect, it } from "vitest";
 import type { SessionItemRecord } from "../bindings/SessionItemRecord";
 import type { SessionTurn } from "../bindings/SessionTurn";
-import { promptText, unconfirmed, type PendingMessage, type Transcript } from "./pendingMessages";
+import {
+  pendingMessages,
+  promptText,
+  turnOf,
+  unconfirmed,
+  type PendingMessage,
+  type Transcript,
+} from "./pendingMessages";
 
 const turn = (turnId: string, status: SessionTurn["status"] = "in_progress"): SessionTurn => ({
   turnId,
@@ -109,4 +116,34 @@ it("drops an accepted steer once its turn is over", () => {
       transcript({ turns: [turn("turn", "completed")], active: false, fetchedAt: 11 }),
     ),
   ).toEqual([]);
+});
+
+it("doesn't take another sender's turn for a follow-up's own", () => {
+  const message = followUp();
+  const foreign = transcript({
+    turns: [turn("old", "completed"), turn("theirs")],
+    items: [said("m", "theirs", "Something else")],
+    currentTurnId: "theirs",
+  });
+  expect(unconfirmed([message], foreign)).toEqual([message]);
+  expect(turnOf(message, foreign)).toBeUndefined();
+  // Its own turn, listed before the message in it.
+  expect(
+    turnOf(message, { ...foreign, turns: [...foreign.turns, turn("own")], currentTurnId: "own" }),
+  ).toBe("own");
+});
+
+it("follows a steer to the turn the core gave it", () => {
+  const message = steer("a", "Faster");
+  const moved = transcript({
+    turns: [turn("turn", "completed"), turn("next")],
+    currentTurnId: "next",
+  });
+  expect(turnOf(message, moved)).toBe("next");
+  expect(unconfirmed([message], { ...moved, items: [said("s", "next", "Faster")] })).toEqual([]);
+
+  const id = pendingMessages.add("session", message);
+  pendingMessages.accept("session", id, "next");
+  expect(pendingMessages.of("session")[0]?.steers).toBe("next");
+  pendingMessages.clear("session");
 });

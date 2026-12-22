@@ -48,10 +48,9 @@ export function unconfirmed(
     const record = transcript.items.find(
       ({ item, itemId, turnId }) =>
         item.type === "user_message" &&
+        item.text === message.text &&
         !used.has(itemId) &&
-        (steers === null
-          ? !known.has(turnId)
-          : turnId === steers && !known.has(itemId) && item.text === message.text),
+        !known.has(steers === null ? turnId : itemId),
     );
     if (record !== undefined) {
       used.add(record.itemId);
@@ -63,6 +62,21 @@ export function unconfirmed(
     const over = !transcript.active || (steers !== null && transcript.currentTurnId !== steers);
     return !(acceptedAt !== null && transcript.fetchedAt > acceptedAt && over);
   });
+}
+
+/** The listed turn an unconfirmed message belongs under, if there is one yet. */
+export function turnOf(
+  { steers, known }: PendingMessage,
+  { turns, items, currentTurnId }: Pick<Transcript, "turns" | "items" | "currentTurnId">,
+): string | undefined {
+  // The core steers whichever turn is current when it handles the send.
+  if (steers !== null) return currentTurnId ?? steers;
+  // A new turn that already has a prompt is someone else's.
+  return turns.find(
+    ({ turnId }) =>
+      !known.has(turnId) &&
+      !items.some((record) => record.turnId === turnId && record.item.type === "user_message"),
+  )?.turnId;
 }
 
 const NONE: readonly PendingMessage[] = [];
@@ -92,12 +106,19 @@ export const pendingMessages = {
     ]);
     return id;
   },
-  accept: (sessionId: SessionId, id: string) => {
+  /** `turnId` is the turn the core reports, which a steer joined. */
+  accept: (sessionId: SessionId, id: string, turnId: string | null) => {
     save(
       sessionId,
-      pendingMessages
-        .of(sessionId)
-        .map((message) => (message.id === id ? { ...message, acceptedAt: Date.now() } : message)),
+      pendingMessages.of(sessionId).map((message) =>
+        message.id === id
+          ? {
+              ...message,
+              acceptedAt: Date.now(),
+              steers: message.steers === null ? null : (turnId ?? message.steers),
+            }
+          : message,
+      ),
     );
   },
   remove: (sessionId: SessionId, id: string) => {
