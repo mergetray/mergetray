@@ -89,13 +89,15 @@ fn active_streams(streams: &[StreamSummary]) -> impl Iterator<Item = &StreamSumm
     streams.iter().filter(|summary| {
         summary.effective_attention == Attention::Active
             && summary.status.involvement == Involvement::Yours
+            && summary.status.group == Some(InboxGroup::NeedsYou)
     })
 }
 
 fn reasons(summary: &StreamSummary) -> impl Iterator<Item = (Reason, &str)> {
-    // Readiness still owns failed-session and merged-stream follow-ups.
     let readiness = &summary.readiness;
-    (readiness.category == ReadinessCategory::NeedsYou && readiness.from_stream.is_none())
+    (readiness.category == ReadinessCategory::NeedsYou
+        && readiness.from_stream.is_none()
+        && readiness.rule != RuleId::UnreadUpdates)
         .then(|| {
             (
                 Reason::Readiness(readiness.rule, readiness.target.clone()),

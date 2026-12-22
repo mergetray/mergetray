@@ -1749,6 +1749,16 @@ fn semi_automatic_waits_for_the_person_when_a_pull_request_appears_during_build(
         moved.steps
     );
     assert_eq!(h.detail(stream).sessions.len(), 1);
+    let unread = h.detail(stream).summary.status.unread_sources;
+    if !unread.is_empty() {
+        let _read = h
+            .dispatch(Action::SetSourcesRead {
+                stream_id: stream,
+                sources: unread,
+                read: true,
+            })
+            .unwrap();
+    }
     // Agent review is offered beside the step without taking the lead, and
     // only a person starts it.
     assert_eq!(

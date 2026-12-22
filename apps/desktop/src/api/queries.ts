@@ -1362,7 +1362,12 @@ const REVIEWERS_ACTIONS = new Set<Action["type"]>([
   "create_pull_request",
 ]);
 /** Actions that can change app update status. */
-const APP_UPDATE_ACTIONS = new Set<Action["type"]>(["check_for_updates", "update_and_restart"]);
+const APP_UPDATE_ACTIONS = new Set<Action["type"]>([
+  "check_for_updates",
+  "update_and_restart",
+  // Choosing a channel drops the other channel's update.
+  "set_settings",
+]);
 /** Actions that can change launch telemetry status (such as clearing or creating the install ID). */
 const LAUNCH_TELEMETRY_ACTIONS = new Set<Action["type"]>(["set_settings"]);
 /** Actions that can change discovered local agent CLIs. */
