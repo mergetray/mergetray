@@ -2410,7 +2410,7 @@ impl ReadinessInputs {
         let pulls = if let Some(ids) = scope {
             pull_store::for_streams(conn, ids)?
         } else {
-            pull_store::all(conn)?
+            pull_store::all_for_summaries(conn)?
         };
         for pull_request in pulls {
             pull_requests
@@ -3791,5 +3791,204 @@ mod tests {
             steps < 10,
             "pr_condition_candidates took {steps}k VM steps with 1,498 historical merged PRs"
         );
+    }
+
+    fn heavy_review_thread(number: u32, is_open: bool) -> crate::pulls::ReviewThread {
+        crate::pulls::ReviewThread {
+            id: Some(format!("thread-{number}")),
+            resolved: !is_open,
+            outdated: false,
+            path: Some("src/lib.rs".to_owned()),
+            line: Some(10),
+            side: Some(crate::review_comments::CommentSide::New),
+            author: Some("bob".to_owned()),
+            body: "Note <!-- mergetray-review-comment:c-1 -->".to_owned(),
+            url: None,
+            created_at: "2026-05-01T00:00:00Z".to_owned(),
+            comments: 1,
+            thread_comments: vec![],
+            comments_complete: true,
+            review_id: None,
+            diff_hunk: "@@ -1,3 +1,3 @@\n-old\n+new".to_owned(),
+        }
+    }
+
+    fn heavy_pull_request_snapshot_json(
+        number: u32,
+        state: crate::pulls::PullRequestState,
+        head: &str,
+        base: &str,
+    ) -> String {
+        use crate::pulls::{
+            CheckRun, ChecksState, ChecksSummary, Deployment, DeploymentState, Mergeability,
+            PullRequestFile, PullRequestSnapshot, PullRequestState, PullRequestTimelineItem,
+            ReviewDecision, ReviewState, TimelineKind,
+        };
+        let is_open = state == PullRequestState::Open;
+        serde_json::to_string(&PullRequestSnapshot {
+            number,
+            title: format!("PR #{number}"),
+            body: "Description paragraph.\n".repeat(120),
+            url: format!("https://github.com/acme/widgets/pull/{number}"),
+            state,
+            is_draft: false,
+            head_branch: head.to_owned(),
+            head_sha: format!("sha-{number}"),
+            base_branch: base.to_owned(),
+            author: Some("alice".to_owned()),
+            viewer_is_author: number != 2,
+            viewer_mentioned: number == 2,
+            review_requested_from_viewer: false,
+            viewer_review: (number == 2).then_some(ReviewState::ChangesRequested),
+            viewer_reviewed_commit: (number == 2).then(|| "older-sha".to_owned()),
+            review_decision: Some(ReviewDecision::Approved),
+            approved_by: vec!["bob".to_owned(), "review-bot".to_owned()],
+            commented_by: vec![],
+            changes_requested_on: vec![],
+            changes_requested_at: vec![],
+            changes_requested_by: vec![],
+            review_requested_from: vec![],
+            review_requested_from_bots: vec![],
+            bot_reviewers: vec!["review-bot".to_owned()],
+            unresolved_threads: u32::from(is_open),
+            review_threads: vec![heavy_review_thread(number, is_open)],
+            review_threads_complete: true,
+            checks: ChecksSummary {
+                state: ChecksState::Passing,
+                passed: 2,
+                failed: 0,
+                pending: 0,
+                failing: vec![],
+                runs: vec![CheckRun {
+                    name: "ci".to_owned(),
+                    state: ChecksState::Passing,
+                    url: Some("https://example.com/ci".to_owned()),
+                }],
+            },
+            mergeable: Mergeability::Mergeable,
+            merge_state: "clean".to_owned(),
+            auto_merge: false,
+            in_merge_queue: false,
+            merge_queue_enabled: number == 3,
+            additions: 42,
+            deletions: 7,
+            changed_files: 1,
+            files: vec![PullRequestFile {
+                path: "src/lib.rs".to_owned(),
+                additions: 42,
+                deletions: 7,
+            }],
+            filtered_additions: Some(42),
+            filtered_deletions: Some(7),
+            updated_at: "2026-05-01T00:00:00Z".to_owned(),
+            merged_at: (state == PullRequestState::Merged).then(|| "2026-05-01T01:00:00Z".into()),
+            closed_at: (state == PullRequestState::Closed).then(|| "2026-05-01T01:00:00Z".into()),
+            timeline: vec![PullRequestTimelineItem {
+                kind: TimelineKind::RemovedFromMergeQueue,
+                id: Some(format!("mq-{number}")),
+                text: "Dequeued".to_owned(),
+                occurred_at: "2026-05-01T00:00:00Z".to_owned(),
+                actor: Some("github-merge-queue".to_owned()),
+                actor_is_bot: true,
+                body: "queue failure".to_owned(),
+                merge_queue_removal_reason: Some("checks_failed".to_owned()),
+                ..PullRequestTimelineItem::default()
+            }],
+            deployments: vec![Deployment {
+                environment: "preview".to_owned(),
+                state: DeploymentState::Active,
+                url: None,
+                sha: "sha".to_owned(),
+                creator: None,
+                updated_at: String::new(),
+            }],
+            avatars: std::collections::BTreeMap::from([(
+                "alice".to_owned(),
+                "https://example.com/a.png".to_owned(),
+            )]),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn all_summaries_matches_tree_summaries_with_heavy_closed_pull_requests() {
+        let conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let now = Timestamp::from_millis(50_000);
+
+        // 1: merged base PR, 2: closed teammate PR, 3: open PR stacked on closed #2,
+        // 4: open PR stacked on merged #1.
+        let fixtures = [
+            (
+                1_u32,
+                crate::pulls::PullRequestState::Merged,
+                "done",
+                "branch-1",
+                "main",
+            ),
+            (
+                2,
+                crate::pulls::PullRequestState::Closed,
+                "active",
+                "branch-2",
+                "main",
+            ),
+            (
+                3,
+                crate::pulls::PullRequestState::Open,
+                "active",
+                "branch-3",
+                "branch-2",
+            ),
+            (
+                4,
+                crate::pulls::PullRequestState::Open,
+                "active",
+                "branch-4",
+                "branch-1",
+            ),
+        ];
+        for (i, state, attention, head, base) in fixtures {
+            let sid = stream_id(i);
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?2, 'ship it', 'pull_request_sync', ?3, ?4, ?4)",
+                    params![sid, format!("Stream {i}"), attention, i64::from(i) * 100],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                     VALUES (?1, ?2, 'acme', 'widgets', ?3, ?4, ?5, 1000, ?6)",
+                    params![
+                        format!("00000000-0000-7000-c000-{i:012}"),
+                        sid,
+                        i,
+                        state,
+                        heavy_pull_request_snapshot_json(i, state, head, base),
+                        i64::from(i) * 100
+                    ],
+                )
+                .unwrap();
+        }
+
+        let all = all_summaries(&conn, now).unwrap();
+        assert_eq!(all.len(), fixtures.len());
+        for (i, _, _, _, _) in fixtures {
+            let sid = stream_id(i);
+            let from_all = all.iter().find(|s| s.stream.id == sid).unwrap();
+            // `tree_summaries` reads full `pull_requests.snapshot_json` via `for_streams`.
+            let from_tree = tree_summaries(&conn, now, sid)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.stream.id == sid)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(from_all).unwrap(),
+                serde_json::to_value(from_tree).unwrap(),
+                "all_summaries diverged from full-snapshot tree_summaries for stream {i}"
+            );
+        }
     }
 }
