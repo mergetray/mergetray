@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, usePullRequestAvatar } from "../api/queries";
+import { useDispatch, usePullRequestAvatar, useStreamDeviceContext } from "../api/queries";
 import type { CheckRun } from "../bindings/CheckRun";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { ChecksState } from "../bindings/ChecksState";
@@ -175,9 +175,10 @@ export function Avatar({
   /** The avatar's address; the timeline's own when not given. */
   url?: string | undefined;
 }) {
+  const deviceId = useStreamDeviceContext();
   const known = useContext(AvatarUrls);
   const address = url ?? (login === null ? undefined : known[login]);
-  const image = usePullRequestAvatar(address ?? null);
+  const image = usePullRequestAvatar(address ?? null, deviceId);
   const [broken, setBroken] = useState<string | null>(null);
   const src = image.data ?? null;
   return (

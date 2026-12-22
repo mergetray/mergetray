@@ -7,7 +7,7 @@ import {
   queryKeys,
   useRepositories,
   useTriggers,
-  useStreams,
+  useLocalStreams,
   useWorkflows,
   useAttachedWorkflows,
   useSharedNodes,
@@ -180,7 +180,7 @@ function WorkflowEditor({
     );
   const repositories = useRepositories();
   const triggers = useTriggers();
-  const streams = useStreams();
+  const streams = useLocalStreams();
 
   const validation = useWorkflowValidation(definition);
   const problems = validation.data ?? [];

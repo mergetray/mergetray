@@ -136,6 +136,7 @@ impl TaskCatalog {
         let id = match task {
             AgentTask::Definition { definition_id, .. } => *definition_id,
             AgentTask::LocalReview { snapshot, .. }
+            | AgentTask::PreparePullRequest { snapshot }
             | AgentTask::AutomationTask { snapshot, .. }
             | AgentTask::AddressComments { snapshot, .. } => snapshot.definition.id,
             AgentTask::MergeBaseBranch { .. }

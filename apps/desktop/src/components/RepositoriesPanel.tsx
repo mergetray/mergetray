@@ -1,6 +1,11 @@
 import { useState } from "react";
 import { apiErrorOf, backend } from "../api";
-import { useAttachedWorkflows, useDispatch, useRepositories, useStreams } from "../api/queries";
+import {
+  useAttachedWorkflows,
+  useDispatch,
+  useLocalStreams,
+  useRepositories,
+} from "../api/queries";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { StreamId } from "../bindings/StreamId";
@@ -35,7 +40,7 @@ export function RepositoriesPanel({
 }) {
   const query = useRepositories();
   const repositories = query.data ?? [];
-  const streams = useStreams().data ?? [];
+  const streams = useLocalStreams().data ?? [];
   const workflows = useAttachedWorkflows();
   const [selectedId, setSelectedId] = useState<RepositoryId | null>(null);
   const [removingId, setRemovingId] = useState<RepositoryId | null>(null);

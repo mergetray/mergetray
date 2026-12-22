@@ -32,6 +32,7 @@ import type { SetupTarget } from "../bindings/SetupTarget";
 import type { ToolAuthStatus } from "../bindings/ToolAuthStatus";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionAction } from "../bindings/SessionAction";
+import type { PullRequestPreparation } from "../bindings/PullRequestPreparation";
 import type { ReadSource } from "../bindings/ReadSource";
 import type { SessionDetail } from "../bindings/SessionDetail";
 /**
@@ -311,6 +312,7 @@ function taskDefinition(task: PullTask): TaskDefinition {
 }
 
 const environments = new Map<string, Environment>();
+const pullRequestPreparations = new Map<string, PullRequestPreparation>();
 /** Worktrees no stream knows, for the Worktrees page. */
 let strayWorktrees: WorktreeEntry[] = [];
 let seededStrays = false;
@@ -2889,6 +2891,8 @@ function mockStatus(stream: Stream): StreamStatus {
             author: pr.author,
             viewerIsAuthor: pr.viewerIsAuthor,
             state: pr.state,
+            headBranch: pr.headBranch,
+            baseBranch: pr.baseBranch,
             checks: pr.checks,
             reviewDecision: pr.reviewDecision,
             approvedBy: pr.approvedBy,
@@ -4885,7 +4889,8 @@ function execute(action: Action, notify = true): ActionOutcome {
         if (
           action.task.kind === "automation_task" ||
           action.task.kind === "local_review" ||
-          action.task.kind === "address_comments"
+          action.task.kind === "address_comments" ||
+          action.task.kind === "prepare_pull_request"
         )
           fail({
             kind: "invalid",
@@ -4978,7 +4983,8 @@ function execute(action: Action, notify = true): ActionOutcome {
         if (
           sessionAction === "automation_task" ||
           sessionAction === "local_review" ||
-          sessionAction === "address_comments"
+          sessionAction === "address_comments" ||
+          sessionAction === "prepare_pull_request"
         )
           fail({ kind: "invalid", message: "This task needs its dedicated launch action." });
         const continued = continueTask(sessionAction, stream.id, action.provider, prompt, task);
@@ -5385,6 +5391,82 @@ function execute(action: Action, notify = true): ActionOutcome {
           stream: { ...findStream(m.session.streamId) },
           session: { ...m.session },
         };
+      }
+      case "prepare_pull_request": {
+        const stream = findStream(action.streamId);
+        if (stream.repositoryId === null)
+          fail({
+            kind: "invalid",
+            message: "This stream has no repository to prepare a pull request in.",
+          });
+        const existing = mockPullRequest(stream.id);
+        if (existing !== null && existing.snapshot.state !== "closed")
+          fail({
+            kind: "invalid",
+            message: `This stream already has pull request #${String(existing.snapshot.number)}.`,
+          });
+        const provider: SessionProvider = action.provider ?? settings.defaultAgent ?? "codex";
+        const prompt =
+          "Prepare this branch to open a pull request. Follow the repository's instructions, run any required checks, and draft the PR title and description.";
+        const outcome = execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider,
+          streamId: action.streamId,
+          prompt,
+          files: [],
+          model: action.model ?? null,
+          effort: action.effort ?? null,
+        });
+        if (outcome.type === "session_started") {
+          const started = findMockSession(outcome.session.id);
+          const definition = {
+            id: `prepare-pr-${outcome.session.id}`,
+            name: "Prepare PR",
+            revision: 1,
+            template: prompt,
+            plainText: true,
+            parameters: [],
+            executionPolicy: { kind: "ordinary" as const },
+            resultSchema: null,
+          };
+          const task: AgentTask = {
+            kind: "prepare_pull_request",
+            snapshot: { definition, prompt },
+          };
+          attachTask(started, task, definition);
+          outcome.session = { ...started.session };
+          const sessionId = outcome.session.id;
+          pullRequestPreparations.set(stream.id, {
+            sessionId,
+            provider,
+            status: "running",
+            draft: null,
+            error: null,
+          });
+          setTimeout(() => {
+            const current = pullRequestPreparations.get(stream.id);
+            if (current?.sessionId !== sessionId) return;
+            const streamLinks = links.filter((link) => link.streamId === stream.id);
+            const issue = streamLinks.find((link) => link.source.kind === "github_issue");
+            const closes =
+              issue?.source.kind === "github_issue"
+                ? `\n\nCloses ${issue.source.issue.repo.owner}/${issue.source.issue.repo.name}#${String(issue.source.issue.number)}`
+                : "";
+            pullRequestPreparations.set(stream.id, {
+              sessionId,
+              provider,
+              status: "ready",
+              draft: {
+                title: stream.title,
+                body: `## Summary\nPrepared following repository instructions and PR template.\n\n## Testing\n- Ran repository checks in the stream worktree.${closes}`,
+              },
+              error: null,
+            });
+            changed(started);
+          }, 600);
+        }
+        return outcome;
       }
       case "create_pull_request":
         if (action.title.trim() === "")
@@ -7806,6 +7888,18 @@ export const mockBackend: Backend = {
   settings: () => delay(() => settings),
   deviceIdentity: () => delay(() => ({ ...deviceIdentity })),
   remoteAccessState: () => delay(() => structuredClone(remoteAccessState)),
+  remoteConnections: () =>
+    delay(() =>
+      remoteAccessState.remoteHosts.map((host) => ({
+        deviceId: host.deviceId,
+        name: host.name,
+        address: host.address,
+        tailscaleNodeId: host.tailscaleNodeId,
+        state: { state: "disconnected" as const },
+        lastConnectedAt: host.lastConnectedAt,
+        hasCachedStreams: false,
+      })),
+    ),
   launchTelemetryStatus: () =>
     delay(() => ({
       state: { type: "local_build" as const },
@@ -8051,6 +8145,7 @@ export const mockBackend: Backend = {
         })(),
         sessions: mockSessions.filter((m) => m.session.streamId === stream.id).map(sessionSummary),
         pullRequest: mockPullRequest(stream.id),
+        pullRequestPreparation: pullRequestPreparations.get(stream.id) ?? null,
         pullRequestNeedsYou: (() => {
           const readiness = mockReadiness(stream);
           return readiness.target.kind === "pull_request" && readiness.category === "needs_you";

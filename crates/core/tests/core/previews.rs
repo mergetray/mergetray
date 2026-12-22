@@ -1010,7 +1010,7 @@ fn a_database_from_before_servers_moves_its_preview_and_running_preview_to_one_s
     let stream = h.create("Running before", Some(fixture.repository), None);
     tasks::release(&mut h);
     {
-        // Put the database back the way version 17 left it.
+        // Put the database back the way version 18 left it.
         let conn = rusqlite::Connection::open(&database).unwrap();
         conn.execute_batch(&format!(
             "DROP TABLE stream_previews;
@@ -1028,7 +1028,7 @@ fn a_database_from_before_servers_moves_its_preview_and_running_preview_to_one_s
              UPDATE repositories SET preview_command = 'pnpm dev', preview_teardown_command = 'down', preview_url = 'http://localhost:9/';
              INSERT INTO stream_previews (stream_id, terminal_id, cwd, branch, teardown_command, cleanup_error)
                  VALUES ('{stream}', '{terminal}', '/tmp', 'main', 'saved-down', 'it broke');
-             PRAGMA user_version = 17;",
+             PRAGMA user_version = 18;",
             terminal = mergetray_core::ids::TerminalId::generate(),
         ))
         .unwrap();

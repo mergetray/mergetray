@@ -211,6 +211,8 @@ pub struct Core {
     pub(crate) avatars: Mutex<crate::pulls::AvatarCache>,
     /// Images in pull request comments fetched this run.
     pub(crate) comment_images: Mutex<crate::pulls::CommentImageCache>,
+    /// What Claude Code's model aliases last meant, for when it can't say.
+    pub(crate) claude_models: crate::sessions::claude::KnownModels,
     stopping: AtomicBool,
     terminal_events: Sender<TerminalMessage>,
     terminal_persister: Mutex<Option<thread::JoinHandle<()>>>,
@@ -440,6 +442,7 @@ impl Core {
             local_git: Mutex::new(HashMap::new()),
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             comment_images: Mutex::new(crate::pulls::CommentImageCache::default()),
+            claude_models: crate::sessions::claude::KnownModels::default(),
             runner_signal,
             sync_signal,
             event_signal,
@@ -486,6 +489,7 @@ impl Core {
             "The host is shutting down.",
         );
         self.remote_hub.notify_config_changed();
+        self.remote_hub.notify_remote_hosts_changed();
         // Agent processes belong to the app too. Record why sessions stopped
         // before the process goes, so the closing connection isn't a "failure".
         self.sessions.quitting.store(true, Ordering::SeqCst);
@@ -604,6 +608,11 @@ impl Core {
                 );
             }
             self.remote_hub.notify_config_changed();
+        } else if matches!(
+            outcome,
+            ActionOutcome::RemoteHostSaved { .. } | ActionOutcome::RemoteHostRemoved { .. }
+        ) {
+            self.remote_hub.notify_remote_hosts_changed();
         }
     }
 
@@ -1386,6 +1395,20 @@ impl Core {
             Action::PruneWorktrees { repository_id } => self.prune_worktrees(id, repository_id),
             Action::CleanUpWorktrees { force } => self.clean_up_worktrees(id, actor, force),
             Action::EndSession { session_id } => self.end_session(id, session_id),
+            Action::PreparePullRequest {
+                stream_id,
+                provider,
+                model,
+                effort,
+                approval_level,
+            } => self.prepare_pull_request(
+                id,
+                stream_id,
+                provider,
+                model.as_deref(),
+                effort.as_deref(),
+                approval_level,
+            ),
             Action::CreatePullRequest {
                 stream_id,
                 title,

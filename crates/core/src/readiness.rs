@@ -1160,6 +1160,7 @@ pub(crate) fn reviewed_pull_request(task: Option<&AgentTask>) -> Option<u32> {
         } => Some(*number),
         AgentTask::AddressComments { .. }
         | AgentTask::LocalReview { .. }
+        | AgentTask::PreparePullRequest { .. }
         | AgentTask::AutomationTask { .. }
         | AgentTask::Definition { .. }
         | AgentTask::MergeBaseBranch { .. }

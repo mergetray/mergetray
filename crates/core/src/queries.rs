@@ -124,6 +124,8 @@ pub struct StreamDetail {
     /// Oldest first.
     /// A stream has at most one pull request; more work means sub-streams.
     pub pull_request: Option<PullRequest>,
+    /// Latest Prepare PR agent session and its drafted title/description, if any.
+    pub pull_request_preparation: Option<crate::pulls::PullRequestPreparation>,
     /// The attached PR needs you, independently of sessions and descendant readiness.
     pub pull_request_needs_you: bool,
     /// The pull request's open threads for agent comments already closed
@@ -652,6 +654,9 @@ impl Core {
             comment_states: db::comment_states_for_stream(&conn, id)?,
             context: crate::context::state(&conn, id)?,
             context_threads: crate::context_comments::threads(&conn, id)?,
+            pull_request_preparation: crate::pulls::pull_request_preparation(
+                &conn, &sessions, &links,
+            )?,
             links,
             actions,
             events,

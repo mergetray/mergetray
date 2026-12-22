@@ -352,8 +352,10 @@ fn runtime_periodic_workers_observe_pull_requests_sources_and_updates_and_notify
     wait_for_notification(&changes, || {
         runtime.core().update_status().unwrap().phase == UpdatePhase::Available
     });
-    let (repository, _clone) = register_runtime_repository(runtime.core(), "periodic");
+    // Seed the fake pull request before registering the repository: with a
+    // frozen clock, a listing before it exists would mark the repo already listed.
     let number = github.add_pull_request("new-work", "trunk", "Discovered by the runtime", false);
+    let (repository, _clone) = register_runtime_repository(runtime.core(), "periodic");
     wait_for_notification(&changes, || {
         runtime
             .core()

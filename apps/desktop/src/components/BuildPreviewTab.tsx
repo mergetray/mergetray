@@ -289,8 +289,8 @@ export function BuildPreviewTab({
             showSession && (
               <>
                 <p>
-                  An agent is working out this repository's servers again. These still run until
-                  you approve what it finds.
+                  An agent is working out this repository's servers again. These still run until you
+                  approve what it finds.
                 </p>
                 <div className="preview-empty-hint">{showSession}</div>
               </>

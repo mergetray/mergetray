@@ -245,3 +245,26 @@ pub(crate) fn finish(
     let _rows = conn.execute("UPDATE task_results SET status = ?2, value_json = ?3, error = ?4 WHERE session_id = ?1 AND status = 'pending'", params![session.id, status, value, error])?;
     Ok(())
 }
+
+/// Appends JSON Schema output instructions for providers without native
+/// structured-output enforcement (Antigravity and Pi).
+pub(crate) fn append_schema_instructions(text: &str, schema: &str) -> String {
+    format!(
+        "{text}\n\nReturn only a single JSON object matching this JSON Schema, with no surrounding prose or markdown code fences:\n{schema}"
+    )
+}
+
+/// Strips a single outer markdown code fence (` ``` ` or ` ```json `) from a
+/// model's final answer before validating it against a result schema.
+pub(crate) fn unwrap_json_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```")
+        && let Some((info, body)) = after_open.split_once('\n')
+        && (info.trim().is_empty() || info.trim().eq_ignore_ascii_case("json"))
+        && let Some(inner) = body.strip_suffix("```")
+    {
+        inner.trim()
+    } else {
+        text
+    }
+}

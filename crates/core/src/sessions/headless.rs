@@ -194,6 +194,7 @@ impl HeadlessProvider for ClaudeProcess {
         Ok(super::claude::models(
             tools.claude().ok().as_deref(),
             &tools.path_env,
+            &core.claude_models,
         ))
     }
 }

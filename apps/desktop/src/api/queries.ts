@@ -12,57 +12,493 @@ import {
   type QueryClient,
   type Query,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  createContext,
+  createElement,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { applyAgentPreference, withAgentPreferences } from "../lib/agentPreference";
 
-import type { WorkflowId } from "../bindings/WorkflowId";
-import type { WorkflowDefinition } from "../bindings/WorkflowDefinition";
-import type { AttentionChange } from "../bindings/AttentionChange";
-import type { Stream } from "../bindings/Stream";
-import type { StreamSummary } from "../bindings/StreamSummary";
-import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Action } from "../bindings/Action";
-import type { TriggerId } from "../bindings/TriggerId";
-import type { SessionId } from "../bindings/SessionId";
-import type { StreamId } from "../bindings/StreamId";
-import type { UpdateStatus } from "../bindings/UpdateStatus";
+import type { ActionOutcome } from "../bindings/ActionOutcome";
+import type { ApprovalId } from "../bindings/ApprovalId";
+import type { AttentionChange } from "../bindings/AttentionChange";
 import type { CodeScope } from "../bindings/CodeScope";
+import type { DeviceId } from "../bindings/DeviceId";
+import type { PullRequestId } from "../bindings/PullRequestId";
+import type { RepositoryId } from "../bindings/RepositoryId";
+import type { RepositoryView } from "../bindings/RepositoryView";
+import type { ReviewCommentId } from "../bindings/ReviewCommentId";
+import type { SessionDetail } from "../bindings/SessionDetail";
+import type { SessionId } from "../bindings/SessionId";
+import type { SessionProvider } from "../bindings/SessionProvider";
+import type { Stream } from "../bindings/Stream";
+import type { StreamCode } from "../bindings/StreamCode";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import type { StreamId } from "../bindings/StreamId";
+import type { StreamRunId } from "../bindings/StreamRunId";
+import type { StreamSummary } from "../bindings/StreamSummary";
+import type { TerminalId } from "../bindings/TerminalId";
+import type { TriggerId } from "../bindings/TriggerId";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
+import type { WorkflowDefinition } from "../bindings/WorkflowDefinition";
+import type { WorkflowId } from "../bindings/WorkflowId";
+import type { WorkflowRun } from "../bindings/WorkflowRun";
+import type { WorkflowRunId } from "../bindings/WorkflowRunId";
+import {
+  hasReadableStreams,
+  isLocalOnlyAction,
+  mergePullRequests,
+  mergeStreams,
+  mergeWovenRepositories,
+  remoteDeviceIdOf,
+} from "../lib/devices";
 import { noteHandEdit } from "../lib/handEdits";
+import { findModel } from "../lib/modelOptions";
 import { utcOffsetMinutes } from "../lib/metrics";
 import { backend } from "./index";
 import { actionFeedback } from "./actionFeedback";
 import { optimisticStreams, optimisticComments, pendingActions } from "./optimistic";
 
+const StreamDeviceContext = createContext<DeviceId | undefined>(undefined);
+
+/** Scopes in-stream queries and actions to the stream's owning device. */
+export function StreamDeviceProvider({
+  deviceId,
+  children,
+}: {
+  deviceId: DeviceId | undefined;
+  children: ReactNode;
+}) {
+  return createElement(StreamDeviceContext.Provider, { value: deviceId }, children);
+}
+
+/** The owning remote device of the surrounding stream view, or `undefined` when local. */
+export function useStreamDeviceContext(): DeviceId | undefined {
+  return useContext(StreamDeviceContext);
+}
+
+interface DeviceRegistry {
+  localDeviceId: DeviceId | undefined;
+  streams: Map<StreamId, DeviceId | undefined>;
+  sessions: Map<SessionId, DeviceId | undefined>;
+  terminals: Map<TerminalId, DeviceId | undefined>;
+  pullRequests: Map<PullRequestId, DeviceId | undefined>;
+  reviewComments: Map<ReviewCommentId, DeviceId | undefined>;
+  approvals: Map<ApprovalId, DeviceId | undefined>;
+  streamRuns: Map<StreamRunId, DeviceId | undefined>;
+  workflowRuns: Map<WorkflowRunId, DeviceId | undefined>;
+  repositories: Map<RepositoryId, DeviceId | undefined>;
+  remoteRepositoriesCache: Map<DeviceId, RepositoryView[]>;
+  listeners: Set<() => void>;
+  version: number;
+}
+
+const deviceRegistries = new WeakMap<QueryClient, DeviceRegistry>();
+
+function registryOf(client: QueryClient): DeviceRegistry {
+  let registry = deviceRegistries.get(client);
+  if (registry === undefined) {
+    registry = {
+      localDeviceId: undefined,
+      streams: new Map(),
+      sessions: new Map(),
+      terminals: new Map(),
+      pullRequests: new Map(),
+      reviewComments: new Map(),
+      approvals: new Map(),
+      streamRuns: new Map(),
+      workflowRuns: new Map(),
+      repositories: new Map(),
+      remoteRepositoriesCache: new Map(),
+      listeners: new Set(),
+      version: 0,
+    };
+    deviceRegistries.set(client, registry);
+  }
+  return registry;
+}
+
+function setMapEntry<K>(map: Map<K, DeviceId | undefined>, key: K, value: DeviceId | undefined) {
+  if (map.has(key) && map.get(key) === value) return false;
+  map.set(key, value);
+  return true;
+}
+
+function notifyRegistry(registry: DeviceRegistry) {
+  registry.version += 1;
+  for (const listener of registry.listeners) listener();
+}
+
+function recordStreamSummaries(
+  client: QueryClient,
+  summaries: readonly StreamSummary[],
+  deviceId: DeviceId | undefined,
+) {
+  const registry = registryOf(client);
+  let changed = false;
+  if (deviceId === undefined && registry.localDeviceId === undefined) {
+    const first = summaries[0];
+    if (first !== undefined) {
+      registry.localDeviceId = first.deviceId;
+      changed = true;
+    }
+  }
+  for (const summary of summaries) {
+    if (setMapEntry(registry.streams, summary.stream.id, deviceId)) changed = true;
+    for (const exec of summary.status.execution) {
+      if (setMapEntry(registry.sessions, exec.sessionId, deviceId)) changed = true;
+    }
+    for (const source of summary.unreadSources) {
+      if (source.type === "session_output") {
+        if (setMapEntry(registry.sessions, source.sessionId, deviceId)) changed = true;
+      }
+    }
+  }
+  if (changed) notifyRegistry(registry);
+}
+
+function recordStreamDetail(
+  client: QueryClient,
+  detail: StreamDetail,
+  deviceId: DeviceId | undefined,
+) {
+  const registry = registryOf(client);
+  let changed = false;
+  if (deviceId === undefined && registry.localDeviceId === undefined) {
+    registry.localDeviceId = detail.summary.deviceId;
+    changed = true;
+  }
+  const allSummaries = [
+    detail.summary,
+    ...detail.ancestors,
+    ...detail.descendants.map((d) => d.summary),
+  ];
+  for (const summary of allSummaries) {
+    if (setMapEntry(registry.streams, summary.stream.id, deviceId)) changed = true;
+  }
+  for (const entry of detail.sessions) {
+    if (setMapEntry(registry.sessions, entry.session.id, deviceId)) changed = true;
+  }
+  for (const terminal of detail.terminals) {
+    if (setMapEntry(registry.terminals, terminal.session.id, deviceId)) changed = true;
+  }
+  if (detail.pullRequest !== null) {
+    if (setMapEntry(registry.pullRequests, detail.pullRequest.id, deviceId)) changed = true;
+  }
+  if (detail.attachedWorkflow.run !== null) {
+    if (setMapEntry(registry.streamRuns, detail.attachedWorkflow.run.id, deviceId)) changed = true;
+  }
+  if (detail.repository !== null) {
+    if (setMapEntry(registry.repositories, detail.repository.repository.id, deviceId)) {
+      changed = true;
+    }
+  }
+  if (changed) notifyRegistry(registry);
+}
+
+function recordSessionDetail(
+  client: QueryClient,
+  detail: SessionDetail,
+  deviceId: DeviceId | undefined,
+) {
+  const registry = registryOf(client);
+  let changed = false;
+  if (setMapEntry(registry.sessions, detail.summary.session.id, deviceId)) changed = true;
+  for (const approval of detail.approvals) {
+    if (setMapEntry(registry.approvals, approval.id, deviceId)) changed = true;
+  }
+  if (changed) notifyRegistry(registry);
+}
+
+function recordStreamCode(
+  client: QueryClient,
+  code: StreamCode | null,
+  deviceId: DeviceId | undefined,
+) {
+  if (code === null) return;
+  const registry = registryOf(client);
+  let changed = false;
+  for (const file of code.files) {
+    for (const comment of file.comments) {
+      if (setMapEntry(registry.reviewComments, comment.id, deviceId)) changed = true;
+    }
+  }
+  for (const comment of code.unlistedComments) {
+    if (setMapEntry(registry.reviewComments, comment.id, deviceId)) changed = true;
+  }
+  if (changed) notifyRegistry(registry);
+}
+
+function recordWorkflowRuns(
+  client: QueryClient,
+  runs: readonly WorkflowRun[],
+  deviceId: DeviceId | undefined,
+) {
+  const registry = registryOf(client);
+  let changed = false;
+  for (const run of runs) {
+    if (setMapEntry(registry.workflowRuns, run.id, deviceId)) changed = true;
+  }
+  if (changed) notifyRegistry(registry);
+}
+
+function recordActionOutcome(
+  client: QueryClient,
+  outcome: ActionOutcome,
+  deviceId: DeviceId | undefined,
+) {
+  const registry = registryOf(client);
+  let changed = false;
+  if (
+    outcome.type === "stream_created" ||
+    outcome.type === "stream_edited" ||
+    outcome.type === "stream_moved"
+  ) {
+    if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
+  } else if (
+    outcome.type === "session_started" ||
+    outcome.type === "session_updated" ||
+    outcome.type === "session_message_queued"
+  ) {
+    if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
+    if (setMapEntry(registry.sessions, outcome.session.id, deviceId)) changed = true;
+  } else if (outcome.type === "terminal_opened" || outcome.type === "terminal_closed") {
+    if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
+    if (setMapEntry(registry.terminals, outcome.terminal.id, deviceId)) changed = true;
+  } else if (outcome.type === "pull_request_recorded") {
+    if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
+    if (setMapEntry(registry.pullRequests, outcome.pullRequest.id, deviceId)) changed = true;
+  } else if (outcome.type === "review_comments_changed") {
+    if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
+    if (setMapEntry(registry.reviewComments, outcome.commentId, deviceId)) changed = true;
+  } else if (outcome.type === "stream_run_updated") {
+    if (setMapEntry(registry.streamRuns, outcome.run.id, deviceId)) changed = true;
+  } else if (outcome.type === "workflow_run_updated") {
+    if (setMapEntry(registry.workflowRuns, outcome.run.id, deviceId)) changed = true;
+  }
+  if (changed) notifyRegistry(registry);
+}
+
+function cachedStreamDeviceId(item: unknown, streamId: StreamId): DeviceId | undefined {
+  if (typeof item !== "object" || item === null || !("stream" in item) || !("deviceId" in item)) {
+    return undefined;
+  }
+  const { stream, deviceId } = item;
+  if (
+    typeof stream !== "object" ||
+    stream === null ||
+    !("id" in stream) ||
+    stream.id !== streamId ||
+    typeof deviceId !== "string"
+  ) {
+    return undefined;
+  }
+  return deviceId;
+}
+
+/** Resolves a stream's remote `DeviceId` (`undefined` for local) from cached queries. */
+export function resolveStreamDevice(
+  client: QueryClient,
+  streamId: StreamId,
+  fallback?: DeviceId,
+): DeviceId | undefined {
+  const registry = registryOf(client);
+  if (registry.streams.has(streamId)) return registry.streams.get(streamId);
+  const cached: unknown = client.getQueryData(queryKeys.streams);
+  if (Array.isArray(cached)) {
+    const items: readonly unknown[] = cached;
+    for (const item of items) {
+      const owner = cachedStreamDeviceId(item, streamId);
+      if (owner !== undefined) return remoteDeviceIdOf(owner, registry.localDeviceId);
+    }
+  }
+  return remoteDeviceIdOf(fallback, registry.localDeviceId);
+}
+
+/** Resolves a session's remote `DeviceId` (`undefined` for local) from cached queries. */
+export function resolveSessionDevice(
+  client: QueryClient,
+  sessionId: SessionId,
+  fallback?: DeviceId,
+): DeviceId | undefined {
+  const registry = registryOf(client);
+  if (registry.sessions.has(sessionId)) return registry.sessions.get(sessionId);
+  return remoteDeviceIdOf(fallback, registry.localDeviceId);
+}
+
+/** Resolves a terminal's remote `DeviceId` (`undefined` for local) from cached queries. */
+export function resolveTerminalDevice(
+  client: QueryClient,
+  terminalId: TerminalId,
+  fallback?: DeviceId,
+): DeviceId | undefined {
+  const registry = registryOf(client);
+  if (registry.terminals.has(terminalId)) return registry.terminals.get(terminalId);
+  return remoteDeviceIdOf(fallback, registry.localDeviceId);
+}
+
+function resolveActionDevice(
+  client: QueryClient,
+  action: Action,
+  explicit?: DeviceId,
+  fallback?: DeviceId,
+): DeviceId | undefined {
+  if (isLocalOnlyAction(action)) return undefined;
+  const registry = registryOf(client);
+  if (explicit !== undefined) return remoteDeviceIdOf(explicit, registry.localDeviceId);
+  if (action.type === "create_stream") {
+    return action.parentId === null
+      ? undefined
+      : resolveStreamDevice(client, action.parentId, fallback);
+  }
+  if (action.type === "set_parent") {
+    if (action.parentId !== null) return resolveStreamDevice(client, action.parentId, fallback);
+    const first = action.streamIds[0];
+    return first === undefined ? fallback : resolveStreamDevice(client, first, fallback);
+  }
+  if ("streamId" in action) return resolveStreamDevice(client, action.streamId, fallback);
+  if ("sessionId" in action) return resolveSessionDevice(client, action.sessionId, fallback);
+  if ("terminalId" in action) return resolveTerminalDevice(client, action.terminalId, fallback);
+  if ("approvalId" in action) {
+    return registry.approvals.has(action.approvalId)
+      ? registry.approvals.get(action.approvalId)
+      : remoteDeviceIdOf(fallback, registry.localDeviceId);
+  }
+  if ("commentId" in action) {
+    return registry.reviewComments.has(action.commentId)
+      ? registry.reviewComments.get(action.commentId)
+      : remoteDeviceIdOf(fallback, registry.localDeviceId);
+  }
+  if ("pullRequestId" in action) {
+    return registry.pullRequests.has(action.pullRequestId)
+      ? registry.pullRequests.get(action.pullRequestId)
+      : remoteDeviceIdOf(fallback, registry.localDeviceId);
+  }
+  if ("runId" in action) {
+    if (registry.streamRuns.has(action.runId)) return registry.streamRuns.get(action.runId);
+    if (registry.workflowRuns.has(action.runId)) return registry.workflowRuns.get(action.runId);
+    return remoteDeviceIdOf(fallback, registry.localDeviceId);
+  }
+  if ("repositoryId" in action && action.repositoryId !== null) {
+    return registry.repositories.has(action.repositoryId)
+      ? registry.repositories.get(action.repositoryId)
+      : remoteDeviceIdOf(fallback, registry.localDeviceId);
+  }
+  return undefined;
+}
+
+function useRegistryVersion(client: QueryClient): number {
+  const registry = registryOf(client);
+  return useSyncExternalStore(
+    useCallback(
+      (listener) => {
+        registry.listeners.add(listener);
+        return () => {
+          registry.listeners.delete(listener);
+        };
+      },
+      [registry],
+    ),
+    () => registry.version,
+    () => registry.version,
+  );
+}
+
+/** Subscribes to the remote `DeviceId` owning `streamId`, or `undefined` when local. */
+export function useStreamDevice(streamId: StreamId | null): DeviceId | undefined {
+  const client = useQueryClient();
+  const contextDevice = useStreamDeviceContext();
+  useRegistryVersion(client);
+  if (streamId === null) return undefined;
+  return resolveStreamDevice(client, streamId, contextDevice);
+}
+
+/** Subscribes to the remote `DeviceId` owning `sessionId`, or `undefined` when local. */
+export function useSessionDevice(sessionId: SessionId | null): DeviceId | undefined {
+  const client = useQueryClient();
+  const contextDevice = useStreamDeviceContext();
+  useRegistryVersion(client);
+  if (sessionId === null) return undefined;
+  return resolveSessionDevice(client, sessionId, contextDevice);
+}
+
+/** Subscribes to the remote `DeviceId` owning `terminalId`, or `undefined` when local. */
+export function useTerminalDevice(terminalId: TerminalId | null): DeviceId | undefined {
+  const client = useQueryClient();
+  const contextDevice = useStreamDeviceContext();
+  useRegistryVersion(client);
+  if (terminalId === null) return undefined;
+  return resolveTerminalDevice(client, terminalId, contextDevice);
+}
+
+function withDeviceKey<T extends readonly unknown[]>(
+  base: T,
+  deviceId?: DeviceId,
+): T | readonly [...T, DeviceId] {
+  return deviceId === undefined ? base : ([...base, deviceId] as const);
+}
+
 export const queryKeys = {
-  reviewers: (id: StreamId) => ["reviewers", id] as const,
+  reviewers: (id: StreamId, deviceId?: DeviceId) =>
+    withDeviceKey(["reviewers", id] as const, deviceId),
   observationTools: ["observationTools"] as const,
-  pullRequestDraft: (id: StreamId) => ["pull-request-draft", id] as const,
-  mergeMethods: (id: StreamId) => ["merge-methods", id] as const,
-  promptCommands: (id: StreamId, provider: SessionProvider) =>
-    ["prompt-commands", id, provider] as const,
-  promptFiles: (id: StreamId, provider: SessionProvider, search: string | null) =>
-    ["prompt-files", id, provider, search] as const,
-  sessionImage: (id: SessionId | null, href: string) => ["session-image", id, href] as const,
-  pullRequestAvatar: (url: string | null) => ["pull-request-avatar", url] as const,
-  commentImage: (url: string) => ["comment-image", url] as const,
+  deviceObservationTools: (deviceId?: DeviceId) =>
+    withDeviceKey(["observationTools"] as const, deviceId),
+  pullRequestDraft: (id: StreamId, deviceId?: DeviceId) =>
+    withDeviceKey(["pull-request-draft", id] as const, deviceId),
+  mergeMethods: (id: StreamId, deviceId?: DeviceId) =>
+    withDeviceKey(["merge-methods", id] as const, deviceId),
+  promptCommands: (id: StreamId, provider: SessionProvider, deviceId?: DeviceId) =>
+    withDeviceKey(["prompt-commands", id, provider] as const, deviceId),
+  promptFiles: (
+    id: StreamId,
+    provider: SessionProvider,
+    search: string | null,
+    deviceId?: DeviceId,
+  ) => withDeviceKey(["prompt-files", id, provider, search] as const, deviceId),
+  sessionImage: (id: SessionId | null, href: string, deviceId?: DeviceId) =>
+    withDeviceKey(["session-image", id, href] as const, deviceId),
+  pullRequestAvatar: (url: string | null, deviceId?: DeviceId) =>
+    withDeviceKey(["pull-request-avatar", url] as const, deviceId),
+  commentImage: (url: string, deviceId?: DeviceId) =>
+    withDeviceKey(["comment-image", url] as const, deviceId),
   appUpdateStatus: ["app-update-status"] as const,
-  sessionSuggestion: (id: SessionId, turnId: string | undefined) =>
-    ["session-suggestion", id, turnId] as const,
-  streamCode: (id: StreamId, scope: CodeScope) => ["stream-code", id, scope] as const,
-  streamWorkflowRuns: (id: StreamId) => ["stream-workflow-runs", id] as const,
+  sessionSuggestion: (id: SessionId, turnId: string | undefined, deviceId?: DeviceId) =>
+    withDeviceKey(["session-suggestion", id, turnId] as const, deviceId),
+  streamCode: (id: StreamId, scope: CodeScope, deviceId?: DeviceId) =>
+    withDeviceKey(["stream-code", id, scope] as const, deviceId),
+  streamWorkflowRuns: (id: StreamId, deviceId?: DeviceId) =>
+    withDeviceKey(["stream-workflow-runs", id] as const, deviceId),
   repositories: ["repositories"] as const,
+  wovenRepositories: ["repositories", "woven"] as const,
+  deviceRepositories: (deviceId?: DeviceId) =>
+    withDeviceKey(["repositories", "device"] as const, deviceId),
   settings: ["settings"] as const,
+  deviceSettings: (deviceId?: DeviceId) => withDeviceKey(["settings"] as const, deviceId),
   deviceIdentity: ["device-identity"] as const,
   remoteAccessState: ["remote-access-state"] as const,
-  pullRequests: ["pull-requests"] as const,
+  remoteConnections: ["remote-connections"] as const,
   streams: ["streams"] as const,
+  localStreams: ["streams", "local"] as const,
+  pullRequests: ["pull-requests"] as const,
   oracleStream: ["oracle-stream"] as const,
-  stream: (id: StreamId) => ["stream", id] as const,
-  contextHistory: (id: StreamId) => ["context-history", id] as const,
-  environment: (id: StreamId) => ["environment", id] as const,
-  preview: (id: StreamId) => ["preview", id] as const,
-  session: (id: SessionId) => ["session", id] as const,
-  models: (provider: SessionProvider) => ["models", provider] as const,
+  stream: (id: StreamId, deviceId?: DeviceId) => withDeviceKey(["stream", id] as const, deviceId),
+  contextHistory: (id: StreamId, deviceId?: DeviceId) =>
+    withDeviceKey(["context-history", id] as const, deviceId),
+  environment: (id: StreamId, deviceId?: DeviceId) =>
+    withDeviceKey(["environment", id] as const, deviceId),
+  preview: (id: StreamId, deviceId?: DeviceId) => withDeviceKey(["preview", id] as const, deviceId),
+  session: (id: SessionId, deviceId?: DeviceId) =>
+    withDeviceKey(["session", id] as const, deviceId),
+  models: (provider: SessionProvider, deviceId?: DeviceId) =>
+    withDeviceKey(["models", provider] as const, deviceId),
   actionLog: ["action-log"] as const,
   diagnostics: ["diagnostics"] as const,
   launchTelemetryStatus: ["launch-telemetry-status"] as const,
@@ -73,8 +509,11 @@ export const queryKeys = {
   runningTerminals: ["running-terminals"] as const,
   workflows: ["workflows"] as const,
   attachedWorkflows: ["attachedWorkflows"] as const,
+  deviceAttachedWorkflows: (deviceId?: DeviceId) =>
+    withDeviceKey(["attachedWorkflows"] as const, deviceId),
   sharedNodes: ["sharedNodes"] as const,
-  workflow: (id: WorkflowId | undefined) => ["workflow", id] as const,
+  workflow: (id: WorkflowId | undefined, deviceId?: DeviceId) =>
+    withDeviceKey(["workflow", id] as const, deviceId),
   workflowExport: (id: WorkflowId | undefined) => ["workflow-export", id] as const,
   workflowValidation: (definition: WorkflowDefinition) =>
     ["workflow-validation", definition] as const,
@@ -83,26 +522,111 @@ export const queryKeys = {
   deliveries: (id: TriggerId) => ["deliveries", id] as const,
 };
 
-export const useRepositories = () =>
-  useQuery({ queryKey: queryKeys.repositories, queryFn: () => backend.listRepositories() });
-
-export function useSettings() {
-  const actions = usePendingActions();
+export function useRepositories(deviceId?: DeviceId) {
+  const client = useQueryClient();
   return useQuery({
-    queryKey: queryKeys.settings,
-    queryFn: () => backend.settings(),
-    select: (settings) =>
-      actions.reduce((current, action) => {
-        if (action.type === "set_settings") return withAgentPreferences(current, action.settings);
-        if (action.type === "set_agent_preference")
-          return applyAgentPreference(current, action.preference);
-        return current;
-      }, settings),
+    queryKey:
+      deviceId === undefined ? queryKeys.repositories : queryKeys.deviceRepositories(deviceId),
+    queryFn: async () => {
+      const views =
+        deviceId === undefined
+          ? await backend.listRepositories()
+          : await backend.listRepositories(deviceId);
+      const registry = registryOf(client);
+      let changed = false;
+      for (const view of views) {
+        if (setMapEntry(registry.repositories, view.repository.id, deviceId)) changed = true;
+      }
+      if (changed) notifyRegistry(registry);
+      return views;
+    },
   });
 }
 
-export const useDeviceIdentity = () =>
-  useQuery({ queryKey: queryKeys.deviceIdentity, queryFn: () => backend.deviceIdentity() });
+/**
+ * Local repositories plus repositories from connected (and cached-offline)
+ * remote hosts, woven so Sidebar and Overview group matching GitHub repos.
+ */
+export function useWovenRepositories() {
+  const client = useQueryClient();
+  const streams = useStreams();
+  return useQuery({
+    queryKey: queryKeys.wovenRepositories,
+    queryFn: async () => {
+      const [local, connections] = await Promise.all([
+        backend.listRepositories(),
+        backend.remoteConnections().catch(() => []),
+      ]);
+      const registry = registryOf(client);
+      let changed = false;
+      for (const view of local) {
+        if (setMapEntry(registry.repositories, view.repository.id, undefined)) changed = true;
+      }
+      const readableIds = new Set(
+        connections.filter(hasReadableStreams).map((conn) => conn.deviceId),
+      );
+      for (const cachedId of [...registry.remoteRepositoriesCache.keys()]) {
+        if (!readableIds.has(cachedId)) registry.remoteRepositoriesCache.delete(cachedId);
+      }
+      const connected = connections.filter((conn) => conn.state.state === "connected");
+      const fetched = await Promise.allSettled(
+        connected.map(async (conn) => ({
+          deviceId: conn.deviceId,
+          views: await backend.listRepositories(conn.deviceId),
+        })),
+      );
+      for (const result of fetched) {
+        if (result.status !== "fulfilled") continue;
+        const { deviceId, views } = result.value;
+        registry.remoteRepositoriesCache.set(deviceId, views);
+        for (const view of views) {
+          if (setMapEntry(registry.repositories, view.repository.id, deviceId)) changed = true;
+        }
+      }
+      if (changed) notifyRegistry(registry);
+      const remoteBatches = connections
+        .filter(hasReadableStreams)
+        .map((conn) => registry.remoteRepositoriesCache.get(conn.deviceId) ?? []);
+      return { local, remoteBatches };
+    },
+    select: ({ local, remoteBatches }) =>
+      mergeWovenRepositories(local, remoteBatches, streams.data ?? []),
+  });
+}
+
+export function useSettings(deviceId?: DeviceId) {
+  const actions = usePendingActions();
+  return useQuery({
+    queryKey: deviceId === undefined ? queryKeys.settings : queryKeys.deviceSettings(deviceId),
+    queryFn: () => (deviceId === undefined ? backend.settings() : backend.settings(deviceId)),
+    select: (settings) =>
+      deviceId !== undefined
+        ? settings
+        : actions.reduce((current, action) => {
+            if (action.type === "set_settings")
+              return withAgentPreferences(current, action.settings);
+            if (action.type === "set_agent_preference")
+              return applyAgentPreference(current, action.preference);
+            return current;
+          }, settings),
+  });
+}
+
+export function useDeviceIdentity() {
+  const client = useQueryClient();
+  return useQuery({
+    queryKey: queryKeys.deviceIdentity,
+    queryFn: async () => {
+      const identity = await backend.deviceIdentity();
+      const registry = registryOf(client);
+      if (registry.localDeviceId !== identity.id) {
+        registry.localDeviceId = identity.id;
+        notifyRegistry(registry);
+      }
+      return identity;
+    },
+  });
+}
 
 export const useRemoteAccessState = () =>
   useQuery({
@@ -110,19 +634,100 @@ export const useRemoteAccessState = () =>
     queryFn: () => backend.remoteAccessState(),
   });
 
-export const usePullRequests = () =>
-  useQuery({ queryKey: queryKeys.pullRequests, queryFn: () => backend.listPullRequests() });
+export const useRemoteConnections = () =>
+  useQuery({
+    queryKey: queryKeys.remoteConnections,
+    queryFn: () => backend.remoteConnections(),
+  });
 
 function usePendingActions() {
   return useSyncExternalStore(pendingActions.subscribe, pendingActions.snapshot);
 }
 
+/** Local-only stream list for local surfaces (Settings, Workflows, Action Log). */
+export function useLocalStreams() {
+  const client = useQueryClient();
+  const actions = usePendingActions();
+  return useQuery({
+    queryKey: queryKeys.localStreams,
+    queryFn: async () => {
+      const local = await backend.listStreams();
+      recordStreamSummaries(client, local, undefined);
+      return local;
+    },
+    select: (streams) => (actions.length === 0 ? streams : optimisticStreams(streams, actions)),
+  });
+}
+
+/** Woven stream list: local streams plus connected and cached-offline remote streams. */
 export function useStreams() {
+  const client = useQueryClient();
   const actions = usePendingActions();
   return useQuery({
     queryKey: queryKeys.streams,
-    queryFn: () => backend.listStreams(),
+    queryFn: async () => {
+      const [local, connections] = await Promise.all([
+        backend.listStreams(),
+        backend.remoteConnections().catch(() => []),
+      ]);
+      recordStreamSummaries(client, local, undefined);
+      const readable = connections.filter(hasReadableStreams);
+      if (readable.length === 0) return local;
+      const remoteResults = await Promise.allSettled(
+        readable.map(async (conn) => ({
+          deviceId: conn.deviceId,
+          streams: await backend.listStreams(conn.deviceId),
+        })),
+      );
+      const remoteBatches: StreamSummary[][] = [];
+      for (const result of remoteResults) {
+        if (result.status !== "fulfilled") continue;
+        recordStreamSummaries(client, result.value.streams, result.value.deviceId);
+        remoteBatches.push(result.value.streams);
+      }
+      return mergeStreams(local, remoteBatches);
+    },
     select: (streams) => (actions.length === 0 ? streams : optimisticStreams(streams, actions)),
+  });
+}
+
+/** Woven pull request list: local plus connected and cached-offline remote pull requests. */
+export function usePullRequests() {
+  const client = useQueryClient();
+  return useQuery({
+    queryKey: queryKeys.pullRequests,
+    queryFn: async () => {
+      const [local, connections] = await Promise.all([
+        backend.listPullRequests(),
+        backend.remoteConnections().catch(() => []),
+      ]);
+      const registry = registryOf(client);
+      let changed = false;
+      for (const pr of local) {
+        if (setMapEntry(registry.pullRequests, pr.id, undefined)) changed = true;
+      }
+      const readable = connections.filter(hasReadableStreams);
+      if (readable.length === 0) {
+        if (changed) notifyRegistry(registry);
+        return local;
+      }
+      const remoteResults = await Promise.allSettled(
+        readable.map(async (conn) => ({
+          deviceId: conn.deviceId,
+          pulls: await backend.listPullRequests(conn.deviceId),
+        })),
+      );
+      const remoteBatches = [];
+      for (const result of remoteResults) {
+        if (result.status !== "fulfilled") continue;
+        for (const pr of result.value.pulls) {
+          if (setMapEntry(registry.pullRequests, pr.id, result.value.deviceId)) changed = true;
+        }
+        remoteBatches.push(result.value.pulls);
+      }
+      if (changed) notifyRegistry(registry);
+      return mergePullRequests(local, remoteBatches);
+    },
   });
 }
 
@@ -167,9 +772,24 @@ function useWindowFocus() {
 export function useStreamDetail(id: StreamId) {
   const actions = usePendingActions();
   const client = useQueryClient();
+  const deviceId = useStreamDevice(id);
+  const registry = registryOf(client);
+  const streamsState = client.getQueryState(queryKeys.streams);
+  const awaitingInitialStreams =
+    !registry.streams.has(id) &&
+    streamsState?.status === "pending" &&
+    streamsState.fetchStatus === "fetching";
   const query = useQuery({
-    queryKey: queryKeys.stream(id),
-    queryFn: () => backend.streamDetail(id),
+    queryKey: queryKeys.stream(id, deviceId),
+    queryFn: async () => {
+      const detail =
+        deviceId === undefined
+          ? await backend.streamDetail(id)
+          : await backend.streamDetail(id, deviceId);
+      recordStreamDetail(client, detail, deviceId);
+      return detail;
+    },
+    enabled: !awaitingInitialStreams,
     refetchOnWindowFocus: "always",
     select: (detail) => {
       if (actions.length === 0) return detail;
@@ -223,18 +843,23 @@ export function useStreamDetail(id: StreamId) {
       workingSessions === 0 &&
       (prev.workingSessions > 0 || totalTurns !== prev.totalTurns)
     ) {
-      void client.invalidateQueries({ queryKey: queryKeys.environment(id), exact: true });
+      void client.invalidateQueries({ queryKey: queryKeys.environment(id, deviceId), exact: true });
     }
-  }, [client, hasEnvironment, id, totalTurns, workingSessions]);
+  }, [client, deviceId, hasEnvironment, id, totalTurns, workingSessions]);
   return query;
 }
 
 /** The context doc's versions, newest first. */
-export const useContextHistory = (streamId: StreamId) =>
-  useQuery({
-    queryKey: queryKeys.contextHistory(streamId),
-    queryFn: () => backend.contextHistory(streamId),
+export function useContextHistory(streamId: StreamId) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.contextHistory(streamId, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.contextHistory(streamId)
+        : backend.contextHistory(streamId, deviceId),
   });
+}
 
 export const useActionLog = () =>
   useQuery({ queryKey: queryKeys.actionLog, queryFn: () => backend.actionLog(200) });
@@ -246,9 +871,13 @@ export const useActionLog = () =>
  */
 export function useEnvironmentInspection(streamId: StreamId, enabled: boolean) {
   const focused = useWindowFocus();
+  const deviceId = useStreamDevice(streamId);
   return useQuery({
-    queryKey: queryKeys.environment(streamId),
-    queryFn: () => backend.inspectEnvironment(streamId),
+    queryKey: queryKeys.environment(streamId, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.inspectEnvironment(streamId)
+        : backend.inspectEnvironment(streamId, deviceId),
     enabled,
     staleTime: GIT_REFRESH_MS,
     refetchOnWindowFocus: "always",
@@ -259,31 +888,49 @@ export function useEnvironmentInspection(streamId: StreamId, enabled: boolean) {
 /** Check startup output frequently until its address has been observed. */
 const PREVIEW_STARTING_MS = 1000;
 
-export const useStreamPreviews = (streamId: StreamId) =>
-  useQuery({
-    queryKey: queryKeys.preview(streamId),
-    queryFn: () => backend.streamPreviews(streamId),
+export function useStreamPreviews(streamId: StreamId) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.preview(streamId, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.streamPreviews(streamId)
+        : backend.streamPreviews(streamId, deviceId),
     refetchInterval: (query) =>
       query.state.data?.servers.some((preview) => preview.state.state === "starting")
         ? PREVIEW_STARTING_MS
         : false,
   });
+}
 
 /** How often git-backed views re-read the worktree while they're open. */
 export const GIT_REFRESH_MS = 15_000;
 
-export const streamCodeQuery = (streamId: StreamId, scope: CodeScope) =>
+export const streamCodeQuery = (streamId: StreamId, scope: CodeScope, deviceId?: DeviceId) =>
   queryOptions({
-    queryKey: queryKeys.streamCode(streamId, scope),
-    queryFn: () => backend.streamCode(streamId, scope),
+    queryKey: queryKeys.streamCode(streamId, scope, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.streamCode(streamId, scope)
+        : backend.streamCode(streamId, scope, deviceId),
     staleTime: GIT_REFRESH_MS,
   });
 
 /** The stream's code in one scope: everything since the base, what's uncommitted, or one commit. */
 export function useStreamCode(streamId: StreamId, scope: CodeScope) {
+  const client = useQueryClient();
   const focused = useWindowFocus();
+  const deviceId = useStreamDevice(streamId);
   return useQuery({
-    ...streamCodeQuery(streamId, scope),
+    ...streamCodeQuery(streamId, scope, deviceId),
+    queryFn: async () => {
+      const code =
+        deviceId === undefined
+          ? await backend.streamCode(streamId, scope)
+          : await backend.streamCode(streamId, scope, deviceId);
+      recordStreamCode(client, code, deviceId);
+      return code;
+    },
     // Switching lenses keeps the last one showing until the next arrives.
     placeholderData: keepPreviousData,
     // Git changes made outside the app (a terminal, an editor, an agent) show up.
@@ -292,19 +939,60 @@ export function useStreamCode(streamId: StreamId, scope: CodeScope) {
   });
 }
 
-export const useSessionDetail = (sessionId: SessionId) =>
-  useQuery({
-    queryKey: queryKeys.session(sessionId),
-    queryFn: () => backend.sessionDetail(sessionId),
+export function useSessionDetail(sessionId: SessionId) {
+  const client = useQueryClient();
+  const deviceId = useSessionDevice(sessionId);
+  return useQuery({
+    queryKey: queryKeys.session(sessionId, deviceId),
+    queryFn: async () => {
+      const detail =
+        deviceId === undefined
+          ? await backend.sessionDetail(sessionId)
+          : await backend.sessionDetail(sessionId, deviceId);
+      recordSessionDetail(client, detail, deviceId);
+      return detail;
+    },
   });
+}
 
-/** Antigravity's model catalog follows the signed-in CLI account. */
-export const useModels = (provider: SessionProvider) =>
-  useQuery({
-    queryKey: queryKeys.models(provider),
-    queryFn: () => backend.listModels(provider),
-    staleTime: provider === "antigravity" ? 60_000 : Infinity,
+/** Agents update themselves while the app runs, and their models change with them. */
+export const MODELS_STALE_MS = 10 * 60_000;
+/** Unlisted models each client has already rechecked a list for. */
+const recheckedModels = new WeakMap<QueryClient, Set<string>>();
+
+/**
+ * The models an agent offers. A `current` model missing from the list suggests
+ * the agent has updated, so the list is rechecked, once for each such model.
+ */
+export function useModels(
+  provider: SessionProvider,
+  current: string | null = null,
+  deviceId?: DeviceId,
+) {
+  const client = useQueryClient();
+  const query = useQuery({
+    queryKey: queryKeys.models(provider, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.listModels(provider)
+        : backend.listModels(provider, deviceId),
+    // Antigravity's list follows the signed-in CLI account.
+    staleTime: provider === "antigravity" ? 60_000 : MODELS_STALE_MS,
+    refetchOnWindowFocus: provider !== "antigravity",
   });
+  const unlisted =
+    current !== null && query.data !== undefined && findModel(query.data, current) === undefined;
+  useEffect(() => {
+    if (!unlisted) return;
+    const rechecked = recheckedModels.get(client) ?? new Set<string>();
+    recheckedModels.set(client, rechecked);
+    const key = `${deviceId ?? "local"}:${provider}:${current}`;
+    if (rechecked.has(key)) return;
+    rechecked.add(key);
+    void client.invalidateQueries({ queryKey: queryKeys.models(provider, deviceId) });
+  }, [client, deviceId, provider, current, unlisted]);
+  return query;
+}
 
 export const useMetrics = (days: number) =>
   useQuery({
@@ -315,10 +1003,14 @@ export const useMetrics = (days: number) =>
     placeholderData: (previous) => previous,
   });
 
-export const useAttachedWorkflows = () =>
+export const useAttachedWorkflows = (deviceId?: DeviceId) =>
   useQuery({
-    queryKey: queryKeys.attachedWorkflows,
-    queryFn: () => backend.attachedWorkflows(),
+    queryKey:
+      deviceId === undefined
+        ? queryKeys.attachedWorkflows
+        : queryKeys.deviceAttachedWorkflows(deviceId),
+    queryFn: () =>
+      deviceId === undefined ? backend.attachedWorkflows() : backend.attachedWorkflows(deviceId),
   });
 export const useSharedNodes = () =>
   useQuery({ queryKey: queryKeys.sharedNodes, queryFn: () => backend.sharedNodes() });
@@ -326,16 +1018,29 @@ export const useSharedNodes = () =>
 export const useWorkflows = () =>
   useQuery({ queryKey: queryKeys.workflows, queryFn: () => backend.listWorkflows() });
 
-export const useStreamWorkflowRuns = (streamId: StreamId) =>
-  useQuery({
-    queryKey: queryKeys.streamWorkflowRuns(streamId),
-    queryFn: () => backend.streamWorkflowRuns(streamId),
+export function useStreamWorkflowRuns(streamId: StreamId) {
+  const client = useQueryClient();
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.streamWorkflowRuns(streamId, deviceId),
+    queryFn: async () => {
+      const runs =
+        deviceId === undefined
+          ? await backend.streamWorkflowRuns(streamId)
+          : await backend.streamWorkflowRuns(streamId, deviceId);
+      recordWorkflowRuns(client, runs, deviceId);
+      return runs;
+    },
   });
+}
 
-export const useWorkflow = (id: WorkflowId | undefined) =>
+export const useWorkflow = (id: WorkflowId | undefined, deviceId?: DeviceId) =>
   useQuery({
-    queryKey: queryKeys.workflow(id),
-    queryFn: id === undefined ? skipToken : () => backend.workflow(id),
+    queryKey: queryKeys.workflow(id, deviceId),
+    queryFn:
+      id === undefined
+        ? skipToken
+        : () => (deviceId === undefined ? backend.workflow(id) : backend.workflow(id, deviceId)),
   });
 
 export const useWorkflowExport = (id: WorkflowId | undefined) =>
@@ -410,108 +1115,146 @@ export const useRunningSetupTerminals = () =>
 /** Repository collaborators rarely change during a session. */
 const REVIEWERS_STALE_MS = 5 * 60_000;
 
-export const useReviewers = (streamId: StreamId) =>
-  useQuery({
-    queryKey: queryKeys.reviewers(streamId),
-    queryFn: () => backend.listReviewers(streamId),
+export function useReviewers(streamId: StreamId) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.reviewers(streamId, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.listReviewers(streamId)
+        : backend.listReviewers(streamId, deviceId),
     staleTime: REVIEWERS_STALE_MS,
   });
+}
 
-export const useObservationTools = (enabled: boolean) =>
+export const useObservationTools = (enabled: boolean, deviceId?: DeviceId) =>
   useQuery({
-    queryKey: queryKeys.observationTools,
-    queryFn: () => backend.observationTools(),
+    queryKey:
+      deviceId === undefined
+        ? queryKeys.observationTools
+        : queryKeys.deviceObservationTools(deviceId),
+    queryFn: () =>
+      deviceId === undefined ? backend.observationTools() : backend.observationTools(deviceId),
     enabled,
     retry: false,
   });
 
-export const usePullRequestDraft = (streamId: StreamId) =>
-  useQuery({
-    queryKey: queryKeys.pullRequestDraft(streamId),
-    queryFn: () => backend.draftPullRequest(streamId),
+export function usePullRequestDraft(streamId: StreamId) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.pullRequestDraft(streamId, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.draftPullRequest(streamId)
+        : backend.draftPullRequest(streamId, deviceId),
     staleTime: Infinity,
     gcTime: 0,
     retry: false,
   });
+}
 
 /** Repository merge settings rarely change; merging refreshes the preferred method. */
 const MERGE_METHODS_STALE_MS = 10 * 60_000;
 
-export const useMergeMethods = (streamId: StreamId, enabled = true) =>
-  useQuery({
-    queryKey: queryKeys.mergeMethods(streamId),
-    queryFn: () => backend.listMergeMethods(streamId),
+export function useMergeMethods(streamId: StreamId, enabled = true) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.mergeMethods(streamId, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.listMergeMethods(streamId)
+        : backend.listMergeMethods(streamId, deviceId),
     staleTime: MERGE_METHODS_STALE_MS,
     enabled,
   });
+}
 
-export const usePromptCommands = (
-  streamId: StreamId,
-  provider: SessionProvider,
-  enabled: boolean,
-) =>
-  useQuery({
-    queryKey: queryKeys.promptCommands(streamId, provider),
-    queryFn: () => backend.promptCommands(streamId, provider),
+export function usePromptCommands(streamId: StreamId, provider: SessionProvider, enabled: boolean) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.promptCommands(streamId, provider, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.promptCommands(streamId, provider)
+        : backend.promptCommands(streamId, provider, deviceId),
     enabled,
     staleTime: 60_000,
     retry: false,
   });
+}
 
-export const usePromptFiles = (
+export function usePromptFiles(
   streamId: StreamId,
   provider: SessionProvider,
   search: string | null,
   enabled: boolean,
-) =>
-  useQuery({
-    queryKey: queryKeys.promptFiles(streamId, provider, search),
-    queryFn: () => backend.searchPromptFiles(streamId, provider, search ?? ""),
+) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.promptFiles(streamId, provider, search, deviceId),
+    queryFn: () =>
+      deviceId === undefined
+        ? backend.searchPromptFiles(streamId, provider, search ?? "")
+        : backend.searchPromptFiles(streamId, provider, search ?? "", deviceId),
     enabled,
     staleTime: 5_000,
     retry: false,
   });
+}
 
-export const useSessionImage = (sessionId: SessionId | null, href: string, enabled: boolean) =>
-  useQuery({
-    queryKey: queryKeys.sessionImage(sessionId, href),
+export function useSessionImage(sessionId: SessionId | null, href: string, enabled: boolean) {
+  const deviceId = useSessionDevice(sessionId);
+  return useQuery({
+    queryKey: queryKeys.sessionImage(sessionId, href, deviceId),
     queryFn: () =>
-      sessionId === null ? Promise.resolve(null) : backend.sessionImage(sessionId, href),
+      sessionId === null
+        ? Promise.resolve(null)
+        : deviceId === undefined
+          ? backend.sessionImage(sessionId, href)
+          : backend.sessionImage(sessionId, href, deviceId),
     enabled: enabled && sessionId !== null,
     retry: false,
     staleTime: Infinity,
   });
+}
 
 /** An image in a pull request comment, loaded by the core, as a data URL. */
-export const useCommentImage = (url: string, enabled: boolean) =>
+export const useCommentImage = (url: string, enabled: boolean, deviceId?: DeviceId) =>
   useQuery({
-    queryKey: queryKeys.commentImage(url),
-    queryFn: () => backend.commentImage(url),
+    queryKey: queryKeys.commentImage(url, deviceId),
+    queryFn: () =>
+      deviceId === undefined ? backend.commentImage(url) : backend.commentImage(url, deviceId),
     enabled,
     retry: false,
     staleTime: Infinity,
   });
 
 /** Load a GitHub image through the core, from the cache `useCommentImage` fills. */
-export function useLoadCommentImage(): (url: string) => Promise<string> {
+export function useLoadCommentImage(deviceId?: DeviceId): (url: string) => Promise<string> {
   const client = useQueryClient();
   return useCallback(
     (url: string) =>
       client.query({
-        queryKey: queryKeys.commentImage(url),
-        queryFn: () => backend.commentImage(url),
+        queryKey: queryKeys.commentImage(url, deviceId),
+        queryFn: () =>
+          deviceId === undefined ? backend.commentImage(url) : backend.commentImage(url, deviceId),
         retry: false,
         staleTime: Infinity,
       }),
-    [client],
+    [client, deviceId],
   );
 }
 
 /** A GitHub avatar as a data URL; null while it loads, or when there's none. */
-export const usePullRequestAvatar = (url: string | null) =>
+export const usePullRequestAvatar = (url: string | null, deviceId?: DeviceId) =>
   useQuery({
-    queryKey: queryKeys.pullRequestAvatar(url),
-    queryFn: () => (url === null ? Promise.resolve(null) : backend.pullRequestAvatar(url)),
+    queryKey: queryKeys.pullRequestAvatar(url, deviceId),
+    queryFn: () =>
+      url === null
+        ? Promise.resolve(null)
+        : deviceId === undefined
+          ? backend.pullRequestAvatar(url)
+          : backend.pullRequestAvatar(url, deviceId),
     enabled: url !== null,
     retry: false,
     staleTime: Infinity,
@@ -538,9 +1281,10 @@ export function useSessionSuggestion(
   turnId: string | undefined,
   enabled: boolean,
 ) {
+  const deviceId = useSessionDevice(sessionId);
   const { mutateAsync } = useDispatch(undefined, { quiet: true });
   return useQuery({
-    queryKey: queryKeys.sessionSuggestion(sessionId, turnId),
+    queryKey: queryKeys.sessionSuggestion(sessionId, turnId, deviceId),
     queryFn:
       turnId === undefined
         ? skipToken
@@ -640,6 +1384,7 @@ const STREAM_CODE_ACTIONS = new Set<Action["type"]>([
   "resolve_review_threads",
   "address_pull_request_comments",
   "start_local_review",
+  "prepare_pull_request",
   "re_review_pull_request",
   "start_workflow_in_stream",
 ]);
@@ -730,6 +1475,10 @@ interface DispatchOptions {
   optimistic?: boolean;
   /** Inline owners render mutation.error; opt in when there is no inline error surface. */
   errorNotice?: "inline" | "global";
+  /** Explicit target device override; defaults to the action's owning device. */
+  deviceId?: DeviceId;
+  /** Fallback device from surrounding stream context when the action's ID isn't indexed yet. */
+  fallbackDeviceId?: DeviceId;
   /** Runs after the shared refresh and is awaited before the mutation settles. */
   onSettled?: () => void | Promise<void>;
 }
@@ -787,7 +1536,14 @@ async function restoreArchivedStreams(
 
 export function dispatchOptions(
   client: QueryClient,
-  { quiet = false, optimistic = true, errorNotice = "inline", onSettled }: DispatchOptions = {},
+  {
+    quiet = false,
+    optimistic = true,
+    errorNotice = "inline",
+    deviceId,
+    fallbackDeviceId,
+    onSettled,
+  }: DispatchOptions = {},
 ) {
   return mutationOptions({
     onMutate: (action: Action) => ({
@@ -812,7 +1568,15 @@ export function dispatchOptions(
     onError: (_error, _action, token) => {
       if (token?.optimistic !== undefined) pendingActions.remove(token.optimistic);
     },
-    mutationFn: (action: Action) => backend.dispatch(action),
+    mutationFn: async (action: Action) => {
+      const targetDevice = resolveActionDevice(client, action, deviceId, fallbackDeviceId);
+      const outcome =
+        targetDevice === undefined
+          ? await backend.dispatch(action)
+          : await backend.dispatch(action, targetDevice);
+      recordActionOutcome(client, outcome, targetDevice);
+      return outcome;
+    },
     // Keep the overlay until fresh authoritative queries have arrived, including
     // refreshes from agent and sync notifications that race the action response.
     onSettled: (_result, error, action, token) => {
@@ -844,7 +1608,11 @@ export function useDispatch(
   onError?: (error: Error) => void,
   { scope, ...dispatch }: DispatchOptions & { scope?: { id: string } } = {},
 ) {
-  const options = dispatchOptions(useQueryClient(), dispatch);
+  const contextDevice = useStreamDeviceContext();
+  const options = dispatchOptions(useQueryClient(), {
+    ...(contextDevice === undefined ? {} : { fallbackDeviceId: contextDevice }),
+    ...dispatch,
+  });
   return useMutation({
     ...options,
     ...(scope === undefined ? {} : { scope }),
@@ -924,7 +1692,7 @@ export function useBatchDispatch() {
 /** setTimeout's longest delay is about 24.8 days; wake at least daily instead. */
 const MAX_WAKE_DELAY = 24 * 60 * 60 * 1000;
 
-const SNOOZE_WAKE_VIEWS = [queryKeys.streams, ["stream"], queryKeys.pullRequests] as const;
+const SNOOZE_WAKE_VIEWS = [queryKeys.streams, ["stream"]] as const;
 
 /**
  * Refreshes stream views when the earliest timed snooze ends, a stream's or one
@@ -1047,7 +1815,7 @@ export function useStateChangeSubscription() {
       });
     void backend
       .onStreamGitChanged((streamId) => {
-        void client.invalidateQueries({ queryKey: queryKeys.stream(streamId), exact: true });
+        void client.invalidateQueries({ queryKey: ["stream", streamId] });
       })
       .then((stop) => {
         if (cancelled) stop();

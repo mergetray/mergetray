@@ -4,7 +4,12 @@ import type { WorkflowRun } from "../../bindings/WorkflowRun";
 import type { WorkflowRunId } from "../../bindings/WorkflowRunId";
 import type { WorkflowState } from "../../bindings/WorkflowState";
 import type { StreamId } from "../../bindings/StreamId";
-import { useDispatch, useRepositories, useStreams } from "../../api/queries";
+import {
+  useDispatch,
+  useRepositories,
+  useStreamDeviceContext,
+  useStreams,
+} from "../../api/queries";
 import { apiErrorOf } from "../../api";
 import { repositoryLabel } from "../../lib/repository";
 import { absoluteDate } from "../../lib/format";
@@ -49,9 +54,10 @@ export function WorkflowRuns({
   currentStreamId?: StreamId | null;
   onSelectStream: (id: StreamId) => void;
 }) {
+  const deviceId = useStreamDeviceContext();
   const dispatch = useDispatch();
   const streams = useStreams();
-  const repositories = useRepositories();
+  const repositories = useRepositories(deviceId);
   const repositoryNames = new Map(
     repositories.data?.map(({ repository }) => [repository.id, repositoryLabel(repository)]),
   );

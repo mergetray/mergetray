@@ -9,8 +9,13 @@ import { ErrorNotice } from "./ErrorNotice";
 import { Modal } from "./Modal";
 import { TextInput } from "./TextInput";
 
-/** Streams that can hold `moving`: not one of them and not inside one of them. */
+/** Streams that can hold `moving`: on the same machine, not one of them and not inside one of them. */
 function candidateParents(streams: StreamSummary[], moving: ReadonlySet<StreamId>) {
+  const movingDevices = new Set(
+    streams.filter((s) => moving.has(s.stream.id)).map((s) => s.deviceId),
+  );
+  if (movingDevices.size > 1) return [];
+  const [targetDevice] = movingDevices;
   const parentOf = new Map(streams.map((s) => [s.stream.id, s.stream.parentId]));
   const insideMoving = (id: StreamId) => {
     let cursor: StreamId | null = id;
@@ -20,7 +25,12 @@ function candidateParents(streams: StreamSummary[], moving: ReadonlySet<StreamId
     }
     return false;
   };
-  return streams.filter((s) => s.effectiveAttention !== "done" && !insideMoving(s.stream.id));
+  return streams.filter(
+    (s) =>
+      s.effectiveAttention !== "done" &&
+      (targetDevice === undefined || s.deviceId === targetDevice) &&
+      !insideMoving(s.stream.id),
+  );
 }
 
 /** Makes the chosen streams sub-streams of one other stream. */

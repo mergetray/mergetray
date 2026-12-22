@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
+import type { DeviceId } from "../bindings/DeviceId";
 import type { SessionEvent } from "../bindings/SessionEvent";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
 import type { LinkEvent } from "../bindings/LinkEvent";
@@ -33,67 +34,93 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   }
 }
 
+function deviceArgs(
+  args: Record<string, unknown> | undefined,
+  deviceId: DeviceId | undefined,
+): Record<string, unknown> | undefined {
+  if (deviceId === undefined) return args;
+  return args === undefined ? { deviceId } : { ...args, deviceId };
+}
+
 export const tauriBackend: Backend = {
   kind: "tauri",
-  dispatch: (action) => call("dispatch", { action }),
-  settings: () => call("settings"),
+  dispatch: (action, deviceId) => call("dispatch", deviceArgs({ action }, deviceId)),
+  settings: (deviceId) => call("settings", deviceArgs(undefined, deviceId)),
   deviceIdentity: () => call("device_identity"),
   remoteAccessState: () => call("remote_access_state"),
+  remoteConnections: () => call("remote_connections"),
   launchTelemetryStatus: () => call("launch_telemetry_status"),
   updateStatus: () => call("update_status"),
-  listRepositories: () => call("list_repositories"),
-  listMergeMethods: (streamId) => call("list_merge_methods", { streamId }),
-  draftPullRequest: (streamId) => call("draft_pull_request", { streamId }),
-  listReviewers: (streamId) => call("list_reviewers", { streamId }),
-  listPullRequests: () => call("list_pull_requests"),
-  listStreams: () => call("list_streams"),
+  listRepositories: (deviceId) => call("list_repositories", deviceArgs(undefined, deviceId)),
+  listMergeMethods: (streamId, deviceId) =>
+    call("list_merge_methods", deviceArgs({ streamId }, deviceId)),
+  draftPullRequest: (streamId, deviceId) =>
+    call("draft_pull_request", deviceArgs({ streamId }, deviceId)),
+  listReviewers: (streamId, deviceId) => call("list_reviewers", deviceArgs({ streamId }, deviceId)),
+  listPullRequests: (deviceId) => call("list_pull_requests", deviceArgs(undefined, deviceId)),
+  listStreams: (deviceId) => call("list_streams", deviceArgs(undefined, deviceId)),
   oracleStream: () => call("oracle_stream"),
-  streamCode: (streamId, scope) => call("stream_code", { streamId, scope }),
-  streamDetail: (streamId) => call("stream_detail", { streamId }),
-  contextHistory: (streamId) => call("context_history", { streamId }),
+  streamCode: (streamId, scope, deviceId) =>
+    call("stream_code", deviceArgs({ streamId, scope }, deviceId)),
+  streamDetail: (streamId, deviceId) => call("stream_detail", deviceArgs({ streamId }, deviceId)),
+  contextHistory: (streamId, deviceId) =>
+    call("context_history", deviceArgs({ streamId }, deviceId)),
   listTriggers: () => call("list_triggers"),
   triggerDeliveries: (triggerId, limit) => call("trigger_deliveries", { triggerId, limit }),
   validateWorkflow: (definition) => call("validate_workflow", { definition }),
   exportWorkflow: (workflowId) => call("export_workflow", { workflowId }),
   saveWorkflowYaml: (workflowId) => call("save_workflow_yaml", { workflowId }),
   pickWorkflowYaml: () => call("pick_workflow_yaml"),
-  attachedWorkflows: () => call("attached_workflows"),
+  attachedWorkflows: (deviceId) => call("attached_workflows", deviceArgs(undefined, deviceId)),
   sharedNodes: () => call("shared_nodes"),
-  listWorkflows: () => call("list_workflows"),
-  streamWorkflowRuns: (streamId) => call("stream_workflow_runs", { streamId }),
-  workflow: (workflowId) => call("workflow", { workflowId }),
+  listWorkflows: (deviceId) => call("list_workflows", deviceArgs(undefined, deviceId)),
+  streamWorkflowRuns: (streamId, deviceId) =>
+    call("stream_workflow_runs", deviceArgs({ streamId }, deviceId)),
+  workflow: (workflowId, deviceId) => call("workflow", deviceArgs({ workflowId }, deviceId)),
   actionLog: (limit) => call("action_log", { limit }),
   metrics: (query) => call("metrics", { query }),
   inspectRepository: (path) => call("inspect_repository", { path }),
-  resolveSource: (input, repositoryId) => call("resolve_source", { input, repositoryId }),
-  inspectEnvironment: (streamId) => call("inspect_environment", { streamId }),
-  streamPreviews: (streamId) => call("stream_previews", { streamId }),
-  async attachTerminal(terminalId, onEvent) {
+  resolveSource: (input, repositoryId, deviceId) =>
+    call("resolve_source", deviceArgs({ input, repositoryId }, deviceId)),
+  inspectEnvironment: (streamId, deviceId) =>
+    call("inspect_environment", deviceArgs({ streamId }, deviceId)),
+  streamPreviews: (streamId, deviceId) =>
+    call("stream_previews", deviceArgs({ streamId }, deviceId)),
+  async attachTerminal(terminalId, onEvent, deviceId) {
     const channel = new Channel<TerminalEvent>();
     channel.onmessage = onEvent;
-    return call<number | null>("attach_terminal", { terminalId, channel });
+    return call<number | null>("attach_terminal", deviceArgs({ terminalId, channel }, deviceId));
   },
-  detachTerminal: (terminalId, token) => call("detach_terminal", { terminalId, token }),
-  writeTerminal: (terminalId, data) => call("write_terminal", { terminalId, data }),
-  resizeTerminal: (terminalId, rows, cols) => call("resize_terminal", { terminalId, rows, cols }),
-  sessionImage: (sessionId, path) => call("session_image", { sessionId, path }),
-  pullRequestAvatar: (url) => call("pull_request_avatar", { url }),
-  commentImage: (url) => call("comment_image", { url }),
-  sessionFilePath: (sessionId, path) => call("session_file_path", { sessionId, path }),
-  contextImage: (streamId, path) => call("context_image", { streamId, path }),
-  sessionDetail: (sessionId) => call("session_detail", { sessionId }),
-  async attachSession(sessionId, onEvent) {
+  detachTerminal: (terminalId, token, deviceId) =>
+    call("detach_terminal", deviceArgs({ terminalId, token }, deviceId)),
+  writeTerminal: (terminalId, data, deviceId) =>
+    call("write_terminal", deviceArgs({ terminalId, data }, deviceId)),
+  resizeTerminal: (terminalId, rows, cols, deviceId) =>
+    call("resize_terminal", deviceArgs({ terminalId, rows, cols }, deviceId)),
+  sessionImage: (sessionId, path, deviceId) =>
+    call("session_image", deviceArgs({ sessionId, path }, deviceId)),
+  pullRequestAvatar: (url, deviceId) => call("pull_request_avatar", deviceArgs({ url }, deviceId)),
+  commentImage: (url, deviceId) => call("comment_image", deviceArgs({ url }, deviceId)),
+  sessionFilePath: (sessionId, path, deviceId) =>
+    call("session_file_path", deviceArgs({ sessionId, path }, deviceId)),
+  contextImage: (streamId, path, deviceId) =>
+    call("context_image", deviceArgs({ streamId, path }, deviceId)),
+  sessionDetail: (sessionId, deviceId) =>
+    call("session_detail", deviceArgs({ sessionId }, deviceId)),
+  async attachSession(sessionId, onEvent, deviceId) {
     const channel = new Channel<SessionEvent>();
     channel.onmessage = onEvent;
-    return call<number>("attach_session", { sessionId, channel });
+    return call<number>("attach_session", deviceArgs({ sessionId, channel }, deviceId));
   },
-  detachSession: (sessionId, token) => call("detach_session", { sessionId, token }),
-  observationTools: () => call("observation_tools"),
-  listModels: (provider) => call("list_models", { provider }),
-  focusStream: (streamId) => call("focus_stream", { streamId }),
-  promptCommands: (streamId, provider) => call("prompt_commands", { streamId, provider }),
-  searchPromptFiles: (streamId, provider, query) =>
-    call("search_prompt_files", { streamId, provider, query }),
+  detachSession: (sessionId, token, deviceId) =>
+    call("detach_session", deviceArgs({ sessionId, token }, deviceId)),
+  observationTools: (deviceId) => call("observation_tools", deviceArgs(undefined, deviceId)),
+  listModels: (provider, deviceId) => call("list_models", deviceArgs({ provider }, deviceId)),
+  focusStream: (streamId, deviceId) => call("focus_stream", deviceArgs({ streamId }, deviceId)),
+  promptCommands: (streamId, provider, deviceId) =>
+    call("prompt_commands", deviceArgs({ streamId, provider }, deviceId)),
+  searchPromptFiles: (streamId, provider, query, deviceId) =>
+    call("search_prompt_files", deviceArgs({ streamId, provider, query }, deviceId)),
   diagnostics: () => call("diagnostics"),
   agentTools: () => call("agent_tools"),
   setupStatus: () => call("setup_status"),

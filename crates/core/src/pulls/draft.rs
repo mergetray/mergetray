@@ -6,14 +6,18 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::db;
-use crate::domain::LinkedSource;
+use crate::domain::{LinkedSource, StreamLink, text_enum};
 use crate::error::CoreError;
-use crate::ids::StreamId;
+use crate::ids::{SessionId, StreamId};
+use crate::prompts::AgentTask;
+use crate::queries::SessionSummary;
 use crate::service::Core;
+use crate::sessions::{SessionProvider, SessionState, TaskResultStatus, results};
 use crate::stream_code::CodeScope;
 
 /// Standing instructions for the drafting thread. The stream's facts are the only input.
@@ -36,6 +40,50 @@ const fn draft_instructions(has_template: bool) -> &'static str {
     }
 }
 
+/// Standing instructions for the repo-context Prepare PR session.
+pub(crate) const PREPARE_PULL_REQUEST_INSTRUCTIONS: &str = "Prepare this branch to open a pull request. Follow the repository's instructions (such as AGENTS.md or CLAUDE.md): run any required checks, update generated files or documentation if required, and fix any issues that come up. Inspect the changes against the base branch (including uncommitted changes) and read the repository's pull request template if one exists. Don't push or open the pull request on GitHub. Return a JSON object with `title` (plain pull request title, no quotes or formatting) and `body` (Markdown pull request description following the repository's template, or ## Summary, ## Changes, and ## Testing if there is no template; don't add a line that closes an issue).";
+
+/// Strict JSON Schema for the Prepare PR agent's structured output.
+pub(crate) fn prepare_pull_request_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "title": {
+                "type": "string",
+                "description": "Plain pull request title without quotes or markdown formatting."
+            },
+            "body": {
+                "type": "string",
+                "description": "Markdown pull request description following the repository's pull request template when present. Do not include a line that closes an issue."
+            }
+        },
+        "required": ["title", "body"],
+        "additionalProperties": false
+    })
+}
+
+text_enum!(
+    /// Lifecycle state of the stream's latest agent-driven pull request preparation.
+    PullRequestPreparationStatus {
+        Running => "running",
+        NeedsInput => "needs_input",
+        Ready => "ready",
+        Failed => "failed",
+    }
+);
+
+/// Current state of the stream's latest Prepare PR agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PullRequestPreparation {
+    pub session_id: SessionId,
+    pub provider: SessionProvider,
+    pub status: PullRequestPreparationStatus,
+    pub draft: Option<PullRequestDraft>,
+    pub error: Option<String>,
+}
+
 /// A drafted title and description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +91,113 @@ const fn draft_instructions(has_template: bool) -> &'static str {
 pub struct PullRequestDraft {
     pub title: String,
     pub body: String,
+}
+
+/// Derives the stream's latest Prepare PR state from its sessions and task results.
+pub(crate) fn pull_request_preparation(
+    conn: &Connection,
+    sessions: &[SessionSummary],
+    links: &[StreamLink],
+) -> Result<Option<PullRequestPreparation>, CoreError> {
+    let Some(summary) = sessions.iter().find(|summary| {
+        matches!(
+            summary.session.task,
+            Some(AgentTask::PreparePullRequest { .. })
+        )
+    }) else {
+        return Ok(None);
+    };
+    let session = &summary.session;
+    let task_result = results::load(conn, session.id)?;
+    let base = |status, draft, error| PullRequestPreparation {
+        session_id: session.id,
+        provider: session.provider,
+        status,
+        draft,
+        error,
+    };
+    let prep = match session.state {
+        SessionState::WaitingForApproval | SessionState::WaitingForInput => {
+            base(PullRequestPreparationStatus::NeedsInput, None, None)
+        }
+        SessionState::Starting | SessionState::Working => {
+            base(PullRequestPreparationStatus::Running, None, None)
+        }
+        SessionState::Interrupted | SessionState::Failed => {
+            let error = task_result
+                .as_ref()
+                .and_then(|res| res.error.clone())
+                .or_else(|| session.state_detail.clone())
+                .unwrap_or_else(|| "Pull request preparation stopped before finishing.".to_owned());
+            base(PullRequestPreparationStatus::Failed, None, Some(error))
+        }
+        SessionState::Idle => match task_result {
+            Some(res) if res.status == TaskResultStatus::Pending => {
+                base(PullRequestPreparationStatus::Running, None, None)
+            }
+            Some(res) if res.status == TaskResultStatus::Valid => {
+                match res.value.as_ref().map(parse_prepared_draft) {
+                    Some(Ok(mut draft)) => {
+                        append_closes_issue(&mut draft.body, links);
+                        base(PullRequestPreparationStatus::Ready, Some(draft), None)
+                    }
+                    Some(Err(error)) => {
+                        base(PullRequestPreparationStatus::Failed, None, Some(error))
+                    }
+                    None => base(
+                        PullRequestPreparationStatus::Failed,
+                        None,
+                        Some("The agent didn't return a pull request draft.".to_owned()),
+                    ),
+                }
+            }
+            Some(res) => base(
+                PullRequestPreparationStatus::Failed,
+                None,
+                Some(res.error.unwrap_or_else(|| {
+                    "The agent didn't return a valid pull request draft.".to_owned()
+                })),
+            ),
+            None => base(
+                PullRequestPreparationStatus::Failed,
+                None,
+                Some("The agent didn't return a pull request draft.".to_owned()),
+            ),
+        },
+    };
+    Ok(Some(prep))
+}
+
+fn parse_prepared_draft(value: &serde_json::Value) -> Result<PullRequestDraft, String> {
+    let raw_title = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "The agent's draft is missing a title.".to_owned())?;
+    let raw_body = value
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "The agent's draft is missing a description.".to_owned())?;
+    let title = crate::naming::clean_title(raw_title).map_err(|error| error.to_string())?;
+    Ok(PullRequestDraft {
+        title,
+        body: raw_body.trim().to_owned(),
+    })
+}
+
+fn append_closes_issue(body: &mut String, links: &[StreamLink]) {
+    let issue = links.iter().find_map(|link| match &link.source {
+        LinkedSource::GithubIssue { issue, .. } => Some(issue.to_string()),
+        LinkedSource::LinearIssue { .. } => None,
+    });
+    if let Some(issue) = issue {
+        let closes = format!("Closes {issue}");
+        if !body.contains(&closes) {
+            if !body.trim().is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&closes);
+        }
+    }
 }
 
 impl Core {
