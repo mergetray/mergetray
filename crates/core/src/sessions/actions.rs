@@ -279,12 +279,18 @@ impl Core {
             let conn = self.lock()?;
             let session = store::require_session(&conn, session_id)?;
             let queued = if let Some(message_id) = message_id {
-                store::queued_messages(&conn, session_id)?
+                let named = store::queued_messages(&conn, session_id)?
                     .into_iter()
                     .find(|message| message.id == message_id)
                     .ok_or_else(|| {
                         CoreError::invalid("That queued message was already sent or removed.")
-                    })?
+                    })?;
+                if named.send_error.is_none() {
+                    return Err(CoreError::invalid(
+                        "That queued message isn't held. It is sent when its turn comes.",
+                    ));
+                }
+                named
             } else {
                 let next = store::next_queued_message(&conn, session_id)?
                     .ok_or_else(|| CoreError::invalid("No queued message is waiting."))?;
@@ -305,8 +311,9 @@ impl Core {
                     "This session is not ready for a queued message.",
                 ));
             }
+            let turns_before = store::turn_count(&conn, session_id)?;
             store::claim_queued_message(&conn, &queued.id)?;
-            (queued, store::turn_count(&conn, session_id)?)
+            (queued, turns_before)
         };
         let sent = self.send_follow_up_admitted(
             id,
@@ -330,13 +337,19 @@ impl Core {
                     }
                 }
                 Err(error) => {
-                    let delivered = matches!(
+                    let unanswered = matches!(
                         error,
                         CoreError::Codex(RpcError::Timeout { method, .. }) if method == "turn/start"
-                    ) || store::require_session(&conn, session_id)?
-                        .state
-                        .is_active()
-                        || store::turn_count(&conn, session_id)? > turns_before;
+                    ) || matches!(
+                        error,
+                        CoreError::Codex(RpcError::Closed(_) | RpcError::Protocol(_))
+                    );
+                    // If the records can't be read, assume it may have arrived.
+                    let delivered = unanswered
+                        || store::require_session(&conn, session_id)
+                            .map_or(true, |session| session.state.is_active())
+                        || store::turn_count(&conn, session_id)
+                            .map_or(true, |turns| turns > turns_before);
                     let reason = if delivered {
                         maybe_delivered(error)
                     } else {

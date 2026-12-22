@@ -1386,6 +1386,11 @@ fn an_undeliverable_queued_message_is_held_until_the_person_sends_it_again() {
         )
     };
     let send_again = || send(Actor::Human, Some(held[0].id.clone()));
+    // Naming a message that isn't held can't jump the queue.
+    let error = send(Actor::Human, Some(held[1].id.clone()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("isn't held"), "{error}");
     // A runner pass that chose this session before the message was held.
     let error = send(Actor::Automation, None).unwrap_err().to_string();
     assert!(error.contains("until a person sends it again"), "{error}");
@@ -1477,6 +1482,34 @@ fn a_queued_message_caught_mid_send_by_a_crash_is_not_sent_again_by_itself() {
     assert!(run.log("send_queued_message").is_empty());
     let held = run.session(session_id).queued_messages;
     assert_eq!(held.len(), 1);
+    let reason = held[0].send_error.as_deref().unwrap();
+    assert!(reason.contains("may already have"), "{reason}");
+}
+
+#[test]
+fn a_queued_message_lost_with_the_codex_connection_may_have_been_delivered() {
+    let h = harness();
+    let fixture = h.register_clone("lost-queue");
+    let stream = h.create("Lost queue", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "run echo one").unwrap();
+    let waiting = h.wait_for_state(session.id, SessionState::WaitingForApproval);
+    let _queued = h
+        .dispatch(Action::QueueSessionMessage {
+            session_id: session.id,
+            text: "crash_unanswered".to_owned(),
+            files: Vec::new(),
+        })
+        .unwrap();
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: waiting.approvals[0].id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+
+    let _pass = h.core.run_workflows();
+    let held = h.session(session.id).queued_messages;
     let reason = held[0].send_error.as_deref().unwrap();
     assert!(reason.contains("may already have"), "{reason}");
 }

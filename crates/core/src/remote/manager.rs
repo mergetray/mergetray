@@ -651,6 +651,9 @@ impl RemoteClientManager {
         if let Some(entry) = existing {
             let new_gen = entry.next_conn_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let (reply_tx, reply_rx) = mpsc::channel();
+            if let Ok(mut locked) = entry.state.lock() {
+                locked.fingerprint = CredentialFingerprint::from_credentials(&creds);
+            }
             entry.send_command(HostCommand::InstallPaired {
                 conn_gen: new_gen,
                 creds,
@@ -1457,7 +1460,6 @@ fn run_host_supervisor(
                     applied = CredentialFingerprint::from_credentials(&new_creds);
                     let old_client = if let Ok(mut locked) = entry.state.lock() {
                         locked.host = new_creds.host.clone();
-                        locked.fingerprint = applied.clone();
                         let prev = locked.active.replace((conn_gen, Arc::clone(&client)));
                         locked.disconnected_notice =
                             client.close_reason().map(|reason| (conn_gen, reason));
