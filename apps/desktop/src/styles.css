@@ -4313,6 +4313,13 @@ button.action-summary:hover .action-chevron {
   background: white;
 }
 
+/* Shows while the native view is hidden under a dialog, a menu or Dingus.
+   The theme's surface (white in light mode, the dark panel colour in dark
+   mode); the page fades out to this same colour before it hides. */
+.design-frame-native {
+  background: var(--surface);
+}
+
 .sessions-head {
   container: sessions-head / inline-size;
   display: flex;

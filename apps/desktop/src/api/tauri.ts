@@ -156,6 +156,7 @@ export const tauriBackend: Backend = {
   previewView: {
     open: (url, bounds) => call("preview_view_open", { url, bounds }),
     place: (bounds) => call("preview_view_place", { bounds }),
+    veil: (color) => call("preview_view_veil", { color }),
     go: (go) => call("preview_view_go", { go }),
     canvasPort: () => call("preview_canvas_port"),
     onCursor: (listener) =>

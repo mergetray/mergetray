@@ -454,6 +454,7 @@ fn main() {
             preview_canvas::preview_canvas_port,
             preview_view::preview_view_open,
             preview_view::preview_view_place,
+            preview_view::preview_view_veil,
             preview_view::preview_view_go,
             preview_view::preview_view_url,
             preview_view::preview_view_close,

@@ -9,6 +9,7 @@ import type { SessionState } from "../bindings/SessionState";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { mockBackend } from "../api/mock";
+import { PREVIEW_FADE } from "../lib/previewBounds";
 import { OracleOverlay } from "./OracleOverlay";
 import { TextArea } from "./TextArea";
 
@@ -266,6 +267,14 @@ describe("OracleOverlay", () => {
     await finishPoof();
     expect(flyoutEl()).toBeNull();
     expect(document.activeElement).toBe(fab);
+  });
+
+  it("marks the FAB and the open flyout for the Design view to fade under", () => {
+    renderOverlay();
+    const fab = host.querySelector<HTMLButtonElement>("button.oracle-fab");
+    expect(fab?.matches(`[${PREVIEW_FADE}]`)).toBe(true);
+    click(fab);
+    expect(flyoutEl()?.matches(`[${PREVIEW_FADE}]`)).toBe(true);
   });
 
   function renderOverlay() {

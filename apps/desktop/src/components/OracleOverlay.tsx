@@ -428,6 +428,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       <button
         ref={fabRef}
         type="button"
+        data-preview-fade=""
         className={`oracle-fab${shown ? " oracle-fab-open" : ""}${dragging ? " oracle-fab-dragging" : ""}${working ? " oracle-fab-working" : ""}${needsYou ? " oracle-fab-needs-you" : ""}`}
         data-status={fabStatus}
         style={{
@@ -579,6 +580,7 @@ function OracleFlyout({
       tabIndex={-1}
       className="oracle-flyout"
       aria-label="Dingus the Oracle"
+      data-preview-fade=""
       style={{
         left: `${String(box.left)}px`,
         top: `${String(box.top)}px`,
