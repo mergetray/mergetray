@@ -13,6 +13,7 @@ function repositoryView(
   return {
     health: "ok",
     codexConfigTrusted,
+    servers: [],
     repository: {
       id: "repo-1",
       repo: { owner: "acme", name: "widgets" },
@@ -23,9 +24,6 @@ function repositoryView(
       checksCommand: "",
       excludedFiles: [],
       mergeMethod: null,
-      previewCommand: "",
-      previewTeardownCommand: "",
-      previewUrl: "",
       previewUnavailable: "",
       agentConfigTrusted,
     },

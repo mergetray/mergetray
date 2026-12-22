@@ -61,6 +61,13 @@ pub(crate) fn attach_to_view(
     })
 }
 
+impl ToolsMenu {
+    /// The `View` menu itself.
+    pub(crate) const fn view(&self) -> &Submenu<tauri::Wry> {
+        &self.view
+    }
+}
+
 /// A label shown as written: a lone `&` would mark a mnemonic and vanish.
 fn menu_label(label: &str) -> String {
     label.replace('&', "&&")

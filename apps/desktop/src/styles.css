@@ -55,6 +55,8 @@
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px rgb(0 0 0 / 0.08);
   --titlebar-height: 46px;
   --sidebar-width: 264px;
+  /* The app's page zoom (View → Zoom In and Zoom Out), set from Rust. */
+  --app-zoom: 1;
 
   --syntax-comment: #616168;
   --syntax-keyword: #8250df;
@@ -306,8 +308,9 @@
   padding-left: 12px;
 }
 
+/* Room for the macOS window buttons, which keep their size at any zoom. */
 .app-overlay .app-chrome {
-  padding-left: 80px;
+  padding-left: calc(80px / var(--app-zoom));
 }
 
 .app:not(.app-sidebar-hidden) .app-chrome {
@@ -714,7 +717,7 @@
 }
 
 .app-overlay .sidebar-chrome {
-  padding-left: 70px;
+  padding-left: calc(70px / var(--app-zoom));
 }
 
 /* The first thing in the sidebar; with the sidebar's 4px gap, 12px above
@@ -4210,6 +4213,26 @@ button.action-summary:hover .action-chevron {
   align-self: stretch;
 }
 
+/* Detecting, the server table, and a starting or running server: the module
+   stays above them, scaled into whatever height they leave, so they always
+   show in full. `safe` keeps the top reachable when they alone are taller
+   than the tab. */
+.preview-stage {
+  justify-content: safe center;
+  min-height: 0;
+}
+
+.preview-stage > .exploded-module-fill,
+.preview-stage > .exploded-fallback-fill {
+  flex: 1 1 0;
+  align-self: stretch;
+  min-height: 0;
+}
+
+.preview-stage > :not(.exploded-module-fill, .exploded-fallback-fill) {
+  flex: none;
+}
+
 .preview-empty strong {
   margin-top: 8px;
   color: var(--text);
@@ -4311,6 +4334,13 @@ button.action-summary:hover .action-chevron {
   min-height: 320px;
   border: 1px solid var(--border);
   background: white;
+}
+
+/* Shows while the native view is hidden under a dialog, a menu or Dingus.
+   The theme's surface (white in light mode, the dark panel colour in dark
+   mode); the page fades out to this same colour before it hides. */
+.design-frame-native {
+  background: var(--surface);
 }
 
 .sessions-head {
@@ -6059,7 +6089,7 @@ button.action-summary:hover .action-chevron {
 .conversation {
   display: flex;
   flex-direction: column;
-  gap: 44px;
+  gap: 32px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -6072,11 +6102,24 @@ button.action-summary:hover .action-chevron {
   min-width: 0;
 }
 
+/* A turn's date sits midway between the turn before and its prompt. */
 .turn-date {
-  margin: 6px 0;
+  margin: 0 0 14px;
   color: var(--text-faint);
   text-align: center;
   font-size: 11px;
+}
+
+/* When the turn finished: after the reply's actions, or alone if it has none. */
+.reply-time,
+.turn-finished {
+  color: var(--text-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.reply-time {
+  margin-left: 2px;
 }
 
 .session-conversation .message {
@@ -10641,6 +10684,7 @@ button.overview-context:hover {
 .website-demo .conversation .reply-actions,
 .website-demo .conversation .transcript-pending,
 .website-demo .conversation-turn .turn-date,
+.website-demo .conversation-turn .turn-finished,
 .website-demo time:empty,
 .website-demo .cc-time:empty,
 .website-demo dd:empty,
@@ -15342,4 +15386,126 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-resize-nw.oracle-resize-corner::after {
   --oracle-grip-angle: 315deg;
+}
+
+/* The setup agent's open approval, answered from the Design tab. Capped so a long command or
+   several cards scroll inside it (.session-pending scrolls) rather than squeezing the page. */
+.preview-approvals {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 60%;
+  padding: 12px;
+}
+
+.server-table {
+  table-layout: fixed;
+}
+
+.server-table td {
+  padding: 6px 8px;
+  vertical-align: middle;
+}
+
+.server-table td > *,
+.server-table td input {
+  width: 100%;
+  min-width: 0;
+}
+
+.server-table th {
+  padding: 9px 8px;
+}
+
+.server-table th:first-child {
+  width: 20%;
+}
+
+.server-table th:last-child {
+  width: 44px;
+}
+
+/* ---- Design servers -------------------------------------------------------- */
+
+.server-switch {
+  display: inline-flex;
+  max-width: 10rem;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-faint);
+  opacity: 0.6;
+}
+
+.server-dot[data-state="running"] {
+  background: var(--done);
+  opacity: 1;
+}
+
+.server-dot[data-state="starting"] {
+  background: var(--done);
+  opacity: 1;
+  animation: server-dot-pulse 1.2s ease-in-out infinite;
+}
+
+.server-dot[data-state="cleanup_required"] {
+  background: var(--danger);
+  opacity: 1;
+}
+
+@keyframes server-dot-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .server-dot[data-state="starting"] {
+    animation: none;
+  }
+}
+
+.server-list {
+  width: min(100%, 720px);
+  color: var(--text);
+  text-align: left;
+}
+
+.server-list tr[aria-current="true"] .server-list-name {
+  font-weight: 600;
+}
+
+.server-list td:first-child {
+  white-space: nowrap;
+}
+
+.server-list-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.server-list-command {
+  max-width: 320px;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-list td:last-child {
+  width: 1%;
+  text-align: right;
 }

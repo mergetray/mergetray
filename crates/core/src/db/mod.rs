@@ -45,7 +45,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0016_telemetry_install_id.sql"),
     include_str!("migrations/0017_semi_automatic_fix_sessions.sql"),
     include_str!("migrations/0018_prepare_pr_step.sql"),
-    include_str!("migrations/0019_queued_message_send_state.sql"),
+    include_str!("migrations/0019_repository_servers.sql"),
+    include_str!("migrations/0020_pull_request_summaries.sql"),
+    include_str!("migrations/0021_queued_message_send_state.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -239,7 +241,7 @@ pub(crate) fn parse_json<T: DeserializeOwned>(index: usize, text: &str) -> rusql
 
 // ---- repositories ----------------------------------------------------------------
 
-pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_command, preview_unavailable, preview_teardown_command, preview_url, agent_config_trusted";
+pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_unavailable, agent_config_trusted";
 
 pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
     Ok(Repository {
@@ -261,11 +263,8 @@ pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository>
             .get::<_, Option<String>>(9)?
             .as_deref()
             .and_then(crate::pulls::MergeMethod::from_name),
-        preview_command: row.get(10)?,
-        preview_unavailable: row.get(11)?,
-        preview_teardown_command: row.get(12)?,
-        preview_url: row.get(13)?,
-        agent_config_trusted: row.get(14)?,
+        preview_unavailable: row.get(10)?,
+        agent_config_trusted: row.get(11)?,
     })
 }
 
@@ -293,15 +292,12 @@ pub(crate) fn update_repository_commands(
     repository: &Repository,
 ) -> Result<(), CoreError> {
     let _rows = conn.execute(
-        "UPDATE repositories SET launch_command = ?2, checks_command = ?3, preview_command = ?4, preview_unavailable = ?5, preview_teardown_command = ?6, preview_url = ?7 WHERE id = ?1",
+        "UPDATE repositories SET launch_command = ?2, checks_command = ?3, preview_unavailable = ?4 WHERE id = ?1",
         params![
             repository.id,
             repository.launch_command,
             repository.checks_command,
-            repository.preview_command,
             repository.preview_unavailable,
-            repository.preview_teardown_command,
-            repository.preview_url
         ],
     )?;
     Ok(())
@@ -1907,5 +1903,151 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    fn heavy_pr_snapshot_json(number: u32, state: &str) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": format!("PR #{number}"),
+            "body": "x".repeat(4096),
+            "url": format!("https://github.com/acme/widgets/pull/{number}"),
+            "state": state,
+            "isDraft": false,
+            "headBranch": format!("branch-{number}"),
+            "headSha": format!("sha-{number}"),
+            "baseBranch": "main",
+            "author": "alice",
+            "viewerIsAuthor": true,
+            "reviewRequestedFromViewer": false,
+            "approvedBy": ["bob"],
+            "changesRequestedBy": [],
+            "reviewRequestedFrom": [],
+            "reviewThreads": [{"id": "t1", "resolved": false, "outdated": false, "body": "note", "createdAt": "", "comments": 1}],
+            "checks": {"state": "passing", "passed": 1, "failed": 0, "pending": 0, "failing": [], "runs": []},
+            "mergeable": "mergeable",
+            "mergeState": "clean",
+            "autoMerge": false,
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 1,
+            "files": [{"path": "src/lib.rs", "additions": 10, "deletions": 2}],
+            "updatedAt": "2026-05-01T00:00:00Z",
+            "timeline": [{"kind": "comment", "text": "hi", "occurredAt": "", "body": "long comment"}],
+            "deployments": [{"environment": "preview", "state": "active", "url": null, "sha": "sha", "creator": null, "updatedAt": ""}],
+            "avatars": {"alice": "https://example.com/a.png"}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn migration_0020_backfills_and_tracks_pull_request_summaries() {
+        let mut conn = connection_at_version(19);
+        for stream in [
+            "stream-open",
+            "stream-merged",
+            "stream-closed",
+            "stream-moved",
+        ] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                    [stream],
+                )
+                .unwrap();
+        }
+        for (id, stream, number, state) in [
+            ("pr-open", "stream-open", 1, "open"),
+            ("pr-merged", "stream-merged", 2, "merged"),
+            ("pr-closed", "stream-closed", 3, "closed"),
+        ] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                     VALUES (?1, ?2, 'acme', 'widgets', ?3, ?4, ?5, 100, ?3)",
+                    params![id, stream, number, state, heavy_pr_snapshot_json(number, state)],
+                )
+                .unwrap();
+        }
+
+        migrate(&mut conn).unwrap();
+
+        let summary_ids = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT pull_request_id FROM pull_request_summaries ORDER BY created_at")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        // Backfill includes merged & closed PRs and omits open PRs.
+        assert_eq!(summary_ids(&conn), vec!["pr-merged", "pr-closed"]);
+
+        // Heavy fields are stripped while summary fields remain intact.
+        let merged_summary: serde_json::Value = json_row(
+            &conn,
+            "SELECT summary_json FROM pull_request_summaries WHERE pull_request_id = ?1",
+            "pr-merged",
+        );
+        assert_eq!(merged_summary["number"], 2);
+        assert_eq!(merged_summary["headBranch"], "branch-2");
+        assert_eq!(merged_summary["approvedBy"], serde_json::json!(["bob"]));
+        for heavy in [
+            "body",
+            "reviewThreads",
+            "timeline",
+            "files",
+            "deployments",
+            "avatars",
+        ] {
+            assert!(
+                merged_summary.get(heavy).is_none(),
+                "summary_json should omit {heavy}"
+            );
+        }
+
+        // Transitioning open -> merged populates pull_request_summaries.
+        let _rows = conn
+            .execute(
+                "UPDATE pull_requests SET state = 'merged', snapshot_json = ?2, fetched_at = 200 WHERE id = 'pr-open'",
+                params!["pr-open", heavy_pr_snapshot_json(1, "merged")],
+            )
+            .unwrap();
+        assert_eq!(
+            summary_ids(&conn),
+            vec!["pr-open", "pr-merged", "pr-closed"]
+        );
+
+        // Moving stream_id updates pull_request_summaries.
+        let _rows = conn
+            .execute(
+                "UPDATE pull_requests SET stream_id = 'stream-moved' WHERE id = 'pr-merged'",
+                [],
+            )
+            .unwrap();
+        let moved_stream: String = conn
+            .query_row(
+                "SELECT stream_id FROM pull_request_summaries WHERE pull_request_id = 'pr-merged'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved_stream, "stream-moved");
+
+        // Reopening a closed PR removes it from pull_request_summaries.
+        let _rows = conn
+            .execute(
+                "UPDATE pull_requests SET state = 'open', snapshot_json = ?1 WHERE id = 'pr-closed'",
+                params![heavy_pr_snapshot_json(3, "open")],
+            )
+            .unwrap();
+        assert_eq!(summary_ids(&conn), vec!["pr-open", "pr-merged"]);
+
+        // Deleting a PR removes its summary row even when foreign_keys = OFF.
+        let _rows = conn
+            .execute("DELETE FROM pull_requests WHERE id = 'pr-open'", [])
+            .unwrap();
+        assert_eq!(summary_ids(&conn), vec!["pr-merged"]);
     }
 }

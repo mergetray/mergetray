@@ -12,6 +12,7 @@ import {
 
 import { buildAura } from "./aura";
 import { createBlur } from "./blur";
+import { createBounce } from "./bounce";
 import { createFade } from "./fade";
 import { blendPose, callFlare, callPose, idlePose, thinkPose } from "./idle";
 import { buildDingus } from "./model";
@@ -26,6 +27,9 @@ const FIELD_OF_VIEW = 18;
 const IDLE_FRAME_MS = 1000 / 24;
 /** He may call for you for hours, so that's kept cheap too. */
 const CALL_FRAME_MS = 1000 / 30;
+/** How high his click bounce takes him, and how far it squashes him, in scene units. */
+const BOUNCE_HEIGHT = 0.34;
+const BOUNCE_SQUASH = 0.1;
 /** How long the motion blur's shutter stays open: a little over a frame, for a soft smear. */
 const SHUTTER_SECONDS = 0.024;
 /** The most moments blurred together. Fewer when he's drawn far larger than the app ever does. */
@@ -36,7 +40,10 @@ const MAX_MOMENTS_LARGE = 9;
 export type DingusMood = "idle" | "thinking" | "calling";
 
 export interface DingusHandle {
-  whirl: () => void;
+  /** `turns` full turns a random way round, unless he's already turning. */
+  whirl: (turns: number) => void;
+  /** A hop or two on the spot, on top of any turn under way. */
+  bounce: () => void;
   setMood: (mood: DingusMood) => void;
   dispose: () => void;
 }
@@ -78,14 +85,29 @@ export function createDingusScene(shadowSize = 1024) {
     /**
      * Moves him on to `seconds`. `thinking` and `calling` say how far he is into
      * each mood, from 0 to 1. While he thinks, `leap` (0 to 1) lifts him as he whirls.
+     * `bounce` is his click bounce (see `createBounce`), added on top of the rest.
      */
     animate(
       seconds: number,
-      { thinking, calling, leap }: { thinking: number; calling: number; leap: number },
+      {
+        thinking,
+        calling,
+        leap,
+        bounce,
+      }: {
+        thinking: number;
+        calling: number;
+        leap: number;
+        bounce: { hop: number; squash: number };
+      },
     ) {
       const waiting = blendPose(idlePose(seconds), thinkPose(seconds), thinking);
       const pose = blendPose(waiting, callPose(seconds), calling);
-      model.express({ ...pose, hop: pose.hop + 0.14 * leap * thinking });
+      model.express({
+        ...pose,
+        hop: pose.hop + 0.14 * leap * thinking + BOUNCE_HEIGHT * bounce.hop,
+        squash: pose.squash + BOUNCE_SQUASH * bounce.squash,
+      });
       aura.glow(seconds, thinking, calling, callFlare(seconds));
     },
     /** Takes the color he calls you in from the theme `element` is in. */
@@ -166,6 +188,7 @@ export async function mountDingus(
   const still = window.matchMedia("(prefers-reduced-motion: reduce)");
   const stage = createDingusScene();
   const spin = createSpin();
+  const bounce = createBounce();
   const canvas = renderer.domElement;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = PCFShadowMap;
@@ -205,11 +228,13 @@ export async function mountDingus(
       thinking: thinking.value(),
       calling: calling.value(),
       leap: spin.leap(),
+      bounce: bounce.now(),
     });
     stage.render(renderer, rate);
   };
   const tick = (now: number) => {
-    const busy = spin.moving() || speed > 0.05 || thinking.value() > 0 || calling.fading();
+    const busy =
+      spin.moving() || bounce.moving() || speed > 0.05 || thinking.value() > 0 || calling.fading();
     const wait = calling.value() > 0 ? CALL_FRAME_MS : IDLE_FRAME_MS;
     if (!busy && now - drawn < wait - 4) {
       frame = requestAnimationFrame(tick);
@@ -225,10 +250,12 @@ export async function mountDingus(
     // Ease the speed, so the star swings rather than snaps.
     speed += (Math.abs(rate) - speed) * Math.min(1, dt * 8);
     angle = next;
+    bounce.step(dt);
     thinking.step(mood === "thinking", dt);
     calling.step(mood === "calling", dt);
     if (!spin.moving() && speed <= 0.05) speed = 0;
-    const moving = spin.moving() || speed > 0 || thinking.value() > 0 || calling.value() > 0;
+    const moving =
+      spin.moving() || bounce.moving() || speed > 0 || thinking.value() > 0 || calling.value() > 0;
     idle += dt;
     draw();
     frame = moving || fidgeting() ? requestAnimationFrame(tick) : null;
@@ -246,10 +273,11 @@ export async function mountDingus(
       if (frame !== null) cancelAnimationFrame(frame);
       frame = null;
       [idle, angle, speed, rate] = [0, 0, 0, 0];
+      bounce.stop();
       thinking.set(mood === "thinking");
       calling.set(mood === "calling");
       draw();
-    } else if (mood !== "idle" || spin.moving() || fidgeting()) wake();
+    } else if (mood !== "idle" || spin.moving() || bounce.moving() || fidgeting()) wake();
   };
   // The theme changes rarely, so its color is read on a mood or theme change, not every frame.
   const themes = new MutationObserver(() => {
@@ -263,9 +291,14 @@ export async function mountDingus(
   refresh();
 
   return {
-    whirl() {
+    whirl(turns) {
       if (still.matches) return;
-      spin.whirl();
+      spin.whirl(turns);
+      wake();
+    },
+    bounce() {
+      if (still.matches) return;
+      bounce.start();
       wake();
     },
     setMood(next) {

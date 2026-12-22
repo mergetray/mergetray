@@ -127,3 +127,7 @@ id_type!(CodeReviewId);
 id_type!(ReviewReplyId);
 id_type!(ContextProposalId);
 id_type!(ContextCommentId);
+id_type!(
+    /// Identifies one of a repository's servers: a command that serves a web page.
+    ServerId
+);

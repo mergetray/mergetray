@@ -152,11 +152,12 @@ Provider permission to invoke a tool cannot approve the proposed change.
   to enable or resume a workflow, edit an enabled workflow, archive a stream
   workflow, or change what starts an enabled workflow. That last case covers
   editing its trigger and adding, editing or resuming a trigger source.
-  Saving preview setup (including an unavailable reason)
-  uses the same path. The handler turns `WorkflowApprovalRequired` into a
+  Saving preview setup (a list of named servers, a single command, or an
+  unavailable reason) uses the same path; the card shows the servers before
+  and after. The handler turns `WorkflowApprovalRequired` into a
   proposal during an active turn. Acceptance checks the saved prior state
   and applies the action as a human. If stale, decline and request a fresh
-  proposal. Saving setup does not launch the preview.
+  proposal. Saving setup does not start any server.
 - [Context images](../crates/core/src/context_images.rs) inside the session's
   own worktree can copy directly (including into another stream in scope via
   `streamId`, preserving per-stream image storage). For an outside image, after

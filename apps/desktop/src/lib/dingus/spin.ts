@@ -1,5 +1,6 @@
 const TAU = Math.PI * 2;
-const WHIRL_SECONDS = 1.2;
+/** How long a whirl of `turns` takes when asked for: more turns go faster. */
+const whirlSeconds = (turns: number) => 0.9 + 0.25 * turns;
 /**
  * The whirls he breaks into while thinking, in order. More turns take barely
  * longer, so he spins faster.
@@ -29,9 +30,9 @@ export function createSpin(random: () => number = Math.random) {
 
   return {
     moving: () => thinking || whirling !== null,
-    /** One full turn, unless he's already turning. */
-    whirl() {
-      whirling ??= { turns: way(), seconds: WHIRL_SECONDS, elapsed: 0 };
+    /** `turns` full turns, a random way round, unless he's already turning. */
+    whirl(turns: number) {
+      whirling ??= { turns: turns * way(), seconds: whirlSeconds(turns), elapsed: 0 };
     },
     /** While on, he breaks into a fast whirl every few seconds. */
     think(on: boolean) {

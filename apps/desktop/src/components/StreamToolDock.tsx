@@ -56,6 +56,7 @@ import {
 } from "../lib/dockGap";
 import { clippedTabIndices, snapTabScrollLeft } from "../lib/dockTabs";
 import { isNode, isPointerEvent, windowOf } from "../lib/realms";
+import { listenForZoomKeys } from "../lib/zoom";
 import { addToolMenuOwner, syncActiveToolMenu, type ToolMenuOwner } from "../lib/toolMenuSync";
 import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import {
@@ -597,6 +598,7 @@ function undockPanel(from: DockviewApi, panelId: string, at?: { x: number; y: nu
   openPanelWindow(
     { first: panelId, from },
     {
+      sizedInPage: true,
       ...(at
         ? { left: at.x, top: at.y }
         : {
@@ -616,12 +618,23 @@ function undockPanel(from: DockviewApi, panelId: string, at?: { x: number; y: nu
  */
 function openPanelWindow(
   fill: PanelWindow["fill"],
-  place: { left: number; top: number; width: number; height: number; from?: string },
+  place: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    from?: string;
+    /** The size is the panel's in the page, which the app's zoom scales. */
+    sizedInPage?: boolean;
+  },
 ) {
   const id = newPanelWindowId();
+  // The app converts to points (`panel_window.rs`): a spot in `from` and a
+  // size marked `units=page` are in the page's CSS pixels.
   const query = new URLSearchParams({
     window: id,
     ...(place.from === undefined ? {} : { from: place.from }),
+    ...(place.sizedInPage === true ? { units: "page" } : {}),
     left: String(Math.round(place.left)),
     top: String(Math.round(place.top)),
   });
@@ -644,6 +657,11 @@ function openPanelWindow(
     () => {
       openingWindows.delete(label);
       dressPanelWindow(panelWindow, "");
+      const view = panelWindow.document.defaultView;
+      if (view)
+        listenForZoomKeys(view, (step) => {
+          void backend.zoom(step);
+        });
       const doc = panelWindow.document;
       const container = doc.createElement("div");
       container.className = "stream-tool-window-root";
