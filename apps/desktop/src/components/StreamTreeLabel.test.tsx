@@ -36,12 +36,23 @@ async function baseSummary(): Promise<StreamSummary> {
   };
 }
 
-function mount(summary: StreamSummary): HTMLElement {
+function mount(
+  summary: StreamSummary,
+  props?: { deviceLabel?: string | null; offlineDevice?: string | null; showNextAction?: boolean },
+): HTMLElement {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
   act(() => {
-    root.render(<StreamTreeLabel summary={summary} showNextAction onClick={() => undefined} />);
+    root.render(
+      <StreamTreeLabel
+        summary={summary}
+        showNextAction={props?.showNextAction ?? true}
+        {...(props?.deviceLabel === undefined ? {} : { deviceLabel: props.deviceLabel })}
+        {...(props?.offlineDevice === undefined ? {} : { offlineDevice: props.offlineDevice })}
+        onClick={() => undefined}
+      />,
+    );
   });
   return host;
 }
@@ -154,4 +165,36 @@ it("shows no outline circle when the stream has a status marker", async () => {
 
   const host = mount(summary);
   expect(host.querySelector(".tree-dot-empty")).toBeNull();
+});
+
+it("shows a small device label on non-local streams and omits it on local streams", async () => {
+  const summary = await baseSummary();
+
+  const localHost = mount(summary, { deviceLabel: null });
+  expect(localHost.querySelector(".tree-device")).toBeNull();
+
+  const remoteHost = mount(summary, { deviceLabel: "Studio" });
+  expect(remoteHost.querySelector(".tree-device")?.textContent).toBe("Studio");
+});
+
+it("renders offline streams with '<device> is offline' and suppresses live status spinners/pulses", async () => {
+  const summary = await baseSummary();
+  summary.status.execution = [
+    {
+      sessionId: "sess-working",
+      provider: "codex",
+      state: "working",
+      purpose: null,
+      pullRequest: null,
+    },
+  ];
+
+  const host = mount(summary, {
+    deviceLabel: "Studio",
+    offlineDevice: "Studio",
+    showNextAction: false,
+  });
+  expect(host.querySelector(".tree-offline")?.textContent).toBe("Studio is offline");
+  expect(host.querySelector(".tree-dot .status-dot-pulse")).toBeNull();
+  expect(host.querySelector(".tree-dot .status-spinner")).toBeNull();
 });

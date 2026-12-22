@@ -5,6 +5,8 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { backend } from "../api";
+import { useTerminalDevice } from "../api/queries";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { TerminalId } from "../bindings/TerminalId";
 import { droppedPathsText } from "../lib/droppedPaths";
 import { windowOf } from "../lib/realms";
@@ -13,6 +15,8 @@ interface TerminalViewProps {
   terminalId: TerminalId;
   /** False for an ended session: output only, no input. */
   interactive: boolean;
+  /** Explicit remote device override; defaults to the terminal's owning stream device. */
+  deviceId?: DeviceId;
   /** Called when the shell ends, with its exit code when it has one. */
   onExit?: (code: number | null) => void;
 }
@@ -95,7 +99,9 @@ function themeFromCss(): ITheme {
  * An xterm.js view of a terminal owned by the Rust core. The shell keeps
  * running when this view unmounts; remounting reattaches and replays scrollback.
  */
-export function TerminalView({ terminalId, interactive, onExit }: TerminalViewProps) {
+export function TerminalView({ terminalId, interactive, deviceId, onExit }: TerminalViewProps) {
+  const resolvedDeviceId = useTerminalDevice(terminalId);
+  const targetDevice = deviceId ?? resolvedDeviceId;
   const container = useRef<HTMLDivElement>(null);
   const [dropTarget, setDropTarget] = useState(false);
   // Read when the shell ends, so a new callback doesn't reattach the terminal.
@@ -133,37 +139,54 @@ export function TerminalView({ terminalId, interactive, onExit }: TerminalViewPr
 
     let disposed = false;
     let token: number | null = null;
-    void backend
-      .attachTerminal(terminalId, (event) => {
-        if (disposed) return;
-        if (event.type === "output") {
-          terminal.write(decodeBase64(event.data));
-        } else {
-          const code = event.code === null ? "" : ` (exit code ${event.code})`;
-          terminal.write(`\r\n\x1b[2m[session ended${code}]\x1b[0m\r\n`);
-          exitHandler.current?.(event.code);
-        }
-      })
+    const onEvent = (event: import("../bindings/TerminalEvent").TerminalEvent) => {
+      if (disposed) return;
+      if (event.type === "output") {
+        terminal.write(decodeBase64(event.data));
+      } else {
+        const code = event.code === null ? "" : ` (exit code ${event.code})`;
+        terminal.write(`\r\n\x1b[2m[session ended${code}]\x1b[0m\r\n`);
+        exitHandler.current?.(event.code);
+      }
+    };
+    void (
+      targetDevice === undefined
+        ? backend.attachTerminal(terminalId, onEvent)
+        : backend.attachTerminal(terminalId, onEvent, targetDevice)
+    )
       .then((attached) => {
         token = attached;
-        if (disposed && attached !== null) void backend.detachTerminal(terminalId, attached);
-      });
+        if (disposed && attached !== null) {
+          void (targetDevice === undefined
+            ? backend.detachTerminal(terminalId, attached)
+            : backend.detachTerminal(terminalId, attached, targetDevice));
+        }
+      })
+      .catch(() => undefined);
 
     let resizeTimer: number | undefined;
     const subscriptions = [
       terminal.onData((data) => {
-        if (inputEnabled.current) void backend.writeTerminal(terminalId, data);
+        if (inputEnabled.current) {
+          void (targetDevice === undefined
+            ? backend.writeTerminal(terminalId, data)
+            : backend.writeTerminal(terminalId, data, targetDevice));
+        }
       }),
       terminal.onResize(({ rows, cols }) => {
         if (!inputEnabled.current) return;
         window.clearTimeout(resizeTimer);
         resizeTimer = window.setTimeout(() => {
-          void backend.resizeTerminal(terminalId, rows, cols);
+          void (targetDevice === undefined
+            ? backend.resizeTerminal(terminalId, rows, cols)
+            : backend.resizeTerminal(terminalId, rows, cols, targetDevice));
         }, RESIZE_SHELL_AFTER_MS);
       }),
     ];
     if (inputEnabled.current) {
-      void backend.resizeTerminal(terminalId, terminal.rows, terminal.cols);
+      void (targetDevice === undefined
+        ? backend.resizeTerminal(terminalId, terminal.rows, terminal.cols)
+        : backend.resizeTerminal(terminalId, terminal.rows, terminal.cols, targetDevice));
       terminal.focus();
     }
 
@@ -239,11 +262,15 @@ export function TerminalView({ terminalId, interactive, onExit }: TerminalViewPr
       stopFileDrag?.();
       element.removeEventListener("paste", onPaste, { capture: true });
       setDropTarget(false);
-      if (token !== null) void backend.detachTerminal(terminalId, token);
+      if (token !== null) {
+        void (targetDevice === undefined
+          ? backend.detachTerminal(terminalId, token)
+          : backend.detachTerminal(terminalId, token, targetDevice));
+      }
       view.current = null;
       terminal.dispose();
     };
-  }, [terminalId]);
+  }, [terminalId, targetDevice]);
 
   // xterm's fit measures its parent's box, padding included, so the padding
   // lives on the outer frame and xterm gets an unpadded host of its own.

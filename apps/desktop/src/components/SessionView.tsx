@@ -24,6 +24,7 @@ import { arrived, isArriving } from "../lib/sessionLaunch";
 
 import { apiErrorOf, backend } from "../api";
 import {
+  useSessionDevice,
   useSessionSuggestion,
   queryKeys,
   requestStateRefresh,
@@ -157,6 +158,7 @@ const EMPTY_LIVE_STORE: LiveStore = {
 
 function useLiveTranscriptStore(sessionId: string): LiveStore {
   const client = useQueryClient();
+  const deviceId = useSessionDevice(sessionId);
   // One store per sessionId so streaming updates only re-render subscribed turns.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const store = useMemo(() => createLiveStore(), [sessionId]);
@@ -198,70 +200,83 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
       next.delete(key);
       return next;
     };
-    const key = queryKeys.session(sessionId);
-    void backend
-      .attachSession(sessionId, (event) => {
-        if (disposed) return;
-        switch (event.type) {
-          case "snapshot":
-            cancelFlush();
-            pendingDeltas.clear();
+    const key = queryKeys.session(sessionId, deviceId);
+    const onEvent = (event: import("../bindings/SessionEvent").SessionEvent) => {
+      if (disposed) return;
+      switch (event.type) {
+        case "snapshot":
+          cancelFlush();
+          pendingDeltas.clear();
+          store.update((current) => ({
+            ...current,
+            streaming: new Map(event.streaming.map((entry) => [entry.itemId, entry.text])),
+          }));
+          break;
+        case "item_started":
+          if (event.item.type === "agent_message") {
+            store.update((current) =>
+              current.streaming.has(event.itemId)
+                ? current
+                : { ...current, streaming: new Map(current.streaming).set(event.itemId, "") },
+            );
+          } else {
             store.update((current) => ({
               ...current,
-              streaming: new Map(event.streaming.map((entry) => [entry.itemId, entry.text])),
+              running: new Map(current.running).set(event.itemId, event.item),
             }));
-            break;
-          case "item_started":
-            if (event.item.type === "agent_message") {
-              store.update((current) =>
-                current.streaming.has(event.itemId)
-                  ? current
-                  : { ...current, streaming: new Map(current.streaming).set(event.itemId, "") },
-              );
-            } else {
-              store.update((current) => ({
-                ...current,
-                running: new Map(current.running).set(event.itemId, event.item),
-              }));
-            }
-            break;
-          case "agent_delta":
-            pendingDeltas.set(event.itemId, (pendingDeltas.get(event.itemId) ?? "") + event.delta);
-            scheduleFlush();
-            break;
-          case "item_completed":
-            pendingDeltas.delete(event.record.itemId);
-            if (pendingDeltas.size === 0) cancelFlush();
-            store.update((current) => {
-              const streaming = without(current.streaming, event.record.itemId);
-              const running = without(current.running, event.record.itemId);
-              return streaming === current.streaming && running === current.running
-                ? current
-                : { streaming, running };
-            });
-            client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
-              old && !old.items.some((record) => record.itemId === event.record.itemId)
-                ? { ...old, items: [...old.items, event.record] }
-                : old,
-            );
-            break;
-          case "changed":
-            // Session state also drives the sidebar and the stream's next step.
-            requestStateRefresh(client);
-            break;
-        }
-      })
+          }
+          break;
+        case "agent_delta":
+          pendingDeltas.set(event.itemId, (pendingDeltas.get(event.itemId) ?? "") + event.delta);
+          scheduleFlush();
+          break;
+        case "item_completed":
+          pendingDeltas.delete(event.record.itemId);
+          if (pendingDeltas.size === 0) cancelFlush();
+          store.update((current) => {
+            const streaming = without(current.streaming, event.record.itemId);
+            const running = without(current.running, event.record.itemId);
+            return streaming === current.streaming && running === current.running
+              ? current
+              : { streaming, running };
+          });
+          client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
+            old && !old.items.some((record) => record.itemId === event.record.itemId)
+              ? { ...old, items: [...old.items, event.record] }
+              : old,
+          );
+          break;
+        case "changed":
+          // Session state also drives the sidebar and the stream's next step.
+          requestStateRefresh(client);
+          break;
+      }
+    };
+    void (
+      deviceId === undefined
+        ? backend.attachSession(sessionId, onEvent)
+        : backend.attachSession(sessionId, onEvent, deviceId)
+    )
       .then((attached) => {
         token = attached;
-        if (disposed) void backend.detachSession(sessionId, attached);
-      });
+        if (disposed) {
+          void (deviceId === undefined
+            ? backend.detachSession(sessionId, attached)
+            : backend.detachSession(sessionId, attached, deviceId));
+        }
+      })
+      .catch(() => undefined);
     return () => {
       disposed = true;
       cancelFlush();
       pendingDeltas.clear();
-      if (token !== null) void backend.detachSession(sessionId, token);
+      if (token !== null) {
+        void (deviceId === undefined
+          ? backend.detachSession(sessionId, token)
+          : backend.detachSession(sessionId, token, deviceId));
+      }
     };
-  }, [sessionId, client, store]);
+  }, [sessionId, deviceId, client, store]);
 
   return store;
 }

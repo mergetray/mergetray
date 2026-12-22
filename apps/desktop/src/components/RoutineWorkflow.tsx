@@ -1,4 +1,4 @@
-import { useAttachedWorkflows } from "../api/queries";
+import { useAttachedWorkflows, useStreamDeviceContext } from "../api/queries";
 import type { AttachedWorkflowSummary } from "../bindings/AttachedWorkflowSummary";
 import type { ReadinessCategory } from "../bindings/ReadinessCategory";
 import type { SessionId } from "../bindings/SessionId";
@@ -79,7 +79,8 @@ export function RoutineWorkflow({
   activeSession: SessionId | null;
   onOpenSession: (id: SessionId) => void;
 }) {
-  const workflows = useAttachedWorkflows();
+  const deviceId = useStreamDeviceContext();
+  const workflows = useAttachedWorkflows(deviceId);
   const active = ACTIVE.has(run.status);
   const now = active
     ? run.definition.nodes.find((node) => node.id === run.cursor)?.label

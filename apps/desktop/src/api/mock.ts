@@ -224,6 +224,11 @@ function notifyRemoteConnectionChanged(deviceId: DeviceId, state: RemoteConnecti
   for (const listener of remoteConnectionListeners) listener(change);
 }
 
+/** Mock remote hosts have no streams, pull requests, or repositories of their own. */
+function isMockRemote(deviceId: DeviceId | undefined): boolean {
+  return deviceId !== undefined && deviceId !== deviceIdentity.id;
+}
+
 function mockConnectionStatusOf(
   host: RemoteAccessState["remoteHosts"][number],
 ): RemoteHostConnectionStatus {
@@ -7956,7 +7961,8 @@ export const mockBackend: Backend = {
       },
     })),
   updateStatus: () => delay(() => structuredClone(updateStatus)),
-  listRepositories: () => delay(() => repositories.map((view) => ({ ...view }))),
+  listRepositories: (deviceId) =>
+    delay(() => (isMockRemote(deviceId) ? [] : repositories.map((view) => ({ ...view })))),
   listMergeMethods: () =>
     delay(() => ({
       allowed: MOCK_MERGE_METHODS,
@@ -7974,8 +7980,12 @@ export const mockBackend: Backend = {
       }, 1500);
     }),
   listReviewers: () => delay(() => ["hubot", "mona", "octocat"]),
-  listPullRequests: () => delay(() => mockPulls.map((pr) => ({ ...pr }))),
-  listStreams: () => delay(() => streams.filter((s) => s.origin !== "oracle").map(summarize)),
+  listPullRequests: (deviceId) =>
+    delay(() => (isMockRemote(deviceId) ? [] : mockPulls.map((pr) => ({ ...pr })))),
+  listStreams: (deviceId) =>
+    delay(() =>
+      isMockRemote(deviceId) ? [] : streams.filter((s) => s.origin !== "oracle").map(summarize),
+    ),
   oracleStream: () => {
     const oracle = streams.find((s) => s.origin === "oracle");
     return oracle === undefined ? delay(() => null) : mockBackend.streamDetail(oracle.id);

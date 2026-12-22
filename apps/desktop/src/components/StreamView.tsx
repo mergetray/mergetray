@@ -12,6 +12,7 @@ import { restore, sweepAway } from "../lib/poof";
 import { DescriptionList } from "./DescriptionList";
 import { Badge } from "./Badge";
 import { Button } from "./Button";
+import { Notice } from "./Notice";
 import {
   lazy,
   Suspense,
@@ -29,13 +30,18 @@ import {
 import { apiErrorOf, backend } from "../api";
 import {
   restoreChangeOf,
+  StreamDeviceProvider,
   useArchiveStreams,
+  useDeviceIdentity,
+  useRemoteConnections,
+  useStreamDevice,
   useWorkflow,
   useDispatch,
   useEnvironmentInspection,
   useSettings,
   useStreamDetail,
 } from "../api/queries";
+import { offlineDeviceName, streamDeviceLabel } from "../lib/devices";
 import type { Action } from "../bindings/Action";
 import { activityEvents, eventLabel, mergeByTime, streamActivity } from "../lib/activity";
 import type { Event } from "../bindings/Event";
@@ -145,7 +151,16 @@ const sessionTargets = new Set<StreamId>();
 const activityTargets = new Map<StreamId, string>();
 type Tab = Exclude<(typeof TABS)[number], "workflows">;
 
-export function StreamView({
+export function StreamView(props: StreamViewProps) {
+  const deviceId = useStreamDevice(props.streamId);
+  return (
+    <StreamDeviceProvider deviceId={deviceId}>
+      <StreamViewContent {...props} />
+    </StreamDeviceProvider>
+  );
+}
+
+function StreamViewContent({
   chrome,
   destination,
   streamId,
@@ -155,6 +170,9 @@ export function StreamView({
   onOpenWorkflowRun,
   onMaximizePreview,
 }: StreamViewProps) {
+  const deviceId = useStreamDevice(streamId);
+  const localDeviceId = useDeviceIdentity().data?.id;
+  const remoteConnections = useRemoteConnections().data ?? [];
   const detail = useStreamDetail(streamId);
   const inspection = useEnvironmentInspection(
     streamId,
@@ -239,7 +257,7 @@ export function StreamView({
     workflowId: WorkflowId;
     runId: WorkflowRunId;
   } | null>(null);
-  const startedWorkflow = useWorkflow(pendingRun?.workflowId);
+  const startedWorkflow = useWorkflow(pendingRun?.workflowId, deviceId);
   const setSelectedSession = (selection: SessionSelection) => {
     setPendingRun(null);
     setSelectedSessionState(selection);
@@ -447,11 +465,17 @@ export function StreamView({
   useEffect(() => {
     activityTargets.delete(streamId);
     sessionTargets.delete(streamId);
-    void backend.focusStream(streamId);
+    void (
+      deviceId === undefined
+        ? backend.focusStream(streamId)
+        : backend.focusStream(streamId, deviceId)
+    ).catch(() => undefined);
     return () => {
-      void backend.focusStream(null);
+      void (
+        deviceId === undefined ? backend.focusStream(null) : backend.focusStream(null, deviceId)
+      ).catch(() => undefined);
     };
-  }, [streamId]);
+  }, [streamId, deviceId]);
   // Viewing a stream, or switching its tabs, quietly fetches its linked issues
   // again when they're over a minute old, so the intent's source, title, and
   // comments stay current. Failures are ignored: the stored facts still show.
@@ -493,6 +517,8 @@ export function StreamView({
 
   const data = detail.data;
   const { stream } = data.summary;
+  const deviceLabel = streamDeviceLabel(data.summary, localDeviceId, remoteConnections);
+  const offlineHost = offlineDeviceName(data.summary, localDeviceId, remoteConnections);
   const activity = streamActivity(data.actions, data.events);
   const comments = commentEntries(data.links, data.commentStates);
   const uncommittedFiles = inspection?.changedPaths ?? 0;
@@ -1018,6 +1044,15 @@ export function StreamView({
         <div className="stream-heading">
           <div className="stream-heading-row">
             <StreamTitle streamId={stream.id} title={stream.title} />
+            {deviceLabel !== null && (
+              <Badge
+                tone={offlineHost !== null ? "muted" : "neutral"}
+                className="stream-device-badge"
+                title={offlineHost !== null ? `${offlineHost} is offline` : `On ${deviceLabel}`}
+              >
+                {deviceLabel}
+              </Badge>
+            )}
             <WorkflowPicker detail={data} dispatch={dispatch} />
             <StreamHeaderActions
               {...nextMoveNavigation}
@@ -1140,6 +1175,11 @@ export function StreamView({
       {(stream.note !== null || editingNote) && (
         <div className="stream-note-row" ref={noteRow}>
           <StreamNote stream={stream} editing={editingNote} onEditingChange={setEditingNote} />
+        </div>
+      )}
+      {offlineHost !== null && (
+        <div className="stream-error">
+          <Notice tone="warning">{offlineHost} is offline.</Notice>
         </div>
       )}
       {(dispatch.isError || startedWorkflow.isError) && (

@@ -7,7 +7,13 @@ import { startedReviewSession } from "../lib/reviewSession";
 import { hasSessionDraft, useSessionDraft } from "./useSessionDraft";
 
 import { apiErrorOf } from "../api";
-import { useDiagnostics, useDispatch, useSettings, useStreamCode } from "../api/queries";
+import {
+  useDiagnostics,
+  useDispatch,
+  useSettings,
+  useStreamCode,
+  useStreamDeviceContext,
+} from "../api/queries";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { RepositoryCommand } from "../bindings/RepositoryCommand";
 import type { SessionId } from "../bindings/SessionId";
@@ -593,7 +599,8 @@ function NewSession({
   // Its own mutation, so starting waits until a repository move has landed.
   const move = useDispatch();
   const trust = useRepositoryAgentConfigPrompt();
-  const settings = useSettings();
+  const deviceId = useStreamDeviceContext();
+  const settings = useSettings(deviceId);
   const tools = useDiagnostics().data?.tools;
   const { stream } = detail.summary;
   const moving = waitingOnRepositoryMove(repositoryMoveOf(move), stream.repositoryId);
