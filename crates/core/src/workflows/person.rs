@@ -123,8 +123,8 @@ impl Core {
                         ));
                     }
                 }
-                let claim = self.claim_preview_operation(*stream_id)?;
-                self.tear_down_preview(id, *stream_id)?;
+                let claim = self.claim_preview_operation(*stream_id, None)?;
+                self.tear_down_preview(id, *stream_id, None)?;
                 Some(claim)
             } else {
                 None
@@ -315,40 +315,58 @@ impl Change {
             .repository_id
             .ok_or_else(|| CoreError::invalid("This stream has no repository."))?;
         let repository = db::require_repository(conn, repository_id)?;
+        let current = crate::previews::repository_servers(conn, repository.id)?;
+        let listed = |servers: &[(String, String, String)]| -> Value {
+            servers
+                .iter()
+                .map(|(name, command, teardown)| {
+                    json!({"name": name, "command": command, "teardownCommand": teardown})
+                })
+                .collect()
+        };
+        let before_servers: Vec<_> = current
+            .iter()
+            .map(|server| {
+                (
+                    server.name.clone(),
+                    server.command.clone(),
+                    server.teardown_command.clone(),
+                )
+            })
+            .collect();
         let before = json!({
             "repositoryId": repository.id,
-            "previewCommand": repository.preview_command,
-            "previewTeardownCommand": repository.preview_teardown_command,
+            "servers": listed(&before_servers),
             "previewUnavailable": repository.preview_unavailable,
         });
-        let (reason, command, preview) = match setup {
+        let proposed: Vec<(String, String, String)> = match setup {
             crate::previews::PreviewSetup::Command {
                 command,
                 teardown_command,
             } => {
-                let command = command.trim();
-                let teardown = teardown_command.trim();
-                let (reason, shown) = if teardown.is_empty() {
-                    (
-                        format!("Save preview command for {repository}?"),
-                        command.to_owned(),
-                    )
-                } else {
-                    (
-                        format!("Save preview and teardown commands for {repository}?"),
-                        format!("Start:\n{command}\n\nTeardown:\n{teardown}"),
-                    )
+                let name = match current.as_slice() {
+                    [only] => only.name.clone(),
+                    _ => "Preview".to_owned(),
                 };
-                (
-                    reason,
-                    Some(shown),
-                    json!({
-                        "repository": repository.to_string(),
-                        "previewCommand": command,
-                        "previewTeardownCommand": teardown,
-                    }),
-                )
+                vec![(
+                    name,
+                    command.trim().to_owned(),
+                    teardown_command.trim().to_owned(),
+                )]
             }
+            crate::previews::PreviewSetup::Servers { servers } => servers
+                .iter()
+                .map(|server| {
+                    (
+                        server.name.trim().to_owned(),
+                        server.command.trim().to_owned(),
+                        server.teardown_command.trim().to_owned(),
+                    )
+                })
+                .collect(),
+            crate::previews::PreviewSetup::Unavailable { .. } => Vec::new(),
+        };
+        let (reason, command, preview) = match setup {
             crate::previews::PreviewSetup::Unavailable { reason } => (
                 format!("Mark preview unavailable for {repository}?"),
                 None,
@@ -357,6 +375,33 @@ impl Change {
                     "unavailableReason": reason.trim(),
                 }),
             ),
+            crate::previews::PreviewSetup::Command { .. }
+            | crate::previews::PreviewSetup::Servers { .. } => {
+                let shown = proposed
+                    .iter()
+                    .map(|(name, command, teardown)| {
+                        if teardown.is_empty() {
+                            format!("{name}:\n{command}")
+                        } else {
+                            format!("{name}:\n{command}\n\nTeardown:\n{teardown}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let reason = match proposed.as_slice() {
+                    [_] => format!("Save the preview server for {repository}?"),
+                    _ => format!("Save {} preview servers for {repository}?", proposed.len()),
+                };
+                (
+                    reason,
+                    Some(shown),
+                    json!({
+                        "repository": repository.to_string(),
+                        "servers": listed(&proposed),
+                        "previousServers": listed(&before_servers),
+                    }),
+                )
+            }
         };
         Ok(Self {
             reason,

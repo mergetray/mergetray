@@ -1,13 +1,16 @@
-//! Optional environment commands and URL discovery for Design.
+//! A repository's servers, and running them in a stream for Design.
 //!
-//! A person starts the repository's preview command in a stream terminal.
-//! Resource ownership and the discovered URL survive launcher exit and app restart
-//! until teardown succeeds. Browser navigation is independent of these resources.
+//! A repository has a list of named servers: shell commands that serve a web
+//! page from a worktree. A person starts any of them in a stream terminal, and
+//! several can run in one stream at once. Resource ownership and the
+//! discovered URL survive launcher exit and app restart until teardown
+//! succeeds. Browser navigation is independent of these resources.
 //!
-//! When no command is configured, a setup session can discover and save one
-//! through `save_preview_command`, without starting it.
+//! When none is configured, a setup session can discover them and save them
+//! through `save_preview_command`, without starting any.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -21,13 +24,48 @@ use crate::actions::{Action, ActionOutcome, Actor};
 use crate::domain::{Attention, Repository, TerminalEndReason, TerminalSession};
 use crate::error::CoreError;
 use crate::events::{Event, EventPayload};
-use crate::ids::{ActionId, EventId, RepositoryId, SessionId, StreamId, TerminalId};
+use crate::ids::{ActionId, EventId, RepositoryId, ServerId, SessionId, StreamId, TerminalId};
 use crate::sessions::{Session, SessionLaunch, SessionProvider};
 use crate::time::Timestamp;
 use crate::tools::process::Invocation;
 
 /// How long marking a stream done waits for its preview to stop.
 const STOP_WAIT: Duration = Duration::from_secs(3);
+/// What a single saved command is called when nothing names it.
+const DEFAULT_SERVER_NAME: &str = "Preview";
+
+/// One of a repository's servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RepositoryServer {
+    pub id: ServerId,
+    pub name: String,
+    /// Run from the worktree root; serves the page.
+    pub command: String,
+    /// Cleans up resources the command started, in the worktree.
+    pub teardown_command: String,
+    /// Default browser address; empty to infer it from the command's output.
+    pub url: String,
+}
+
+/// A server as a person or setup agent describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ServerSpec {
+    /// The saved server this edits. Without one, a server with the same name is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub id: Option<ServerId>,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub teardown_command: String,
+    #[serde(default)]
+    pub url: String,
+}
+
 /// What preview setup found for a repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
@@ -37,17 +75,20 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 )]
 #[ts(export)]
 pub enum PreviewSetup {
-    /// A shell command, run from the worktree root, that serves it.
+    /// One shell command, run from the worktree root, that serves it. Saved
+    /// as the repository's only server.
     Command {
         command: String,
         #[serde(default)]
         teardown_command: String,
     },
+    /// Every independently runnable web page, each with its own command.
+    Servers { servers: Vec<ServerSpec> },
     /// Why it can't be served as a web page.
     Unavailable { reason: String },
 }
 
-/// A stream's preview, as the Design tab shows it.
+/// Where working out a repository's servers stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "state",
@@ -55,17 +96,43 @@ pub enum PreviewSetup {
     rename_all_fields = "camelCase"
 )]
 #[ts(export)]
-pub enum StreamPreview {
-    /// The stream has no repository, or its repository has no preview command.
+pub enum PreviewSetupState {
+    /// The stream has no repository, or its repository has no servers.
     NotConfigured,
-    /// An agent is working out how to serve the repository.
+    /// An agent is working out how to serve a repository that has no servers yet.
     SettingUp {
         session_id: SessionId,
         stream_id: StreamId,
     },
-    /// Preview setup found no way to serve the repository as a web page.
+    /// Setup found no way to serve the repository as a web page.
     Unavailable { reason: String },
-    /// Nothing is serving the preview. `terminal_id` is the last one that did.
+    /// The repository has servers, which can start even while an agent works
+    /// them out again.
+    Ready {
+        #[serde(default)]
+        rediscovering: Option<SetupSession>,
+    },
+}
+
+/// A setup session working out a repository's servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SetupSession {
+    pub session_id: SessionId,
+    pub stream_id: StreamId,
+}
+
+/// One server in a stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ServerState {
+    /// Nothing is serving it. `terminal_id` is the last one that did.
     Stopped { terminal_id: Option<TerminalId> },
     /// The launcher ended or cleanup failed; ownership remains until stopped.
     CleanupRequired {
@@ -81,6 +148,26 @@ pub enum StreamPreview {
     },
 }
 
+/// A server and its state in one stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ServerPreview {
+    pub server: RepositoryServer,
+    /// Removed from the repository; listed only until this stream stops it.
+    pub archived: bool,
+    pub state: ServerState,
+}
+
+/// A stream's servers, as the Design tab shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StreamPreviews {
+    pub setup: PreviewSetupState,
+    pub servers: Vec<ServerPreview>,
+}
+
 #[derive(Debug)]
 struct Served {
     terminal_id: TerminalId,
@@ -89,6 +176,7 @@ struct Served {
 
 #[derive(Debug)]
 struct OwnedPreview {
+    server_id: ServerId,
     terminal_id: TerminalId,
     cwd: String,
     branch: String,
@@ -97,16 +185,23 @@ struct OwnedPreview {
     url: String,
 }
 
-#[derive(Debug, Default)]
-struct Registry {
-    served: HashMap<StreamId, Served>,
-    /// Streams whose preview is being started right now.
-    claimed: HashSet<StreamId>,
-    /// The latest setup session for each repository, this run.
-    setups: HashMap<RepositoryId, SessionId>,
+#[derive(Debug, Clone, Copy)]
+struct Setup {
+    session_id: SessionId,
+    /// It saved what it found; the session may still be finishing.
+    saved: bool,
 }
 
-/// Which terminal serves each stream's preview.
+#[derive(Debug, Default)]
+struct Registry {
+    served: HashMap<(StreamId, ServerId), Served>,
+    /// Operations in progress: on one server, or on every server of a stream.
+    claimed: HashSet<(StreamId, Option<ServerId>)>,
+    /// The latest setup session for each repository, this run.
+    setups: HashMap<RepositoryId, Setup>,
+}
+
+/// Which terminal serves each stream's servers.
 #[derive(Debug, Default)]
 pub(crate) struct Previews(Mutex<Registry>);
 
@@ -116,21 +211,23 @@ impl Previews {
     }
 }
 
-/// Releases a start claim, recording the terminal if one started.
+/// Releases a claim, recording the terminal if a server started.
 pub(crate) struct PreviewClaim<'a> {
     previews: &'a Previews,
-    stream_id: StreamId,
+    key: (StreamId, Option<ServerId>),
 }
 
 impl PreviewClaim<'_> {
     pub(crate) fn started(self, terminal_id: TerminalId) -> Result<(), CoreError> {
-        let _previous = self.previews.lock()?.served.insert(
-            self.stream_id,
-            Served {
-                terminal_id,
-                url: None,
-            },
-        );
+        if let (stream_id, Some(server_id)) = self.key {
+            let _previous = self.previews.lock()?.served.insert(
+                (stream_id, server_id),
+                Served {
+                    terminal_id,
+                    url: None,
+                },
+            );
+        }
         Ok(())
     }
 }
@@ -138,88 +235,152 @@ impl PreviewClaim<'_> {
 impl Drop for PreviewClaim<'_> {
     fn drop(&mut self) {
         if let Ok(mut registry) = self.previews.lock() {
-            let _released = registry.claimed.remove(&self.stream_id);
+            let _released = registry.claimed.remove(&self.key);
         }
     }
 }
 
 impl Core {
-    /// The stream's preview and, once its server printed one, its address.
-    pub fn stream_preview(&self, stream_id: StreamId) -> Result<StreamPreview, CoreError> {
-        let repository = {
+    /// The stream's servers and, once each printed one, its address.
+    pub fn stream_previews(&self, stream_id: StreamId) -> Result<StreamPreviews, CoreError> {
+        let (repository, mut listed) = {
             let conn = self.lock()?;
-            crate::db::require_stream(&conn, stream_id)?
+            let repository = crate::db::require_stream(&conn, stream_id)?
                 .repository_id
                 .map(|id| crate::db::require_repository(&conn, id))
-                .transpose()?
-        };
-        if let Some(owned) = self.owned_preview(stream_id)? {
-            if !owned.cleanup_error.is_empty() {
-                return self.cleanup_required(&owned);
-            }
-            let running = self.terminals.is_running(owned.terminal_id)?;
-            let (url, claimed) = {
-                let mut registry = self.previews.lock()?;
-                let served = registry.served.entry(stream_id).or_insert(Served {
-                    terminal_id: owned.terminal_id,
-                    url: None,
-                });
-                if !owned.url.is_empty() {
-                    served.url = Some(owned.url.clone());
-                } else if served.url.is_none()
-                    && let Some(output) = self.terminals.scrollback(owned.terminal_id)?
-                {
-                    served.url = local_url(&output);
-                }
-                let url = served.url.clone();
-                (url, registry.claimed.contains(&stream_id))
+                .transpose()?;
+            let servers = match &repository {
+                Some(repository) => repository_servers(&conn, repository.id)?,
+                None => Vec::new(),
             };
-            if let Some(url) = url {
-                return Ok(StreamPreview::Running {
-                    terminal_id: owned.terminal_id,
-                    url,
-                });
-            }
-            if running || claimed {
-                return Ok(StreamPreview::Starting {
-                    terminal_id: owned.terminal_id,
-                });
-            }
-            return self.cleanup_required(&owned);
-        }
-        let last = self
-            .previews
-            .lock()?
-            .served
-            .get(&stream_id)
-            .map(|served| served.terminal_id);
-        let Some(repository) = repository else {
-            return Ok(StreamPreview::NotConfigured);
+            (repository, servers)
         };
-        if !repository.preview_command.is_empty() {
-            return Ok(StreamPreview::Stopped { terminal_id: last });
+        let owned = self.owned_previews(stream_id, None)?;
+        let mut archived = Vec::new();
+        for preview in &owned {
+            if !listed.iter().any(|server| server.id == preview.server_id) {
+                archived.push(
+                    load_server(&*self.lock()?, preview.server_id)?.unwrap_or_else(|| {
+                        RepositoryServer {
+                            id: preview.server_id,
+                            name: "Removed server".to_owned(),
+                            command: String::new(),
+                            teardown_command: preview.teardown_command.clone(),
+                            url: String::new(),
+                        }
+                    }),
+                );
+            }
         }
-        // What setup saved counts, even while its session is still finishing.
-        if !repository.preview_unavailable.is_empty() {
-            return Ok(StreamPreview::Unavailable {
-                reason: repository.preview_unavailable,
+        let active = listed.len();
+        listed.extend(archived);
+        let mut servers = Vec::with_capacity(listed.len());
+        for (index, server) in listed.into_iter().enumerate() {
+            let state = self.server_state(
+                stream_id,
+                server.id,
+                owned.iter().find(|preview| preview.server_id == server.id),
+            )?;
+            servers.push(ServerPreview {
+                server,
+                archived: index >= active,
+                state,
             });
         }
-        if let Some(session) = self.active_setup(repository.id)? {
-            return Ok(StreamPreview::SettingUp {
-                session_id: session.id,
-                stream_id: session.stream_id,
-            });
-        }
-        Ok(StreamPreview::NotConfigured)
+        let setup = match repository {
+            None => PreviewSetupState::NotConfigured,
+            Some(repository) => {
+                // What setup saved counts, even while its session is still
+                // finishing. Saved servers stay startable while setup runs again.
+                let working = self
+                    .active_setup(repository.id)?
+                    .map(|session| SetupSession {
+                        session_id: session.id,
+                        stream_id: session.stream_id,
+                    });
+                if active > 0 {
+                    PreviewSetupState::Ready {
+                        rediscovering: working,
+                    }
+                } else if let Some(session) = working {
+                    PreviewSetupState::SettingUp {
+                        session_id: session.session_id,
+                        stream_id: session.stream_id,
+                    }
+                } else if !repository.preview_unavailable.is_empty() {
+                    PreviewSetupState::Unavailable {
+                        reason: repository.preview_unavailable,
+                    }
+                } else {
+                    PreviewSetupState::NotConfigured
+                }
+            }
+        };
+        Ok(StreamPreviews { setup, servers })
     }
 
-    /// The repository's setup session, while it works.
+    fn server_state(
+        &self,
+        stream_id: StreamId,
+        server_id: ServerId,
+        owned: Option<&OwnedPreview>,
+    ) -> Result<ServerState, CoreError> {
+        let key = (stream_id, server_id);
+        let Some(owned) = owned else {
+            let last = self
+                .previews
+                .lock()?
+                .served
+                .get(&key)
+                .map(|served| served.terminal_id);
+            return Ok(ServerState::Stopped { terminal_id: last });
+        };
+        if !owned.cleanup_error.is_empty() {
+            return self.cleanup_required(owned);
+        }
+        let running = self.terminals.is_running(owned.terminal_id)?;
+        let (url, claimed) = {
+            let mut registry = self.previews.lock()?;
+            let served = registry.served.entry(key).or_insert(Served {
+                terminal_id: owned.terminal_id,
+                url: None,
+            });
+            if !owned.url.is_empty() {
+                served.url = Some(owned.url.clone());
+            } else if served.url.is_none()
+                && let Some(output) = self.terminals.scrollback(owned.terminal_id)?
+            {
+                served.url = local_url(&output);
+            }
+            let url = served.url.clone();
+            (
+                url,
+                registry.claimed.contains(&(stream_id, Some(server_id))),
+            )
+        };
+        if let Some(url) = url {
+            return Ok(ServerState::Running {
+                terminal_id: owned.terminal_id,
+                url,
+            });
+        }
+        if running || claimed {
+            return Ok(ServerState::Starting {
+                terminal_id: owned.terminal_id,
+            });
+        }
+        self.cleanup_required(owned)
+    }
+
+    /// The repository's setup session, while it works and hasn't saved.
     fn active_setup(&self, repository_id: RepositoryId) -> Result<Option<Session>, CoreError> {
-        let Some(session_id) = self.previews.lock()?.setups.get(&repository_id).copied() else {
+        let Some(setup) = self.previews.lock()?.setups.get(&repository_id).copied() else {
             return Ok(None);
         };
-        let session = crate::sessions::store::require_session(&*self.lock()?, session_id)?;
+        if setup.saved {
+            return Ok(None);
+        }
+        let session = crate::sessions::store::require_session(&*self.lock()?, setup.session_id)?;
         Ok((session.ended_at.is_none() && session.state.is_active()).then_some(session))
     }
 
@@ -230,7 +391,7 @@ impl Core {
             .lock()?
             .setups
             .values()
-            .any(|id| *id == session_id))
+            .any(|setup| setup.session_id == session_id))
     }
 
     pub(crate) fn register_preview_setup(
@@ -238,17 +399,22 @@ impl Core {
         repository_id: RepositoryId,
         session_id: SessionId,
     ) -> Result<(), CoreError> {
-        let _previous = self
-            .previews
-            .lock()?
-            .setups
-            .insert(repository_id, session_id);
+        let _previous = self.previews.lock()?.setups.insert(
+            repository_id,
+            Setup {
+                session_id,
+                saved: false,
+            },
+        );
         Ok(())
     }
 
     pub(crate) fn clear_preview_setup(&self, repository_id: RepositoryId, session_id: SessionId) {
         if let Ok(mut previews) = self.previews.lock()
-            && previews.setups.get(&repository_id) == Some(&session_id)
+            && previews
+                .setups
+                .get(&repository_id)
+                .is_some_and(|setup| setup.session_id == session_id)
         {
             let _removed = previews.setups.remove(&repository_id);
         }
@@ -268,19 +434,14 @@ impl Core {
         };
         let (_stream, repository) =
             self.stream_and_repository(stream_id, "Setting up a preview needs a repository.")?;
-        if self.active_setup(repository.id)?.is_some() {
-            return Err(CoreError::Conflict {
-                message: "An agent is already setting up this repository's preview.".to_owned(),
-                stream_id: Some(stream_id),
-                repository_id: Some(repository.id),
-            });
-        }
+        self.refuse_second_setup(repository.id, Some(stream_id))?;
         let default_approval = crate::settings::default_approval_level(&*self.lock()?, provider)?;
         let approval_level = Some(match default_approval {
             Some(level) if !level.is_full_access() => level,
             _ => crate::sessions::ApprovalLevel::default_for(provider),
         });
-        let prompt = setup_prompt(&repository);
+        let servers = repository_servers(&*self.lock()?, repository.id)?;
+        let prompt = setup_prompt(&repository, &servers);
         self.start_session(
             id,
             &SessionLaunch {
@@ -300,7 +461,58 @@ impl Core {
         )
     }
 
-    /// Stops the stream's preview and saves what setup found on its repository.
+    fn refuse_second_setup(
+        &self,
+        repository_id: RepositoryId,
+        stream_id: Option<StreamId>,
+    ) -> Result<(), CoreError> {
+        if self.active_setup(repository_id)?.is_some() {
+            return Err(CoreError::Conflict {
+                message: "An agent is already working out this repository's servers.".to_owned(),
+                stream_id,
+                repository_id: Some(repository_id),
+            });
+        }
+        Ok(())
+    }
+
+    /// Works out a repository's servers again, in a new stream of its own.
+    pub(crate) fn rediscover_preview_servers(
+        &self,
+        id: ActionId,
+        actor: Actor,
+        repository_id: RepositoryId,
+        provider: Option<SessionProvider>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let repository = crate::db::require_repository(&*self.lock()?, repository_id)?;
+        self.refuse_second_setup(repository_id, None)?;
+        let provider = match provider {
+            Some(provider) => provider,
+            None => crate::settings::default_agent(&*self.lock()?)?,
+        };
+        let created = self.create_stream_for(
+            id,
+            actor,
+            &format!("Discover servers for {repository}"),
+            repository_id,
+        )?;
+        let ActionOutcome::StreamCreated { stream } = created else {
+            return Err(CoreError::invalid(
+                "Creating the stream returned no stream.",
+            ));
+        };
+        self.set_up_preview(id, stream.id, Some(provider))
+            .inspect_err(|_failed| {
+                // Setup never started, so the stream made for it would sit
+                // empty where no one looks. One it got further in is kept.
+                if let Err(error) = self.discard_stream(id, stream.id) {
+                    let stream_id = stream.id;
+                    tracing::warn!(%error, %stream_id, "couldn't discard the stream made for rediscovery");
+                }
+            })
+    }
+
+    /// Stops the stream's servers and saves what setup found on its repository.
     pub(crate) fn save_preview_setup(
         &self,
         id: ActionId,
@@ -311,8 +523,8 @@ impl Core {
             self.stream_and_repository(stream_id, "This stream has no repository.")?;
         validate_preview_setup(setup)?;
         crate::workflows::person::require(&*self.lock()?, id, "save the preview setup")?;
-        let _claim = self.claim_preview_operation(stream_id)?;
-        self.tear_down_preview(id, stream_id)?;
+        let _claim = self.claim_preview_operation(stream_id, None)?;
+        self.tear_down_preview(id, stream_id, None)?;
         self.commit(id, |tx| {
             self.write_preview_setup(tx, id, stream_id, repository.id, setup)
         })
@@ -344,25 +556,18 @@ impl Core {
         setup: &PreviewSetup,
     ) -> Result<ActionOutcome, CoreError> {
         let mut repository = crate::db::require_repository(tx, repository_id)?;
+        let specs = setup_servers(tx, repository_id, setup)?;
         match setup {
-            PreviewSetup::Command {
-                command,
-                teardown_command,
-            } => {
-                command.trim().clone_into(&mut repository.preview_command);
-                teardown_command
-                    .trim()
-                    .clone_into(&mut repository.preview_teardown_command);
+            PreviewSetup::Command { .. } | PreviewSetup::Servers { .. } => {
                 repository.preview_unavailable.clear();
             }
             PreviewSetup::Unavailable { reason } => {
                 reason
                     .trim()
                     .clone_into(&mut repository.preview_unavailable);
-                repository.preview_command.clear();
-                repository.preview_teardown_command.clear();
             }
         }
+        self.write_servers(tx, repository_id, &specs, true)?;
         crate::db::update_repository_commands(tx, &repository)?;
         crate::db::insert_event(
             tx,
@@ -373,15 +578,119 @@ impl Core {
                 EventPayload::RepositoryCommandsUpdated,
             ),
         )?;
+        if let Some(setup) = self.previews.lock()?.setups.get_mut(&repository_id) {
+            setup.saved = true;
+        }
         Ok(ActionOutcome::RepositoryCommandsSaved { repository })
     }
 
-    /// Proposes the setup session's finding for explicit human approval without starting the preview.
+    /// Replaces the repository's servers, as a person edited them.
+    pub(crate) fn set_repository_servers(
+        &self,
+        id: ActionId,
+        repository_id: RepositoryId,
+        servers: &[ServerSpec],
+    ) -> Result<ActionOutcome, CoreError> {
+        self.commit(id, |tx| {
+            let mut repository = crate::db::require_repository(tx, repository_id)?;
+            self.write_servers(tx, repository_id, servers, false)?;
+            if !servers.is_empty() {
+                repository.preview_unavailable.clear();
+                crate::db::update_repository_commands(tx, &repository)?;
+            }
+            crate::db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    None,
+                    Some(repository_id),
+                    EventPayload::RepositoryCommandsUpdated,
+                ),
+            )?;
+            Ok(ActionOutcome::RepositoryCommandsSaved { repository })
+        })
+    }
+
+    /// Saves `specs` as the repository's servers, in order. A spec edits the
+    /// saved server with its id, or else its name, so ids stay stable. A
+    /// server left out is removed, or archived while a stream still owns it.
+    /// `keep_urls` keeps a matched server's URL when the spec gives none.
+    fn write_servers(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        repository_id: RepositoryId,
+        specs: &[ServerSpec],
+        keep_urls: bool,
+    ) -> Result<(), CoreError> {
+        validate_servers(specs)?;
+        let now = self.now();
+        let mut existing: Vec<(ServerId, String, String, bool)> = Vec::new();
+        {
+            let mut statement = tx.prepare(
+                "SELECT id, name, url, archived_at IS NULL FROM repository_servers WHERE repository_id = ?1 ORDER BY archived_at IS NOT NULL, position",
+            )?;
+            for row in statement.query_map([repository_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })? {
+                existing.push(row?);
+            }
+        }
+        // Everything is archived first, so names can move between servers
+        // without colliding; what the specs keep comes back below.
+        let _archived = tx.execute(
+            "UPDATE repository_servers SET archived_at = ?2 WHERE repository_id = ?1 AND archived_at IS NULL",
+            params![repository_id, now],
+        )?;
+        let mut used = HashSet::new();
+        for (position, spec) in (0_i64..).zip(specs) {
+            let name = spec.name.trim();
+            let matched = existing
+                .iter()
+                .find(|(id, ..)| spec.id == Some(*id) && !used.contains(id))
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .find(|(id, saved, ..)| saved == name && !used.contains(id))
+                });
+            let url = match (spec.url.trim(), matched) {
+                ("", Some((_, _, saved_url, _))) if keep_urls => saved_url.clone(),
+                (url, _) => url.to_owned(),
+            };
+            let server_id = matched.map_or_else(ServerId::generate, |(id, ..)| *id);
+            let _inserted = used.insert(server_id);
+            let _rows = tx.execute(
+                "INSERT INTO repository_servers (id, repository_id, name, command, teardown_command, url, position, archived_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
+                 ON CONFLICT (id) DO UPDATE SET name = excluded.name, command = excluded.command,
+                     teardown_command = excluded.teardown_command, url = excluded.url,
+                     position = excluded.position, archived_at = NULL",
+                params![
+                    server_id,
+                    repository_id,
+                    name,
+                    spec.command.trim(),
+                    spec.teardown_command.trim(),
+                    url,
+                    position
+                ],
+            )?;
+        }
+        // Removed servers no stream owns are gone for good.
+        let _deleted = tx.execute(
+            "DELETE FROM repository_servers WHERE repository_id = ?1 AND archived_at IS NOT NULL
+             AND id NOT IN (SELECT server_id FROM stream_previews)",
+            [repository_id],
+        )?;
+        Ok(())
+    }
+
+    /// Proposes the setup session's finding for explicit human approval without starting anything.
     pub(crate) fn save_preview_command_tool(
         &self,
         session_id: SessionId,
         stream_id: StreamId,
         command: Option<String>,
+        servers: Option<Vec<ServerSpec>>,
         unavailable_reason: Option<String>,
         teardown_command: Option<String>,
     ) -> Result<Value, CoreError> {
@@ -390,18 +699,38 @@ impl Core {
                 .map(|text| text.trim().to_owned())
                 .filter(|text| !text.is_empty())
         };
-        let setup = match (non_empty(command), non_empty(unavailable_reason)) {
-            (Some(command), None) => PreviewSetup::Command {
+        let servers = servers.filter(|servers| !servers.is_empty());
+        let command = non_empty(command);
+        let teardown_command = non_empty(teardown_command);
+        // Dropping it would save a server whose resources outlive Stop.
+        if command.is_none() && teardown_command.is_some() {
+            return Err(CoreError::invalid(
+                "teardownCommand goes with command. With servers, give each server its own teardownCommand.",
+            ));
+        }
+        let setup = match (command, servers, non_empty(unavailable_reason)) {
+            (Some(command), None, None) => PreviewSetup::Command {
                 command,
-                teardown_command: non_empty(teardown_command).unwrap_or_default(),
+                teardown_command: teardown_command.unwrap_or_default(),
             },
-            (None, Some(reason)) => PreviewSetup::Unavailable { reason },
+            (None, Some(servers), None) => PreviewSetup::Servers {
+                servers: servers
+                    .into_iter()
+                    .map(|server| ServerSpec {
+                        id: None,
+                        url: String::new(),
+                        ..server
+                    })
+                    .collect(),
+            },
+            (None, None, Some(reason)) => PreviewSetup::Unavailable { reason },
             _ => {
                 return Err(CoreError::invalid(
-                    "Give either command or unavailableReason.",
+                    "Give exactly one of servers, command, or unavailableReason.",
                 ));
             }
         };
+        validate_preview_setup(&setup)?;
         let actor = Actor::Agent { session_id };
         let action = Action::SavePreviewSetup { stream_id, setup };
         match self.dispatch(actor, action.clone()) {
@@ -421,58 +750,150 @@ impl Core {
         }
     }
 
-    /// Claims the right to start the stream's preview, refusing while one
+    /// Starts one of the repository's servers in the stream.
+    pub(crate) fn start_preview(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        server_id: ServerId,
+        (rows, cols): (u16, u16),
+    ) -> Result<ActionOutcome, CoreError> {
+        let (_stream, repository) =
+            self.stream_and_repository(stream_id, "This stream has no repository.")?;
+        let server = repository_servers(&*self.lock()?, repository.id)?
+            .into_iter()
+            .find(|server| server.id == server_id)
+            .ok_or_else(|| {
+                CoreError::invalid("This server isn't one of the repository's servers anymore.")
+            })?;
+        self.run_server(id, stream_id, &server, (rows, cols))
+    }
+
+    /// Starts the repository's first server, for actions logged before servers.
+    pub(crate) fn start_first_preview(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        repository_id: RepositoryId,
+        (rows, cols): (u16, u16),
+    ) -> Result<ActionOutcome, CoreError> {
+        let server = repository_servers(&*self.lock()?, repository_id)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                CoreError::invalid("Configure this command in repository settings first.")
+            })?;
+        self.run_server(id, stream_id, &server, (rows, cols))
+    }
+
+    fn run_server(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        server: &RepositoryServer,
+        (rows, cols): (u16, u16),
+    ) -> Result<ActionOutcome, CoreError> {
+        let claim = self.claim_preview(stream_id, server.id)?;
+        let outcome = self.open_server_terminal(id, stream_id, rows, cols, server)?;
+        if let ActionOutcome::TerminalOpened { terminal, .. } = &outcome {
+            claim.started(terminal.id)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Claims the right to start a server in the stream, refusing while it
     /// runs or is starting.
-    pub(crate) fn claim_preview(&self, stream_id: StreamId) -> Result<PreviewClaim<'_>, CoreError> {
-        let claim = self.claim_preview_operation(stream_id)?;
+    fn claim_preview(
+        &self,
+        stream_id: StreamId,
+        server_id: ServerId,
+    ) -> Result<PreviewClaim<'_>, CoreError> {
+        let claim = self.claim_preview_operation(stream_id, Some(server_id))?;
         let stream = crate::db::require_stream(&*self.lock()?, stream_id)?;
         if stream.attention == Attention::Done {
             return Err(CoreError::invalid(
-                "Reopen this stream before starting a preview.",
+                "Reopen this stream before starting a server.",
             ));
         }
-        if self.owned_preview(stream_id)?.is_some() {
+        if !self.owned_previews(stream_id, Some(server_id))?.is_empty() {
             return Err(CoreError::invalid(
-                "Stop this stream's preview before starting another.",
+                "This server is already running in this stream. Stop it before starting it again.",
             ));
         }
         Ok(claim)
     }
 
+    /// Claims one server of the stream, or with `None` all of them.
     pub(crate) fn claim_preview_operation(
         &self,
         stream_id: StreamId,
+        server_id: Option<ServerId>,
     ) -> Result<PreviewClaim<'_>, CoreError> {
-        if !self.previews.lock()?.claimed.insert(stream_id) {
+        let mut registry = self.previews.lock()?;
+        let busy = match server_id {
+            None => registry
+                .claimed
+                .iter()
+                .any(|(stream, _)| *stream == stream_id),
+            Some(server) => {
+                registry.claimed.contains(&(stream_id, None))
+                    || registry.claimed.contains(&(stream_id, Some(server)))
+            }
+        };
+        if busy {
             return Err(CoreError::Conflict {
                 message: "A preview operation is already in progress.".to_owned(),
                 stream_id: Some(stream_id),
                 repository_id: None,
             });
         }
+        let _inserted = registry.claimed.insert((stream_id, server_id));
         Ok(PreviewClaim {
             previews: &self.previews,
-            stream_id,
+            key: (stream_id, server_id),
         })
     }
 
     pub(crate) fn preview_in_use(&self, stream_id: StreamId) -> Result<bool, CoreError> {
-        let claimed = self.previews.lock()?.claimed.contains(&stream_id);
-        Ok(claimed || self.owned_preview(stream_id)?.is_some())
+        let claimed = self
+            .previews
+            .lock()?
+            .claimed
+            .iter()
+            .any(|(stream, _)| *stream == stream_id);
+        Ok(claimed || !self.owned_previews(stream_id, None)?.is_empty())
     }
 
-    fn owned_preview(&self, stream_id: StreamId) -> Result<Option<OwnedPreview>, CoreError> {
-        Ok(self.lock()?.query_row(
-            "SELECT terminal_id, cwd, branch, teardown_command, cleanup_error, url FROM stream_previews WHERE stream_id = ?1",
-            [stream_id], |row| Ok(OwnedPreview {
-                terminal_id: row.get(0)?, cwd: row.get(1)?, branch: row.get(2)?,
-                teardown_command: row.get(3)?, cleanup_error: row.get(4)?, url: row.get(5)?,
-            }),
-        ).optional()?)
+    /// What the stream owns: one server's preview, or with `None` all of them.
+    fn owned_previews(
+        &self,
+        stream_id: StreamId,
+        server_id: Option<ServerId>,
+    ) -> Result<Vec<OwnedPreview>, CoreError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT p.server_id, p.terminal_id, p.cwd, p.branch, p.teardown_command, p.cleanup_error, p.url
+             FROM stream_previews p
+             LEFT JOIN repository_servers s ON s.id = p.server_id
+             WHERE p.stream_id = ?1 AND (?2 IS NULL OR p.server_id = ?2)
+             ORDER BY s.position, p.server_id",
+        )?;
+        let rows = statement.query_map(params![stream_id, server_id], |row| {
+            Ok(OwnedPreview {
+                server_id: row.get(0)?,
+                terminal_id: row.get(1)?,
+                cwd: row.get(2)?,
+                branch: row.get(3)?,
+                teardown_command: row.get(4)?,
+                cleanup_error: row.get(5)?,
+                url: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    fn cleanup_required(&self, owned: &OwnedPreview) -> Result<StreamPreview, CoreError> {
-        Ok(StreamPreview::CleanupRequired {
+    fn cleanup_required(&self, owned: &OwnedPreview) -> Result<ServerState, CoreError> {
+        Ok(ServerState::CleanupRequired {
             teardown_command: owned.teardown_command.clone(),
             terminal_id: crate::db::load_terminal(&*self.lock()?, owned.terminal_id)?.map(|t| t.id),
             detail: if owned.cleanup_error.is_empty() {
@@ -489,14 +910,14 @@ impl Core {
         id: ActionId,
         terminal: &TerminalSession,
         branch: &str,
-        teardown: &str,
+        server: &RepositoryServer,
     ) -> Result<(), CoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let stream = crate::db::require_stream(&tx, terminal.stream_id)?;
         let _rows = tx.execute(
-            "INSERT INTO stream_previews (stream_id, terminal_id, cwd, branch, teardown_command) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![terminal.stream_id, terminal.id, terminal.cwd, branch, teardown],
+            "INSERT INTO stream_previews (stream_id, server_id, terminal_id, cwd, branch, teardown_command) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![terminal.stream_id, server.id, terminal.id, terminal.cwd, branch, server.teardown_command],
         )?;
         crate::db::insert_event(
             &tx,
@@ -513,20 +934,22 @@ impl Core {
         Ok(())
     }
 
+    /// Stops one server in the stream, or with `None` every one it runs.
     pub(crate) fn stop_preview(
         &self,
         id: ActionId,
         stream_id: StreamId,
+        server_id: Option<ServerId>,
         teardown_command: Option<&str>,
     ) -> Result<ActionOutcome, CoreError> {
-        let _claim = self.claim_preview_operation(stream_id)?;
+        let _claim = self.claim_preview_operation(stream_id, server_id)?;
         if let Some(command) = teardown_command {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
             let stream = crate::db::require_stream(&tx, stream_id)?;
             if tx.execute(
-                "UPDATE stream_previews SET teardown_command = ?2 WHERE stream_id = ?1",
-                params![stream_id, command.trim()],
+                "UPDATE stream_previews SET teardown_command = ?3 WHERE stream_id = ?1 AND (?2 IS NULL OR server_id = ?2)",
+                params![stream_id, server_id, command.trim()],
             )? > 0
             {
                 crate::db::insert_event(
@@ -541,7 +964,7 @@ impl Core {
             }
             tx.commit()?;
         }
-        self.tear_down_preview(id, stream_id)?;
+        self.tear_down_preview(id, stream_id, server_id)?;
         self.commit(id, |tx| {
             Ok(ActionOutcome::PreviewStopped {
                 stream: crate::db::require_stream(tx, stream_id)?,
@@ -549,47 +972,56 @@ impl Core {
         })
     }
 
-    /// Used by Teardown and archival while holding the stream's claim.
+    /// Tears down one server, or with `None` all of the stream's, while
+    /// holding the matching claim. Every server is tried; the first failure
+    /// is returned and only failed servers keep needing cleanup.
     pub(crate) fn tear_down_preview(
         &self,
         id: ActionId,
         stream_id: StreamId,
+        server_id: Option<ServerId>,
     ) -> Result<(), CoreError> {
-        let Some(owned) = self.owned_preview(stream_id)? else {
-            return Ok(());
-        };
-        let result = self.run_preview_teardown(stream_id, &owned);
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        let stream = crate::db::require_stream(&tx, stream_id)?;
-        let payload = match &result {
-            Ok(()) => {
-                let _rows = tx.execute(
-                    "DELETE FROM stream_previews WHERE stream_id = ?1",
-                    [stream_id],
-                )?;
-                EventPayload::PreviewStopped
+        let mut first_error = None;
+        for owned in self.owned_previews(stream_id, server_id)? {
+            let server = load_server(&*self.lock()?, owned.server_id)?;
+            let name = server.as_ref().map_or("", |server| server.name.as_str());
+            let result = self.run_preview_teardown(stream_id, name, &owned);
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let stream = crate::db::require_stream(&tx, stream_id)?;
+            let payload = match &result {
+                Ok(()) => {
+                    let _rows = tx.execute(
+                        "DELETE FROM stream_previews WHERE stream_id = ?1 AND server_id = ?2",
+                        params![stream_id, owned.server_id],
+                    )?;
+                    EventPayload::PreviewStopped
+                }
+                Err(error) => {
+                    let detail = error.to_string();
+                    let _rows = tx.execute(
+                        "UPDATE stream_previews SET cleanup_error = ?3 WHERE stream_id = ?1 AND server_id = ?2",
+                        params![stream_id, owned.server_id, detail],
+                    )?;
+                    EventPayload::PreviewCleanupFailed { detail }
+                }
+            };
+            crate::db::insert_event(
+                &tx,
+                &self.event(id, Some(stream_id), stream.repository_id, payload),
+            )?;
+            tx.commit()?;
+            if let Err(error) = result {
+                let _first = first_error.get_or_insert(error);
             }
-            Err(error) => {
-                let detail = error.to_string();
-                let _rows = tx.execute(
-                    "UPDATE stream_previews SET cleanup_error = ?2 WHERE stream_id = ?1",
-                    params![stream_id, detail],
-                )?;
-                EventPayload::PreviewCleanupFailed { detail }
-            }
-        };
-        crate::db::insert_event(
-            &tx,
-            &self.event(id, Some(stream_id), stream.repository_id, payload),
-        )?;
-        tx.commit()?;
-        result
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn run_preview_teardown(
         &self,
         stream_id: StreamId,
+        server_name: &str,
         owned: &OwnedPreview,
     ) -> Result<(), CoreError> {
         if !owned.teardown_command.is_empty() {
@@ -598,7 +1030,7 @@ impl Core {
                 .args(["-lc", &owned.teardown_command])
                 .cwd(std::path::Path::new(&owned.cwd))
                 .timeout(Duration::from_secs(60));
-            for (key, value) in crate::tools::env::child_env(path, stream_id, &owned.branch) {
+            for (key, value) in server_env(path, stream_id, &owned.branch, Some(server_name)) {
                 invocation = invocation.env(key, value);
             }
             let _output = invocation.run()?;
@@ -622,11 +1054,139 @@ impl Core {
     }
 }
 
+/// The environment a stream's terminal runs with, naming the server it runs.
+pub(crate) fn server_env(
+    path: &str,
+    stream_id: StreamId,
+    branch: &str,
+    server_name: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut env = crate::tools::env::child_env(path, stream_id, branch);
+    if let Some(name) = server_name {
+        env.push(("MERGETRAY_SERVER", name.to_owned()));
+    }
+    env
+}
+
+/// The repository's servers, in order.
+pub(crate) fn repository_servers(
+    conn: &rusqlite::Connection,
+    repository_id: RepositoryId,
+) -> Result<Vec<RepositoryServer>, CoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, name, command, teardown_command, url FROM repository_servers
+         WHERE repository_id = ?1 AND archived_at IS NULL ORDER BY position",
+    )?;
+    let rows = statement.query_map([repository_id], server_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Every repository's servers, in order.
+pub(crate) fn all_repository_servers(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<RepositoryId, Vec<RepositoryServer>>, CoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, name, command, teardown_command, url, repository_id FROM repository_servers
+         WHERE archived_at IS NULL ORDER BY position",
+    )?;
+    let mut servers: HashMap<RepositoryId, Vec<RepositoryServer>> = HashMap::new();
+    for row in statement.query_map([], |row| Ok((row.get(5)?, server_from_row(row)?)))? {
+        let (repository_id, server) = row?;
+        servers.entry(repository_id).or_default().push(server);
+    }
+    Ok(servers)
+}
+
+/// One server, removed or not.
+fn load_server(
+    conn: &rusqlite::Connection,
+    server_id: ServerId,
+) -> Result<Option<RepositoryServer>, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT id, name, command, teardown_command, url FROM repository_servers WHERE id = ?1",
+            [server_id],
+            server_from_row,
+        )
+        .optional()?)
+}
+
+fn server_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepositoryServer> {
+    Ok(RepositoryServer {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        command: row.get(2)?,
+        teardown_command: row.get(3)?,
+        url: row.get(4)?,
+    })
+}
+
+/// The servers a setup result saves. A single command keeps the name of the
+/// repository's only server, so its id stays the same.
+fn setup_servers(
+    conn: &rusqlite::Connection,
+    repository_id: RepositoryId,
+    setup: &PreviewSetup,
+) -> Result<Vec<ServerSpec>, CoreError> {
+    Ok(match setup {
+        PreviewSetup::Command {
+            command,
+            teardown_command,
+        } => {
+            let current = repository_servers(conn, repository_id)?;
+            let name = match current.as_slice() {
+                [only] => only.name.clone(),
+                _ => DEFAULT_SERVER_NAME.to_owned(),
+            };
+            vec![ServerSpec {
+                id: None,
+                name,
+                command: command.clone(),
+                teardown_command: teardown_command.clone(),
+                url: String::new(),
+            }]
+        }
+        PreviewSetup::Servers { servers } => servers.clone(),
+        PreviewSetup::Unavailable { .. } => Vec::new(),
+    })
+}
+
+fn validate_servers(servers: &[ServerSpec]) -> Result<(), CoreError> {
+    let mut names = HashSet::new();
+    for server in servers {
+        let name = server.name.trim();
+        if name.is_empty() {
+            return Err(CoreError::invalid("Every server needs a name."));
+        }
+        if !names.insert(name.to_lowercase()) {
+            return Err(CoreError::invalid(format!(
+                "Two servers are named \"{name}\". Give each its own name."
+            )));
+        }
+        if server.command.trim().is_empty() {
+            return Err(CoreError::invalid(format!(
+                "The \"{name}\" server has no command."
+            )));
+        }
+        let url = server.url.trim();
+        if !url.is_empty() && web_url(url).is_none() {
+            return Err(CoreError::invalid(format!(
+                "The \"{name}\" server's URL must be an http:// or https:// address."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_preview_setup(setup: &PreviewSetup) -> Result<(), CoreError> {
     match setup {
         PreviewSetup::Command { command, .. } if command.trim().is_empty() => {
             Err(CoreError::invalid("The preview command is empty."))
         }
+        PreviewSetup::Servers { servers } if servers.is_empty() => {
+            Err(CoreError::invalid("List at least one server."))
+        }
+        PreviewSetup::Servers { servers } => validate_servers(servers),
         PreviewSetup::Unavailable { reason } if reason.trim().is_empty() => {
             Err(CoreError::invalid("Say why there's no preview."))
         }
@@ -635,12 +1195,23 @@ fn validate_preview_setup(setup: &PreviewSetup) -> Result<(), CoreError> {
 }
 
 /// What the setup agent is asked to do.
-fn setup_prompt(repository: &Repository) -> String {
+fn setup_prompt(repository: &Repository, servers: &[RepositoryServer]) -> String {
+    let mut current = String::new();
+    if !servers.is_empty() {
+        current.push_str("\n\nThe servers saved now (keep a server's name to keep it, change what's wrong, drop what no longer runs):\n");
+        for server in servers {
+            let _written = write!(current, "- {}: `{}`", server.name, server.command);
+            if !server.teardown_command.is_empty() {
+                let _written = write!(current, " (teardown: `{}`)", server.teardown_command);
+            }
+            current.push('\n');
+        }
+    }
     format!(
-        "Set up the Design tab preview for {repository}\n\n\
-Work out how to serve this repository as a local web preview from a fresh worktree. Don't edit tracked files, commit, push, or run the server.\n\n\
-Choose one shell command (run from the worktree root) that installs missing dependencies, prefers a web-only mode over desktop/native, avoids fixed-port collisions across worktrees, and prints a localhost URL (or `MERGETRAY_PREVIEW_URL=<url>`). If it starts containers or background resources, also provide an idempotent `teardownCommand` scoped with `MERGETRAY_STREAM_ID` (both receive `MERGETRAY_STREAM_ID` and `MERGETRAY_BRANCH`).\n\n\
-Call `save_preview_command` to submit your result for the person's approval (or `unavailableReason` if this repo isn't a web app), then summarize your choice in one line."
+        "Set up the Design tab servers for {repository}\n\n\
+Work out how to serve this repository as local web previews from a fresh worktree. Don't edit tracked files, commit, push, or run the servers.\n\n\
+List every independently runnable web page it has (for example a web app and a docs site), each as a server with a short name a person would recognize (\"Web app\", \"Docs\"). For each, choose one shell command (run from the worktree root) that installs missing dependencies, prefers a web-only mode over desktop/native, avoids fixed-port collisions across worktrees and with the other servers, and prints a localhost URL (or `MERGETRAY_PREVIEW_URL=<url>`). If it starts containers or background resources, also provide an idempotent `teardownCommand` scoped with `MERGETRAY_STREAM_ID`. Commands and teardowns receive `MERGETRAY_STREAM_ID`, `MERGETRAY_BRANCH`, and `MERGETRAY_SERVER` (the server's name).{current}\n\n\
+Call `save_preview_command` with `servers` to submit them for the person's approval (or `unavailableReason` if this repo has no web page), then summarize your choice in one line."
     )
 }
 
@@ -697,7 +1268,7 @@ pub(crate) fn observe_url(
 ) -> Result<bool, CoreError> {
     let Some(stream_id) = conn
         .query_row(
-            "SELECT stream_id FROM stream_previews WHERE terminal_id = ?1",
+            "SELECT stream_id FROM stream_previews WHERE terminal_id = ?1 LIMIT 1",
             [terminal_id],
             |row| row.get::<_, StreamId>(0),
         )

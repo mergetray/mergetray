@@ -5,19 +5,31 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { backend } from "../api";
 import { mockBackend } from "../api/mock";
-import type { StreamPreview } from "../bindings/StreamPreview";
+import type { ServerState } from "../bindings/ServerState";
+import type { StreamPreviews } from "../bindings/StreamPreviews";
 import { canvasAddress } from "../lib/previewCanvas";
 import { BuildPreviewTab } from "./BuildPreviewTab";
 
 const origin = "http://localhost:5173";
 const mutate = vi.hoisted(() => vi.fn());
-let preview: StreamPreview | undefined = {
+const server = {
+  id: "server",
+  name: "Web app",
+  command: "pnpm dev",
+  teardownCommand: "",
+  url: "",
+};
+const previews = (
+  state: ServerState,
+  setup: StreamPreviews["setup"] = { state: "ready", rediscovering: null },
+): StreamPreviews => ({ setup, servers: [{ server, archived: false, state }] });
+let preview: StreamPreviews | undefined = previews({
   state: "running",
   terminalId: "preview",
   url: `${origin}/`,
-};
+});
 vi.mock("../api/queries", () => ({
-  useStreamPreview: () => ({
+  useStreamPreviews: () => ({
     data: preview,
   }),
   useDispatch: () => ({ mutate, isPending: false, isError: false }),
@@ -28,7 +40,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   mutate.mockClear();
-  preview = { state: "running", terminalId: "preview", url: `${origin}/` };
+  preview = previews({ state: "running", terminalId: "preview", url: `${origin}/` });
 });
 
 it("tracks frame navigation and reloads the current page without remounting it", async () => {
@@ -86,10 +98,11 @@ it("tracks frame navigation and reloads the current page without remounting it",
     });
     expect(mutate).toHaveBeenCalledWith({
       type: "stop_preview",
+      serverId: "server",
       teardownCommand: null,
       streamId: detail.summary.stream.id,
     });
-    preview = { state: "stopped", terminalId: null };
+    preview = previews({ state: "stopped", terminalId: null });
     act(() => {
       root.render(
         <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
@@ -100,23 +113,46 @@ it("tracks frame navigation and reloads the current page without remounting it",
     expect(power()).toBe(stop);
     expect(says()).toBe("Start");
     expect(stop.disabled).toBe(false);
-    const emptyStart = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent.includes("Start the preview"),
+    // The servers are listed, each with its own Start.
+    expect(host.querySelector(".server-list")?.textContent).toContain("pnpm dev");
+    const rowStart = [...host.querySelectorAll<HTMLButtonElement>(".server-list button")].find(
+      (b) => b.textContent === "Start",
     );
-    expect(emptyStart).toBeDefined();
-
-    preview = {
-      state: "setting_up",
+    act(() => {
+      rowStart?.click();
+    });
+    expect(mutate).toHaveBeenLastCalledWith({
+      type: "start_preview",
+      serverId: "server",
       streamId: detail.summary.stream.id,
-      sessionId: "setup-session",
-    };
+      rows: 24,
+      cols: 100,
+    });
+
+    // While an agent works the servers out again, the saved ones still start.
+    const openSession = vi.fn();
+    preview = previews(
+      { state: "stopped", terminalId: null },
+      {
+        state: "ready",
+        rediscovering: { streamId: detail.summary.stream.id, sessionId: "setup-session" },
+      },
+    );
     act(() => {
       root.render(
-        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
+        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={openSession} />,
       );
     });
     expect(says()).toBe("Start");
-    expect(power()?.disabled).toBe(true);
+    expect(power()?.disabled).toBe(false);
+    expect(host.querySelector(".server-list")).not.toBeNull();
+    const showSession = [...host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Show session",
+    );
+    act(() => {
+      showSession?.click();
+    });
+    expect(openSession).toHaveBeenCalledWith("setup-session");
   } finally {
     act(() => {
       root.unmount();

@@ -67,7 +67,7 @@ export const tauriBackend: Backend = {
   inspectRepository: (path) => call("inspect_repository", { path }),
   resolveSource: (input, repositoryId) => call("resolve_source", { input, repositoryId }),
   inspectEnvironment: (streamId) => call("inspect_environment", { streamId }),
-  streamPreview: (streamId) => call("stream_preview", { streamId }),
+  streamPreviews: (streamId) => call("stream_previews", { streamId }),
   async attachTerminal(terminalId, onEvent) {
     const channel = new Channel<TerminalEvent>();
     channel.onmessage = onEvent;

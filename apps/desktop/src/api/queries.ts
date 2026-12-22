@@ -259,12 +259,14 @@ export function useEnvironmentInspection(streamId: StreamId, enabled: boolean) {
 /** Check startup output frequently until its address has been observed. */
 const PREVIEW_STARTING_MS = 1000;
 
-export const useStreamPreview = (streamId: StreamId) =>
+export const useStreamPreviews = (streamId: StreamId) =>
   useQuery({
     queryKey: queryKeys.preview(streamId),
-    queryFn: () => backend.streamPreview(streamId),
+    queryFn: () => backend.streamPreviews(streamId),
     refetchInterval: (query) =>
-      query.state.data?.state === "starting" ? PREVIEW_STARTING_MS : false,
+      query.state.data?.servers.some((preview) => preview.state.state === "starting")
+        ? PREVIEW_STARTING_MS
+        : false,
   });
 
 /** How often git-backed views re-read the worktree while they're open. */
@@ -616,6 +618,7 @@ const ENVIRONMENT_ACTIONS = new Set<Action["type"]>([
   "remove_repository",
   "set_repository_excluded_files",
   "run_repository_command",
+  "start_preview",
   "close_terminal",
   "resolve_approval",
 ]);

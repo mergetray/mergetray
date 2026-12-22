@@ -14,7 +14,7 @@ import type { AgentTools } from "../bindings/AgentTools";
 import type { SetupStatus } from "../bindings/SetupStatus";
 import type { Diagnostics } from "../bindings/Diagnostics";
 import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
-import type { StreamPreview } from "../bindings/StreamPreview";
+import type { StreamPreviews } from "../bindings/StreamPreviews";
 import type { Metrics } from "../bindings/Metrics";
 import type { MetricsQuery } from "../bindings/MetricsQuery";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
@@ -183,7 +183,7 @@ export interface Backend {
   resolveSource(input: string, repositoryId: RepositoryId | null): Promise<SourceResolution>;
   inspectEnvironment(streamId: StreamId): Promise<EnvironmentInspection | null>;
   /** The stream's preview server, for the Design tab. */
-  streamPreview(streamId: StreamId): Promise<StreamPreview>;
+  streamPreviews(streamId: StreamId): Promise<StreamPreviews>;
   /**
    * Streams a terminal to `onEvent`: its scrollback first, then live output
    * (or the saved output and exit, if it has ended).

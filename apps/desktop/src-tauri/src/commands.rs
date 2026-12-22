@@ -17,7 +17,7 @@ use mergetray_core::device::DeviceIdentity;
 use mergetray_core::error::{ApiError, CoreError};
 use mergetray_core::ids::{RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId};
 use mergetray_core::metrics::{Metrics, MetricsQuery};
-use mergetray_core::previews::StreamPreview;
+use mergetray_core::previews::StreamPreviews;
 use mergetray_core::pulls::{MergeMethods, PullRequest, PullRequestDraft};
 use mergetray_core::queries::{
     Diagnostics, EnvironmentInspection, RepositoryInspection, RepositoryView, RunningTerminal,
@@ -445,11 +445,11 @@ pub(crate) async fn inspect_environment(
 }
 
 #[tauri::command]
-pub(crate) async fn stream_preview(
+pub(crate) async fn stream_previews(
     core: State<'_, SharedCore>,
     stream_id: StreamId,
-) -> Result<StreamPreview, ApiError> {
-    blocking(&core, move |core| core.stream_preview(stream_id)).await
+) -> Result<StreamPreviews, ApiError> {
+    blocking(&core, move |core| core.stream_previews(stream_id)).await
 }
 
 /// Streams a terminal's output to the interface over a channel (not events,
