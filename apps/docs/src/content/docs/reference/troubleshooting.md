@@ -17,7 +17,7 @@ Run `gh auth status` and check that the active account can access the stream’s
 
 ## A preview starts but never shows a page
 
-In **Design**, choose **Show output**. If the server printed an address, enter it in **Address**. If startup failed, read the command’s error and check the repository’s **Preview command** before starting again. [Design](/docs/code/build-previews/)
+In **Design**, choose **Show output**. If the server printed an address, enter it in **Address**. If startup failed, read the command’s error and check the server’s command under **Settings → Repositories → Servers** before starting again. [Design](/docs/code/build-previews/)
 
 ## A webhook didn’t start a workflow
 

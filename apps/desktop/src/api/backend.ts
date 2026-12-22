@@ -16,7 +16,7 @@ import type { AgentTools } from "../bindings/AgentTools";
 import type { SetupStatus } from "../bindings/SetupStatus";
 import type { Diagnostics } from "../bindings/Diagnostics";
 import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
-import type { StreamPreview } from "../bindings/StreamPreview";
+import type { StreamPreviews } from "../bindings/StreamPreviews";
 import type { Metrics } from "../bindings/Metrics";
 import type { MetricsQuery } from "../bindings/MetricsQuery";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
@@ -81,6 +81,9 @@ export type ToolMenuEntry =
   | { type: "item"; id: string; label: string }
   | { type: "heading"; label: string }
   | { type: "separator" };
+
+/** A change to the app's zoom level (`zoom.rs` `Step`). */
+export type ZoomStep = "in" | "out" | "reset";
 
 /**
  * Which of the app's windows is under the pointer (`main`, or an undocked
@@ -208,7 +211,7 @@ export interface Backend {
     deviceId?: DeviceId,
   ): Promise<EnvironmentInspection | null>;
   /** The stream's preview server, for the Design tab. */
-  streamPreview(streamId: StreamId, deviceId?: DeviceId): Promise<StreamPreview>;
+  streamPreviews(streamId: StreamId, deviceId?: DeviceId): Promise<StreamPreviews>;
   /**
    * Streams a terminal to `onEvent`: its scrollback first, then live output
    * (or the saved output and exit, if it has ended).
@@ -325,6 +328,15 @@ export interface Backend {
   onLinearHandoff(listener: (handoff: LinearHandoff) => void): Promise<() => void>;
   /** Replaces the app's View menu entries (empty when no stream is open). */
   setToolsMenu(entries: ToolMenuEntry[]): Promise<void>;
+  /**
+   * The app's zoom level (1 is actual size), from View → Zoom In and Zoom
+   * Out. Always 1 in the browser mock, where the browser does its own zoom.
+   */
+  interfaceZoom(): Promise<number>;
+  /** Subscribes to the app's zoom level changing. Never fires in the browser mock. */
+  onZoom(listener: (level: number) => void): Promise<() => void>;
+  /** Zooms every window in, out, or back to actual size, as the View menu does. */
+  zoom(step: ZoomStep): Promise<void>;
   /** Subscribes to clicks on the app's View menu items. */
   onToolMenu(listener: (id: string) => void): Promise<() => void>;
 }

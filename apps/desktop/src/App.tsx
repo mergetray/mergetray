@@ -1,4 +1,5 @@
 import { useGlobalKeydown } from "./lib/useGlobalKeydown";
+import { listenForZoomKeys } from "./lib/zoom";
 import { isContentEditableTarget } from "./lib/keyboardTargets";
 import { ActionFeedback } from "./components/ActionFeedback";
 import { AppUpdates } from "./components/AppUpdates";
@@ -25,6 +26,7 @@ import {
   useDeviceIdentity,
   useDiagnostics,
   useDispatch,
+  useInterfaceZoom,
   useRemoteConnections,
   useWorkflows,
   useSettings,
@@ -238,6 +240,21 @@ export function App() {
   }, [history]);
   const [modal, setModal] = useState<Modal>(null);
   const [grouping, setGrouping] = useState<Grouping>(loadGrouping);
+
+  // The window buttons don't scale with the app's zoom, so the room kept for
+  // them (`--app-zoom` in styles.css) has to scale the other way.
+  const zoom = useInterfaceZoom();
+  useEffect(() => {
+    document.documentElement.style.setProperty("--app-zoom", String(zoom));
+  }, [zoom]);
+  // ⌘+ is Zoom In too; the View menu can only catch ⌘=.
+  useEffect(
+    () =>
+      listenForZoomKeys(window, (step) => {
+        void backend.zoom(step);
+      }),
+    [],
+  );
 
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [sidebarOpen, setSidebarOpen] = useState(loadSidebarOpen);

@@ -7,13 +7,18 @@ import { windowLabelOf } from "../lib/panelWindows";
 import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "../lib/previewCanvas";
 import { FADE_MS, fadingEdges, overlapsAny, rgbOf } from "../lib/previewBounds";
 import { readStored, writeStored } from "../lib/storage";
-import { useDispatch, useStreamPreview } from "../api/queries";
+import { useDispatch, useStreamPreviews } from "../api/queries";
+import { rememberedAddressKey, selectedServer } from "../lib/servers";
+import type { ServerId } from "../bindings/ServerId";
+import type { ServerPreview } from "../bindings/ServerPreview";
+import type { ServerState } from "../bindings/ServerState";
 import type { SessionId } from "../bindings/SessionId";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { TerminalId } from "../bindings/TerminalId";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
+import { Menu } from "./Menu";
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -42,7 +47,7 @@ interface BuildPreviewTabProps {
   onOpenSession: (sessionId: SessionId) => void;
 }
 
-/** Browser navigation and this stream's optional start/teardown commands. */
+/** Browser navigation and this stream's servers, each with its own start and teardown. */
 export function BuildPreviewTab({
   detail,
   toolbar,
@@ -51,33 +56,46 @@ export function BuildPreviewTab({
 }: BuildPreviewTabProps) {
   const streamId = detail.summary.stream.id;
   const repository = detail.repository?.repository;
-  const configuredUrl = repository?.previewUrl ?? "";
-  const preview = useStreamPreview(streamId);
+  const previews = useStreamPreviews(streamId);
   const dispatch = useDispatch();
-  const state = preview.data;
+  const setup = previews.data?.setup;
+  const servers = previews.data?.servers ?? [];
+  const selectionKey = `mergetray.preview-server.${streamId}`;
+  const [chosen, setChosen] = useState(() => readStored(selectionKey));
+  const selected = selectedServer(servers, chosen);
+  const choose = (serverId: ServerId) => {
+    setChosen(serverId);
+    writeStored(selectionKey, serverId);
+  };
+  const state = selected?.state;
   const owned =
     state?.state === "starting" ||
     state?.state === "running" ||
     state?.state === "cleanup_required";
-  const terminalId = state && "terminalId" in state ? state.terminalId : null;
+  const terminalId = state?.terminalId ?? null;
   const detectedUrl = state?.state === "running" ? state.url : "";
+  const configuredUrl = selected?.server.url ?? "";
   const error = dispatch.isError ? <ErrorNotice error={apiErrorOf(dispatch.error)} /> : null;
-  const command = repository?.previewCommand ?? "";
-  const phase = state?.state;
+  const command = selected?.server.command ?? "";
+  const settingUpNow = setup?.state === "setting_up";
   const run = dispatch.mutate;
   const canStart =
     repository !== undefined &&
-    phase !== "setting_up" &&
-    phase !== "cleanup_required" &&
+    !settingUpNow &&
+    state?.state !== "cleanup_required" &&
     !owned &&
     !dispatch.isPending &&
-    !preview.isPending;
+    !previews.isPending;
   // Re-renders when a Start waits on setup, so the empty state says it will start.
   const [, setWaiting] = useState(0);
-  /** Starts the preview, first having an agent work out how when it hasn't yet. */
+  const startServer = (serverId: ServerId) => {
+    choose(serverId);
+    run({ type: "start_preview", streamId, serverId, rows: 24, cols: 100 });
+  };
+  /** Starts the selected server, first having an agent work out the servers when there are none. */
   const start = () => {
-    if (command) {
-      run({ type: "run_repository_command", streamId, command: "preview", rows: 24, cols: 100 });
+    if (selected && !selected.archived) {
+      startServer(selected.server.id);
       return;
     }
     startAfterSetup.add(streamId);
@@ -91,21 +109,19 @@ export function BuildPreviewTab({
       },
     );
   };
-  // Once setup saves a command, start the preview it was asked for.
+  // Once setup saves its servers, start the only one; with several, the person picks.
+  const only = servers.length === 1 ? servers[0] : undefined;
   useEffect(() => {
-    if (!startAfterSetup.has(streamId)) return;
-    if (phase === "unavailable") {
-      startAfterSetup.delete(streamId);
-      return;
-    }
-    if (phase !== "stopped" || !command) return;
+    if (!startAfterSetup.has(streamId) || setup === undefined) return;
+    if (setup.state === "setting_up" || setup.state === "not_configured") return;
     startAfterSetup.delete(streamId);
-    run({ type: "run_repository_command", streamId, command: "preview", rows: 24, cols: 100 });
-  }, [streamId, phase, command, run]);
+    if (setup.state === "ready" && only?.state.state === "stopped")
+      run({ type: "start_preview", streamId, serverId: only.server.id, rows: 24, cols: 100 });
+  }, [streamId, setup, only, run]);
   const willStart = startAfterSetup.has(streamId);
   const startTitle = command
     ? `Start: ${command}`
-    : "Start: an agent works out how to run this repository, then it starts";
+    : "Start: an agent works out what this repository can run, then it starts";
   const output = terminalId !== null && (
     <IconButton
       variant="outline"
@@ -119,22 +135,44 @@ export function BuildPreviewTab({
     </IconButton>
   );
   const stopping = dispatch.isPending && dispatch.variables.type === "stop_preview";
-  const settingUp = phase === "setting_up" || (dispatch.isPending && !owned);
-  const teardown = repository?.previewTeardownCommand;
+  const settingUp = settingUpNow || (dispatch.isPending && !owned);
+  const teardown = selected?.server.teardownCommand;
+  const stop = (serverId: ServerId, teardownCommand: string | null) => {
+    run({ type: "stop_preview", streamId, serverId, teardownCommand });
+  };
+  const switcher = servers.length > 1 && selected && (
+    <Menu
+      label={
+        <span className="server-switch">
+          <ServerDot state={selected.state} />
+          {selected.server.name}
+        </span>
+      }
+      title="Switch server"
+      size="standard"
+      items={servers.map((preview) => ({
+        label: preview.server.name,
+        description: serverStatus(preview),
+        onSelect: () => {
+          choose(preview.server.id);
+        },
+      }))}
+    />
+  );
   const controls = (
     <>
-      {/* One button that starts the preview or shuts it down. While cleanup is
-          needed, the cleanup form below takes over. */}
-      {phase !== "cleanup_required" && (
+      {/* One button that starts the selected server or shuts it down. While
+          cleanup is needed, the cleanup form below takes over. */}
+      {state?.state !== "cleanup_required" && (
         <Button
           variant="outline"
           className="preview-power"
-          title={owned ? (teardown ? `Shutdown: ${teardown}` : "Stop the preview") : startTitle}
+          title={owned ? (teardown ? `Shutdown: ${teardown}` : "Stop the server") : startTitle}
           loading={stopping || settingUp}
           disabled={owned ? dispatch.isPending : !canStart}
           iconLeft={owned ? <StopIcon /> : <PlayIcon />}
           onClick={() => {
-            if (owned) run({ type: "stop_preview", streamId, teardownCommand: null });
+            if (owned && selected) stop(selected.server.id, null);
             else start();
           }}
         >
@@ -149,16 +187,19 @@ export function BuildPreviewTab({
           </span>
         </Button>
       )}
-      {phase !== "cleanup_required" && output}
+      {state?.state !== "cleanup_required" && output}
     </>
   );
-  const showSession = state?.state === "setting_up" && state.streamId === streamId && (
+  // The agent working out the servers, first time or again; its own stream links to it.
+  const setupSession =
+    setup?.state === "setting_up" ? setup : setup?.state === "ready" ? setup.rediscovering : null;
+  const showSession = setupSession?.streamId === streamId && (
     <Button
       variant="ghost"
       size="compact"
       iconLeft={<ChatIcon />}
       onClick={() => {
-        onOpenSession(state.sessionId);
+        onOpenSession(setupSession.sessionId);
       }}
     >
       Show session
@@ -188,118 +229,155 @@ export function BuildPreviewTab({
       {busy ? <Spinner label={label} /> : <PlayIcon />}
     </button>
   );
-  let empty: ReactNode = null;
-  switch (state?.state) {
-    case undefined:
-      empty = <PreviewEmpty action={<Spinner label="Loading the preview" />} />;
-      break;
-    case "not_configured":
-    case "stopped":
-    case "unavailable":
-      if (!repository) {
-        empty = (
-          <PreviewEmptyArt title="Nothing to run here">
-            This stream has no repository. Enter an address above to open a page.
-          </PreviewEmptyArt>
-        );
-        break;
-      }
-      empty = (
-        <PreviewEmptyArt
-          title={phase === "unavailable" ? "No web preview yet" : "No preview yet"}
-          action={
-            <Button
-              variant="outline"
-              size="large"
-              loading={dispatch.isPending}
-              disabled={dispatch.isPending || !canStart}
-              title={startTitle}
-              iconLeft={<PlayIcon />}
-              onClick={start}
-            >
-              Start the preview
-            </Button>
-          }
-        >
-          {phase === "unavailable" && state.reason}
-        </PreviewEmptyArt>
-      );
-      break;
-    case "setting_up":
-      empty = (
-        <PreviewEmpty
-          action={bigStart(true, "Working out how to run it")}
-          title="Working out how to run it"
-          hint={showSession}
-        >
-          An agent is finding this repository's dev server command.{" "}
-          {willStart ? "The preview starts as soon as it's done." : "Start it when it's done."}
-        </PreviewEmpty>
-      );
-      break;
-    case "starting":
-      empty = (
-        <PreviewEmpty
-          action={bigStart(true, "Starting the preview")}
-          title="Starting the preview"
+  let empty: ReactNode;
+  if (previews.data === undefined) {
+    // Loading the servers failed; the notice says why, and an address still opens.
+    empty = null;
+  } else if (!repository) {
+    empty = (
+      <PreviewEmptyArt title="Nothing to run here">
+        This stream has no repository. Enter an address above to open a page.
+      </PreviewEmptyArt>
+    );
+  } else if (state?.state === "starting") {
+    empty = (
+      <PreviewStage>
+        <PreviewEmptyContent
+          action={bigStart(true, `Starting ${selected?.server.name ?? "the server"}`)}
+          title={`Starting ${selected?.server.name ?? "the server"}`}
           hint={showOutput}
         >
           Waiting for the dev server to print its address.
-        </PreviewEmpty>
-      );
-      break;
-    case "running":
-      empty = <PreviewEmpty title="The preview is running" />;
-      break;
-    case "cleanup_required":
-      break;
+        </PreviewEmptyContent>
+      </PreviewStage>
+    );
+  } else if (state?.state === "running") {
+    empty = (
+      <PreviewStage>
+        <PreviewEmptyContent title={`${selected?.server.name ?? "The server"} is running`} />
+      </PreviewStage>
+    );
+  } else if (state?.state === "cleanup_required") {
+    empty = null;
+  } else if (setup?.state === "setting_up") {
+    empty = (
+      <PreviewStage>
+        <PreviewEmptyContent
+          action={bigStart(true, "Working out what can run")}
+          title="Working out what can run"
+          hint={showSession}
+        >
+          An agent is finding this repository's dev servers.{" "}
+          {willStart
+            ? "If it finds one server, it starts as soon as it's done."
+            : "Start one when it's done."}
+        </PreviewEmptyContent>
+      </PreviewStage>
+    );
+  } else if (servers.length > 0) {
+    empty = (
+      <PreviewStage>
+        <ServerTable
+          servers={servers}
+          selectedId={selected?.server.id}
+          busy={dispatch.isPending}
+          onSelect={choose}
+          onStart={startServer}
+          onStop={(serverId) => {
+            stop(serverId, null);
+          }}
+          footer={
+            showSession && (
+              <>
+                <p>
+                  An agent is working out this repository's servers again. These still run until you
+                  approve what it finds.
+                </p>
+                <div className="preview-empty-hint">{showSession}</div>
+              </>
+            )
+          }
+        />
+      </PreviewStage>
+    );
+  } else {
+    empty = (
+      <PreviewEmptyArt
+        title={setup?.state === "unavailable" ? "No web preview yet" : "No preview yet"}
+        action={
+          <Button
+            variant="outline"
+            size="large"
+            loading={dispatch.isPending}
+            disabled={dispatch.isPending || !canStart}
+            title={startTitle}
+            iconLeft={<PlayIcon />}
+            onClick={start}
+          >
+            Start the preview
+          </Button>
+        }
+      >
+        {setup?.state === "unavailable" && setup.reason}
+      </PreviewEmptyArt>
+    );
   }
   // Shown above a page; without one, the empty state says the same.
   let status: ReactNode = null;
-  switch (state?.state) {
-    case "starting":
-      status = <p className="text-sm text-[var(--text-muted)]">Starting the preview…</p>;
-      break;
-    case "setting_up":
-      status = (
-        <p className="text-sm text-[var(--text-muted)]">Working out how to run this repository…</p>
-      );
-      break;
-    case "unavailable":
-      status = <p className="text-sm text-[var(--text-muted)]">{state.reason}</p>;
-      break;
-    case undefined:
-    case "not_configured":
-    case "stopped":
-    case "running":
-    case "cleanup_required":
-      break;
+  if (state?.state === "starting") {
+    status = <p className="text-sm text-[var(--text-muted)]">Starting the server…</p>;
+  } else if (setup?.state === "setting_up") {
+    status = (
+      <p className="text-sm text-[var(--text-muted)]">Working out what this repository can run…</p>
+    );
+  } else if (setup?.state === "unavailable") {
+    status = <p className="text-sm text-[var(--text-muted)]">{setup.reason}</p>;
   }
   const notice = (
     <>
-      {state?.state === "cleanup_required" && (
+      {state?.state === "cleanup_required" && selected && (
         <PreviewCleanup
+          key={selected.server.id}
+          name={selected.server.name}
           command={state.teardownCommand}
           detail={state.detail}
           output={output}
           error={error}
           pending={dispatch.isPending}
-          onStop={(teardown) => {
-            run({ type: "stop_preview", streamId, teardownCommand: teardown });
+          onStop={(command) => {
+            stop(selected.server.id, command);
           }}
         />
       )}
-      {phase !== "cleanup_required" && error}
-      {preview.isError && <ErrorNotice error={apiErrorOf(preview.error)} />}
+      {state?.state !== "cleanup_required" && error}
+      {previews.isError && <ErrorNotice error={apiErrorOf(previews.error)} />}
     </>
   );
+  // Until the servers are known, which one's page to open isn't; opening
+  // another and swapping it once they load would load a page for nothing.
+  if (previews.data === undefined && !previews.isError)
+    return (
+      <div className="design-tab">
+        <div className="design-stage">
+          <PreviewEmpty action={<Spinner label="Loading the preview" />} />
+        </div>
+      </div>
+    );
   return (
     <PreviewBrowser
+      // Each server keeps its own page and address.
+      key={selected?.server.id ?? ""}
       streamId={streamId}
+      storageKey={
+        selected
+          ? rememberedAddressKey(streamId, selected.server.id, servers[0]?.server.id)
+          : `mergetray.preview-url.${streamId}`
+      }
       toolbar={toolbar}
-      stopped={owned ? false : phase === "stopped" ? true : undefined}
+      stopped={owned ? false : state?.state === "stopped" ? true : undefined}
       url={configuredUrl === "" ? detectedUrl : configuredUrl}
       detectedUrl={detectedUrl}
+      switcher={switcher}
       controls={controls}
       status={status}
       notice={notice}
@@ -308,8 +386,127 @@ export function BuildPreviewTab({
   );
 }
 
-/** Streams whose Start asked setup to find the commands, so it starts once they're saved. */
+/** How a server is doing, in a word or two. */
+function serverStatus(preview: ServerPreview): string {
+  switch (preview.state.state) {
+    case "stopped":
+      return preview.archived ? "Removed" : "Stopped";
+    case "starting":
+      return "Starting";
+    case "running":
+      return "Running";
+    case "cleanup_required":
+      return "Needs cleanup";
+  }
+}
+
+function ServerDot({ state }: { state: ServerState }) {
+  return <span className="server-dot" data-state={state.state} aria-hidden />;
+}
+
+/** Every server this stream can run: what each runs, how it's doing, and Start. */
+function ServerTable({
+  servers,
+  selectedId,
+  busy,
+  onSelect,
+  onStart,
+  onStop,
+  footer,
+}: {
+  servers: readonly ServerPreview[];
+  selectedId: ServerId | undefined;
+  busy: boolean;
+  onSelect: (id: ServerId) => void;
+  onStart: (id: ServerId) => void;
+  onStop: (id: ServerId) => void;
+  /** Shown under the table. */
+  footer?: ReactNode;
+}) {
+  return (
+    <>
+      <div className="data-table-wrap server-list">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Command</th>
+              <th scope="col">Status</th>
+              <th scope="col">
+                <span className="sr-only">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {servers.map((preview) => {
+              const { server } = preview;
+              const running = preview.state.state !== "stopped";
+              return (
+                <tr key={server.id} aria-current={server.id === selectedId ? "true" : undefined}>
+                  <td>
+                    <button
+                      type="button"
+                      className="server-list-name"
+                      onClick={() => {
+                        onSelect(server.id);
+                      }}
+                    >
+                      {server.name}
+                    </button>
+                  </td>
+                  <td className="mono server-list-command" title={server.command}>
+                    {server.command}
+                  </td>
+                  <td>
+                    <span className="server-switch">
+                      <ServerDot state={preview.state} />
+                      {serverStatus(preview)}
+                    </span>
+                  </td>
+                  <td>
+                    {running ? (
+                      <Button
+                        variant="ghost"
+                        size="compact"
+                        iconLeft={<StopIcon />}
+                        disabled={busy}
+                        onClick={() => {
+                          onStop(server.id);
+                        }}
+                      >
+                        Stop
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="outline"
+                        size="compact"
+                        iconLeft={<PlayIcon />}
+                        title={`Start: ${server.command}`}
+                        disabled={busy || preview.archived}
+                        onClick={() => {
+                          onStart(server.id);
+                        }}
+                      >
+                        Start
+                      </Button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {footer}
+    </>
+  );
+}
+
+/** Streams whose Start asked setup to find the servers, so the only one starts once they're saved. */
 const startAfterSetup = new Set<string>();
+
+/** Engraved on the build module's top cover, before and after the servers are found. */
+const MODULE_LABEL = "Design, Build & Preview";
 
 /** Nothing open and nothing started: the module fills the tab, with the action under it. The title is for screen readers only. */
 function PreviewEmptyArt({
@@ -325,7 +522,7 @@ function PreviewEmptyArt({
   return (
     <div className="preview-empty preview-empty-art">
       <strong className="sr-only">{title}</strong>
-      <ExplodedModule variant="build" fill>
+      <ExplodedModule variant="build" label={MODULE_LABEL} fill>
         {action}
         {children && <p>{children}</p>}
       </ExplodedModule>
@@ -333,8 +530,34 @@ function PreviewEmptyArt({
   );
 }
 
+/** Once servers are being found, found, or run: the module above whatever the
+ *  tab says. Every such state renders this at the same place, so the module
+ *  stays put while the state changes under it. It fills only the room the
+ *  content under it leaves, so pulling it apart never pushes that content off. */
+function PreviewStage({ children }: { children: ReactNode }) {
+  return (
+    <div className="preview-empty preview-stage">
+      <ExplodedModule variant="build" label={MODULE_LABEL} fill />
+      {children}
+    </div>
+  );
+}
+
 /** The tab's centered call to action while no page is open. */
-function PreviewEmpty({
+function PreviewEmpty(props: {
+  action?: ReactNode;
+  title?: string;
+  hint?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="preview-empty">
+      <PreviewEmptyContent {...props} />
+    </div>
+  );
+}
+
+function PreviewEmptyContent({
   action,
   title,
   hint,
@@ -346,16 +569,17 @@ function PreviewEmpty({
   children?: ReactNode;
 }) {
   return (
-    <div className="preview-empty">
+    <>
       {action}
       {title && <strong>{title}</strong>}
       {children && <p>{children}</p>}
       {hint && <div className="preview-empty-hint">{hint}</div>}
-    </div>
+    </>
   );
 }
 
 function PreviewCleanup({
+  name,
   command,
   detail,
   output,
@@ -363,6 +587,7 @@ function PreviewCleanup({
   pending,
   onStop,
 }: {
+  name: string;
   command: string;
   detail: string;
   output: ReactNode;
@@ -373,7 +598,7 @@ function PreviewCleanup({
   const [teardown, setTeardown] = useState(command);
   return (
     <div className="flex flex-col gap-2 p-3">
-      <strong>Preview resources</strong>
+      <strong>{name} resources</strong>
       <p>{detail}</p>
       <form
         className="flex w-full max-w-xl flex-col gap-2 pt-2"
@@ -383,7 +608,7 @@ function PreviewCleanup({
         }}
       >
         <TextInput
-          label="Preview teardown command"
+          label={`${name} teardown command`}
           value={teardown}
           onChange={setTeardown}
           mono
@@ -412,10 +637,14 @@ function PreviewCleanup({
 
 interface PreviewBrowserProps {
   streamId: string;
+  /** Where the address the person chose is remembered. */
+  storageKey: string;
   toolbar: HTMLElement | null | undefined;
   stopped: boolean | undefined;
   url: string;
   detectedUrl: string;
+  /** Picks which server's page shows, when there are several. */
+  switcher: ReactNode;
   controls: ReactNode;
   /** Shown above a page while one is open. */
   status: ReactNode;
@@ -442,16 +671,17 @@ const deviceOptions = [
 /** A browser whose address is independent of the environment lifecycle. */
 function PreviewBrowser({
   streamId,
+  storageKey,
   toolbar,
   stopped,
   url,
   detectedUrl,
+  switcher,
   controls,
   status,
   notice,
   empty,
 }: PreviewBrowserProps) {
-  const storageKey = `mergetray.preview-url.${streamId}`;
   // An address the person chose for this stream. Teardown forgets it by
   // saving "", which counts as none, so the running preview's own address opens.
   const [remembered] = useState(() => {
@@ -617,6 +847,7 @@ function PreviewBrowser({
       >
         <RefreshIcon />
       </IconButton>
+      {switcher && <div className="flex-none">{switcher}</div>}
       <TextInput
         label="Address"
         placeholder="https://..."

@@ -62,6 +62,7 @@ import {
 import { noteHandEdit } from "../lib/handEdits";
 import { findModel } from "../lib/modelOptions";
 import { utcOffsetMinutes } from "../lib/metrics";
+import { parseAppZoom } from "../lib/zoom";
 import { backend } from "./index";
 import { actionFeedback } from "./actionFeedback";
 import { optimisticStreams, optimisticComments, pendingActions } from "./optimistic";
@@ -501,6 +502,7 @@ export const queryKeys = {
     withDeviceKey(["models", provider] as const, deviceId),
   actionLog: ["action-log"] as const,
   diagnostics: ["diagnostics"] as const,
+  interfaceZoom: ["interfaceZoom"] as const,
   launchTelemetryStatus: ["launch-telemetry-status"] as const,
   agentTools: ["agent-tools"] as const,
   setupStatus: ["setup-status"] as const,
@@ -888,16 +890,18 @@ export function useEnvironmentInspection(streamId: StreamId, enabled: boolean) {
 /** Check startup output frequently until its address has been observed. */
 const PREVIEW_STARTING_MS = 1000;
 
-export function useStreamPreview(streamId: StreamId) {
+export function useStreamPreviews(streamId: StreamId) {
   const deviceId = useStreamDevice(streamId);
   return useQuery({
     queryKey: queryKeys.preview(streamId, deviceId),
     queryFn: () =>
       deviceId === undefined
-        ? backend.streamPreview(streamId)
-        : backend.streamPreview(streamId, deviceId),
+        ? backend.streamPreviews(streamId)
+        : backend.streamPreviews(streamId, deviceId),
     refetchInterval: (query) =>
-      query.state.data?.state === "starting" ? PREVIEW_STARTING_MS : false,
+      query.state.data?.servers.some((preview) => preview.state.state === "starting")
+        ? PREVIEW_STARTING_MS
+        : false,
   });
 }
 
@@ -1074,6 +1078,38 @@ export const useWorktrees = () =>
 
 export const useRunningTerminals = () =>
   useQuery({ queryKey: queryKeys.runningTerminals, queryFn: () => backend.runningTerminals() });
+
+/**
+ * The app's zoom level (1 is actual size), kept current as View → Zoom In
+ * and Zoom Out change it.
+ */
+export function useInterfaceZoom(): number {
+  const client = useQueryClient();
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let stopped = false;
+    void backend
+      .onZoom((level) => {
+        client.setQueryData(queryKeys.interfaceZoom, level);
+      })
+      .then((unsubscribe) => {
+        if (stopped) unsubscribe();
+        else stop = unsubscribe;
+      });
+    return () => {
+      stopped = true;
+      stop?.();
+    };
+  }, [client]);
+  const { data } = useQuery({
+    queryKey: queryKeys.interfaceZoom,
+    queryFn: () => backend.interfaceZoom(),
+    staleTime: Infinity,
+  });
+  // Until the answer comes back, the level Rust set before the page ran,
+  // not 1, which would undo it for a frame.
+  return data ?? parseAppZoom(document.documentElement.style.getPropertyValue("--app-zoom"));
+}
 
 export const useDiagnostics = () =>
   useQuery({
@@ -1360,6 +1396,7 @@ const ENVIRONMENT_ACTIONS = new Set<Action["type"]>([
   "remove_repository",
   "set_repository_excluded_files",
   "run_repository_command",
+  "start_preview",
   "close_terminal",
   "resolve_approval",
 ]);

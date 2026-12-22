@@ -21,18 +21,6 @@ excludedFiles: Array<string>,
  */
 mergeMethod: MergeMethod | null, 
 /**
- * Serves the worktree as a web page, for the stream's Design tab.
- */
-previewCommand: string, 
-/**
- * Default browser address; empty to infer it from the start command.
- */
-previewUrl: string, 
-/**
- * Cleans up resources started by a stream's preview, in its worktree.
- */
-previewTeardownCommand: string, 
-/**
  * Why the preview setup found no way to serve it as a web page; empty
  * until then.
  */
