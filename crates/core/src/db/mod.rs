@@ -1939,25 +1939,30 @@ mod tests {
         .to_string()
     }
 
+    const PREPARE_SEMI: &str = "00000000-0000-7002-8000-000000000002";
+    const PREPARE_SAVED: &str = "SELECT definition_json FROM workflows WHERE id = ?1";
+    const PREPARE_APPROVED: &str =
+        "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
+    const PREPARE_RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
+
+    fn prepare_step(definition: &serde_json::Value) -> serde_json::Value {
+        definition["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "prepare-pr")
+            .unwrap()
+            .clone()
+    }
+
     #[test]
     fn migration_0021_makes_prepare_pr_only_draft() {
-        const SEMI: &str = "00000000-0000-7002-8000-000000000002";
-        const CUSTOM: &str = "custom-workflow";
+        const SEMI: &str = PREPARE_SEMI;
         const NODE: &str = "00000000-0000-7003-8000-000000000012";
-        const SAVED: &str = "SELECT definition_json FROM workflows WHERE id = ?1";
-        const APPROVED: &str =
-            "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
         const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
-        const RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
-        fn prepare_step(definition: &serde_json::Value) -> serde_json::Value {
-            definition["nodes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|node| node["id"] == "prepare-pr")
-                .unwrap()
-                .clone()
-        }
+        const RUN: &str = PREPARE_RUN;
         let mut conn = connection_at_version(20);
         let semi = json_row(&conn, SAVED, SEMI);
         let old = prepare_step(&semi)["body"]["instructions"].clone();
@@ -1970,36 +1975,6 @@ mod tests {
             "switchTo": { "revision": 1, "definition": semi },
         });
         insert_stream_run(&conn, "switching", SEMI, true, &switching);
-        // A user workflow linking the node from a second step and a State ->
-        // Action entry, so the sync isn't tied to the shipped workflow.
-        let mut custom = semi.clone();
-        custom["id"] = CUSTOM.into();
-        let mut second = prepare_step(&semi);
-        second["id"] = "prepare-again".into();
-        custom["nodes"].as_array_mut().unwrap().push(second);
-        custom["attached"]["stateActions"] = serde_json::json!([
-            { "state": "other", "node": { "id": "unlinked", "body": { "instructions": old } } },
-            { "state": "ready", "node": prepare_step(&semi) },
-        ]);
-        let _rows = conn
-            .execute(
-                "INSERT INTO workflows (id, definition_json, revision, state, created_at, updated_at)
-                 VALUES (?1, ?2, 1, 'enabled', 0, 0)",
-                params![CUSTOM, custom.to_string()],
-            )
-            .unwrap();
-        let _rows = conn
-            .execute(
-                "INSERT INTO workflow_approvals (workflow_id, revision, definition_json, approved_at)
-                 VALUES (?1, 1, ?2, 0)",
-                params![CUSTOM, custom.to_string()],
-            )
-            .unwrap();
-        let custom_run = serde_json::json!({
-            "definition": custom,
-            "switchTo": { "revision": 1, "definition": custom },
-        });
-        insert_stream_run(&conn, "custom", CUSTOM, true, &custom_run);
 
         migrate(&mut conn).unwrap();
 
@@ -2034,7 +2009,51 @@ mod tests {
         }
         assert_eq!(saved, expected);
         assert_eq!(json_row(&conn, RUN, "ended"), run);
+    }
 
+    #[test]
+    fn migration_0021_syncs_other_workflows_linking_prepare_pr() {
+        const CUSTOM: &str = "custom-workflow";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
+        const RUN: &str = PREPARE_RUN;
+        let mut conn = connection_at_version(20);
+        let semi = json_row(&conn, SAVED, PREPARE_SEMI);
+        let old = prepare_step(&semi)["body"]["instructions"].clone();
+        // A user workflow linking the node from a second step and a State ->
+        // Action entry, so the sync isn't tied to the shipped workflow.
+        let mut custom = semi.clone();
+        custom["id"] = CUSTOM.into();
+        let mut second = prepare_step(&semi);
+        second["id"] = "prepare-again".into();
+        custom["nodes"].as_array_mut().unwrap().push(second);
+        custom["attached"]["stateActions"] = serde_json::json!([
+            { "state": "other", "node": { "id": "unlinked", "body": { "instructions": old } } },
+            { "state": "ready", "node": prepare_step(&semi) },
+        ]);
+        let _rows = conn
+            .execute(
+                "INSERT INTO workflows (id, definition_json, revision, state, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'enabled', 0, 0)",
+                params![CUSTOM, custom.to_string()],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO workflow_approvals (workflow_id, revision, definition_json, approved_at)
+                 VALUES (?1, 1, ?2, 0)",
+                params![CUSTOM, custom.to_string()],
+            )
+            .unwrap();
+        let custom_run = serde_json::json!({
+            "definition": custom,
+            "switchTo": { "revision": 1, "definition": custom },
+        });
+        insert_stream_run(&conn, "custom", CUSTOM, true, &custom_run);
+
+        migrate(&mut conn).unwrap();
+
+        let new = crate::pulls::PREPARE_PULL_REQUEST_INSTRUCTIONS;
         let custom_run = json_row(&conn, RUN, "custom");
         for definition in [
             json_row(&conn, SAVED, CUSTOM),
