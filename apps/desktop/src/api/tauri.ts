@@ -20,6 +20,7 @@ const LINEAR_HANDOFF = "mergetray://linear-handoff";
 const LINK = "mergetray://link";
 const TOOL_MENU = "mergetray://tool-menu";
 const PANEL_WINDOW_MOVED = "mergetray://panel-window-moved";
+const ZOOM = "mergetray://zoom";
 
 interface PanelWindowMoved {
   label: string;
@@ -226,6 +227,13 @@ export const tauriBackend: Backend = {
     return stop;
   },
   setToolsMenu: (entries) => call("set_tools_menu", { entries }),
+  interfaceZoom: () => call("interface_zoom"),
+  async onZoom(listener) {
+    return listen<number>(ZOOM, ({ payload }) => {
+      listener(payload);
+    });
+  },
+  zoom: (step) => call("zoom_step", { step }),
   async onToolMenu(listener) {
     return listen<string>(TOOL_MENU, ({ payload }) => {
       listener(payload);

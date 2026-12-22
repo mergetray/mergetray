@@ -62,6 +62,7 @@ import {
 import { noteHandEdit } from "../lib/handEdits";
 import { findModel } from "../lib/modelOptions";
 import { utcOffsetMinutes } from "../lib/metrics";
+import { parseAppZoom } from "../lib/zoom";
 import { backend } from "./index";
 import { actionFeedback } from "./actionFeedback";
 import { optimisticStreams, optimisticComments, pendingActions } from "./optimistic";
@@ -501,6 +502,7 @@ export const queryKeys = {
     withDeviceKey(["models", provider] as const, deviceId),
   actionLog: ["action-log"] as const,
   diagnostics: ["diagnostics"] as const,
+  interfaceZoom: ["interfaceZoom"] as const,
   launchTelemetryStatus: ["launch-telemetry-status"] as const,
   agentTools: ["agent-tools"] as const,
   setupStatus: ["setup-status"] as const,
@@ -1076,6 +1078,38 @@ export const useWorktrees = () =>
 
 export const useRunningTerminals = () =>
   useQuery({ queryKey: queryKeys.runningTerminals, queryFn: () => backend.runningTerminals() });
+
+/**
+ * The app's zoom level (1 is actual size), kept current as View → Zoom In
+ * and Zoom Out change it.
+ */
+export function useInterfaceZoom(): number {
+  const client = useQueryClient();
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let stopped = false;
+    void backend
+      .onZoom((level) => {
+        client.setQueryData(queryKeys.interfaceZoom, level);
+      })
+      .then((unsubscribe) => {
+        if (stopped) unsubscribe();
+        else stop = unsubscribe;
+      });
+    return () => {
+      stopped = true;
+      stop?.();
+    };
+  }, [client]);
+  const { data } = useQuery({
+    queryKey: queryKeys.interfaceZoom,
+    queryFn: () => backend.interfaceZoom(),
+    staleTime: Infinity,
+  });
+  // Until the answer comes back, the level Rust set before the page ran,
+  // not 1, which would undo it for a frame.
+  return data ?? parseAppZoom(document.documentElement.style.getPropertyValue("--app-zoom"));
+}
 
 export const useDiagnostics = () =>
   useQuery({

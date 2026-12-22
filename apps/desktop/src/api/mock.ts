@@ -8646,6 +8646,10 @@ export const mockBackend: Backend = {
       toolMenuListeners.delete(listener);
     };
   },
+  // The browser zooms the page itself.
+  interfaceZoom: () => Promise.resolve(1),
+  onZoom: () => Promise.resolve(() => undefined),
+  zoom: () => Promise.resolve(),
 };
 
 let toolsMenuEntries: ToolMenuEntry[] = [];

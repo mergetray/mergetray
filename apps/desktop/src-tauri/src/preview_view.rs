@@ -33,6 +33,7 @@ const DEBUG_DATA_STORE_ID: [u8; 16] = [
 
 /// Where the view goes: which window (`main`, or an undocked panel's), and
 /// where in it, in CSS pixels from the top-left corner of the window's page.
+/// [`place`] converts them to points at the app's zoom level.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Bounds {
@@ -194,9 +195,23 @@ fn saved(view: &Webview) {
     tracing::warn!("closed the canvas before its style changes were written");
 }
 
+/// `bounds` in points: the page measures in CSS pixels, which the app's zoom
+/// scales, while the view is placed in the window's points.
+fn in_points(bounds: &Bounds, zoom: f64) -> Bounds {
+    Bounds {
+        window: bounds.window.clone(),
+        x: bounds.x * zoom,
+        y: bounds.y * zoom,
+        width: bounds.width * zoom,
+        height: bounds.height * zoom,
+        viewport_height: bounds.viewport_height * zoom,
+    }
+}
+
 fn place(app: &AppHandle, view: &Webview, bounds: Option<&Bounds>) -> Result<(), ApiError> {
     match bounds {
         Some(bounds) => {
+            let bounds = &in_points(bounds, crate::zoom::current(app));
             if view.window().label() != bounds.window {
                 let window = app.get_window(&bounds.window).ok_or_else(|| {
                     ApiError::internal(format!("The window {} isn't open.", bounds.window))
@@ -332,10 +347,31 @@ mod tests {
     use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse};
 
     use super::{
-        DEBUG_DATA_STORE_ID, PreviewDataStore, RELEASE_DATA_STORE_ID, data_store_for_os,
-        draws_under_title_bar, new_window_decision, parse_macos_major_version, permission_decision,
-        space_above, web_address,
+        Bounds, DEBUG_DATA_STORE_ID, PreviewDataStore, RELEASE_DATA_STORE_ID, data_store_for_os,
+        draws_under_title_bar, in_points, new_window_decision, parse_macos_major_version,
+        permission_decision, space_above, web_address,
     };
+
+    #[test]
+    fn bounds_measured_in_a_zoomed_page_become_points() {
+        let bounds = Bounds {
+            window: "panel-2".to_owned(),
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+            viewport_height: 600.0,
+        };
+        let zoomed = in_points(&bounds, 1.5);
+        assert_eq!(zoomed.window, "panel-2");
+        assert!((zoomed.x - 15.0).abs() < f64::EPSILON);
+        assert!((zoomed.y - 30.0).abs() < f64::EPSILON);
+        assert!((zoomed.width - 450.0).abs() < f64::EPSILON);
+        assert!((zoomed.height - 300.0).abs() < f64::EPSILON);
+        assert!((zoomed.viewport_height - 900.0).abs() < f64::EPSILON);
+        let actual = in_points(&bounds, 1.0);
+        assert!((actual.width - 300.0).abs() < f64::EPSILON);
+    }
 
     #[test]
     fn only_the_main_window_draws_under_its_title_bar() {

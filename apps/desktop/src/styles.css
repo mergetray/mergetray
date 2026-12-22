@@ -55,6 +55,8 @@
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px rgb(0 0 0 / 0.08);
   --titlebar-height: 46px;
   --sidebar-width: 264px;
+  /* The app's page zoom (View → Zoom In and Zoom Out), set from Rust. */
+  --app-zoom: 1;
 
   --syntax-comment: #616168;
   --syntax-keyword: #8250df;
@@ -306,8 +308,9 @@
   padding-left: 12px;
 }
 
+/* Room for the macOS window buttons, which keep their size at any zoom. */
 .app-overlay .app-chrome {
-  padding-left: 80px;
+  padding-left: calc(80px / var(--app-zoom));
 }
 
 .app:not(.app-sidebar-hidden) .app-chrome {
@@ -714,7 +717,7 @@
 }
 
 .app-overlay .sidebar-chrome {
-  padding-left: 70px;
+  padding-left: calc(70px / var(--app-zoom));
 }
 
 /* The first thing in the sidebar; with the sidebar's 4px gap, 12px above
