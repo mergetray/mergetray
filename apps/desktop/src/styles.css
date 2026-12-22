@@ -6484,6 +6484,7 @@ button.action-summary:hover .action-chevron {
 
 .queued-message {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -6507,6 +6508,13 @@ button.action-summary:hover .action-chevron {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
+}
+
+.queued-message-error {
+  flex-basis: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--danger);
 }
 
 .queued-message-remove {

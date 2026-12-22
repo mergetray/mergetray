@@ -774,9 +774,12 @@ pub enum Action {
         session_id: SessionId,
         message_id: String,
     },
-    /// Send the next queued message once the session is idle. Runner only.
+    /// Send a queued message once the session isn't busy. The runner sends the
+    /// next one (no `message_id`) and tries it once; after a failed send, a
+    /// person names the held message to send it again.
     SendQueuedMessage {
         session_id: SessionId,
+        message_id: Option<String>,
     },
     InterruptSession {
         session_id: SessionId,

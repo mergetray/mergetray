@@ -51,7 +51,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0020_pull_request_summaries.sql"),
     include_str!("migrations/0021_update_channel.sql"),
     include_str!("migrations/0022_prepare_pr_only_drafts.sql"),
-    include_str!("migrations/0023_stream_kind.sql"),
+    include_str!("migrations/0023_queued_message_send_state.sql"),
+    include_str!("migrations/0024_stream_kind.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a

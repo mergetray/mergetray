@@ -269,11 +269,15 @@ impl Action {
             | Action::ExpireWorkflow { .. }
             | Action::ExpireWorkflowRun { .. }
             | Action::AdvanceWorkflowRun { .. }
-            | Action::ResumeAfterRefill { .. }
-            | Action::SendQueuedMessage { .. } => Policy {
+            | Action::ResumeAfterRefill { .. } => Policy {
                 automation: true,
                 denial: "Only the automation runner can take this action.",
                 human: false,
+                ..HUMAN
+            },
+            Action::SendQueuedMessage { .. } => Policy {
+                automation: true,
+                denial: "Only a person or the automation runner can send a queued message.",
                 ..HUMAN
             },
             Action::AnswerWorkflowReview { .. } => Policy {

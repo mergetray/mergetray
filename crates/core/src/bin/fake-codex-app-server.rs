@@ -426,6 +426,10 @@ impl Server {
                     self.send(&json!({ "id": id, "error": { "code": -32602, "message": "model rejected" } }));
                     return;
                 }
+                // Codex dies with the turn in hand, before answering.
+                if texts.last().is_some_and(|text| text == "crash_unanswered") {
+                    std::process::exit(3);
+                }
                 let content: Vec<Value> = texts
                     .iter()
                     .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
