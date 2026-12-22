@@ -959,7 +959,7 @@ fn branch_update_state_actions_are_never_marked_primary() {
     attach(&h, stream, semi_id).unwrap();
 
     let detail = h.detail(stream);
-    assert_eq!(detail.summary.readiness.rule, RuleId::PrReadyToMerge);
+    assert_eq!(detail.summary.readiness.rule, RuleId::PrMergeBlocked);
     assert!(
         !detail
             .attached_workflow
