@@ -257,14 +257,11 @@ fn your_own_pull_request_gets_a_comment_review_and_sync_posts_it() {
     let _review = f.review(&head, &[]);
 
     let _report = f.h.core.sync_pull_requests();
-    // Its approval counts while the head it reviewed is the head.
+    // Agent approved, but GitHub still requires a person's review and no one is asked.
     let readiness = rule(&f);
     assert_eq!(
         (readiness.rule, readiness.next_action.as_str()),
-        (
-            RuleId::PrReadyToMerge,
-            "#1 · agent approved, checks passing"
-        )
+        (RuleId::PrReviewNotRequested, "Request review on #1")
     );
 
     let reviews = f.h.github.reviews.lock().unwrap().clone();

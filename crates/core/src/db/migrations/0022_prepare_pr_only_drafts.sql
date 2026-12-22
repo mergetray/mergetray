@@ -1,5 +1,5 @@
 -- Prepare PR only drafts: it no longer runs checks, edits files, or commits.
--- CI runs the checks on the pull request. Bump the shipped Prepare PR shared
+-- Bump the shipped Prepare PR shared
 -- node to a new revision with the new instructions (only while it still has
 -- the text 0018 seeded), then sync steps and State -> Action entries linked to
 -- it that still carry the old text in saved workflows, their approved copies,
@@ -12,7 +12,7 @@ CREATE TEMP TABLE prepare_pr_text (
 
 INSERT INTO prepare_pr_text (old, new) VALUES (
     'Prepare this branch to open a pull request. Follow the repository''s instructions (such as AGENTS.md or CLAUDE.md): run any required checks, update generated files or documentation if required, and fix any issues that come up. Inspect the changes against the base branch (including uncommitted changes) and read the repository''s pull request template if one exists. Don''t push or open the pull request on GitHub. Return a JSON object with `title` (plain pull request title, no quotes or formatting) and `body` (Markdown pull request description following the repository''s template, or ## Summary, ## Changes, and ## Testing if there is no template; don''t add a line that closes an issue).',
-    'Draft a pull request for this branch. Inspect the changes against the base branch (including uncommitted changes) and read the repository''s pull request template if one exists. Only draft: don''t run checks, builds, or tests (CI runs them on the pull request), don''t edit files, and don''t commit, merge, rebase, push, or open the pull request on GitHub. Return a JSON object with `title` (plain pull request title, no quotes or formatting) and `body` (Markdown pull request description following the repository''s template, or ## Summary, ## Changes, and ## Testing if there is no template; don''t add a line that closes an issue).'
+    'Draft a pull request for this branch. Inspect the changes against the base branch (including uncommitted changes) and read the repository''s pull request template if one exists. Only draft: don''t run checks, builds, or tests, don''t edit files, and don''t commit, merge, rebase, push, or open the pull request on GitHub. Return a JSON object with `title` (plain pull request title, no quotes or formatting) and `body` (Markdown pull request description following the repository''s template, or ## Summary, ## Changes, and ## Testing if there is no template; don''t add a line that closes an issue). List only testing you have evidence was done, and leave checklist items you can''t confirm unchecked.'
 );
 
 UPDATE shared_nodes

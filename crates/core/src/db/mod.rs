@@ -1,5 +1,6 @@
 //! SQLite persistence: connection setup, migrations, and row mapping.
 
+mod backup;
 pub(crate) mod legacy;
 
 use std::fs::{File, TryLockError};
@@ -25,7 +26,8 @@ use crate::ids::{
 };
 use crate::time::Timestamp;
 
-/// Ordered migrations. Never edit one that has shipped; append a new one.
+/// Ordered migrations. Never edit one that is on main, released or not: preview
+/// builds have already run it on real data. Append a new one.
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_agent_access_on_by_default.sql"),
@@ -47,7 +49,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0018_prepare_pr_step.sql"),
     include_str!("migrations/0019_repository_servers.sql"),
     include_str!("migrations/0020_pull_request_summaries.sql"),
-    include_str!("migrations/0021_prepare_pr_only_drafts.sql"),
+    include_str!("migrations/0021_update_channel.sql"),
+    include_str!("migrations/0022_prepare_pr_only_drafts.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -93,6 +96,7 @@ pub(crate) fn open_for_core(
 ) -> Result<Connection, CoreError> {
     let conn = match path {
         Some(path) => {
+            backup::before_migration(path)?;
             prepare_sqlite_file(path)?;
             let mut conn = Connection::open(path)?;
             conn.pragma_update(None, "foreign_keys", true)?;
@@ -1610,6 +1614,117 @@ mod tests {
         assert_eq!(scratch, 0);
     }
 
+    /// A database file as an older build left it, at schema `version`.
+    fn database_at(path: &Path, version: i64) {
+        let mut conn = Connection::open(path).unwrap();
+        let _mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+            .unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        for (number, sql) in (1_i64..=version).zip(MIGRATIONS.iter()) {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", number).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+
+    fn version_of(path: &Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    fn backup_names(directory: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_database_is_backed_up_before_it_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        let backups = dir.path().join("backups/mergetray");
+
+        // A new database has nothing to back up, and nor does a current one.
+        drop(open(Some(&path)).unwrap());
+        drop(open(Some(&path)).unwrap());
+        assert!(!backups.exists());
+        std::fs::remove_file(&path).unwrap();
+
+        database_at(&path, 18);
+        // Left in the write-ahead log, as after a crash.
+        let writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute_batch("UPDATE settings SET snooze_morning_hour = 11")
+            .unwrap();
+        let crashed = dir.path().join("crashed.sqlite");
+        for suffix in ["", "-wal"] {
+            let mut from = path.as_os_str().to_os_string();
+            from.push(suffix);
+            let mut to = crashed.as_os_str().to_os_string();
+            to.push(suffix);
+            let _bytes = std::fs::copy(from, to).unwrap();
+        }
+        drop(open(Some(&crashed)).unwrap());
+
+        let backup = dir.path().join("backups/crashed/schema-18.sqlite");
+        assert_eq!(version_of(&crashed), latest_schema_version().unwrap());
+        assert_eq!(version_of(&backup), 18);
+        let hour: i64 = Connection::open(&backup)
+            .unwrap()
+            .query_row("SELECT snooze_morning_hour FROM settings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(hour, 11);
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&backup).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn the_last_two_schema_backups_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        let backups = dir.path().join("backups/mergetray");
+        for version in [16, 17, 18, 18] {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.as_os_str().to_os_string();
+                file.push(suffix);
+                let _missing = std::fs::remove_file(file);
+            }
+            database_at(&path, version);
+            drop(open(Some(&path)).unwrap());
+        }
+        assert_eq!(
+            backup_names(&backups),
+            ["schema-17.sqlite", "schema-18.sqlite"]
+        );
+    }
+
+    #[test]
+    fn a_failed_backup_leaves_the_database_unmigrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        database_at(&path, 18);
+        std::fs::write(dir.path().join("backups"), "in the way").unwrap();
+
+        let error = open(Some(&path)).unwrap_err();
+
+        assert!(error.to_string().contains("back up"), "{error}");
+        assert_eq!(version_of(&path), 18);
+    }
+
     #[test]
     fn migration_0009_backfills_granular_mcp_permissions_from_existing_setting() {
         for legacy_value in [0_i64, 1_i64] {
@@ -1956,14 +2071,14 @@ mod tests {
     }
 
     #[test]
-    fn migration_0021_makes_prepare_pr_only_draft() {
+    fn migration_0022_makes_prepare_pr_only_draft() {
         const SEMI: &str = PREPARE_SEMI;
         const NODE: &str = "00000000-0000-7003-8000-000000000012";
         const SAVED: &str = PREPARE_SAVED;
         const APPROVED: &str = PREPARE_APPROVED;
         const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
         const RUN: &str = PREPARE_RUN;
-        let mut conn = connection_at_version(20);
+        let mut conn = connection_at_version(21);
         let semi = json_row(&conn, SAVED, SEMI);
         let old = prepare_step(&semi)["body"]["instructions"].clone();
         assert!(old.as_str().unwrap().contains("run any required checks"));
@@ -2012,12 +2127,12 @@ mod tests {
     }
 
     #[test]
-    fn migration_0021_syncs_other_workflows_linking_prepare_pr() {
+    fn migration_0022_syncs_other_workflows_linking_prepare_pr() {
         const CUSTOM: &str = "custom-workflow";
         const SAVED: &str = PREPARE_SAVED;
         const APPROVED: &str = PREPARE_APPROVED;
         const RUN: &str = PREPARE_RUN;
-        let mut conn = connection_at_version(20);
+        let mut conn = connection_at_version(21);
         let semi = json_row(&conn, SAVED, PREPARE_SEMI);
         let old = prepare_step(&semi)["body"]["instructions"].clone();
         // A user workflow linking the node from a second step and a State ->
@@ -2078,10 +2193,10 @@ mod tests {
     }
 
     #[test]
-    fn migration_0021_keeps_an_edited_prepare_pr_node() {
+    fn migration_0022_keeps_an_edited_prepare_pr_node() {
         const SEMI: &str = "00000000-0000-7002-8000-000000000002";
         const NODE: &str = "00000000-0000-7003-8000-000000000012";
-        let mut conn = connection_at_version(20);
+        let mut conn = connection_at_version(21);
         let semi = "SELECT definition_json FROM workflows WHERE id = ?1";
         let approved = "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
         let before = [json_row(&conn, semi, SEMI), json_row(&conn, approved, SEMI)];

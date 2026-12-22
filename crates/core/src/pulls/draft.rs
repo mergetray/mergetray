@@ -40,9 +40,10 @@ const fn draft_instructions(has_template: bool) -> &'static str {
     }
 }
 
-/// Standing instructions for the repo-context Prepare PR session. It only drafts:
-/// CI runs the checks on the pull request. Migration 0021 seeds the same text.
-pub(crate) const PREPARE_PULL_REQUEST_INSTRUCTIONS: &str = "Draft a pull request for this branch. Inspect the changes against the base branch (including uncommitted changes) and read the repository's pull request template if one exists. Only draft: don't run checks, builds, or tests (CI runs them on the pull request), don't edit files, and don't commit, merge, rebase, push, or open the pull request on GitHub. Return a JSON object with `title` (plain pull request title, no quotes or formatting) and `body` (Markdown pull request description following the repository's template, or ## Summary, ## Changes, and ## Testing if there is no template; don't add a line that closes an issue).";
+/// Standing instructions for the repo-context Prepare PR session. It only drafts,
+/// and leaves running checks to whoever wrote the change and to CI. Migration 0022
+/// seeds the same text.
+pub(crate) const PREPARE_PULL_REQUEST_INSTRUCTIONS: &str = "Draft a pull request for this branch. Inspect the changes against the base branch (including uncommitted changes) and read the repository's pull request template if one exists. Only draft: don't run checks, builds, or tests, don't edit files, and don't commit, merge, rebase, push, or open the pull request on GitHub. Return a JSON object with `title` (plain pull request title, no quotes or formatting) and `body` (Markdown pull request description following the repository's template, or ## Summary, ## Changes, and ## Testing if there is no template; don't add a line that closes an issue). List only testing you have evidence was done, and leave checklist items you can't confirm unchecked.";
 
 /// Strict JSON Schema for the Prepare PR agent's structured output.
 pub(crate) fn prepare_pull_request_schema() -> serde_json::Value {

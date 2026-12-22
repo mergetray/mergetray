@@ -1,0 +1,83 @@
+name: Build macOS preview
+
+# Publishes main to the Preview update channel. Started by hand; see
+# docs/APP-UPDATES.md#preview-builds. The merge queue already ran every check on
+# this commit, so this only builds.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'mergetray/mergetray' && github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: write
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Rust from rust-toolchain.toml
+        run: rustup show active-toolchain
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Choose the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/preview-release.mjs version >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build signed app
+        uses: ./.github/actions/build-macos-app
+        with:
+          version: ${{ steps.version.outputs.version }}
+          telemetry-url: ${{ vars.MERGETRAY_TELEMETRY_URL }}
+          updater-private-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          apple-certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple-signing-identity: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          apple-api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+          apple-api-key: ${{ secrets.APPLE_API_KEY }}
+          apple-api-private-key: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+
+      - name: Publish to the preview channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          update="$RUNNER_TEMP/preview"
+          mkdir -p "$update"
+          bundle=target/aarch64-apple-darwin/release/bundle/macos
+          package="$update/MergeTray-$VERSION.app.tar.gz"
+          cp "$bundle/MergeTray.app.tar.gz" "$package"
+          node scripts/preview-release.mjs manifest "$bundle/MergeTray.app.tar.gz.sig" > "$update/latest.json"
+          printf 'MergeTray %s, built from %s. Previews of main, ahead of the next release. See https://github.com/mergetray/mergetray/blob/main/docs/APP-UPDATES.md#preview-builds\n' "$VERSION" "$GITHUB_SHA" > "$update/notes.md"
+          if ! gh release view preview >/dev/null 2>&1; then
+            gh release create preview --prerelease --latest=false \
+              --target "$GITHUB_SHA" --title "MergeTray preview" --notes-file "$update/notes.md"
+          fi
+          # The package goes first, so the feed never names a missing one.
+          gh release upload preview "$package" --clobber
+          gh release upload preview "$update/latest.json" --clobber
+          gh release edit preview --prerelease --latest=false --notes-file "$update/notes.md"
