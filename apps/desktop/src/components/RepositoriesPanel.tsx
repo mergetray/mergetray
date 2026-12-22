@@ -8,6 +8,7 @@ import {
 } from "../api/queries";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
+import type { StreamId } from "../bindings/StreamId";
 import { repositoryLabel } from "../lib/repository";
 import { Badge } from "./Badge";
 import { HealthBadge } from "./Badges";
@@ -22,6 +23,7 @@ import { ArrowLeftIcon, FolderIcon, PlusIcon } from "./Icons";
 import { Menu } from "./Menu";
 import { RemoveRepositoryDialog } from "./RemoveRepositoryDialog";
 import { RepositoryAgentConfigDialog } from "./RepositoryAgentConfigDialog";
+import { RepositoryServers } from "./RepositoryServers";
 import { Select } from "./Select";
 import { Spinner } from "./Spinner";
 import { TextArea } from "./TextArea";
@@ -29,7 +31,13 @@ import { TextInput } from "./TextInput";
 
 /** Every registered repository, as a list that opens each repository's settings.
  *  Shown as a tab in Settings. */
-export function RepositoriesPanel({ onRegisterRepository }: { onRegisterRepository: () => void }) {
+export function RepositoriesPanel({
+  onRegisterRepository,
+  onOpenStream,
+}: {
+  onRegisterRepository: () => void;
+  onOpenStream: (id: StreamId) => void;
+}) {
   const query = useRepositories();
   const repositories = query.data ?? [];
   const streams = useLocalStreams().data ?? [];
@@ -61,6 +69,7 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
         key={selected.repository.id}
         view={selected}
         count={countFor(selected.repository.id)}
+        onOpenStream={onOpenStream}
         onBack={() => {
           setSelectedId(null);
         }}
@@ -188,27 +197,22 @@ function RepositoryDetail({
   view,
   count,
   onBack,
+  onOpenStream,
 }: {
   view: RepositoryView;
   count: number;
   onBack: () => void;
+  onOpenStream: (id: StreamId) => void;
 }) {
   const saveCommands = useDispatch();
   const saveFilters = useDispatch();
   const [editTrust, setEditTrust] = useState(false);
   const [launch, setLaunch] = useState(view.repository.launchCommand);
   const [checks, setChecks] = useState(view.repository.checksCommand);
-  const [preview, setPreview] = useState(view.repository.previewCommand);
-  const [previewUrl, setPreviewUrl] = useState(view.repository.previewUrl);
-  const [teardown, setTeardown] = useState(view.repository.previewTeardownCommand);
   const [excludedFiles, setExcludedFiles] = useState(view.repository.excludedFiles.join("\n"));
 
   const commandsUnchanged =
-    launch === view.repository.launchCommand &&
-    checks === view.repository.checksCommand &&
-    preview === view.repository.previewCommand &&
-    teardown === view.repository.previewTeardownCommand &&
-    previewUrl === view.repository.previewUrl;
+    launch === view.repository.launchCommand && checks === view.repository.checksCommand;
 
   const filtersUnchanged =
     excludedFiles
@@ -330,9 +334,6 @@ function RepositoryDetail({
               repositoryId: view.repository.id,
               launchCommand: launch,
               checksCommand: checks,
-              previewCommand: preview,
-              previewTeardownCommand: teardown,
-              previewUrl,
             });
           }}
         >
@@ -360,49 +361,6 @@ function RepositoryDetail({
             </FieldRow>
           </div>
 
-          <div className="repository-form-group">
-            <h3>Design</h3>
-            <Field
-              label="Preview command"
-              help="Starts the stream’s environment from its worktree. Run it from Design."
-            >
-              <TextInput
-                label="Preview command"
-                value={preview}
-                onChange={setPreview}
-                mono
-                noAutoCorrect
-              />
-            </Field>
-            <FieldRow className="repository-field-row">
-              <Field
-                label="Preview URL"
-                help="Optional. Leave empty to infer an address from start output."
-              >
-                <TextInput
-                  label="Preview URL"
-                  value={previewUrl}
-                  onChange={setPreviewUrl}
-                  type="url"
-                  mono
-                  noAutoCorrect
-                />
-              </Field>
-              <Field
-                label="Preview teardown command"
-                help="Runs on Teardown and archive. Target only this stream’s resources."
-              >
-                <TextInput
-                  label="Preview teardown command"
-                  value={teardown}
-                  onChange={setTeardown}
-                  mono
-                  noAutoCorrect
-                />
-              </Field>
-            </FieldRow>
-          </div>
-
           <div className="repository-form-actions">
             <Button
               loading={saveCommands.isPending}
@@ -417,6 +375,8 @@ function RepositoryDetail({
           {saveCommands.isError && <ErrorNotice error={apiErrorOf(saveCommands.error)} />}
         </form>
       </SettingsGroup>
+
+      <RepositoryServers view={view} onOpenStream={onOpenStream} />
 
       <SettingsGroup
         id="repo-churn-heading"

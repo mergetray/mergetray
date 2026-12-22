@@ -217,6 +217,8 @@ enum HostCommand {
 
 struct HostSharedState {
     host: RemoteHost,
+    /// The latest details sent to the supervisor, which may not have applied
+    /// them yet.
     fingerprint: CredentialFingerprint,
     state: RemoteConnectionState,
     active: Option<(u64, Arc<RemoteClient>)>,
@@ -659,6 +661,9 @@ impl RemoteClientManager {
         if let Some(entry) = existing {
             let new_gen = entry.next_conn_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let (reply_tx, reply_rx) = mpsc::channel();
+            if let Ok(mut locked) = entry.state.lock() {
+                locked.fingerprint = CredentialFingerprint::from_credentials(&creds);
+            }
             entry.send_command(HostCommand::InstallPaired {
                 conn_gen: new_gen,
                 creds,
@@ -889,9 +894,12 @@ impl ManagerInner {
                 .get(&device_id)
                 .cloned();
             if let Some(entry) = existing {
-                let needs_update = entry.state.lock().is_ok_and(|locked| {
+                let needs_update = entry.state.lock().is_ok_and(|mut locked| {
                     let next_fp = CredentialFingerprint::from_credentials(&creds);
-                    locked.fingerprint != next_fp || locked.host.name != creds.host.name
+                    let changed =
+                        locked.fingerprint != next_fp || locked.host.name != creds.host.name;
+                    locked.fingerprint = next_fp;
+                    changed
                 });
                 if needs_update {
                     entry.send_command(HostCommand::CredentialsChanged(creds));
@@ -1004,7 +1012,7 @@ fn cached_response_for(request: &Request, cache: &HostCache) -> Option<Response>
         | Request::InspectRepository { .. }
         | Request::ResolveSource { .. }
         | Request::InspectEnvironment { .. }
-        | Request::StreamPreview { .. }
+        | Request::StreamPreviews { .. }
         | Request::DetachTerminal { .. }
         | Request::WriteTerminal { .. }
         | Request::ResizeTerminal { .. }
@@ -1068,7 +1076,7 @@ fn update_cache_from_response(entry: &HostEntry, response: &Response) {
         | Response::RepositoryInspection(_)
         | Response::SourceResolution(_)
         | Response::EnvironmentInspection(_)
-        | Response::StreamPreview(_)
+        | Response::StreamPreviews(_)
         | Response::SessionImage(_)
         | Response::PullRequestAvatar(_)
         | Response::CommentImage(_)
@@ -1359,7 +1367,10 @@ enum SupervisorMode {
         next_attempt: Instant,
         backoff: Duration,
     },
-    Paused,
+    /// The person disconnected this host; only an explicit connect resumes it.
+    Disconnected,
+    /// Stopped on an error that retrying can't fix; corrected details resume it.
+    Failed,
 }
 
 fn is_stopping(inner: &ManagerInner, entry: &HostEntry) -> bool {
@@ -1386,6 +1397,7 @@ fn run_host_supervisor(
     } else {
         SupervisorMode::ConnectNow
     };
+    let mut applied = CredentialFingerprint::from_credentials(&creds);
     let mut pending_connect_replies: Vec<
         mpsc::Sender<Result<RemoteHostConnectionStatus, ApiError>>,
     > = Vec::new();
@@ -1418,7 +1430,7 @@ fn run_host_supervisor(
                         drop(locked);
                         client.close();
                     }
-                    mode = SupervisorMode::Paused;
+                    mode = SupervisorMode::Disconnected;
                     set_host_state(inner, entry, RemoteConnectionState::Disconnected, true);
                     for waiter in pending_connect_replies.drain(..) {
                         let _sent = waiter.send(Err(ApiError {
@@ -1455,9 +1467,9 @@ fn run_host_supervisor(
                     address,
                     reply,
                 } => {
+                    applied = CredentialFingerprint::from_credentials(&new_creds);
                     let old_client = if let Ok(mut locked) = entry.state.lock() {
                         locked.host = new_creds.host.clone();
-                        locked.fingerprint = CredentialFingerprint::from_credentials(&new_creds);
                         let prev = locked.active.replace((conn_gen, Arc::clone(&client)));
                         locked.disconnected_notice =
                             client.close_reason().map(|reason| (conn_gen, reason));
@@ -1486,12 +1498,11 @@ fn run_host_supervisor(
                 }
                 HostCommand::CredentialsChanged(new_creds) => {
                     let next_fp = CredentialFingerprint::from_credentials(&new_creds);
-                    let target_changed = entry.state.lock().is_ok_and(|mut locked| {
-                        let changed = locked.fingerprint != next_fp;
+                    let target_changed = applied != next_fp;
+                    applied = next_fp;
+                    if let Ok(mut locked) = entry.state.lock() {
                         locked.host = new_creds.host.clone();
-                        locked.fingerprint = next_fp;
-                        changed
-                    });
+                    }
                     creds = new_creds;
                     if target_changed {
                         let old_client = entry
@@ -1503,8 +1514,9 @@ fn run_host_supervisor(
                         if let Some(old) = old_client {
                             old.close();
                         }
-                        if mode != SupervisorMode::Paused {
+                        if mode != SupervisorMode::Disconnected {
                             mode = SupervisorMode::ConnectNow;
+                            set_host_state(inner, entry, RemoteConnectionState::Connecting, false);
                         }
                     }
                 }
@@ -1533,7 +1545,7 @@ fn run_host_supervisor(
                         code: DisconnectCode::Revoked,
                         message,
                     } => {
-                        mode = SupervisorMode::Paused;
+                        mode = SupervisorMode::Failed;
                         set_host_state(
                             inner,
                             entry,
@@ -1548,7 +1560,7 @@ fn run_host_supervisor(
                         code: DisconnectCode::HostDisabled,
                         message,
                     } => {
-                        mode = SupervisorMode::Paused;
+                        mode = SupervisorMode::Failed;
                         set_host_state(
                             inner,
                             entry,
@@ -1635,7 +1647,9 @@ fn run_host_supervisor(
                 }
             }
             SupervisorMode::OfflineBackoff { next_attempt, .. } => now >= next_attempt,
-            SupervisorMode::Connected | SupervisorMode::Paused => false,
+            SupervisorMode::Connected | SupervisorMode::Disconnected | SupervisorMode::Failed => {
+                false
+            }
         };
 
         if should_dial {
@@ -1683,7 +1697,7 @@ fn run_host_supervisor(
                         existing_stream_id: None,
                         existing_repository_id: None,
                     };
-                    mode = SupervisorMode::Paused;
+                    mode = SupervisorMode::Failed;
                     set_host_state(
                         inner,
                         entry,
@@ -1747,7 +1761,8 @@ fn run_host_supervisor(
                         }
                         SupervisorMode::ConnectNow
                         | SupervisorMode::Connected
-                        | SupervisorMode::Paused => {
+                        | SupervisorMode::Disconnected
+                        | SupervisorMode::Failed => {
                             mode = SupervisorMode::OfflineBackoff {
                                 next_attempt: after_dial + inner.options.initial_retry_delay,
                                 backoff: inner.options.initial_retry_delay,
@@ -1784,7 +1799,9 @@ fn run_host_supervisor(
                 next_attempt,
             } => Some(next_attempt.min(deadline)),
             SupervisorMode::OfflineBackoff { next_attempt, .. } => Some(next_attempt),
-            SupervisorMode::Connected | SupervisorMode::Paused => None,
+            SupervisorMode::Connected | SupervisorMode::Disconnected | SupervisorMode::Failed => {
+                None
+            }
             SupervisorMode::ConnectNow => continue,
         };
         let Ok(locked) = entry.state.lock() else {

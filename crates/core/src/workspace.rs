@@ -1112,36 +1112,36 @@ impl Core {
         let command = match kind {
             RepositoryCommand::Launch => repository.launch_command,
             RepositoryCommand::Checks => repository.checks_command,
-            RepositoryCommand::Preview => repository.preview_command,
+            // Logged before servers: the first one.
+            RepositoryCommand::Preview => {
+                return self.start_first_preview(id, stream_id, repository.id, (rows, cols));
+            }
         };
         if command.is_empty() {
             return Err(CoreError::invalid(
                 "Configure this command in repository settings first.",
             ));
         }
-        if kind != RepositoryCommand::Preview {
-            return self.open_terminal_with_command(
-                id,
-                stream_id,
-                rows,
-                cols,
-                Some(&command),
-                None,
-            );
-        }
-        let claim = self.claim_preview(stream_id)?;
-        let outcome = self.open_terminal_with_command(
+        self.open_terminal_with_command(id, stream_id, rows, cols, Some(&command), None)
+    }
+
+    /// Opens a terminal running `server`, owned by the stream until torn down.
+    pub(crate) fn open_server_terminal(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        rows: u16,
+        cols: u16,
+        server: &crate::previews::RepositoryServer,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.open_terminal_with_command(
             id,
             stream_id,
             rows,
             cols,
-            Some(&command),
-            Some(&repository.preview_teardown_command),
-        )?;
-        if let ActionOutcome::TerminalOpened { terminal, .. } = &outcome {
-            claim.started(terminal.id)?;
-        }
-        Ok(outcome)
+            Some(&server.command),
+            Some(server),
+        )
     }
 
     fn open_terminal_with_command(
@@ -1151,7 +1151,7 @@ impl Core {
         rows: u16,
         cols: u16,
         command: Option<&str>,
-        preview_teardown: Option<&str>,
+        server: Option<&crate::previews::RepositoryServer>,
     ) -> Result<ActionOutcome, CoreError> {
         let (environment, environment_created) = self.ensure_environment(id, stream_id)?;
         let shell = self.deps.shell.clone();
@@ -1167,11 +1167,15 @@ impl Core {
             exit_code: None,
             end_reason: None,
         };
-        if let Some(teardown) = preview_teardown {
-            self.record_preview_start(id, &terminal, &environment.branch, teardown)?;
+        if let Some(server) = server {
+            self.record_preview_start(id, &terminal, &environment.branch, server)?;
         }
-        let mut env =
-            crate::tools::env::child_env(&self.deps.tools.path_env, stream_id, &environment.branch);
+        let mut env = crate::previews::server_env(
+            &self.deps.tools.path_env,
+            stream_id,
+            &environment.branch,
+            server.map(|server| server.name.as_str()),
+        );
         env.extend([
             ("TERM", "xterm-256color".to_owned()),
             ("COLORTERM", "truecolor".to_owned()),

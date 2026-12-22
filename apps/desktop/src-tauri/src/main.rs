@@ -23,6 +23,7 @@ mod updater;
 #[cfg(feature = "local-updater-test")]
 mod updater_smoke;
 mod view_menu;
+mod zoom;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -63,6 +64,7 @@ fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<(Menu<tauri::Wry>, view_
     quit::replace_menu_item(handle, &menu)?;
     undo::replace_menu_items(handle, &menu)?;
     let tools = view_menu::attach_to_view(handle, &menu)?;
+    zoom::add_to_menu(handle, tools.view())?;
     Ok((menu, tools))
 }
 
@@ -76,6 +78,8 @@ fn on_menu_event(handle: &tauri::AppHandle, event: &tauri::menu::MenuEvent) {
         quit::request(handle);
     } else if let Some(way) = undo::way(event.id().as_ref()) {
         undo::request(handle, way);
+    } else if let Some(step) = zoom::menu_step(event.id().as_ref()) {
+        zoom::step(handle, step);
     } else if let Some(id) = view_menu::tool_item_id(event.id().as_ref())
         && let Err(error) = handle.emit(view_menu::EVENT, id)
     {
@@ -240,9 +244,14 @@ fn open_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
         .find(|window| window.label == "main")
         .ok_or("tauri.conf.json has no main window")?;
     let handle = app.handle().clone();
-    let _window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
+    let window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
         .on_new_window(move |url, features| panel_window::open(&handle, url, features))
+        // The room for the window buttons scales against the zoom; set it
+        // before the page runs, or it shows at actual size until asked.
+        .initialization_script(zoom::style_script(zoom::current(app.handle())))
         .build()?;
+    // Before the page loads, so it doesn't open at actual size and then jump.
+    zoom::apply_to(app.handle(), window.as_ref());
     Ok(())
 }
 
@@ -266,6 +275,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .with_filter(|label| !panel_window::is_panel_window(label))
             .build(),
     )?;
+    // Beside the window plugin's saved state.
+    let config_dir = app.path().app_config_dir().ok();
+    let _previous = app.manage(zoom::Zoom::load(config_dir.as_deref()));
     open_main_window(app)?;
     let (menu, tools_menu) = app_menu(app.handle())?;
     let _previous = app.set_menu(menu)?;
@@ -425,7 +437,7 @@ fn main() {
             commands::inspect_repository,
             commands::resolve_source,
             commands::inspect_environment,
-            commands::stream_preview,
+            commands::stream_previews,
             commands::attach_terminal,
             commands::detach_terminal,
             commands::write_terminal,
@@ -455,22 +467,22 @@ fn main() {
             preview_canvas::preview_canvas_port,
             preview_view::preview_view_open,
             preview_view::preview_view_place,
+            preview_view::preview_view_veil,
             preview_view::preview_view_go,
             preview_view::preview_view_url,
             preview_view::preview_view_close,
             linear_handoff::take_linear_handoff,
             links::take_links,
             view_menu::set_tools_menu,
+            zoom::interface_zoom,
+            zoom::zoom_step,
         ])
         .build(context);
 
-    let app = match app {
-        Ok(app) => app,
-        Err(error) => {
-            tracing::error!(%error, "MergeTray could not start");
-            std::process::exit(1);
-        }
-    };
+    let app = app.unwrap_or_else(|error| {
+        tracing::error!(%error, "MergeTray could not start");
+        std::process::exit(1);
+    });
     app.run(|handle, event| on_run_event(handle, &event));
 }
 #[cfg(test)]

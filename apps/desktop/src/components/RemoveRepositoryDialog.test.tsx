@@ -25,9 +25,6 @@ const REPO: Repository = {
   checksCommand: "",
   excludedFiles: [],
   mergeMethod: null,
-  previewCommand: "",
-  previewUrl: "",
-  previewTeardownCommand: "",
   previewUnavailable: "",
   agentConfigTrusted: null,
 };

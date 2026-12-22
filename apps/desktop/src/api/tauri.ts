@@ -22,6 +22,7 @@ const LINEAR_HANDOFF = "mergetray://linear-handoff";
 const LINK = "mergetray://link";
 const TOOL_MENU = "mergetray://tool-menu";
 const PANEL_WINDOW_MOVED = "mergetray://panel-window-moved";
+const ZOOM = "mergetray://zoom";
 
 interface PanelWindowMoved {
   label: string;
@@ -90,7 +91,8 @@ export const tauriBackend: Backend = {
     call("resolve_source", deviceArgs({ input, repositoryId }, deviceId)),
   inspectEnvironment: (streamId, deviceId) =>
     call("inspect_environment", deviceArgs({ streamId }, deviceId)),
-  streamPreview: (streamId, deviceId) => call("stream_preview", deviceArgs({ streamId }, deviceId)),
+  streamPreviews: (streamId, deviceId) =>
+    call("stream_previews", deviceArgs({ streamId }, deviceId)),
   async attachTerminal(terminalId, onEvent, deviceId) {
     const channel = new Channel<TerminalEvent>();
     channel.onmessage = onEvent;
@@ -162,6 +164,7 @@ export const tauriBackend: Backend = {
   previewView: {
     open: (url, bounds) => call("preview_view_open", { url, bounds }),
     place: (bounds) => call("preview_view_place", { bounds }),
+    veil: (color) => call("preview_view_veil", { color }),
     go: (go) => call("preview_view_go", { go }),
     canvasPort: () => call("preview_canvas_port"),
     onCursor: (listener) =>
@@ -236,6 +239,13 @@ export const tauriBackend: Backend = {
     return stop;
   },
   setToolsMenu: (entries) => call("set_tools_menu", { entries }),
+  interfaceZoom: () => call("interface_zoom"),
+  async onZoom(listener) {
+    return listen<number>(ZOOM, ({ payload }) => {
+      listener(payload);
+    });
+  },
+  zoom: (step) => call("zoom_step", { step }),
   async onToolMenu(listener) {
     return listen<string>(TOOL_MENU, ({ payload }) => {
       listener(payload);

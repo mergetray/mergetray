@@ -6,14 +6,21 @@ const workflowsDir = new URL("../.github/workflows/", import.meta.url);
 const pinnedUses = /^[^@\s]+@[0-9a-f]{40}$/;
 
 test("all GitHub Actions in .github/workflows are pinned to full 40-character commit SHAs", async () => {
-  const entries = (await readdir(workflowsDir)).filter(
-    (name) => name.endsWith(".yml") || name.endsWith(".yaml"),
+  const entries = (
+    await readdir(new URL("../", workflowsDir), { recursive: true })
+  ).filter(
+    (name) =>
+      /^(workflows|actions)\//.test(name) &&
+      (name.endsWith(".yml") || name.endsWith(".yaml")),
   );
   assert.ok(entries.length > 0, "Expected at least one workflow file");
 
   const unpinned = [];
   for (const name of entries.sort()) {
-    const content = await readFile(new URL(name, workflowsDir), "utf8");
+    const content = await readFile(
+      new URL(name, new URL("../", workflowsDir)),
+      "utf8",
+    );
     const lines = content.split(/\r?\n/);
     for (let index = 0; index < lines.length; index += 1) {
       const match = lines[index].match(/^\s*(?:-\s*)?uses:\s*([^\s#]+)/);
@@ -52,12 +59,34 @@ test("build-macos.yml guards signing to mergetray/mergetray main and uses the 0.
     !content.includes("0.2.${process.env.GITHUB_RUN_NUMBER}"),
     "Expected build-macos.yml to stop emitting 0.2.N versions",
   );
-  const matches = content.match(/0\.3\.\$\{process\.env\.GITHUB_RUN_NUMBER\}/g);
-  assert.equal(
-    matches?.length,
-    2,
-    "Expected build-macos.yml to use 0.3.${process.env.GITHUB_RUN_NUMBER} for both target-version.json and release.json",
+  assert.match(
+    content,
+    /\n          version: 0\.3\.\$\{\{ github\.run_number \}\}\n/,
+    "Expected build-macos.yml to build version 0.3.N",
   );
+  assert.equal(
+    content.match(/0\.3\.\$\{process\.env\.GITHUB_RUN_NUMBER\}/g)?.length,
+    1,
+    "Expected build-macos.yml to write the same 0.3.N version to release.json",
+  );
+});
+
+test("preview-macos.yml is manual, builds main only, and stays off the stable feed", async () => {
+  const content = await readFile(
+    new URL("preview-macos.yml", workflowsDir),
+    "utf8",
+  );
+  assert.match(content, /\non:\n  workflow_dispatch:\n\npermissions:/);
+  assert.match(
+    content,
+    /\n    if: github\.repository == 'mergetray\/mergetray' && github\.ref == 'refs\/heads\/main'\n/,
+  );
+  assert.match(content, /--prerelease --latest=false/);
+  // The website publishes the newest build-macos.yml run by these names.
+  assert.doesNotMatch(content, /MergeTray-update-|release\.json/);
+  const website = await readFile(new URL("website.yml", workflowsDir), "utf8");
+  assert.match(website, /workflows: \[Build macOS app\]/);
+  assert.doesNotMatch(content, /^name: Build macOS app$/m);
 });
 
 test("website.yml guards Pages deployment and update publication to mergetray/mergetray", async () => {

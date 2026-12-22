@@ -20,7 +20,7 @@ use mergetray_core::ids::{
     DeviceId, RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId,
 };
 use mergetray_core::metrics::{Metrics, MetricsQuery};
-use mergetray_core::previews::StreamPreview;
+use mergetray_core::previews::StreamPreviews;
 use mergetray_core::pulls::{MergeMethods, PullRequest, PullRequestDraft};
 use mergetray_core::queries::{
     Diagnostics, EnvironmentInspection, RepositoryInspection, RepositoryView, RunningTerminal,
@@ -767,16 +767,16 @@ pub(crate) async fn inspect_environment(
 }
 
 #[tauri::command]
-pub(crate) async fn stream_preview(
+pub(crate) async fn stream_previews(
     router: State<'_, RemoteRouter>,
     stream_id: StreamId,
     device_id: Option<DeviceId>,
-) -> Result<StreamPreview, ApiError> {
+) -> Result<StreamPreviews, ApiError> {
     routed(
         &router,
         device_id,
-        Request::StreamPreview { stream_id },
-        |response| expect_response!(response, Response::StreamPreview(preview) => preview),
+        Request::StreamPreviews { stream_id },
+        |response| expect_response!(response, Response::StreamPreviews(previews) => previews),
     )
     .await
 }

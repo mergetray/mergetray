@@ -426,6 +426,10 @@ impl Server {
                     self.send(&json!({ "id": id, "error": { "code": -32602, "message": "model rejected" } }));
                     return;
                 }
+                // Codex dies with the turn in hand, before answering.
+                if texts.last().is_some_and(|text| text == "crash_unanswered") {
+                    std::process::exit(3);
+                }
                 let content: Vec<Value> = texts
                     .iter()
                     .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
@@ -545,7 +549,7 @@ impl Server {
                 .and_then(Value::as_str)
                 == Some("string")
         {
-            if text.contains("Prepare this branch to open a pull request") {
+            if text.contains("Draft a pull request for this branch") {
                 let draft = json!({
                     "title": "Prepared pull request",
                     "body": "## Summary\nPrepared with repository guidance.\n\n## Testing\n- Ran repository checks."

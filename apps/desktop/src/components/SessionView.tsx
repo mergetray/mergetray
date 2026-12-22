@@ -44,8 +44,9 @@ import type { SessionTurn } from "../bindings/SessionTurn";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionState } from "../bindings/SessionState";
 import { plainText } from "../lib/markdown";
-import { absoluteDate, relativeTime } from "../lib/format";
+import { absoluteDate, relativeTime, shortDate, startsNewSitting } from "../lib/format";
 import { readStored, writeStored } from "../lib/storage";
+import { useToday } from "../lib/useToday";
 import {
   anyFailed,
   changeTotals,
@@ -661,6 +662,7 @@ function SessionContent({
   const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
   const observation = session.executionPolicy.kind === "observation";
   const active = isActive(session.state);
+  const queueHeld = detail.data.queuedMessages.some((queued) => queued.sendError !== null);
   const steerable = session.provider !== "antigravity";
   const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
 
@@ -773,9 +775,14 @@ function SessionContent({
             />
           )}
           <ol className="conversation">
-            {detail.data.turns.map((turn) => {
+            {detail.data.turns.map((turn, index, turns) => {
               const isCurrent = turn.turnId === session.currentTurnId;
+              const previous = turns[index - 1];
               const turnProps = {
+                showDate: startsNewSitting(
+                  previous ? (previous.completedAt ?? previous.startedAt) : null,
+                  turn.startedAt,
+                ),
                 attached: cardsByTurn.get(turn.turnId)?.attached,
                 outcome: cardsByTurn.get(turn.turnId)?.outcome,
                 onSendReply: sendReply,
@@ -863,22 +870,7 @@ function SessionContent({
       </div>
 
       <div className="session-footer">
-        {pending.length > 0 && (
-          <div className="session-pending">
-            {pending.map((approval) =>
-              approval.kind === "question" ? (
-                <QuestionCard key={approval.id} approval={approval} agent={agent} />
-              ) : (
-                <ApprovalCard
-                  key={approval.id}
-                  approval={approval}
-                  agent={agent}
-                  canApproveForSession={codex || session.provider === "antigravity"}
-                />
-              ),
-            )}
-          </div>
-        )}
+        <PendingApprovals session={session} approvals={pending} />
 
         {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
 
@@ -896,14 +888,32 @@ function SessionContent({
             {detail.data.queuedMessages.map((queued) => (
               <div className="queued-message" key={queued.id}>
                 <span className="queued-message-badge">
-                  {active || (session.state === "idle" && session.endedAt === null)
-                    ? "Queued"
-                    : "Queued · paused"}
+                  {queued.sendError !== null
+                    ? "Held"
+                    : !queueHeld &&
+                        (active || (session.state === "idle" && session.endedAt === null))
+                      ? "Queued"
+                      : "Queued · paused"}
                 </span>
                 <span className="queued-message-text">
                   {queued.text ||
                     `${String(queued.files.length)} attached file${queued.files.length === 1 ? "" : "s"}`}
                 </span>
+                {queued.sendError !== null && !active && session.endedAt === null && (
+                  <Button
+                    size="compact"
+                    disabled={dispatch.isPending}
+                    onClick={() => {
+                      dispatch.mutate({
+                        type: "send_queued_message",
+                        sessionId,
+                        messageId: queued.id,
+                      });
+                    }}
+                  >
+                    Send again
+                  </Button>
+                )}
                 <button
                   type="button"
                   className="queued-message-remove"
@@ -919,6 +929,9 @@ function SessionContent({
                 >
                   ×
                 </button>
+                {queued.sendError !== null && (
+                  <p className="queued-message-error">{queued.sendError}</p>
+                )}
               </div>
             ))}
           </div>
@@ -1029,7 +1042,10 @@ const ConversationTurn = memo(function ConversationTurn({
   attached,
   outcome,
   onSendReply,
+  showDate,
 }: {
+  /** Date the turn: off when it follows closely on the one before. */
+  showDate: boolean;
   /** Shown under the prompt: the comments an addressing run was given. */
   attached?: ReactNode;
   /** Shown after the reply: what a review round found. */
@@ -1194,9 +1210,7 @@ const ConversationTurn = memo(function ConversationTurn({
       className="conversation-turn"
       aria-label={`Turn started ${absoluteDate(turn.startedAt)}`}
     >
-      <time className="turn-date" dateTime={new Date(turn.startedAt).toISOString()}>
-        {absoluteDate(turn.startedAt)}
-      </time>
+      {showDate && <StartTime at={turn.startedAt} />}
       {prompts.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
       ))}
@@ -1317,12 +1331,15 @@ const ConversationTurn = memo(function ConversationTurn({
           )}
         </ol>
       </Disclosure>
-      {output.map((record) => (
+      {output.map((record, index) => (
         <TranscriptItem
           key={record.itemId}
           item={record.item}
           agent={agent}
           onSendReply={onSendReply}
+          // The last answer carries when the turn finished.
+          finishedAt={index === output.length - 1 ? turn.completedAt : null}
+          startedAt={turn.startedAt}
         />
       ))}
       {outcome}
@@ -1331,14 +1348,40 @@ const ConversationTurn = memo(function ConversationTurn({
       {turn.error && !hideError && (
         <SessionFailureNotice tone="danger" provider={provider} error={turn.error} />
       )}
-      {turn.completedAt !== null && (
-        <time className="turn-date" dateTime={new Date(turn.completedAt).toISOString()}>
-          Finished {absoluteDate(turn.completedAt)}
-        </time>
+      {output.length === 0 && turn.completedAt !== null && (
+        <TurnTime className="turn-finished" at={turn.completedAt} reference={turn.startedAt} />
       )}
     </section>
   );
 });
+
+/** When a turn started, dated unless it's today. */
+function StartTime({ at }: { at: number }) {
+  // Re-renders at midnight, so yesterday's stamps gain their date.
+  const today = useToday();
+  return <TurnTime className="turn-date" at={at} reference={today} />;
+}
+
+/**
+ * A short stamp with the full date on hover. It drops the date when `at` is
+ * on the same day as `reference`: today for a start, the turn's start for a
+ * finish, so a reply never repeats the date its turn already shows.
+ */
+function TurnTime({
+  at,
+  reference,
+  className,
+}: {
+  at: number;
+  reference: number;
+  className: string;
+}) {
+  return (
+    <time className={className} dateTime={new Date(at).toISOString()} title={absoluteDate(at)}>
+      {shortDate(at, reference)}
+    </time>
+  );
+}
 
 function isToolEntry(entry: { item?: SessionItem; question?: Approval }): boolean {
   return (
@@ -1382,6 +1425,35 @@ function DiffCounts({ totals }: { totals: Pick<ChangeTotals, "additions" | "dele
       )}
       {totals.deletions > 0 && <span className="diff-delete">−{totals.deletions}</span>}
     </span>
+  );
+}
+
+/** A session's open approvals and questions, answered in place. */
+export function PendingApprovals({
+  session,
+  approvals,
+}: {
+  session: Session;
+  approvals: readonly Approval[];
+}) {
+  if (approvals.length === 0) return null;
+  const agent = SESSION_PROVIDERS[session.provider].name;
+  const canApproveForSession = session.provider === "codex" || session.provider === "antigravity";
+  return (
+    <div className="session-pending">
+      {approvals.map((approval) =>
+        approval.kind === "question" ? (
+          <QuestionCard key={approval.id} approval={approval} agent={agent} />
+        ) : (
+          <ApprovalCard
+            key={approval.id}
+            approval={approval}
+            agent={agent}
+            canApproveForSession={canApproveForSession}
+          />
+        ),
+      )}
+    </div>
   );
 }
 
@@ -1667,9 +1739,15 @@ const TranscriptItem = memo(function TranscriptItem({
   live = false,
   openStorageKey,
   onSendReply,
+  finishedAt = null,
+  startedAt,
 }: {
   item: SessionItem;
   onSendReply?: ((text: string) => void) | undefined;
+  /** When the turn finished, shown after this answer's actions. */
+  finishedAt?: number | null;
+  /** When the turn started: the finish time is dated only if it's another day. */
+  startedAt?: number;
   agent: string;
   live?: boolean;
   openStorageKey?: string;
@@ -1719,6 +1797,13 @@ const TranscriptItem = memo(function TranscriptItem({
                 >
                   Send to session
                 </Button>
+              )}
+              {finishedAt !== null && (
+                <TurnTime
+                  className="reply-time"
+                  at={finishedAt}
+                  reference={startedAt ?? finishedAt}
+                />
               )}
             </CopyMessage>
           )}

@@ -50,23 +50,28 @@ The MergeTray desktop app currently supports **macOS 14 (Sonoma) or later only**
 
 4. Update guides in `apps/docs` if your change affects user-facing behavior.
 
-5. Run the full quality gate before committing or opening a pull request:
+5. Run the tests relevant to your change before committing. CI runs the checks
+   on every pull request; to run the same ones locally:
 
    ```sh
-   ./scripts/check.sh
+   ./scripts/check.sh --changed
    ```
 
-   This runs `rustfmt`, `clippy` (with `-D warnings`), Rust tests (including
-   binding drift checks), website/docs build, script tests, desktop Vite build
-   (`pnpm --filter desktop build`), TypeScript typecheck, ESLint
-   (`--max-warnings 0`), Prettier, and Vitest.
+   It compares your branch with `origin/main` and picks checks with the same
+   rules as pull request CI. Without `--changed`, `./scripts/check.sh` runs
+   `rustfmt`, `clippy` (with `-D warnings`), Rust tests (including binding
+   drift checks), website/docs build, script tests, desktop Vite build (`pnpm
+   --filter desktop build`), TypeScript typecheck, ESLint (`--max-warnings
+   0`), Prettier, and Vitest.
 
    Locally, `./scripts/check.sh` targets 75% of CPU cores across a multi-slot
    lock pool (1 slot below 16 cores, 2 on 16+ cores, 3 on 24+ cores), scaling
    each run's budget at startup and Rust test threads before running tests as
-   concurrent slots fill so macOS stays responsive. Set `CHECK_CPU_PERCENT=100`
-   to use all cores (or any integer `1`–`100`), `CHECK_MAX_CONCURRENT=<N>` to
-   adjust the slot count, or `CHECK_NO_LOCK=1` to skip the cross-worktree lock.
+   concurrent slots fill so macOS stays responsive. It also runs at utility
+   priority, so the apps you are using get the processor first. Set
+   `CHECK_CPU_PERCENT=100` to use all cores (or any integer `1`–`100`),
+   `CHECK_MAX_CONCURRENT=<N>` to adjust the slot count, or `CHECK_NO_LOCK=1`
+   to skip the cross-worktree lock.
 
    CI runs the same gate as separate lanes (`./scripts/check.sh --lane rustfmt`,
    `rust-core`, `rust-desktop`, `desktop`, `website`, or `licenses`). On a pull

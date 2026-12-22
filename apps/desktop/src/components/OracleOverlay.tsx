@@ -213,6 +213,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const ensureOracle = useDispatch(undefined, { quiet: true, optimistic: false });
   const ensuredRef = useRef(false);
   const suppressClickRef = useRef(false);
+  /** Each click bounces Dingus. */
+  const [fabClicks, setFabClicks] = useState(0);
   const fabRef = useRef<HTMLButtonElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const restoreFocusOnCloseRef = useRef(true);
@@ -388,6 +390,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       suppressClickRef.current = false;
       return;
     }
+    setFabClicks((count) => count + 1);
     if (shown) closeFlyout(true);
     else openFlyout();
   };
@@ -428,6 +431,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       <button
         ref={fabRef}
         type="button"
+        data-preview-fade=""
         className={`oracle-fab${shown ? " oracle-fab-open" : ""}${dragging ? " oracle-fab-dragging" : ""}${working ? " oracle-fab-working" : ""}${needsYou ? " oracle-fab-needs-you" : ""}`}
         data-status={fabStatus}
         style={{
@@ -451,7 +455,11 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       >
         {(working || needsYou) && <span className="oracle-fab-aura" aria-hidden="true" />}
         <span className="oracle-fab-icon">
-          <Dingus size={FAB_SIZE} mood={working ? "thinking" : needsYou ? "calling" : "idle"} />
+          <Dingus
+            size={FAB_SIZE}
+            mood={working ? "thinking" : needsYou ? "calling" : "idle"}
+            clicks={fabClicks}
+          />
         </span>
       </button>
     </>
@@ -579,6 +587,7 @@ function OracleFlyout({
       tabIndex={-1}
       className="oracle-flyout"
       aria-label="Dingus the Oracle"
+      data-preview-fade=""
       style={{
         left: `${String(box.left)}px`,
         top: `${String(box.top)}px`,

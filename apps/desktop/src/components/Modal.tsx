@@ -48,7 +48,12 @@ export function Modal({
       {...(initialFocus ? { initialFocus } : {})}
       className="relative z-50"
     >
-      <div className="fixed inset-0 bg-black/25 backdrop-blur-[2px]" aria-hidden="true" />
+      {/* The Design tab's page is a native view above the interface: it fades out under this. */}
+      <div
+        className="fixed inset-0 bg-black/25 backdrop-blur-[2px]"
+        aria-hidden="true"
+        data-preview-fade=""
+      />
       <div className="fixed inset-0 flex items-center justify-center overflow-y-auto p-6">
         <DialogPanel
           className={`flex max-h-[calc(100vh-80px)] flex-col overflow-hidden rounded-[var(--radius-large)] border border-solid border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-[var(--shadow)] ${widths[size]}`}

@@ -4,4 +4,9 @@ import type { Timestamp } from "./Timestamp";
 /**
  * A message queued to run as the next follow-up turn once the active turn finishes.
  */
-export type QueuedMessage = { id: string, text: string, files: Array<string>, createdAt: Timestamp, };
+export type QueuedMessage = { id: string, text: string, files: Array<string>, 
+/**
+ * Why the last attempt to send it failed. It then waits for a person to
+ * send it again or remove it.
+ */
+sendError: string | null, createdAt: Timestamp, };
