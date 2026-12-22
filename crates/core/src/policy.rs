@@ -1156,7 +1156,7 @@ pub(crate) fn stream_run_uses_full_access(
     conn: &rusqlite::Connection,
     run: &crate::workflows::attached::StreamRun,
 ) -> Result<bool, CoreError> {
-    if let Some(agent) = &run.agent {
+    if let Some(agent) = run.agent() {
         if agent
             .approval_level
             .is_some_and(crate::sessions::ApprovalLevel::is_full_access)

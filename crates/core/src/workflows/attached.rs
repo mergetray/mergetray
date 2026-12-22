@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::review_facts::{chosen_port, loop_stop};
+use super::stream_run::{Destination, QueuedSwitch, STOPPED};
+pub use super::stream_run::{StreamRun, StreamRunState};
 use super::{
     AttachedNode, NodeBody, PersonTask, StateActionRule, WorkflowDefinition, WorkflowNode,
     WorkflowState, store,
@@ -41,20 +43,6 @@ use crate::stream_workflow::{
 };
 use crate::tasks::{TaskDefinition, TaskSnapshot};
 use crate::time::Timestamp;
-
-const DEFAULT_TIME_LIMIT_MINUTES: u32 = 120;
-
-text_enum!(
-    StreamRunState {
-        /// The current step starts as soon as it can.
-        Ready => "ready",
-        Running => "running",
-        NeedsYou => "needs_you",
-        Finished => "finished",
-        /// The stream switched to another workflow.
-        Replaced => "replaced",
-    }
-);
 
 text_enum!(
     StreamStepStatus {
@@ -101,77 +89,6 @@ pub struct ApprovedWorkflow {
     pub definition: WorkflowDefinition,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct StreamRun {
-    pub id: StreamRunId,
-    pub stream_id: StreamId,
-    pub workflow_id: WorkflowId,
-    /// The version this run keeps, whatever happens to the saved workflow.
-    pub revision: u32,
-    pub definition: WorkflowDefinition,
-    /// The current Flow step, or `None` for a pure state-action workflow.
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub cursor: Option<String>,
-    /// The state-action rule currently running (or queued to run), if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub active_state_action: Option<String>,
-    /// Last consumed condition fingerprint per automatic state-action rule id.
-    #[serde(default)]
-    pub state_action_fingerprints: std::collections::BTreeMap<String, String>,
-    /// Explicit local review comments selected for the current state-action step.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub comment_ids: Vec<ReviewCommentId>,
-    /// Changes whenever the run moves or a person continues it, so an old
-    /// click can't act on a later step.
-    pub visit: u32,
-    pub state: StreamRunState,
-    /// Why it's waiting, or how it ended.
-    pub detail: Option<String>,
-    /// A person stopped it. Nothing starts until they continue.
-    pub held: bool,
-    /// A person started the current step.
-    pub person_started: bool,
-    /// Whether a person picked this workflow for the stream.
-    #[serde(default)]
-    pub origin: RunOrigin,
-    /// The agent the person chose for it.
-    #[serde(default)]
-    pub agent: Option<StepAgent>,
-    /// The latest session started from the Planning action on this stream.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub planning_session_id: Option<SessionId>,
-    /// The run has already asked what to do about its closed pull request.
-    pub asked_about_close: bool,
-    /// The workflow to switch to once the current step ends.
-    pub switch_to: Option<Box<ApprovedWorkflow>>,
-    /// The step to enter in `switch_to`; `None` uses the current stage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub switch_to_node: Option<String>,
-    /// The shell-free agent whose automatic fixes no checks have run against
-    /// yet. The person is reminded at the pull request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub unchecked_fixes: Option<SessionProvider>,
-    pub steps: Vec<StreamStep>,
-    pub started_at: Timestamp,
-    pub finished_at: Option<Timestamp>,
-    /// Set when an agent attached or retried this run so later step launches
-    /// cannot escalate to Full access if Settings change meanwhile.
-    #[serde(default, skip_serializing_if = "LaunchAccess::is_default")]
-    #[ts(skip)]
-    pub(crate) launch_access: LaunchAccess,
-    /// Carried onto the replacement run when a queued `switch_to` activates.
-    #[serde(default, skip_serializing_if = "LaunchAccess::is_default")]
-    #[ts(skip)]
-    pub(crate) switch_to_launch_access: LaunchAccess,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LaunchAccess {
@@ -185,7 +102,7 @@ impl LaunchAccess {
         clippy::trivially_copy_pass_by_ref,
         reason = "serde skip_serializing_if passes a reference"
     )]
-    const fn is_default(&self) -> bool {
+    pub(super) const fn is_default(&self) -> bool {
         matches!(self, Self::Standard)
     }
 
@@ -307,19 +224,6 @@ fn check_followable(body: &NodeBody, port: &str) -> Result<(), CoreError> {
     }
 }
 
-/// What the tracked facts mean for a run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Destination {
-    Stay,
-    Move(String),
-    Finish,
-    AskAboutClose,
-    /// The pull request it asked about was reopened, so the step starts over.
-    Reopened,
-    /// An automatic step ran for this many minutes, its limit.
-    TimedOut(u32),
-}
-
 pub(super) fn place<'a>(
     definition: &'a WorkflowDefinition,
     node_id: &str,
@@ -391,420 +295,6 @@ pub(super) fn state_action_rule<'a>(
         .find(|rule| rule.id == rule_id)
 }
 
-impl StreamRun {
-    fn new(
-        stream_id: StreamId,
-        approved: ApprovedWorkflow,
-        node: Option<&str>,
-        now: Timestamp,
-    ) -> Self {
-        let mut run = Self {
-            id: StreamRunId::generate(),
-            stream_id,
-            workflow_id: approved.definition.id,
-            revision: approved.revision,
-            definition: approved.definition,
-            cursor: None,
-            active_state_action: None,
-            state_action_fingerprints: std::collections::BTreeMap::new(),
-            comment_ids: Vec::new(),
-            visit: 0,
-            state: StreamRunState::NeedsYou,
-            detail: None,
-            held: false,
-            person_started: false,
-            origin: RunOrigin::Default,
-            agent: None,
-            planning_session_id: None,
-            asked_about_close: false,
-            switch_to: None,
-            switch_to_node: None,
-            unchecked_fixes: None,
-            steps: Vec::new(),
-            started_at: now,
-            finished_at: None,
-            launch_access: LaunchAccess::Standard,
-            switch_to_launch_access: LaunchAccess::Standard,
-        };
-        if let Some(node) = node {
-            run.enter(node);
-        } else {
-            run.visit = 1;
-        }
-        run
-    }
-
-    /// Whether the run is paused on a failed or interrupted Flow agent step
-    /// that can be retried via `ContinueStreamRun { choice: Start { agent: None } }`.
-    pub(crate) fn is_retryable_flow_agent_step(&self) -> bool {
-        self.state == StreamRunState::NeedsYou
-            && self.active_state_action.is_none()
-            && matches!(
-                self.cursor_node().map(|node| &node.body),
-                Some(NodeBody::AgentTask { .. })
-            )
-            && self.steps.last().is_some_and(|step| {
-                Some(step.node_id.as_str()) == self.cursor.as_deref()
-                    && matches!(
-                        step.status,
-                        StreamStepStatus::Failed | StreamStepStatus::Interrupted
-                    )
-            })
-    }
-
-    pub(super) fn active_state_rule(&self) -> Option<&StateActionRule> {
-        self.active_state_action
-            .as_deref()
-            .and_then(|rule_id| state_action_rule(&self.definition, rule_id))
-    }
-
-    /// The step currently active: the running/queued state action if set,
-    /// otherwise the Flow cursor node.
-    pub(super) fn active_node(&self) -> Result<Option<&WorkflowNode>, CoreError> {
-        if let Some(rule_id) = self.active_state_action.as_deref() {
-            return state_action_rule(&self.definition, rule_id)
-                .map(|rule| Some(&rule.node))
-                .ok_or_else(|| CoreError::invalid("This run points to a missing state action."));
-        }
-        let Some(cursor) = self.cursor.as_deref() else {
-            return Ok(None);
-        };
-        self.definition
-            .nodes
-            .iter()
-            .find(|node| node.id == cursor)
-            .map(Some)
-            .ok_or_else(|| CoreError::invalid("This run points to a missing step."))
-    }
-
-    fn node(&self) -> Result<&WorkflowNode, CoreError> {
-        self.active_node()?
-            .ok_or_else(|| CoreError::invalid("This workflow has no current step."))
-    }
-
-    pub(crate) fn cursor_node(&self) -> Option<&WorkflowNode> {
-        let cursor = self.cursor.as_deref()?;
-        self.definition.nodes.iter().find(|node| node.id == cursor)
-    }
-
-    pub(super) fn stage(&self) -> Option<WorkflowStage> {
-        let cursor = self.cursor.as_deref()?;
-        place(&self.definition, cursor).map(|place| place.stage)
-    }
-
-    pub(crate) const fn is_active(&self) -> bool {
-        !matches!(
-            self.state,
-            StreamRunState::Finished | StreamRunState::Replaced
-        )
-    }
-
-    /// Whether a manual session moved this run into Build and it is waiting for
-    /// the person (or workflow suggestions) to move it on.
-    pub(super) fn is_manual_build(&self) -> bool {
-        self.state == StreamRunState::NeedsYou
-            && self.detail.is_none()
-            && self.active_state_action.is_none()
-            && self.stage() == Some(WorkflowStage::Build)
-            && self.target("next").is_some()
-            && self.steps.last().is_some_and(|step| {
-                self.cursor.as_deref() == Some(step.node_id.as_str())
-                    && step.visit == self.visit
-                    && step.status == StreamStepStatus::Succeeded
-                    && step.session_id.is_some()
-            })
-    }
-
-    /// Reminds the person to run checks against automatic fixes that
-    /// couldn't run them, before they do `what`.
-    fn unchecked_reminder(&self, what: &str) -> Option<String> {
-        self.unchecked_fixes.map(|provider| {
-            format!(
-                "Automatic {} fixes haven't been checked. Run your repository checks before {what}.",
-                provider.name()
-            )
-        })
-    }
-
-    /// What the person sees at a step waiting for them that has nothing else
-    /// to say: at the pull request, a reminder about unchecked fixes.
-    fn handoff_reminder(&self) -> Option<String> {
-        if self.state != StreamRunState::NeedsYou || self.detail.is_some() {
-            return None;
-        }
-        let what = match self.node().ok().map(|node| &node.body) {
-            Some(NodeBody::YourTurn {
-                task: PersonTask::OpenPullRequest,
-            }) => "opening the pull request",
-            Some(NodeBody::YourTurn {
-                task: PersonTask::UpdatePullRequest,
-            }) => "updating the pull request",
-            _ => return None,
-        };
-        self.unchecked_reminder(what)
-    }
-
-    fn running_step(&mut self) -> Option<&mut StreamStep> {
-        self.steps
-            .last_mut()
-            .filter(|step| step.status == StreamStepStatus::Running)
-    }
-
-    fn needs_you(&mut self, detail: impl Into<String>) {
-        self.state = StreamRunState::NeedsYou;
-        self.detail = Some(detail.into());
-    }
-
-    /// Waits for a person at the same step after its pull request is
-    /// reopened. A step the close interrupted may have done some of its work,
-    /// so it never starts again on its own.
-    fn reopened(&mut self) -> Result<(), CoreError> {
-        self.asked_about_close = false;
-        self.visit = self.visit.saturating_add(1);
-        self.state = StreamRunState::NeedsYou;
-        let interrupted = self.steps.last().is_some_and(|step| {
-            self.cursor.as_deref() == Some(step.node_id.as_str())
-                && step.status == StreamStepStatus::Interrupted
-        });
-        self.detail = if interrupted {
-            let label = self
-                .active_node()?
-                .map_or("this step", |node| node.label.as_str());
-            Some(format!(
-                "The pull request was reopened during “{label}”. Check what it did, then run it again or move on."
-            ))
-        } else {
-            None
-        };
-        Ok(())
-    }
-
-    /// Arrives at a step without starting it.
-    fn enter(&mut self, node_id: &str) {
-        let automatic = place(&self.definition, node_id).is_some_and(|place| place.automatic);
-        let ends = self
-            .definition
-            .nodes
-            .iter()
-            .any(|node| node.id == node_id && matches!(node.body, NodeBody::End { .. }));
-        self.cursor = Some(node_id.to_owned());
-        self.active_state_action = None;
-        self.comment_ids.clear();
-        self.visit = self.visit.saturating_add(1);
-        self.detail = None;
-        self.person_started = false;
-        self.agent = None;
-        self.asked_about_close = false;
-        self.state = if !self.held && (automatic || ends) {
-            StreamRunState::Ready
-        } else {
-            StreamRunState::NeedsYou
-        };
-    }
-
-    /// Moves to an approved step and waits unless the person chose to start it.
-    fn move_to(
-        &mut self,
-        node_id: &str,
-        agent: Option<StepAgent>,
-        start: bool,
-    ) -> Result<(), CoreError> {
-        let node = self
-            .definition
-            .nodes
-            .iter()
-            .find(|node| node.id == node_id && self.cursor.as_deref() != Some(node.id.as_str()))
-            .ok_or_else(|| CoreError::invalid("Choose a different step in this workflow."))?;
-        let start = start || agent.is_some();
-        if start && !matches!(node.body, NodeBody::AgentTask { .. }) {
-            return Err(CoreError::invalid("This step isn't an agent task."));
-        }
-        self.enter(node_id);
-        if start {
-            self.start_by_person(agent);
-        } else {
-            // Waits at this step only. Later steps start as usual.
-            self.state = StreamRunState::NeedsYou;
-        }
-        Ok(())
-    }
-
-    fn resumes_implementation(&self, conn: &Connection) -> Result<bool, CoreError> {
-        Ok(matches!(
-            self.stage(),
-            Some(WorkflowStage::Build | WorkflowStage::LocalReview)
-        ) && crate::stream_workflow::stored_decision(conn, self.stream_id)?
-            == Some(StreamWorkflowStage::Findings))
-    }
-
-    /// Makes the current step ready to run as one the person started.
-    fn start_by_person(&mut self, agent: Option<StepAgent>) {
-        self.state = StreamRunState::Ready;
-        self.detail = None;
-        self.person_started = true;
-        self.agent = agent;
-    }
-
-    /// Records a choice the person made at a step that doesn't run.
-    fn record_choice(&mut self, status: StreamStepStatus, now: Timestamp) {
-        self.steps.push(StreamStep {
-            node_id: self
-                .active_state_action
-                .clone()
-                .or_else(|| self.cursor.clone())
-                .unwrap_or_default(),
-            visit: self.visit,
-            status,
-            automatic: false,
-            session_id: None,
-            previous_turn_id: None,
-            port: None,
-            findings: Vec::new(),
-            detail: None,
-            started_at: now,
-            finished_at: Some(now),
-        });
-    }
-
-    /// Claims the current step, before any of its work.
-    fn claim(&mut self, now: Timestamp) {
-        self.steps.push(StreamStep {
-            node_id: self
-                .active_state_action
-                .clone()
-                .or_else(|| self.cursor.clone())
-                .unwrap_or_default(),
-            visit: self.visit,
-            status: StreamStepStatus::Running,
-            automatic: !self.person_started,
-            session_id: None,
-            previous_turn_id: None,
-            port: None,
-            findings: Vec::new(),
-            detail: None,
-            started_at: now,
-            finished_at: None,
-        });
-        self.state = StreamRunState::Running;
-        self.detail = None;
-    }
-
-    fn end_step(&mut self, status: StreamStepStatus, detail: Option<String>, now: Timestamp) {
-        if let Some(step) = self.running_step() {
-            step.status = status;
-            step.detail = detail;
-            step.finished_at = Some(now);
-        }
-    }
-
-    fn target(&self, port: &str) -> Option<String> {
-        let cursor = self.cursor.as_deref()?;
-        self.definition
-            .edges
-            .iter()
-            .find(|edge| edge.from == cursor && edge.port == port)
-            .map(|edge| edge.to.clone())
-    }
-
-    /// Leaves the current step, recording the connection on its latest visit.
-    fn follow(&mut self, port: &str) -> Result<(), CoreError> {
-        let target = self
-            .target(port)
-            .ok_or_else(|| CoreError::invalid("That choice doesn't lead anywhere."))?;
-        if let Some(step) = self.steps.last_mut() {
-            step.port = Some(port.to_owned());
-        }
-        self.enter(&target);
-        Ok(())
-    }
-
-    fn finish(&mut self, detail: Option<String>, now: Timestamp) {
-        self.state = StreamRunState::Finished;
-        self.detail = detail;
-        self.switch_to = None;
-        self.switch_to_node = None;
-        self.switch_to_launch_access = LaunchAccess::Standard;
-        self.finished_at = Some(now);
-    }
-
-    /// Where the tracked facts put this run.
-    fn destination(&self, tracking: Tracking, now: Timestamp) -> Result<Destination, CoreError> {
-        if !self.is_active() {
-            return Ok(Destination::Stay);
-        }
-        let place = self
-            .cursor
-            .as_deref()
-            .and_then(|cursor| place(&self.definition, cursor));
-        let starting = || {
-            starting_node(&self.definition, WorkflowStage::PullRequest)
-                .map_or(Destination::Stay, |node| Destination::Move(node.to_owned()))
-        };
-        Ok(match tracking.pull {
-            Some(PullRequestState::Merged) => Destination::Finish,
-            Some(PullRequestState::Closed)
-                if !(self.asked_about_close && self.state == StreamRunState::NeedsYou) =>
-            {
-                Destination::AskAboutClose
-            }
-            // A running step finishes first.
-            Some(PullRequestState::Open)
-                if self.state != StreamRunState::Running
-                    && self.active_state_action.is_none()
-                    && tracking.stage == Some(WorkflowStage::PullRequest)
-                    && self.stage().is_some_and(|stage| {
-                        !matches!(stage, WorkflowStage::PullRequest | WorkflowStage::Done)
-                    }) =>
-            {
-                starting()
-            }
-            // The pull request has everything, so there's nothing to update.
-            Some(PullRequestState::Open)
-                if self.state == StreamRunState::NeedsYou
-                    && self.active_state_action.is_none()
-                    && place.is_some_and(|place| place.while_changed)
-                    && tracking.stage == Some(WorkflowStage::PullRequest)
-                    && tracking.detailed != Some(StreamWorkflowStage::Revise) =>
-            {
-                starting()
-            }
-            Some(PullRequestState::Open) if self.asked_about_close => Destination::Reopened,
-            _ => self
-                .time_limit_passed(now)?
-                .map_or(Destination::Stay, Destination::TimedOut),
-        })
-    }
-
-    /// Only automatic agent steps have a limit. A person watches their own.
-    fn time_limit_passed(&self, now: Timestamp) -> Result<Option<u32>, CoreError> {
-        let Some(step) = self.steps.last().filter(|step| {
-            self.state == StreamRunState::Running
-                && step.status == StreamStepStatus::Running
-                && step.automatic
-        }) else {
-            return Ok(None);
-        };
-        if !self
-            .active_node()?
-            .is_some_and(|node| matches!(node.body, NodeBody::AgentTask { .. }))
-        {
-            return Ok(None);
-        }
-        let minutes = self
-            .active_state_rule()
-            .and_then(|rule| rule.time_limit_minutes)
-            .or_else(|| {
-                self.cursor
-                    .as_deref()
-                    .and_then(|cursor| place(&self.definition, cursor))
-                    .and_then(|place| place.time_limit_minutes)
-            })
-            .unwrap_or(DEFAULT_TIME_LIMIT_MINUTES);
-        let deadline = step.started_at.plus_millis(i64::from(minutes) * 60_000);
-        Ok((now >= deadline).then_some(minutes))
-    }
-}
-
 pub(crate) fn load(conn: &Connection, id: StreamRunId) -> Result<StreamRun, CoreError> {
     conn.query_row(
         "SELECT run_json FROM stream_runs WHERE id = ?1",
@@ -842,11 +332,10 @@ pub(crate) fn latest(
         )
         .optional()?;
     if let Some(run) = &mut run {
-        if run.state == StreamRunState::Ready {
-            run.detail = waiting_reason(conn, run)?;
+        if run.state() == StreamRunState::Ready {
+            run.set_note(waiting_reason(conn, run)?);
         } else if let Some(reminder) = run.handoff_reminder() {
-            // Shown, not stored: it isn't a reason the run stopped.
-            run.detail = Some(reminder);
+            run.set_note(Some(reminder));
         }
     }
     Ok(run)
@@ -900,30 +389,25 @@ pub(super) fn follow_repository_default(
             None => Ok(()),
         };
     };
-    if run.person_started && run.state == StreamRunState::Ready {
+    if run.person_started() && run.state() == StreamRunState::Ready {
         return Err(CoreError::invalid(
             "A workflow step is waiting to start. Stop it before changing repositories.",
         ));
     }
-    let untouched = run.state != StreamRunState::Running
+    let untouched = run.state() != StreamRunState::Running
         && run.steps.is_empty()
         && run.planning_session_id.is_none()
-        && run.switch_to.is_none();
+        && run.switch_to().is_none();
     let replaceable = run.origin == RunOrigin::Default
         || !run.definition.matches_repository(stream.repository_id);
     if !untouched || !replaceable || to_default == Some(run.workflow_id) {
         return Ok(());
     }
     let Some(to_default) = to_default else {
-        if run.held {
+        if run.held() {
             return Ok(());
         }
-        run.state = StreamRunState::Replaced;
-        run.detail = Some("Moved out of its repository.".to_owned());
-        run.switch_to = None;
-        run.switch_to_node = None;
-        run.switch_to_launch_access = LaunchAccess::Standard;
-        run.finished_at = Some(now);
+        run.replace("Moved out of its repository.".to_owned(), now);
         return save(conn, &run, Some(id), now);
     };
     // A paused or archived workflow can't be attached, even as the default.
@@ -967,7 +451,7 @@ pub(crate) fn attach_for_pull_request(
     } else {
         let should_switch = existing.as_ref().is_some_and(|run| {
             run.steps.is_empty()
-                && run.state == StreamRunState::NeedsYou
+                && run.state() == StreamRunState::NeedsYou
                 && run.stage() == Some(WorkflowStage::Planning)
         });
         if existing.is_some() && !should_switch {
@@ -1021,6 +505,7 @@ pub(crate) fn activity(
         ""
     };
     // Skip deserializing full workflow definitions for runs calmly waiting at `needs_you`.
+    // The last branch matches the manual builds that `StreamRun` recognizes.
     let mut statement = conn.prepare_cached(&format!(
         "SELECT run_json FROM stream_runs
          WHERE active = 1 {filter}
@@ -1047,12 +532,12 @@ pub(crate) fn activity(
         db::json_column::<StreamRun>(row, 0)
     })? {
         let run = run?;
-        let doing = match (run.state, &run.detail) {
+        let doing = match (run.state(), run.detail()) {
             (StreamRunState::Ready | StreamRunState::Running, _) => RunActivity::Busy(
                 run.active_node()?
                     .map_or_else(|| run.definition.name.clone(), |node| node.label.clone()),
             ),
-            (StreamRunState::NeedsYou, Some(reason)) => RunActivity::Stopped(reason.clone()),
+            (StreamRunState::NeedsYou, Some(reason)) => RunActivity::Stopped(reason.to_owned()),
             (StreamRunState::NeedsYou, None) if run.is_manual_build() => RunActivity::ManualBuild {
                 run_id: run.id,
                 visit: run.visit,
@@ -1146,8 +631,8 @@ fn enter_build_from_planning(
     action_id: Option<ActionId>,
     now: Timestamp,
 ) -> Result<bool, CoreError> {
-    if run.state != StreamRunState::NeedsYou
-        || run.held
+    if run.state() != StreamRunState::NeedsYou
+        || run.held()
         || !run
             .cursor_node()
             .is_some_and(|node| matches!(node.body, NodeBody::Planning))
@@ -1160,25 +645,7 @@ fn enter_build_from_planning(
     if place(&run.definition, &build_id).is_none_or(|p| p.stage != WorkflowStage::Build) {
         return Ok(false);
     }
-    run.record_choice(StreamStepStatus::Succeeded, now);
-    if let Some(step) = run.steps.last_mut() {
-        step.session_id = run.planning_session_id;
-    }
-    run.follow("build")?;
-    run.state = StreamRunState::NeedsYou;
-    run.steps.push(StreamStep {
-        node_id: build_id,
-        visit: run.visit,
-        status: StreamStepStatus::Succeeded,
-        automatic: false,
-        session_id: Some(session_id),
-        previous_turn_id: None,
-        port: None,
-        findings: Vec::new(),
-        detail: None,
-        started_at: now,
-        finished_at: Some(now),
-    });
+    run.enter_manual_build(session_id, now)?;
     save(conn, &run, action_id, now)?;
     Ok(true)
 }
@@ -1194,7 +661,7 @@ pub(crate) fn advance_from_completed_build(
     let Some(mut run) = active(conn, stream_id)? else {
         return Ok(AutoAdvance::Unchanged);
     };
-    if run.state != StreamRunState::NeedsYou || run.held {
+    if run.state() != StreamRunState::NeedsYou || run.held() {
         return Ok(AutoAdvance::Unchanged);
     }
     let working: bool = conn.query_row(
@@ -1214,14 +681,7 @@ pub(crate) fn advance_from_completed_build(
         let Some(review_node) = next_is_review.or_else(|| local_review_node(&run)) else {
             return Ok(AutoAdvance::Unchanged);
         };
-        if run.target("next").as_deref() == Some(review_node.as_str()) {
-            run.follow("next")?;
-        } else {
-            if let Some(step) = run.steps.last_mut() {
-                step.port = Some("next".to_owned());
-            }
-            run.enter(&review_node);
-        }
+        run.leave_for("next", &review_node);
     } else if run
         .cursor_node()
         .is_some_and(|node| matches!(node.body, NodeBody::Planning))
@@ -1233,46 +693,35 @@ pub(crate) fn advance_from_completed_build(
         let Some(review_node) = local_review_node(&run) else {
             return Ok(AutoAdvance::Unchanged);
         };
-        run.record_choice(StreamStepStatus::Succeeded, now);
-        if let Some(step) = run.steps.last_mut() {
-            step.session_id = run.planning_session_id;
-        }
-        let build_target = run.target("build").filter(|target| {
-            *target != review_node
-                && place(&run.definition, target).is_some_and(|p| p.stage == WorkflowStage::Build)
+        let builds = run.target("build").is_some_and(|target| {
+            target != review_node
+                && place(&run.definition, &target).is_some_and(|p| p.stage == WorkflowStage::Build)
         });
-        if let Some(build_id) = build_target {
-            run.follow("build")?;
-            run.steps.push(StreamStep {
-                node_id: build_id,
-                visit: run.visit,
-                status: StreamStepStatus::Succeeded,
-                automatic: false,
-                session_id: Some(session_id),
-                previous_turn_id: None,
-                port: Some("next".to_owned()),
-                findings: Vec::new(),
-                detail: None,
-                started_at: now,
-                finished_at: Some(now),
-            });
-            run.enter(&review_node);
+        if builds {
+            run.enter_manual_build(session_id, now)?;
+            run.leave_for("next", &review_node);
         } else {
-            if let Some(step) = run.steps.last_mut() {
-                step.port = Some("build".to_owned());
-            }
-            run.enter(&review_node);
+            run.record_planned(now);
+            run.leave_for("build", &review_node);
         }
         crate::stream_workflow::observe_build_started(conn, stream_id, None, now)?;
     } else {
         return Ok(AutoAdvance::Unchanged);
     }
     save(conn, &run, None, now)?;
-    Ok(if run.state == StreamRunState::Ready {
+    Ok(if run.state() == StreamRunState::Ready {
         AutoAdvance::Ready
     } else {
         AutoAdvance::Waiting
     })
+}
+
+fn resumes_implementation(conn: &Connection, run: &StreamRun) -> Result<bool, CoreError> {
+    Ok(matches!(
+        run.stage(),
+        Some(WorkflowStage::Build | WorkflowStage::LocalReview)
+    ) && crate::stream_workflow::stored_decision(conn, run.stream_id)?
+        == Some(StreamWorkflowStage::Findings))
 }
 
 fn local_review_node(run: &StreamRun) -> Option<String> {
@@ -1335,12 +784,8 @@ fn record(
             payload: EventPayload::StreamRunChanged {
                 workflow_id: run.workflow_id,
                 run_id: run.id,
-                state: run.state,
-                node_id: run
-                    .active_state_action
-                    .clone()
-                    .or_else(|| run.cursor.clone())
-                    .unwrap_or_default(),
+                state: run.state(),
+                node_id: run.step_id(),
             },
             occurred_at: now,
         },
@@ -1389,7 +834,7 @@ fn save(
             serde_json::to_string(run)?
         ],
     )?;
-    if previous.state != run.state || previous.visit != run.visit {
+    if previous.state() != run.state() || previous.visit != run.visit {
         record(conn, run, action_id, now)?;
     }
     Ok(())
@@ -1405,19 +850,13 @@ fn replace_at(
     action_id: Option<ActionId>,
     now: Timestamp,
 ) -> Result<StreamRun, CoreError> {
-    run.state = StreamRunState::Replaced;
-    run.detail = Some(format!("Switched to “{}”.", next.definition.name));
-    run.switch_to = None;
-    run.switch_to_node = None;
-    run.switch_to_launch_access = LaunchAccess::Standard;
-    run.finished_at = Some(now);
+    run.replace(format!("Switched to “{}”.", next.definition.name), now);
     save(conn, run, action_id, now)?;
     let mut fresh = StreamRun::new(run.stream_id, next, node, now);
     // The edits are still in the worktree, unchecked, whatever runs next.
     fresh.unchecked_fixes = run.unchecked_fixes;
-    if run.held {
-        fresh.held = true;
-        fresh.needs_you("Stopped. Nothing else starts until you continue.");
+    if run.held() {
+        fresh.hold(STOPPED);
     }
     insert(conn, &fresh, action_id, now)?;
     Ok(fresh)
@@ -1475,11 +914,12 @@ fn settle(
     action_id: Option<ActionId>,
     now: Timestamp,
 ) -> Result<(), CoreError> {
-    if run.is_active()
-        && let Some(next) = run.switch_to.take()
+    if let Some(QueuedSwitch {
+        workflow: next,
+        node: switch_node,
+        launch_access: switch_launch_access,
+    }) = run.take_switch()
     {
-        let switch_node = run.switch_to_node.take();
-        let switch_launch_access = std::mem::take(&mut run.switch_to_launch_access);
         let stage = run.stage();
         let explicit = switch_node.is_some();
         let target_node = if has_flow(&next.definition) {
@@ -1518,11 +958,10 @@ fn settle(
                     StreamStepStatus::Interrupted | StreamStepStatus::Failed
                 )
             });
-            if unfinished && !run.held {
+            if unfinished && !run.held() {
                 let mut fresh = replace_at(conn, run, *next, node.as_deref(), action_id, now)?;
                 fresh.launch_access = switch_launch_access;
-                fresh.held = true;
-                fresh.needs_you(
+                fresh.hold(
                     "The last step in the previous workflow didn't finish. Check what it did before you continue.",
                 );
                 return save(conn, &fresh, action_id, now);
@@ -1536,8 +975,7 @@ fn settle(
         }
         // The step led somewhere the chosen workflow doesn't go. The person
         // wanted to leave this workflow, so it doesn't carry on by itself.
-        run.held = true;
-        run.needs_you(format!(
+        run.hold(format!(
             "Didn't switch. {}",
             stage.map_or_else(
                 || format!(
@@ -1550,58 +988,12 @@ fn settle(
     }
     // A run that closed its own stream carries on with its automatic steps,
     // but nothing waits for a person on a closed stream.
-    if run.state == StreamRunState::NeedsYou
+    if run.state() == StreamRunState::NeedsYou
         && db::require_stream(conn, run.stream_id)?.attention == Attention::Done
     {
         return end_closed(conn, action_id, run, now);
     }
     save(conn, run, action_id, now)
-}
-
-/// Applies how the running step ended.
-fn complete(
-    run: &mut StreamRun,
-    status: StreamStepStatus,
-    detail: Option<String>,
-    now: Timestamp,
-) -> Result<(), CoreError> {
-    run.end_step(status, detail.clone(), now);
-    if let Some(rule) = run.active_state_rule().cloned() {
-        run.active_state_action = None;
-        run.comment_ids.clear();
-        if status == StreamStepStatus::Succeeded {
-            if let Some(target) = rule.then_node {
-                run.enter(&target);
-            } else {
-                run.visit = run.visit.saturating_add(1);
-                run.state = StreamRunState::NeedsYou;
-                run.detail = None;
-                run.person_started = false;
-                run.agent = None;
-            }
-        } else {
-            run.visit = run.visit.saturating_add(1);
-            run.person_started = false;
-            run.agent = None;
-            run.needs_you(
-                detail.unwrap_or_else(|| format!("“{}” didn't finish.", rule.node.label)),
-            );
-        }
-        return Ok(());
-    }
-    let label = run.node()?.label.clone();
-    let port = match status {
-        StreamStepStatus::Succeeded => Some("next"),
-        StreamStepStatus::Failed => Some("failed"),
-        StreamStepStatus::Running | StreamStepStatus::Interrupted | StreamStepStatus::Skipped => {
-            None
-        }
-    };
-    if let Some(port) = port.filter(|port| run.target(port).is_some()) {
-        return run.follow(port);
-    }
-    run.needs_you(detail.unwrap_or_else(|| format!("“{label}” didn't finish.")));
-    Ok(())
 }
 
 /// Links a session to the step whose action started it. A step stopped while
@@ -1641,11 +1033,10 @@ pub(crate) fn clear_stopped_detail(
     let Some(mut run) = active(conn, stream_id)? else {
         return Ok(());
     };
-    if run.state != StreamRunState::NeedsYou || run.detail.is_none() || run.asked_about_close {
-        return Ok(());
+    if run.clear_stopped() {
+        save(conn, &run, None, now)?;
     }
-    run.detail = None;
-    save(conn, &run, None, now)
+    Ok(())
 }
 
 /// Observes the session doing a run's current step. Later turns in that
@@ -1756,7 +1147,7 @@ pub(crate) fn settle_for_session(
         | SessionState::WaitingForInput
         | SessionState::Failed => StreamStepStatus::Failed,
     };
-    complete(&mut run, status, detail, now)?;
+    run.complete(status, detail, now)?;
     settle(conn, &mut run, None, now)
 }
 
@@ -1788,9 +1179,6 @@ fn shell_free_fix_provider(
     Ok(None)
 }
 
-/// How a run that its stream's closing ended says so.
-const CLOSED: &str = "The stream was closed.";
-
 /// Ends the stream's run when the stream closes (Done, cancelled or
 /// archived), so nothing waits on a stream nobody is working on. A step still
 /// running is interrupted: it may have done some of its work. A run whose own
@@ -1805,7 +1193,7 @@ pub(crate) fn end_for_closed_stream(
     let Some(mut run) = active(conn, stream_id)? else {
         return Ok(());
     };
-    if run.state == StreamRunState::Running && closes_own_stream(&run) {
+    if run.state() == StreamRunState::Running && closes_own_stream(&run) {
         return Ok(());
     }
     end_closed(conn, action_id, &mut run, now)
@@ -1817,10 +1205,7 @@ fn end_closed(
     run: &mut StreamRun,
     now: Timestamp,
 ) -> Result<(), CoreError> {
-    if run.running_step().is_some() {
-        run.end_step(StreamStepStatus::Interrupted, Some(CLOSED.to_owned()), now);
-    }
-    run.finish(Some(CLOSED.to_owned()), now);
+    run.close(now);
     save(conn, run, action_id, now)
 }
 
@@ -1860,9 +1245,7 @@ pub(crate) fn resume_after_reopen(
             |row| db::json_column::<StreamRun>(row, 0),
         )
         .optional()?
-        .filter(|run| {
-            run.state == StreamRunState::Finished && run.detail.as_deref() == Some(CLOSED)
-        })
+        .filter(StreamRun::ended_with_stream)
     else {
         return Ok(());
     };
@@ -1892,9 +1275,8 @@ pub(crate) fn resume_after_reopen(
         None
     };
     let mut fresh = StreamRun::new(stream.id, approved, node.as_deref(), now);
-    fresh.state = StreamRunState::NeedsYou;
+    fresh.rest(last.held());
     fresh.origin = last.origin;
-    fresh.held = last.held;
     fresh.unchecked_fixes = last.unchecked_fixes;
     fresh.planning_session_id = last.planning_session_id;
     insert(conn, &fresh, action_id, now)
@@ -1910,7 +1292,7 @@ pub(crate) fn recover(conn: &mut Connection, now: Timestamp) -> Result<(), CoreE
             end_closed(&transaction, None, &mut run, now)?;
             continue;
         }
-        if run.state != StreamRunState::Running {
+        if run.state() != StreamRunState::Running {
             continue;
         }
         let label = run
@@ -1919,7 +1301,7 @@ pub(crate) fn recover(conn: &mut Connection, now: Timestamp) -> Result<(), CoreE
         let detail = format!(
             "MergeTray stopped during “{label}”. Check what it did, then run it again or move on."
         );
-        complete(&mut run, StreamStepStatus::Interrupted, Some(detail), now)?;
+        run.complete(StreamStepStatus::Interrupted, Some(detail), now)?;
         settle(&transaction, &mut run, None, now)?;
     }
     transaction.commit()?;
@@ -1943,7 +1325,7 @@ fn waiting_reason(conn: &Connection, run: &StreamRun) -> Result<Option<String>, 
             "Waiting for the agent working in this stream.".to_owned(),
         ));
     }
-    if run.person_started
+    if run.person_started()
         || !run
             .active_node()?
             .is_some_and(|node| matches!(node.body, NodeBody::AgentTask { .. }))
@@ -2017,25 +1399,7 @@ fn apply_advance_destination(
             run.enter(&node);
         }
         Destination::Finish => {
-            let detail = "The pull request merged.".to_owned();
-            run.active_state_action = None;
-            run.comment_ids.clear();
-            run.end_step(StreamStepStatus::Interrupted, Some(detail.clone()), now);
-            if !run
-                .cursor_node()
-                .is_some_and(|node| matches!(node.body, NodeBody::End { .. }))
-                && let Some(done) =
-                    starting_node(&run.definition, WorkflowStage::Done).or_else(|| {
-                        run.definition
-                            .nodes
-                            .iter()
-                            .find(|node| matches!(node.body, NodeBody::End { .. }))
-                            .map(|node| node.id.as_str())
-                    })
-            {
-                run.cursor = Some(done.to_owned());
-                run.visit = run.visit.saturating_add(1);
-            }
+            run.merged(now);
             resolve_stream = run.cursor_node().is_some_and(|node| {
                 matches!(
                     node.body,
@@ -2045,39 +1409,21 @@ fn apply_advance_destination(
                     }
                 )
             });
-            run.finish(Some(detail), now);
             stopped = session;
         }
         Destination::AskAboutClose => {
-            let detail = "The pull request was closed without merging.".to_owned();
-            run.active_state_action = None;
-            run.comment_ids.clear();
-            run.end_step(StreamStepStatus::Interrupted, Some(detail.clone()), now);
-            run.asked_about_close = true;
-            run.needs_you(format!("{detail} Reopen it to continue."));
+            run.ask_about_close(now);
             stopped = session;
         }
         Destination::Reopened => run.reopened()?,
         Destination::TimedOut(minutes) => {
-            let detail = format!("Stopped: it reached its limit of {minutes} minutes.");
-            run.active_state_action = None;
-            run.comment_ids.clear();
-            run.end_step(StreamStepStatus::Interrupted, Some(detail.clone()), now);
-            run.needs_you(detail);
+            run.time_out(minutes, now);
             stopped = session;
         }
         Destination::Stay => {
-            if run.state == StreamRunState::NeedsYou && run.visit == observed_visit {
+            if run.state() == StreamRunState::NeedsYou && run.visit == observed_visit {
                 if let Some((rule_id, fingerprint)) = next_automatic_state_action(tx, run, now)? {
-                    let _previous = run
-                        .state_action_fingerprints
-                        .insert(rule_id.clone(), fingerprint);
-                    run.active_state_action = Some(rule_id);
-                    run.comment_ids.clear();
-                    run.person_started = false;
-                    run.agent = None;
-                    run.visit = run.visit.saturating_add(1);
-                    run.claim(now);
+                    run.claim_state_action(rule_id, fingerprint, now);
                     let _rows = tx.execute(
                         "UPDATE stream_runs SET action_id = ?2 WHERE id = ?1",
                         params![run.id, id],
@@ -2085,14 +1431,14 @@ fn apply_advance_destination(
                 } else {
                     return Err(CoreError::invalid("This workflow has nothing to start."));
                 }
-            } else if run.state == StreamRunState::Ready && run.visit == observed_visit {
+            } else if run.state() == StreamRunState::Ready && run.visit == observed_visit {
                 if let Some(reason) = waiting_reason(tx, run)? {
                     return Err(CoreError::invalid(reason));
                 }
                 if let Some(reason) = check_wait {
                     return Err(CoreError::invalid(reason));
                 }
-                run.claim(now);
+                run.claim(now)?;
                 let _rows = tx.execute(
                     "UPDATE stream_runs SET action_id = ?2 WHERE id = ?1",
                     params![run.id, id],
@@ -2120,8 +1466,8 @@ impl Core {
             .query_map([stream_id], |row| db::json_column::<StreamRun>(row, 0))?
             .collect::<Result<Vec<_>, _>>()?;
         for run in &mut runs {
-            if run.state == StreamRunState::Ready {
-                run.detail = waiting_reason(&conn, run)?;
+            if run.state() == StreamRunState::Ready {
+                run.set_note(waiting_reason(&conn, run)?);
             }
         }
         drop(statement);
@@ -2144,8 +1490,8 @@ impl Core {
         head: Option<&str>,
         allow_git: bool,
     ) {
-        if run.state == StreamRunState::Ready && run.detail.is_none() {
-            run.detail = match run.active_node().and_then(|node| match node {
+        if run.state() == StreamRunState::Ready && run.detail().is_none() {
+            let note = match run.active_node().and_then(|node| match node {
                 Some(node) => {
                     self.check_pull_with_head(run.stream_id, &node.body, checkout, head, allow_git)
                 }
@@ -2154,6 +1500,7 @@ impl Core {
                 Ok((_, waiting)) => waiting.map(str::to_owned),
                 Err(error) => Some(error.to_string()),
             };
+            run.set_note(note);
         }
     }
 
@@ -2162,15 +1509,15 @@ impl Core {
     /// so otherwise a lightweight PR state lookup suffices.
     fn run_tracking(&self, run: &StreamRun) -> Result<Tracking, CoreError> {
         let pull = crate::pulls::store::state_for_stream(&*self.lock()?, run.stream_id)?;
-        let waits_for_update = run.state == StreamRunState::NeedsYou
+        let waits_for_update = run.state() == StreamRunState::NeedsYou
             && run
                 .cursor
                 .as_deref()
                 .and_then(|cursor| place(&run.definition, cursor))
                 .is_some_and(|place| place.while_changed);
         if pull == Some(PullRequestState::Open)
-            && run.state != StreamRunState::Running
-            && run.active_state_action.is_none()
+            && run.state() != StreamRunState::Running
+            && run.active_state_action().is_none()
             && (run.stage().is_some_and(|stage| {
                 !matches!(stage, WorkflowStage::PullRequest | WorkflowStage::Done)
             }) || waits_for_update)
@@ -2232,13 +1579,9 @@ impl Core {
             let mut run = self.attach_workflow_tx(tx, id, stream_id, target, tracking, now)?;
             let mut changed = false;
             let access = LaunchAccess::from_forbid(forbid_full_access);
-            if run
-                .switch_to
-                .as_ref()
-                .is_some_and(|next| next.definition.id == workflow_id)
-            {
-                if run.switch_to_launch_access != access {
-                    run.switch_to_launch_access = access;
+            if let Some(switch) = run.switch_to_mut(workflow_id) {
+                if switch.launch_access != access {
+                    switch.launch_access = access;
                     changed = true;
                 }
             } else {
@@ -2249,7 +1592,7 @@ impl Core {
                 // A switch that waits for a running step comes after work started,
                 // when moving the stream no longer changes its workflow.
                 if run.workflow_id == workflow_id
-                    && run.switch_to.is_none()
+                    && run.switch_to().is_none()
                     && run.origin != RunOrigin::Person
                 {
                     run.origin = RunOrigin::Person;
@@ -2297,12 +1640,8 @@ impl Core {
         let target_workflow_id = target.workflow_id;
         let mut run = self.attach_workflow_tx(&tx, id, stream_id, target, tracking, now)?;
         if forbid_full_access {
-            if run
-                .switch_to
-                .as_ref()
-                .is_some_and(|next| next.definition.id == target_workflow_id)
-            {
-                run.switch_to_launch_access = LaunchAccess::ForbidFullAccess;
+            if let Some(switch) = run.switch_to_mut(target_workflow_id) {
+                switch.launch_access = LaunchAccess::ForbidFullAccess;
             } else {
                 run.launch_access = LaunchAccess::ForbidFullAccess;
             }
@@ -2395,11 +1734,10 @@ impl Core {
             insert(tx, &run, Some(id), now)?;
             return Ok(run);
         };
-        if run.state == StreamRunState::Running {
+        if run.state() == StreamRunState::Running {
             // `settle` records the stage decision once the step ends and the
             // switch happens.
-            run.switch_to = Some(Box::new(next));
-            run.switch_to_node = start_node.map(str::to_owned);
+            run.queue_switch(next, start_node.map(str::to_owned));
             save(tx, &run, Some(id), now)?;
             return Ok(run);
         }
@@ -2438,7 +1776,7 @@ impl Core {
         let planning = run
             .cursor_node()
             .is_some_and(|node| matches!(node.body, NodeBody::Planning));
-        if planning || moving_from_planning || run.resumes_implementation(tx)? {
+        if planning || moving_from_planning || resumes_implementation(tx, run)? {
             let stage = if planning {
                 StreamWorkflowStage::Planning
             } else {
@@ -2469,7 +1807,7 @@ impl Core {
         let now = self.now();
         self.commit(id, |tx| {
             let mut run = load(tx, run_id)?;
-            if run.state != StreamRunState::NeedsYou || run.visit != visit {
+            if run.state() != StreamRunState::NeedsYou || run.visit != visit {
                 return Err(CoreError::invalid(
                     "This workflow has moved on. Check where it is, then try again.",
                 ));
@@ -2484,7 +1822,7 @@ impl Core {
                     "This stream's pull request changed. Check where it is, then try again.",
                 ));
             }
-            run.held = false;
+            run.release();
             run.launch_access = LaunchAccess::from_forbid(forbid_full_access);
             match choice {
                 StreamRunChoice::StartStateAction {
@@ -2506,10 +1844,7 @@ impl Core {
                     if !matches!(rule.node.body, NodeBody::AgentTask { .. }) {
                         return Err(CoreError::invalid("This state action isn't an agent task."));
                     }
-                    run.active_state_action = Some(rule_id);
-                    run.comment_ids = selected_comments;
-                    run.visit = run.visit.saturating_add(1);
-                    run.start_by_person(agent);
+                    run.start_state_action_by_person(rule_id, selected_comments, agent);
                 }
                 StreamRunChoice::Move {
                     node_id,
@@ -2533,8 +1868,7 @@ impl Core {
                     if matches!(node.body, NodeBody::YourTurn { .. }) {
                         return Err(CoreError::invalid("This step is yours to do."));
                     }
-                    run.visit = run.visit.saturating_add(1);
-                    run.start_by_person(agent);
+                    run.restart_by_person(agent);
                 }
                 StreamRunChoice::Follow { port, agent } => {
                     self.apply_follow_choice(tx, id, &mut run, visit, &port, agent, now)?;
@@ -2568,18 +1902,10 @@ impl Core {
         }
         // Moving on from a step that ended partway keeps its
         // record. Otherwise, this visit needs one.
-        if planning || run.steps.last().is_none_or(|step| step.visit != visit) {
-            run.record_choice(
-                if planning {
-                    StreamStepStatus::Succeeded
-                } else {
-                    StreamStepStatus::Skipped
-                },
-                now,
-            );
-            if planning && let Some(step) = run.steps.last_mut() {
-                step.session_id = run.planning_session_id;
-            }
+        if planning {
+            run.record_planned(now);
+        } else if run.steps.last().is_none_or(|step| step.visit != visit) {
+            run.record_skipped(now);
         }
         run.follow(port)?;
         if agent.is_some() && matches!(run.node()?.body, NodeBody::AgentTask { .. }) {
@@ -2602,15 +1928,7 @@ impl Core {
                 return Err(CoreError::invalid("This workflow has already ended."));
             }
             let session = run.running_step().and_then(|step| step.session_id);
-            run.held = true;
-            run.active_state_action = None;
-            run.comment_ids.clear();
-            run.end_step(
-                StreamStepStatus::Interrupted,
-                Some("Stopped.".to_owned()),
-                now,
-            );
-            run.needs_you("Stopped. Nothing else starts until you continue.");
+            run.stop(now);
             settle(&tx, &mut run, Some(id), now)?;
             tx.commit()?;
             session
@@ -2715,14 +2033,14 @@ impl Core {
         if run.destination(self.run_tracking(&run)?, now)? != Destination::Stay {
             return Ok(true);
         }
-        if run.state == StreamRunState::NeedsYou {
+        if run.state() == StreamRunState::NeedsYou {
             let conn = self.lock()?;
             return Ok(
                 next_automatic_state_action_with_context(&conn, &run, now, cached_context)?
                     .is_some(),
             );
         }
-        if run.state != StreamRunState::Ready {
+        if run.state() != StreamRunState::Ready {
             return Ok(false);
         }
         if waiting_reason(&*self.lock()?, &run)?.is_some() {
@@ -2747,7 +2065,7 @@ impl Core {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let mut run = load(&tx, observed.id)?;
-        if run.state == StreamRunState::Ready
+        if run.state() == StreamRunState::Ready
             && run.visit == observed.visit
             && db::require_stream(&tx, run.stream_id)?.attention == Attention::Done
         {
@@ -2767,7 +2085,7 @@ impl Core {
         let observed = load(&*self.lock()?, run_id)?;
         let tracking = self.run_tracking(&observed)?;
         let now = self.now();
-        let (pull, check_wait) = if observed.state == StreamRunState::Ready
+        let (pull, check_wait) = if observed.state() == StreamRunState::Ready
             && observed.destination(tracking, now)? == Destination::Stay
             && let Some(node) = observed.active_node()?
         {
@@ -2809,7 +2127,7 @@ impl Core {
         if let Some(result) = stop_result {
             result?;
         }
-        if run.state != StreamRunState::Running {
+        if run.state() != StreamRunState::Running {
             return self.commit(id, |tx| Ok(updated(load(tx, run_id)?)));
         }
         let result = self.execute_stream_step(id, &run, pull);
@@ -2818,8 +2136,7 @@ impl Core {
             let tx = conn.transaction()?;
             let mut current = load(&tx, run_id)?;
             if is_same_step(&mut current, run.visit) {
-                complete(
-                    &mut current,
+                current.complete(
                     StreamStepStatus::Failed,
                     Some(error.to_string()),
                     self.now(),
@@ -2920,10 +2237,9 @@ impl Core {
             let mut current = load(tx, run.id)?;
             if is_same_step(&mut current, visit) {
                 if ends {
-                    current.end_step(StreamStepStatus::Succeeded, None, self.now());
-                    current.finish(None, self.now());
+                    current.finish(self.now());
                 } else {
-                    complete(&mut current, StreamStepStatus::Succeeded, None, self.now())?;
+                    current.complete(StreamStepStatus::Succeeded, None, self.now())?;
                 }
                 settle(tx, &mut current, Some(id), self.now())?;
             }
@@ -2957,7 +2273,7 @@ impl Core {
                     .iter()
                     .find(|edge| edge.from == node.id && edge.port == port)
                     // The person has seen why it stopped, and wants to go on.
-                    .filter(|_| !current.person_started)
+                    .filter(|_| !current.person_started())
                     .and_then(|edge| {
                         let reason = loop_stop(&current, earlier, edge, &facts.open)?;
                         let attached = current.definition.attached.as_ref()?;
@@ -3076,14 +2392,11 @@ impl Core {
                 return Ok(None);
             }
             let mut run = before.clone();
-            run.held = false;
+            run.release();
             if human_started {
                 run.launch_access = LaunchAccess::Standard;
             }
-            run.record_choice(StreamStepStatus::Succeeded, now);
-            if let Some(step) = run.steps.last_mut() {
-                step.session_id = run.planning_session_id;
-            }
+            run.record_planned(now);
             run.follow("build")?;
             if !matches!(run.node()?.body, NodeBody::AgentTask { .. }) {
                 return Err(CoreError::invalid(
@@ -3094,7 +2407,7 @@ impl Core {
             if let Some(reason) = waiting_reason(&tx, &run)? {
                 return Err(CoreError::invalid(reason));
             }
-            run.claim(now);
+            run.claim(now)?;
             save(&tx, &run, Some(id), now)?;
             let _rows = tx.execute(
                 "UPDATE stream_runs SET action_id = ?2 WHERE id = ?1",
@@ -3156,7 +2469,7 @@ impl Core {
         effort: Option<&str>,
         approval_level: Option<crate::sessions::ApprovalLevel>,
     ) -> Result<StepAgent, CoreError> {
-        if let Some(agent) = &run.agent {
+        if let Some(agent) = run.agent() {
             let mut resolved = agent.clone();
             if resolved.approval_level.is_none() && provider == Some(resolved.provider) {
                 resolved.approval_level = approval_level;
@@ -3198,7 +2511,7 @@ impl Core {
         else {
             return Err(CoreError::invalid("This step is not an agent task."));
         };
-        let execution_policy = if run.person_started || run.active_state_action.is_some() {
+        let execution_policy = if run.person_started() || run.active_state_action().is_some() {
             execution_policy
         } else {
             &ExecutionPolicy::WorktreeOnly
@@ -3271,7 +2584,7 @@ impl Core {
         };
         self.take_agent_reviews(id, prepared.reviews)?;
         // Stopped while its session was starting, when there was nothing to stop.
-        let step_id = run.active_state_action.as_deref().unwrap_or(&node.id);
+        let step_id = run.active_state_action().unwrap_or(&node.id);
         self.stop_if_step_interrupted(run.id, run.visit, step_id)?;
         Ok(outcome)
     }
@@ -3291,11 +2604,11 @@ impl Core {
             previous_review_id =
                 crate::code_reviews::review_context(&*self.lock()?, run.stream_id, &mut prompt)?;
         } else if purpose == Some(AgentTaskKind::AddressComments) {
-            let selected = if run.comment_ids.is_empty() {
+            let selected = if run.comment_ids().is_empty() {
                 // No selection: address every open comment, nits included, so none are left behind.
                 serde_json::Value::Array(Vec::new())
             } else {
-                serde_json::to_value(&run.comment_ids)?
+                serde_json::to_value(run.comment_ids())?
             };
             comment_ids = crate::review_comments::address_context(
                 &*self.lock()?,
@@ -3305,10 +2618,10 @@ impl Core {
             )?;
         } else if purpose == Some(AgentTaskKind::AddressReview) {
             let conn = self.lock()?;
-            let comments = if run.comment_ids.is_empty() {
+            let comments = if run.comment_ids().is_empty() {
                 crate::review_comments::open_by_github_threads(&conn, run.stream_id, &[])?
             } else {
-                crate::review_comments::selected(&conn, run.stream_id, &run.comment_ids)?
+                crate::review_comments::selected(&conn, run.stream_id, run.comment_ids())?
             };
             comment_ids =
                 crate::review_comments::append_address_instructions(&comments, &mut prompt)?;
@@ -3369,7 +2682,7 @@ impl Core {
             (Some(_) | None, None) | (None, Some(_)) => AgentTask::AutomationTask {
                 snapshot,
                 person_started_build: purpose.is_none()
-                    && run.person_started
+                    && run.person_started()
                     && run.stage() == Some(WorkflowStage::Build),
             },
         };
@@ -3527,7 +2840,7 @@ fn settle_unless_running(
     id: ActionId,
     now: Timestamp,
 ) -> Result<(), CoreError> {
-    if run.state == StreamRunState::Running {
+    if run.state() == StreamRunState::Running {
         save(conn, run, Some(id), now)
     } else {
         settle(conn, run, Some(id), now)
@@ -3621,11 +2934,7 @@ fn next_automatic_state_action_with_context(
     now: Timestamp,
     cached_context: Option<&crate::queries::StreamRuleContext>,
 ) -> Result<Option<(String, String)>, CoreError> {
-    if !run.is_active()
-        || run.state != StreamRunState::NeedsYou
-        || run.held
-        || run.active_state_action.is_some()
-    {
+    if !run.is_active() || run.state() != StreamRunState::NeedsYou || run.held() {
         return Ok(None);
     }
     let Some(attached) = run.definition.attached.as_ref() else {
@@ -3763,7 +3072,7 @@ mod tests {
                 Timestamp::from_millis(900),
             );
             run.id = run_id;
-            run.state = StreamRunState::NeedsYou;
+            run.rest(false);
             run.state_action_fingerprints = fingerprints;
             insert(&conn, &run, None, Timestamp::from_millis(900)).unwrap();
         }

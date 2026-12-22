@@ -252,7 +252,12 @@ fn a_findings_stream_whose_run_ended_goes_back_to_planning_not_merged() {
         .unwrap();
     let _pass = h.core.run_workflows();
     let ended = h.detail(stream).attached_workflow.run.unwrap();
-    assert_eq!(ended.state, StreamRunState::Finished, "{:?}", ended.detail);
+    assert_eq!(
+        ended.state(),
+        StreamRunState::Finished,
+        "{:?}",
+        ended.detail()
+    );
     strand_at_findings(&database, stream);
 
     reattached_at_planning(&h, stream, manual);
