@@ -6079,7 +6079,7 @@ button.action-summary:hover .action-chevron {
 .conversation {
   display: flex;
   flex-direction: column;
-  gap: 44px;
+  gap: 32px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -6092,11 +6092,24 @@ button.action-summary:hover .action-chevron {
   min-width: 0;
 }
 
+/* A turn's date sits midway between the turn before and its prompt. */
 .turn-date {
-  margin: 6px 0;
+  margin: 0 0 14px;
   color: var(--text-faint);
   text-align: center;
   font-size: 11px;
+}
+
+/* When the turn finished: after the reply's actions, or alone if it has none. */
+.reply-time,
+.turn-finished {
+  color: var(--text-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.reply-time {
+  margin-left: 2px;
 }
 
 .session-conversation .message {
@@ -10653,6 +10666,7 @@ button.overview-context:hover {
 .website-demo .conversation .reply-actions,
 .website-demo .conversation .transcript-pending,
 .website-demo .conversation-turn .turn-date,
+.website-demo .conversation-turn .turn-finished,
 .website-demo time:empty,
 .website-demo .cc-time:empty,
 .website-demo dd:empty,
