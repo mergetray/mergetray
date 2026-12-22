@@ -7,7 +7,7 @@ import { windowLabelOf } from "../lib/panelWindows";
 import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "../lib/previewCanvas";
 import { FADE_MS, fadingEdges, overlapsAny, rgbOf } from "../lib/previewBounds";
 import { readStored, writeStored } from "../lib/storage";
-import { useDispatch, useStreamPreviews } from "../api/queries";
+import { useDispatch, useSessionDetail, useStreamPreviews } from "../api/queries";
 import { rememberedAddressKey, selectedServer } from "../lib/servers";
 import type { ServerId } from "../bindings/ServerId";
 import type { ServerPreview } from "../bindings/ServerPreview";
@@ -35,6 +35,7 @@ import { SegmentedControl } from "./SegmentedControl";
 import { Spinner } from "./Spinner";
 import { TextInput } from "./TextInput";
 import { ExplodedModule } from "./ExplodedModule";
+import { PendingApprovals } from "./SessionView";
 
 interface BuildPreviewTabProps {
   detail: StreamDetail;
@@ -335,6 +336,7 @@ export function BuildPreviewTab({
   }
   const notice = (
     <>
+      {setupSession && <SetupApprovals sessionId={setupSession.sessionId} />}
       {state?.state === "cleanup_required" && selected && (
         <PreviewCleanup
           key={selected.server.id}
@@ -383,6 +385,20 @@ export function BuildPreviewTab({
       notice={notice}
       empty={empty}
     />
+  );
+}
+
+/** What the setup agent is waiting on, such as saving the servers it found. */
+function SetupApprovals({ sessionId }: { sessionId: SessionId }) {
+  const detail = useSessionDetail(sessionId);
+  if (!detail.data) return null;
+  const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
+  // No empty box, so the tab's gap doesn't add space for nothing.
+  if (pending.length === 0) return null;
+  return (
+    <div className="preview-approvals">
+      <PendingApprovals session={detail.data.summary.session} approvals={pending} />
+    </div>
   );
 }
 

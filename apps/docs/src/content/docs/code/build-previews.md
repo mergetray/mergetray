@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-Open **Design** in the stream and choose **Start**. The first time, an agent works out what the repository can run: each web page it serves, such as a web app and its docs, becomes a **server** with its own command. Choose **Show session** to follow setup, and approve what it finds. If it finds one server, it starts. With several, Design lists them with what each runs, and you choose **Start** on the one you want.
+Open **Design** in the stream and choose **Start**. The first time, an agent works out what the repository can run: each web page it serves, such as a web app and its docs, becomes a **server** with its own command. When it asks to save what it found, or has a question, answer it in **Design**. Choose **Show session** to follow setup. If it finds one server, it starts. With several, Design lists them with what each runs, and you choose **Start** on the one you want.
 
 A stream can run several servers at once. With more than one, the button beside **Address** shows which server’s page you’re looking at. Choose it to switch to another server; each keeps its own page and address. **Start**, **Shutdown**, and **Show output** act on the server you’re looking at.
 
