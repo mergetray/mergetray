@@ -235,7 +235,7 @@ impl Core {
             let session = store::require_session(tx, session_id)?;
             if !store::cancel_queued_message(tx, session_id, message_id)? {
                 return Err(CoreError::invalid(
-                    "That queued message was already sent or removed.",
+                    "That queued message is being sent, or was already sent or removed.",
                 ));
             }
             let stream = db::require_stream(tx, session.stream_id)?;
@@ -325,8 +325,7 @@ impl Core {
             match &sent {
                 // The send stands even if the message can't be taken off the queue.
                 Ok(_) => {
-                    if let Err(error) = store::cancel_queued_message(&conn, session_id, &queued.id)
-                    {
+                    if let Err(error) = store::remove_sent_message(&conn, &queued.id) {
                         store::hold_queued_message(&conn, &queued.id, &maybe_delivered(&error))?;
                     }
                 }

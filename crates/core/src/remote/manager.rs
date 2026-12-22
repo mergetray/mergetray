@@ -207,6 +207,8 @@ enum HostCommand {
 
 struct HostSharedState {
     host: RemoteHost,
+    /// The latest details sent to the supervisor, which may not have applied
+    /// them yet.
     fingerprint: CredentialFingerprint,
     state: RemoteConnectionState,
     active: Option<(u64, Arc<RemoteClient>)>,
@@ -879,9 +881,12 @@ impl ManagerInner {
                 .get(&device_id)
                 .cloned();
             if let Some(entry) = existing {
-                let needs_update = entry.state.lock().is_ok_and(|locked| {
+                let needs_update = entry.state.lock().is_ok_and(|mut locked| {
                     let next_fp = CredentialFingerprint::from_credentials(&creds);
-                    locked.fingerprint != next_fp || locked.host.name != creds.host.name
+                    let changed =
+                        locked.fingerprint != next_fp || locked.host.name != creds.host.name;
+                    locked.fingerprint = next_fp;
+                    changed
                 });
                 if needs_update {
                     entry.send_command(HostCommand::CredentialsChanged(creds));
@@ -1379,6 +1384,7 @@ fn run_host_supervisor(
     } else {
         SupervisorMode::ConnectNow
     };
+    let mut applied = CredentialFingerprint::from_credentials(&creds);
     let mut pending_connect_replies: Vec<
         mpsc::Sender<Result<RemoteHostConnectionStatus, ApiError>>,
     > = Vec::new();
@@ -1448,9 +1454,10 @@ fn run_host_supervisor(
                     address,
                     reply,
                 } => {
+                    applied = CredentialFingerprint::from_credentials(&new_creds);
                     let old_client = if let Ok(mut locked) = entry.state.lock() {
                         locked.host = new_creds.host.clone();
-                        locked.fingerprint = CredentialFingerprint::from_credentials(&new_creds);
+                        locked.fingerprint = applied.clone();
                         let prev = locked.active.replace((conn_gen, Arc::clone(&client)));
                         locked.disconnected_notice =
                             client.close_reason().map(|reason| (conn_gen, reason));
@@ -1479,12 +1486,11 @@ fn run_host_supervisor(
                 }
                 HostCommand::CredentialsChanged(new_creds) => {
                     let next_fp = CredentialFingerprint::from_credentials(&new_creds);
-                    let target_changed = entry.state.lock().is_ok_and(|mut locked| {
-                        let changed = locked.fingerprint != next_fp;
+                    let target_changed = applied != next_fp;
+                    applied = next_fp;
+                    if let Ok(mut locked) = entry.state.lock() {
                         locked.host = new_creds.host.clone();
-                        locked.fingerprint = next_fp;
-                        changed
-                    });
+                    }
                     creds = new_creds;
                     if target_changed {
                         let old_client = entry

@@ -1482,6 +1482,27 @@ fn a_queued_message_caught_mid_send_by_a_crash_is_not_sent_again_by_itself() {
 }
 
 #[test]
+fn a_queued_message_cannot_be_removed_while_it_is_being_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (run, _fixture, session_id) = queued_on_disk(dir.path());
+    let _claimed = rusqlite::Connection::open(dir.path().join("db.sqlite"))
+        .unwrap()
+        .execute("UPDATE session_queued_messages SET sending = 1", [])
+        .unwrap();
+    let queued = run.session(session_id).queued_messages;
+
+    let error = run
+        .dispatch(Action::CancelQueuedMessage {
+            session_id,
+            message_id: queued[0].id.clone(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("being sent"), "{error}");
+    assert_eq!(run.session(session_id).queued_messages, queued);
+}
+
+#[test]
 fn a_queued_message_the_agent_accepted_is_never_reported_as_simply_unsent() {
     for (fault, reported) in [
         // Recording the send fails after the agent took the message.

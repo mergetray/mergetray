@@ -878,16 +878,25 @@ pub(crate) fn queued_messages(
     Ok(messages)
 }
 
+/// Removes a waiting message. One being sent stays, so a crash can still report it.
 pub(crate) fn cancel_queued_message(
     conn: &Connection,
     session_id: SessionId,
     message_id: &str,
 ) -> Result<bool, CoreError> {
     let deleted = conn.execute(
-        "DELETE FROM session_queued_messages WHERE id = ?1 AND session_id = ?2",
+        "DELETE FROM session_queued_messages WHERE id = ?1 AND session_id = ?2 AND sending = 0",
         params![message_id, session_id],
     )?;
     Ok(deleted > 0)
+}
+
+pub(crate) fn remove_sent_message(conn: &Connection, message_id: &str) -> Result<(), CoreError> {
+    let _removed = conn.execute(
+        "DELETE FROM session_queued_messages WHERE id = ?1",
+        params![message_id],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn next_queued_message(

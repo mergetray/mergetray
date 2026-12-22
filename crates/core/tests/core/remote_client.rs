@@ -1032,6 +1032,72 @@ fn corrected_address_reconnects_a_host_stopped_by_an_error_but_not_a_disconnecte
 }
 
 #[test]
+fn reverting_an_address_while_the_host_is_dialing_skips_the_superseded_one() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let host_core = open_core(host_dir.path(), "Studio", None);
+    enable_host(&host_core);
+    let host_id = host_core.device_id();
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_core = open_core(client_dir.path(), "Laptop", None);
+    let grant = host_core
+        .redeem_pairing_code(
+            &create_pairing_code(&host_core),
+            client_core.device_id(),
+            "Laptop",
+        )
+        .unwrap();
+    // Neither answers: the first keeps the supervisor dialing, and the second
+    // must never be dialed.
+    let hung = TcpListener::bind("127.0.0.1:0").unwrap();
+    let superseded = TcpListener::bind("127.0.0.1:0").unwrap();
+    superseded.set_nonblocking(true).unwrap();
+    let hung_address = hung.local_addr().unwrap().to_string();
+    let save = |address: String, token: Option<String>| {
+        let _saved = client_core
+            .dispatch(
+                Actor::Human,
+                Action::SaveRemoteHost {
+                    device_id: host_id,
+                    name: "Studio".to_owned(),
+                    address: Some(address),
+                    tailscale_node_id: None,
+                    token,
+                },
+            )
+            .unwrap();
+    };
+    save(hung_address.clone(), Some(grant.token));
+    let mut options = fast_manager_options(hung.local_addr().unwrap().port());
+    options.client.handshake_timeout = Duration::from_secs(1);
+    let manager =
+        RemoteClientManager::start(Arc::clone(&client_core), options, Arc::new(|_| {})).unwrap();
+    let (_dialing, _peer) = hung.accept().unwrap();
+    hung.set_nonblocking(true).unwrap();
+
+    save(superseded.local_addr().unwrap().to_string(), None);
+    // Let the reconciler queue the change behind the dial before reverting it.
+    std::thread::sleep(Duration::from_millis(250));
+    save(hung_address.clone(), None);
+
+    assert!(
+        wait_until(Duration::from_secs(4), || hung.accept().is_ok()),
+        "the reverted address should be dialed again"
+    );
+    assert_eq!(
+        superseded.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the superseded address should never be dialed"
+    );
+    assert_eq!(
+        manager.connection_status(host_id).unwrap().unwrap().address,
+        Some(hung_address)
+    );
+    manager.shutdown();
+    client_core.shutdown();
+    host_core.shutdown();
+}
+
+#[test]
 fn client_request_times_out_cleanly_when_server_does_not_reply() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
