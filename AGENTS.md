@@ -17,7 +17,7 @@ pnpm dev:docs         # the public docs (apps/docs) at http://127.0.0.1:4321/doc
 pnpm build:app        # build MergeTray.app (release; uses the real database)
 pnpm install:app      # install a local build; refuses to replace a different installed version
 pnpm bindings         # regenerate TypeScript types after changing Rust types
-./scripts/check.sh --changed   # the checks your changes need; must pass before every commit
+./scripts/check.sh --changed   # optional: every check your changes need, chosen like pull request CI
 ./scripts/check.sh    # every check (CI runs it as --lane rust-core/rust-desktop/desktop/website/licenses)
 cargo test -p mergetray-core --test live_github -- --ignored   # live gh checks
 cargo test -p mergetray-core --test live_codex -- --ignored    # one real Codex turn
@@ -81,7 +81,7 @@ Use plain words and short sentences. Name things for what they are ("Intent", "S
 
 ## Working agreements
 
-- Run `./scripts/check.sh --changed` before every commit. It picks lanes with the same rules as pull request CI (`scripts/ci-changes.mjs`); the merge queue runs every lane. A passing run also covers opening or updating a pull request with that same tree; rerun after any file changes or merge. Commit only when it passes.
+- Before committing, run the tests relevant to your change (and `cargo fmt` on Rust you touched). CI runs the checks a pull request's changes need, and the merge queue runs all of them. To check more before pushing, `./scripts/check.sh --changed` picks the same checks as pull request CI (`scripts/ci-changes.mjs`), and `./scripts/check.sh` runs everything.
 - Commit `apps/desktop/src/bindings` exactly as `pnpm bindings` emits it. These files are intentionally excluded from Prettier; never format them, including with editor actions or explicit Prettier commands.
 - Commit generated bindings along with the Rust change that produced them.
 - Before opening a pull request, check the public docs in `apps/docs` and update any guides affected by user-facing changes.

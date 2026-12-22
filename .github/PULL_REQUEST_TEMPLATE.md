@@ -4,6 +4,6 @@
 
 ## Verification
 
-- [ ] `./scripts/check.sh --changed` passes
+- [ ] Ran the tests relevant to this change (CI runs `./scripts/check.sh`)
 - [ ] Regenerated `apps/desktop/src/bindings` via `pnpm bindings` (if Rust boundary types changed)
 - [ ] Updated `apps/docs` (if user-facing behavior changed)
