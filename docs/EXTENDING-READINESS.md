@@ -58,7 +58,7 @@ Read-result navigation opens the conversation; it does not dispatch the legacy i
 
 ## Finish the change
 
-Regenerate and commit bindings exactly as emitted when Rust boundary types change. Update the browser mock when the preview needs the new behavior; Rust tests remain authoritative. Walk user-facing changes with `pnpm dev:web` and browser automation. Mocks verify presentation; Rust tests with disposable data and fake providers verify core behavior. Report any unverified native-only behavior. Run `./scripts/check.sh` before every commit; its passing tree also covers opening or updating the PR unless files change.
+Regenerate and commit bindings exactly as emitted when Rust boundary types change. Update the browser mock when the preview needs the new behavior; Rust tests remain authoritative. Walk user-facing changes with `pnpm dev:web` and browser automation. Mocks verify presentation; Rust tests with disposable data and fake providers verify core behavior. Report any unverified native-only behavior. Run the tests relevant to your change before committing; CI runs `./scripts/check.sh` on the PR.
 
 For automatic PR conditions, extend `readiness::PR_CONDITIONS` and the shared PR rules, condition versioning/admission in `workflows/conditions.rs` and `workflows/actions.rs`, and the editor labels together. Conditions must preserve ownership, review-target, attention, busy-stream and environment guards. Define which new facts rearm work; fetch times and unrelated activity must not generate fresh runs. Test admission/revalidation and durable no-repeat behavior at the core action boundary. Templates have no execution path of their own.
 

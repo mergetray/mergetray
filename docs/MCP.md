@@ -191,13 +191,12 @@ Provider permission to invoke a tool cannot approve the proposed change.
 4. Regenerate the catalog and review its diff. The normal unit test
    `catalog_is_current` checks the rendered output without writing files.
 
-From the repository root, run the generator and focused checks, then the
-full gate before committing.
+From the repository root, run the generator and focused checks before
+committing. CI runs the full gate (`./scripts/check.sh`) on the pull request.
 
 ```sh
 cargo test -p mergetray-core --lib regenerate_mcp_catalog -- --ignored
 cargo test -p mergetray-core --lib external_actions
 cargo test -p mergetray-core --test core -- external_actions:: automation_configuration:: session_mcp setting_up_the_preview \
   workflow_memory_uses_the_session_bridge workflow_review_preserves_findings
-./scripts/check.sh
 ```

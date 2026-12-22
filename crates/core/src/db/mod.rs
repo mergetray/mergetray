@@ -50,6 +50,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0019_repository_servers.sql"),
     include_str!("migrations/0020_pull_request_summaries.sql"),
     include_str!("migrations/0021_update_channel.sql"),
+    include_str!("migrations/0022_prepare_pr_only_drafts.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -2051,6 +2052,190 @@ mod tests {
             "avatars": {"alice": "https://example.com/a.png"}
         })
         .to_string()
+    }
+
+    const PREPARE_SEMI: &str = "00000000-0000-7002-8000-000000000002";
+    const PREPARE_SAVED: &str = "SELECT definition_json FROM workflows WHERE id = ?1";
+    const PREPARE_APPROVED: &str =
+        "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
+    const PREPARE_RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
+
+    fn prepare_step(definition: &serde_json::Value) -> serde_json::Value {
+        definition["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "prepare-pr")
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn migration_0022_makes_prepare_pr_only_draft() {
+        const SEMI: &str = PREPARE_SEMI;
+        const NODE: &str = "00000000-0000-7003-8000-000000000012";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
+        const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
+        const RUN: &str = PREPARE_RUN;
+        let mut conn = connection_at_version(21);
+        let semi = json_row(&conn, SAVED, SEMI);
+        let old = prepare_step(&semi)["body"]["instructions"].clone();
+        assert!(old.as_str().unwrap().contains("run any required checks"));
+        let run = serde_json::json!({ "revision": 1, "definition": semi });
+        insert_stream_run(&conn, "active", SEMI, true, &run);
+        insert_stream_run(&conn, "ended", SEMI, false, &run);
+        let switching = serde_json::json!({
+            "definition": semi,
+            "switchTo": { "revision": 1, "definition": semi },
+        });
+        insert_stream_run(&conn, "switching", SEMI, true, &switching);
+
+        migrate(&mut conn).unwrap();
+
+        let revision: u32 = conn
+            .query_row(
+                "SELECT revision FROM shared_nodes WHERE id = ?1",
+                [NODE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, 2);
+        let new = crate::pulls::PREPARE_PULL_REQUEST_INSTRUCTIONS;
+        assert_eq!(json_row(&conn, SHARED, NODE)["instructions"], new);
+        let saved = json_row(&conn, SAVED, SEMI);
+        for step in [
+            prepare_step(&saved),
+            prepare_step(&json_row(&conn, APPROVED, SEMI)),
+            prepare_step(&json_row(&conn, RUN, "active")["definition"]),
+            prepare_step(&json_row(&conn, RUN, "switching")["definition"]),
+            prepare_step(&json_row(&conn, RUN, "switching")["switchTo"]["definition"]),
+        ] {
+            assert_eq!(step["body"]["instructions"], new);
+            assert_eq!(step["shared"]["revision"], 2);
+        }
+        // Nothing else in the definition changes.
+        let mut expected = semi.clone();
+        for node in expected["nodes"].as_array_mut().unwrap() {
+            if node["id"] == "prepare-pr" {
+                node["body"]["instructions"] = new.into();
+                node["shared"]["revision"] = 2.into();
+            }
+        }
+        assert_eq!(saved, expected);
+        assert_eq!(json_row(&conn, RUN, "ended"), run);
+    }
+
+    #[test]
+    fn migration_0022_syncs_other_workflows_linking_prepare_pr() {
+        const CUSTOM: &str = "custom-workflow";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
+        const RUN: &str = PREPARE_RUN;
+        let mut conn = connection_at_version(21);
+        let semi = json_row(&conn, SAVED, PREPARE_SEMI);
+        let old = prepare_step(&semi)["body"]["instructions"].clone();
+        // A user workflow linking the node from a second step and a State ->
+        // Action entry, so the sync isn't tied to the shipped workflow.
+        let mut custom = semi.clone();
+        custom["id"] = CUSTOM.into();
+        let mut second = prepare_step(&semi);
+        second["id"] = "prepare-again".into();
+        custom["nodes"].as_array_mut().unwrap().push(second);
+        custom["attached"]["stateActions"] = serde_json::json!([
+            { "state": "other", "node": { "id": "unlinked", "body": { "instructions": old } } },
+            { "state": "ready", "node": prepare_step(&semi) },
+        ]);
+        let _rows = conn
+            .execute(
+                "INSERT INTO workflows (id, definition_json, revision, state, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'enabled', 0, 0)",
+                params![CUSTOM, custom.to_string()],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO workflow_approvals (workflow_id, revision, definition_json, approved_at)
+                 VALUES (?1, 1, ?2, 0)",
+                params![CUSTOM, custom.to_string()],
+            )
+            .unwrap();
+        let custom_run = serde_json::json!({
+            "definition": custom,
+            "switchTo": { "revision": 1, "definition": custom },
+        });
+        insert_stream_run(&conn, "custom", CUSTOM, true, &custom_run);
+
+        migrate(&mut conn).unwrap();
+
+        let new = crate::pulls::PREPARE_PULL_REQUEST_INSTRUCTIONS;
+        let custom_run = json_row(&conn, RUN, "custom");
+        for definition in [
+            json_row(&conn, SAVED, CUSTOM),
+            json_row(&conn, APPROVED, CUSTOM),
+            custom_run["definition"].clone(),
+            custom_run["switchTo"]["definition"].clone(),
+        ] {
+            let nodes = definition["nodes"].as_array().unwrap();
+            let actions = definition["attached"]["stateActions"].as_array().unwrap();
+            let linked = nodes
+                .iter()
+                .filter(|node| node["id"] == "prepare-pr" || node["id"] == "prepare-again");
+            for step in linked.chain([&actions[1]["node"]]) {
+                assert_eq!(step["body"]["instructions"], new);
+                assert_eq!(step["shared"]["revision"], 2);
+            }
+            // Order is kept, and unlinked entries keep their text.
+            assert_eq!(nodes.last().unwrap()["id"], "prepare-again");
+            assert_eq!(actions[0]["state"], "other");
+            assert_eq!(actions[0]["node"]["body"]["instructions"], old);
+        }
+    }
+
+    #[test]
+    fn migration_0022_keeps_an_edited_prepare_pr_node() {
+        const SEMI: &str = "00000000-0000-7002-8000-000000000002";
+        const NODE: &str = "00000000-0000-7003-8000-000000000012";
+        let mut conn = connection_at_version(21);
+        let semi = "SELECT definition_json FROM workflows WHERE id = ?1";
+        let approved = "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
+        let before = [json_row(&conn, semi, SEMI), json_row(&conn, approved, SEMI)];
+        let _rows = conn
+            .execute(
+                "UPDATE shared_nodes
+                 SET settings_json = json_set(settings_json, '$.instructions', 'Mine.'),
+                     revision = 3
+                 WHERE id = ?1",
+                [NODE],
+            )
+            .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let (revision, settings): (u32, String) = conn
+            .query_row(
+                "SELECT revision, settings_json FROM shared_nodes WHERE id = ?1",
+                [NODE],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(revision, 3);
+        let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(settings["instructions"], "Mine.");
+        // Linked steps keep the old text at revision 1 too.
+        let after = [json_row(&conn, semi, SEMI), json_row(&conn, approved, SEMI)];
+        for definition in &after {
+            let step = definition["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == "prepare-pr")
+                .unwrap();
+            let instructions = step["body"]["instructions"].as_str().unwrap();
+            assert!(instructions.contains("run any required checks"));
+            assert_eq!(step["shared"]["revision"], 1);
+        }
+        assert_eq!(after, before);
     }
 
     #[test]

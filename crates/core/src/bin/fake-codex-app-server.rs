@@ -545,7 +545,7 @@ impl Server {
                 .and_then(Value::as_str)
                 == Some("string")
         {
-            if text.contains("Prepare this branch to open a pull request") {
+            if text.contains("Draft a pull request for this branch") {
                 let draft = json!({
                     "title": "Prepared pull request",
                     "body": "## Summary\nPrepared with repository guidance.\n\n## Testing\n- Ran repository checks."
