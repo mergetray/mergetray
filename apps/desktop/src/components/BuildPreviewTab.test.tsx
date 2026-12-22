@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { backend } from "../api";
 import { mockBackend } from "../api/mock";
+import type { Approval } from "../bindings/Approval";
+import type { SessionDetail } from "../bindings/SessionDetail";
 import type { StreamPreview } from "../bindings/StreamPreview";
 import { canvasAddress } from "../lib/previewCanvas";
 import { BuildPreviewTab } from "./BuildPreviewTab";
@@ -16,11 +18,13 @@ let preview: StreamPreview | undefined = {
   terminalId: "preview",
   url: `${origin}/`,
 };
+let setupSession: SessionDetail | undefined;
 vi.mock("../api/queries", () => ({
   useStreamPreview: () => ({
     data: preview,
   }),
   useDispatch: () => ({ mutate, isPending: false, isError: false }),
+  useSessionDetail: () => ({ data: setupSession }),
 }));
 
 afterEach(() => {
@@ -29,6 +33,84 @@ afterEach(() => {
   localStorage.clear();
   mutate.mockClear();
   preview = { state: "running", terminalId: "preview", url: `${origin}/` };
+  setupSession = undefined;
+});
+
+it("shows the setup agent's pending approval while the preview is being set up", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const stream = (await mockBackend.listStreams())[0];
+  if (!stream) throw new Error("Expected a preview stream");
+  const detail = await mockBackend.streamDetail(stream.stream.id);
+  const session = (
+    await Promise.all(
+      (await mockBackend.listStreams()).map((each) => mockBackend.streamDetail(each.stream.id)),
+    )
+  ).flatMap((each) => each.sessions)[0];
+  if (!session) throw new Error("Expected a session");
+  const base = await mockBackend.sessionDetail(session.session.id);
+  const approval = (reason: string, status: Approval["status"]): Approval => ({
+    id: crypto.randomUUID(),
+    sessionId: session.session.id,
+    turnId: "turn",
+    kind: "workflow_change",
+    status,
+    decision: status === "pending" ? null : "accept",
+    request: {
+      itemId: "preview-setup",
+      command: "pnpm dev",
+      cwd: null,
+      reason,
+      permissions: null,
+      configuration: null,
+      path: null,
+      copiedPath: null,
+      questions: [],
+    },
+    createdAt: 0,
+    resolvedAt: status === "pending" ? null : 1,
+  });
+  setupSession = {
+    ...base,
+    approvals: [
+      approval("Save preview command for app?", "pending"),
+      approval("Mark preview unavailable for app?", "accepted"),
+    ],
+  };
+  preview = { state: "setting_up", streamId: stream.stream.id, sessionId: session.session.id };
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const render = () => {
+    act(() => {
+      root.render(
+        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
+      );
+    });
+  };
+  const cards = () =>
+    [...host.querySelectorAll(".preview-approvals .approval strong")].map((c) => c.textContent);
+  try {
+    render();
+    expect(cards()).toEqual(["Save preview command for app?"]);
+
+    // Nothing pending: no empty box taking up the tab's gap.
+    setupSession = { ...setupSession, approvals: setupSession.approvals.slice(1) };
+    render();
+    expect(host.querySelector(".preview-approvals")).toBeNull();
+
+    // Once setup is over, the cards go even if the session still has one.
+    setupSession = {
+      ...setupSession,
+      approvals: [approval("Save preview command for app?", "pending")],
+    };
+    preview = { state: "stopped", terminalId: null };
+    render();
+    expect(host.querySelector(".preview-approvals")).toBeNull();
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
+  }
 });
 
 it("tracks frame navigation and reloads the current page without remounting it", async () => {

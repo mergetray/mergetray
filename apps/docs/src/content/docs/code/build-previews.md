@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-Open **Design** in the stream and choose **Start**. MergeTray runs the repository’s preview command in the stream’s working folder. If the command hasn’t been set, an agent looks for one. Choose **Show session** to follow setup. When setup finds a command, the preview starts.
+Open **Design** in the stream and choose **Start**. MergeTray runs the repository’s preview command in the stream’s working folder. If the command hasn’t been set, an agent looks for one. When it asks to save the command, or has a question, answer it in **Design**. Choose **Show session** to follow setup. When setup finds a command, the preview starts.
 
 Design keeps your layout by default. To give the tools more room by temporarily hiding the sidebar, turn on **Expand Design** under **Settings → General → Alpha**. Your layout comes back when Design is no longer showing.
 
