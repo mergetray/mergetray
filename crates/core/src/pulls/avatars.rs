@@ -33,7 +33,7 @@ impl Core {
         if let Some(cached) = self.avatar_cache().0.get(url) {
             return Ok(cached.clone());
         }
-        let bytes = self.deps.github.avatar(url)?;
+        let bytes = self.deps.github.image(url)?;
         let mime = image_mime(&bytes)
             .filter(|_| bytes.len() <= MAX_AVATAR_BYTES)
             .ok_or_else(|| {
@@ -65,8 +65,9 @@ fn is_avatar_address(url: &str) -> bool {
     })
 }
 
-/// The image type its first bytes show, for the formats GitHub serves avatars in.
-fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+/// The image type its first bytes show: PNG, JPEG, GIF or WebP. SVG and
+/// anything else is refused.
+pub(super) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(b"\xFF\xD8\xFF") {

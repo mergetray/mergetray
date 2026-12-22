@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement, useEffect, type ReactNode } from "react";
+import { act, createElement, useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   MutationObserver,
@@ -8,31 +8,91 @@ import {
   QueryObserver,
 } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
+import type { ModelOption } from "../bindings/ModelOption";
+import type { PullRequest } from "../bindings/PullRequest";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
+import type { RepositoryView } from "../bindings/RepositoryView";
 import type { Settings } from "../bindings/Settings";
 import type { Stream } from "../bindings/Stream";
+import type { StreamSummary } from "../bindings/StreamSummary";
 import type { Backend } from "./backend";
 import {
   dispatchOptions,
   GIT_REFRESH_MS,
+  MODELS_STALE_MS,
   queryKeys,
   requestStateRefresh,
+  StreamDeviceProvider,
+  useAttachedWorkflows,
   useDispatch,
+  useLocalStreams,
+  useModels,
+  usePromptCommands,
+  usePromptFiles,
+  usePullRequests,
   useSnoozeWakeups,
   useStateChangeSubscription,
   useStreamDetail,
+  useStreams,
+  useWovenRepositories,
 } from "./queries";
 import { pendingActions } from "./optimistic";
 import { actionFeedback } from "./actionFeedback";
 
 const dispatch = vi.hoisted(() => vi.fn<Backend["dispatch"]>());
 const streamDetail = vi.hoisted(() => vi.fn<Backend["streamDetail"]>());
+const listModels = vi.hoisted(() => vi.fn<Backend["listModels"]>());
+const listStreams = vi.hoisted(() => vi.fn<Backend["listStreams"]>());
+const listPullRequests = vi.hoisted(() => vi.fn<Backend["listPullRequests"]>());
+const listRepositories = vi.hoisted(() => vi.fn<Backend["listRepositories"]>());
+const remoteConnections = vi.hoisted(() => vi.fn<Backend["remoteConnections"]>());
+const promptCommands = vi.hoisted(() => vi.fn<Backend["promptCommands"]>());
+const searchPromptFiles = vi.hoisted(() => vi.fn<Backend["searchPromptFiles"]>());
+const attachedWorkflows = vi.hoisted(() => vi.fn<Backend["attachedWorkflows"]>());
 const onStateChanged = vi.hoisted(() => vi.fn<Backend["onStateChanged"]>());
 const onStreamGitChanged = vi.hoisted(() => vi.fn<Backend["onStreamGitChanged"]>());
+const onStreamFilesChanged = vi.hoisted(() => vi.fn<Backend["onStreamFilesChanged"]>());
 vi.mock("./index", async () => {
   const { mockBackend } = await import("./mock");
   const { apiErrorOf } = await import("./backend");
   return {
-    backend: { ...mockBackend, dispatch, streamDetail, onStateChanged, onStreamGitChanged },
+    backend: {
+      ...mockBackend,
+      dispatch,
+      streamDetail,
+      listModels,
+      listStreams: (...args: Parameters<Backend["listStreams"]>) =>
+        listStreams.getMockImplementation()
+          ? listStreams(...args)
+          : mockBackend.listStreams(...args),
+      listPullRequests: (...args: Parameters<Backend["listPullRequests"]>) =>
+        listPullRequests.getMockImplementation()
+          ? listPullRequests(...args)
+          : mockBackend.listPullRequests(...args),
+      listRepositories: (...args: Parameters<Backend["listRepositories"]>) =>
+        listRepositories.getMockImplementation()
+          ? listRepositories(...args)
+          : mockBackend.listRepositories(...args),
+      remoteConnections: (...args: Parameters<Backend["remoteConnections"]>) =>
+        remoteConnections.getMockImplementation()
+          ? remoteConnections(...args)
+          : mockBackend.remoteConnections(...args),
+      promptCommands: (...args: Parameters<Backend["promptCommands"]>) =>
+        promptCommands.getMockImplementation()
+          ? promptCommands(...args)
+          : mockBackend.promptCommands(...args),
+      searchPromptFiles: (...args: Parameters<Backend["searchPromptFiles"]>) =>
+        searchPromptFiles.getMockImplementation()
+          ? searchPromptFiles(...args)
+          : mockBackend.searchPromptFiles(...args),
+      attachedWorkflows: (...args: Parameters<Backend["attachedWorkflows"]>) =>
+        attachedWorkflows.getMockImplementation()
+          ? attachedWorkflows(...args)
+          : mockBackend.attachedWorkflows(...args),
+      onStateChanged,
+      onStreamGitChanged,
+      onStreamFilesChanged,
+    },
     apiErrorOf,
   };
 });
@@ -53,8 +113,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
   dispatch.mockReset();
   streamDetail.mockReset();
+  listModels.mockReset();
+  listStreams.mockReset();
+  listPullRequests.mockReset();
+  listRepositories.mockReset();
+  remoteConnections.mockReset();
+  promptCommands.mockReset();
+  searchPromptFiles.mockReset();
+  attachedWorkflows.mockReset();
   onStateChanged.mockReset();
   onStreamGitChanged.mockReset();
+  onStreamFilesChanged.mockReset();
   for (const entry of actionFeedback.snapshot()) actionFeedback.dismiss(entry.id);
   vi.useRealTimers();
 });
@@ -353,7 +422,40 @@ it("does not poll streamDetail every 15 seconds while focused", async () => {
   }
 });
 
+it("re-reads a stream's diff as soon as the Design tab writes to its files", async () => {
+  let wrote: (streamId: string) => void = () => undefined;
+  onStateChanged.mockResolvedValue(() => undefined);
+  onStreamGitChanged.mockResolvedValue(() => undefined);
+  onStreamFilesChanged.mockImplementation((listener) => {
+    wrote = listener;
+    return Promise.resolve(() => undefined);
+  });
+  const client = new QueryClient();
+  const keys = [
+    queryKeys.streamCode("a", { type: "branch" }),
+    queryKeys.streamCode("a", { type: "uncommitted" }),
+    queryKeys.environment("a"),
+    queryKeys.streamCode("b", { type: "branch" }),
+  ];
+  for (const key of keys) client.setQueryData(key, null);
+  mount(client, () => {
+    useStateChangeSubscription();
+    return null;
+  });
+  await act(() => delay(0));
+  act(() => {
+    wrote("a");
+  });
+  expect(keys.map((key) => client.getQueryState(key)?.isInvalidated)).toEqual([
+    true,
+    true,
+    true,
+    false,
+  ]);
+});
+
 it("invalidates only the affected stream immediately when onStreamGitChanged fires", async () => {
+  onStreamFilesChanged.mockResolvedValue(() => undefined);
   vi.useFakeTimers();
   let emitGitChanged: ((streamId: string) => void) | undefined;
   onStateChanged.mockResolvedValue(() => undefined);
@@ -679,7 +781,7 @@ it("skips diagrams, suggestions, drafts, telemetry, and prompt commands on state
   }
 });
 
-it("only invalidates stream and pull request queries when a snooze wakes", async () => {
+it("only invalidates stream queries when a snooze wakes", async () => {
   const { mockBackend } = await import("./mock");
   const sample = (await mockBackend.listStreams())[0];
   expect(sample).toBeDefined();
@@ -705,7 +807,6 @@ it("only invalidates stream and pull request queries when a snooze wakes", async
   const watched = {
     streams: watchQuery(client, queryKeys.streams),
     stream: watchQuery(client, queryKeys.stream(sample.stream.id)),
-    pulls: watchQuery(client, queryKeys.pullRequests),
     image: watchQuery(client, queryKeys.sessionImage("s", "a.png")),
     mermaid: watchQuery(client, ["mermaid", "graph TD; A-->B"]),
     environment: watchQuery(client, queryKeys.environment(sample.stream.id)),
@@ -719,7 +820,6 @@ it("only invalidates stream and pull request queries when a snooze wakes", async
     await act(() => vi.advanceTimersByTimeAsync(6_500));
     expect(watched.streams.fetcher).toHaveBeenCalledTimes(1);
     expect(watched.stream.fetcher).toHaveBeenCalledTimes(1);
-    expect(watched.pulls.fetcher).toHaveBeenCalledTimes(1);
     expect(watched.image.fetcher).not.toHaveBeenCalled();
     expect(watched.mermaid.fetcher).not.toHaveBeenCalled();
     expect(watched.environment.fetcher).not.toHaveBeenCalled();
@@ -727,4 +827,432 @@ it("only invalidates stream and pull request queries when a snooze wakes", async
     for (const entry of Object.values(watched)) entry.stop();
     client.clear();
   }
+});
+
+function opusModel(version: string): ModelOption {
+  return {
+    id: "opus",
+    displayName: `Opus ${version}`,
+    resolvedId: `claude-opus-${version.replace(".", "-")}`,
+    isDefault: true,
+    efforts: [],
+    defaultEffort: null,
+  };
+}
+
+it("rechecks the model list once for each model it doesn't know", async () => {
+  vi.useFakeTimers();
+  listModels.mockResolvedValue([opusModel("5.5")]);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let choose: (model: string | null) => void = () => undefined;
+  const host = document.createElement("div");
+  mount(
+    client,
+    () => {
+      const [model, setModel] = useState<string | null>("claude-opus-5-5[1m]");
+      choose = setModel;
+      // Two pickers for the same session ask once between them.
+      useModels("claude_code", model);
+      return useModels("claude_code", model).data?.[0]?.displayName;
+    },
+    host,
+  );
+  const settle = () => act(() => vi.advanceTimersByTimeAsync(10));
+  await settle();
+  expect(host.textContent).toBe("Opus 5.5");
+  expect(listModels).toHaveBeenCalledTimes(1);
+
+  // Claude Code updated: a session reports a model the list doesn't have.
+  listModels.mockResolvedValue([opusModel("5.6")]);
+  act(() => {
+    choose("claude-opus-5-6");
+  });
+  await settle();
+  expect(host.textContent).toBe("Opus 5.6");
+  expect(listModels).toHaveBeenCalledTimes(2);
+
+  // An old pinned model stays unknown, so it's only asked about once.
+  for (const model of ["claude-opus-4-6", null, "claude-opus-4-6"]) {
+    act(() => {
+      choose(model);
+    });
+    await settle();
+  }
+  expect(listModels).toHaveBeenCalledTimes(3);
+  client.clear();
+});
+
+it("rechecks an old model list when the window regains focus", async () => {
+  vi.useFakeTimers();
+  listModels.mockResolvedValue([opusModel("5.5")]);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  });
+  mount(client, () => useModels("claude_code").data?.[0]?.displayName);
+  const focusAfter = async (ms: number) => {
+    await act(() => vi.advanceTimersByTimeAsync(ms));
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await act(() => vi.advanceTimersByTimeAsync(10));
+  };
+  await focusAfter(MODELS_STALE_MS / 2);
+  expect(listModels).toHaveBeenCalledTimes(1);
+  await focusAfter(MODELS_STALE_MS);
+  expect(listModels).toHaveBeenCalledTimes(2);
+  client.clear();
+});
+
+function makeRemoteConnection(
+  deviceId: string,
+  name: string,
+  state: RemoteHostConnectionStatus["state"],
+  hasCachedStreams = false,
+): RemoteHostConnectionStatus {
+  return {
+    deviceId,
+    name,
+    address: "100.64.0.2:47323",
+    tailscaleNodeId: null,
+    state,
+    lastConnectedAt: 100,
+    hasCachedStreams,
+  };
+}
+
+function makeRepoView(
+  id: string,
+  ownerName: { owner: string; name: string } | null,
+): RepositoryView {
+  return {
+    repository: {
+      id,
+      clonePath: `/tmp/${id}`,
+      defaultBranch: "main",
+      repo: ownerName,
+      launchCommand: "",
+      checksCommand: "",
+      previewUnavailable: "",
+      mergeMethod: null,
+      agentConfigTrusted: null,
+      excludedFiles: [],
+      createdAt: 0,
+    },
+    servers: [],
+    health: "ok",
+    codexConfigTrusted: false,
+  };
+}
+
+it("merges local, connected, and cached-offline streams while keeping useLocalStreams local-only", async () => {
+  const { mockBackend } = await import("./mock");
+  const template = (await mockBackend.listStreams())[0];
+  if (!template) throw new Error("expected mock stream");
+  const localSummary: StreamSummary = {
+    ...template,
+    deviceId: "dev-local",
+    deviceName: "MacBook",
+    stream: { ...template.stream, id: "s-local", title: "Local", deviceId: "dev-local" },
+  };
+  const studioSummary: StreamSummary = {
+    ...template,
+    deviceId: "dev-studio",
+    deviceName: "Studio",
+    stream: { ...template.stream, id: "s-studio", title: "Studio", deviceId: "dev-studio" },
+  };
+  const offlineSummary: StreamSummary = {
+    ...template,
+    deviceId: "dev-mini",
+    deviceName: "Mini",
+    stream: { ...template.stream, id: "s-mini", title: "Mini", deviceId: "dev-mini" },
+  };
+
+  remoteConnections.mockResolvedValue([
+    makeRemoteConnection("dev-studio", "Studio", {
+      state: "connected",
+      address: "100.64.0.2:47323",
+    }),
+    makeRemoteConnection("dev-mini", "Mini", { state: "offline", reason: "sleep" }, true),
+    makeRemoteConnection("dev-broken", "Broken", {
+      state: "connected",
+      address: "100.64.0.3:47323",
+    }),
+    makeRemoteConnection("dev-disconnected", "Gone", { state: "disconnected" }, true),
+  ]);
+  listStreams.mockImplementation((deviceId) => {
+    if (deviceId === undefined) return Promise.resolve([localSummary]);
+    if (deviceId === "dev-studio") return Promise.resolve([studioSummary]);
+    if (deviceId === "dev-mini") return Promise.resolve([offlineSummary]);
+    if (deviceId === "dev-broken") return Promise.reject(new Error("Broken is offline."));
+    return Promise.resolve([]);
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let wovenIds: string[] = [];
+  let localIds: string[] = [];
+  mount(client, () => {
+    wovenIds = (useStreams().data ?? []).map((s) => s.stream.id);
+    localIds = (useLocalStreams().data ?? []).map((s) => s.stream.id);
+    return null;
+  });
+
+  await act(() => delay(20));
+  expect(wovenIds).toEqual(["s-local", "s-studio", "s-mini"]);
+  expect(localIds).toEqual(["s-local"]);
+  expect(listStreams).not.toHaveBeenCalledWith("dev-disconnected");
+  client.clear();
+});
+
+it("merges local and connected/cached remote pull requests", async () => {
+  const { mockBackend } = await import("./mock");
+  const samplePr = (await mockBackend.listPullRequests())[0];
+  if (!samplePr) throw new Error("expected mock pull request");
+  const localPr: PullRequest = { ...samplePr, id: "pr-local", streamId: "s-local" };
+  const studioPr: PullRequest = { ...samplePr, id: "pr-studio", streamId: "s-studio" };
+
+  remoteConnections.mockResolvedValue([
+    makeRemoteConnection("dev-studio", "Studio", {
+      state: "connected",
+      address: "100.64.0.2:47323",
+    }),
+    makeRemoteConnection("dev-failing", "Failing", { state: "offline", reason: "sleep" }, true),
+  ]);
+  listPullRequests.mockImplementation((deviceId) => {
+    if (deviceId === undefined) return Promise.resolve([localPr]);
+    if (deviceId === "dev-studio") return Promise.resolve([studioPr]);
+    return Promise.reject(new Error("Failing is offline."));
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let prIds: string[] = [];
+  mount(client, () => {
+    prIds = (usePullRequests().data ?? []).map((pr) => pr.id);
+    return null;
+  });
+
+  await act(() => delay(20));
+  expect(prIds).toEqual(["pr-local", "pr-studio"]);
+  client.clear();
+});
+
+it("keeps last-known remote repositories cached while an offline host still has cached streams", async () => {
+  const { mockBackend } = await import("./mock");
+  const template = (await mockBackend.listStreams())[0];
+  if (!template) throw new Error("expected mock stream");
+  const localRepo = makeRepoView("repo-local", { owner: "mergetray", name: "mergetray" });
+  const studioRepo = makeRepoView("repo-studio", { owner: "mergetray", name: "mergetray" });
+  const studioOnlyRepo = makeRepoView("repo-widgets", { owner: "acme", name: "widgets" });
+  const studioStream: StreamSummary = {
+    ...template,
+    deviceId: "dev-studio",
+    deviceName: "Studio",
+    stream: {
+      ...template.stream,
+      id: "s-studio",
+      repositoryId: "repo-widgets",
+      deviceId: "dev-studio",
+    },
+  };
+
+  let online = true;
+  remoteConnections.mockImplementation(() =>
+    Promise.resolve([
+      makeRemoteConnection(
+        "dev-studio",
+        "Studio",
+        online
+          ? { state: "connected", address: "100.64.0.2:47323" }
+          : { state: "offline", reason: "sleep" },
+        true,
+      ),
+    ]),
+  );
+  listStreams.mockImplementation((deviceId) =>
+    Promise.resolve(deviceId === "dev-studio" ? [studioStream] : []),
+  );
+  listRepositories.mockImplementation((deviceId) => {
+    if (deviceId === undefined) return Promise.resolve([localRepo]);
+    if (deviceId === "dev-studio" && online) return Promise.resolve([studioRepo, studioOnlyRepo]);
+    return Promise.reject(new Error("Studio is offline."));
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let repoIds: string[] = [];
+  mount(client, () => {
+    useStreams();
+    repoIds = (useWovenRepositories().data ?? []).map((view) => view.repository.id);
+    return null;
+  });
+
+  await act(() => delay(20));
+  expect(repoIds).toEqual(["repo-local", "repo-studio", "repo-widgets"]);
+
+  // Studio goes offline: cached remote repos stay available for woven display.
+  online = false;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: queryKeys.wovenRepositories });
+    await delay(20);
+  });
+  expect(repoIds).toEqual(["repo-local", "repo-studio", "repo-widgets"]);
+  client.clear();
+});
+
+it("routes stream detail, in-stream queries, and actions to the owning remote device", async () => {
+  const { mockBackend } = await import("./mock");
+  const [template] = await mockBackend.listStreams();
+  if (!template) throw new Error("expected mock stream");
+  const sampleDetail = await mockBackend.streamDetail(template.stream.id);
+  const remoteSummary: StreamSummary = {
+    ...template,
+    deviceId: "dev-studio",
+    deviceName: "Studio",
+    stream: { ...template.stream, id: "s-remote", title: "Remote", deviceId: "dev-studio" },
+  };
+  const remoteDetail = {
+    ...sampleDetail,
+    summary: remoteSummary,
+    sessions: sampleDetail.sessions.map((entry, idx) =>
+      idx === 0 ? { ...entry, session: { ...entry.session, id: "sess-remote" } } : entry,
+    ),
+    terminals: [
+      {
+        session: {
+          id: "term-remote",
+          streamId: "s-remote",
+          sessionId: null,
+          environmentId: "env-1",
+          cwd: "/tmp/wt",
+          shell: "/bin/zsh",
+          startedAt: 0,
+          endedAt: null,
+          exitCode: null,
+          endReason: null,
+        },
+        running: true,
+        tail: [],
+      },
+    ],
+  };
+
+  remoteConnections.mockResolvedValue([
+    makeRemoteConnection("dev-studio", "Studio", {
+      state: "connected",
+      address: "100.64.0.2:47323",
+    }),
+  ]);
+  listStreams.mockImplementation((deviceId) =>
+    Promise.resolve(deviceId === "dev-studio" ? [remoteSummary] : []),
+  );
+  streamDetail.mockResolvedValue(remoteDetail);
+  listModels.mockResolvedValue([opusModel("5.5")]);
+  promptCommands.mockResolvedValue([]);
+  searchPromptFiles.mockResolvedValue([]);
+  attachedWorkflows.mockResolvedValue([]);
+  dispatch.mockImplementation((action) => {
+    if (action.type === "create_stream") {
+      return Promise.resolve({
+        type: "stream_created",
+        stream: {
+          ...stream,
+          id: "s-child",
+          title: action.title,
+          parentId: action.parentId,
+          deviceId: "dev-studio",
+        },
+      });
+    }
+    return Promise.resolve({ type: "attention_set", stream: remoteSummary.stream });
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let send: ReturnType<typeof useDispatch>["mutateAsync"] | undefined;
+  mount(client, () => {
+    useStreams();
+    return createElement(StreamDeviceProvider, {
+      deviceId: "dev-studio",
+      children: createElement(() => {
+        useStreamDetail("s-remote");
+        useModels("claude_code", null, "dev-studio");
+        usePromptCommands("s-remote", "claude_code", true);
+        usePromptFiles("s-remote", "claude_code", "foo", true);
+        useAttachedWorkflows("dev-studio");
+        send = useDispatch().mutateAsync;
+        return null;
+      }),
+    });
+  });
+
+  await act(() => delay(30));
+
+  expect(streamDetail).toHaveBeenCalledWith("s-remote", "dev-studio");
+  expect(listModels).toHaveBeenCalledWith("claude_code", "dev-studio");
+  expect(promptCommands).toHaveBeenCalledWith("s-remote", "claude_code", "dev-studio");
+  expect(searchPromptFiles).toHaveBeenCalledWith("s-remote", "claude_code", "foo", "dev-studio");
+  expect(attachedWorkflows).toHaveBeenCalledWith("dev-studio");
+  expect(client.getQueryState(queryKeys.stream("s-remote", "dev-studio"))?.data).toBeDefined();
+  expect(client.getQueryState(queryKeys.models("claude_code", "dev-studio"))?.data).toBeDefined();
+
+  // Stream, session, terminal, and sub-stream creation actions route to dev-studio.
+  await act(async () => {
+    await send?.({
+      type: "set_attention",
+      streamId: "s-remote",
+      change: { state: "active" },
+    });
+    await send?.({ type: "end_session", sessionId: "sess-remote" });
+    await send?.({ type: "close_terminal", terminalId: "term-remote" });
+    await send?.({
+      type: "create_stream",
+      title: "Sub",
+      intent: "",
+      repositoryId: null,
+      parentId: "s-remote",
+      source: null,
+      localCheckout: false,
+    });
+    // Newly created sub-stream ID is immediately tracked on dev-studio before refetch.
+    await send?.({
+      type: "set_attention",
+      streamId: "s-child",
+      change: { state: "active" },
+    });
+    // Local-only actions stay local even when dispatched from inside a remote stream context.
+    await send?.({ type: "set_settings", settings });
+  });
+
+  expect(dispatch).toHaveBeenNthCalledWith(
+    1,
+    { type: "set_attention", streamId: "s-remote", change: { state: "active" } },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(
+    2,
+    { type: "end_session", sessionId: "sess-remote" },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(
+    3,
+    { type: "close_terminal", terminalId: "term-remote" },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(
+    4,
+    {
+      type: "create_stream",
+      title: "Sub",
+      intent: "",
+      repositoryId: null,
+      parentId: "s-remote",
+      source: null,
+      localCheckout: false,
+    },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(
+    5,
+    { type: "set_attention", streamId: "s-child", change: { state: "active" } },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(6, { type: "set_settings", settings });
+  client.clear();
 });

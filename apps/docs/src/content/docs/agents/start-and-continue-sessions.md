@@ -19,6 +19,8 @@ In an **Issue** stream, the first message starts a planning session: the agent w
 
 ## Follow the work
 
+A session you start by typing is titled with your prompt's first line, then renamed with a short title from your default agent a moment later. Sessions started by a workflow step keep the step's name, such as “Build”.
+
 Switch conversations with the session menu at the top of **Sessions**: open it to choose any session, including ended ones, or use **‹** and **›** (⌘⇧[ and ⌘⇧]) to step through the open sessions. Drag the **Sessions** tool tab to move the whole panel. Hiding the panel leaves your sessions running. To bring it back, choose **Sessions** from the **View** menu.
 
 The transcript groups work into turns. Read the reply for the outcome, then inspect individual commands, output, and file changes when you need the evidence. When a Claude Code tool returns a screenshot, it appears above the reply even when the work details are collapsed. A tool that only reports a file path won’t show a preview.

@@ -271,8 +271,9 @@ pub enum Action {
     RegisterRepository {
         path: String,
     },
-    /// Remove a registered repository from MergeTray. Leaves its local clone on
-    /// disk. Refused while the repository has open streams or unarchived
+    /// Remove a registered repository from MergeTray. Deletes its worktrees in
+    /// MergeTray's folder, uncommitted changes included; leaves its local clone
+    /// and branches on disk. Refused while the repository has open streams or unarchived
     /// routines or workflows. Keeps archived streams by default unless
     /// `remove_archived_streams` is set.
     RemoveRepository {
@@ -284,13 +285,20 @@ pub enum Action {
         repository_id: RepositoryId,
         launch_command: String,
         checks_command: String,
-        /// Actions logged before previews existed had none.
-        #[serde(default)]
-        preview_command: String,
-        #[serde(default)]
-        preview_teardown_command: String,
-        #[serde(default)]
-        preview_url: String,
+    },
+    /// Replace the repository's servers: the commands that serve its web
+    /// pages in Design. Servers keep their ids by id, then by name.
+    SetRepositoryServers {
+        repository_id: RepositoryId,
+        servers: Vec<crate::previews::ServerSpec>,
+    },
+    /// Start an agent session, in a new stream, that works out the
+    /// repository's servers again and saves them after approval.
+    RediscoverPreviewServers {
+        repository_id: RepositoryId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
     },
     SetRepositoryAgentConfigTrust {
         repository_id: RepositoryId,
@@ -631,12 +639,31 @@ pub enum Action {
     CloseTerminal {
         terminal_id: TerminalId,
     },
-    /// Stop this stream's preview and tear down resources it owns.
+    /// Start one of the repository's servers in the stream.
+    StartPreview {
+        stream_id: StreamId,
+        server_id: crate::ids::ServerId,
+        rows: u16,
+        cols: u16,
+    },
+    /// Stop a server in this stream and tear down resources it owns. Without
+    /// a server (as logged before servers), every one the stream runs.
     StopPreview {
         stream_id: StreamId,
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
         /// A person's correction to this preview's saved cleanup command.
         #[serde(default)]
         teardown_command: Option<String>,
+    },
+    /// Write style changes made on the previewed page into a rule of the
+    /// stream's CSS. `written` is what the last such edit of it returned.
+    EditPageStyles {
+        stream_id: StreamId,
+        rule: crate::page_styles::StyleRule,
+        changes: Vec<crate::page_styles::StyleChange>,
+        #[serde(default)]
+        written: Option<crate::page_styles::WrittenStyles>,
     },
     /// Start an agent session that works out how to serve the stream's
     /// repository as a web page for the Design tab, and saves it.
@@ -683,6 +710,14 @@ pub enum Action {
         model: Option<String>,
         /// A reasoning effort the model supports; `None` uses its default.
         effort: Option<String>,
+    },
+    /// Replace the first-line title of a session a person started by typing
+    /// with a generated one. Skipped if the title is no longer `replacing`.
+    /// Only MergeTray's own naming takes this action.
+    NameSession {
+        session_id: SessionId,
+        title: String,
+        replacing: String,
     },
     /// Send another message to an idle session, resuming it if needed.
     SendFollowUp {
@@ -870,6 +905,24 @@ pub enum Action {
     LinkPullRequest {
         stream_id: StreamId,
         number: u32,
+    },
+    /// Prepare the stream's branch to open a pull request: run an agent in the
+    /// worktree to follow repository instructions, run checks, and draft the
+    /// pull request title and description.
+    PreparePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        effort: Option<String>,
+        stream_id: StreamId,
     },
     /// Push the stream's branch, create a pull request, and attach it. With
     /// `commit_remaining`, uncommitted files are committed first, with the
@@ -1280,6 +1333,8 @@ impl Action {
             | Self::RegisterRepository { .. }
             | Self::RemoveRepository { .. }
             | Self::SetRepositoryCommands { .. }
+            | Self::SetRepositoryServers { .. }
+            | Self::RediscoverPreviewServers { .. }
             | Self::SetRepositoryAgentConfigTrust { .. }
             | Self::SetRepositoryExcludedFiles { .. }
             | Self::CreateStream { .. }
@@ -1332,12 +1387,15 @@ impl Action {
             | Self::OpenTerminal { .. }
             | Self::RunRepositoryCommand { .. }
             | Self::CloseTerminal { .. }
+            | Self::StartPreview { .. }
             | Self::StopPreview { .. }
+            | Self::EditPageStyles { .. }
             | Self::SetUpPreview { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
             | Self::CloseSetupTerminal { .. }
             | Self::StartSession { .. }
+            | Self::NameSession { .. }
             | Self::SendFollowUp { .. }
             | Self::RetrySession { .. }
             | Self::SuggestSessionFollowUp { .. }
@@ -1361,6 +1419,7 @@ impl Action {
             | Self::EndSession { .. }
             | Self::AttachPullRequest { .. }
             | Self::LinkPullRequest { .. }
+            | Self::PreparePullRequest { .. }
             | Self::CreatePullRequest { .. }
             | Self::TrackPullRequest { .. }
             | Self::RefreshPullRequest { .. }
@@ -1482,6 +1541,8 @@ pub enum ActionOutcome {
     RepositoryRemoved {
         repository: Repository,
         archived_streams_removed: u32,
+        /// Worktree folders deleted from MergeTray's folder.
+        worktrees_removed: u32,
     },
     RepositoryCommandsSaved {
         repository: Repository,
@@ -1558,6 +1619,10 @@ pub enum ActionOutcome {
     ChangesCommitted {
         stream: Stream,
         sha: String,
+    },
+    PageStylesEdited {
+        stream_id: StreamId,
+        edit: crate::page_styles::StyleEdit,
     },
     StagingChanged {
         stream_id: StreamId,
@@ -1756,6 +1821,7 @@ impl ActionOutcome {
             | Self::RemoteHostRemoved { .. }
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
+            | Self::PageStylesEdited { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::WorktreesCleanedUp { .. }
@@ -1831,6 +1897,7 @@ impl ActionOutcome {
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }
             | Self::ChangesCommitted { .. }
+            | Self::PageStylesEdited { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::SourceLinked { .. }

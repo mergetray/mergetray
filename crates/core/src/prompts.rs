@@ -79,6 +79,8 @@ text_enum!(
         FixFailingChecks => "fix_failing_checks",
         /// Review a pull request's changes in its worktree.
         ReviewPullRequest => "review_pull_request",
+        /// Follow repo instructions, run checks, and draft a pull request.
+        PreparePullRequest => "prepare_pull_request",
     }
 );
 
@@ -95,6 +97,7 @@ impl AgentTaskKind {
             Self::AddressReview => "Address review",
             Self::FixFailingChecks => "Fix failing checks",
             Self::ReviewPullRequest => "Review PR",
+            Self::PreparePullRequest => "Prepare PR",
         }
     }
 }
@@ -116,6 +119,9 @@ pub enum AgentTask {
         snapshot: Box<crate::tasks::TaskSnapshot>,
         #[serde(default)]
         previous_review_id: Option<crate::ids::CodeReviewId>,
+    },
+    PreparePullRequest {
+        snapshot: Box<crate::tasks::TaskSnapshot>,
     },
     AutomationTask {
         snapshot: Box<crate::tasks::TaskSnapshot>,
@@ -167,6 +173,7 @@ impl AgentTask {
             }
             | Self::AddressComments { snapshot, .. }
             | Self::LocalReview { snapshot, .. }
+            | Self::PreparePullRequest { snapshot }
             | Self::AutomationTask { snapshot, .. } => Some(&**snapshot),
             Self::Definition { .. }
             | Self::MergeBaseBranch { .. }
@@ -186,6 +193,7 @@ impl AgentTask {
             }
             | Self::AddressComments { snapshot, .. }
             | Self::LocalReview { snapshot, .. }
+            | Self::PreparePullRequest { snapshot }
             | Self::AutomationTask { snapshot, .. } => Some(&mut **snapshot),
             Self::Definition { .. }
             | Self::MergeBaseBranch { .. }
@@ -201,6 +209,7 @@ impl AgentTask {
         match self {
             Self::AutomationTask { .. } => AgentTaskKind::AutomationTask,
             Self::LocalReview { .. } => AgentTaskKind::LocalReview,
+            Self::PreparePullRequest { .. } => AgentTaskKind::PreparePullRequest,
             Self::AddressComments { .. } => AgentTaskKind::AddressComments,
             Self::Definition { purpose, .. } => *purpose,
             Self::MergeBaseBranch { .. } => AgentTaskKind::MergeBaseBranch,
@@ -223,6 +232,7 @@ impl AgentTask {
                 ..
             } => comment_ids,
             Self::LocalReview { .. }
+            | Self::PreparePullRequest { .. }
             | Self::AutomationTask { .. }
             | Self::Definition { .. }
             | Self::MergeBaseBranch { .. }
@@ -238,6 +248,9 @@ impl AgentTask {
         match self {
             Self::LocalReview { .. } => Err(CoreError::invalid(
                 "Local reviews must launch through StartLocalReview.",
+            )),
+            Self::PreparePullRequest { .. } => Err(CoreError::invalid(
+                "Pull request preparation must launch through PreparePullRequest.",
             )),
             Self::AddressComments { .. } | Self::AutomationTask { .. } => Err(CoreError::invalid(
                 "Stored tasks must launch through a workflow run.",
@@ -262,7 +275,7 @@ impl AgentTaskKind {
             Self::FixFailingChecks => SessionAction::FixFailingChecks,
             Self::ReviewPullRequest => SessionAction::ReviewPullRequest,
             Self::LocalReview => SessionAction::LocalReview,
-            Self::AutomationTask | Self::AddressComments => return None,
+            Self::AutomationTask | Self::AddressComments | Self::PreparePullRequest => return None,
         })
     }
 }
@@ -450,6 +463,80 @@ impl Core {
                 preview_setup: false,
                 workflow_memory: false,
                 purpose: crate::sessions::LaunchPurpose::Chat,
+            },
+        )
+    }
+
+    pub(crate) fn prepare_pull_request(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        provider: Option<SessionProvider>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let (_stream, _repository) = self.stream_and_repository(
+            stream_id,
+            "This stream has no repository to prepare a pull request in.",
+        )?;
+        let (provider, existing) = {
+            let conn = self.lock()?;
+            let provider = match provider {
+                Some(provider) => provider,
+                None => crate::settings::default_agent(&conn)?,
+            };
+            let existing = store::for_stream(&conn, stream_id)?;
+            (provider, existing)
+        };
+        if let Some(existing) =
+            existing.filter(|pull| pull.snapshot.state != crate::pulls::PullRequestState::Closed)
+        {
+            return Err(CoreError::invalid(format!(
+                "This stream already has pull request #{}.",
+                existing.snapshot.number
+            )));
+        }
+        let _environment = self.code_checkout(stream_id)?.ok_or_else(|| {
+            CoreError::invalid("This stream has no worktree branch to prepare a pull request from.")
+        })?;
+        let prompt = crate::pulls::PREPARE_PULL_REQUEST_INSTRUCTIONS.to_owned();
+        let definition = crate::tasks::TaskDefinition {
+            id: crate::ids::TaskDefinitionId::generate(),
+            revision: 1,
+            name: AgentTaskKind::PreparePullRequest.name().to_owned(),
+            template: prompt.clone(),
+            plain_text: true,
+            parameters: Vec::new(),
+            execution_policy: crate::sessions::ExecutionPolicy::Ordinary,
+            result_schema: Some(crate::pulls::prepare_pull_request_schema()),
+        };
+        let snapshot = Box::new(crate::tasks::TaskSnapshot {
+            definition,
+            prompt: prompt.clone(),
+        });
+        self.launch_session(
+            id,
+            &SessionLaunch {
+                approval_level,
+                provider,
+                stream_id,
+                prompt: &prompt,
+                files: &[],
+                model,
+                effort,
+                execution_policy: crate::sessions::ExecutionPolicy::Ordinary,
+                task: Some(AgentTask::PreparePullRequest { snapshot }),
+                preview_setup: false,
+                workflow_memory: false,
+                purpose: crate::sessions::LaunchPurpose::Chat,
+            },
+            |tx, session, _turn, environment_created| {
+                Ok(ActionOutcome::SessionStarted {
+                    stream: db::require_stream(tx, stream_id)?,
+                    session: Box::new(session),
+                    environment_created,
+                })
             },
         )
     }

@@ -68,6 +68,28 @@ struct CreateChildRequest {
     parent_stream_id: Option<StreamId>,
 }
 
+/// A server a preview setup session found.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetupServer {
+    name: String,
+    command: String,
+    #[serde(default)]
+    teardown_command: Option<String>,
+}
+
+impl SetupServer {
+    fn spec(self) -> crate::previews::ServerSpec {
+        crate::previews::ServerSpec {
+            id: None,
+            name: self.name,
+            command: self.command,
+            teardown_command: self.teardown_command.unwrap_or_default(),
+            url: String::new(),
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(
     tag = "tool",
@@ -81,6 +103,7 @@ enum SessionRequest {
     StartBuilding {},
     SavePreviewCommand {
         command: Option<String>,
+        servers: Option<Vec<SetupServer>>,
         unavailable_reason: Option<String>,
         teardown_command: Option<String>,
     },
@@ -370,12 +393,14 @@ impl Core {
             SessionRequest::StartBuilding {} => self.start_building_tool(session_id, root_id),
             SessionRequest::SavePreviewCommand {
                 command,
+                servers,
                 unavailable_reason,
                 teardown_command,
             } => self.save_preview_command_tool(
                 session_id,
                 root_id,
                 command,
+                servers.map(|servers| servers.into_iter().map(SetupServer::spec).collect()),
                 unavailable_reason,
                 teardown_command,
             ),

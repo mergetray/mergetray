@@ -1,0 +1,71 @@
+:root {
+  color-scheme: light dark;
+  --ground: light-dark(#e9e9e7, #1a1a1c);
+  --dot: light-dark(#cfcfcb, #2c2c30);
+  --panel: light-dark(#ffffff, #27272a);
+  --line: light-dark(#d4d4d0, #3c3c41);
+  --text: light-dark(#1d1d1f, #ececef);
+  --quiet: light-dark(#5c5c62, #a8a8b0);
+  --on: #2f7df6;
+  font: 13px/1.4 system-ui, sans-serif;
+  color: var(--text);
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; overflow: hidden; overscroll-behavior: none; }
+#space {
+  position: fixed; inset: 0; overflow: hidden; cursor: grab; touch-action: none;
+  background: radial-gradient(circle, var(--dot) 1px, transparent 1.5px) 0 0 / 24px 24px var(--ground);
+}
+#space.panning { cursor: grabbing; }
+/* Over everything while Z is held, so a click zooms even on a page in use. */
+#loupe { position: absolute; inset: 0; z-index: 1; cursor: zoom-in; }
+#loupe.out { cursor: zoom-out; }
+#loupe[hidden] { display: none; }
+#world { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+#world.glide { transition: transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.frame { position: absolute; top: 0; left: 0; background: var(--panel); }
+.frame::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  outline: calc(1px / var(--zoom)) solid var(--line);
+}
+.frame.active::after { outline: calc(3px / var(--zoom)) solid var(--on); }
+.frame iframe { display: block; width: 100%; height: 100%; border: 0; }
+.shield { position: absolute; inset: 0; }
+.frame.active .shield { display: none; }
+.name {
+  position: absolute; left: 0; bottom: 100%; padding-bottom: 6px; white-space: nowrap;
+  transform-origin: 0 100%; transform: scale(calc(1 / var(--zoom))); color: var(--quiet);
+  /* Never wider than its page, so labels don't run together when zoomed out. */
+  max-width: calc(100% * var(--zoom)); overflow: hidden; text-overflow: ellipsis;
+}
+.name b { color: var(--text); }
+.stacked .name { display: none; }
+.bar {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 2;
+  display: flex; align-items: center; gap: 12px; padding: 6px 10px; white-space: nowrap;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
+}
+.bar[hidden] { display: none; }
+.stack-bar { top: auto; bottom: 44px; }
+.bar span, .bar label { color: var(--quiet); }
+.bar label { display: flex; align-items: center; gap: 5px; }
+fieldset { display: flex; gap: 2px; margin: 0; padding: 0; border: 0; }
+button, select {
+  font: inherit; color: inherit; background: transparent; border: 0; border-radius: 6px;
+  padding: 4px 9px; min-height: 26px;
+}
+button:hover { background: var(--ground); }
+button[aria-pressed="true"] { background: var(--text); color: var(--panel); }
+:focus-visible { outline: 2px solid var(--on); outline-offset: 1px; }
+.zoom { display: flex; }
+#fit { min-width: 54px; }
+#hint {
+  position: fixed; bottom: 8px; left: 50%; transform: translateX(-50%); margin: 0; width: max-content;
+  max-width: calc(100vw - 16px); padding: 3px 10px; border-radius: 8px; background: var(--ground);
+  text-align: center; pointer-events: none; color: var(--quiet);
+}
+@media (max-width: 900px) {
+  .bar { max-width: calc(100vw - 16px); flex-wrap: wrap; justify-content: center; gap: 4px 10px; }
+}
+@media (prefers-reduced-motion: reduce) { #world.glide { transition: none; } }

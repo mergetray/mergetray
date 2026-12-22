@@ -108,6 +108,10 @@ export function eventLabel(payload: EventPayload): string {
       return `Attached PR #${String(payload.number)}`;
     case "session_started":
       return `Started ${payload.provider} session: ${payload.title}`;
+    case "session_named":
+      return `Titled the session “${payload.title}”`;
+    case "session_naming_failed":
+      return `Couldn't generate a session title: ${payload.detail}`;
     case "session_turn_started":
       return "Session turn started";
     case "session_turn_finished":

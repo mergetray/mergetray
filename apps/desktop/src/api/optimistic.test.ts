@@ -165,3 +165,19 @@ it("shows a new Type at once, so the composer and the header agree while it save
   ]);
   expect(other.stream.kind).toBe("delivery");
 });
+
+it("archiving takes a stream with unread news out of the inbox, keeping it unread", () => {
+  const unread = {
+    ...summary,
+    status: {
+      ...summary.status,
+      inInbox: true,
+      unreadSources: [{ type: "pull_request_update" as const, eventId: "merged" }],
+    },
+  };
+  const archived = optimisticSummary(unread, [
+    { type: "set_attention", streamId: "a", change: { state: "done" } },
+  ]);
+  expect(archived.status.inInbox).toBe(false);
+  expect(archived.status.unreadSources).toHaveLength(1);
+});

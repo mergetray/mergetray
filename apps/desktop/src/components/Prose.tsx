@@ -1,4 +1,4 @@
-import { useSessionImage } from "../api/queries";
+import { useCommentImage, useSessionImage, useStreamDeviceContext } from "../api/queries";
 import { Checkbox } from "./Checkbox";
 import { createContext, memo, useContext, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
@@ -9,6 +9,8 @@ import { taskBoxes } from "../lib/markdownTasks";
 import { CodeBlock } from "./CodeBlock";
 
 export const ImageSession = createContext<SessionId | null>(null);
+/** Whether https images load through the core, as they do in pull request comments. */
+export const CommentImages = createContext(false);
 
 /** Task boxes as one render numbers them, in the order `taskBoxes` finds them. */
 interface Tasks {
@@ -188,13 +190,26 @@ export function MarkdownImage({
   compact?: boolean;
 }) {
   const sessionId = useContext(ImageSession);
+  const deviceId = useStreamDeviceContext();
   const preview = useSessionImage(sessionId, image.href, !image.external);
+  const loadsRemote = useContext(CommentImages) && /^https:\/\//i.test(image.href);
+  const remote = useCommentImage(image.href, loadsRemote, deviceId);
+  if (image.external && remote.data !== undefined)
+    return (
+      <img
+        className="prose-image"
+        src={remote.data}
+        alt={image.text}
+        title={image.text}
+        loading="lazy"
+      />
+    );
   if (image.external)
     return (
       <a
         className="prose-link"
         href={image.href}
-        title={image.href}
+        title={remote.error ? `${image.href}\n${apiErrorOf(remote.error).message}` : image.href}
         onClick={(event) => {
           event.preventDefault();
           void backend.openUrl(image.href);
@@ -239,7 +254,9 @@ export function parseSessionFileLink(href: string): string | null {
 
 function FileLink({ href, text }: { href: string; text: string }) {
   const sessionId = useContext(ImageSession);
-  const parsedPath = sessionId === null ? null : parseSessionFileLink(href);
+  const deviceId = useStreamDeviceContext();
+  const parsedPath =
+    sessionId === null || deviceId !== undefined ? null : parseSessionFileLink(href);
   const reveal = useMutation({
     mutationFn: async () => {
       if (sessionId === null || parsedPath === null) {

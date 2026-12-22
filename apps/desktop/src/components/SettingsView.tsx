@@ -35,6 +35,7 @@ const shortcuts = {
     ["Next stream that needs you", "⌘J"],
     ["Back / forward", "⌘[ / ⌘]"],
     ["Show or hide the sidebar", "⌘B"],
+    ["Zoom in / out / actual size", "⌘+ or ⌘= / ⌘- / ⌘0"],
     ["Toggle Dingus the Oracle (Alpha)", "⌘⇧O"],
     ["Search stream titles and intents", "/"],
     ["Open the first stream search result", "Return"],
@@ -53,7 +54,7 @@ const shortcuts = {
     ["Choose a command or file in a prompt", "/ or @"],
     ["Navigate prompt options", "↑ / ↓"],
     ["Accept a prompt option / close the picker", "Return or Tab / Esc"],
-    ["Accept a suggested prompt / dismiss it", "Tab / Esc"],
+    ["Accept a suggested prompt / dismiss it", "Tab or → / Esc"],
     ["Resize the focused sidebar divider", "← / →"],
     ["Resize the docked terminal from its divider (hold Shift for larger steps)", "↑ / ↓"],
     ["Post or save a review comment / cancel editing", "⌘↩ or ⌃↩ / Esc"],
@@ -167,7 +168,10 @@ export function SettingsView({
       ) : tab === "agents" ? (
         <AgentSettings />
       ) : tab === "repositories" ? (
-        <RepositoriesPanel onRegisterRepository={onRegisterRepository} />
+        <RepositoriesPanel
+          onRegisterRepository={onRegisterRepository}
+          onOpenStream={onSelectStream}
+        />
       ) : tab === "worktrees" ? (
         <WorktreesPanel onSelectStream={onSelectStream} />
       ) : tab === "terminals" ? (
@@ -310,7 +314,7 @@ function GeneralSettings() {
                     alphaFeatures: toggled(settings.alphaFeatures, "expand_build_preview", on),
                   });
                 }}
-                label="Expand Build & Preview"
+                label="Expand Design"
                 disabled={busy}
               />
               <p className="text-[var(--text-muted)]">

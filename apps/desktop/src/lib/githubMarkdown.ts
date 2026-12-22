@@ -1,12 +1,15 @@
 /**
  * GitHub comment bodies are Markdown with some HTML in them, as bots like
  * Vercel and CodeRabbit write them. This turns that HTML into the Markdown
- * our renderer reads, and drops what GitHub doesn't show as text: link
- * definitions, comments and images. Code is left alone.
+ * our renderer reads, and drops what GitHub doesn't show: link definitions,
+ * comments and decorative images (no alt text). Images with alt text become
+ * Markdown images, from a `<picture>`'s source for `scheme`. Code is left alone.
  */
 const FENCE_OPEN = /^( *)(`{3,}(?!`)(?=[^`]*$)|~{3,})/;
 
-export function githubMarkdown(text: string): string {
+export type ColorScheme = "light" | "dark";
+
+export function githubMarkdown(text: string, scheme: ColorScheme = "light"): string {
   // Fenced blocks are kept as they are; everything between them is cleaned.
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
@@ -14,7 +17,7 @@ export function githubMarkdown(text: string): string {
   let fence: { char: string; length: number; lines: string[] } | null = null;
   const flushProse = () => {
     if (prose.length === 0) return;
-    out.push(clean(prose.join("\n")));
+    out.push(clean(prose.join("\n"), scheme));
     prose = [];
   };
   for (const line of lines) {
@@ -222,6 +225,10 @@ const HEADING_DETAILS = tag(
 const HEADING_OPEN = tag(String.raw`<h([1-6])\bATTRS>`);
 const LIST_TAG = tag(String.raw`<\/?(?:dl|dt|dd)\bATTRS>`);
 const IMAGE_TAG = tag(String.raw`<img\bATTRS>`);
+// A picture's content stops at the next picture tag, like CODE_SEGMENT's elements.
+const PICTURE = tag(String.raw`<picture\bATTRS>((?:(?!<\/?picture\b)[\s\S])*?)<\/picture>`);
+const SOURCE_TAG = tag(String.raw`<source\bATTRS>`);
+const ALERT = /^((?: {0,3}>[ \t]?)+)\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*$/gim;
 const RELATIVE_TIME = tag(String.raw`<relative-time\bATTRS>([^<]*)<\/relative-time>`);
 const DROPPED_TAG = tag(
   String.raw`<\/?(?:sup|sub|span|p|div|picture|source|kbd|small|center)\bATTRS>`,
@@ -235,9 +242,10 @@ const EMPHASIS = tag(String.raw`<(b|strong|i|em)\bATTRS>([^<]*?)<\/\1>`);
 const BOLD_TAG = tag(String.raw`<\/?(?:b|strong)\bATTRS>`);
 const ITALIC_TAG = tag(String.raw`<\/?(?:i|em)\bATTRS>`);
 
-function clean(text: string): string {
+function clean(text: string, scheme: ColorScheme): string {
   return stripComments(text.replace(/^.*\|.*$/gm, cleanTableRow))
     .replace(/^ {0,3}\[[^\]\n]+\]:[ \t]*\S[^\n]*(?:\n|$)/gm, "")
+    .replace(ALERT, (_match, quote: string, kind: string) => `${quote}**${alertLabel(kind)}**`)
     .split(LINK_OR_CODE)
     .map((part, index) =>
       index % 2 === 1
@@ -246,16 +254,19 @@ function clean(text: string): string {
             .replace(
               /^<a\b[^>]*?href="([^"]*)"[^>]*>([\s\S]*?)<\/a>$/i,
               (_match, href: string, label: string) => {
-                const content = clean(label);
-                return content.trim() === "" ? "" : `[${content}](${href})`;
+                // Linked images don't render, so a linked image is labeled by its alt text.
+                const content = clean(imagesAsText(label), scheme);
+                // Brackets in the text would end the link's text early.
+                const text = content.replace(/(?<!\\)[[\]]/g, "\\$&");
+                return content.trim() === "" ? "" : `[${text}](${href})`;
               },
             )
-        : inlineHtml(part),
+        : inlineHtml(part, scheme),
     )
     .join("");
 }
 
-function inlineHtml(text: string): string {
+function inlineHtml(text: string, scheme: ColorScheme): string {
   // See CODE_SEGMENT: every pattern stops at the next tag, so unclosed ones stay linear.
   // A heading that wraps a collapsible is unwrapped. Its content may hold other headings, and
   // stops only at the next heading that wraps a collapsible.
@@ -267,7 +278,8 @@ function inlineHtml(text: string): string {
     .replace(LIST_TAG, "")
     .replace(MARKDOWN_BOLD_OPEN_ICON, "$1**")
     .replace(MARKDOWN_BOLD_CLOSE_ICON, "**")
-    .replace(IMAGE_TAG, "")
+    .replace(PICTURE, (_match, content: string) => pictureImage(content, scheme))
+    .replace(IMAGE_TAG, (img) => markdownImage(attribute(img, "alt"), attribute(img, "src")))
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(RELATIVE_TIME, "$1")
     .replace(DROPPED_TAG, "")
@@ -313,4 +325,54 @@ function codeSpan(_match: string, content: string): string {
       ? " "
       : "";
   return `${delimiter}${padding}${content}${padding}${delimiter}`;
+}
+
+function alertLabel(kind: string): string {
+  return kind.charAt(0).toUpperCase() + kind.slice(1).toLowerCase();
+}
+
+/** An attribute's value in one tag, quoted either way; null when it's missing. */
+function attribute(tagText: string, name: string): string | null {
+  const match = new RegExp(String.raw`\s${name}\s*=\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(tagText);
+  return match === null ? null : (match[1] ?? match[2] ?? null);
+}
+
+/** A picture's image: its `<source>` for the scheme, or else its `<img>`. */
+function pictureImage(content: string, scheme: ColorScheme): string {
+  const img = IMAGE_TAG.exec(content);
+  IMAGE_TAG.lastIndex = 0;
+  if (img === null) return "";
+  const source = [...content.matchAll(SOURCE_TAG)]
+    .map(([tagText]) => tagText)
+    .find((tagText) =>
+      new RegExp(String.raw`prefers-color-scheme:\s*${scheme}\b`, "i").test(
+        attribute(tagText, "media") ?? "",
+      ),
+    );
+  const srcset = source === undefined ? null : attribute(source, "srcset");
+  // A srcset may list several candidates; the first address is enough.
+  const sourceUrl = srcset?.trim().split(/[\s,]+/)[0];
+  return markdownImage(attribute(img[0], "alt"), sourceUrl ?? attribute(img[0], "src"));
+}
+
+/** A Markdown image, or nothing for a decorative image (no alt text) or one without a source. */
+function markdownImage(alt: string | null, src: string | null): string {
+  const text = alt?.trim() ?? "";
+  const url = src?.trim() ?? "";
+  if (text === "" || url === "") return "";
+  const label = text.replace(/[[\]\\]/g, "\\$&");
+  const destination = /[\s()<>]/.test(url) ? `<${url.replace(/[<>]/g, "")}>` : url;
+  return `![${label}](${destination})`;
+}
+
+/** Pictures and images replaced by their alt text. */
+function imagesAsText(text: string): string {
+  const alt = (tagText: string) => attribute(tagText, "alt")?.trim() ?? "";
+  return text
+    .replace(PICTURE, (_match, content: string) => {
+      const img = IMAGE_TAG.exec(content);
+      IMAGE_TAG.lastIndex = 0;
+      return img === null ? "" : alt(img[0]);
+    })
+    .replace(IMAGE_TAG, alt);
 }

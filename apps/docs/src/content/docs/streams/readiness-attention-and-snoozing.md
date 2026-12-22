@@ -20,6 +20,8 @@ An **Issue** stream stays in Planning: it never builds. Its next action is **Pla
 | Waiting | The next step belongs elsewhere, such as a requested review. |
 | Idle | There’s no current action or running work driving the stream. You can still start another session. |
 
+A Done stream leaves the inbox, even when something in it is still unread. It comes back to **Needs you** only if something new happens after you mark it Done, or after a workflow archives it.
+
 MergeTray derives readiness from facts such as session state, approvals, pull request reviews, and checks. For example, the same stream might be working while an agent investigates, need you when it asks for approval, and wait for a reviewer after the fix is submitted. **⌘J** returns to Overview when you reach the end of the queue.
 
 ## Choose a wake condition

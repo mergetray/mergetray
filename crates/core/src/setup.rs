@@ -578,7 +578,7 @@ fn classify_agy_auth(success: bool, stdout: &str, stderr: &str) -> ToolAuthStatu
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::write_executable;
 
     use super::*;
 
@@ -644,8 +644,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real_git = dir.path().join("usr/bin/git");
         std::fs::create_dir_all(real_git.parent().unwrap()).unwrap();
-        std::fs::write(&real_git, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&real_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&real_git, "#!/bin/sh\n").unwrap();
 
         assert_eq!(
             env::usable_git(Some(real_git.clone()), || None),

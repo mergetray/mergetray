@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Variant canvas</title>
+    <link rel="stylesheet" href="/canvas.css" />
+  </head>
+  <body>
+    <div id="space"><div id="world"></div><div id="loupe" hidden></div></div>
+    <form class="bar" id="bar" aria-label="Canvas">
+      <select id="subject" aria-label="Page">
+        <option value="site">Website</option>
+        <option value="app">App</option>
+      </select>
+      <fieldset data-set="viewport" aria-label="Viewport">
+        <button type="button" value="desktop">Desktop</button>
+        <button type="button" value="tablet">Tablet</button>
+        <button type="button" value="mobile">Mobile</button>
+      </fieldset>
+      <fieldset data-set="layout" aria-label="Layout">
+        <button type="button" value="side">Side by side</button>
+        <button type="button" value="stack">Stacked</button>
+      </fieldset>
+      <label><input type="checkbox" id="full" /> Full page</label>
+      <label><input type="checkbox" id="sync-scroll" checked /> Sync scroll</label>
+      <label><input type="checkbox" id="sync-clicks" /> Sync clicks</label>
+      <span class="zoom">
+        <button type="button" id="out" aria-label="Zoom out">−</button>
+        <button type="button" id="fit" title="Fit (0)">100%</button>
+        <button type="button" id="in" aria-label="Zoom in">+</button>
+      </span>
+    </form>
+    <form class="bar stack-bar" id="stack-bar" aria-label="Stacked" hidden>
+      <span>Top</span>
+      <fieldset data-set="top" aria-label="Top variant"></fieldset>
+      <span>Under</span>
+      <fieldset data-set="under" aria-label="Variant underneath"></fieldset>
+      <label class="fade">Fade <input type="range" id="fade" min="0" max="100" /></label>
+      <label><input type="checkbox" id="difference" /> Differences only</label>
+    </form>
+    <p id="hint" role="status"></p>
+    <script type="module" src="/canvas.js"></script>
+  </body>
+</html>

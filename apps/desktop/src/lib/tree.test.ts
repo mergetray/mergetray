@@ -362,3 +362,64 @@ describe("clicking Planning or Delivery", () => {
         }
   });
 });
+
+describe("repository weaving", () => {
+  const repoView = (
+    id: string,
+    ownerName: { owner: string; name: string } | null,
+    clonePath = `/tmp/${id}`,
+  ) => ({
+    repository: {
+      id,
+      clonePath,
+      defaultBranch: "main",
+      repo: ownerName,
+      launchCommand: "",
+      checksCommand: "",
+      previewUnavailable: "",
+      mergeMethod: null,
+      agentConfigTrusted: null,
+      excludedFiles: [],
+      createdAt: 0,
+    },
+    servers: [],
+    health: "ok" as const,
+    codexConfigTrusted: false,
+  });
+
+  it("weaves local and remote repositories with the same GitHub owner/name into one group", () => {
+    const localRepo = repoView("repo-local", { owner: "MergeTray", name: "MergeTray" });
+    const remoteRepo = repoView("repo-remote", { owner: "mergetray", name: "mergetray" });
+    const remoteOnlyRepo = repoView("repo-widgets", { owner: "acme", name: "widgets" });
+    const localStream = stream("local-s", { repository: "repo-local" });
+    localStream.lastActivityAt = 20;
+    const remoteStream = stream("remote-s", { repository: "repo-remote" });
+    remoteStream.lastActivityAt = 30;
+    const widgetsStream = stream("widgets-s", { repository: "repo-widgets" });
+    widgetsStream.lastActivityAt = 10;
+
+    const groups = buildForest(
+      [localStream, remoteStream, widgetsStream],
+      [localRepo, remoteRepo, remoteOnlyRepo],
+      { includeInactive: false },
+    );
+
+    expect(groups.map((g) => g.label)).toEqual(["MergeTray", "widgets"]);
+    const merged = groups.find((g) => g.label === "MergeTray");
+    expect(merged?.repository?.repository.id).toBe("repo-local");
+    expect(merged?.roots.map((n) => n.summary.stream.id)).toEqual(["remote-s", "local-s"]);
+    const widgets = groups.find((g) => g.label === "widgets");
+    expect(widgets?.roots.map((n) => n.summary.stream.id)).toEqual(["widgets-s"]);
+  });
+
+  it("keeps repositories without a GitHub owner/name separate", () => {
+    const localBare = repoView("repo-bare-local", null, "/tmp/app");
+    const remoteBare = repoView("repo-bare-remote", null, "/tmp/app");
+    const a = stream("a", { repository: "repo-bare-local" });
+    const b = stream("b", { repository: "repo-bare-remote" });
+
+    const groups = buildForest([a, b], [localBare, remoteBare], { includeInactive: false });
+    expect(groups).toHaveLength(2);
+    expect(groups.map((g) => g.roots.map((n) => n.summary.stream.id))).toEqual([["a"], ["b"]]);
+  });
+});

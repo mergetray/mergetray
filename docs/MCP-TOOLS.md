@@ -6,9 +6,9 @@ Generated from the runtime catalog. See [MCP](MCP.md) for scopes, authorization 
 
 ### `save_preview_command`
 
-**PreviewSetup** · `(command?, teardownCommand?, unavailableReason?)`
+**PreviewSetup** · `(command?, servers?, teardownCommand?, unavailableReason?)`
 
-Preview setup sessions only. Propose the repository's local web preview command for explicit human approval without running it (a response with status approval_required means it has not been saved yet), or unavailableReason if it can't be served as a web page.
+Preview setup sessions only. Propose the repository's servers (every independently runnable web page, such as a web app and its docs) for explicit human approval without running them (a response with status approval_required means nothing is saved yet). Give servers, or command for a single server, or unavailableReason if it can't be served as a web page.
 
 ### `resolve_stream`
 

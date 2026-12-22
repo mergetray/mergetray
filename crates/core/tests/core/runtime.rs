@@ -354,8 +354,10 @@ fn runtime_periodic_workers_observe_pull_requests_sources_and_updates_and_notify
     wait_for_notification(&changes, || {
         runtime.core().update_status().unwrap().phase == UpdatePhase::Available
     });
-    let (repository, _clone) = register_runtime_repository(runtime.core(), "periodic");
+    // Seed the fake pull request before registering the repository: with a
+    // frozen clock, a listing before it exists would mark the repo already listed.
     let number = github.add_pull_request("new-work", "trunk", "Discovered by the runtime", false);
+    let (repository, _clone) = register_runtime_repository(runtime.core(), "periodic");
     wait_for_notification(&changes, || {
         runtime
             .core()
@@ -392,13 +394,13 @@ fn runtime_periodic_workers_observe_pull_requests_sources_and_updates_and_notify
 
 #[test]
 fn runtime_shutdown_kills_an_entered_gh_process() {
+    use mergetray_core::test_support::write_executable;
     use mergetray_core::tools::github::GhCli;
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let entered = dir.path().join("entered");
     let script = dir.path().join("gh");
-    std::fs::write(
+    write_executable(
         &script,
         format!(
             "#!/bin/sh\ncase \"$*\" in\n  *pullRequests\\(states:OPEN*)\n    touch '{}'\n    exec sleep 30\n    ;;\n  *defaultBranchRef*)\n    printf '%s' '{{\"data\":{{\"repository\":{{\"defaultBranchRef\":{{\"name\":\"trunk\"}}}}}}}}'\n    ;;\n  *viewer*)\n    printf '%s' '{{\"data\":{{\"viewer\":{{\"login\":\"mona\"}}}}}}'\n    ;;\n  *rate_limit*)\n    printf '5000 5000\\n'\n    ;;\n  *)\n    printf '%s' '{{\"data\":{{}}}}'\n    ;;\nesac\n",
@@ -406,7 +408,6 @@ fn runtime_shutdown_kills_an_entered_gh_process() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut deps = deps(
         Arc::new(FakeGitHub::default()),
         Arc::new(ManualClock::new(Timestamp::from_millis(1))),

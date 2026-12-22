@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn git_calls_ignore_repo_hooks_and_fsmonitor() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt as _;
+        use crate::test_support::write_executable;
 
         let dir = tempfile::tempdir()?;
         let path_env = std::env::var("PATH")?;
@@ -901,11 +901,10 @@ mod tests {
             ])
             .run()?;
         let hook_path = repo.join(".git/hooks/post-checkout");
-        std::fs::write(
+        write_executable(
             &hook_path,
             format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
         )?;
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))?;
 
         let _changed = git.changed_paths(&repo)?;
         let wt = dir.path().join("wt");
@@ -1302,7 +1301,7 @@ mod tests {
     #[test]
     fn isolated_git_config_ignores_global_signing_hooks_and_use_config_only()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt as _;
+        use crate::test_support::write_executable;
 
         let dir = tempfile::tempdir()?;
         let hostile_home = dir.path().join("home");
@@ -1311,11 +1310,10 @@ mod tests {
         std::fs::create_dir_all(&global_hooks)?;
 
         let pre_commit = global_hooks.join("pre-commit");
-        std::fs::write(
+        write_executable(
             &pre_commit,
             "#!/bin/sh\necho 'hostile global hook ran' >&2\nexit 1\n",
         )?;
-        std::fs::set_permissions(&pre_commit, std::fs::Permissions::from_mode(0o755))?;
 
         std::fs::write(
             hostile_home.join(".gitconfig"),

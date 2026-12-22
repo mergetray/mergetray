@@ -73,6 +73,7 @@ impl Core {
     /// One pass over the sources due now. Does nothing once shutdown has begun.
     pub fn poll_sources(&self) -> SourcesPass {
         let mut pass = SourcesPass::default();
+        let mut status_changed = false;
         if self.is_stopping() {
             return pass;
         }
@@ -115,14 +116,19 @@ impl Core {
             let recorded = self
                 .lock()
                 .and_then(|conn| store::record_poll(&conn, source.id, source.updated_at, &status));
-            if let Err(error) = recorded {
-                tracing::error!(source = %source.id, %error, "could not record a source poll");
+            match recorded {
+                Ok(()) => {
+                    if poll.last_error != status.last_error || poll.failures != status.failures {
+                        status_changed = true;
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(source = %source.id, %error, "could not record a source poll");
+                }
             }
         }
-        if pass.changed()
-            && let Some(notify) = &self.deps.on_change
-        {
-            (notify.0)();
+        if pass.changed() || status_changed {
+            self.notify_change();
         }
         pass
     }

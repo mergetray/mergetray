@@ -10,6 +10,8 @@ Open **Settings → General → Keyboard shortcuts** for the in-app reference. O
 
 Use the sidebar to open a stream. If you remember a word from its title or intent, press **/** outside text fields and dialogs, type the word, and press **Return** to open the first result. Once inside a stream, **⌘F** searches visible text in the stream view once you type two or more characters. Expand a section first if you want to search its contents.
 
+To make everything bigger or smaller, press **⌘+** or **⌘-**, or choose **View → Zoom In** or **Zoom Out**. **⌘0** returns to actual size. The zoom applies to every MergeTray window, including undocked panels, and stays after a restart. The Design tab's page keeps its own size.
+
 Press **⌘J** to work through streams that need your attention. When the queue is empty, MergeTray opens Overview. Use **⌘[** to return to the previous view and **⌘]** to go forward again.
 
 To reach a control without a mouse, press **⌘;** and type the label beside it. A hint can activate a button or focus a field or terminal. When a dialog is open, hints apply to that dialog.
@@ -23,6 +25,7 @@ To reach a control without a mouse, press **⌘;** and type the label beside it.
 | Next stream that needs you | ⌘J |
 | Back / forward | ⌘[ / ⌘] |
 | Show or hide the sidebar | ⌘B |
+| Zoom in / out / actual size | ⌘+ or ⌘= / ⌘- / ⌘0 |
 | Toggle Dingus the Oracle (Alpha) | ⌘⇧O |
 | Search stream titles and intents | / |
 | Open the first stream search result | Return |
@@ -46,7 +49,7 @@ Use the tab shortcuts within an open stream. To resize the docked terminal, focu
 | Choose a command or file in a prompt | / or @ |
 | Navigate prompt options | ↑ / ↓ |
 | Accept a prompt option / close the picker | Return or Tab / Esc |
-| Accept a suggested prompt / dismiss it | Tab / Esc |
+| Accept a suggested prompt / dismiss it | Tab or → / Esc |
 | Resize the focused sidebar divider | ← / → |
 | Resize the docked terminal from its divider (hold Shift for larger steps) | ↑ / ↓ |
 | Post or save a review comment / cancel editing | ⌘↩ or ⌃↩ / Esc |

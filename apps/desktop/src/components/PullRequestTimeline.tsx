@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, usePullRequestAvatar } from "../api/queries";
+import { useDispatch, usePullRequestAvatar, useStreamDeviceContext } from "../api/queries";
 import type { CheckRun } from "../bindings/CheckRun";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { ChecksState } from "../bindings/ChecksState";
@@ -27,8 +27,7 @@ import {
   PullRequestIcon,
 } from "./Icons";
 import { Menu } from "./Menu";
-import { Prose } from "./Prose";
-import { githubMarkdown } from "../lib/githubMarkdown";
+import { GitHubProse } from "./GitHubProse";
 import { StatusSpinner } from "./StatusDot";
 
 /** Which open review threads a person kept for an agent to address. */
@@ -176,9 +175,10 @@ export function Avatar({
   /** The avatar's address; the timeline's own when not given. */
   url?: string | undefined;
 }) {
+  const deviceId = useStreamDeviceContext();
   const known = useContext(AvatarUrls);
   const address = url ?? (login === null ? undefined : known[login]);
-  const image = usePullRequestAvatar(address ?? null);
+  const image = usePullRequestAvatar(address ?? null, deviceId);
   const [broken, setBroken] = useState<string | null>(null);
   const src = image.data ?? null;
   return (
@@ -282,7 +282,7 @@ function Thread({ thread }: { thread: ReviewThread }) {
           )}
           <div className="prc-body">
             <b>{thread.author ?? "Someone"}</b>
-            <Prose text={githubMarkdown(thread.body)} />
+            <GitHubProse body={thread.body} />
             {thread.comments > 1 && (
               <span className="prp-time">
                 {thread.comments - 1} {thread.comments === 2 ? "reply" : "replies"}
@@ -382,7 +382,7 @@ function TimelineEntry({
         <Card item={item} verb="commented">
           {item.body !== "" && (
             <div className="prp-card-b">
-              <Prose text={githubMarkdown(item.body)} />
+              <GitHubProse body={item.body} />
             </div>
           )}
         </Card>
@@ -407,7 +407,7 @@ function TimelineEntry({
         >
           {item.body !== "" && (
             <div className="prp-card-b">
-              <Prose text={githubMarkdown(item.body)} />
+              <GitHubProse body={item.body} />
             </div>
           )}
           {threads.length > 0 && (

@@ -204,12 +204,18 @@ fn task_edits_and_restart_preserve_results_and_interrupt_pending_contracts() {
         contract(r#"{"ok":true}"#, "completed", false),
         Some(result_schema()),
     );
-    let refused = h
+    let pi_definition = save_typed(
+        &h,
+        None,
+        r#"reply {"ok":true}"#.to_owned(),
+        Some(result_schema()),
+    );
+    let pi_session = match h
         .dispatch(Action::StartAgentTask {
             stream_id: stream,
             task: mergetray_core::prompts::AgentTask::Definition {
                 number: pull.snapshot.number,
-                definition_id: definition.id,
+                definition_id: pi_definition.id,
                 purpose: mergetray_core::prompts::AgentTaskKind::AddressReview,
                 snapshot: None,
                 comment_ids: Vec::new(),
@@ -218,9 +224,29 @@ fn task_edits_and_restart_preserve_results_and_interrupt_pending_contracts() {
             rows: 24,
             cols: 80,
         })
-        .unwrap_err();
-    assert!(refused.to_string().contains("Pi structured output"));
-    assert!(h.core.stream_detail(stream).unwrap().sessions.is_empty());
+        .unwrap()
+    {
+        ActionOutcome::SessionStarted { session, .. } => *session,
+        other => panic!("expected SessionStarted, got {other:?}"),
+    };
+    wait_until("Pi typed result", || {
+        h.core
+            .session_detail(pi_session.id)
+            .unwrap()
+            .task_result
+            .unwrap()
+            .status
+            == TaskResultStatus::Valid
+    });
+    assert_eq!(
+        h.core
+            .session_detail(pi_session.id)
+            .unwrap()
+            .task_result
+            .unwrap()
+            .value,
+        Some(serde_json::json!({"ok": true}))
+    );
     let session = start_typed(&h, stream, pull.snapshot.number, &definition);
     wait_until("typed result", || {
         h.core

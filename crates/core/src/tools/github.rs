@@ -376,8 +376,9 @@ pub trait GitHub: Send + Sync + Debug {
             detail: format!("This GitHub adapter cannot read {path}."),
         })
     }
-    /// An avatar image's bytes, from an address GitHub gave as an `avatarUrl`.
-    fn avatar(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+    /// An image's bytes from an https address: an `avatarUrl` GitHub gave, or
+    /// an image in a comment. The caller checks the address first.
+    fn image(&self, url: &str) -> Result<Vec<u8>, SourceError> {
         Err(SourceError::Parse {
             detail: format!("This GitHub adapter cannot fetch {url}."),
         })
@@ -390,6 +391,12 @@ pub trait GitHub: Send + Sync + Debug {
         }
     }
 }
+
+/// The largest image [`GitHub::image`] downloads: larger than any comment
+/// image GitHub would show inline.
+pub(crate) const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// How long [`GitHub::image`] waits for an image.
+const IMAGE_TIMEOUT_SECONDS: u64 = 10;
 
 /// How many open pull requests a repository listing returns at most.
 pub const OPEN_PULL_REQUEST_LIMIT: u32 = 200;
@@ -1239,9 +1246,14 @@ impl GitHub for GhCli {
         Ok(children)
     }
 
-    fn avatar(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+    fn image(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+        // `gh api` sends the user's token only to GitHub's own hosts. Comment
+        // images can come from any server, so the download stops as soon as
+        // it passes the size limit, and a slow server gives up sooner.
         self.invocation()?
             .args(["api", url])
+            .max_stdout(MAX_IMAGE_BYTES)
+            .timeout(Duration::from_secs(IMAGE_TIMEOUT_SECONDS))
             .run_bytes()
             .map_err(|source| classify_failure(url, source))
     }
@@ -2135,7 +2147,7 @@ fn classify_gh_auth(success: bool, stdout: &str, stderr: &str) -> crate::setup::
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::write_executable;
 
     use serde_json::json;
 
@@ -2146,11 +2158,10 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             "#!/bin/sh\ncat > \"$0.body\"\nprintf 'Comment refused' >&2\nexit 7\n",
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").unwrap();
         let body = "🦀".repeat(65_000) + "\nReview: `value` $HOME\n";
@@ -2170,7 +2181,7 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.calls"
@@ -2199,7 +2210,6 @@ case "$mode:$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let cloned = gh.clone();
         let path = "repos/acme/widgets/releases?per_page=30";
@@ -2227,7 +2237,7 @@ esac
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 mode=$(cat "$0.mode")
@@ -2260,7 +2270,6 @@ case "$mode" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let path = "repos/acme/widgets/releases?per_page=30";
 
@@ -2305,7 +2314,7 @@ esac
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 case "$*" in
@@ -2315,7 +2324,6 @@ case "$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         let page = |head: &str, checks| {
@@ -2506,7 +2514,7 @@ esac
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let program = dir.join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "---" >> "$0.calls"
@@ -2543,7 +2551,6 @@ case "$mode:$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         Ok(program)
     }
 
@@ -2653,7 +2660,7 @@ esac
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.calls"
@@ -2684,7 +2691,6 @@ case "$1:$2:$mode" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let cloned = gh.clone();
         let calls_path = dir.path().join("gh.calls");
@@ -2776,7 +2782,7 @@ esac
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let program = dir.join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "---" >> "$0.calls"
@@ -2800,7 +2806,6 @@ case "$mode:$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         Ok(program)
     }
 
@@ -2884,7 +2889,7 @@ esac
         let program = dir.path().join("gh");
         let calls_path = dir.path().join("gh.calls");
         let mode_path = dir.path().join("gh.mode");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "---" >> "$0.calls"
@@ -2906,7 +2911,6 @@ case "$mode" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program.clone()), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         let count_calls = || -> usize {
@@ -2990,7 +2994,7 @@ esac
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
         let calls_path = dir.path().join("gh.calls");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 for arg in "$@"; do
@@ -2999,7 +3003,6 @@ done
 printf '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}\n'
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         gh.resolve_review_thread(&repo, "@/etc/passwd")?;
@@ -3026,7 +3029,7 @@ printf '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}\n'
         let program = dir.path().join("gh");
         let args_path = dir.path().join("gh.args");
         let stdin_path = dir.path().join("gh.stdin");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 : > "$0.args"
@@ -3037,7 +3040,6 @@ cat > "$0.stdin"
 printf 'https://github.com/acme/widgets/pull/42\n'
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         let body = "--flag-like-body\n\nLine 2 with secret-details";
@@ -3078,7 +3080,7 @@ printf 'https://github.com/acme/widgets/pull/42\n'
         let program = dir.path().join("gh");
         let args_path = dir.path().join("gh.args");
         let stdin_path = dir.path().join("gh.stdin");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 : > "$0.args"
@@ -3096,7 +3098,6 @@ case "$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         let reply_id = gh.reply_to_review_thread(&repo, "PRRT_1", "@/etc/passwd\nLine 2")?;
@@ -3158,11 +3159,10 @@ esac
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--no-refresh\" ]; then\n    echo 'unknown flag: --no-refresh' >&2\n    exit 1\n  fi\ndone\necho 'Logged in to github.com'\nexit 0\n",
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         assert_eq!(
             gh.cli_status().auth,

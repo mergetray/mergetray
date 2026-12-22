@@ -9,6 +9,8 @@ export function StreamTreeLabel({
   showNextAction,
   trainUp = false,
   trainDown = false,
+  deviceLabel = null,
+  offlineDevice = null,
   onClick,
   onContextMenu,
   children,
@@ -17,23 +19,32 @@ export function StreamTreeLabel({
   showNextAction: boolean;
   trainUp?: boolean;
   trainDown?: boolean;
+  /** Small device tag for non-local streams; null for local streams. */
+  deviceLabel?: string | null;
+  /** Host name when this stream's machine is offline; null otherwise. */
+  offlineDevice?: string | null;
   onClick: MouseEventHandler<HTMLButtonElement>;
   onContextMenu?: MouseEventHandler<HTMLButtonElement>;
   children?: ReactNode;
 }) {
   const { stream, status } = summary;
-  const unread = status.unreadSources.length > 0;
-  const activeYours = status.involvement === "yours" && status.snooze.effective === null;
+  const offline = offlineDevice !== null;
+  const offlineLabel = offline ? `${offlineDevice} is offline` : null;
+  const unread = !offline && status.unreadSources.length > 0;
+  const activeYours =
+    !offline && status.involvement === "yours" && status.snooze.effective === null;
   const awaitingInput = activeYours && isAwaitingInput(status);
   const needsYou = activeYours && status.group === "needs_you";
-  const working = status.execution.some(({ state }) => state === "starting" || state === "working");
-  const nextMove = nextMoveOf(summary);
+  const working =
+    !offline && status.execution.some(({ state }) => state === "starting" || state === "working");
+  const nextMove = offline ? null : nextMoveOf(summary);
+  const detailText = offlineLabel ?? nextMove ?? "";
   return (
     <button
       type="button"
       className="tree-label"
-      aria-label={`${stream.title}${unread ? ", unread" : ""}${needsYou ? ", needs you" : ""}${working ? ", agent working" : ""}. ${nextMove ?? ""}`}
-      title={`${unread ? "Unread · " : ""}${needsYou ? "Needs you · " : ""}${working ? "Agent working · " : ""}${nextMove ?? ""}`}
+      aria-label={`${stream.title}${deviceLabel !== null ? `, on ${deviceLabel}` : ""}${unread ? ", unread" : ""}${needsYou ? ", needs you" : ""}${working ? ", agent working" : ""}. ${detailText}`}
+      title={`${deviceLabel !== null ? `${deviceLabel} · ` : ""}${unread ? "Unread · " : ""}${needsYou ? "Needs you · " : ""}${working ? "Agent working · " : ""}${detailText}`}
       onClick={onClick}
       onContextMenu={onContextMenu}
     >
@@ -42,7 +53,9 @@ export function StreamTreeLabel({
           .filter(Boolean)
           .join(" ")}
       >
-        {awaitingInput ? (
+        {offline ? (
+          <span className="tree-dot-empty" aria-hidden />
+        ) : awaitingInput ? (
           <StatusDot tone="warning" pulse />
         ) : working ? (
           <StatusSpinner label="Agent working" />
@@ -63,10 +76,18 @@ export function StreamTreeLabel({
       </span>
       <span className="tree-text">
         <span className="truncate">{stream.title}</span>
-        {showNextAction && nextMove !== null && (
-          <span className="tree-next truncate">{nextMove}</span>
+        {offlineLabel !== null ? (
+          <span className="tree-next tree-offline truncate">{offlineLabel}</span>
+        ) : (
+          showNextAction &&
+          nextMove !== null && <span className="tree-next truncate">{nextMove}</span>
         )}
       </span>
+      {deviceLabel !== null && (
+        <span className="tree-device" title={offlineLabel ?? `On ${deviceLabel}`}>
+          {deviceLabel}
+        </span>
+      )}
       {stream.note !== null && (
         <span className="tree-note" title={stream.note.text}>
           <NoteIcon />

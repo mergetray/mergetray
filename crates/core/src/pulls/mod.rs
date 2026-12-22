@@ -4,6 +4,7 @@
 mod actions;
 pub(crate) mod agent_review;
 mod avatars;
+mod comment_images;
 mod draft;
 mod order;
 pub(crate) mod parse;
@@ -13,6 +14,7 @@ pub(crate) mod store;
 use std::collections::BTreeMap;
 
 pub(crate) use avatars::AvatarCache;
+pub(crate) use comment_images::CommentImageCache;
 pub(crate) use order::ObservationOrder;
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +27,10 @@ use crate::time::Timestamp;
 
 pub use actions::SyncReport;
 pub(crate) use actions::SyncSchedule;
-pub use draft::PullRequestDraft;
+pub(crate) use draft::{
+    PREPARE_PULL_REQUEST_INSTRUCTIONS, prepare_pull_request_schema, pull_request_preparation,
+};
+pub use draft::{PullRequestDraft, PullRequestPreparation, PullRequestPreparationStatus};
 
 text_enum!(
     PullRequestState {

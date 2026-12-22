@@ -7,7 +7,13 @@ import { startedReviewSession } from "../lib/reviewSession";
 import { hasSessionDraft, useSessionDraft } from "./useSessionDraft";
 
 import { apiErrorOf } from "../api";
-import { useDiagnostics, useDispatch, useSettings, useStreamCode } from "../api/queries";
+import {
+  useDiagnostics,
+  useDispatch,
+  useSettings,
+  useStreamCode,
+  useStreamDeviceContext,
+} from "../api/queries";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { RepositoryCommand } from "../bindings/RepositoryCommand";
 import type { SessionId } from "../bindings/SessionId";
@@ -598,7 +604,8 @@ function NewSession({
   // Its own mutation too: the Type saves as soon as it's picked.
   const setKind = useDispatch();
   const trust = useRepositoryAgentConfigPrompt();
-  const settings = useSettings();
+  const deviceId = useStreamDeviceContext();
+  const settings = useSettings(deviceId);
   const tools = useDiagnostics().data?.tools;
   const { stream } = detail.summary;
   const moving = waitingOnRepositoryMove(repositoryMoveOf(move), stream.repositoryId);

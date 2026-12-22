@@ -147,6 +147,8 @@ impl Action {
             | Action::RegisterRepository { .. }
             | Action::RemoveRepository { .. }
             | Action::SetRepositoryCommands { .. }
+            | Action::SetRepositoryServers { .. }
+            | Action::RediscoverPreviewServers { .. }
             | Action::SetRepositoryAgentConfigTrust { .. }
             | Action::SetRepositoryExcludedFiles { .. }
             | Action::SuggestSessionFollowUp { .. }
@@ -192,6 +194,7 @@ impl Action {
             | Action::UpdatePullRequest { stream_id, .. }
             | Action::CommitChanges { stream_id, .. }
             | Action::StageFiles { stream_id, .. }
+            | Action::EditPageStyles { stream_id, .. }
             | Action::UnstageFiles { stream_id, .. }
             | Action::EditContext { stream_id, .. }
             | Action::AcceptContextEdits { stream_id, .. }
@@ -204,12 +207,14 @@ impl Action {
             | Action::UseLocalCheckout { stream_id, .. }
             | Action::ReleaseEnvironment { stream_id, .. }
             | Action::RunRepositoryCommand { stream_id, .. }
+            | Action::StartPreview { stream_id, .. }
             | Action::OpenTerminal { stream_id, .. }
             | Action::SetUpPreview { stream_id, .. }
             | Action::StartAgentTask { stream_id, .. }
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
             | Action::LinkPullRequest { stream_id, .. }
+            | Action::PreparePullRequest { stream_id, .. }
             | Action::CreatePullRequest { stream_id, .. }
             | Action::MergePullRequest { stream_id, .. }
             | Action::DismissReviewThreads { stream_id, .. }
@@ -428,7 +433,7 @@ impl Action {
                     ..HUMAN
                 }
             }
-            Action::TrackPullRequest { .. } => Policy {
+            Action::TrackPullRequest { .. } | Action::NameSession { .. } => Policy {
                 sync: true,
                 human: false,
                 ..HUMAN

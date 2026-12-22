@@ -602,7 +602,7 @@ fn non_github_remotes_register_as_local_repositories_and_create_worktrees() {
 }
 
 fn git_logging_harness() -> (Harness, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
+    use mergetray_core::test_support::write_executable;
 
     let wrapper_dir = tempfile::tempdir().unwrap();
     let log_path = wrapper_dir.path().join("git.log");
@@ -615,7 +615,7 @@ fn git_logging_harness() -> (Harness, PathBuf) {
         .map(|dir| dir.join("git"))
         .find(|candidate| candidate.is_file())
         .unwrap();
-    std::fs::write(
+    write_executable(
         &wrapper_path,
         format!(
             "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
@@ -624,7 +624,6 @@ fn git_logging_harness() -> (Harness, PathBuf) {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
     core_deps.tools.set_git_executable(wrapper_path);
     let core = Arc::new(Core::open_in_memory(core_deps).unwrap());
     let harness = Harness {
@@ -857,9 +856,6 @@ fn failed_terminal_spawn_leaves_no_orphan_row_and_instant_exit_is_recorded() {
             repository_id: fixture.repository,
             launch_command: "true".to_owned(),
             checks_command: String::new(),
-            preview_command: String::new(),
-            preview_teardown_command: String::new(),
-            preview_url: String::new(),
         })
         .unwrap();
     let stream = h.create("Fast exit", Some(fixture.repository), None);

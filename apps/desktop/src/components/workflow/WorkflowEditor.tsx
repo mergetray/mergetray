@@ -7,7 +7,7 @@ import {
   queryKeys,
   useRepositories,
   useTriggers,
-  useStreams,
+  useLocalStreams,
   useWorkflows,
   useAttachedWorkflows,
   useSharedNodes,
@@ -180,7 +180,7 @@ function WorkflowEditor({
     );
   const repositories = useRepositories();
   const triggers = useTriggers();
-  const streams = useStreams();
+  const streams = useLocalStreams();
 
   const validation = useWorkflowValidation(definition);
   const problems = validation.data ?? [];
@@ -348,7 +348,11 @@ function WorkflowEditor({
         if (dirty && editable) save();
       }}
     >
-      <header className="main-toolbar stream-toolbar workflow-toolbar" data-tauri-drag-region>
+      {/* "deep", like the stream's header: anywhere that isn't a control drags and zooms the window. */}
+      <header
+        className="main-toolbar stream-toolbar workflow-toolbar"
+        data-tauri-drag-region="deep"
+      >
         {chrome}
         <div className="stream-heading-row">
           <h1 className="stream-title" title={definition.name}>

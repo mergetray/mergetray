@@ -144,12 +144,14 @@ fn removing_an_unused_repository_deletes_the_record_and_keeps_the_local_clone() 
     let ActionOutcome::RepositoryRemoved {
         repository,
         archived_streams_removed,
+        worktrees_removed,
     } = outcome
     else {
         panic!("expected RepositoryRemoved, got {outcome:?}");
     };
     assert_eq!(repository.id, fixture.repository);
     assert_eq!(archived_streams_removed, 0);
+    assert_eq!(worktrees_removed, 0);
 
     assert!(h.core.list_repositories().unwrap().is_empty());
     assert!(
@@ -911,6 +913,156 @@ fn removing_a_repository_refuses_while_queued_routine_run_targets_it() {
     let _removed = remove_repository(&h, repo_a.repository, false).unwrap();
 }
 
+/// A worktree of the clone at `path` that no stream knows about, with uncommitted work.
+fn dirty_stray_worktree(fixture: &CloneFixture, path: &Path, branch: &str) {
+    git(
+        &fixture.clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(path.join("draft.txt"), "unsaved").unwrap();
+}
+
+#[test]
+fn removing_a_repository_deletes_its_worktrees_in_mergetrays_folder() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+
+    // An archived stream whose worktree was kept because of uncommitted changes.
+    let stream = h.create("Kept worktree", Some(fixture.repository), None);
+    let ActionOutcome::EnvironmentReady { environment, .. } = h
+        .dispatch(Action::EnsureEnvironment { stream_id: stream })
+        .unwrap()
+    else {
+        panic!("expected EnvironmentReady");
+    };
+    let kept = PathBuf::from(&environment.path);
+    std::fs::write(kept.join("draft.txt"), "unsaved").unwrap();
+    archive(&h, stream);
+    assert!(kept.exists(), "a dirty worktree survives archiving");
+
+    // A worktree in MergeTray's folder that no stream uses.
+    let orphan = h.worktrees.path().join("acme-widgets").join("orphan");
+    dirty_stray_worktree(&fixture, &orphan, "orphan");
+
+    // A worktree of the user's own, outside MergeTray's folder.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = elsewhere.path().join("mine");
+    dirty_stray_worktree(&fixture, &outside, "mine");
+
+    let ActionOutcome::RepositoryRemoved {
+        worktrees_removed, ..
+    } = remove_repository(&h, fixture.repository, false).unwrap()
+    else {
+        panic!("expected RepositoryRemoved");
+    };
+    assert_eq!(worktrees_removed, 2);
+    assert!(!kept.exists(), "the archived stream's worktree is deleted");
+    assert!(!orphan.exists(), "the orphaned worktree is deleted");
+    assert!(
+        outside.join("draft.txt").exists(),
+        "worktrees outside MergeTray's folder are never touched"
+    );
+    let listed = git_output(&fixture.clone, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains("orphan"), "{listed}");
+    assert!(listed.contains("mine"), "{listed}");
+    // Branches stay in the clone.
+    let branches = git_output(&fixture.clone, &["branch", "--list", "orphan"]);
+    assert!(branches.contains("orphan"), "{branches}");
+    assert!(fixture.clone.exists());
+}
+
+#[test]
+fn removing_a_repository_with_a_missing_clone_still_deletes_its_stream_worktrees() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Kept worktree", Some(fixture.repository), None);
+    let ActionOutcome::EnvironmentReady { environment, .. } = h
+        .dispatch(Action::EnsureEnvironment { stream_id: stream })
+        .unwrap()
+    else {
+        panic!("expected EnvironmentReady");
+    };
+    let kept = PathBuf::from(&environment.path);
+    std::fs::write(kept.join("draft.txt"), "unsaved").unwrap();
+    archive(&h, stream);
+    std::fs::remove_dir_all(&fixture.clone).unwrap();
+
+    let ActionOutcome::RepositoryRemoved {
+        worktrees_removed, ..
+    } = remove_repository(&h, fixture.repository, false).unwrap()
+    else {
+        panic!("expected RepositoryRemoved");
+    };
+    assert_eq!(worktrees_removed, 1);
+    assert!(!kept.exists());
+}
+
+#[test]
+fn removing_a_repository_puts_worktrees_back_when_the_removal_fails() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Kept worktree", Some(fixture.repository), None);
+    let ActionOutcome::EnvironmentReady { environment, .. } = h
+        .dispatch(Action::EnsureEnvironment { stream_id: stream })
+        .unwrap()
+    else {
+        panic!("expected EnvironmentReady");
+    };
+    let kept = PathBuf::from(&environment.path);
+    std::fs::write(kept.join("draft.txt"), "unsaved").unwrap();
+    archive(&h, stream);
+
+    // Break context-image cleanup so the removal's transaction fails after
+    // the worktrees have been set aside.
+    let picked = tempfile::tempdir().unwrap();
+    let shot = picked.path().join("shot.png");
+    std::fs::write(&shot, b"png").unwrap();
+    let ActionOutcome::ContextImageAdded { path: stored, .. } = h
+        .dispatch(Action::AddContextImage {
+            stream_id: stream,
+            path: shot.to_str().unwrap().to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("expected ContextImageAdded");
+    };
+    let bad_entry = Path::new(&stored).parent().unwrap().to_path_buf();
+    std::fs::remove_dir_all(&bad_entry).unwrap();
+    std::fs::write(&bad_entry, b"not a directory").unwrap();
+
+    let _error = remove_repository(&h, fixture.repository, true).unwrap_err();
+    assert_eq!(h.core.list_repositories().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(kept.join("draft.txt")).unwrap(),
+        "unsaved",
+        "the worktree and its uncommitted work are back where they were"
+    );
+    let status = git_output(&kept, &["status", "--porcelain"]);
+    assert!(status.contains("draft.txt"), "{status}");
+    let listed = git_output(&fixture.clone, &["worktree", "list", "--porcelain"]);
+    assert!(
+        listed.contains(kept.file_name().unwrap().to_str().unwrap()),
+        "git still knows the worktree: {listed}"
+    );
+
+    std::fs::remove_file(&bad_entry).unwrap();
+    let ActionOutcome::RepositoryRemoved {
+        worktrees_removed, ..
+    } = remove_repository(&h, fixture.repository, true).unwrap()
+    else {
+        panic!("expected RepositoryRemoved");
+    };
+    assert_eq!(worktrees_removed, 1);
+    assert!(!kept.exists());
+}
+
 #[test]
 fn removing_a_repository_refuses_while_archived_stream_has_running_terminal() {
     let h = harness();
@@ -1132,7 +1284,7 @@ fn purging_archived_parent_recomputes_surviving_child_parent_relation() {
 
 #[test]
 fn a_stream_cant_move_while_its_worktree_is_being_prepared() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use mergetray_core::test_support::write_executable;
     let h = harness();
     let first = h.register_clone("prepare-first");
     let second = h.register_clone("prepare-second");
@@ -1144,7 +1296,7 @@ fn a_stream_cant_move_while_its_worktree_is_being_prepared() {
     let started = dir.path().join("started");
     let gate = dir.path().join("gate");
     let wrapper = dir.path().join("upload-pack");
-    std::fs::write(
+    write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -f '{}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\nexec git-upload-pack \"$@\"\n",
@@ -1153,7 +1305,6 @@ fn a_stream_cant_move_while_its_worktree_is_being_prepared() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     git(
         &first.clone,
         &[

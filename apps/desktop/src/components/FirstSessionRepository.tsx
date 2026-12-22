@@ -8,7 +8,7 @@ import {
   type RefObject,
 } from "react";
 
-import { useRepositories, type useDispatch } from "../api/queries";
+import { useRepositories, useStreamDeviceContext, type useDispatch } from "../api/queries";
 import type { Repository } from "../bindings/Repository";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { StreamDetail } from "../bindings/StreamDetail";
@@ -41,7 +41,8 @@ export function FirstSessionRepository({
   dispatch: ReturnType<typeof useDispatch>;
   launching?: boolean;
 }) {
-  const repositories = useRepositories();
+  const deviceId = useStreamDeviceContext();
+  const repositories = useRepositories(deviceId);
   const [adding, setAdding] = useState(false);
   if (!canChangeRepository(detail) && !launching) return null;
   const { stream } = detail.summary;
@@ -71,9 +72,13 @@ export function FirstSessionRepository({
       repositories={all}
       disabled={launching || dispatch.isPending}
       onPick={move}
-      onAdd={() => {
-        setAdding(true);
-      }}
+      onAdd={
+        deviceId === undefined
+          ? () => {
+              setAdding(true);
+            }
+          : null
+      }
     />
   );
   return (
@@ -121,7 +126,7 @@ interface ChooserProps {
   repositories: readonly Repository[];
   disabled: boolean;
   onPick: (repositoryId: RepositoryId | null) => void;
-  onAdd: () => void;
+  onAdd: (() => void) | null;
 }
 
 /** The repository's name in the heading, and the list it opens. */
@@ -284,31 +289,35 @@ function ChooserList({
           })
         )}
       </div>
-      <div className="repository-chooser-actions">
-        <button
-          type="button"
-          className="repository-chooser-action"
-          onClick={() => {
-            close();
-            onAdd();
-          }}
-        >
-          <PlusIcon className="repository-chooser-icon" />
-          Add repository…
-        </button>
-        {currentId !== null && (
-          <button
-            type="button"
-            className="repository-chooser-action"
-            onClick={() => {
-              pick(null);
-            }}
-          >
-            <CloseIcon className="repository-chooser-icon" />
-            Don’t use a repository
-          </button>
-        )}
-      </div>
+      {(onAdd !== null || currentId !== null) && (
+        <div className="repository-chooser-actions">
+          {onAdd !== null && (
+            <button
+              type="button"
+              className="repository-chooser-action"
+              onClick={() => {
+                close();
+                onAdd();
+              }}
+            >
+              <PlusIcon className="repository-chooser-icon" />
+              Add repository…
+            </button>
+          )}
+          {currentId !== null && (
+            <button
+              type="button"
+              className="repository-chooser-action"
+              onClick={() => {
+                pick(null);
+              }}
+            >
+              <CloseIcon className="repository-chooser-icon" />
+              Don’t use a repository
+            </button>
+          )}
+        </div>
+      )}
     </>
   );
 }

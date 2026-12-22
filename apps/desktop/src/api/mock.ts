@@ -4,7 +4,11 @@ import type { WorkflowDefinition } from "../bindings/WorkflowDefinition";
 import type { ApprovalLevel } from "../bindings/ApprovalLevel";
 import type { StreamWorkflowInstance } from "../bindings/StreamWorkflowInstance";
 import type { StreamWorkflowView } from "../bindings/StreamWorkflowView";
-import type { StreamPreview } from "../bindings/StreamPreview";
+import type { RepositoryServer } from "../bindings/RepositoryServer";
+import type { ServerId } from "../bindings/ServerId";
+import type { ServerSpec } from "../bindings/ServerSpec";
+import type { ServerState } from "../bindings/ServerState";
+import type { StreamPreviews } from "../bindings/StreamPreviews";
 import { mockPreviewBridge } from "./mockPreviewBridge";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { CodeReview } from "../bindings/CodeReview";
@@ -28,6 +32,7 @@ import type { SetupTarget } from "../bindings/SetupTarget";
 import type { ToolAuthStatus } from "../bindings/ToolAuthStatus";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionAction } from "../bindings/SessionAction";
+import type { PullRequestPreparation } from "../bindings/PullRequestPreparation";
 import type { ReadSource } from "../bindings/ReadSource";
 import type { SessionDetail } from "../bindings/SessionDetail";
 /**
@@ -166,6 +171,7 @@ let deviceIdentity: DeviceIdentity = {
 };
 let remoteAccessState: RemoteAccessState = {
   config: { enabled: false, port: 47323, updatedAt: 0 },
+  hostStatus: { state: "disabled" },
   activePairingCode: null,
   pairedDevices: [],
   remoteHosts: [],
@@ -306,6 +312,7 @@ function taskDefinition(task: PullTask): TaskDefinition {
 }
 
 const environments = new Map<string, Environment>();
+const pullRequestPreparations = new Map<string, PullRequestPreparation>();
 /** Worktrees no stream knows, for the Worktrees page. */
 let strayWorktrees: WorktreeEntry[] = [];
 let seededStrays = false;
@@ -318,16 +325,19 @@ interface MockTerminal {
   setupTarget?: SetupTarget;
 }
 const terminals: MockTerminal[] = [];
-/** The terminal serving each stream's preview. */
-const previews = new Map<StreamId, string>();
-const previewOwnership = new Set<StreamId>();
+/** The terminal serving each server in each stream, by `previewKey`. */
+const previews = new Map<string, string>();
+const previewOwnership = new Set<string>();
+const previewKey = (streamId: StreamId, serverId: ServerId) => `${streamId} ${serverId}`;
 /** Stands in for a dev server's page; the browser preview runs no servers. */
-const MOCK_PREVIEW_URL = `data:text/html,${encodeURIComponent(
-  `<!doctype html><script>(${mockPreviewBridge.toString()})()</script><title>Preview</title><body style='font:16px system-ui;display:grid;place-items:center;height:100vh;margin:0;background:#f4f1ea'><main><h1>Widgets</h1><p>A stand-in for the stream's dev server.</p><button onclick="this.textContent='Clicked'">Click me</button></main>`,
-)}`;
+function mockPreviewUrl(name: string) {
+  return `data:text/html,${encodeURIComponent(
+    `<!doctype html><script>(${mockPreviewBridge.toString()})()</script><title>${name}</title><body style='font:16px system-ui;display:grid;place-items:center;height:100vh;margin:0;background:#f4f1ea'><main><h1>${name}</h1><p>A stand-in for the stream's dev server.</p><button onclick="this.textContent='Clicked'">Click me</button></main>`,
+  )}`;
+}
 
-function runningPreview(streamId: StreamId): MockTerminal | undefined {
-  const id = previews.get(streamId);
+function runningPreview(streamId: StreamId, serverId: ServerId): MockTerminal | undefined {
+  const id = previews.get(previewKey(streamId, serverId));
   return terminals.find((t) => t.session.id === id && t.session.endedAt === null);
 }
 
@@ -339,33 +349,90 @@ function repositoryOf(streamId: StreamId) {
     ?.repository;
 }
 
-function mockPreview(streamId: StreamId): StreamPreview {
-  const running = runningPreview(streamId);
-  if (running) return { state: "running", terminalId: running.session.id, url: MOCK_PREVIEW_URL };
-  if (previewOwnership.has(streamId))
+function serversOf(repositoryId: string | null | undefined): RepositoryServer[] {
+  return repositories.find((view) => view.repository.id === repositoryId)?.servers ?? [];
+}
+
+function mockServerState(streamId: StreamId, server: RepositoryServer): ServerState {
+  const key = previewKey(streamId, server.id);
+  const running = runningPreview(streamId, server.id);
+  if (running)
+    return { state: "running", terminalId: running.session.id, url: mockPreviewUrl(server.name) };
+  if (previewOwnership.has(key))
     return {
       state: "cleanup_required",
-      teardownCommand: repositoryOf(streamId)?.previewTeardownCommand ?? "",
-      terminalId: previews.get(streamId) ?? null,
+      teardownCommand: server.teardownCommand,
+      terminalId: previews.get(key) ?? null,
       detail: "The preview process ended. Stop the preview to clean up its resources.",
     };
-  const repository = repositoryOf(streamId);
-  if (!repository) return { state: "not_configured" };
-  if (repository.previewCommand)
-    return { state: "stopped", terminalId: previews.get(streamId) ?? null };
-  const setup = previewSetups.get(repository.id);
-  if (setup?.working) {
-    const session = mockSessions.find((item) => item.session.id === setup.sessionId);
-    return {
-      state: "setting_up",
-      sessionId: setup.sessionId,
-      streamId: session?.session.streamId ?? streamId,
-    };
-  }
-  if (repository.previewUnavailable)
-    return { state: "unavailable", reason: repository.previewUnavailable };
-  return { state: "not_configured" };
+  return { state: "stopped", terminalId: previews.get(key) ?? null };
 }
+
+function mockPreviews(streamId: StreamId): StreamPreviews {
+  const repository = repositoryOf(streamId);
+  const servers = serversOf(repository?.id).map((server) => ({
+    server: { ...server },
+    archived: false,
+    state: mockServerState(streamId, server),
+  }));
+  if (!repository) return { setup: { state: "not_configured" }, servers };
+  const setup = previewSetups.get(repository.id);
+  const working = setup?.working
+    ? {
+        sessionId: setup.sessionId,
+        streamId:
+          mockSessions.find((item) => item.session.id === setup.sessionId)?.session.streamId ??
+          streamId,
+      }
+    : null;
+  // Saved servers stay startable while an agent works them out again.
+  if (servers.length > 0) return { setup: { state: "ready", rediscovering: working }, servers };
+  if (working) return { setup: { state: "setting_up", ...working }, servers };
+  if (repository.previewUnavailable)
+    return { setup: { state: "unavailable", reason: repository.previewUnavailable }, servers };
+  return { setup: { state: "not_configured" }, servers };
+}
+
+/** Saves `specs` as the repository's servers, keeping ids by id, then by name. */
+function saveMockServers(view: RepositoryView, specs: ServerSpec[]) {
+  const names = new Set<string>();
+  for (const spec of specs) {
+    const name = spec.name.trim();
+    if (!name) fail({ kind: "invalid", message: "Every server needs a name." });
+    if (names.has(name.toLowerCase()))
+      fail({
+        kind: "invalid",
+        message: `Two servers are named "${name}". Give each its own name.`,
+      });
+    names.add(name.toLowerCase());
+    if (!spec.command.trim())
+      fail({ kind: "invalid", message: `The "${name}" server has no command.` });
+    const url = spec.url.trim();
+    if (url !== "" && !/^https?:\/\/./.test(url))
+      fail({
+        kind: "invalid",
+        message: `The "${name}" server's URL must be an http:// or https:// address.`,
+      });
+  }
+  const used = new Set<string>();
+  view.servers = specs.map((spec) => {
+    const name = spec.name.trim();
+    const match =
+      view.servers.find((server) => server.id === spec.id && !used.has(server.id)) ??
+      view.servers.find((server) => server.name === name && !used.has(server.id));
+    const id = match?.id ?? crypto.randomUUID();
+    used.add(id);
+    return {
+      id,
+      name,
+      command: spec.command.trim(),
+      teardownCommand: spec.teardownCommand.trim(),
+      url: spec.url.trim() || (match?.url ?? ""),
+    };
+  });
+  if (view.servers.length > 0) view.repository.previewUnavailable = "";
+}
+
 /** Where each agent is; a setup terminal "installs" one. */
 const mockAgents: AgentTools = {
   codex: null,
@@ -2420,6 +2487,21 @@ function seedTheirPullRequest(
         }),
         mockEvent({
           kind: "comment",
+          actor: "coderabbitai",
+          actorIsBot: true,
+          editedAt: new Date(now - 3_420_000).toISOString(),
+          occurredAt: new Date(now - 3_430_000).toISOString(),
+          body: [
+            "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->",
+            "",
+            "> [!NOTE]",
+            '> <picture><source media="(prefers-color-scheme: dark)" srcset="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-dark.gif"><source media="(prefers-color-scheme: light)" srcset="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-light.gif"><img width="491" alt="CodeRabbit ASCII loading animation" src="https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-light.gif"></picture>',
+            "> ",
+            "> Currently processing new changes in this PR. This may take a few minutes, please wait...",
+          ].join("\n"),
+        }),
+        mockEvent({
+          kind: "comment",
           actor: "vercel",
           actorIsBot: true,
           editedAt: new Date(now - 3_000_000).toISOString(),
@@ -2819,6 +2901,8 @@ function mockStatus(stream: Stream): StreamStatus {
             author: pr.author,
             viewerIsAuthor: pr.viewerIsAuthor,
             state: pr.state,
+            headBranch: pr.headBranch,
+            baseBranch: pr.baseBranch,
             checks: pr.checks,
             reviewDecision: pr.reviewDecision,
             approvedBy: pr.approvedBy,
@@ -3426,6 +3510,9 @@ function execute(action: Action, notify = true): ActionOutcome {
         remoteAccessState = {
           ...remoteAccessState,
           config: { enabled: action.enabled, port: nextPort, updatedAt: Date.now() },
+          hostStatus: action.enabled
+            ? { state: "listening", address: `100.64.0.1:${String(nextPort)}` }
+            : { state: "disabled" },
           activePairingCode: action.enabled ? remoteAccessState.activePairingCode : null,
         };
         return { type: "remote_access_config_saved", config: { ...remoteAccessState.config } };
@@ -3539,13 +3626,10 @@ function execute(action: Action, notify = true): ActionOutcome {
           checksCommand: "",
           excludedFiles: [],
           mergeMethod: null,
-          previewCommand: "",
-          previewTeardownCommand: "",
-          previewUrl: "",
           previewUnavailable: "",
           agentConfigTrusted: null,
         };
-        repositories.push({ repository, health: "ok", codexConfigTrusted: false });
+        repositories.push({ repository, health: "ok", codexConfigTrusted: false, servers: [] });
         return { type: "repository_registered", repository };
       }
       case "remove_repository": {
@@ -3601,6 +3685,18 @@ function execute(action: Action, notify = true): ActionOutcome {
         const archived = streams.filter(
           (stream) => stream.repositoryId === action.repositoryId && stream.attention === "done",
         );
+        // Every worktree of the repository in MergeTray's folder goes, changes and all.
+        const keptWorktrees = archived.filter((stream) => {
+          const environment = environments.get(stream.id);
+          return environment?.state === "active" && environment.kind === "worktree";
+        }).length;
+        const strayCount = strayWorktrees.filter(
+          (entry) => entry.repositoryId === action.repositoryId && entry.kind === "orphaned",
+        ).length;
+        strayWorktrees = strayWorktrees.filter(
+          (entry) => entry.repositoryId !== action.repositoryId,
+        );
+        const worktreesRemoved = keptWorktrees + strayCount;
         let archivedStreamsRemoved = 0;
         if (action.removeArchivedStreams) {
           const removedIds = new Set(archived.map((stream) => stream.id));
@@ -3633,6 +3729,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           type: "repository_removed",
           repository: { ...view.repository },
           archivedStreamsRemoved,
+          worktreesRemoved,
         };
       }
       case "set_repository_agent_config_trust": {
@@ -3648,30 +3745,39 @@ function execute(action: Action, notify = true): ActionOutcome {
           (view) => view.repository.id === action.repositoryId,
         )?.repository;
         if (!repository) fail({ kind: "not_found", message: "Repository not found." });
-        const address = action.previewUrl.trim();
-        if (address !== "") {
-          let parsed: URL;
-          try {
-            parsed = new URL(address);
-          } catch {
-            fail({
-              kind: "invalid",
-              message: "Preview URL must be an http:// or https:// address.",
-            });
-          }
-          if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
-            fail({
-              kind: "invalid",
-              message: "Preview URL must be an http:// or https:// address.",
-            });
-        }
         repository.launchCommand = action.launchCommand.trim();
         repository.checksCommand = action.checksCommand.trim();
-        repository.previewCommand = action.previewCommand.trim();
-        repository.previewTeardownCommand = action.previewTeardownCommand.trim();
-        repository.previewUrl = address;
-        if (repository.previewCommand !== "") repository.previewUnavailable = "";
         return { type: "repository_commands_saved", repository: { ...repository } };
+      }
+      case "set_repository_servers": {
+        const view = repositories.find((entry) => entry.repository.id === action.repositoryId);
+        if (!view) fail({ kind: "not_found", message: "Repository not found." });
+        saveMockServers(view, action.servers);
+        return { type: "repository_commands_saved", repository: { ...view.repository } };
+      }
+      case "rediscover_preview_servers": {
+        const view = repositories.find((entry) => entry.repository.id === action.repositoryId);
+        if (!view) fail({ kind: "not_found", message: "Repository not found." });
+        if (previewSetups.get(view.repository.id)?.working)
+          fail({
+            kind: "conflict",
+            message: "An agent is already working out this repository's servers.",
+          });
+        const created = execute({
+          type: "create_stream",
+          title: `Discover servers for ${repositoryLabel(view.repository)}`,
+          intent: "",
+          repositoryId: view.repository.id,
+          parentId: null,
+          source: null,
+          localCheckout: false,
+        });
+        if (created.type !== "stream_created") return created;
+        return execute({
+          type: "set_up_preview",
+          streamId: created.stream.id,
+          provider: action.provider ?? null,
+        });
       }
       case "set_repository_excluded_files": {
         const repository = repositories.find(
@@ -3847,6 +3953,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         return { type: "stream_edited", stream: { ...stream } };
       }
       case "name_stream":
+      case "name_session":
       case "agent_edit_context":
         return fail({ kind: "invalid", message: "This actor cannot take this action." });
       case "edit_context": {
@@ -4521,24 +4628,50 @@ function execute(action: Action, notify = true): ActionOutcome {
         };
       }
       case "open_terminal":
+      case "start_preview":
       case "run_repository_command": {
         const stream = findStream(action.streamId);
         if (action.type === "run_repository_command") {
           const repository = repositories.find(
             (view) => view.repository.id === stream.repositoryId,
           )?.repository;
+          // Logged before servers: the first one.
+          const first = serversOf(repository?.id)[0];
+          if (action.command === "preview" && first)
+            return execute({
+              type: "start_preview",
+              streamId: stream.id,
+              serverId: first.id,
+              rows: action.rows,
+              cols: action.cols,
+            });
           const command = {
             launch: repository?.launchCommand,
             checks: repository?.checksCommand,
-            preview: repository?.previewCommand,
+            preview: undefined,
           }[action.command];
           if (!command)
             fail({
               kind: "invalid",
               message: "Configure this command in repository settings first.",
             });
-          if (action.command === "preview" && previewOwnership.has(stream.id))
-            fail({ kind: "conflict", message: "This stream's preview is already running." });
+        }
+        const server =
+          action.type === "start_preview"
+            ? serversOf(stream.repositoryId).find((item) => item.id === action.serverId)
+            : undefined;
+        if (action.type === "start_preview") {
+          if (!server)
+            fail({
+              kind: "invalid",
+              message: "This server isn't one of the repository's servers anymore.",
+            });
+          if (previewOwnership.has(previewKey(stream.id, server.id)))
+            fail({
+              kind: "invalid",
+              message:
+                "This server is already running in this stream. Stop it before starting it again.",
+            });
         }
         const [environment, environmentCreated] = ensureMockEnvironment(stream, now);
         const session: TerminalSession = {
@@ -4555,12 +4688,12 @@ function execute(action: Action, notify = true): ActionOutcome {
         };
         const terminal: MockTerminal = { session, output: "", viewer: null };
         terminals.unshift(terminal);
-        if (action.type === "run_repository_command" && action.command === "preview") {
-          previews.set(stream.id, session.id);
-          previewOwnership.add(stream.id);
+        if (server) {
+          previews.set(previewKey(stream.id, server.id), session.id);
+          previewOwnership.add(previewKey(stream.id, server.id));
           terminalOutput(
             terminal,
-            `Browser preview: a fake dev server.\r\n  Local:   ${MOCK_PREVIEW_URL}\r\n`,
+            `Browser preview: a fake ${server.name} server.\r\n  Local:   ${mockPreviewUrl(server.name)}\r\n`,
           );
         } else if (WEBSITE_DEMO) {
           wakeUpNeo(terminal, `${environment.path} $ `);
@@ -4585,50 +4718,80 @@ function execute(action: Action, notify = true): ActionOutcome {
         if (previewSetups.get(repository.id)?.working)
           fail({
             kind: "conflict",
-            message: "An agent is already setting up this repository's preview.",
+            message: "An agent is already working out this repository's servers.",
           });
         const outcome = execute({
           type: "start_session",
           executionPolicy: { kind: "ordinary" },
           provider: action.provider ?? settings.defaultAgent ?? "codex",
           streamId: stream.id,
-          prompt: `Set up the Build and Preview tab preview for ${repositoryLabel(repository)}`,
+          prompt: `Set up the Design tab servers for ${repositoryLabel(repository)}`,
           files: [],
           model: null,
           effort: null,
         });
         if (outcome.type !== "session_started") return outcome;
         previewSetups.set(repository.id, { sessionId: outcome.session.id, working: true });
-        // Plays the agent: it works out a command and saves it.
+        // Plays the agent: it finds two servers and saves them.
         setTimeout(() => {
           previewSetups.set(repository.id, { sessionId: outcome.session.id, working: false });
           execute({
             type: "save_preview_setup",
             streamId: stream.id,
-            setup: { kind: "command", command: "pnpm install && pnpm dev", teardownCommand: "" },
+            setup: {
+              kind: "servers",
+              servers: [
+                {
+                  name: "Web app",
+                  command: "pnpm install && pnpm dev:web",
+                  teardownCommand: "",
+                  url: "",
+                },
+                { name: "Docs", command: "pnpm dev:docs", teardownCommand: "", url: "" },
+              ],
+            },
           });
         }, 2500);
         return outcome;
       }
       case "save_preview_setup": {
         const repository = repositoryOf(action.streamId);
-        if (!repository) fail({ kind: "invalid", message: "This stream has no repository." });
-        if (action.setup.kind === "command") {
-          repository.previewCommand = action.setup.command.trim();
-          repository.previewTeardownCommand = action.setup.teardownCommand.trim();
-          repository.previewUnavailable = "";
-        } else {
-          repository.previewUnavailable = action.setup.reason.trim();
-          repository.previewCommand = "";
+        const view = repositories.find((entry) => entry.repository.id === repository?.id);
+        if (!view) fail({ kind: "invalid", message: "This stream has no repository." });
+        switch (action.setup.kind) {
+          case "command": {
+            const only = view.servers.length === 1 ? view.servers[0]?.name : undefined;
+            saveMockServers(view, [
+              {
+                name: only ?? "Preview",
+                command: action.setup.command,
+                teardownCommand: action.setup.teardownCommand,
+                url: "",
+              },
+            ]);
+            break;
+          }
+          case "servers":
+            saveMockServers(view, action.setup.servers);
+            break;
+          case "unavailable":
+            view.servers = [];
+            view.repository.previewUnavailable = action.setup.reason.trim();
+            break;
         }
-        return { type: "repository_commands_saved", repository: { ...repository } };
+        return { type: "repository_commands_saved", repository: { ...view.repository } };
       }
+      case "edit_page_styles":
+        return fail({ kind: "invalid", message: "The browser preview can't write files." });
       case "stop_preview": {
         const stream = findStream(action.streamId);
-        const running = runningPreview(stream.id);
-        if (running) execute({ type: "close_terminal", terminalId: running.session.id });
-        if (previewOwnership.delete(stream.id))
-          emit(actionId, stream, { type: "preview_stopped" }, now);
+        for (const server of serversOf(stream.repositoryId)) {
+          if (action.serverId !== null && action.serverId !== server.id) continue;
+          const running = runningPreview(stream.id, server.id);
+          if (running) execute({ type: "close_terminal", terminalId: running.session.id });
+          if (previewOwnership.delete(previewKey(stream.id, server.id)))
+            emit(actionId, stream, { type: "preview_stopped" }, now);
+        }
         return { type: "preview_stopped", stream: { ...stream } };
       }
       case "close_terminal": {
@@ -4770,6 +4933,19 @@ function execute(action: Action, notify = true): ActionOutcome {
             ? `${action.prompt.trim() || "Please inspect the attached files."}\n\nFiles to inspect:\n${action.files.join("\n")}`
             : action.prompt.trim(),
         );
+        // Plays MergeTray's naming pass: a short title replaces a long first line.
+        // A first line that's already short is kept.
+        const firstLine = m.session.title;
+        setTimeout(() => {
+          const words = firstLine.replace(/[.!?:;,]+$/, "").split(/\s+/);
+          if (words.length <= 5) return;
+          const shortened = words.slice(0, 5).join(" ");
+          const title = shortened.charAt(0).toUpperCase() + shortened.slice(1);
+          if (m.session.title !== firstLine) return;
+          m.session.title = title;
+          emit(null, stream, { type: "session_named", sessionId: m.session.id, title }, Date.now());
+          changed(m);
+        }, 1200);
         return {
           type: "session_started",
           stream: { ...stream },
@@ -4781,7 +4957,8 @@ function execute(action: Action, notify = true): ActionOutcome {
         if (
           action.task.kind === "automation_task" ||
           action.task.kind === "local_review" ||
-          action.task.kind === "address_comments"
+          action.task.kind === "address_comments" ||
+          action.task.kind === "prepare_pull_request"
         )
           fail({
             kind: "invalid",
@@ -4874,7 +5051,8 @@ function execute(action: Action, notify = true): ActionOutcome {
         if (
           sessionAction === "automation_task" ||
           sessionAction === "local_review" ||
-          sessionAction === "address_comments"
+          sessionAction === "address_comments" ||
+          sessionAction === "prepare_pull_request"
         )
           fail({ kind: "invalid", message: "This task needs its dedicated launch action." });
         const continued = continueTask(sessionAction, stream.id, action.provider, prompt, task);
@@ -5286,6 +5464,82 @@ function execute(action: Action, notify = true): ActionOutcome {
           session: { ...m.session },
         };
       }
+      case "prepare_pull_request": {
+        const stream = findStream(action.streamId);
+        if (stream.repositoryId === null)
+          fail({
+            kind: "invalid",
+            message: "This stream has no repository to prepare a pull request in.",
+          });
+        const existing = mockPullRequest(stream.id);
+        if (existing !== null && existing.snapshot.state !== "closed")
+          fail({
+            kind: "invalid",
+            message: `This stream already has pull request #${String(existing.snapshot.number)}.`,
+          });
+        const provider: SessionProvider = action.provider ?? settings.defaultAgent ?? "codex";
+        const prompt =
+          "Prepare this branch to open a pull request. Follow the repository's instructions, run any required checks, and draft the PR title and description.";
+        const outcome = execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider,
+          streamId: action.streamId,
+          prompt,
+          files: [],
+          model: action.model ?? null,
+          effort: action.effort ?? null,
+        });
+        if (outcome.type === "session_started") {
+          const started = findMockSession(outcome.session.id);
+          const definition = {
+            id: `prepare-pr-${outcome.session.id}`,
+            name: "Prepare PR",
+            revision: 1,
+            template: prompt,
+            plainText: true,
+            parameters: [],
+            executionPolicy: { kind: "ordinary" as const },
+            resultSchema: null,
+          };
+          const task: AgentTask = {
+            kind: "prepare_pull_request",
+            snapshot: { definition, prompt },
+          };
+          attachTask(started, task, definition);
+          outcome.session = { ...started.session };
+          const sessionId = outcome.session.id;
+          pullRequestPreparations.set(stream.id, {
+            sessionId,
+            provider,
+            status: "running",
+            draft: null,
+            error: null,
+          });
+          setTimeout(() => {
+            const current = pullRequestPreparations.get(stream.id);
+            if (current?.sessionId !== sessionId) return;
+            const streamLinks = links.filter((link) => link.streamId === stream.id);
+            const issue = streamLinks.find((link) => link.source.kind === "github_issue");
+            const closes =
+              issue?.source.kind === "github_issue"
+                ? `\n\nCloses ${issue.source.issue.repo.owner}/${issue.source.issue.repo.name}#${String(issue.source.issue.number)}`
+                : "";
+            pullRequestPreparations.set(stream.id, {
+              sessionId,
+              provider,
+              status: "ready",
+              draft: {
+                title: stream.title,
+                body: `## Summary\nPrepared following repository instructions and PR template.\n\n## Testing\n- Ran repository checks in the stream worktree.${closes}`,
+              },
+              error: null,
+            });
+            changed(started);
+          }, 600);
+        }
+        return outcome;
+      }
       case "create_pull_request":
         if (action.title.trim() === "")
           fail({ kind: "invalid", message: "Give the pull request a title." });
@@ -5684,8 +5938,13 @@ function execute(action: Action, notify = true): ActionOutcome {
                 ? "1 sub-stream is still open. Finish or cancel it first."
                 : `${String(openWork)} sub-streams are still open. Finish or cancel them first.`,
           });
-        if (attention === "done" && previewOwnership.has(stream.id)) {
-          execute({ type: "stop_preview", streamId: stream.id, teardownCommand: null });
+        if (attention === "done") {
+          execute({
+            type: "stop_preview",
+            streamId: stream.id,
+            serverId: null,
+            teardownCommand: null,
+          });
         }
         stream.attention = attention;
         if (attention !== "done") stream.closure = null;
@@ -7701,6 +7960,18 @@ export const mockBackend: Backend = {
   settings: () => delay(() => settings),
   deviceIdentity: () => delay(() => ({ ...deviceIdentity })),
   remoteAccessState: () => delay(() => structuredClone(remoteAccessState)),
+  remoteConnections: () =>
+    delay(() =>
+      remoteAccessState.remoteHosts.map((host) => ({
+        deviceId: host.deviceId,
+        name: host.name,
+        address: host.address,
+        tailscaleNodeId: host.tailscaleNodeId,
+        state: { state: "disconnected" as const },
+        lastConnectedAt: host.lastConnectedAt,
+        hasCachedStreams: false,
+      })),
+    ),
   launchTelemetryStatus: () =>
     delay(() => ({
       state: { type: "local_build" as const },
@@ -7947,6 +8218,7 @@ export const mockBackend: Backend = {
         })(),
         sessions: mockSessions.filter((m) => m.session.streamId === stream.id).map(sessionSummary),
         pullRequest: mockPullRequest(stream.id),
+        pullRequestPreparation: pullRequestPreparations.get(stream.id) ?? null,
         pullRequestNeedsYou: (() => {
           const readiness = mockReadiness(stream);
           return readiness.target.kind === "pull_request" && readiness.category === "needs_you";
@@ -8009,7 +8281,7 @@ export const mockBackend: Backend = {
             : null,
       };
     }),
-  streamPreview: (streamId) => delay(() => mockPreview(streamId)),
+  streamPreviews: (streamId) => delay(() => mockPreviews(streamId)),
   inspectEnvironment: (streamId) =>
     delay(() => {
       const environment = environments.get(streamId);
@@ -8097,6 +8369,17 @@ export const mockBackend: Backend = {
       let hue = 7;
       for (let i = 0; i < url.length; i += 1) hue = (hue * 31 + url.charCodeAt(i)) % 360;
       return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="hsl(${String(hue)} 55% 55%)"/><circle cx="32" cy="26" r="11" fill="#fff" opacity=".85"/><rect x="14" y="42" width="36" height="22" rx="11" fill="#fff" opacity=".85"/></svg>`)}`;
+    }),
+  commentImage: (url) =>
+    delay(() => {
+      // The core loads public https images; the mock draws a labeled placeholder.
+      if (!url.startsWith("https://"))
+        fail({
+          kind: "invalid",
+          message: `${url} isn't an https image address MergeTray can load`,
+        });
+      const name = url.split("/").pop() ?? url;
+      return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="491" height="120"><rect width="491" height="120" rx="8" fill="#2e3440"/><text x="245" y="66" font-family="monospace" font-size="16" text-anchor="middle" fill="#d8dee9">${name.replace(/[<>&"]/g, "")}</text></svg>`)}`;
     }),
   sessionImage: () =>
     Promise.resolve(
@@ -8421,6 +8704,7 @@ export const mockBackend: Backend = {
     return () => listeners.delete(listener);
   },
   onStreamGitChanged: () => Promise.resolve(() => undefined),
+  onStreamFilesChanged: () => Promise.resolve(() => undefined),
   // The browser preview has no URL scheme, command line, notifications, or app menu.
   onLink: () => Promise.resolve(() => undefined),
 
@@ -8435,6 +8719,10 @@ export const mockBackend: Backend = {
       toolMenuListeners.delete(listener);
     };
   },
+  // The browser zooms the page itself.
+  interfaceZoom: () => Promise.resolve(1),
+  onZoom: () => Promise.resolve(() => undefined),
+  zoom: () => Promise.resolve(),
 };
 
 let toolsMenuEntries: ToolMenuEntry[] = [];

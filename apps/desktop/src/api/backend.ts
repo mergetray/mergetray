@@ -7,14 +7,16 @@ import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
 import type { ContextVersion } from "../bindings/ContextVersion";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
 import type { ApiError } from "../bindings/ApiError";
 import type { AgentTools } from "../bindings/AgentTools";
 import type { SetupStatus } from "../bindings/SetupStatus";
 import type { Diagnostics } from "../bindings/Diagnostics";
 import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
-import type { StreamPreview } from "../bindings/StreamPreview";
+import type { StreamPreviews } from "../bindings/StreamPreviews";
 import type { Metrics } from "../bindings/Metrics";
 import type { MetricsQuery } from "../bindings/MetricsQuery";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
@@ -70,7 +72,7 @@ export interface PreviewBounds {
 }
 
 /**
- * The Build & Preview tab's page as a native web view laid over the
+ * The Design tab's page as a native web view laid over the
  * interface. Unlike an iframe, it shows sites that forbid framing. There is
  * one; calls apply to whichever page it shows. `null` bounds hide it.
  */
@@ -79,6 +81,9 @@ export type ToolMenuEntry =
   | { type: "item"; id: string; label: string }
   | { type: "heading"; label: string }
   | { type: "separator" };
+
+/** A change to the app's zoom level (`zoom.rs` `Step`). */
+export type ZoomStep = "in" | "out" | "reset";
 
 /**
  * Which of the app's windows is under the pointer (`main`, or an undocked
@@ -94,11 +99,14 @@ export interface PointerSpot {
 /**
  * Where an undocked panel window is: its content's top left (below the title
  * bar) in points, measured down from the main display's top left, the way
- * it's opened.
+ * it's opened. `width` and `height` are its content's size in points, or the
+ * default size while the window is too small to use.
  */
 export interface PanelWindowPlace {
   left: number;
   top: number;
+  width: number;
+  height: number;
 }
 
 export interface PreviewView {
@@ -106,6 +114,10 @@ export interface PreviewView {
   open(url: string, bounds: PreviewBounds | null): Promise<void>;
   place(bounds: PreviewBounds | null): Promise<void>;
   go(go: "back" | "forward" | "reload"): Promise<void>;
+  /** The local port serving the canvas, which the view can show a page on. */
+  canvasPort(): Promise<number>;
+  /** Hears which pointer the canvas shows, as a CSS cursor name. */
+  onCursor(listener: (cursor: string) => void): Promise<() => void>;
   /** The page's address, in-page routes included; `null` when no view is open. */
   url(): Promise<string | null>;
   /** Ends the page. */
@@ -131,26 +143,27 @@ interface LaunchTelemetryStatus {
 export interface Backend {
   readonly kind: "tauri" | "mock";
   /** The only way to change state. Logged in Rust with actor `human`. */
-  dispatch(action: Action): Promise<ActionOutcome>;
-  settings(): Promise<Settings>;
+  dispatch(action: Action, deviceId?: DeviceId): Promise<ActionOutcome>;
+  settings(deviceId?: DeviceId): Promise<Settings>;
   deviceIdentity(): Promise<DeviceIdentity>;
   remoteAccessState(): Promise<RemoteAccessState>;
+  remoteConnections(): Promise<RemoteHostConnectionStatus[]>;
   launchTelemetryStatus(): Promise<LaunchTelemetryStatus>;
   updateStatus(): Promise<import("../bindings/UpdateStatus").UpdateStatus>;
-  listRepositories(): Promise<RepositoryView[]>;
+  listRepositories(deviceId?: DeviceId): Promise<RepositoryView[]>;
   /** The merge methods the stream's repository allows, and the one Merge uses. */
-  listMergeMethods(streamId: StreamId): Promise<MergeMethods>;
+  listMergeMethods(streamId: StreamId, deviceId?: DeviceId): Promise<MergeMethods>;
   /** An agent's title and description for the stream's pull request. Writes nothing. */
-  draftPullRequest(streamId: StreamId): Promise<PullRequestDraft>;
+  draftPullRequest(streamId: StreamId, deviceId?: DeviceId): Promise<PullRequestDraft>;
   /** People who can be asked to review the stream's pull request. */
-  listReviewers(streamId: StreamId): Promise<string[]>;
-  listPullRequests(): Promise<PullRequest[]>;
-  listStreams(): Promise<StreamSummary[]>;
+  listReviewers(streamId: StreamId, deviceId?: DeviceId): Promise<string[]>;
+  listPullRequests(deviceId?: DeviceId): Promise<PullRequest[]>;
+  listStreams(deviceId?: DeviceId): Promise<StreamSummary[]>;
   oracleStream(): Promise<StreamDetail | null>;
-  streamCode(streamId: StreamId, scope: CodeScope): Promise<StreamCode | null>;
-  streamDetail(streamId: StreamId): Promise<StreamDetail>;
+  streamCode(streamId: StreamId, scope: CodeScope, deviceId?: DeviceId): Promise<StreamCode | null>;
+  streamDetail(streamId: StreamId, deviceId?: DeviceId): Promise<StreamDetail>;
   /** The stream's context doc versions, newest first. */
-  contextHistory(streamId: StreamId): Promise<ContextVersion[]>;
+  contextHistory(streamId: StreamId, deviceId?: DeviceId): Promise<ContextVersion[]>;
   /** Triggers, with their sources and the variables they offer. */
   listTriggers(): Promise<TriggerSummary[]>;
   /** A trigger's newest `limit` deliveries and what each did. */
@@ -158,13 +171,16 @@ export interface Backend {
   /** Every shared node once, with the workflows that use it. */
   sharedNodes(): Promise<import("../bindings/SharedNodeView").SharedNodeView[]>;
   /** Every workflow a person can attach to a stream. */
-  attachedWorkflows(): Promise<
-    import("../bindings/AttachedWorkflowSummary").AttachedWorkflowSummary[]
-  >;
+  attachedWorkflows(
+    deviceId?: DeviceId,
+  ): Promise<import("../bindings/AttachedWorkflowSummary").AttachedWorkflowSummary[]>;
   /** Every saved workflow the editor can open, and what's left to fix in each. */
-  listWorkflows(): Promise<WorkflowView[]>;
-  streamWorkflowRuns(streamId: StreamId): Promise<import("../bindings/WorkflowRun").WorkflowRun[]>;
-  workflow(workflowId: WorkflowId): Promise<WorkflowView>;
+  listWorkflows(deviceId?: DeviceId): Promise<WorkflowView[]>;
+  streamWorkflowRuns(
+    streamId: StreamId,
+    deviceId?: DeviceId,
+  ): Promise<import("../bindings/WorkflowRun").WorkflowRun[]>;
+  workflow(workflowId: WorkflowId, deviceId?: DeviceId): Promise<WorkflowView>;
   validateWorkflow(definition: WorkflowDefinition): Promise<WorkflowProblem[]>;
   exportWorkflow(workflowId: WorkflowId): Promise<string>;
   saveWorkflowYaml(workflowId: WorkflowId): Promise<boolean>;
@@ -173,10 +189,17 @@ export interface Backend {
   /** Counts over a period, where work waits now, and what the agents used. */
   metrics(query: MetricsQuery): Promise<Metrics>;
   inspectRepository(path: string): Promise<RepositoryInspection>;
-  resolveSource(input: string, repositoryId: RepositoryId | null): Promise<SourceResolution>;
-  inspectEnvironment(streamId: StreamId): Promise<EnvironmentInspection | null>;
-  /** The stream's preview server, for the Build and Preview tab. */
-  streamPreview(streamId: StreamId): Promise<StreamPreview>;
+  resolveSource(
+    input: string,
+    repositoryId: RepositoryId | null,
+    deviceId?: DeviceId,
+  ): Promise<SourceResolution>;
+  inspectEnvironment(
+    streamId: StreamId,
+    deviceId?: DeviceId,
+  ): Promise<EnvironmentInspection | null>;
+  /** The stream's preview server, for the Design tab. */
+  streamPreviews(streamId: StreamId, deviceId?: DeviceId): Promise<StreamPreviews>;
   /**
    * Streams a terminal to `onEvent`: its scrollback first, then live output
    * (or the saved output and exit, if it has ended).
@@ -184,35 +207,52 @@ export interface Backend {
   attachTerminal(
     terminalId: TerminalId,
     onEvent: (event: TerminalEvent) => void,
+    deviceId?: DeviceId,
   ): Promise<number | null>;
   /** Detaches the viewer that got `token`; a newer viewer stays attached. */
-  detachTerminal(terminalId: TerminalId, token: number): Promise<void>;
-  writeTerminal(terminalId: TerminalId, data: string): Promise<void>;
-  resizeTerminal(terminalId: TerminalId, rows: number, cols: number): Promise<void>;
-  sessionImage(sessionId: SessionId, path: string): Promise<string>;
+  detachTerminal(terminalId: TerminalId, token: number, deviceId?: DeviceId): Promise<void>;
+  writeTerminal(terminalId: TerminalId, data: string, deviceId?: DeviceId): Promise<void>;
+  resizeTerminal(
+    terminalId: TerminalId,
+    rows: number,
+    cols: number,
+    deviceId?: DeviceId,
+  ): Promise<void>;
+  sessionImage(sessionId: SessionId, path: string, deviceId?: DeviceId): Promise<string>;
   /** A GitHub avatar, from a pull request snapshot's `avatars`, as a data URL. */
-  pullRequestAvatar(url: string): Promise<string>;
+  pullRequestAvatar(url: string, deviceId?: DeviceId): Promise<string>;
+  /** An https image in a pull request comment, fetched by the core, as a data URL. */
+  commentImage(url: string, deviceId?: DeviceId): Promise<string>;
   /** Resolves a Markdown file link inside a session to a verified path in its worktree. */
-  sessionFilePath(sessionId: SessionId, path: string): Promise<string>;
+  sessionFilePath(sessionId: SessionId, path: string, deviceId?: DeviceId): Promise<string>;
   /** One of the stream's context images (from `add_context_image`) as a data URL. */
-  contextImage(streamId: StreamId, path: string): Promise<string>;
-  sessionDetail(sessionId: SessionId): Promise<SessionDetail>;
+  contextImage(streamId: StreamId, path: string, deviceId?: DeviceId): Promise<string>;
+  sessionDetail(sessionId: SessionId, deviceId?: DeviceId): Promise<SessionDetail>;
   /**
    * Streams a session's live updates to `onEvent`: text being written now,
    * then deltas, finished items, and change notices. Returns a detach token.
    */
-  attachSession(sessionId: SessionId, onEvent: (event: SessionEvent) => void): Promise<number>;
-  detachSession(sessionId: SessionId, token: number): Promise<void>;
+  attachSession(
+    sessionId: SessionId,
+    onEvent: (event: SessionEvent) => void,
+    deviceId?: DeviceId,
+  ): Promise<number>;
+  detachSession(sessionId: SessionId, token: number, deviceId?: DeviceId): Promise<void>;
   /** Says which stream is on screen so its pull requests are polled most often. */
-  focusStream(streamId: StreamId | null): Promise<void>;
+  focusStream(streamId: StreamId | null, deviceId?: DeviceId): Promise<void>;
   /** Models an agent offers. Starts Codex if needed. */
-  observationTools(): Promise<ObservationTool[]>;
-  listModels(provider: SessionProvider): Promise<ModelOption[]>;
-  promptCommands(streamId: StreamId, provider: SessionProvider): Promise<PromptCommand[]>;
+  observationTools(deviceId?: DeviceId): Promise<ObservationTool[]>;
+  listModels(provider: SessionProvider, deviceId?: DeviceId): Promise<ModelOption[]>;
+  promptCommands(
+    streamId: StreamId,
+    provider: SessionProvider,
+    deviceId?: DeviceId,
+  ): Promise<PromptCommand[]>;
   searchPromptFiles(
     streamId: StreamId,
     provider: SessionProvider,
     query: string,
+    deviceId?: DeviceId,
   ): Promise<PromptFile[]>;
   diagnostics(): Promise<Diagnostics>;
   /** Looks for Codex and Claude Code again, so one installed since startup is found. */
@@ -263,6 +303,8 @@ export interface Backend {
   onStateChanged(listener: () => void): Promise<() => void>;
   /** Fires with a stream's ID when a git probe observes changed local git facts. */
   onStreamGitChanged(listener: (streamId: StreamId) => void): Promise<() => void>;
+  /** Fires with a stream's ID when the Design tab writes to its files. */
+  onStreamFilesChanged(listener: (streamId: StreamId) => void): Promise<() => void>;
   /**
    * Receives views to open (from `mergetray://` links, `mergetray open`, a
    * clicked notification, or the app menu) and how a delivery or a bad link
@@ -274,6 +316,15 @@ export interface Backend {
   onLinearHandoff(listener: (handoff: LinearHandoff) => void): Promise<() => void>;
   /** Replaces the app's View menu entries (empty when no stream is open). */
   setToolsMenu(entries: ToolMenuEntry[]): Promise<void>;
+  /**
+   * The app's zoom level (1 is actual size), from View → Zoom In and Zoom
+   * Out. Always 1 in the browser mock, where the browser does its own zoom.
+   */
+  interfaceZoom(): Promise<number>;
+  /** Subscribes to the app's zoom level changing. Never fires in the browser mock. */
+  onZoom(listener: (level: number) => void): Promise<() => void>;
+  /** Zooms every window in, out, or back to actual size, as the View menu does. */
+  zoom(step: ZoomStep): Promise<void>;
   /** Subscribes to clicks on the app's View menu items. */
   onToolMenu(listener: (id: string) => void): Promise<() => void>;
 }

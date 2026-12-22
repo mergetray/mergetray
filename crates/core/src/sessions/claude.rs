@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -25,15 +26,30 @@ const MODELS: &[(&str, &str)] = &[
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 const MODELS_REQUEST_ID: &str = "mergetray-models";
 
+/// What each alias meant when Claude Code last reported its models.
+pub(crate) type KnownModels = Mutex<HashMap<String, String>>;
+
 /// The models to offer: Claude Code's aliases, named for the version each
 /// means today ("Opus 5.5"), with the one Claude Code's default resolves to
 /// marked default. Discovered via a single `control_request: initialize` call
-/// in print mode so nothing reaches the API. Any alias it can't resolve keeps
-/// its plain name.
-pub(crate) fn models(claude: Option<&Path>, path_env: &str) -> Vec<ModelOption> {
-    let resolved = claude
+/// in print mode so nothing reaches the API. If that fails, the last good
+/// answer in `known` stands. Any alias it can't resolve keeps its plain name.
+pub(crate) fn models(
+    claude: Option<&Path>,
+    path_env: &str,
+    known: &KnownModels,
+) -> Vec<ModelOption> {
+    // Probe before locking, so a slow Claude Code holds nobody else up.
+    let reported = claude
         .and_then(|claude| resolve_models(claude, path_env))
-        .unwrap_or_default();
+        .filter(|models| !models.is_empty());
+    let resolved = {
+        let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(reported) = reported {
+            *known = reported;
+        }
+        known.clone()
+    };
     let default = resolved.get("default").map(|id| base_model(id).to_owned());
     MODELS
         .iter()
@@ -148,14 +164,13 @@ pub(crate) fn check_effort(effort: &str) -> Result<(), CoreError> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::write_executable;
 
     use super::*;
 
     fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
         let program = dir.join(name);
-        std::fs::write(&program, body).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&program, body).unwrap();
         program
     }
 
@@ -195,7 +210,7 @@ printf '{{"type":"control_response","response":{{"subtype":"success","request_id
             ),
         );
 
-        let listed = models(Some(&program), "/usr/bin:/bin");
+        let listed = models(Some(&program), "/usr/bin:/bin", &KnownModels::default());
         assert_eq!(
             listed,
             vec![
@@ -285,7 +300,10 @@ printf '{{"type":"control_response","response":{{"subtype":"success","request_id
             },
         ];
 
-        assert_eq!(models(None, "/usr/bin:/bin"), fallback);
+        assert_eq!(
+            models(None, "/usr/bin:/bin", &KnownModels::default()),
+            fallback
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let error_script = write_script(
@@ -295,7 +313,14 @@ printf '{{"type":"control_response","response":{{"subtype":"success","request_id
 printf '{"type":"control_response","response":{"subtype":"error","request_id":"mergetray-models","error":"failed"}}\n'
 "#,
         );
-        assert_eq!(models(Some(&error_script), "/usr/bin:/bin"), fallback);
+        assert_eq!(
+            models(
+                Some(&error_script),
+                "/usr/bin:/bin",
+                &KnownModels::default()
+            ),
+            fallback
+        );
 
         let partial_script = write_script(
             dir.path(),
@@ -304,7 +329,11 @@ printf '{"type":"control_response","response":{"subtype":"error","request_id":"m
 printf '{"type":"control_response","response":{"subtype":"success","request_id":"mergetray-models","response":{"models":[{"value":"default","resolvedModel":"claude-sonnet-9-1"},{"value":"sonnet","resolvedModel":"claude-sonnet-9-1"}]}}}\n'
 "#,
         );
-        let partial = models(Some(&partial_script), "/usr/bin:/bin");
+        let partial = models(
+            Some(&partial_script),
+            "/usr/bin:/bin",
+            &KnownModels::default(),
+        );
         assert_eq!(partial[0].display_name, "Fable");
         assert_eq!(partial[0].resolved_id, None);
         assert!(!partial[0].is_default);
@@ -317,5 +346,46 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         assert_eq!(partial[3].display_name, "Haiku");
         assert_eq!(partial[3].resolved_id, None);
         assert!(!partial[3].is_default);
+    }
+
+    #[test]
+    fn failed_model_probe_keeps_the_last_good_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = |name: &str, response: &str| {
+            write_script(
+                dir.path(),
+                name,
+                &format!("#!/bin/sh\nprintf '%s\\n' '{response}'\n"),
+            )
+        };
+        let good = reports(
+            "claude-good",
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"mergetray-models","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-9-1"},{"value":"sonnet","resolvedModel":"claude-sonnet-9-1"}]}}}"#,
+        );
+        let failed = reports(
+            "claude-failed",
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"mergetray-models","error":"failed"}}"#,
+        );
+        let empty = reports(
+            "claude-empty",
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"mergetray-models","response":{"models":[]}}}"#,
+        );
+        let newer = reports(
+            "claude-newer",
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"mergetray-models","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-9-2"}]}}}"#,
+        );
+        let known = KnownModels::default();
+        let path = "/usr/bin:/bin";
+
+        let listed = models(Some(&good), path, &known);
+        assert_eq!(listed[1].display_name, "Opus 9.1");
+        assert_eq!(models(Some(&failed), path, &known), listed);
+        assert_eq!(models(Some(&empty), path, &known), listed);
+        assert_eq!(models(None, path, &known), listed);
+
+        // A new report replaces everything known before.
+        let updated = models(Some(&newer), path, &known);
+        assert_eq!(updated[1].display_name, "Opus 9.2");
+        assert_eq!(updated[2].display_name, "Sonnet");
     }
 }

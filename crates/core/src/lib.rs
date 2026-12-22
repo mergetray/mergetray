@@ -28,7 +28,9 @@ mod lifecycle;
 pub mod links;
 pub mod local_socket;
 pub mod metrics;
+mod naming;
 pub mod notifications;
+pub mod page_styles;
 mod pi;
 mod policy;
 pub mod previews;
@@ -37,6 +39,7 @@ pub mod pulls;
 pub mod queries;
 pub mod readiness;
 pub mod reading;
+pub mod remote;
 pub mod remote_access;
 pub mod request;
 pub mod review_comments;
@@ -50,9 +53,10 @@ mod snooze;
 pub mod sources;
 pub mod status;
 pub mod stream_code;
-mod stream_title;
 pub mod stream_workflow;
 pub mod terminals;
+#[cfg(any(test, feature = "test-fakes"))]
+pub mod test_support;
 pub mod time;
 pub mod tools;
 pub mod triggers;
@@ -62,7 +66,7 @@ pub mod worktrees;
 
 pub use db::legacy::{LegacyDataMigration, migrate_legacy_data_dir};
 pub use pulls::SyncReport;
-pub use request::{Request, Response};
+pub use request::{Request, RequestContext, Response};
 pub use service::{ChangeNotifier, Core, CoreDeps};
 
 pub mod tasks;

@@ -9,7 +9,7 @@ import type { Timestamp } from "./Timestamp";
 /**
  * Compact PR facts. File lists, diffs and timeline stay in detail queries.
  */
-export type PullRequestStatus = { repo: RepoRef, number: number, url: string, author: string | null, viewerIsAuthor: boolean, state: PullRequestState, checks: ChecksSummary, reviewDecision: ReviewDecision | null, approvedBy: Array<string>, changesRequestedBy: Array<string>, reviewRequestedFrom: Array<string>, unresolvedThreads: number, 
+export type PullRequestStatus = { repo: RepoRef, number: number, url: string, author: string | null, viewerIsAuthor: boolean, state: PullRequestState, headBranch: string, baseBranch: string, checks: ChecksSummary, reviewDecision: ReviewDecision | null, approvedBy: Array<string>, changesRequestedBy: Array<string>, reviewRequestedFrom: Array<string>, unresolvedThreads: number, 
 /**
  * Of those, threads for agent comments already closed here. GitHub
  * resolves them when the re-review of the fixes is posted.

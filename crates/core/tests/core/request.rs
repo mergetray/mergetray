@@ -127,8 +127,8 @@ fn environment_and_terminal_wire_samples(
             json!({"method": "inspect_environment", "streamId": stream_id}),
         ),
         (
-            Request::StreamPreview { stream_id },
-            json!({"method": "stream_preview", "streamId": stream_id}),
+            Request::StreamPreviews { stream_id },
+            json!({"method": "stream_previews", "streamId": stream_id}),
         ),
         (
             Request::DetachTerminal {
@@ -172,6 +172,12 @@ fn session_and_diagnostics_wire_samples(
                 url: "https://avatars.githubusercontent.com/u/1".to_owned(),
             },
             json!({"method": "pull_request_avatar", "url": "https://avatars.githubusercontent.com/u/1"}),
+        ),
+        (
+            Request::CommentImage {
+                url: "https://example.com/a.gif".to_owned(),
+            },
+            json!({"method": "comment_image", "url": "https://example.com/a.gif"}),
         ),
         (
             Request::SessionFilePath {
@@ -406,7 +412,7 @@ fn core_query_requests(
             input: "#42".to_owned(),
             repository_id: Some(repository),
         },
-        Request::StreamPreview { stream_id },
+        Request::StreamPreviews { stream_id },
         Request::WriteTerminal {
             terminal_id,
             data: String::new(),
@@ -621,6 +627,13 @@ fn core_handle_propagates_errors_for_missing_records_and_invalid_assets() {
         h.core
             .handle(Request::PullRequestAvatar {
                 url: "https://example.invalid/avatar.png".to_owned(),
+            })
+            .is_err()
+    );
+    assert!(
+        h.core
+            .handle(Request::CommentImage {
+                url: "https://127.0.0.1/a.gif".to_owned(),
             })
             .is_err()
     );

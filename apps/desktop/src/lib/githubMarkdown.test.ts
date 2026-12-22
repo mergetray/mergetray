@@ -225,6 +225,10 @@ it("converts many unclosed tags in linear time", () => {
     '<code "',
     '<img "',
     "**<img ",
+    "<picture>",
+    '<picture><img alt="x" src="y">',
+    '<picture><source media="(prefers-color-scheme: dark)" srcset="',
+    '<a href="x"><picture>',
   ];
   for (const tag of unclosed) {
     const started = performance.now();
@@ -331,6 +335,93 @@ it("reads tags whose quoted attributes hold angle brackets", () => {
     "[Docs](https://example.com)",
   );
   expect(githubMarkdown('<strong title="1 < 2">Bold</strong> text')).toBe("**Bold** text");
-  expect(githubMarkdown('<img alt="a<b" src="x.svg">Text')).toBe("Text");
+  expect(githubMarkdown('<img alt="a<b" src="x.svg">Text')).toBe("![a<b](x.svg)Text");
   expect(githubMarkdown('<code title="a<b">x</code>')).toBe("`x`");
+});
+
+describe("images in comments", () => {
+  const LIGHT =
+    "https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-light.gif";
+  const DARK =
+    "https://storage.googleapis.com/coderabbit_public_assets/review-in-progress-v2/loading-dark.gif";
+  const loading = [
+    "> [!NOTE]",
+    `> <picture><source media="(prefers-color-scheme: dark)" srcset="${DARK}"><source media="(prefers-color-scheme: light)" srcset="${LIGHT}"><img width="491" alt="CodeRabbit ASCII loading animation" src="${LIGHT}"></picture>`,
+    "> ",
+    "> Currently processing new changes in this PR.",
+  ].join("\n");
+
+  it("keeps a picture with alt text as an image in the app's color scheme", () => {
+    expect(githubMarkdown(loading, "dark")).toBe(
+      [
+        "> **Note**",
+        `> ![CodeRabbit ASCII loading animation](${DARK})`,
+        "> ",
+        "> Currently processing new changes in this PR.",
+      ].join("\n"),
+    );
+    expect(githubMarkdown(loading)).toContain(`> ![CodeRabbit ASCII loading animation](${LIGHT})`);
+    expect(githubMarkdown(loading, "light")).toContain(`(${LIGHT})`);
+  });
+
+  it("uses the img when a picture has no source for the scheme", () => {
+    const picture = `<picture><source media="(prefers-color-scheme: light)" srcset="https://x.test/l.png"><img alt="Chart" src="https://x.test/i.png"></picture>`;
+    expect(githubMarkdown(picture, "dark")).toBe("![Chart](https://x.test/i.png)");
+  });
+
+  it("keeps plain img tags with alt text and drops decorative ones", () => {
+    expect(githubMarkdown('<img src="https://x.test/a.png" alt="Screenshot" width="300">')).toBe(
+      "![Screenshot](https://x.test/a.png)",
+    );
+    expect(githubMarkdown("<img alt='Single' src='https://x.test/s.png'>")).toBe(
+      "![Single](https://x.test/s.png)",
+    );
+    expect(githubMarkdown('Before <img src="https://x.test/icon.svg" alt=""> after')).toBe(
+      "Before  after",
+    );
+    expect(githubMarkdown('<img src="https://x.test/no-alt.png">')).toBe("");
+  });
+
+  it("escapes brackets in alt text and wraps awkward addresses", () => {
+    expect(githubMarkdown('<img alt="a [b]" src="https://x.test/a (1).png">')).toBe(
+      "![a \\[b\\]](<https://x.test/a (1).png>)",
+    );
+  });
+
+  it("labels a linked picture with its alt text", () => {
+    const button =
+      '<a href="https://app.coderabbit.ai/change-stack/1"><picture><source media="(prefers-color-scheme: dark)" srcset="https://x.test/dark.svg"><img src="https://x.test/light.svg" alt="Explain Change →" height="32"></picture></a>';
+    expect(githubMarkdown(button, "dark")).toBe(
+      "[Explain Change →](https://app.coderabbit.ai/change-stack/1)",
+    );
+  });
+
+  it("keeps brackets in a link's text", () => {
+    const link = '<sup><a href="https://app.test/pr/1">Open in [code]smith</a></sup>';
+    expect(parseMarkdown(githubMarkdown(link))).toEqual([
+      {
+        kind: "paragraph",
+        parts: [
+          {
+            kind: "link",
+            text: "Open in [code]smith",
+            href: "https://app.test/pr/1",
+            external: true,
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("turns every GitHub alert marker into a bold label", () => {
+    for (const [marker, label] of [
+      ["NOTE", "Note"],
+      ["TIP", "Tip"],
+      ["IMPORTANT", "Important"],
+      ["WARNING", "Warning"],
+      ["CAUTION", "Caution"],
+    ] as const)
+      expect(githubMarkdown(`> [!${marker}]\n> Body`)).toBe(`> **${label}**\n> Body`);
+    expect(githubMarkdown("Text [!NOTE] inline")).toBe("Text [!NOTE] inline");
+  });
 });

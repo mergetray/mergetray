@@ -34,6 +34,50 @@ export function absoluteDate(timestamp: number): string {
   });
 }
 
+/**
+ * A compact stamp relative to `reference` (now, by default): the time on the
+ * same day, the day and time in the same year, else the full date.
+ */
+export function shortDate(timestamp: number, reference = Date.now()): string {
+  if (WEBSITE_DEMO) return "";
+  const date = new Date(timestamp);
+  const now = new Date(reference);
+  if (sameDay(date, now)) {
+    return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  }
+  if (date.getFullYear() !== now.getFullYear()) return absoluteDate(timestamp);
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+/**
+ * Whether a turn starting at `start` deserves its own date: the first turn,
+ * one on a new day, or one more than an hour after the last finished.
+ */
+export function startsNewSitting(previousEnd: number | null, start: number): boolean {
+  if (previousEnd === null) return true;
+  return !sameDay(new Date(previousEnd), new Date(start)) || start - previousEnd > HOUR;
+}
+
+/** Local midnight at the start of `timestamp`'s day. */
+export function startOfDay(timestamp: number): number {
+  const date = new Date(timestamp);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+function sameDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
 export const attentionLabel: Record<Attention, string> = {
   active: "Active",
   snoozed: "Snoozed",
@@ -58,6 +102,8 @@ const ACTION_LABELS: Record<string, string> = {
   register_repository: "Added repository",
   remove_repository: "Removed repository",
   set_repository_commands: "Updated repository commands",
+  set_repository_servers: "Updated servers",
+  rediscover_preview_servers: "Started discovering servers",
   set_repository_agent_config_trust: "Updated repository agent config trust",
   set_repository_excluded_files: "Updated repository file filters",
   set_repository_workflow: "Updated repository default workflow",
@@ -115,13 +161,16 @@ const ACTION_LABELS: Record<string, string> = {
   recreate_environment: "Recreated worktree",
   open_terminal: "Opened terminal",
   run_repository_command: "Ran a repository command",
+  start_preview: "Started a server",
   close_terminal: "Closed terminal",
-  stop_preview: "Stopped preview",
-  set_up_preview: "Set up preview",
+  stop_preview: "Stopped a server",
+  edit_page_styles: "Wrote styles",
+  set_up_preview: "Started discovering servers",
   save_preview_setup: "Saved preview setup",
   open_setup_terminal: "Opened setup terminal",
   close_setup_terminal: "Closed setup terminal",
   start_session: "Started a session",
+  name_session: "Named session",
   start_agent_task: "Started an agent task",
   start_local_review: "Started a local review",
   start_planning: "Started planning",
@@ -157,6 +206,7 @@ const ACTION_LABELS: Record<string, string> = {
   resolve_review_threads: "Resolved review threads",
   address_pull_request_comments: "Started addressing kept comments",
   open_pull_request: "Opened a pull request",
+  prepare_pull_request: "Started preparing a pull request",
   create_pull_request: "Created a pull request",
   edit_pull_request: "Edited the pull request",
   mark_pull_request_ready: "Marked ready for review",

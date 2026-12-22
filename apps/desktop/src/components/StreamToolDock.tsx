@@ -26,7 +26,6 @@ import "dockview-react/dist/styles/dockview.css";
 import { createPortal } from "react-dom";
 import {
   defaultToolLayout,
-  forgetToolLayout,
   rememberDefaultToolLayout,
   rememberToolLayout,
   rememberedToolLayout,
@@ -57,12 +56,14 @@ import {
 } from "../lib/dockGap";
 import { clippedTabIndices, snapTabScrollLeft } from "../lib/dockTabs";
 import { isNode, isPointerEvent, windowOf } from "../lib/realms";
+import { listenForZoomKeys } from "../lib/zoom";
 import { addToolMenuOwner, syncActiveToolMenu, type ToolMenuOwner } from "../lib/toolMenuSync";
 import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import {
   MAIN_WINDOW,
   newPanelWindowId,
   panelWindowLabel,
+  panelWindowSize,
   rememberPanelWindow,
   windowLabelOf,
 } from "../lib/panelWindows";
@@ -537,15 +538,21 @@ function windowsToSave(main: DockviewApi): SavedWindow[] {
     const dock = windowDocks.get(main.id)?.get(record.label);
     if (!dock || dock.panels.length === 0) return [];
     const view = record.window;
-    // The page's own position only where the app can't say (the browser mock).
-    const place = panelWindowPlaces.get(record.label) ?? { left: view.screenX, top: view.screenY };
+    // The page's own position and size only where the app can't say (the
+    // browser mock). A window too small to use is saved at the default size,
+    // so it doesn't reopen invisible.
+    const place = panelWindowPlaces.get(record.label) ?? {
+      left: view.screenX,
+      top: view.screenY,
+      width: view.innerWidth,
+      height: view.innerHeight,
+    };
     return [
       {
         layout: dock.toJSON(),
         left: place.left,
         top: place.top,
-        width: view.innerWidth,
-        height: view.innerHeight,
+        ...panelWindowSize(place.width, place.height),
       },
     ];
   });
@@ -591,6 +598,7 @@ function undockPanel(from: DockviewApi, panelId: string, at?: { x: number; y: nu
   openPanelWindow(
     { first: panelId, from },
     {
+      sizedInPage: true,
       ...(at
         ? { left: at.x, top: at.y }
         : {
@@ -610,16 +618,30 @@ function undockPanel(from: DockviewApi, panelId: string, at?: { x: number; y: nu
  */
 function openPanelWindow(
   fill: PanelWindow["fill"],
-  place: { left: number; top: number; width: number; height: number; from?: string },
+  place: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    from?: string;
+    /** The size is the panel's in the page, which the app's zoom scales. */
+    sizedInPage?: boolean;
+  },
 ) {
   const id = newPanelWindowId();
+  // The app converts to points (`panel_window.rs`): a spot in `from` and a
+  // size marked `units=page` are in the page's CSS pixels.
   const query = new URLSearchParams({
     window: id,
     ...(place.from === undefined ? {} : { from: place.from }),
+    ...(place.sizedInPage === true ? { units: "page" } : {}),
     left: String(Math.round(place.left)),
     top: String(Math.round(place.top)),
   });
-  const size = `width=${String(Math.round(place.width))},height=${String(Math.round(place.height))}`;
+  // A panel hidden or collapsed when it was undocked, or a window saved
+  // with no size, opens at the default size rather than invisible.
+  const { width, height } = panelWindowSize(place.width, place.height);
+  const size = `width=${String(Math.round(width))},height=${String(Math.round(height))}`;
   const label = panelWindowLabel(id);
   const panelWindow = window.open(`${POPOUT_URL}?${query.toString()}`, label, size);
   if (!panelWindow) return;
@@ -635,6 +657,11 @@ function openPanelWindow(
     () => {
       openingWindows.delete(label);
       dressPanelWindow(panelWindow, "");
+      const view = panelWindow.document.defaultView;
+      if (view)
+        listenForZoomKeys(view, (step) => {
+          void backend.zoom(step);
+        });
       const doc = panelWindow.document;
       const container = doc.createElement("div");
       container.className = "stream-tool-window-root";
@@ -1204,9 +1231,11 @@ function fitToolLayout(
   )
     return layout;
 
-  const savedPanels = Object.entries(layout.panels).filter(([id]) =>
-    items.some((item) => item.value === id),
-  );
+  // Each tool keeps its current name, not the one the layout was saved with.
+  const savedPanels = Object.entries(layout.panels).flatMap(([id, panel]) => {
+    const item = items.find((candidate) => candidate.value === id);
+    return item ? [[id, { ...panel, title: item.label }] as const] : [];
+  });
   const known = new Set(savedPanels.map(([id]) => id));
   const groups = new Set<string>();
   const [root] = fitNode(layout.grid.root, known, groups);
@@ -1255,10 +1284,18 @@ export function restoreToolLayout(api: DockviewApi, tools: ToolSet, items: TabsI
   );
 }
 
-/** Forgets the shared layout, for every stream, and applies the default if there is one. */
+/**
+ * Closes the stream's undocked windows, taking their panels with them, and
+ * applies the default if there is one. Returns null without a default, so the
+ * caller builds the built-in arrangement. Save the result with
+ * `saveResetToolLayout` so every stream opens in it.
+ */
 export function resetToolLayout(api: DockviewApi, tools: ToolSet, items: TabsItem<string>[]) {
-  forgetToolLayout(tools);
-  return applyToolLayout(api, defaultToolLayout(tools), items);
+  const main = mainDockOf(api);
+  // Emptied windows close themselves (see `WindowDock`).
+  for (const dock of allDocks(main).slice(1))
+    for (const panel of [...dock.panels]) dock.removePanel(panel);
+  return applyToolLayout(main, defaultToolLayout(tools), items);
 }
 
 function serialize(api: DockviewApi) {
@@ -1272,11 +1309,28 @@ export function saveToolLayout(api: DockviewApi, tools: ToolSet) {
   rememberToolLayout(tools, serialize(api));
 }
 
+/**
+ * Saves what a reset shows as every stream's layout. `restored` is what
+ * `resetToolLayout` returned. A default's undocked windows only start opening
+ * during the reset, and saving the dock now would leave them and their panels
+ * out, so a default with windows is saved as it is. Each window saves again
+ * once it has loaded.
+ */
+export function saveResetToolLayout(
+  api: DockviewApi,
+  tools: ToolSet,
+  restored: ReturnType<typeof resetToolLayout>,
+) {
+  const fallback = defaultToolLayout(tools);
+  if (restored !== null && savedWindows(fallback).length > 0) rememberToolLayout(tools, fallback);
+  else saveToolLayout(api, tools);
+}
+
 export function saveDefaultToolLayout(api: DockviewApi, tools: ToolSet) {
   rememberDefaultToolLayout(tools, serialize(api));
 }
 
-/** Lets a drag cross the native Build & Preview view without losing it. */
+/** Lets a drag cross the native Design view without losing it. */
 /** The main window's document and each open undocked window's. */
 function appDocuments() {
   return [
@@ -1551,12 +1605,15 @@ function WindowDock({
     docks.set(record.label, dock);
     mainDocks.set(dock.id, main);
     dockDocuments.set(dock.id, record.window.document);
+    // The main window may have saved as its panels moved here, before this
+    // window was registered and could be saved with it. Save it again.
+    if (!record.leaving) windowLayoutChanged(main);
     return () => {
       windowDocks.get(main.id)?.delete(record.label);
       mainDocks.delete(dock.id);
       dockDocuments.delete(dock.id);
     };
-  }, [dock, main, record.label, record.window]);
+  }, [dock, main, record]);
   // Remembers the arrangement when the stream closes, for the next one. A
   // layout effect's cleanup runs before Dockview takes its panels down.
   useLayoutEffect(() => {

@@ -52,6 +52,8 @@ pub struct RepositoryView {
     /// Whether Codex's own user config (`config.toml`) already marks this
     /// repository path as trusted.
     pub codex_config_trusted: bool,
+    /// The commands that serve its web pages in Design, in order.
+    pub servers: Vec<crate::previews::RepositoryServer>,
 }
 
 /// A stream with the derived facts every list needs.
@@ -122,6 +124,8 @@ pub struct StreamDetail {
     /// Oldest first.
     /// A stream has at most one pull request; more work means sub-streams.
     pub pull_request: Option<PullRequest>,
+    /// Latest Prepare PR agent session and its drafted title/description, if any.
+    pub pull_request_preparation: Option<crate::pulls::PullRequestPreparation>,
     /// The attached PR needs you, independently of sessions and descendant readiness.
     pub pull_request_needs_you: bool,
     /// The pull request's open threads for agent comments already closed
@@ -329,10 +333,22 @@ const RECENT_SESSIONS: u32 = 20;
 
 impl Core {
     pub fn list_repositories(&self) -> Result<Vec<RepositoryView>, CoreError> {
-        let repositories = db::all_repositories(&*self.lock()?)?;
+        let (repositories, mut servers) = {
+            let conn = self.lock()?;
+            (
+                db::all_repositories(&conn)?,
+                crate::previews::all_repository_servers(&conn)?,
+            )
+        };
         Ok(repositories
             .into_iter()
-            .map(|repository| repository_view(repository, self.deps.codex_home.as_deref()))
+            .map(|repository| {
+                let servers = servers.remove(&repository.id).unwrap_or_default();
+                RepositoryView {
+                    servers,
+                    ..repository_view(repository, self.deps.codex_home.as_deref())
+                }
+            })
             .collect())
     }
 
@@ -578,7 +594,13 @@ impl Core {
             .map(|repository_id| db::load_repository(&conn, repository_id))
             .transpose()?
             .flatten()
-            .map(|repository| repository_view(repository, self.deps.codex_home.as_deref()));
+            .map(|repository| -> Result<_, CoreError> {
+                Ok(RepositoryView {
+                    servers: crate::previews::repository_servers(&conn, repository.id)?,
+                    ..repository_view(repository, self.deps.codex_home.as_deref())
+                })
+            })
+            .transpose()?;
 
         let links = db::links_for_stream(&conn, id)?;
         let actions = stream_actions(&conn, id)?;
@@ -632,6 +654,9 @@ impl Core {
             comment_states: db::comment_states_for_stream(&conn, id)?,
             context: crate::context::state(&conn, id)?,
             context_threads: crate::context_comments::threads(&conn, id)?,
+            pull_request_preparation: crate::pulls::pull_request_preparation(
+                &conn, &sessions, &links,
+            )?,
             links,
             actions,
             events,
@@ -1512,6 +1537,7 @@ fn repository_view(repository: Repository, codex_home: Option<&Path>) -> Reposit
         repository,
         health,
         codex_config_trusted,
+        servers: Vec::new(),
     }
 }
 
@@ -1730,6 +1756,7 @@ fn populate_summary(
         }
     }
     status.snooze = std::mem::take(&mut summary.status.snooze);
+    status.latest_unread_at = summary.status.latest_unread_at;
     status.set_read_sources(summary.unread_sources.clone());
     summary.status = status;
     summary.readiness = readiness;
@@ -1900,7 +1927,7 @@ fn base_summaries(
 ) -> Result<Vec<StreamSummary>, CoreError> {
     let local_device = crate::device::require_identity(conn)?;
     let origin_references = origin_references(conn, scope)?;
-    let mut unread_sources = crate::reading::sources_by_stream(conn, scope, true)?;
+    let mut unread_sources = crate::reading::timed_sources_by_stream(conn, scope, true)?;
     let scope = scope.map(serde_json::to_string).transpose()?;
     // Start the approval count at the partial pending index instead of probing it for every session.
     let mut statement = conn.prepare_cached(&format!(
@@ -1960,12 +1987,15 @@ fn base_summaries(
             github_resolution_pending: false,
             agent_review: None,
         };
+        let unread = unread_sources.remove(&stream.id).unwrap_or_default();
+        let latest_unread_at = unread.iter().filter_map(|timed| timed.at).max();
         summaries.push(StreamSummary {
             device_id: stream.device_id.unwrap_or(local_device.id),
             device_name: local_device.name.clone(),
-            unread_sources: unread_sources.remove(&stream.id).unwrap_or_default(),
+            unread_sources: unread.into_iter().map(|timed| timed.source).collect(),
             status: crate::status::StreamStatus {
                 snooze: snooze.cloned().unwrap_or_default(),
+                latest_unread_at,
                 ..crate::status::project(&facts, None)
             },
             comment_wakes_at,

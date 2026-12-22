@@ -8,7 +8,6 @@ import {
   useArchiveStreams,
   useBatchDispatch,
   useDispatch,
-  usePullRequests,
   useSettings,
 } from "../api/queries";
 import { useQueryClient } from "@tanstack/react-query";
@@ -35,11 +34,14 @@ import { appear, slideAcross, snapshot, type Leaving } from "../lib/poof";
 import { readStored, writeStored } from "../lib/storage";
 
 import { apiErrorOf } from "../api";
+import type { DeviceId } from "../bindings/DeviceId";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { Involvement } from "../bindings/Involvement";
 import type { StreamId } from "../bindings/StreamId";
 import type { StreamSummary } from "../bindings/StreamSummary";
+import { offlineDeviceName, remoteDeviceIdOf, streamDeviceLabel } from "../lib/devices";
 import {
   buildTeamGroup,
   buildSnoozedGroup,
@@ -102,6 +104,10 @@ function storedCollapsedStages(): ReadonlySet<Stage> {
 interface SidebarProps {
   repositories: RepositoryView[];
   streams: StreamSummary[];
+  /** This machine's device ID, for labelling non-local streams and keeping Search local. */
+  localDeviceId?: DeviceId;
+  /** Live remote connection states, for dimmed offline rows. */
+  remoteConnections?: readonly RemoteHostConnectionStatus[];
   grouping: Grouping;
   attentionGroups: StreamGroup[];
   onOrder: (order: StreamId[]) => void;
@@ -131,7 +137,7 @@ interface SidebarProps {
 }
 
 export function Sidebar(props: SidebarProps) {
-  const { repositories, streams, onOrder } = props;
+  const { repositories, streams, onOrder, localDeviceId, remoteConnections = [] } = props;
   const dispatch = useDispatch();
   const queryClient = useQueryClient();
   const settings = useSettings().data;
@@ -187,15 +193,16 @@ export function Sidebar(props: SidebarProps) {
   }
 
   const byAttention = props.grouping === "attention";
-  const pulls = usePullRequests();
   const branches = useMemo(() => {
     const result = new Map<StreamId, PullBranches>();
-    for (const pr of pulls.data ?? []) {
-      if (pr.snapshot.state === "closed") continue;
-      result.set(pr.streamId, { head: pr.snapshot.headBranch, base: pr.snapshot.baseBranch });
+    if (byAttention) return result;
+    for (const summary of streams) {
+      const pr = summary.status.pullRequest;
+      if (pr === null || pr.state === "closed") continue;
+      result.set(summary.stream.id, { head: pr.headBranch, base: pr.baseBranch });
     }
     return result;
-  }, [pulls.data]);
+  }, [byAttention, streams]);
   const { attentionGroups } = props;
   const [viewed, setViewed] = useState<{
     id: StreamId | null;
@@ -349,8 +356,13 @@ export function Sidebar(props: SidebarProps) {
     [repositories],
   );
   const term = query.trim().toLocaleLowerCase();
+  // Search is local-only: remote streams are excluded when localDeviceId is known.
+  const searchableStreams =
+    localDeviceId === undefined
+      ? streams
+      : streams.filter((summary) => summary.deviceId === localDeviceId);
   const matches = term
-    ? streams
+    ? searchableStreams
         .filter(({ stream }) =>
           [stream.title, stream.intent].some((value) => value.toLocaleLowerCase().includes(term)),
         )
@@ -448,10 +460,17 @@ export function Sidebar(props: SidebarProps) {
     setMenu({ x: rect.right, y: rect.bottom + 4, alignEnd: true, streamId: id });
   };
   const pickedStream = picked.size === 1 ? streams.find((s) => picked.has(s.stream.id)) : undefined;
+  const pickedStreamRemoteDevice =
+    pickedStream === undefined ? undefined : remoteDeviceIdOf(pickedStream.deviceId, localDeviceId);
   const newStreamDetail =
     pickedStream !== undefined && isNew(pickedStream.stream.id)
-      ? queryClient.getQueryData<StreamDetail>(queryKeys.stream(pickedStream.stream.id))
+      ? queryClient.getQueryData<StreamDetail>(
+          queryKeys.stream(pickedStream.stream.id, pickedStreamRemoteDevice),
+        )
       : null;
+  const pickedSummaries = streams.filter((s) => picked.has(s.stream.id));
+  const pickedDevices = new Set(pickedSummaries.map((s) => s.deviceId));
+  const canAssignParent = pickedDevices.size <= 1;
   const pickedOpen = streams.filter(
     (s) => picked.has(s.stream.id) && s.stream.attention !== "done",
   );
@@ -617,6 +636,8 @@ export function Sidebar(props: SidebarProps) {
         setMenu(null);
       }}
       menuStreamId={menu?.streamId ?? null}
+      localDeviceId={localDeviceId}
+      remoteConnections={remoteConnections}
     />
   );
 
@@ -954,20 +975,41 @@ export function Sidebar(props: SidebarProps) {
             ))
               dispatch.mutate({ type: "set_involvement", streamId: s.stream.id, involvement });
           }}
-          onAssign={() => {
-            setMenu(null);
-            setAssigning(true);
-          }}
+          onAssign={
+            canAssignParent
+              ? () => {
+                  setMenu(null);
+                  setAssigning(true);
+                }
+              : null
+          }
           onMoveToTop={() => {
             setMenu(null);
-            dispatch.mutate(
-              { type: "set_parent", streamIds: [...picked], parentId: null },
-              {
+            const byDevice = new Map<DeviceId, StreamId[]>();
+            for (const summary of pickedSummaries) {
+              const ids = byDevice.get(summary.deviceId) ?? [];
+              ids.push(summary.stream.id);
+              byDevice.set(summary.deviceId, ids);
+            }
+            const actions: Action[] = [...byDevice.values()].map((streamIds) => ({
+              type: "set_parent",
+              streamIds,
+              parentId: null,
+            }));
+            if (actions.length === 1 && actions[0] !== undefined) {
+              dispatch.mutate(actions[0], {
                 onSuccess: () => {
                   setPicked(new Set());
                 },
-              },
-            );
+              });
+            } else if (actions.length > 1) {
+              void batch
+                .run(countLabel("Move", pickedSummaries.length), actions)
+                .then(() => {
+                  setPicked(new Set());
+                })
+                .catch(() => undefined);
+            }
           }}
           onClose={() => {
             setMenu(null);
@@ -1101,6 +1143,8 @@ interface GroupSectionProps {
   onMenuClose: () => void;
   /** The row whose menu is open, so its ⋮ stays in view. */
   menuStreamId: StreamId | null;
+  localDeviceId: DeviceId | undefined;
+  remoteConnections: readonly RemoteHostConnectionStatus[];
 }
 
 /** How far each level of sub-streams indents, so a level's chevron and lines
@@ -1149,7 +1193,7 @@ function StreamMenu({
   onAttention: ((change: AttentionChange) => void) | null;
   involvement: Involvement | null;
   onInvolvement: (involvement: Involvement) => void;
-  onAssign: () => void;
+  onAssign: (() => void) | null;
   onMoveToTop: () => void;
   onClose: () => void;
 }) {
@@ -1235,9 +1279,11 @@ function StreamMenu({
             Move to {target === "yours" ? "Inbox" : "Team"}
           </button>
         ))}
-      <button type="button" role="menuitem" className="stream-menu-item" onClick={onAssign}>
-        Make {count === 1 ? "a sub-stream" : `${streams} sub-streams`} of…
-      </button>
+      {onAssign !== null && (
+        <button type="button" role="menuitem" className="stream-menu-item" onClick={onAssign}>
+          Make {count === 1 ? "a sub-stream" : `${streams} sub-streams`} of…
+        </button>
+      )}
       {canMoveToTop && (
         <button type="button" role="menuitem" className="stream-menu-item" onClick={onMoveToTop}>
           Move {streams} to the top level
@@ -1347,6 +1393,8 @@ interface TreeItemProps {
   onMenuClose: () => void;
   /** The row whose menu is open, so its ⋮ stays in view. */
   menuStreamId: StreamId | null;
+  localDeviceId: DeviceId | undefined;
+  remoteConnections: readonly RemoteHostConnectionStatus[];
 }
 
 function TreeItem({
@@ -1360,7 +1408,10 @@ function TreeItem({
 }: TreeItemProps) {
   const node = row.node;
   const { stream, status } = node.summary;
-  const unread = status.unreadSources.length > 0;
+  const deviceLabel = streamDeviceLabel(node.summary, rest.localDeviceId, rest.remoteConnections);
+  const offlineDevice = offlineDeviceName(node.summary, rest.localDeviceId, rest.remoteConnections);
+  const offline = offlineDevice !== null;
+  const unread = !offline && status.unreadSources.length > 0;
   const hasChildren = row.children.length > 0;
   const isCollapsed = rest.collapsed.has(stream.id);
   const stem = hasChildren && !isCollapsed;
@@ -1386,6 +1437,7 @@ function TreeItem({
         className={[
           "tree-row",
           unread ? "tree-row-unread" : "tree-row-read",
+          offline && "tree-row-offline",
           selected && "tree-row-selected",
           isPicked && "tree-row-picked",
           joins?.up === true && "tree-row-joined-up",
@@ -1438,6 +1490,8 @@ function TreeItem({
           showNextAction={rest.showNextAction}
           trainUp={row.trainUp}
           trainDown={row.trainDown}
+          deviceLabel={deviceLabel}
+          offlineDevice={offlineDevice}
           onClick={(event) => {
             rest.onPick(stream.id, event);
           }}

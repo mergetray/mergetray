@@ -1,8 +1,14 @@
 import { useState } from "react";
 import { apiErrorOf, backend } from "../api";
-import { useAttachedWorkflows, useDispatch, useRepositories, useStreams } from "../api/queries";
+import {
+  useAttachedWorkflows,
+  useDispatch,
+  useLocalStreams,
+  useRepositories,
+} from "../api/queries";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
+import type { StreamId } from "../bindings/StreamId";
 import { repositoryLabel } from "../lib/repository";
 import { Badge } from "./Badge";
 import { HealthBadge } from "./Badges";
@@ -13,9 +19,11 @@ import { EmptyState } from "./EmptyState";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
 import { FieldRow } from "./FieldRow";
-import { ArrowLeftIcon, ChevronIcon, FolderIcon, PlusIcon } from "./Icons";
+import { ArrowLeftIcon, FolderIcon, PlusIcon } from "./Icons";
+import { Menu } from "./Menu";
 import { RemoveRepositoryDialog } from "./RemoveRepositoryDialog";
 import { RepositoryAgentConfigDialog } from "./RepositoryAgentConfigDialog";
+import { RepositoryServers } from "./RepositoryServers";
 import { Select } from "./Select";
 import { Spinner } from "./Spinner";
 import { TextArea } from "./TextArea";
@@ -23,12 +31,19 @@ import { TextInput } from "./TextInput";
 
 /** Every registered repository, as a list that opens each repository's settings.
  *  Shown as a tab in Settings. */
-export function RepositoriesPanel({ onRegisterRepository }: { onRegisterRepository: () => void }) {
+export function RepositoriesPanel({
+  onRegisterRepository,
+  onOpenStream,
+}: {
+  onRegisterRepository: () => void;
+  onOpenStream: (id: StreamId) => void;
+}) {
   const query = useRepositories();
   const repositories = query.data ?? [];
-  const streams = useStreams().data ?? [];
+  const streams = useLocalStreams().data ?? [];
   const workflows = useAttachedWorkflows();
   const [selectedId, setSelectedId] = useState<RepositoryId | null>(null);
+  const [removingId, setRemovingId] = useState<RepositoryId | null>(null);
 
   const countFor = (repositoryId: string) =>
     streams.filter(
@@ -43,6 +58,10 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
     selectedId === null
       ? undefined
       : repositories.find((view) => view.repository.id === selectedId);
+  const removing =
+    removingId === null
+      ? undefined
+      : repositories.find((view) => view.repository.id === removingId);
 
   if (selected !== undefined) {
     return (
@@ -50,6 +69,7 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
         key={selected.repository.id}
         view={selected}
         count={countFor(selected.repository.id)}
+        onOpenStream={onOpenStream}
         onBack={() => {
           setSelectedId(null);
         }}
@@ -93,7 +113,7 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
                 <th scope="col">Active streams</th>
                 <th scope="col">Default branch</th>
                 <th scope="col">
-                  <span className="sr-only">Open</span>
+                  <span className="sr-only">Actions</span>
                 </th>
               </tr>
             </thead>
@@ -130,8 +150,26 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
                     <td className="text-[var(--text-muted)] mono">
                       {view.repository.defaultBranch}
                     </td>
-                    <td className="repository-row-chevron-cell">
-                      <ChevronIcon className="repository-row-chevron" />
+                    <td
+                      className="repository-row-actions-cell"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                      }}
+                    >
+                      <Menu
+                        label={`Actions for ${repositoryLabel(view.repository)}`}
+                        icon={<span>…</span>}
+                        variant="ghost"
+                        align="end"
+                        items={[
+                          {
+                            label: "Remove repository…",
+                            onSelect: () => {
+                              setRemovingId(view.repository.id);
+                            },
+                          },
+                        ]}
+                      />
                     </td>
                   </tr>
                 );
@@ -139,6 +177,17 @@ export function RepositoriesPanel({ onRegisterRepository }: { onRegisterReposito
             </tbody>
           </table>
         </div>
+      )}
+      {removing !== undefined && (
+        <RemoveRepositoryDialog
+          repository={removing.repository}
+          onClose={() => {
+            setRemovingId(null);
+          }}
+          onRemoved={() => {
+            setRemovingId(null);
+          }}
+        />
       )}
     </div>
   );
@@ -148,28 +197,22 @@ function RepositoryDetail({
   view,
   count,
   onBack,
+  onOpenStream,
 }: {
   view: RepositoryView;
   count: number;
   onBack: () => void;
+  onOpenStream: (id: StreamId) => void;
 }) {
   const saveCommands = useDispatch();
   const saveFilters = useDispatch();
   const [editTrust, setEditTrust] = useState(false);
-  const [removing, setRemoving] = useState(false);
   const [launch, setLaunch] = useState(view.repository.launchCommand);
   const [checks, setChecks] = useState(view.repository.checksCommand);
-  const [preview, setPreview] = useState(view.repository.previewCommand);
-  const [previewUrl, setPreviewUrl] = useState(view.repository.previewUrl);
-  const [teardown, setTeardown] = useState(view.repository.previewTeardownCommand);
   const [excludedFiles, setExcludedFiles] = useState(view.repository.excludedFiles.join("\n"));
 
   const commandsUnchanged =
-    launch === view.repository.launchCommand &&
-    checks === view.repository.checksCommand &&
-    preview === view.repository.previewCommand &&
-    teardown === view.repository.previewTeardownCommand &&
-    previewUrl === view.repository.previewUrl;
+    launch === view.repository.launchCommand && checks === view.repository.checksCommand;
 
   const filtersUnchanged =
     excludedFiles
@@ -291,9 +334,6 @@ function RepositoryDetail({
               repositoryId: view.repository.id,
               launchCommand: launch,
               checksCommand: checks,
-              previewCommand: preview,
-              previewTeardownCommand: teardown,
-              previewUrl,
             });
           }}
         >
@@ -321,49 +361,6 @@ function RepositoryDetail({
             </FieldRow>
           </div>
 
-          <div className="repository-form-group">
-            <h3>Build and Preview</h3>
-            <Field
-              label="Preview command"
-              help="Starts the stream’s environment from its worktree. Run it from Build and Preview."
-            >
-              <TextInput
-                label="Preview command"
-                value={preview}
-                onChange={setPreview}
-                mono
-                noAutoCorrect
-              />
-            </Field>
-            <FieldRow className="repository-field-row">
-              <Field
-                label="Preview URL"
-                help="Optional. Leave empty to infer an address from start output."
-              >
-                <TextInput
-                  label="Preview URL"
-                  value={previewUrl}
-                  onChange={setPreviewUrl}
-                  type="url"
-                  mono
-                  noAutoCorrect
-                />
-              </Field>
-              <Field
-                label="Preview teardown command"
-                help="Runs on Teardown and archive. Target only this stream’s resources."
-              >
-                <TextInput
-                  label="Preview teardown command"
-                  value={teardown}
-                  onChange={setTeardown}
-                  mono
-                  noAutoCorrect
-                />
-              </Field>
-            </FieldRow>
-          </div>
-
           <div className="repository-form-actions">
             <Button
               loading={saveCommands.isPending}
@@ -378,6 +375,8 @@ function RepositoryDetail({
           {saveCommands.isError && <ErrorNotice error={apiErrorOf(saveCommands.error)} />}
         </form>
       </SettingsGroup>
+
+      <RepositoryServers view={view} onOpenStream={onOpenStream} />
 
       <SettingsGroup
         id="repo-churn-heading"
@@ -421,39 +420,6 @@ function RepositoryDetail({
           </div>
           {saveFilters.isError && <ErrorNotice error={apiErrorOf(saveFilters.error)} />}
         </form>
-      </SettingsGroup>
-
-      <SettingsGroup
-        id="repo-remove-heading"
-        title="Remove repository"
-        description="Stop tracking this repository in MergeTray. Your local clone stays on disk."
-      >
-        <div className="repository-setting-row">
-          <p className="text-[var(--text-muted)]">
-            Open streams and routines using this repository must be closed or archived first.
-          </p>
-          <Button
-            variant="outline"
-            size="standard"
-            onClick={() => {
-              setRemoving(true);
-            }}
-          >
-            Remove repository…
-          </Button>
-        </div>
-        {removing && (
-          <RemoveRepositoryDialog
-            repository={view.repository}
-            onClose={() => {
-              setRemoving(false);
-            }}
-            onRemoved={() => {
-              setRemoving(false);
-              onBack();
-            }}
-          />
-        )}
       </SettingsGroup>
     </div>
   );

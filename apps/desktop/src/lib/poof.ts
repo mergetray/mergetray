@@ -281,3 +281,171 @@ export function slideAcross(
   };
   Promise.all(animations.map((animation) => animation.finished)).then(done, done);
 }
+
+const MAGIC_MS = 620;
+const MAGIC_PUFFS = 26;
+const SPARKLES = 12;
+
+/**
+ * A magic cloud over `rect`: puffs billow out from `origin` across the area
+ * while gold sparkles fly off and twinkle out. Removed once it has cleared.
+ */
+function magicCloud(rect: DOMRect, origin: { x: number; y: number }) {
+  const layer = document.createElement("div");
+  layer.className = "poof-smoke";
+  Object.assign(layer.style, {
+    left: `${String(rect.left)}px`,
+    top: `${String(rect.top)}px`,
+    width: `${String(rect.width)}px`,
+    height: `${String(rect.height)}px`,
+  });
+  const ox = origin.x - rect.left;
+  const oy = origin.y - rect.top;
+  const scale = Math.min(rect.width, rect.height);
+  for (let i = 0; i < MAGIC_PUFFS; i += 1) {
+    const puff = document.createElement("span");
+    puff.className = "poof-puff poof-puff-magic";
+    const size = between(0.18, 0.42) * scale;
+    // Each puff ends somewhere over the window, starting nearer the origin.
+    const endX = between(0.05, 0.95) * rect.width;
+    const endY = between(0.05, 0.95) * rect.height;
+    Object.assign(puff.style, {
+      width: `${String(size)}px`,
+      height: `${String(size)}px`,
+      left: `${String(endX - size / 2)}px`,
+      top: `${String(endY - size / 2)}px`,
+    });
+    layer.appendChild(puff);
+    const fromX = (ox - endX) * 0.6;
+    const fromY = (oy - endY) * 0.6;
+    puff.animate(
+      [
+        { transform: `translate(${String(fromX)}px, ${String(fromY)}px) scale(.2)`, opacity: 0 },
+        { transform: "translate(0, 0) scale(1)", opacity: 0.9, offset: 0.35 },
+        {
+          transform: `translate(${String(between(-12, 12))}px, ${String(between(-28, -6))}px) scale(${String(between(1.4, 1.9))})`,
+          opacity: 0,
+        },
+      ],
+      {
+        duration: between(MAGIC_MS * 0.8, MAGIC_MS),
+        delay: between(0, 90),
+        easing: "cubic-bezier(.2,.7,.3,1)",
+        fill: "both",
+      },
+    );
+  }
+  for (let i = 0; i < SPARKLES; i += 1) {
+    const sparkle = document.createElement("span");
+    sparkle.className = "poof-sparkle";
+    const size = between(8, 16);
+    Object.assign(sparkle.style, {
+      width: `${String(size)}px`,
+      height: `${String(size)}px`,
+      left: `${String(between(0.1, 0.9) * rect.width - size / 2)}px`,
+      top: `${String(between(0.1, 0.9) * rect.height - size / 2)}px`,
+    });
+    layer.appendChild(sparkle);
+    const turn = between(90, 220) * (Math.random() < 0.5 ? -1 : 1);
+    sparkle.animate(
+      [
+        { transform: "scale(0) rotate(0deg)", opacity: 0 },
+        { transform: "scale(1.15) rotate(0deg)", opacity: 1, offset: 0.4 },
+        {
+          transform: `translate(${String(between(-20, 20))}px, ${String(between(-30, -8))}px) scale(0) rotate(${String(turn)}deg)`,
+          opacity: 0,
+        },
+      ],
+      {
+        duration: between(MAGIC_MS * 0.7, MAGIC_MS * 1.1),
+        delay: between(60, 260),
+        easing: "cubic-bezier(.3,.6,.4,1)",
+        fill: "both",
+      },
+    );
+  }
+  document.body.appendChild(layer);
+  window.setTimeout(
+    () => {
+      layer.remove();
+    },
+    MAGIC_MS * 1.1 + 300,
+  );
+}
+
+const relativeOrigin = (rect: DOMRect, origin: { x: number; y: number }) =>
+  `${String(origin.x - rect.left)}px ${String(origin.y - rect.top)}px`;
+
+/** A floating window appearing in a puff of magic, grown out of `origin` (a point on screen). */
+export function poofIn(window_: HTMLElement, origin: { x: number; y: number }) {
+  if (reducedMotion()) return;
+  const rect = window_.getBoundingClientRect();
+  magicCloud(rect, origin);
+  const grow = window_.animate(
+    [
+      {
+        transformOrigin: relativeOrigin(rect, origin),
+        transform: "scale(.6)",
+        opacity: 0,
+        filter: "blur(14px)",
+      },
+      {
+        transformOrigin: relativeOrigin(rect, origin),
+        transform: "scale(1.015)",
+        opacity: 1,
+        filter: "blur(0)",
+        offset: 0.75,
+      },
+      { transformOrigin: relativeOrigin(rect, origin), transform: "scale(1)", opacity: 1 },
+    ],
+    { duration: 460, delay: 70, easing: "cubic-bezier(.16,1,.3,1)", fill: "backwards" },
+  );
+  // A window closed before it finished growing cancels this; that's fine.
+  grow.finished.catch(() => undefined);
+}
+
+/**
+ * A floating window vanishing in a puff of magic back toward `origin`.
+ * While it goes it is inert, so nothing in it can be clicked, focused or typed into.
+ * Resolves once it is gone, or is null with nothing to wait for (reduced motion);
+ * `cancelPoof` brings it back if it should stay.
+ */
+export function poofOut(
+  window_: HTMLElement,
+  origin: { x: number; y: number },
+): Promise<void> | null {
+  if (reducedMotion()) return null;
+  const rect = window_.getBoundingClientRect();
+  window_.style.pointerEvents = "none";
+  window_.inert = true;
+  magicCloud(rect, origin);
+  const vanish = window_.animate(
+    [
+      {
+        transformOrigin: relativeOrigin(rect, origin),
+        transform: "scale(1)",
+        opacity: 1,
+        filter: "blur(0)",
+      },
+      {
+        transformOrigin: relativeOrigin(rect, origin),
+        transform: "scale(.7)",
+        opacity: 0,
+        filter: "blur(12px)",
+      },
+    ],
+    { duration: 320, easing: "cubic-bezier(.5,0,.75,0)", fill: "forwards" },
+  );
+  // Settles either way: cancelled by `cancelPoof` when the window stays after all.
+  return vanish.finished.then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+/** Undo `poofOut` on a window that is staying after all. */
+export function cancelPoof(window_: HTMLElement) {
+  for (const animation of window_.getAnimations()) animation.cancel();
+  window_.style.pointerEvents = "";
+  window_.inert = false;
+}

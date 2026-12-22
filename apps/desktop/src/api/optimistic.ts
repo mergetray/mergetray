@@ -79,7 +79,14 @@ export function optimisticSummary(
           ...current.status,
           lifecycle,
           snooze,
-          inInbox: previewInInbox({ ...current.status, lifecycle, snooze }),
+          // Closing settles what's unread so far; only later news returns it.
+          inInbox: previewInInbox({
+            ...current.status,
+            lifecycle,
+            snooze,
+            unreadSources:
+              current.status.lifecycle.state === "open" ? [] : current.status.unreadSources,
+          }),
         },
         stream: {
           ...current.stream,

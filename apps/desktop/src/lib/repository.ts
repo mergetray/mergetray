@@ -21,6 +21,14 @@ export function repositoryLabel(repository: Repository): string {
     : repositoryName(repository);
 }
 
+/** Canonical grouping key: GitHub owner/name (case-insensitive) when known, else the repository ID. */
+export function repositoryWeaveKey(repository: Repository): string {
+  if (repository.repo !== null) {
+    return `github:${repository.repo.owner.toLowerCase()}/${repository.repo.name.toLowerCase()}`;
+  }
+  return `repo:${repository.id}`;
+}
+
 /** The names of these repositories. */
 export function defaultRepositories(
   repositories: readonly RepositoryView[] | undefined,

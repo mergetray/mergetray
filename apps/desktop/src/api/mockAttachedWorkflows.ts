@@ -133,12 +133,14 @@ function shipped(id: string, name: string, automatic: boolean): WorkflowDefiniti
   };
   // Semi-automatic archives the stream when its pull request merges.
   const end: NodeBody = { kind: "end", outcome: "succeeded", resolveStream: automatic };
+  const fix = agent("address_comments");
+  if (automatic && fix.kind === "agent_task") fix.sessionFrom = "build";
   const steps: [string, string, NodeBody, WorkflowStage, boolean, boolean][] = [
     ["planning", "Planning", { kind: "planning" }, "planning", true, false],
     ["build", "Build", agent(), "build", true, automatic],
     ["review", "Agent review", agent("local_review"), "local_review", true, automatic],
     ["check", "Is the review clean?", check, "local_review", false, true],
-    ["fix", "Address comments", agent("address_comments"), "local_review", false, automatic],
+    ["fix", "Address comments", fix, "local_review", false, automatic],
     [
       "open-pr",
       "Open the pull request",
@@ -157,7 +159,7 @@ function shipped(id: string, name: string, automatic: boolean): WorkflowDefiniti
     ],
     ["pr-review", "Agent review", agent("local_review"), "pull_request", false, automatic],
     ["pr-check", "Are the fixes clean?", check, "pull_request", false, true],
-    ["pr-fix", "Address comments", agent("address_comments"), "pull_request", false, automatic],
+    ["pr-fix", "Address comments", fix, "pull_request", false, automatic],
     [
       "update-pr",
       "Update the pull request",

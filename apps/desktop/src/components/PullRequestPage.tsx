@@ -2,15 +2,19 @@ import { TextArea } from "./TextArea";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, useStreamCode } from "../api/queries";
+import {
+  useDispatch,
+  useLoadCommentImage,
+  useStreamCode,
+  useStreamDeviceContext,
+} from "../api/queries";
 import type { PullRequest } from "../bindings/PullRequest";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { createBlockEditor, type BlockEditor } from "../lib/blockEditor";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { MergeIcon, PullRequestIcon } from "./Icons";
-import { Prose } from "./Prose";
-import { githubMarkdown } from "../lib/githubMarkdown";
+import { GitHubProse } from "./GitHubProse";
 import { submitOnEnter } from "../lib/submitShortcut";
 import { Avatar } from "./PullRequestTimeline";
 
@@ -50,8 +54,10 @@ export function PullRequestDocument({
   });
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<BlockEditor | null>(null);
+  const deviceId = useStreamDeviceContext();
   const save = useDispatch();
   const refresh = useDispatch();
+  const loadImage = useLoadCommentImage(deviceId);
 
   const change = (next: Partial<Text>) => {
     setFrom((started) => started ?? latest.current);
@@ -71,6 +77,7 @@ export function PullRequestDocument({
       label: "Pull request description",
       placeholder: "Add a description…",
       scrollArea: element.closest<HTMLElement>(".stream-tab-scroll"),
+      remoteImages: loadImage,
       onChange: (body) => {
         change({ body });
       },
@@ -81,7 +88,7 @@ export function PullRequestDocument({
       editor.current = null;
     };
     // The editor is made once per pull request; GitHub's later text loads below.
-  }, [pr.id, editable]);
+  }, [pr.id, editable, loadImage]);
 
   // GitHub's description changed and you aren't editing: show it.
   useEffect(() => {
@@ -192,7 +199,7 @@ export function PullRequestDocument({
               ) : s.body.trim() === "" ? (
                 <p className="detail-empty">No description.</p>
               ) : (
-                <Prose text={githubMarkdown(s.body)} />
+                <GitHubProse body={s.body} />
               )}
               {conflict && (
                 <div className="pr-text-conflict" role="status">
@@ -204,7 +211,7 @@ export function PullRequestDocument({
                   {s.body.trim() === "" ? (
                     <p className="detail-empty">No description.</p>
                   ) : (
-                    <Prose text={githubMarkdown(s.body)} />
+                    <GitHubProse body={s.body} />
                   )}
                 </div>
               )}
