@@ -11,4 +11,5 @@ export const TASK_PURPOSES: Record<AgentTaskKind, string> = {
   merge_base_branch: "Merge base branch",
   rebase_branch: "Rebase branch",
   automation_task: "Run an automation task",
+  prepare_pull_request: "Prepare pull request",
 };

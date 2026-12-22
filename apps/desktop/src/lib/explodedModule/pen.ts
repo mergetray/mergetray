@@ -286,6 +286,30 @@ const GLYPHS: Readonly<Record<string, readonly (readonly Point[])[]>> = {
       [0.6, 0],
     ],
   ],
+  // Hugs the letter before it, since every character takes the same advance.
+  ",": [
+    [
+      [0.1, 0.12],
+      [0.1, 0],
+      [0, -0.18],
+    ],
+  ],
+  "&": [
+    [
+      [0.6, 0],
+      [0.12, 0.6],
+      [0.08, 0.82],
+      [0.2, 1],
+      [0.36, 1],
+      [0.46, 0.86],
+      [0.4, 0.7],
+      [0.06, 0.38],
+      [0, 0.18],
+      [0.15, 0],
+      [0.35, 0],
+      [0.6, 0.32],
+    ],
+  ],
 };
 
 export class Pen {

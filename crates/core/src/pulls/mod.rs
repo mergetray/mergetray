@@ -27,7 +27,10 @@ use crate::time::Timestamp;
 
 pub use actions::SyncReport;
 pub(crate) use actions::SyncSchedule;
-pub use draft::PullRequestDraft;
+pub(crate) use draft::{
+    PREPARE_PULL_REQUEST_INSTRUCTIONS, prepare_pull_request_schema, pull_request_preparation,
+};
+pub use draft::{PullRequestDraft, PullRequestPreparation, PullRequestPreparationStatus};
 
 text_enum!(
     PullRequestState {

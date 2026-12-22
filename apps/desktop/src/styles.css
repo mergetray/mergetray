@@ -1125,6 +1125,11 @@
   background: var(--read-bg);
 }
 
+.tree-row-offline {
+  opacity: 0.55;
+  color: var(--text-muted);
+}
+
 .tree-row-unread .tree-text > :first-child {
   font-weight: 600;
 }
@@ -3293,6 +3298,25 @@ button.action-summary:hover .action-chevron {
   font-size: 11px;
 }
 
+.tree-offline {
+  color: var(--text-muted);
+}
+
+.tree-device {
+  flex: none;
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
 .row.wrap {
   flex-wrap: wrap;
 }
@@ -4184,6 +4208,26 @@ button.action-summary:hover .action-chevron {
 
 .preview-empty-art > .exploded-module {
   align-self: stretch;
+}
+
+/* Detecting, the server table, and a starting or running server: the module
+   stays above them, scaled into whatever height they leave, so they always
+   show in full. `safe` keeps the top reachable when they alone are taller
+   than the tab. */
+.preview-stage {
+  justify-content: safe center;
+  min-height: 0;
+}
+
+.preview-stage > .exploded-module-fill,
+.preview-stage > .exploded-fallback-fill {
+  flex: 1 1 0;
+  align-self: stretch;
+  min-height: 0;
+}
+
+.preview-stage > :not(.exploded-module-fill, .exploded-fallback-fill) {
+  flex: none;
 }
 
 .preview-empty strong {
@@ -6035,7 +6079,7 @@ button.action-summary:hover .action-chevron {
 .conversation {
   display: flex;
   flex-direction: column;
-  gap: 44px;
+  gap: 32px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -6048,11 +6092,24 @@ button.action-summary:hover .action-chevron {
   min-width: 0;
 }
 
+/* A turn's date sits midway between the turn before and its prompt. */
 .turn-date {
-  margin: 6px 0;
+  margin: 0 0 14px;
   color: var(--text-faint);
   text-align: center;
   font-size: 11px;
+}
+
+/* When the turn finished: after the reply's actions, or alone if it has none. */
+.reply-time,
+.turn-finished {
+  color: var(--text-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.reply-time {
+  margin-left: 2px;
 }
 
 .session-conversation .message {
@@ -7062,6 +7119,23 @@ button.action-summary:hover .action-chevron {
 }
 .overview-read {
   background: var(--read-bg);
+}
+.overview-offline {
+  opacity: 0.55;
+  color: var(--text-muted);
+}
+.overview-device {
+  flex: none;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overview-offline-note {
+  color: var(--text-muted);
+}
+.stream-device-badge {
+  flex: none;
 }
 .overview-unread .overview-title {
   font-weight: 650;
@@ -10592,6 +10666,7 @@ button.overview-context:hover {
 .website-demo .conversation .reply-actions,
 .website-demo .conversation .transcript-pending,
 .website-demo .conversation-turn .turn-date,
+.website-demo .conversation-turn .turn-finished,
 .website-demo time:empty,
 .website-demo .cc-time:empty,
 .website-demo dd:empty,
@@ -15303,4 +15378,116 @@ button.cc-quote:hover:not(:disabled) {
   min-height: 0;
   max-height: 60%;
   padding: 12px;
+}
+
+.server-table {
+  table-layout: fixed;
+}
+
+.server-table td {
+  padding: 6px 8px;
+  vertical-align: middle;
+}
+
+.server-table td > *,
+.server-table td input {
+  width: 100%;
+  min-width: 0;
+}
+
+.server-table th {
+  padding: 9px 8px;
+}
+
+.server-table th:first-child {
+  width: 20%;
+}
+
+.server-table th:last-child {
+  width: 44px;
+}
+
+/* ---- Design servers -------------------------------------------------------- */
+
+.server-switch {
+  display: inline-flex;
+  max-width: 10rem;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-faint);
+  opacity: 0.6;
+}
+
+.server-dot[data-state="running"] {
+  background: var(--done);
+  opacity: 1;
+}
+
+.server-dot[data-state="starting"] {
+  background: var(--done);
+  opacity: 1;
+  animation: server-dot-pulse 1.2s ease-in-out infinite;
+}
+
+.server-dot[data-state="cleanup_required"] {
+  background: var(--danger);
+  opacity: 1;
+}
+
+@keyframes server-dot-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .server-dot[data-state="starting"] {
+    animation: none;
+  }
+}
+
+.server-list {
+  width: min(100%, 720px);
+  color: var(--text);
+  text-align: left;
+}
+
+.server-list tr[aria-current="true"] .server-list-name {
+  font-weight: 600;
+}
+
+.server-list td:first-child {
+  white-space: nowrap;
+}
+
+.server-list-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.server-list-command {
+  max-width: 320px;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-list td:last-child {
+  width: 1%;
+  text-align: right;
 }

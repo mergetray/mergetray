@@ -740,7 +740,13 @@ fn scripted_semi_automatic(h: &Harness, repo: RepositoryId, stream: StreamId) ->
     definition.edges = shipped.definition.edges;
     definition.nodes = shipped.definition.nodes;
     for node in &mut definition.nodes {
-        if let NodeBody::AgentTask { instructions, .. } = &mut node.body {
+        if let NodeBody::AgentTask {
+            instructions,
+            purpose,
+            ..
+        } = &mut node.body
+            && *purpose != Some(AgentTaskKind::PreparePullRequest)
+        {
             ASK.clone_into(instructions);
         }
     }
@@ -811,7 +817,15 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
         .collect();
     assert_eq!(
         order,
-        ["build", "review", "check", "fix", "review", "check"]
+        [
+            "build",
+            "review",
+            "check",
+            "fix",
+            "review",
+            "check",
+            "prepare-pr"
+        ]
     );
     assert_eq!(fixer, builder);
     assert_ne!(first, builder);
@@ -828,6 +842,14 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
             step.node_id
         );
     }
+    let preparer = stopped
+        .steps
+        .iter()
+        .find(|step| step.node_id == "prepare-pr")
+        .and_then(|step| step.session_id)
+        .unwrap();
+    assert_ne!(preparer, builder);
+    assert_ne!(preparer, first);
 
     // Codex ran its own checks, so there's nothing to remind about.
     assert_eq!(stopped.unchecked_fixes, None);

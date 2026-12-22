@@ -9,6 +9,7 @@ import type { DescendantStream } from "./DescendantStream";
 import type { EnvironmentView } from "./EnvironmentView";
 import type { Event } from "./Event";
 import type { PullRequest } from "./PullRequest";
+import type { PullRequestPreparation } from "./PullRequestPreparation";
 import type { ReadSource } from "./ReadSource";
 import type { RepositoryView } from "./RepositoryView";
 import type { SessionSummary } from "./SessionSummary";
@@ -63,6 +64,10 @@ sessions: Array<SessionSummary>,
  * A stream has at most one pull request; more work means sub-streams.
  */
 pullRequest: PullRequest | null, 
+/**
+ * Latest Prepare PR agent session and its drafted title/description, if any.
+ */
+pullRequestPreparation: PullRequestPreparation | null, 
 /**
  * The attached PR needs you, independently of sessions and descendant readiness.
  */

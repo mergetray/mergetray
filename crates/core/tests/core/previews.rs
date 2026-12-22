@@ -3,7 +3,10 @@
 
 use mergetray_core::actions::RepositoryCommand;
 use mergetray_core::external_actions::ControlServer;
-use mergetray_core::previews::StreamPreview;
+use mergetray_core::ids::ServerId;
+use mergetray_core::previews::{
+    PreviewSetupState, RepositoryServer, ServerSpec, ServerState, SetupSession, StreamPreviews,
+};
 use mergetray_core::sessions::{
     ApprovalDecision, ApprovalKind, ApprovalStatus, Session, SessionProvider, SessionState,
 };
@@ -14,30 +17,76 @@ use super::external_actions::{body, tool};
 use super::*;
 
 impl Harness {
-    fn set_preview_command(&self, repository_id: RepositoryId, preview_command: &str) {
-        self.set_preview_commands(repository_id, preview_command, "");
-    }
-
-    fn set_preview_commands(
+    /// Replaces the repository's servers with `servers` (name, command, teardown).
+    fn set_servers(
         &self,
         repository_id: RepositoryId,
-        preview_command: &str,
-        teardown: &str,
-    ) {
+        servers: &[(&str, &str, &str)],
+    ) -> Vec<RepositoryServer> {
         let _saved = self
-            .dispatch(Action::SetRepositoryCommands {
+            .dispatch(Action::SetRepositoryServers {
                 repository_id,
-                launch_command: String::new(),
-                checks_command: String::new(),
-                preview_command: preview_command.to_owned(),
-                preview_teardown_command: teardown.to_owned(),
-                preview_url: String::new(),
+                servers: servers
+                    .iter()
+                    .map(|(name, command, teardown)| ServerSpec {
+                        id: None,
+                        name: (*name).to_owned(),
+                        command: (*command).to_owned(),
+                        teardown_command: (*teardown).to_owned(),
+                        url: String::new(),
+                    })
+                    .collect(),
             })
             .unwrap();
+        self.servers(repository_id)
     }
 
-    fn preview(&self, stream_id: StreamId) -> StreamPreview {
-        self.core.stream_preview(stream_id).unwrap()
+    fn set_preview_commands(&self, repository_id: RepositoryId, command: &str, teardown: &str) {
+        let _servers = self.set_servers(repository_id, &[("Preview", command, teardown)]);
+    }
+
+    fn set_preview_command(&self, repository_id: RepositoryId, command: &str) {
+        self.set_preview_commands(repository_id, command, "");
+    }
+
+    fn servers(&self, repository_id: RepositoryId) -> Vec<RepositoryServer> {
+        self.core
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|view| view.repository.id == repository_id)
+            .unwrap()
+            .servers
+    }
+
+    fn previews(&self, stream_id: StreamId) -> StreamPreviews {
+        self.core.stream_previews(stream_id).unwrap()
+    }
+
+    /// The stream's only server's state.
+    fn preview(&self, stream_id: StreamId) -> ServerState {
+        let previews = self.previews(stream_id);
+        assert_eq!(previews.servers.len(), 1, "{previews:?}");
+        previews.servers.into_iter().next().unwrap().state
+    }
+
+    fn server_state(&self, stream_id: StreamId, server_id: ServerId) -> ServerState {
+        self.previews(stream_id)
+            .servers
+            .into_iter()
+            .find(|preview| preview.server.id == server_id)
+            .unwrap()
+            .state
+    }
+
+    fn start_server(&self, stream_id: StreamId, server_id: ServerId) -> ActionOutcome {
+        self.dispatch(Action::StartPreview {
+            stream_id,
+            server_id,
+            rows: 24,
+            cols: 100,
+        })
+        .unwrap()
     }
 
     fn logged_kinds(&self) -> Vec<String> {
@@ -95,12 +144,13 @@ fn preview_ownership_survives_exit_and_restart_and_keeps_each_streams_cleanup() 
     for stream in [first, second] {
         assert!(matches!(
             h.preview(stream),
-            StreamPreview::CleanupRequired { .. }
+            ServerState::CleanupRequired { .. }
         ));
     }
     let _stopped = h
         .dispatch(Action::StopPreview {
             stream_id: first,
+            server_id: None,
             teardown_command: None,
         })
         .unwrap();
@@ -126,6 +176,7 @@ fn preview_ownership_survives_exit_and_restart_and_keeps_each_streams_cleanup() 
     let _again = h
         .dispatch(Action::StopPreview {
             stream_id: first,
+            server_id: None,
             teardown_command: None,
         })
         .unwrap();
@@ -176,7 +227,7 @@ fn failed_preview_cleanup_blocks_archival_and_restart_until_retried() {
     assert_eq!(h.detail(stream).summary.stream.attention, Attention::Active);
     assert!(Path::new(&path).exists());
     assert!(
-        matches!(h.preview(stream), StreamPreview::CleanupRequired { detail, .. } if detail.contains("cleanup-broke"))
+        matches!(h.preview(stream), ServerState::CleanupRequired { detail, .. } if detail.contains("cleanup-broke"))
     );
     assert!(h.dispatch(start).is_err());
     assert!(
@@ -193,6 +244,7 @@ fn failed_preview_cleanup_blocks_archival_and_restart_until_retried() {
     assert!(
         h.dispatch(Action::StopPreview {
             stream_id: stream,
+            server_id: None,
             teardown_command: None
         })
         .is_err()
@@ -204,12 +256,13 @@ fn failed_preview_cleanup_blocks_archival_and_restart_until_retried() {
     let _retried = h
         .dispatch(Action::StopPreview {
             stream_id: stream,
+            server_id: None,
             teardown_command: Some("true".to_owned()),
         })
         .unwrap();
     let stopped = h.core.action_log(1).unwrap().remove(0);
     assert_eq!(stopped.status, ActionStatus::Succeeded);
-    assert!(matches!(h.preview(stream), StreamPreview::Stopped { .. }));
+    assert!(matches!(h.preview(stream), ServerState::Stopped { .. }));
     let _archived = h.dispatch(archive).unwrap();
     assert!(!Path::new(&path).exists());
 }
@@ -241,6 +294,7 @@ fn an_agent_resolving_its_stream_stops_the_preview() {
                 },
                 Action::StopPreview {
                     stream_id: stream,
+                    server_id: None,
                     teardown_command: Some("echo bypass".to_owned()),
                 }
             )
@@ -255,7 +309,7 @@ fn an_agent_resolving_its_stream_stops_the_preview() {
     assert_eq!(resolved["resolved"], true, "{resolved}");
     assert_eq!(
         h.preview(stream),
-        StreamPreview::Stopped {
+        ServerState::Stopped {
             terminal_id: Some(terminal.id)
         }
     );
@@ -354,9 +408,7 @@ fn setting_up_the_preview_requires_human_approval_showing_commands_before_saving
         serde_json::from_value(proposed["approvalId"].clone()).unwrap();
 
     // Nothing is persisted or started before explicit human approval.
-    let repository = &h.core.list_repositories().unwrap()[0].repository;
-    assert!(repository.preview_command.is_empty());
-    assert!(repository.preview_teardown_command.is_empty());
+    assert!(h.servers(fixture.repository).is_empty());
     assert!(
         !h.logged_kinds()
             .contains(&"run_repository_command".to_owned())
@@ -380,12 +432,7 @@ fn setting_up_the_preview_requires_human_approval_showing_commands_before_saving
             decision: ApprovalDecision::Decline,
         })
         .unwrap();
-    assert!(
-        h.core.list_repositories().unwrap()[0]
-            .repository
-            .preview_command
-            .is_empty()
-    );
+    assert!(h.servers(fixture.repository).is_empty());
 
     // Proposing again and approving persists both commands without auto-starting the preview.
     let proposed_again = body(&tool(&socket, &token, "save_preview_command", &args));
@@ -399,15 +446,16 @@ fn setting_up_the_preview_requires_human_approval_showing_commands_before_saving
         .unwrap();
     assert_eq!(
         h.preview(stream),
-        StreamPreview::Stopped { terminal_id: None }
+        ServerState::Stopped { terminal_id: None }
     );
     assert!(
         !h.logged_kinds()
             .contains(&"run_repository_command".to_owned())
     );
-    let repository = &h.core.list_repositories().unwrap()[0].repository;
-    assert_eq!(repository.preview_command, VITE_LIKE);
-    assert_eq!(repository.preview_teardown_command, teardown);
+    let servers = h.servers(fixture.repository);
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].command, VITE_LIKE);
+    assert_eq!(servers[0].teardown_command, teardown);
 
     // Other sessions can't change the command that every stream runs.
     let coding_token = external_actions::read_thread_token(&sessions::thread_start_params(&coding));
@@ -418,12 +466,7 @@ fn setting_up_the_preview_requires_human_approval_showing_commands_before_saving
         &json!({"command": "echo hijacked"}),
     );
     assert_eq!(denied["result"]["isError"], true, "{denied}");
-    assert_eq!(
-        h.core.list_repositories().unwrap()[0]
-            .repository
-            .preview_command,
-        VITE_LIKE
-    );
+    assert_eq!(h.servers(fixture.repository)[0].command, VITE_LIKE);
 }
 
 #[test]
@@ -505,4 +548,501 @@ fn set_up_preview_does_not_inherit_global_full_access_default() {
         .unwrap();
     let (ask_setup, _) = set_up(&h, stream);
     assert_eq!(ask_setup.approval_level, Some(ApprovalLevel::CodexAsk));
+}
+
+/// Prints an address naming the server it runs as, then keeps serving.
+fn named_server(port: u16) -> String {
+    format!(
+        "printf 'MERGETRAY_PREVIEW_URL=http://localhost:{port}/%s\\n' \"$MERGETRAY_SERVER\"; exec sleep 30"
+    )
+}
+
+fn wait_for_url(h: &Harness, stream: StreamId, server: ServerId) -> String {
+    let mut url = String::new();
+    wait_until("the server to print its address", || {
+        if let ServerState::Running { url: printed, .. } = h.server_state(stream, server) {
+            url = printed;
+            true
+        } else {
+            false
+        }
+    });
+    url
+}
+
+#[test]
+fn servers_run_side_by_side_and_stop_one_at_a_time() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Two servers", Some(fixture.repository), None);
+    let servers = h.set_servers(
+        fixture.repository,
+        &[
+            ("Web", &named_server(4101), ""),
+            ("Docs", &named_server(4102), ""),
+        ],
+    );
+    let [web, docs] = [servers[0].id, servers[1].id];
+    assert_eq!(servers[0].name, "Web");
+    let previews = h.previews(stream);
+    assert_eq!(
+        previews.setup,
+        PreviewSetupState::Ready {
+            rediscovering: None
+        }
+    );
+    assert!(
+        previews
+            .servers
+            .iter()
+            .all(|preview| matches!(preview.state, ServerState::Stopped { terminal_id: None }))
+    );
+
+    let _web = h.start_server(stream, web);
+    let _docs = h.start_server(stream, docs);
+    assert_eq!(wait_for_url(&h, stream, web), "http://localhost:4101/Web");
+    assert_eq!(wait_for_url(&h, stream, docs), "http://localhost:4102/Docs");
+
+    // The same server can't run twice in one stream.
+    assert!(
+        h.dispatch(Action::StartPreview {
+            stream_id: stream,
+            server_id: web,
+            rows: 24,
+            cols: 100,
+        })
+        .is_err()
+    );
+
+    let _stopped = h
+        .dispatch(Action::StopPreview {
+            stream_id: stream,
+            server_id: Some(web),
+            teardown_command: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        h.server_state(stream, web),
+        ServerState::Stopped {
+            terminal_id: Some(_)
+        }
+    ));
+    assert!(matches!(
+        h.server_state(stream, docs),
+        ServerState::Running { .. }
+    ));
+
+    // Any running server keeps the worktree.
+    assert!(
+        h.dispatch(Action::RetireEnvironment {
+            stream_id: stream,
+            force: false,
+        })
+        .is_err()
+    );
+
+    let _done = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Done,
+        })
+        .unwrap();
+    assert!(matches!(
+        h.server_state(stream, docs),
+        ServerState::Stopped { .. }
+    ));
+}
+
+#[test]
+fn a_failed_teardown_leaves_only_that_server_needing_cleanup() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Two servers", Some(fixture.repository), None);
+    let servers = h.set_servers(
+        fixture.repository,
+        &[
+            ("Web app", &named_server(4201), "echo web-broke >&2; exit 3"),
+            ("Docs", &named_server(4202), "true"),
+        ],
+    );
+    let [web, docs] = [servers[0].id, servers[1].id];
+    let _web = h.start_server(stream, web);
+    let _docs = h.start_server(stream, docs);
+    let _url = wait_for_url(&h, stream, docs);
+    let done = h.dispatch(Action::SetAttention {
+        stream_id: stream,
+        change: AttentionChange::Done,
+    });
+    assert!(done.unwrap_err().to_string().contains("web-broke"));
+    assert!(matches!(
+        h.server_state(stream, web),
+        ServerState::CleanupRequired { .. }
+    ));
+    assert!(matches!(
+        h.server_state(stream, docs),
+        ServerState::Stopped { .. }
+    ));
+    assert_eq!(h.detail(stream).summary.stream.attention, Attention::Active);
+}
+
+#[test]
+fn saving_servers_keeps_ids_by_name_and_keeps_a_removed_running_one_until_stopped() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Edits", Some(fixture.repository), None);
+    let first = h.set_servers(
+        fixture.repository,
+        &[
+            ("Web app", &named_server(4301), ""),
+            ("Docs", &named_server(4302), ""),
+        ],
+    );
+    let _web = h.start_server(stream, first[0].id);
+    let _url = wait_for_url(&h, stream, first[0].id);
+
+    let second = h.set_servers(
+        fixture.repository,
+        &[("Docs", "exec sleep 30", ""), ("API", "exec sleep 30", "")],
+    );
+    assert_eq!(
+        second.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["Docs", "API"]
+    );
+    assert_eq!(second[0].id, first[1].id);
+    assert_eq!(second[0].command, "exec sleep 30");
+
+    // The running Web app is gone from the repository but this stream still owns it.
+    let previews = h.previews(stream);
+    let removed = previews
+        .servers
+        .iter()
+        .find(|preview| preview.server.id == first[0].id)
+        .unwrap();
+    assert!(removed.archived);
+    assert!(matches!(removed.state, ServerState::Running { .. }));
+    assert!(
+        h.dispatch(Action::StartPreview {
+            stream_id: stream,
+            server_id: first[0].id,
+            rows: 24,
+            cols: 100,
+        })
+        .is_err()
+    );
+    let _stopped = h
+        .dispatch(Action::StopPreview {
+            stream_id: stream,
+            server_id: Some(first[0].id),
+            teardown_command: None,
+        })
+        .unwrap();
+    assert!(
+        h.previews(stream)
+            .servers
+            .iter()
+            .all(|preview| preview.server.id != first[0].id)
+    );
+
+    // Names must be unique and commands present.
+    for bad in [
+        vec![("A", "true", ""), ("A", "true", "")],
+        vec![("A", "", "")],
+        vec![("", "true", "")],
+    ] {
+        let refused = h.dispatch(Action::SetRepositoryServers {
+            repository_id: fixture.repository,
+            servers: bad
+                .into_iter()
+                .map(|(name, command, teardown)| ServerSpec {
+                    id: None,
+                    name: name.to_owned(),
+                    command: command.to_owned(),
+                    teardown_command: teardown.to_owned(),
+                    url: String::new(),
+                })
+                .collect(),
+        });
+        assert!(refused.is_err());
+    }
+}
+
+#[test]
+fn setup_can_save_several_servers_after_approval() {
+    let h = harness();
+    let fixture = web_project(&h);
+    let stream = h.create("Discover", Some(fixture.repository), None);
+    let (setup, _initial_token) = set_up(&h, stream);
+    assert!(matches!(
+        h.previews(stream).setup,
+        PreviewSetupState::SettingUp { .. }
+    ));
+    let token = hang_setup_and_token(&h, &setup);
+    let socket = h.worktrees.path().join("signals.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+    let args = json!({
+        "servers": [
+            {"name": "Web app", "command": "pnpm dev:web"},
+            {"name": "Docs", "command": "pnpm dev:docs", "teardownCommand": "true"}
+        ]
+    });
+    let proposed = body(&tool(&socket, &token, "save_preview_command", &args));
+    assert_eq!(proposed["status"], "approval_required", "{proposed}");
+    let approval_id: mergetray_core::ids::ApprovalId =
+        serde_json::from_value(proposed["approvalId"].clone()).unwrap();
+    let pending = h
+        .session(setup.id)
+        .approvals
+        .into_iter()
+        .find(|approval| approval.id == approval_id)
+        .unwrap();
+    let shown = pending.request.command.as_deref().unwrap_or_default();
+    for text in ["Web app", "pnpm dev:web", "Docs", "pnpm dev:docs"] {
+        assert!(shown.contains(text), "{shown}");
+    }
+    assert!(h.servers(fixture.repository).is_empty());
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let servers = h.servers(fixture.repository);
+    assert_eq!(
+        servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["Web app", "Docs"]
+    );
+    assert_eq!(servers[1].teardown_command, "true");
+    // What setup saved counts, even while its session is still finishing.
+    let previews = h.previews(stream);
+    assert_eq!(
+        previews.setup,
+        PreviewSetupState::Ready {
+            rediscovering: None
+        }
+    );
+    assert_eq!(previews.servers.len(), 2);
+
+    // Giving both forms, or neither, is refused, and so is a teardown that
+    // goes with no command rather than being silently dropped.
+    for bad in [
+        json!({"command": "x", "servers": [{"name": "A", "command": "y"}]}),
+        json!({}),
+        json!({"servers": []}),
+        json!({"servers": [{"name": "A", "command": "y"}], "teardownCommand": "down"}),
+    ] {
+        let refused = tool(&socket, &token, "save_preview_command", &bad);
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+    }
+}
+
+#[test]
+fn rediscovering_servers_starts_setup_in_a_new_stream_listing_the_current_ones() {
+    let h = harness();
+    let fixture = web_project(&h);
+    let _servers = h.set_servers(fixture.repository, &[("Web app", "pnpm dev:web", "")]);
+    let ActionOutcome::SessionStarted {
+        stream, session, ..
+    } = h
+        .dispatch(Action::RediscoverPreviewServers {
+            repository_id: fixture.repository,
+            provider: Some(SessionProvider::Codex),
+        })
+        .unwrap()
+    else {
+        panic!("expected a setup session");
+    };
+    assert_eq!(stream.repository_id, Some(fixture.repository));
+    assert!(
+        stream.title.starts_with("Discover servers"),
+        "{}",
+        stream.title
+    );
+    let prompt = sessions::first_turn_params(&session)["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(prompt.contains("Web app"), "{prompt}");
+    assert!(prompt.contains("pnpm dev:web"), "{prompt}");
+    assert!(matches!(
+        h.previews(stream.id).setup,
+        PreviewSetupState::Ready {
+            rediscovering: Some(_)
+        }
+    ));
+    let again = h.dispatch(Action::RediscoverPreviewServers {
+        repository_id: fixture.repository,
+        provider: Some(SessionProvider::Codex),
+    });
+    assert!(again.is_err());
+    assert!(
+        h.logged_kinds()
+            .contains(&"rediscover_preview_servers".to_owned())
+    );
+}
+
+#[test]
+fn saved_servers_keep_starting_while_rediscovery_works() {
+    let h = harness();
+    let fixture = web_project(&h);
+    let servers = h.set_servers(fixture.repository, &[("Web app", &named_server(4601), "")]);
+    let other = h.create("Other", Some(fixture.repository), None);
+    let ActionOutcome::SessionStarted {
+        stream, session, ..
+    } = h
+        .dispatch(Action::RediscoverPreviewServers {
+            repository_id: fixture.repository,
+            provider: Some(SessionProvider::Codex),
+        })
+        .unwrap()
+    else {
+        panic!("expected a setup session");
+    };
+    // Keeps the setup agent working for the rest of the test.
+    let _token = hang_setup_and_token(&h, &session);
+    let working = Some(SetupSession {
+        session_id: session.id,
+        stream_id: stream.id,
+    });
+    for shown in [other, stream.id] {
+        let previews = h.previews(shown);
+        assert_eq!(
+            previews.setup,
+            PreviewSetupState::Ready {
+                rediscovering: working
+            }
+        );
+        assert_eq!(previews.servers.len(), 1);
+    }
+    let _started = h.start_server(other, servers[0].id);
+    let url = wait_for_url(&h, other, servers[0].id);
+    assert!(url.starts_with("http://localhost:4601/"), "{url}");
+    let _stopped = h
+        .dispatch(Action::StopPreview {
+            stream_id: other,
+            server_id: Some(servers[0].id),
+            teardown_command: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn rediscovery_that_cannot_start_leaves_no_stream_behind() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let _servers = h.set_servers(fixture.repository, &[("Web app", "true", "")]);
+    let before = h.core.list_streams().unwrap().len();
+    // Antigravity refuses a repository nobody trusted, before anything starts.
+    let refused = h.dispatch(Action::RediscoverPreviewServers {
+        repository_id: fixture.repository,
+        provider: Some(SessionProvider::Antigravity),
+    });
+    assert!(refused.is_err());
+    let streams = h.core.list_streams().unwrap();
+    assert_eq!(streams.len(), before);
+    assert!(
+        streams
+            .iter()
+            .all(|summary| !summary.stream.title.starts_with("Discover servers"))
+    );
+}
+
+#[test]
+fn actions_logged_before_servers_still_parse_and_run_the_first_server() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Old log", Some(fixture.repository), None);
+    let servers = h.set_servers(
+        fixture.repository,
+        &[
+            ("Web app", &named_server(4401), ""),
+            ("Docs", &named_server(4402), ""),
+        ],
+    );
+    let parse = |value: serde_json::Value| serde_json::from_value::<Action>(value).unwrap();
+    let save = parse(json!({
+        "type": "save_preview_setup",
+        "streamId": stream,
+        "setup": {"kind": "command", "command": "pnpm dev"}
+    }));
+    assert!(matches!(save, Action::SavePreviewSetup { .. }));
+    let _commands = parse(json!({
+        "type": "set_repository_commands",
+        "repositoryId": fixture.repository,
+        "launchCommand": "",
+        "checksCommand": "",
+        "previewCommand": "old",
+        "previewTeardownCommand": "",
+        "previewUrl": ""
+    }));
+    let _started = h
+        .dispatch(parse(json!({
+            "type": "run_repository_command",
+            "streamId": stream,
+            "command": "preview",
+            "rows": 24,
+            "cols": 100
+        })))
+        .unwrap();
+    let _url = wait_for_url(&h, stream, servers[0].id);
+    assert!(matches!(
+        h.server_state(stream, servers[1].id),
+        ServerState::Stopped { .. }
+    ));
+    let _stopped = h
+        .dispatch(parse(json!({
+            "type": "stop_preview",
+            "streamId": stream,
+            "teardownCommand": null
+        })))
+        .unwrap();
+    assert!(matches!(
+        h.server_state(stream, servers[0].id),
+        ServerState::Stopped { .. }
+    ));
+}
+
+#[test]
+fn a_database_from_before_servers_moves_its_preview_and_running_preview_to_one_server() {
+    let mut h = harness();
+    let database = h.worktrees.path().join("migrate.sqlite");
+    tasks::reopen(&mut h, &database);
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Running before", Some(fixture.repository), None);
+    tasks::release(&mut h);
+    {
+        // Put the database back the way version 18 left it.
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE stream_previews;
+             DROP TABLE repository_servers;
+             CREATE TABLE stream_previews (
+                 stream_id        TEXT PRIMARY KEY NOT NULL REFERENCES streams (id),
+                 terminal_id      TEXT NOT NULL,
+                 cwd              TEXT NOT NULL,
+                 branch           TEXT NOT NULL,
+                 teardown_command TEXT NOT NULL,
+                 cleanup_error    TEXT NOT NULL DEFAULT '',
+                 url              TEXT NOT NULL DEFAULT ''
+             ) STRICT;
+             CREATE INDEX stream_previews_terminal ON stream_previews(terminal_id);
+             UPDATE repositories SET preview_command = 'pnpm dev', preview_teardown_command = 'down', preview_url = 'http://localhost:9/';
+             INSERT INTO stream_previews (stream_id, terminal_id, cwd, branch, teardown_command, cleanup_error)
+                 VALUES ('{stream}', '{terminal}', '/tmp', 'main', 'saved-down', 'it broke');
+             PRAGMA user_version = 18;",
+            terminal = mergetray_core::ids::TerminalId::generate(),
+        ))
+        .unwrap();
+    }
+    tasks::reopen(&mut h, &database);
+    let servers = h.servers(fixture.repository);
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].name, "Preview");
+    assert_eq!(servers[0].command, "pnpm dev");
+    assert_eq!(servers[0].teardown_command, "down");
+    assert_eq!(servers[0].url, "http://localhost:9/");
+    assert!(matches!(
+        h.preview(stream),
+        ServerState::CleanupRequired { teardown_command, detail, .. }
+            if teardown_command == "saved-down" && detail == "it broke"
+    ));
 }

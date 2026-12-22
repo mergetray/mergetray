@@ -1,4 +1,4 @@
-import { useObservationTools } from "../api/queries";
+import { useObservationTools, useStreamDeviceContext } from "../api/queries";
 import { apiErrorOf } from "../api";
 import type { ExecutionPolicy } from "../bindings/ExecutionPolicy";
 import { Checkbox } from "./Checkbox";
@@ -12,8 +12,9 @@ export function ExecutionPolicyPicker({
   value: ExecutionPolicy;
   onChange: (policy: ExecutionPolicy) => void;
 }) {
+  const deviceId = useStreamDeviceContext();
   const observation = value.kind === "observation";
-  const catalog = useObservationTools(observation);
+  const catalog = useObservationTools(observation, deviceId);
   return (
     <fieldset className="flex flex-col gap-2">
       <legend>Permissions</legend>

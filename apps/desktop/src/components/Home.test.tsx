@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { backend } from "../api";
 import { mockBackend } from "../api/mock";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import { buildAttentionGroups } from "../lib/tree";
@@ -42,6 +43,10 @@ function mountHome(
   onOpenSource: (summary: StreamSummary, unreadOnly?: boolean) => void = () => undefined,
   onNewStream: () => void = () => undefined,
   streamsLoading = false,
+  device?: {
+    localDeviceId?: string;
+    remoteConnections?: RemoteHostConnectionStatus[];
+  },
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const host = document.createElement("div");
@@ -62,6 +67,10 @@ function mountHome(
           repositories={repositories}
           streams={streams}
           streamsLoading={streamsLoading}
+          {...(device?.localDeviceId === undefined ? {} : { localDeviceId: device.localDeviceId })}
+          {...(device?.remoteConnections === undefined
+            ? {}
+            : { remoteConnections: device.remoteConnections })}
           onSelectStream={() => undefined}
           onOpenSource={onOpenSource}
           onNewStream={onNewStream}
@@ -507,6 +516,89 @@ it("does not flash the Welcome screen while streams are still loading", async ()
   try {
     expect(view.host.querySelector(".welcome")).toBeNull();
     expect(view.host.querySelector(".overview")).not.toBeNull();
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("weaves matching GitHub repositories, labels remote streams, and dims offline rows in Overview", async () => {
+  const localRepo: RepositoryView = {
+    repository: {
+      id: "repo-local",
+      clonePath: "/tmp/local/mergetray",
+      defaultBranch: "main",
+      repo: { owner: "mergetray", name: "mergetray" },
+      launchCommand: "",
+      checksCommand: "",
+      previewUnavailable: "",
+      mergeMethod: null,
+      agentConfigTrusted: null,
+      excludedFiles: [],
+      createdAt: 0,
+    },
+    servers: [],
+    health: "ok",
+    codexConfigTrusted: false,
+  };
+  const studioRepo: RepositoryView = {
+    ...localRepo,
+    repository: {
+      ...localRepo.repository,
+      id: "repo-studio",
+      clonePath: "/tmp/studio/mergetray",
+      repo: { owner: "MergeTray", name: "MergeTray" },
+    },
+  };
+  const localStream: StreamSummary = {
+    ...stream("s-local", { repository: "repo-local", category: "needs_you" }),
+    deviceId: "dev-local",
+    deviceName: "MacBook",
+  };
+  localStream.stream.title = "Local work";
+  localStream.stream.deviceId = "dev-local";
+  const remoteStream: StreamSummary = {
+    ...stream("s-remote", { repository: "repo-studio", category: "needs_you" }),
+    deviceId: "dev-studio",
+    deviceName: "Studio",
+  };
+  remoteStream.stream.title = "Studio work";
+  remoteStream.stream.deviceId = "dev-studio";
+
+  const view = mountHome(
+    [localStream, remoteStream],
+    [localRepo, studioRepo],
+    "inbox",
+    { ...DEFAULT_OVERVIEW, repository: "github:mergetray/mergetray" },
+    () => undefined,
+    () => undefined,
+    false,
+    {
+      localDeviceId: "dev-local",
+      remoteConnections: [
+        {
+          deviceId: "dev-studio",
+          name: "Studio",
+          address: "100.64.0.2:47323",
+          tailscaleNodeId: null,
+          state: { state: "offline", reason: "asleep" },
+          lastConnectedAt: 50,
+          hasCachedStreams: true,
+        },
+      ],
+    },
+  );
+  await settle();
+  try {
+    const rows = [...view.host.querySelectorAll(".overview-table tbody tr")];
+    expect(rows).toHaveLength(2);
+    const localRow = rows.find((row) => row.textContent.includes("Local work"));
+    const remoteRow = rows.find((row) => row.textContent.includes("Studio work"));
+    expect(localRow?.querySelector(".overview-device")).toBeNull();
+    expect(localRow?.classList.contains("overview-offline")).toBe(false);
+
+    expect(remoteRow?.querySelector(".overview-device")?.textContent).toBe("Studio");
+    expect(remoteRow?.classList.contains("overview-offline")).toBe(true);
+    expect(remoteRow?.textContent).toContain("Studio is offline");
   } finally {
     view.cleanup();
   }

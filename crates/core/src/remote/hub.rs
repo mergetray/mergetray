@@ -206,6 +206,7 @@ impl ConnectionControl {
 pub(crate) struct RemoteHostHub {
     connections: Mutex<HashMap<u64, Arc<ConnectionControl>>>,
     config_signal: RunnerSignal,
+    hosts_signal: RunnerSignal,
 }
 
 impl RemoteHostHub {
@@ -286,6 +287,14 @@ impl RemoteHostHub {
 
     pub(crate) fn wait_for_config_change(&self, timeout: Duration) {
         self.config_signal.wait(timeout);
+    }
+
+    pub(crate) fn notify_remote_hosts_changed(&self) {
+        self.hosts_signal.notify();
+    }
+
+    pub(crate) fn wait_for_remote_hosts_change(&self, timeout: Duration) {
+        self.hosts_signal.wait(timeout);
     }
 
     fn snapshot_connections(&self) -> Vec<Arc<ConnectionControl>> {

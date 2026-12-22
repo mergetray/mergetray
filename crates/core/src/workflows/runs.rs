@@ -1244,6 +1244,7 @@ impl Core {
             }
             | AgentTask::AddressComments { snapshot, .. }
             | AgentTask::LocalReview { snapshot, .. }
+            | AgentTask::PreparePullRequest { snapshot }
             | AgentTask::AutomationTask { snapshot, .. } => {
                 snapshot.prompt.clone_from(&prompt);
             }
@@ -1460,6 +1461,9 @@ impl Core {
                 snapshot,
                 previous_review_id: None,
             },
+            (Some(AgentTaskKind::PreparePullRequest), _) => {
+                AgentTask::PreparePullRequest { snapshot }
+            }
             (Some(purpose), Some(pull)) => AgentTask::Definition {
                 number: pull.snapshot.number,
                 definition_id: snapshot.definition.id,

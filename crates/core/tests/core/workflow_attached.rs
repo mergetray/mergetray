@@ -1788,6 +1788,46 @@ fn resuming_or_starting_a_session_clears_a_stopped_step_error() {
     );
 }
 
+#[test]
+fn prepare_pr_step_fails_when_structured_result_is_invalid() {
+    let h = harness();
+    let fixture = h.register_clone("attached-prepare-pr-invalid");
+    let repo = fixture.repository;
+    let mut prepare_node = task_node("prepare-pr", "reply not valid json".to_owned());
+    if let NodeBody::AgentTask {
+        purpose, provider, ..
+    } = &mut prepare_node.body
+    {
+        *purpose = Some(mergetray_core::prompts::AgentTaskKind::PreparePullRequest);
+        *provider = Some(mergetray_core::sessions::SessionProvider::Pi);
+    }
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![
+            placed(prepare_node, Stage::Review, true, true),
+            agent("after-prepare", "reply ok", Stage::Review, false, false),
+        ]),
+    );
+    let stream = h.create("Invalid prepare PR", Some(repo), None);
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    pass(&h);
+    until(&h, stream, "prepare-pr to fail on invalid JSON", |run| {
+        run.cursor.as_deref() == Some("prepare-pr") && run.state == State::NeedsYou
+    });
+    let current = run(&h, stream);
+    assert_eq!(current.steps.last().unwrap().status, Step::Failed);
+    assert!(
+        current
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Final answer is not JSON")),
+        "expected structured result error detail, got {:?}",
+        current.detail
+    );
+}
+
 #[path = "workflow_attached_loops.rs"]
 mod loops;
 

@@ -1691,14 +1691,50 @@ pub(crate) fn settle_for_session(
     } else {
         None
     };
+    let checks_result = run.node().is_ok_and(|node| {
+        matches!(
+            node.body,
+            NodeBody::AgentTask {
+                result_schema: Some(_),
+                ..
+            } | NodeBody::AgentTask {
+                purpose: Some(AgentTaskKind::PreparePullRequest),
+                ..
+            }
+        )
+    });
+    let task_result = if checks_result {
+        crate::sessions::results::load(conn, session_id)?
+    } else {
+        None
+    };
     let turn_id = crate::sessions::store::latest_turn(conn, session_id)?;
     let started = run.running_step().is_none_or(|step| {
         step.previous_turn_id.is_none() || (turn_id.is_some() && turn_id != step.previous_turn_id)
     });
     let unfinished = review.filter(|(status, _)| *status != ReviewStatus::Completed);
+    let invalid_result: Option<Option<String>> =
+        if checks_result && state == SessionState::Idle && started {
+            match task_result {
+                Some(result)
+                    if result.status == crate::sessions::TaskResultStatus::Valid
+                        && result.turn_id.is_some()
+                        && result.turn_id == turn_id =>
+                {
+                    None
+                }
+                Some(result) => Some(result.error),
+                None => Some(Some(
+                    "The task turn produced no structured result.".to_owned(),
+                )),
+            }
+        } else {
+            None
+        };
     if state == SessionState::Idle
         && started
         && unfinished.is_none()
+        && invalid_result.is_none()
         && let Some(node) = run.active_node()?
         && let Some(provider) = shell_free_fix_provider(conn, session_id, node)?
     {
@@ -1706,9 +1742,12 @@ pub(crate) fn settle_for_session(
     }
     let detail = detail
         .map(ToOwned::to_owned)
-        .or_else(|| unfinished.as_ref().and_then(|(_, detail)| detail.clone()));
+        .or_else(|| unfinished.as_ref().and_then(|(_, detail)| detail.clone()))
+        .or_else(|| invalid_result.as_ref().and_then(Clone::clone));
     let status = match state {
-        SessionState::Idle if !started || unfinished.is_some() => StreamStepStatus::Failed,
+        SessionState::Idle if !started || unfinished.is_some() || invalid_result.is_some() => {
+            StreamStepStatus::Failed
+        }
         SessionState::Idle => StreamStepStatus::Succeeded,
         SessionState::Interrupted => StreamStepStatus::Interrupted,
         SessionState::Starting
@@ -2950,6 +2989,9 @@ impl Core {
                                         node.body,
                                         NodeBody::YourTurn {
                                             task: PersonTask::OpenPullRequest
+                                        } | NodeBody::AgentTask {
+                                            purpose: Some(AgentTaskKind::PreparePullRequest),
+                                            ..
                                         }
                                     )
                             })
@@ -3271,6 +3313,26 @@ impl Core {
             comment_ids =
                 crate::review_comments::append_address_instructions(&comments, &mut prompt)?;
         }
+        let result_schema = if let NodeBody::AgentTask {
+            result_schema,
+            purpose: node_purpose,
+            ..
+        } = &node.body
+        {
+            if let Some(raw) = result_schema {
+                Some(
+                    serde_json::from_str::<serde_json::Value>(raw).map_err(|error| {
+                        CoreError::invalid(format!("Invalid result schema: {error}"))
+                    })?,
+                )
+            } else if *node_purpose == Some(AgentTaskKind::PreparePullRequest) {
+                Some(crate::pulls::prepare_pull_request_schema())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let snapshot = Box::new(TaskSnapshot {
             definition: TaskDefinition {
                 id: crate::ids::TaskDefinitionId::generate(),
@@ -3280,7 +3342,7 @@ impl Core {
                 plain_text: true,
                 parameters: Vec::new(),
                 execution_policy: execution_policy.clone(),
-                result_schema: None,
+                result_schema,
             },
             prompt: prompt.clone(),
         });
@@ -3290,6 +3352,9 @@ impl Core {
                 snapshot,
                 previous_review_id,
             },
+            (Some(AgentTaskKind::PreparePullRequest), _) => {
+                AgentTask::PreparePullRequest { snapshot }
+            }
             (Some(AgentTaskKind::AddressComments), _) => AgentTask::AddressComments {
                 snapshot,
                 comment_ids,

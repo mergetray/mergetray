@@ -856,9 +856,6 @@ fn failed_terminal_spawn_leaves_no_orphan_row_and_instant_exit_is_recorded() {
             repository_id: fixture.repository,
             launch_command: "true".to_owned(),
             checks_command: String::new(),
-            preview_command: String::new(),
-            preview_teardown_command: String::new(),
-            preview_url: String::new(),
         })
         .unwrap();
     let stream = h.create("Fast exit", Some(fixture.repository), None);

@@ -605,6 +605,18 @@ fn place_problem(
             continue_session: None | Some(false),
             ..
         }
+        | NodeBody::AgentTask {
+            prompt:
+                None
+                | Some(crate::prompts::PromptSettings {
+                    result_schema: None,
+                    ..
+                }),
+            task_definition_id: None,
+            purpose: Some(crate::prompts::AgentTaskKind::PreparePullRequest),
+            continue_session: None | Some(false),
+            ..
+        }
         | NodeBody::DirectAction {
             action:
                 super::DirectActionKind::MarkStreamDone | super::DirectActionKind::RetireWorktree,

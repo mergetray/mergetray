@@ -1348,6 +1348,7 @@ fn failed_remote_action_notifies_host_and_remote_observers() {
             request: Box::new(Request::Dispatch {
                 action: Box::new(Action::StopPreview {
                     stream_id: StreamId::generate(),
+                    server_id: None,
                     teardown_command: None,
                 }),
             }),
@@ -1572,6 +1573,48 @@ fn revocation_and_shutdown_disconnect_peer_flooding_pong_frames() {
     stop_b.store(true, std::sync::atomic::Ordering::Release);
     flooder_b.join().unwrap();
     drop(ws_b);
+
+    core.shutdown();
+    assert_eq!(Arc::strong_count(&core), 1);
+}
+
+#[test]
+fn stop_with_immediately_after_hello_ok_delivers_disconnected() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(
+        Core::open(
+            &dir.path().join("host.sqlite"),
+            deps(
+                Arc::new(FakeGitHub::default()),
+                Arc::new(ManualClock::new(Timestamp::from_millis(50_000))),
+                dir.path(),
+            ),
+        )
+        .unwrap(),
+    );
+    enable_host(&core);
+    let client_id = DeviceId::generate();
+    let grant = core
+        .redeem_pairing_code(&create_pairing_code(&core), client_id, "Laptop")
+        .unwrap();
+
+    for _ in 0..40 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut host = RemoteHost::serve_listener(Arc::clone(&core), listener).unwrap();
+        let mut ws = connect_with_token(
+            host.address(),
+            core.app_version(),
+            client_id,
+            "Laptop",
+            &grant.token,
+        );
+        host.stop_with(
+            DisconnectCode::HostShuttingDown,
+            "The host is shutting down.",
+        );
+        expect_disconnected(&mut ws, DisconnectCode::HostShuttingDown);
+        drop(ws);
+    }
 
     core.shutdown();
     assert_eq!(Arc::strong_count(&core), 1);

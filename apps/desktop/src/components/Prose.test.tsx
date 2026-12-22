@@ -2,6 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { StreamDeviceProvider } from "../api/queries";
 import { ImageSession, parseSessionFileLink, Prose } from "./Prose";
 
 describe("Prose", () => {
@@ -45,6 +46,22 @@ describe("Prose", () => {
     expect(html).toContain("Good");
     expect(html).toContain("BadScheme");
     expect(html).not.toContain("smb://evil.test/share");
+  });
+
+  it("renders session file links as plain text on remote devices", () => {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamDeviceProvider deviceId="device-remote">
+          <ImageSession value="session-1">
+            <Prose text="[Good](src/app.ts:42)" />
+          </ImageSession>
+        </StreamDeviceProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain("Show in Finder");
+    expect(html).toContain("Good");
   });
 
   it("parses local file links and rejects remote hosts, schemes, and malformed escapes", () => {

@@ -18,9 +18,6 @@ const REPO: Repository = {
   checksCommand: "",
   excludedFiles: [],
   mergeMethod: null,
-  previewCommand: "",
-  previewUrl: "",
-  previewTeardownCommand: "",
   previewUnavailable: "",
   agentConfigTrusted: null,
 };
@@ -62,7 +59,7 @@ function press(element: Element) {
 
 async function mountPanel() {
   vi.spyOn(backend, "listRepositories").mockResolvedValue([
-    { repository: REPO, health: "ok", codexConfigTrusted: false },
+    { repository: REPO, health: "ok", codexConfigTrusted: false, servers: [] },
   ]);
   vi.spyOn(backend, "listStreams").mockResolvedValue([]);
   vi.spyOn(backend, "listWorkflows").mockResolvedValue([]);
@@ -80,7 +77,7 @@ async function mountPanel() {
   act(() => {
     root.render(
       <QueryClientProvider client={client}>
-        <RepositoriesPanel onRegisterRepository={vi.fn()} />
+        <RepositoriesPanel onRegisterRepository={vi.fn()} onOpenStream={vi.fn()} />
       </QueryClientProvider>,
     );
   });

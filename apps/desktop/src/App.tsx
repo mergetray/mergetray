@@ -17,17 +17,22 @@ import {
   useSyncExternalStore,
 } from "react";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { apiErrorOf, backend } from "./api";
 import {
+  resolveStreamDevice,
   useAppUpdateStatus,
+  useDeviceIdentity,
   useDiagnostics,
   useDispatch,
+  useRemoteConnections,
   useWorkflows,
   useSettings,
   useRepositories,
   useSnoozeWakeups,
   useStateChangeSubscription,
   useStreams,
+  useWovenRepositories,
 } from "./api/queries";
 import { optimisticStreams } from "./api/optimistic";
 import type { Action } from "./bindings/Action";
@@ -193,10 +198,16 @@ function flipSidebar(open: boolean): boolean {
 
 export function App() {
   useStateChangeSubscription();
+  const queryClient = useQueryClient();
   const repositories = useRepositories();
+  const wovenRepositories = useWovenRepositories();
   const streams = useStreams();
+  const deviceIdentity = useDeviceIdentity();
+  const remoteConnections = useRemoteConnections();
   const workflows = useWorkflows();
   const settings = useSettings();
+  const localDeviceId = deviceIdentity.data?.id;
+  const allRepositories = wovenRepositories.data ?? repositories.data ?? [];
   useDefaultAgentSync();
   useSnoozeWakeups(streams.data);
 
@@ -320,11 +331,10 @@ export function App() {
   const [attentionError, setAttentionError] = useState<unknown>(null);
   const orderOf = (summaries: readonly StreamSummary[]) => {
     const options = { includeInactive: false };
-    const repositoryViews = repositories.data ?? [];
     return sidebarOrder(
       grouping === "attention"
         ? buildAttentionGroups(summaries, isNew)
-        : buildForest(summaries, repositoryViews, options),
+        : buildForest(summaries, allRepositories, options),
     );
   };
   /** Leave immediately; failed attention changes return here unless the user navigated elsewhere. */
@@ -366,7 +376,11 @@ export function App() {
   // what was showing. If it can't be made, the New stream dialog shows why.
   const openNewStream = (defaults?: Partial<NewStreamDefaults>) => {
     const parentId = defaults?.parentId ?? null;
-    const repositoryId = defaults?.repositoryId ?? defaultRepositoryId;
+    const parentSummary =
+      parentId === null ? undefined : streams.data?.find((s) => s.stream.id === parentId);
+    const repositoryId =
+      defaults?.repositoryId ??
+      (parentSummary !== undefined ? parentSummary.stream.repositoryId : defaultRepositoryId);
     if (createStream.isPending) return;
     createStream.mutate(
       {
@@ -513,8 +527,12 @@ export function App() {
     const cancelled = () => pending.get(left) !== attempt;
     window.setTimeout(() => {
       if (cancelled()) return;
-      void backend
-        .streamDetail(left)
+      const leftDeviceId = resolveStreamDevice(queryClient, left);
+      void (
+        leftDeviceId === undefined
+          ? backend.streamDetail(left)
+          : backend.streamDetail(left, leftDeviceId)
+      )
         .then(async (detail) => {
           if (cancelled()) return;
           if (!isUntouched(detail)) {
@@ -542,7 +560,7 @@ export function App() {
           if (pending.get(left) === attempt) pending.delete(left);
         });
     }, 250);
-  }, [shownStream, discardStream]);
+  }, [shownStream, discardStream, queryClient]);
 
   // The sidebar's Settings item returns to the tab you last had open.
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
@@ -719,7 +737,10 @@ export function App() {
         state={overview}
         onStateChange={setOverview}
         onOpenSource={openInboxStream}
-        repositories={repositories.data ?? []}
+        repositories={allRepositories}
+        localRepositories={repositories.data ?? []}
+        {...(localDeviceId === undefined ? {} : { localDeviceId })}
+        remoteConnections={remoteConnections.data ?? []}
         streams={streams.data ?? []}
         streamsLoading={streams.isPending}
         onSelectStream={(id) => {
@@ -769,8 +790,10 @@ export function App() {
       <div className="sidebar-slot" inert={!sidebarOpen}>
         <Sidebar
           creatingStream={createStream.isPending}
-          repositories={repositories.data ?? []}
+          repositories={allRepositories}
           streams={streams.data ?? []}
+          {...(localDeviceId === undefined ? {} : { localDeviceId })}
+          remoteConnections={remoteConnections.data ?? []}
           attentionGroups={attentionGroups}
           onOrder={onSidebarOrder}
           grouping={grouping}

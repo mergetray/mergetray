@@ -24,6 +24,7 @@ import { arrived, isArriving } from "../lib/sessionLaunch";
 
 import { apiErrorOf, backend } from "../api";
 import {
+  useSessionDevice,
   useSessionSuggestion,
   queryKeys,
   requestStateRefresh,
@@ -43,8 +44,9 @@ import type { SessionTurn } from "../bindings/SessionTurn";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionState } from "../bindings/SessionState";
 import { plainText } from "../lib/markdown";
-import { absoluteDate, relativeTime } from "../lib/format";
+import { absoluteDate, relativeTime, shortDate, startsNewSitting } from "../lib/format";
 import { readStored, writeStored } from "../lib/storage";
+import { useToday } from "../lib/useToday";
 import {
   anyFailed,
   changeTotals,
@@ -157,6 +159,7 @@ const EMPTY_LIVE_STORE: LiveStore = {
 
 function useLiveTranscriptStore(sessionId: string): LiveStore {
   const client = useQueryClient();
+  const deviceId = useSessionDevice(sessionId);
   // One store per sessionId so streaming updates only re-render subscribed turns.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const store = useMemo(() => createLiveStore(), [sessionId]);
@@ -198,70 +201,83 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
       next.delete(key);
       return next;
     };
-    const key = queryKeys.session(sessionId);
-    void backend
-      .attachSession(sessionId, (event) => {
-        if (disposed) return;
-        switch (event.type) {
-          case "snapshot":
-            cancelFlush();
-            pendingDeltas.clear();
+    const key = queryKeys.session(sessionId, deviceId);
+    const onEvent = (event: import("../bindings/SessionEvent").SessionEvent) => {
+      if (disposed) return;
+      switch (event.type) {
+        case "snapshot":
+          cancelFlush();
+          pendingDeltas.clear();
+          store.update((current) => ({
+            ...current,
+            streaming: new Map(event.streaming.map((entry) => [entry.itemId, entry.text])),
+          }));
+          break;
+        case "item_started":
+          if (event.item.type === "agent_message") {
+            store.update((current) =>
+              current.streaming.has(event.itemId)
+                ? current
+                : { ...current, streaming: new Map(current.streaming).set(event.itemId, "") },
+            );
+          } else {
             store.update((current) => ({
               ...current,
-              streaming: new Map(event.streaming.map((entry) => [entry.itemId, entry.text])),
+              running: new Map(current.running).set(event.itemId, event.item),
             }));
-            break;
-          case "item_started":
-            if (event.item.type === "agent_message") {
-              store.update((current) =>
-                current.streaming.has(event.itemId)
-                  ? current
-                  : { ...current, streaming: new Map(current.streaming).set(event.itemId, "") },
-              );
-            } else {
-              store.update((current) => ({
-                ...current,
-                running: new Map(current.running).set(event.itemId, event.item),
-              }));
-            }
-            break;
-          case "agent_delta":
-            pendingDeltas.set(event.itemId, (pendingDeltas.get(event.itemId) ?? "") + event.delta);
-            scheduleFlush();
-            break;
-          case "item_completed":
-            pendingDeltas.delete(event.record.itemId);
-            if (pendingDeltas.size === 0) cancelFlush();
-            store.update((current) => {
-              const streaming = without(current.streaming, event.record.itemId);
-              const running = without(current.running, event.record.itemId);
-              return streaming === current.streaming && running === current.running
-                ? current
-                : { streaming, running };
-            });
-            client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
-              old && !old.items.some((record) => record.itemId === event.record.itemId)
-                ? { ...old, items: [...old.items, event.record] }
-                : old,
-            );
-            break;
-          case "changed":
-            // Session state also drives the sidebar and the stream's next step.
-            requestStateRefresh(client);
-            break;
-        }
-      })
+          }
+          break;
+        case "agent_delta":
+          pendingDeltas.set(event.itemId, (pendingDeltas.get(event.itemId) ?? "") + event.delta);
+          scheduleFlush();
+          break;
+        case "item_completed":
+          pendingDeltas.delete(event.record.itemId);
+          if (pendingDeltas.size === 0) cancelFlush();
+          store.update((current) => {
+            const streaming = without(current.streaming, event.record.itemId);
+            const running = without(current.running, event.record.itemId);
+            return streaming === current.streaming && running === current.running
+              ? current
+              : { streaming, running };
+          });
+          client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
+            old && !old.items.some((record) => record.itemId === event.record.itemId)
+              ? { ...old, items: [...old.items, event.record] }
+              : old,
+          );
+          break;
+        case "changed":
+          // Session state also drives the sidebar and the stream's next step.
+          requestStateRefresh(client);
+          break;
+      }
+    };
+    void (
+      deviceId === undefined
+        ? backend.attachSession(sessionId, onEvent)
+        : backend.attachSession(sessionId, onEvent, deviceId)
+    )
       .then((attached) => {
         token = attached;
-        if (disposed) void backend.detachSession(sessionId, attached);
-      });
+        if (disposed) {
+          void (deviceId === undefined
+            ? backend.detachSession(sessionId, attached)
+            : backend.detachSession(sessionId, attached, deviceId));
+        }
+      })
+      .catch(() => undefined);
     return () => {
       disposed = true;
       cancelFlush();
       pendingDeltas.clear();
-      if (token !== null) void backend.detachSession(sessionId, token);
+      if (token !== null) {
+        void (deviceId === undefined
+          ? backend.detachSession(sessionId, token)
+          : backend.detachSession(sessionId, token, deviceId));
+      }
     };
-  }, [sessionId, client, store]);
+  }, [sessionId, deviceId, client, store]);
 
   return store;
 }
@@ -758,9 +774,14 @@ function SessionContent({
             />
           )}
           <ol className="conversation">
-            {detail.data.turns.map((turn) => {
+            {detail.data.turns.map((turn, index, turns) => {
               const isCurrent = turn.turnId === session.currentTurnId;
+              const previous = turns[index - 1];
               const turnProps = {
+                showDate: startsNewSitting(
+                  previous ? (previous.completedAt ?? previous.startedAt) : null,
+                  turn.startedAt,
+                ),
                 attached: cardsByTurn.get(turn.turnId)?.attached,
                 outcome: cardsByTurn.get(turn.turnId)?.outcome,
                 onSendReply: sendReply,
@@ -999,7 +1020,10 @@ const ConversationTurn = memo(function ConversationTurn({
   attached,
   outcome,
   onSendReply,
+  showDate,
 }: {
+  /** Date the turn: off when it follows closely on the one before. */
+  showDate: boolean;
   /** Shown under the prompt: the comments an addressing run was given. */
   attached?: ReactNode;
   /** Shown after the reply: what a review round found. */
@@ -1164,9 +1188,7 @@ const ConversationTurn = memo(function ConversationTurn({
       className="conversation-turn"
       aria-label={`Turn started ${absoluteDate(turn.startedAt)}`}
     >
-      <time className="turn-date" dateTime={new Date(turn.startedAt).toISOString()}>
-        {absoluteDate(turn.startedAt)}
-      </time>
+      {showDate && <StartTime at={turn.startedAt} />}
       {prompts.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
       ))}
@@ -1287,12 +1309,15 @@ const ConversationTurn = memo(function ConversationTurn({
           )}
         </ol>
       </Disclosure>
-      {output.map((record) => (
+      {output.map((record, index) => (
         <TranscriptItem
           key={record.itemId}
           item={record.item}
           agent={agent}
           onSendReply={onSendReply}
+          // The last answer carries when the turn finished.
+          finishedAt={index === output.length - 1 ? turn.completedAt : null}
+          startedAt={turn.startedAt}
         />
       ))}
       {outcome}
@@ -1301,14 +1326,40 @@ const ConversationTurn = memo(function ConversationTurn({
       {turn.error && !hideError && (
         <SessionFailureNotice tone="danger" provider={provider} error={turn.error} />
       )}
-      {turn.completedAt !== null && (
-        <time className="turn-date" dateTime={new Date(turn.completedAt).toISOString()}>
-          Finished {absoluteDate(turn.completedAt)}
-        </time>
+      {output.length === 0 && turn.completedAt !== null && (
+        <TurnTime className="turn-finished" at={turn.completedAt} reference={turn.startedAt} />
       )}
     </section>
   );
 });
+
+/** When a turn started, dated unless it's today. */
+function StartTime({ at }: { at: number }) {
+  // Re-renders at midnight, so yesterday's stamps gain their date.
+  const today = useToday();
+  return <TurnTime className="turn-date" at={at} reference={today} />;
+}
+
+/**
+ * A short stamp with the full date on hover. It drops the date when `at` is
+ * on the same day as `reference`: today for a start, the turn's start for a
+ * finish, so a reply never repeats the date its turn already shows.
+ */
+function TurnTime({
+  at,
+  reference,
+  className,
+}: {
+  at: number;
+  reference: number;
+  className: string;
+}) {
+  return (
+    <time className={className} dateTime={new Date(at).toISOString()} title={absoluteDate(at)}>
+      {shortDate(at, reference)}
+    </time>
+  );
+}
 
 function isToolEntry(entry: { item?: SessionItem; question?: Approval }): boolean {
   return (
@@ -1666,9 +1717,15 @@ const TranscriptItem = memo(function TranscriptItem({
   live = false,
   openStorageKey,
   onSendReply,
+  finishedAt = null,
+  startedAt,
 }: {
   item: SessionItem;
   onSendReply?: ((text: string) => void) | undefined;
+  /** When the turn finished, shown after this answer's actions. */
+  finishedAt?: number | null;
+  /** When the turn started: the finish time is dated only if it's another day. */
+  startedAt?: number;
   agent: string;
   live?: boolean;
   openStorageKey?: string;
@@ -1718,6 +1775,13 @@ const TranscriptItem = memo(function TranscriptItem({
                 >
                   Send to session
                 </Button>
+              )}
+              {finishedAt !== null && (
+                <TurnTime
+                  className="reply-time"
+                  at={finishedAt}
+                  reference={startedAt ?? finishedAt}
+                />
               )}
             </CopyMessage>
           )}
