@@ -34,6 +34,50 @@ export function absoluteDate(timestamp: number): string {
   });
 }
 
+/**
+ * A compact stamp relative to `reference` (now, by default): the time on the
+ * same day, the day and time in the same year, else the full date.
+ */
+export function shortDate(timestamp: number, reference = Date.now()): string {
+  if (WEBSITE_DEMO) return "";
+  const date = new Date(timestamp);
+  const now = new Date(reference);
+  if (sameDay(date, now)) {
+    return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  }
+  if (date.getFullYear() !== now.getFullYear()) return absoluteDate(timestamp);
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+/**
+ * Whether a turn starting at `start` deserves its own date: the first turn,
+ * one on a new day, or one more than an hour after the last finished.
+ */
+export function startsNewSitting(previousEnd: number | null, start: number): boolean {
+  if (previousEnd === null) return true;
+  return !sameDay(new Date(previousEnd), new Date(start)) || start - previousEnd > HOUR;
+}
+
+/** Local midnight at the start of `timestamp`'s day. */
+export function startOfDay(timestamp: number): number {
+  const date = new Date(timestamp);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+function sameDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
 export const attentionLabel: Record<Attention, string> = {
   active: "Active",
   snoozed: "Snoozed",
