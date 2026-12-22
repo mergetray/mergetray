@@ -29,6 +29,7 @@ import type { ToolAuthStatus } from "../bindings/ToolAuthStatus";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionAction } from "../bindings/SessionAction";
 import type { PullRequestPreparation } from "../bindings/PullRequestPreparation";
+import type { QueuedMessage } from "../bindings/QueuedMessage";
 import type { ReadSource } from "../bindings/ReadSource";
 import type { SessionDetail } from "../bindings/SessionDetail";
 /**
@@ -715,10 +716,7 @@ function notify(m: MockSession, event: SessionEvent) {
   for (const viewer of m.viewers.values()) viewer(event);
 }
 const refillResumes = new Map<string, number>();
-const queuedMessages = new Map<
-  string,
-  { id: string; text: string; files: string[]; createdAt: number }[]
->();
+const queuedMessages = new Map<string, QueuedMessage[]>();
 
 const contextMock = mockContext(fail);
 const threadsMock = mockContextComments(fail);
@@ -5122,6 +5120,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           id: messageId,
           text: action.text.trim(),
           files: [...action.files],
+          sendError: null,
           createdAt: now,
         });
         queuedMessages.set(action.sessionId, list);
@@ -5151,11 +5150,19 @@ function execute(action: Action, notify = true): ActionOutcome {
           session: { ...m.session },
         };
       }
-      case "send_queued_message":
-        return fail({
-          kind: "invalid",
-          message: "Only the automation runner can take this action.",
-        });
+      case "send_queued_message": {
+        const m = findMockSession(action.sessionId);
+        if (isActiveSession(m.session) || m.session.endedAt !== null)
+          fail({ kind: "invalid", message: "This session is not ready for a queued message." });
+        const next = queuedMessages.get(action.sessionId)?.shift();
+        if (!next) return fail({ kind: "invalid", message: "No queued message is waiting." });
+        runTurn(m, next.text);
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
       case "interrupt_session": {
         const m = findMockSession(action.sessionId);
         const turn = m.turns.find((t) => t.turnId === m.session.currentTurnId);

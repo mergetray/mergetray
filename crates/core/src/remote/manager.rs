@@ -1349,7 +1349,10 @@ enum SupervisorMode {
         next_attempt: Instant,
         backoff: Duration,
     },
-    Paused,
+    /// The person disconnected this host; only an explicit connect resumes it.
+    Disconnected,
+    /// Stopped on an error that retrying can't fix; corrected details resume it.
+    Failed,
 }
 
 fn is_stopping(inner: &ManagerInner, entry: &HostEntry) -> bool {
@@ -1408,7 +1411,7 @@ fn run_host_supervisor(
                         drop(locked);
                         client.close();
                     }
-                    mode = SupervisorMode::Paused;
+                    mode = SupervisorMode::Disconnected;
                     set_host_state(inner, entry, RemoteConnectionState::Disconnected, true);
                     for waiter in pending_connect_replies.drain(..) {
                         let _sent = waiter.send(Err(ApiError {
@@ -1493,8 +1496,9 @@ fn run_host_supervisor(
                         if let Some(old) = old_client {
                             old.close();
                         }
-                        if mode != SupervisorMode::Paused {
+                        if mode != SupervisorMode::Disconnected {
                             mode = SupervisorMode::ConnectNow;
+                            set_host_state(inner, entry, RemoteConnectionState::Connecting, false);
                         }
                     }
                 }
@@ -1523,7 +1527,7 @@ fn run_host_supervisor(
                         code: DisconnectCode::Revoked,
                         message,
                     } => {
-                        mode = SupervisorMode::Paused;
+                        mode = SupervisorMode::Failed;
                         set_host_state(
                             inner,
                             entry,
@@ -1538,7 +1542,7 @@ fn run_host_supervisor(
                         code: DisconnectCode::HostDisabled,
                         message,
                     } => {
-                        mode = SupervisorMode::Paused;
+                        mode = SupervisorMode::Failed;
                         set_host_state(
                             inner,
                             entry,
@@ -1625,7 +1629,9 @@ fn run_host_supervisor(
                 }
             }
             SupervisorMode::OfflineBackoff { next_attempt, .. } => now >= next_attempt,
-            SupervisorMode::Connected | SupervisorMode::Paused => false,
+            SupervisorMode::Connected | SupervisorMode::Disconnected | SupervisorMode::Failed => {
+                false
+            }
         };
 
         if should_dial {
@@ -1673,7 +1679,7 @@ fn run_host_supervisor(
                         existing_stream_id: None,
                         existing_repository_id: None,
                     };
-                    mode = SupervisorMode::Paused;
+                    mode = SupervisorMode::Failed;
                     set_host_state(
                         inner,
                         entry,
@@ -1737,7 +1743,8 @@ fn run_host_supervisor(
                         }
                         SupervisorMode::ConnectNow
                         | SupervisorMode::Connected
-                        | SupervisorMode::Paused => {
+                        | SupervisorMode::Disconnected
+                        | SupervisorMode::Failed => {
                             mode = SupervisorMode::OfflineBackoff {
                                 next_attempt: after_dial + inner.options.initial_retry_delay,
                                 backoff: inner.options.initial_retry_delay,
@@ -1774,7 +1781,9 @@ fn run_host_supervisor(
                 next_attempt,
             } => Some(next_attempt.min(deadline)),
             SupervisorMode::OfflineBackoff { next_attempt, .. } => Some(next_attempt),
-            SupervisorMode::Connected | SupervisorMode::Paused => None,
+            SupervisorMode::Connected | SupervisorMode::Disconnected | SupervisorMode::Failed => {
+                None
+            }
             SupervisorMode::ConnectNow => continue,
         };
         let Ok(locked) = entry.state.lock() else {

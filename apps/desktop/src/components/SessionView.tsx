@@ -661,6 +661,7 @@ function SessionContent({
   const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
   const observation = session.executionPolicy.kind === "observation";
   const active = isActive(session.state);
+  const queueHeld = detail.data.queuedMessages.some((queued) => queued.sendError !== null);
   const steerable = session.provider !== "antigravity";
   const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
 
@@ -896,14 +897,28 @@ function SessionContent({
             {detail.data.queuedMessages.map((queued) => (
               <div className="queued-message" key={queued.id}>
                 <span className="queued-message-badge">
-                  {active || (session.state === "idle" && session.endedAt === null)
-                    ? "Queued"
-                    : "Queued · paused"}
+                  {queued.sendError !== null
+                    ? "Not sent"
+                    : !queueHeld &&
+                        (active || (session.state === "idle" && session.endedAt === null))
+                      ? "Queued"
+                      : "Queued · paused"}
                 </span>
                 <span className="queued-message-text">
                   {queued.text ||
                     `${String(queued.files.length)} attached file${queued.files.length === 1 ? "" : "s"}`}
                 </span>
+                {queued.sendError !== null && !active && session.endedAt === null && (
+                  <Button
+                    size="compact"
+                    disabled={dispatch.isPending}
+                    onClick={() => {
+                      dispatch.mutate({ type: "send_queued_message", sessionId });
+                    }}
+                  >
+                    Send again
+                  </Button>
+                )}
                 <button
                   type="button"
                   className="queued-message-remove"
@@ -919,6 +934,9 @@ function SessionContent({
                 >
                   ×
                 </button>
+                {queued.sendError !== null && (
+                  <p className="queued-message-error">{queued.sendError}</p>
+                )}
               </div>
             ))}
           </div>

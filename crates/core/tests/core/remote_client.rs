@@ -950,6 +950,88 @@ fn manager_auto_connects_saved_hosts_on_startup_and_reconciles_address_updates()
 }
 
 #[test]
+fn corrected_address_reconnects_a_host_stopped_by_an_error_but_not_a_disconnected_one() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let host_core = open_core(host_dir.path(), "Studio", None);
+    let host = start_host(&host_core);
+    let host_id = host_core.device_id();
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_core = open_core(other_dir.path(), "Other", None);
+    let other = start_host(&other_core);
+
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_core = open_core(client_dir.path(), "Laptop", None);
+    let grant = host_core
+        .redeem_pairing_code(
+            &create_pairing_code(&host_core),
+            client_core.device_id(),
+            "Laptop",
+        )
+        .unwrap();
+    let save = |address: SocketAddr, token: Option<String>| {
+        let _saved = client_core
+            .dispatch(
+                Actor::Human,
+                Action::SaveRemoteHost {
+                    device_id: host_id,
+                    name: "Studio".to_owned(),
+                    address: Some(address.to_string()),
+                    tailscale_node_id: None,
+                    token,
+                },
+            )
+            .unwrap();
+    };
+    // The saved address belongs to a device that never paired with this one.
+    save(other.address(), Some(grant.token));
+    let manager = RemoteClientManager::start(
+        Arc::clone(&client_core),
+        fast_manager_options(host.address().port()),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    assert!(wait_for_state(&manager, host_id, |state| matches!(
+        state,
+        RemoteConnectionState::Error {
+            code: RemoteConnectionErrorCode::AuthFailed,
+            ..
+        }
+    )));
+
+    save(host.address(), None);
+    assert!(
+        wait_for_state(&manager, host_id, |state| matches!(
+            state,
+            RemoteConnectionState::Connected { .. }
+        )),
+        "correcting the address should reconnect a host stopped by an error"
+    );
+
+    let _disconnected = manager.disconnect_host(host_id).unwrap();
+    let other_address = other.address().to_string();
+    save(other.address(), None);
+    assert!(wait_until(Duration::from_secs(3), || {
+        manager
+            .connection_status(host_id)
+            .unwrap()
+            .is_some_and(|status| status.address.as_ref() == Some(&other_address))
+    }));
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        manager.connection_status(host_id).unwrap().unwrap().state,
+        RemoteConnectionState::Disconnected,
+        "a host the person disconnected stays disconnected"
+    );
+
+    manager.shutdown();
+    drop(host);
+    drop(other);
+    client_core.shutdown();
+    host_core.shutdown();
+    other_core.shutdown();
+}
+
+#[test]
 fn client_request_times_out_cleanly_when_server_does_not_reply() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();

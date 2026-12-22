@@ -298,6 +298,13 @@ fn settle_previous_run(conn: &mut Connection, now: Timestamp) -> Result<(), Core
             "marked sessions from a previous run as interrupted"
         );
     }
+    let held_messages = session_store::hold_interrupted_sends(conn)?;
+    if held_messages > 0 {
+        tracing::warn!(
+            held_messages,
+            "held queued messages a previous run was sending"
+        );
+    }
     crate::workflows::runs::recover(conn, now)?;
     crate::workflows::attached::recover(conn, now)?;
     let orphaned = db::end_orphaned_terminals(conn, now)?;

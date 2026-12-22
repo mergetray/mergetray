@@ -1280,7 +1280,7 @@ fn queued_messages_run_after_codex_turn_completes_and_pause_after_interrupt() {
             session_id: session.id,
         })
         .is_err(),
-        "only the automation runner can drain queued messages"
+        "a busy session can't take its queued message yet"
     );
 
     let _approved = h
@@ -1334,6 +1334,132 @@ fn queued_messages_run_after_codex_turn_completes_and_pause_after_interrupt() {
         })
         .unwrap();
     assert!(h.session(session.id).queued_messages.is_empty());
+}
+
+#[test]
+fn an_undeliverable_queued_message_is_held_until_the_person_sends_it_again() {
+    let h = harness();
+    let fixture = h.register_clone("held-queue");
+    let stream = h.create("Held queue", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "run echo one").unwrap();
+    let waiting = h.wait_for_state(session.id, SessionState::WaitingForApproval);
+    for text in ["reply held", "reply behind"] {
+        let _queued = h
+            .dispatch(Action::QueueSessionMessage {
+                session_id: session.id,
+                text: text.to_owned(),
+                files: Vec::new(),
+            })
+            .unwrap();
+    }
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: waiting.approvals[0].id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let worktree = h.detail(stream).environment.unwrap().environment.path;
+    std::fs::remove_dir_all(worktree).unwrap();
+
+    for _pass in 0..3 {
+        let _pass = h.core.run_workflows();
+    }
+    let attempts = h.log("send_queued_message");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, ActionStatus::Failed);
+    let held = h.session(session.id).queued_messages;
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0].text, "reply held");
+    let reason = held[0].send_error.as_deref().unwrap();
+    assert!(reason.contains("working folder is missing"), "{reason}");
+    assert_eq!(held[1].send_error, None);
+
+    let send_again = || {
+        h.dispatch(Action::SendQueuedMessage {
+            session_id: session.id,
+        })
+    };
+    assert!(send_again().is_err());
+    assert!(
+        h.session(session.id).queued_messages[0]
+            .send_error
+            .is_some()
+    );
+
+    let _recreated = h
+        .dispatch(Action::RecreateEnvironment { stream_id: stream })
+        .unwrap();
+    let _sent = send_again().unwrap();
+    wait_until("the held message to complete", || {
+        let detail = h.session(session.id);
+        detail.summary.session.state == SessionState::Idle && detail.turns.len() == 2
+    });
+    // With the held message gone, the one behind it runs by itself.
+    let _pass = h.core.run_workflows();
+    wait_until("the message behind it to complete", || {
+        let detail = h.session(session.id);
+        detail.summary.session.state == SessionState::Idle
+            && detail.turns.len() == 3
+            && detail.queued_messages.is_empty()
+    });
+}
+
+#[test]
+fn a_queued_message_caught_mid_send_by_a_crash_is_not_sent_again_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("db.sqlite");
+    let worktrees = dir.path().join("worktrees");
+    let open = || {
+        Core::open(
+            &database,
+            deps(
+                Arc::new(FakeGitHub::default()),
+                Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000))),
+                &worktrees,
+            ),
+        )
+        .unwrap()
+    };
+    let mut run = Harness {
+        core: open().into(),
+        github: Arc::new(FakeGitHub::default()),
+        clock: Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+        dirs: Vec::new(),
+        worktrees: tempfile::tempdir().unwrap(),
+    };
+    let fixture = run.register_clone("crashed-queue");
+    let stream = run.create("Crashed queue", Some(fixture.repository), None);
+    let (session, _) = run.start_session(stream, "run echo one").unwrap();
+    let waiting = run.wait_for_state(session.id, SessionState::WaitingForApproval);
+    let _queued = run
+        .dispatch(Action::QueueSessionMessage {
+            session_id: session.id,
+            text: "reply once".to_owned(),
+            files: Vec::new(),
+        })
+        .unwrap();
+    let _approved = run
+        .dispatch(Action::ResolveApproval {
+            approval_id: waiting.approvals[0].id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let _idle = run.wait_for_state(session.id, SessionState::Idle);
+    tasks::release(&mut run);
+    // What a crash between claiming the message and hearing back leaves behind.
+    let _claimed = rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute("UPDATE session_queued_messages SET sending = 1", [])
+        .unwrap();
+    run.core = open().into();
+
+    let _pass = run.core.run_workflows();
+    assert!(run.log("send_queued_message").is_empty());
+    let held = run.session(session.id).queued_messages;
+    assert_eq!(held.len(), 1);
+    let reason = held[0].send_error.as_deref().unwrap();
+    assert!(reason.contains("may already have"), "{reason}");
 }
 
 #[test]

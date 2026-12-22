@@ -45,6 +45,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0016_telemetry_install_id.sql"),
     include_str!("migrations/0017_semi_automatic_fix_sessions.sql"),
     include_str!("migrations/0018_prepare_pr_step.sql"),
+    include_str!("migrations/0019_queued_message_send_state.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a

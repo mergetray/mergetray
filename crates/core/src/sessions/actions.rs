@@ -267,15 +267,21 @@ impl Core {
         let queued = {
             let conn = self.lock()?;
             let session = store::require_session(&conn, session_id)?;
-            if session.state != SessionState::Idle || session.ended_at.is_some() {
+            let queued = store::next_queued_message(&conn, session_id)?
+                .ok_or_else(|| CoreError::invalid("No queued message is waiting."))?;
+            // The failed send can have left the session failed too, so sending a
+            // held message again only needs a session that isn't busy.
+            let ready = session.state == SessionState::Idle
+                || (queued.send_error.is_some() && !session.state.is_active());
+            if !ready || session.ended_at.is_some() {
                 return Err(CoreError::invalid(
                     "This session is not ready for a queued message.",
                 ));
             }
-            store::next_queued_message(&conn, session_id)?
-                .ok_or_else(|| CoreError::invalid("No queued message is waiting."))?
+            store::claim_queued_message(&conn, &queued.id)?;
+            queued
         };
-        let outcome = self.send_follow_up_admitted(
+        let sent = self.send_follow_up_admitted(
             id,
             session_id,
             &queued.text,
@@ -286,10 +292,18 @@ impl Core {
                 effort: None,
                 purpose: TurnPurpose::Message,
             },
-        )?;
-        let _removed = store::cancel_queued_message(&*self.lock()?, session_id, &queued.id)?;
+        );
+        {
+            let conn = self.lock()?;
+            match &sent {
+                Ok(_) => {
+                    let _removed = store::cancel_queued_message(&conn, session_id, &queued.id)?;
+                }
+                Err(error) => store::hold_queued_message(&conn, &queued.id, &error.to_string())?,
+            }
+        }
         self.sessions.changed(session_id);
-        Ok(outcome)
+        sent
     }
 
     fn codex_git_writable_roots(

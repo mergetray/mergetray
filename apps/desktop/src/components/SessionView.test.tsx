@@ -285,6 +285,30 @@ it.each([
   expect(work.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
+it("shows why a queued message wasn't sent and sends it again", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.summary.session.state = "idle";
+  detail.queuedMessages = [
+    { id: "held", text: "Run the tests", files: [], sendError: "Folder is missing.", createdAt: 1 },
+    { id: "behind", text: "Then commit", files: [], sendError: null, createdAt: 2 },
+  ];
+  await mountSession();
+  const [held, behind] = host.querySelectorAll(".queued-message");
+  expect(held?.textContent).toContain("Not sent");
+  expect(held?.textContent).toContain("Folder is missing.");
+  expect(behind?.textContent).toContain("Queued · paused");
+  const sendAgain = [...host.querySelectorAll("button")].filter(
+    (button) => button.textContent === "Send again",
+  );
+  expect(sendAgain).toHaveLength(1);
+  await update(() => {
+    sendAgain[0]?.click();
+  });
+  expect(mutate).toHaveBeenCalledWith({ type: "send_queued_message", sessionId: "session" });
+});
+
 it("does not re-render the composer when streaming tokens arrive", async () => {
   await update(() => {
     root.unmount();
