@@ -19,18 +19,19 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::device::DeviceIdentity;
 use crate::domain::TerminalEndReason;
 use crate::error::CoreError;
-use crate::ids::{StreamId, TerminalId};
+use crate::ids::{DeviceId, StreamId, TerminalId};
 
 /// Scrollback kept per terminal. Older output is dropped a line at a time.
-const SCROLLBACK_LIMIT: usize = 512 * 1024;
+pub(crate) const SCROLLBACK_LIMIT: usize = 512 * 1024;
 
 /// What an attached viewer receives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -46,6 +47,11 @@ pub enum TerminalEvent {
     Exited {
         code: Option<i32>,
     },
+    /// Another viewer has the terminal now, on the named device.
+    TakenOver {
+        device_id: DeviceId,
+        device_name: String,
+    },
 }
 
 impl TerminalEvent {
@@ -53,6 +59,18 @@ impl TerminalEvent {
         Self::Output {
             data: BASE64.encode(bytes),
         }
+    }
+
+    fn taken_over(device: &DeviceIdentity) -> Self {
+        Self::TakenOver {
+            device_id: device.id,
+            device_name: device.name.clone(),
+        }
+    }
+
+    /// Whether the viewer that receives this gets nothing more.
+    pub(crate) const fn ends_view(&self) -> bool {
+        matches!(self, Self::Exited { .. } | Self::TakenOver { .. })
     }
 }
 
@@ -90,11 +108,26 @@ pub(crate) struct SpawnRequest<'a> {
     pub input: Option<&'a str>,
 }
 
+/// Who is looking at a terminal. There is one viewer at a time.
+struct Viewer {
+    token: u64,
+    device: DeviceIdentity,
+    sink: TerminalSink,
+}
+
+/// What came of asking to view a terminal.
+pub(crate) enum Attachment {
+    /// Attached, with the token that detaches it.
+    Attached(u64),
+    /// A resuming viewer found another device viewing the terminal.
+    HeldElsewhere,
+    NotRunning,
+}
+
 #[derive(Default)]
 struct Shared {
     scrollback: Vec<u8>,
-    /// The attached viewer and its attachment token.
-    sink: Option<(u64, TerminalSink)>,
+    viewer: Option<Viewer>,
     /// Scrollback changed since it was last persisted.
     dirty: bool,
     /// Set when the core ends the terminal, so the exit is attributed correctly.
@@ -240,8 +273,8 @@ impl TerminalManager {
                 let _removed = live.lock().ok().and_then(|mut live| live.remove(&id));
                 let (reason, scrollback) = match shared.lock() {
                     Ok(mut state) => {
-                        if let Some((_, sink)) = &state.sink {
-                            sink(TerminalEvent::Exited { code });
+                        if let Some(viewer) = &state.viewer {
+                            (viewer.sink)(TerminalEvent::Exited { code });
                         }
                         state.dirty = false;
                         (
@@ -310,24 +343,42 @@ impl TerminalManager {
 
     /// Attaches a viewer, replacing any previous one. The current scrollback is
     /// sent first, under the same lock as live output, so nothing is lost or
-    /// duplicated. Returns the attachment token, or `None` if the terminal is
-    /// not running.
+    /// duplicated. The replaced viewer receives [`TerminalEvent::TakenOver`]
+    /// naming `device`. When `resume` is set, a terminal that another device is
+    /// viewing stays there, and it's `sink` that receives the event.
     pub(crate) fn attach(
         &self,
         id: TerminalId,
+        device: DeviceIdentity,
+        resume: bool,
         sink: TerminalSink,
-    ) -> Result<Option<u64>, CoreError> {
+    ) -> Result<Attachment, CoreError> {
         let Some(shared) = lock(&self.live)?
             .get(&id)
             .map(|live| Arc::clone(&live.shared))
         else {
-            return Ok(None);
+            return Ok(Attachment::NotRunning);
         };
         let token = self.attachments.fetch_add(1, Ordering::SeqCst);
         let mut state = lock(&shared)?;
+        if resume
+            && let Some(holder) = &state.viewer
+            && holder.device.id != device.id
+        {
+            sink(TerminalEvent::taken_over(&holder.device));
+            return Ok(Attachment::HeldElsewhere);
+        }
         sink(TerminalEvent::output(&state.scrollback));
-        state.sink = Some((token, sink));
-        Ok(Some(token))
+        let taken_over = TerminalEvent::taken_over(&device);
+        let replaced = state.viewer.replace(Viewer {
+            token,
+            device,
+            sink,
+        });
+        if let Some(previous) = replaced {
+            (previous.sink)(taken_over);
+        }
+        Ok(Attachment::Attached(token))
     }
 
     /// Detaches the viewer holding `token`. A viewer attached since is kept.
@@ -338,11 +389,11 @@ impl TerminalManager {
         if let Some(shared) = shared {
             let mut state = lock(&shared)?;
             if state
-                .sink
+                .viewer
                 .as_ref()
-                .is_some_and(|(current, _)| *current == token)
+                .is_some_and(|viewer| viewer.token == token)
             {
-                state.sink = None;
+                state.viewer = None;
             }
         }
         Ok(())
@@ -489,14 +540,14 @@ fn read_output(mut reader: Box<dyn Read + Send>, shared: &Mutex<Shared>) {
         }
         append_scrollback(&mut state.scrollback, chunk);
         state.dirty = true;
-        if let Some((_, sink)) = &state.sink {
-            sink(TerminalEvent::output(chunk));
+        if let Some(viewer) = &state.viewer {
+            (viewer.sink)(TerminalEvent::output(chunk));
         }
     }
 }
 
 /// Appends output, dropping whole old lines once the limit is exceeded.
-fn append_scrollback(scrollback: &mut Vec<u8>, chunk: &[u8]) {
+pub(crate) fn append_scrollback(scrollback: &mut Vec<u8>, chunk: &[u8]) {
     scrollback.extend_from_slice(chunk);
     if scrollback.len() > SCROLLBACK_LIMIT {
         let excess = scrollback.len() - SCROLLBACK_LIMIT;
@@ -530,5 +581,25 @@ mod tests {
             assert!(kept.ends_with('x'));
             assert!(scrollback.len() <= SCROLLBACK_LIMIT);
         }
+    }
+
+    #[test]
+    fn terminal_event_taken_over_roundtrips_camel_case_json() {
+        let device_id = DeviceId::generate();
+        let event = TerminalEvent::TakenOver {
+            device_id,
+            device_name: "Studio".to_owned(),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "taken_over",
+                "deviceId": device_id,
+                "deviceName": "Studio",
+            })
+        );
+        let decoded: TerminalEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, event);
     }
 }

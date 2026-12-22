@@ -21,7 +21,7 @@ impl Harness {
         }
     }
 
-    fn open_terminal(&self, stream_id: StreamId) -> (TerminalSession, bool) {
+    pub(super) fn open_terminal(&self, stream_id: StreamId) -> (TerminalSession, bool) {
         match self
             .dispatch(Action::OpenTerminal {
                 stream_id,
@@ -39,7 +39,7 @@ impl Harness {
         }
     }
 
-    fn terminal(
+    pub(super) fn terminal(
         &self,
         stream_id: StreamId,
         id: TerminalId,
@@ -57,6 +57,7 @@ impl Harness {
 pub(super) struct Viewer {
     output: Mutex<Vec<u8>>,
     pub(super) exited: std::sync::atomic::AtomicBool,
+    pub(super) taken_over: Mutex<Vec<(mergetray_core::ids::DeviceId, String)>>,
 }
 
 impl Viewer {
@@ -71,11 +72,23 @@ impl Viewer {
             TerminalEvent::Exited { .. } => viewer
                 .exited
                 .store(true, std::sync::atomic::Ordering::SeqCst),
+            TerminalEvent::TakenOver {
+                device_id,
+                device_name,
+            } => viewer
+                .taken_over
+                .lock()
+                .unwrap()
+                .push((device_id, device_name)),
         })
     }
 
     pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+
+    pub(super) fn takeovers(&self) -> Vec<(mergetray_core::ids::DeviceId, String)> {
+        self.taken_over.lock().unwrap().clone()
     }
 }
 
@@ -879,4 +892,95 @@ fn failed_terminal_spawn_leaves_no_orphan_row_and_instant_exit_is_recorded() {
     let ended = h.terminal(stream, terminal.id);
     assert_eq!(ended.session.exit_code, Some(0));
     assert_eq!(ended.session.end_reason, Some(TerminalEndReason::Exited));
+}
+
+#[test]
+fn attaching_a_new_terminal_viewer_reports_taken_over_with_device_identity() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Takeover test", Some(fixture.repository), None);
+    let (terminal, _) = h.open_terminal(stream);
+    let local_device = h.core.device_identity().unwrap();
+
+    // Local viewer attaches first.
+    let local_viewer = Arc::new(Viewer::default());
+    let local_token = h
+        .core
+        .attach_terminal(terminal.id, &local_viewer.sink())
+        .unwrap()
+        .unwrap();
+    assert!(local_viewer.takeovers().is_empty());
+
+    // A remote viewer takes over: the local viewer receives TakenOver with the remote identity.
+    let remote_device = mergetray_core::device::DeviceIdentity {
+        id: mergetray_core::ids::DeviceId::generate(),
+        name: "MacBook Pro".to_owned(),
+    };
+    let remote_viewer = Arc::new(Viewer::default());
+    let remote_token = h
+        .core
+        .attach_terminal_as(
+            terminal.id,
+            remote_device.clone(),
+            false,
+            &remote_viewer.sink(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_ne!(local_token, remote_token);
+    assert_eq!(
+        local_viewer.takeovers(),
+        vec![(remote_device.id, "MacBook Pro".to_owned())]
+    );
+    assert!(remote_viewer.takeovers().is_empty());
+
+    // Subsequent output goes only to the remote viewer.
+    h.core
+        .write_terminal(terminal.id, b"echo remote-only-marker\n")
+        .unwrap();
+    wait_until("remote viewer receives output", || {
+        remote_viewer.text().contains("remote-only-marker")
+    });
+    assert!(!local_viewer.text().contains("remote-only-marker"));
+
+    // Local viewer takes the terminal back: remote viewer receives TakenOver with local identity.
+    let resumed_local = Arc::new(Viewer::default());
+    let _resumed_token = h
+        .core
+        .attach_terminal(terminal.id, &resumed_local.sink())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        remote_viewer.takeovers(),
+        vec![(local_device.id, local_device.name.clone())]
+    );
+    assert!(resumed_local.text().contains("remote-only-marker"));
+
+    // A remote viewer that only reconnects leaves the terminal with whoever has it now.
+    let reconnected = Arc::new(Viewer::default());
+    let refused = h
+        .core
+        .attach_terminal_as(terminal.id, remote_device, true, &reconnected.sink())
+        .unwrap();
+    assert_eq!(refused, None);
+    assert_eq!(
+        reconnected.takeovers(),
+        vec![(local_device.id, local_device.name.clone())]
+    );
+    assert!(resumed_local.takeovers().is_empty());
+
+    // The device that has it can reconnect to it.
+    let same_device = Arc::new(Viewer::default());
+    let resumed = h
+        .core
+        .attach_terminal_as(terminal.id, local_device, true, &same_device.sink())
+        .unwrap();
+    assert!(resumed.is_some());
+    assert!(same_device.text().contains("remote-only-marker"));
+
+    let _closed = h
+        .dispatch(Action::CloseTerminal {
+            terminal_id: terminal.id,
+        })
+        .unwrap();
 }

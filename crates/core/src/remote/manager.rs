@@ -14,7 +14,7 @@ use ts_rs::TS;
 use crate::Core;
 use crate::actions::{Action, ActionOutcome, Actor};
 use crate::error::{ApiError, ApiErrorKind, CoreError};
-use crate::ids::{DeviceId, StreamId};
+use crate::ids::{DeviceId, SessionId, StreamId, TerminalId};
 use crate::pulls::PullRequest;
 use crate::queries::StreamSummary;
 use crate::remote::client::{
@@ -22,12 +22,15 @@ use crate::remote::client::{
     RemoteClientNotice, RemoteDisconnect, resolve_host_dial_address,
     resolve_tailscale_peer_address,
 };
+use crate::remote::hub::TERMINAL_RESET;
 use crate::remote::protocol::{DisconnectCode, HelloErrorCode};
 use crate::remote_access::{
     DEFAULT_REMOTE_ACCESS_PORT, RemoteHost, RemoteHostCredentials, hash_device_token,
     validate_host_port,
 };
 use crate::request::{Request, Response};
+use crate::sessions::SessionSink;
+use crate::terminals::{TerminalEvent, TerminalSink};
 use crate::time::Timestamp;
 
 /// Default grace period before transitioning a momentarily dropped connection
@@ -218,9 +221,36 @@ struct HostSharedState {
     stopping: bool,
 }
 
+#[derive(Clone)]
+enum LiveTarget {
+    Session(SessionId, SessionSink),
+    Terminal(TerminalId, TerminalSink),
+}
+
+/// A session or terminal the interface is watching on a remote host. It
+/// outlives connections: each new one attaches it again.
+struct LiveView {
+    target: LiveTarget,
+    /// The connection it was last attached on, or is attaching on.
+    conn_gen: Option<u64>,
+    /// Its channel there, once attached.
+    channel: Option<u64>,
+    /// Whether this view has already attached on some connection, so a later
+    /// reconnect resumes politely rather than taking over.
+    attached_once: bool,
+}
+
+#[derive(Default)]
+struct LiveViews {
+    last_token: u64,
+    by_token: HashMap<u64, LiveView>,
+}
+
 struct HostEntry {
     device_id: DeviceId,
     state: Mutex<HostSharedState>,
+    /// Never held while `state` is locked or a client is called.
+    live: Mutex<LiveViews>,
     /// Serializes `FocusStream` requests (live and reconnect replays) so an
     /// older refocus thread cannot overwrite a newer focus update on the host.
     /// Lock ordering: always `focus_sync` before `state`.
@@ -278,6 +308,28 @@ impl HostEntry {
             .lock()
             .map_err(|_poison| ApiError::internal("Remote host lock was poisoned.".to_owned()))?;
         Ok(Self::status_from(&locked))
+    }
+
+    fn active_client(&self) -> Option<(u64, Arc<RemoteClient>)> {
+        self.state.lock().ok()?.active.clone()
+    }
+
+    fn remove_live(&self, token: u64) -> Option<LiveView> {
+        self.live.lock().ok()?.by_token.remove(&token)
+    }
+
+    /// Stops a live view for good.
+    fn detach_live(&self, token: u64) {
+        if let Some(LiveView {
+            conn_gen: Some(conn_gen),
+            channel: Some(channel),
+            ..
+        }) = self.remove_live(token)
+            && let Some((active_gen, client)) = self.active_client()
+            && active_gen == conn_gen
+        {
+            client.detach_channel(channel);
+        }
     }
 
     fn send_command(&self, command: HostCommand) {
@@ -723,6 +775,14 @@ impl RemoteClientManager {
     pub fn request(&self, device_id: DeviceId, request: Request) -> Result<Response, ApiError> {
         let entry = self.require_host_entry(device_id)?;
 
+        // Live views have this manager's tokens, not the host's.
+        if let Request::DetachSession { token, .. } | Request::DetachTerminal { token, .. } =
+            &request
+        {
+            entry.detach_live(*token);
+            return Ok(Response::Unit);
+        }
+
         // Serialize `FocusStream` requests with reconnect focus replays so a
         // delayed replay cannot overwrite a newer focus update on the host.
         let _focus_guard = if matches!(request, Request::FocusStream { .. }) {
@@ -778,6 +838,75 @@ impl RemoteClientManager {
         }
 
         Err(unavailable_api_error(&host_name, &state_snapshot))
+    }
+
+    /// Streams a session on a remote host to `sink`, across reconnects. Returns
+    /// the token that [`Request::DetachSession`] takes for this device.
+    pub fn attach_session(
+        &self,
+        device_id: DeviceId,
+        session_id: SessionId,
+        sink: SessionSink,
+    ) -> Result<u64, ApiError> {
+        let (token, _live) = self.attach_live(device_id, LiveTarget::Session(session_id, sink))?;
+        Ok(token)
+    }
+
+    /// Streams a terminal on a remote host to `sink`, across reconnects, until
+    /// it exits or another device takes it. Returns the token that
+    /// [`Request::DetachTerminal`] takes for this device, or `None` if the
+    /// terminal has already ended.
+    pub fn attach_terminal(
+        &self,
+        device_id: DeviceId,
+        terminal_id: TerminalId,
+        sink: TerminalSink,
+    ) -> Result<Option<u64>, ApiError> {
+        let (token, live) = self.attach_live(device_id, LiveTarget::Terminal(terminal_id, sink))?;
+        Ok(live.then_some(token))
+    }
+
+    /// Registers a live view and attaches it, now or once the host is back.
+    /// Returns its token and whether it's still live.
+    fn attach_live(
+        &self,
+        device_id: DeviceId,
+        target: LiveTarget,
+    ) -> Result<(u64, bool), ApiError> {
+        let entry = self.require_host_entry(device_id)?;
+        let token = {
+            let mut live = entry
+                .live
+                .lock()
+                .map_err(|_poison| ApiError::from(CoreError::LockPoisoned))?;
+            live.last_token += 1;
+            let token = live.last_token;
+            let _previous = live.by_token.insert(
+                token,
+                LiveView {
+                    target,
+                    conn_gen: None,
+                    channel: None,
+                    attached_once: false,
+                },
+            );
+            token
+        };
+        // Registered first, so a connection made meanwhile attaches it.
+        if let Some((conn_gen, client)) = entry.active_client() {
+            return attach_live_view(&entry, token, &client, conn_gen).map(|live| (token, live));
+        }
+        let status = entry.status()?;
+        match status.state {
+            RemoteConnectionState::Connected { .. }
+            | RemoteConnectionState::Connecting
+            | RemoteConnectionState::Reconnecting { .. }
+            | RemoteConnectionState::Offline { .. } => Ok((token, true)),
+            RemoteConnectionState::Disconnected | RemoteConnectionState::Error { .. } => {
+                let _removed = entry.remove_live(token);
+                Err(unavailable_api_error(&status.name, &status.state))
+            }
+        }
     }
 
     /// Last-known in-memory streams for `device_id`, if fetched this run.
@@ -929,6 +1058,7 @@ impl ManagerInner {
                 disconnected_notice: None,
                 stopping: false,
             }),
+            live: Mutex::default(),
             focus_sync: Mutex::new(()),
             wake: Condvar::new(),
             cancel_dial: Arc::new(DialCancel::default()),
@@ -1337,6 +1467,115 @@ fn reapply_focus_if_needed(entry: &Arc<HostEntry>, client: &Arc<RemoteClient>, c
     }
 }
 
+/// Attaches a live view on one connection. Views that have already attached on
+/// an earlier connection resume politely rather than taking over. Returns
+/// whether the view is still live; a view whose connection drops meanwhile is.
+fn attach_live_view(
+    entry: &Arc<HostEntry>,
+    token: u64,
+    client: &RemoteClient,
+    conn_gen: u64,
+) -> Result<bool, ApiError> {
+    let (target, resume) = {
+        let mut live = entry
+            .live
+            .lock()
+            .map_err(|_poison| ApiError::from(CoreError::LockPoisoned))?;
+        let Some(view) = live.by_token.get_mut(&token) else {
+            return Ok(false);
+        };
+        if view.conn_gen == Some(conn_gen) {
+            return Ok(true);
+        }
+        view.conn_gen = Some(conn_gen);
+        view.channel = None;
+        (view.target.clone(), view.attached_once)
+    };
+    let attached = match target {
+        LiveTarget::Session(session_id, sink) => {
+            let view = Arc::downgrade(entry);
+            let sink: SessionSink = Arc::new(move |event| {
+                let result = sink(event);
+                if result.is_err()
+                    && let Some(entry) = view.upgrade()
+                {
+                    let _ended = entry.remove_live(token);
+                }
+                result
+            });
+            client.attach_session(session_id, sink).map(Some)
+        }
+        LiveTarget::Terminal(terminal_id, sink) => {
+            let view = Arc::downgrade(entry);
+            let starts_over = AtomicBool::new(resume);
+            let sink: TerminalSink = Arc::new(move |event| {
+                if event.ends_view()
+                    && let Some(entry) = view.upgrade()
+                {
+                    let _ended = entry.remove_live(token);
+                } else if starts_over.swap(false, Ordering::Relaxed) {
+                    // The scrollback that follows replaces what the viewer has.
+                    sink(TerminalEvent::output(TERMINAL_RESET));
+                }
+                sink(event);
+            });
+            client.attach_terminal(terminal_id, resume, sink)
+        }
+    };
+    match attached {
+        Ok(Some(channel)) => {
+            let live = entry.live.lock().is_ok_and(|mut live| {
+                let Some(view) = live.by_token.get_mut(&token) else {
+                    return false;
+                };
+                if view.conn_gen == Some(conn_gen) {
+                    view.channel = Some(channel);
+                    view.attached_once = true;
+                }
+                true
+            });
+            if !live {
+                client.detach_channel(channel);
+            }
+            Ok(live)
+        }
+        Ok(None) => {
+            let _ended = entry.remove_live(token);
+            Ok(false)
+        }
+        Err(_lost) if client.is_closed() => Ok(true),
+        Err(error) => {
+            let _failed = entry.remove_live(token);
+            Err(error)
+        }
+    }
+}
+
+/// Attaches the host's live views again on a new connection.
+fn reattach_live_views(entry: &Arc<HostEntry>, client: &Arc<RemoteClient>, conn_gen: u64) {
+    let tokens: Vec<u64> = entry
+        .live
+        .lock()
+        .map_or_default(|live| live.by_token.keys().copied().collect());
+    if tokens.is_empty() {
+        return;
+    }
+    let worker_entry = Arc::clone(entry);
+    let client = Arc::clone(client);
+    let spawned = thread::Builder::new()
+        .name(format!("remote-reattach-{}", entry.device_id))
+        .spawn(move || {
+            for token in tokens {
+                if let Err(error) = attach_live_view(&worker_entry, token, &client, conn_gen) {
+                    tracing::warn!(?error, "could not reattach a remote live view");
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not reattach remote live views");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SupervisorMode {
     ConnectNow,
@@ -1467,6 +1706,7 @@ fn run_host_supervisor(
                         true,
                     );
                     reapply_focus_if_needed(entry, &client, conn_gen);
+                    reattach_live_views(entry, &client, conn_gen);
                     if let Ok(status) = entry.status() {
                         for waiter in pending_connect_replies.drain(..) {
                             let _sent = waiter.send(Ok(status.clone()));
@@ -1658,6 +1898,7 @@ fn run_host_supervisor(
                         true,
                     );
                     reapply_focus_if_needed(entry, &client, conn_gen);
+                    reattach_live_views(entry, &client, conn_gen);
                     if let Ok(status) = entry.status() {
                         for waiter in pending_connect_replies.drain(..) {
                             let _sent = waiter.send(Ok(status.clone()));
@@ -1894,6 +2135,7 @@ mod tests {
                 disconnected_notice: None,
                 stopping: false,
             }),
+            live: Mutex::default(),
             focus_sync: Mutex::new(()),
             wake: Condvar::new(),
             cancel_dial: Arc::new(DialCancel::default()),
