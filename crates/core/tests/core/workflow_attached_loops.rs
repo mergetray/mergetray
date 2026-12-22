@@ -112,10 +112,9 @@ impl<'a> Loop<'a> {
     /// Waits for the node's agent, returning it as an actor.
     fn agent(&self, node: &str) -> SessionId {
         until(self.h, self.stream, &format!("{node} to ask"), |run| {
-            assert_ne!(run.state, State::NeedsYou, "{:?}", run.detail);
-            (run.active_state_action.as_deref() == Some(node)
-                || run.cursor.as_deref() == Some(node))
-                && run.state == State::Running
+            assert_ne!(run.state(), State::NeedsYou, "{:?}", run.detail());
+            (run.active_state_action() == Some(node) || run.cursor.as_deref() == Some(node))
+                && run.state() == State::Running
                 && run.steps.last().unwrap().session_id.is_some()
         });
         let session = run(self.h, self.stream)
@@ -206,7 +205,7 @@ impl<'a> Loop<'a> {
 
     fn stopped(&self) -> StreamRun {
         until(self.h, self.stream, "the workflow to ask", |run| {
-            run.state == State::NeedsYou
+            run.state() == State::NeedsYou
         });
         for _ in 0..3 {
             pass(self.h);
@@ -236,7 +235,7 @@ fn a_review_loop_stops_at_its_limit_and_a_person_can_give_it_more() {
     let stopped = work.stopped();
     assert_eq!(stopped.cursor.as_deref(), Some("check"));
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some("Stopped after 1 round. 1 finding remains.")
     );
     assert_eq!(visits(&stopped, "fix"), 1);
@@ -254,7 +253,7 @@ fn a_review_loop_stops_at_its_limit_and_a_person_can_give_it_more() {
     work.finish_review(third);
     let stopped = work.stopped();
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some("Stopped after 1 round. 1 finding remains.")
     );
     assert_eq!(visits(&stopped, "fix"), 2);
@@ -288,7 +287,7 @@ fn a_review_loop_stops_when_a_fixed_finding_comes_back() {
 
     let stopped = work.stopped();
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some("Stopped: a fixed finding came back. 1 finding remains.")
     );
     assert_eq!(visits(&stopped, "fix"), 2);
@@ -311,7 +310,7 @@ fn a_blocking_finding_an_agent_wont_fix_needs_a_person() {
 
     let stopped = work.stopped();
     assert_eq!(stopped.cursor.as_deref(), Some("check"));
-    assert!(stopped.detail.as_ref().unwrap().contains("won't fix"));
+    assert!(stopped.detail().unwrap().contains("won't fix"));
 
     // A person's decision counts, so it's clean once they've made it.
     let _decided = h
@@ -431,9 +430,9 @@ fn a_clean_review_of_no_changes_goes_back_to_build_instead_of_asking_for_a_pull_
 
     let stopped = work.stopped();
     assert_eq!(stopped.cursor.as_deref(), Some("build"));
-    assert_eq!(stopped.state, State::NeedsYou);
+    assert_eq!(stopped.state(), State::NeedsYou);
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some(
             "The build left no changes, so there's no pull request to open. Build again, or mark the stream Done."
         )
@@ -459,16 +458,16 @@ fn an_automatic_step_stops_at_its_time_limit_and_one_a_person_starts_does_not() 
         let session = working(&h, stream, "build");
         h.clock.advance_millis(9 * 60_000);
         pass(&h);
-        assert_eq!(run(&h, stream).state, State::Running);
+        assert_eq!(run(&h, stream).state(), State::Running);
         h.clock.advance_millis(2 * 60_000);
         pass(&h);
         if automatic {
             let _stopped = h.wait_for_state(session, SessionState::Interrupted);
             let stopped = run(&h, stream);
-            assert_eq!(stopped.state, State::NeedsYou);
-            assert!(stopped.detail.unwrap().contains("10 minutes"));
+            assert_eq!(stopped.state(), State::NeedsYou);
+            assert!(stopped.detail().unwrap().contains("10 minutes"));
         } else {
-            assert_eq!(run(&h, stream).state, State::Running);
+            assert_eq!(run(&h, stream).state(), State::Running);
         }
     }
 }
@@ -569,7 +568,7 @@ fn pull_request_problems_are_handed_to_an_agent_then_the_run_waits_again() {
     )
     .unwrap();
     until(&h, stream, "update step after state action", |run| {
-        run.cursor.as_deref() == Some("update") && run.state == State::NeedsYou
+        run.cursor.as_deref() == Some("update") && run.state() == State::NeedsYou
     });
     let first_step = run(&h, stream)
         .steps
@@ -590,7 +589,7 @@ fn pull_request_problems_are_handed_to_an_agent_then_the_run_waits_again() {
     until(&h, stream, "your turn again", |run| {
         run.cursor.as_deref() == Some("respond")
     });
-    assert_eq!(run(&h, stream).state, State::NeedsYou);
+    assert_eq!(run(&h, stream).state(), State::NeedsYou);
 
     // Without an override, the state action uses the default agent.
     choose(
@@ -609,7 +608,7 @@ fn pull_request_problems_are_handed_to_an_agent_then_the_run_waits_again() {
             .filter(|s| s.node_id == "fix-checks" && s.status == Step::Succeeded)
             .count()
             == 2
-            && run.state == State::NeedsYou
+            && run.state() == State::NeedsYou
     });
     let second_step = run(&h, stream)
         .steps
@@ -659,7 +658,7 @@ fn build_it_in_the_header_is_the_workflows_build_step() {
     }
     let building = run(&h, stream);
     assert_eq!(
-        (building.cursor.as_deref(), building.state),
+        (building.cursor.as_deref(), building.state()),
         (Some("build"), State::Running)
     );
     assert_eq!(building.steps.last().unwrap().session_id, Some(session.id));
@@ -807,7 +806,7 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
         stopped.cursor.as_deref(),
         Some("open-pr"),
         "{:?}",
-        stopped.detail
+        stopped.detail()
     );
     let order: Vec<_> = stopped
         .steps
@@ -854,7 +853,7 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
     // Codex ran its own checks, so there's nothing to remind about.
     assert_eq!(stopped.unchecked_fixes, None);
     let view = h.detail(stream).attached_workflow.run.unwrap();
-    assert_eq!(view.detail, None);
+    assert_eq!(view.detail(), None);
 }
 
 /// The shipped Semi-automatic workflow, with its fix steps on `provider`
@@ -889,9 +888,9 @@ fn semi_automatic_fixing_with(
 /// working, returning it.
 fn shell_free_fixer(work: &Loop, node: &str) -> SessionId {
     until(work.h, work.stream, &format!("{node} to start"), |run| {
-        assert_ne!(run.state, State::NeedsYou, "{:?}", run.detail);
+        assert_ne!(run.state(), State::NeedsYou, "{:?}", run.detail());
         run.cursor.as_deref() == Some(node)
-            && run.state == State::Running
+            && run.state() == State::Running
             && run.steps.last().unwrap().session_id.is_some()
     });
     let fixer = run(work.h, work.stream)
@@ -963,12 +962,12 @@ fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
             stopped.cursor.as_deref(),
             Some("open-pr"),
             "{:?}",
-            stopped.detail
+            stopped.detail()
         );
-        assert_eq!(stopped.detail, None, "a reminder isn't a stop");
+        assert_eq!(stopped.detail(), None, "a reminder isn't a stop");
         let view = h.detail(stream).attached_workflow.run.unwrap();
         assert_eq!(
-            view.detail.as_deref(),
+            view.detail(),
             Some(
                 format!(
                     "Automatic {} fixes haven't been checked. Run your repository checks before opening the pull request.",
@@ -1013,13 +1012,13 @@ fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
         work.update(pr_review, again, CommentProgress::Resolved);
         work.finish_review(pr_review);
         until(&h, stream, "the update", |run| {
-            run.cursor.as_deref() == Some("update-pr") && run.state == State::NeedsYou
+            run.cursor.as_deref() == Some("update-pr") && run.state() == State::NeedsYou
         });
         let waiting = run(&h, stream);
-        assert_eq!(waiting.detail, None, "a reminder isn't a stop");
+        assert_eq!(waiting.detail(), None, "a reminder isn't a stop");
         let view = h.detail(stream).attached_workflow.run.unwrap();
         assert_eq!(
-            view.detail.as_deref(),
+            view.detail(),
             Some(
                 format!(
                     "Automatic {} fixes haven't been checked. Run your repository checks before updating the pull request.",
@@ -1115,7 +1114,7 @@ fn a_review_loop_that_stops_after_shell_free_fixes_reminds_about_checks() {
     let stopped = work.stopped();
     assert_eq!(stopped.cursor.as_deref(), Some("check"));
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some(
             "Stopped after 1 round. 1 finding remains. Automatic Claude Code fixes haven't been checked. Run your repository checks before you continue."
         )
@@ -1179,7 +1178,7 @@ fn choosing_a_repository_before_work_starts_uses_that_repositorys_default() {
     let active_name = |stream| {
         let view = h.detail(stream).attached_workflow;
         view.run
-            .filter(|run| !matches!(run.state, State::Finished | State::Replaced))
+            .filter(|run| !matches!(run.state(), State::Finished | State::Replaced))
             .map(|run| run.definition.name)
     };
     let probe = h.create("Probe", Some(first), None);
@@ -1220,7 +1219,7 @@ fn choosing_a_repository_before_work_starts_uses_that_repositorys_default() {
     let _moved = move_to(wrong, Some(first));
     assert_eq!(active_name(wrong).as_deref(), Some("Manual"));
     let runs = h.core.stream_runs(wrong).unwrap();
-    let ended = |run: &&StreamRun| matches!(run.state, State::Finished | State::Replaced);
+    let ended = |run: &&StreamRun| matches!(run.state(), State::Finished | State::Replaced);
     assert_eq!(runs.iter().filter(|run| !ended(run)).count(), 1);
 
     // Moving to No repository clears an untouched repository default, so picking
@@ -1316,7 +1315,7 @@ fn a_move_tells_a_persons_choice_from_an_inherited_default_and_keeps_a_stop() {
             .stream_runs(stream)
             .unwrap()
             .into_iter()
-            .find(|run| !matches!(run.state, State::Finished | State::Replaced))
+            .find(|run| !matches!(run.state(), State::Finished | State::Replaced))
     };
     let active_name = |stream| active(stream).map(|run| run.definition.name);
 
@@ -1349,11 +1348,11 @@ fn a_move_tells_a_persons_choice_from_an_inherited_default_and_keeps_a_stop() {
         .dispatch(Action::StopStreamRun { run_id: run.id })
         .unwrap();
     move_to(stopped, None);
-    assert!(active(stopped).is_some_and(|run| run.held));
+    assert!(active(stopped).is_some_and(|run| run.held()));
     move_to(stopped, Some(second));
     let run = active(stopped).unwrap();
     assert_eq!(run.definition.name, "Semi-automatic");
-    assert!(run.held);
+    assert!(run.held());
 }
 
 #[test]
@@ -1557,8 +1556,8 @@ fn pr_checks_use_button_priority_and_wait_for_current_results() {
         let current = h.detail(stream).attached_workflow.run.unwrap();
         for waiting in [history, current] {
             assert_eq!(waiting.cursor.as_deref(), Some("which"));
-            assert_eq!(waiting.state, State::Ready);
-            assert_eq!(waiting.detail.as_deref(), Some(reason));
+            assert_eq!(waiting.state(), State::Ready);
+            assert_eq!(waiting.detail(), Some(reason));
         }
     };
     work.finish(fixer);
@@ -1711,7 +1710,7 @@ fn semi_automatic_waits_for_the_person_when_a_pull_request_appears_during_build(
     let _idle = h.wait_for_state(session_id, SessionState::Idle);
     let at_build = run(&h, stream);
     assert_eq!(
-        (at_build.cursor.as_deref(), at_build.state),
+        (at_build.cursor.as_deref(), at_build.state()),
         (Some("build"), State::NeedsYou)
     );
 
@@ -1736,10 +1735,10 @@ fn semi_automatic_waits_for_the_person_when_a_pull_request_appears_during_build(
     pass(&h);
     let moved = run(&h, stream);
     assert_eq!(
-        (moved.cursor.as_deref(), moved.state),
+        (moved.cursor.as_deref(), moved.state()),
         (Some("respond"), State::NeedsYou),
         "{:?}",
-        moved.detail
+        moved.detail()
     );
     assert!(
         moved
@@ -1802,7 +1801,7 @@ fn shipped_semi_automatic_archives_the_stream_when_its_pull_request_merges() {
         pass(&h);
         let merged = run(&h, stream);
         assert_eq!(merged.cursor.as_deref(), Some("merged"), "{name}");
-        assert_eq!(merged.state, State::Finished, "{name}");
+        assert_eq!(merged.state(), State::Finished, "{name}");
         let attention = h.detail(stream).summary.stream.attention;
         assert_eq!(
             attention == Attention::Done,
@@ -1873,8 +1872,8 @@ fn merge_mid_turn(h: &Harness, repo: RepositoryId, script: &str, state: SessionS
     )
     .unwrap();
     until(h, stream, "the fix to start", |run| {
-        run.active_state_action.as_deref() == Some("pr-failing-checks")
-            && run.state == State::Running
+        run.active_state_action() == Some("pr-failing-checks")
+            && run.state() == State::Running
             && run.steps.last().unwrap().session_id.is_some()
     });
     let fixer = run(h, stream).steps.last().unwrap().session_id.unwrap();
@@ -1884,10 +1883,10 @@ fn merge_mid_turn(h: &Harness, repo: RepositoryId, script: &str, state: SessionS
     pass(h);
     let merged = run(h, stream);
     assert_eq!(
-        (merged.cursor.as_deref(), merged.state),
+        (merged.cursor.as_deref(), merged.state()),
         (Some("merged"), State::Finished),
         "{state:?}: {:?}",
-        merged.detail
+        merged.detail()
     );
     assert_eq!(
         h.detail(stream).summary.stream.attention,
@@ -1915,7 +1914,7 @@ fn semi_automatic_leaves_a_merged_stream_open_while_a_session_waits_for_input() 
     pass(&h);
     let merged = run(&h, stream);
     assert_eq!(
-        (merged.cursor.as_deref(), merged.state),
+        (merged.cursor.as_deref(), merged.state()),
         (Some("merged"), State::Finished)
     );
     assert_eq!(h.detail(stream).summary.stream.attention, Attention::Active);
