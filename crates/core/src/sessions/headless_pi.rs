@@ -204,7 +204,8 @@ impl HeadlessProvider for PiProcess {
                     // It may still run the prompt later; nothing would record it.
                     core.sessions.pi.remove(self.session_id);
                 }
-            })?;
+            })
+            .map_err(pi::prompt_error)?;
         Ok(data.get("disposition").and_then(Value::as_str) == Some("handled"))
     }
 
