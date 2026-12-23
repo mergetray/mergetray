@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
 use super::{PullRequestSnapshot, PullRequestState, store};
 use crate::actions::{ActionOutcome, Actor};
@@ -13,7 +13,7 @@ use crate::db;
 use crate::domain::RepoRef;
 use crate::error::CoreError;
 use crate::events::{Event, EventPayload};
-use crate::ids::{ActionId, CodeReviewId, EventId, ReviewCommentId, StreamId};
+use crate::ids::{ActionId, CodeReviewId, EventId, PullRequestId, ReviewCommentId, StreamId};
 use crate::review_comments::{
     CodeComment, CommentAuthor, CommentSeverity, CommentSide, CommentStatus,
 };
@@ -34,7 +34,7 @@ pub(crate) struct Posted {
 
 /// The stream's agent reviews already posted, oldest first.
 pub(crate) fn posted(conn: &Connection, stream_id: StreamId) -> Result<Vec<Posted>, CoreError> {
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare_cached(
         "SELECT payload_json FROM events WHERE stream_id = ?1 AND kind = 'agent_review_posted'
          ORDER BY occurred_at, recorded_sequence",
     )?;
@@ -441,7 +441,16 @@ impl Core {
         review: &CodeReview,
         head: &str,
     ) -> Result<bool, CoreError> {
-        let snapshot = review.snapshot.as_deref().ok_or_else(|| {
+        self.reviewed_snapshot_is(stream_id, review.snapshot.as_deref(), head)
+    }
+
+    fn reviewed_snapshot_is(
+        &self,
+        stream_id: StreamId,
+        snapshot: Option<&str>,
+        head: &str,
+    ) -> Result<bool, CoreError> {
+        let snapshot = snapshot.ok_or_else(|| {
             CoreError::invalid("The agent review has no code snapshot. Run an agent review first.")
         })?;
         let environment = self.code_checkout(stream_id)?.ok_or_else(|| {
@@ -504,59 +513,194 @@ impl Core {
         }
         Ok(())
     }
+}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UnpostedReview {
+    pub review_id: CodeReviewId,
+    pub snapshot: Option<String>,
+    pub head_sha: String,
+}
+
+pub(super) type DueAgentReview = (StreamId, Option<UnpostedReview>);
+
+/// Closed agent comments from `earlier` on `stream_id`, using the
+/// `review_comments_closed_agent` partial index without loading replies.
+fn closed_earlier_agent_comments(
+    conn: &Connection,
+    stream_id: StreamId,
+    earlier: &[ReviewCommentId],
+) -> Result<Vec<ReviewCommentId>, CoreError> {
+    if earlier.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT id FROM review_comments
+         WHERE stream_id = ?1
+           AND status != 'open'
+           AND author_session_id IS NOT NULL
+           AND author_github_login IS NULL
+           AND id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rows = statement.query_map(params![stream_id, serde_json::to_string(earlier)?], |row| {
+        row.get(0)
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn has_unresolved_marked_thread(
+    snapshot: &PullRequestSnapshot,
+    closed_comment_ids: &[ReviewCommentId],
+) -> bool {
+    closed_comment_ids.iter().any(|comment_id| {
+        let marker = comment_marker(*comment_id);
+        snapshot
+            .review_threads
+            .iter()
+            .any(|thread| !thread.resolved && thread.id.is_some() && thread.body.ends_with(&marker))
+    })
+}
+
+pub(super) fn due_agent_reviews(conn: &Connection) -> Result<Vec<DueAgentReview>, CoreError> {
+    // Only visit open PRs that actually have a completed, uncleared agent review,
+    // avoiding full `snapshot_json` deserialization and N+1 `code_reviews` / `review_comments`
+    // queries for all other open PRs.
+    let mut statement = conn.prepare_cached(
+        "SELECT pr.id,
+                pr.stream_id,
+                json_extract(pr.snapshot_json, '$.headSha'),
+                r.id,
+                r.snapshot
+         FROM pull_requests pr
+         JOIN code_reviews r ON r.id = (
+             SELECT r2.id
+             FROM code_reviews r2
+             WHERE r2.stream_id = pr.stream_id
+               AND r2.kind = 'review'
+               AND r2.status = 'completed'
+               AND r2.comments_cleared_at IS NULL
+             ORDER BY r2.created_at DESC, r2.rowid DESC
+             LIMIT 1
+         )
+         WHERE pr.state = 'open'
+         ORDER BY pr.created_at, pr.id",
+    )?;
+    let candidates: Vec<(
+        PullRequestId,
+        StreamId,
+        String,
+        CodeReviewId,
+        Option<String>,
+    )> = statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut due = Vec::new();
+    for (pr_id, stream_id, head_sha, review_id, snapshot) in candidates {
+        let posted = posted(conn, stream_id)?;
+        let posted_at = posted
+            .iter()
+            .find(|earlier| earlier.review_id == review_id)
+            .map(|earlier| earlier.head_sha.as_str());
+        if posted_at.is_none() {
+            due.push((
+                stream_id,
+                Some(UnpostedReview {
+                    review_id,
+                    snapshot,
+                    head_sha,
+                }),
+            ));
+            continue;
+        }
+        // A posted review only finishes resolving threads at the head it was posted at.
+        if posted_at != Some(head_sha.as_str()) {
+            continue;
+        }
+        let earlier: Vec<ReviewCommentId> = posted
+            .into_iter()
+            .filter(|earlier| earlier.review_id != review_id)
+            .flat_map(|earlier| earlier.comment_ids)
+            .collect();
+        let closed_earlier = closed_earlier_agent_comments(conn, stream_id, &earlier)?;
+        if closed_earlier.is_empty() {
+            continue;
+        }
+        if let Some(pull) = store::load(conn, pr_id)?
+            && has_unresolved_marked_thread(&pull.snapshot, &closed_earlier)
+        {
+            due.push((stream_id, None));
+        }
+    }
+    Ok(due)
+}
+
+impl Core {
     /// Posts each open pull request's finished agent review of its head,
     /// once, through `post_agent_review` as actor `sync`. Retries unfinished
     /// thread resolution without posting another review.
     pub(super) fn post_agent_reviews(&self, report: &mut SyncReport) {
-        let due = self.lock().and_then(|conn| {
-            let mut due = Vec::new();
-            for pull in store::open(&conn)? {
-                let Some(review) = latest(&conn, pull.stream_id)? else {
-                    continue;
-                };
-                let posted = posted(&conn, pull.stream_id)?;
-                let posted_at = posted
-                    .iter()
-                    .find(|earlier| earlier.review_id == review.id)
-                    .map(|earlier| earlier.head_sha.clone());
-                let already_posted = posted_at.is_some();
-                // A posted review only finishes resolving threads at the head it was posted at.
-                if posted_at.is_some_and(|head| head != pull.snapshot.head_sha) {
-                    continue;
-                }
-                let comments = crate::review_comments::stream_comments(&conn, pull.stream_id)?;
-                let agents: Vec<_> = comments
-                    .iter()
-                    .filter(|comment| matches!(comment.author, CommentAuthor::Agent { .. }))
-                    .collect();
-                let earlier: Vec<_> = posted
-                    .into_iter()
-                    .filter(|earlier| earlier.review_id != review.id)
-                    .flat_map(|earlier| earlier.comment_ids)
-                    .collect();
-                if !already_posted {
-                    due.push((
-                        pull.stream_id,
-                        Some((review, pull.snapshot.head_sha.clone())),
-                    ));
-                } else if !fixed_threads(&pull.snapshot, &agents, &earlier).is_empty() {
-                    due.push((pull.stream_id, None));
-                }
-            }
-            Ok::<_, CoreError>(due)
-        });
+        let due = self.lock().and_then(|conn| due_agent_reviews(&conn));
         match due {
             Ok(due) => {
+                let active_unposted: std::collections::HashSet<StreamId> = due
+                    .iter()
+                    .filter_map(|(stream_id, unposted)| unposted.as_ref().map(|_| *stream_id))
+                    .collect();
+                if let Ok(mut schedule) = self.sync_schedule.lock() {
+                    schedule
+                        .review_tree_mismatches
+                        .retain(|stream_id, _| active_unposted.contains(stream_id));
+                }
                 for (stream_id, unposted) in due {
                     if self.is_stopping() {
                         break;
                     }
                     // A review of fixes not pushed yet waits for them, quietly.
-                    if let Some((review, head)) = unposted {
-                        match self.reviewed_tree_is(stream_id, &review, &head) {
-                            Ok(true) => {}
-                            Ok(false) => continue,
+                    if let Some(unposted) = unposted {
+                        if let Some(snapshot) = unposted.snapshot.as_deref()
+                            && self.sync_schedule.lock().is_ok_and(|schedule| {
+                                schedule.review_tree_mismatches.get(&stream_id).is_some_and(
+                                    |(cached_review, cached_snapshot, cached_head)| {
+                                        *cached_review == unposted.review_id
+                                            && cached_snapshot == snapshot
+                                            && cached_head == &unposted.head_sha
+                                    },
+                                )
+                            })
+                        {
+                            continue;
+                        }
+                        match self.reviewed_snapshot_is(
+                            stream_id,
+                            unposted.snapshot.as_deref(),
+                            &unposted.head_sha,
+                        ) {
+                            Ok(true) => {
+                                if let Ok(mut schedule) = self.sync_schedule.lock() {
+                                    let _removed =
+                                        schedule.review_tree_mismatches.remove(&stream_id);
+                                }
+                            }
+                            Ok(false) => {
+                                if let Some(snapshot) = unposted.snapshot
+                                    && let Ok(mut schedule) = self.sync_schedule.lock()
+                                {
+                                    let _previous = schedule.review_tree_mismatches.insert(
+                                        stream_id,
+                                        (unposted.review_id, snapshot, unposted.head_sha),
+                                    );
+                                }
+                                continue;
+                            }
                             Err(error) => {
                                 report.errors.push(error.to_string());
                                 continue;

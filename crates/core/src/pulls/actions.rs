@@ -60,6 +60,10 @@ pub(crate) struct SyncSchedule {
     /// comment `updatedAt` permanently sits 1s after `issue.updatedAt` still
     /// skips steady-state full fetches after its first verification.
     pub issue_probes: HashMap<crate::ids::LinkId, crate::tools::github::IssueProbe>,
+    /// Unposted local reviews already verified not to match their PR's current
+    /// `head_sha` tree (`(review_id, review_snapshot, head_sha)`), so steady-state
+    /// sync ticks do not re-run `git` until the PR head or latest review changes.
+    pub review_tree_mismatches: HashMap<StreamId, (crate::ids::CodeReviewId, String, String)>,
 }
 
 impl SyncSchedule {
@@ -1969,14 +1973,15 @@ impl Core {
 
     /// What to check this pass: everything, or only what the schedule says is due.
     fn sync_plan(&self, only_due: bool, now: Timestamp) -> Result<SyncPlan, CoreError> {
-        let inputs = load_sync_plan_inputs(&*self.lock()?, only_due, now)?;
         if !only_due {
+            let conn = self.lock()?;
             return Ok(SyncPlan {
-                repositories: inputs.repositories,
-                pull_requests: inputs.open,
-                branches: inputs.branches,
+                repositories: db::all_repositories(&conn)?,
+                pull_requests: store::open(&conn)?,
+                branches: discoverable_branches(&conn)?,
             });
         }
+        let inputs = load_due_sync_plan_inputs(&*self.lock()?, now)?;
         let (focused, focus_pending, pr_checked, discovery_checked, repository_listed) = {
             let mut schedule = self
                 .sync_schedule
@@ -2010,21 +2015,31 @@ impl Core {
                 }
             }
         }
-        let mut pull_requests = Vec::new();
+        let mut due_pull_request_ids = Vec::new();
         for pull_request in inputs.open {
             let heat = schedule::Heat {
                 focused: focused.contains(&pull_request.stream_id),
                 last_change: inputs.pr_changes.get(&pull_request.id).copied(),
             };
-            let interval = schedule::pull_request_interval(&pull_request.snapshot, heat, now);
+            let interval = schedule::pull_request_interval(
+                pull_request.checks_state,
+                pull_request.mergeable,
+                heat,
+                now,
+            );
             let just_focused = focus_pending.contains(&pull_request.stream_id);
             if just_focused || is_due(pr_checked.get(&pull_request.id), interval) {
                 let interval = budget_for(interval);
                 if just_focused || is_due(pr_checked.get(&pull_request.id), interval) {
-                    pull_requests.push(pull_request);
+                    due_pull_request_ids.push(pull_request.id);
                 }
             }
         }
+        let pull_requests = if due_pull_request_ids.is_empty() {
+            Vec::new()
+        } else {
+            store::by_ids(&*self.lock()?, &due_pull_request_ids)?
+        };
         let mut due_branches = Vec::new();
         for (stream_id, repo, branch) in inputs.branches {
             let last_session = inputs.session_activity.get(&stream_id).copied();
@@ -2058,33 +2073,22 @@ impl Core {
     }
 }
 
-struct SyncPlanInputs {
+struct DueSyncPlanInputs {
     repositories: Vec<Repository>,
-    open: Vec<PullRequest>,
+    open: Vec<store::OpenPullSchedule>,
     branches: Vec<(StreamId, RepoRef, String)>,
     pr_changes: HashMap<PullRequestId, Timestamp>,
     session_activity: HashMap<StreamId, Timestamp>,
     turn_completions: HashMap<StreamId, Timestamp>,
 }
 
-fn load_sync_plan_inputs(
+fn load_due_sync_plan_inputs(
     conn: &rusqlite::Connection,
-    only_due: bool,
     now: Timestamp,
-) -> Result<SyncPlanInputs, CoreError> {
+) -> Result<DueSyncPlanInputs, CoreError> {
     let repositories = db::all_repositories(conn)?;
-    let open = store::open(conn)?;
+    let open = store::open_schedule_info(conn)?;
     let branches = discoverable_branches(conn)?;
-    if !only_due {
-        return Ok(SyncPlanInputs {
-            repositories,
-            open,
-            branches,
-            pr_changes: HashMap::new(),
-            session_activity: HashMap::new(),
-            turn_completions: HashMap::new(),
-        });
-    }
     let open_streams: Vec<StreamId> = open.iter().map(|pr| pr.stream_id).collect();
     let branch_streams: Vec<StreamId> = branches.iter().map(|(id, _, _)| *id).collect();
     let pr_changes = last_pull_request_changes(conn, &open_streams)?;
@@ -2097,7 +2101,7 @@ fn load_sync_plan_inputs(
             Timestamp::from_millis(now.as_millis() - schedule::SESSION_EVIDENCE),
         )?
     };
-    Ok(SyncPlanInputs {
+    Ok(DueSyncPlanInputs {
         repositories,
         open,
         branches,
@@ -2696,6 +2700,459 @@ mod tests {
         assert!(
             steps < 10,
             "sync_plan took {steps}k VM steps with 2,000 historical PR events and 1,000 historical sessions"
+        );
+    }
+
+    fn heavy_review_threads(
+        number: u32,
+        unresolved_marker_comment_id: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        (0..10)
+            .map(|t| {
+                let is_marked = t == 0 && unresolved_marker_comment_id.is_some();
+                let body = unresolved_marker_comment_id
+                    .filter(|_| is_marked)
+                    .map_or_else(
+                        || format!("Review thread {t} discussion. {}", "Details. ".repeat(15)),
+                        |cid| {
+                            format!(
+                                "**Blocking:** Fix this.\n\n<!-- mergetray-review-comment:{cid} -->"
+                            )
+                        },
+                    );
+                serde_json::json!({
+                    "id": format!("thread-{number}-{t}"),
+                    "resolved": !is_marked,
+                    "outdated": false,
+                    "path": format!("src/mod_{t}.rs"),
+                    "line": 10 + t,
+                    "side": "new",
+                    "author": "reviewer",
+                    "body": body,
+                    "createdAt": "2026-05-01T00:00:00Z",
+                    "comments": 2,
+                    "threadComments": [{
+                        "id": format!("tc-{number}-{t}-1"),
+                        "author": "alice",
+                        "body": "Follow-up explanation. ".repeat(12),
+                        "createdAt": "2026-05-01T00:05:00Z"
+                    }],
+                    "commentsComplete": true,
+                    "diffHunk": "@@ -1,8 +1,8 @@\n-old line\n+new line\n".repeat(12)
+                })
+            })
+            .collect()
+    }
+
+    fn heavy_open_pr_snapshot_json(
+        number: u32,
+        head_sha: &str,
+        checks_state: &str,
+        mergeable: &str,
+        unresolved_marker_comment_id: Option<&str>,
+    ) -> String {
+        let threads = heavy_review_threads(number, unresolved_marker_comment_id);
+        let timeline: Vec<serde_json::Value> = (0..25)
+            .map(|i| {
+                serde_json::json!({
+                    "kind": "comment",
+                    "id": format!("tl-{number}-{i}"),
+                    "text": format!("Comment {i}"),
+                    "occurredAt": "2026-05-01T00:00:00Z",
+                    "actor": "alice",
+                    "body": "Timeline entry text. ".repeat(15)
+                })
+            })
+            .collect();
+        let files: Vec<serde_json::Value> = (0..20)
+            .map(|i| {
+                serde_json::json!({
+                    "path": format!("crates/core/src/module_{i}/handler.rs"),
+                    "additions": 25,
+                    "deletions": 10
+                })
+            })
+            .collect();
+        let runs: Vec<serde_json::Value> = (0..10)
+            .map(|i| {
+                serde_json::json!({
+                    "name": format!("ci-check-{i}"),
+                    "state": checks_state,
+                    "url": format!("https://example.com/checks/{number}/{i}")
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "number": number,
+            "title": format!("PR #{number}: feature work"),
+            "body": "Pull request description paragraph.\n".repeat(120),
+            "url": format!("https://github.com/acme/widgets/pull/{number}"),
+            "state": "open",
+            "isDraft": false,
+            "headBranch": format!("branch-{number}"),
+            "headSha": head_sha,
+            "baseBranch": "main",
+            "author": "alice",
+            "viewerIsAuthor": true,
+            "reviewRequestedFromViewer": false,
+            "approvedBy": ["bob"],
+            "changesRequestedBy": [],
+            "reviewRequestedFrom": [],
+            "unresolvedThreads": u32::from(unresolved_marker_comment_id.is_some()),
+            "reviewThreads": threads,
+            "reviewThreadsComplete": true,
+            "checks": {
+                "state": checks_state,
+                "passed": 10,
+                "failed": 0,
+                "pending": u32::from(checks_state == "pending"),
+                "failing": [],
+                "runs": runs
+            },
+            "mergeable": mergeable,
+            "mergeState": "clean",
+            "autoMerge": false,
+            "additions": 500,
+            "deletions": 200,
+            "changedFiles": 20,
+            "files": files,
+            "updatedAt": "2026-05-01T00:00:00Z",
+            "timeline": timeline,
+            "deployments": [{
+                "environment": "preview",
+                "state": "active",
+                "url": format!("https://preview-{number}.example.com"),
+                "sha": head_sha,
+                "creator": "bot",
+                "updatedAt": "2026-05-01T00:00:00Z"
+            }],
+            "avatars": {
+                "alice": "https://example.com/alice.png",
+                "bob": "https://example.com/bob.png"
+            }
+        })
+        .to_string()
+    }
+
+    fn seed_posted_review_fixture(
+        conn: &rusqlite::Connection,
+        idx: u32,
+        sid: &str,
+        pid: &str,
+        head: &str,
+        posted_head: &str,
+    ) {
+        let env_id = format!("00000000-0000-7000-d000-{idx:012}");
+        let sess_id = format!("00000000-0000-7000-b000-{idx:012}");
+        let rev_id = format!("00000000-0000-7000-a000-{idx:012}");
+        let evt_id = format!("00000000-0000-7000-9000-{idx:012}");
+        let _r = conn
+            .execute(
+                "INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                 VALUES (?1, ?2, 'standalone', ?3, '', '', '', 'active', 1)",
+                params![env_id, sid, format!("/nonexistent/{idx}")],
+            )
+            .unwrap();
+        let _r = conn
+            .execute(
+                "INSERT INTO sessions (id, stream_id, environment_id, title, brief, provider, provider_thread_id, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'Review', '', 'codex', ?4, 'idle', 1, 1)",
+                params![sess_id, sid, env_id, format!("t-{idx}")],
+            )
+            .unwrap();
+        let _r = conn
+            .execute(
+                "INSERT INTO code_reviews (id, stream_id, session_id, head, snapshot, status, created_at, finished_at, completion_reported, kind)
+                 VALUES (?1, ?2, ?3, ?4, 'tree-1', 'completed', 10, 20, 1, 'review')",
+                params![rev_id, sid, sess_id, head],
+            )
+            .unwrap();
+        let payload = serde_json::json!({
+            "type": "agent_review_posted",
+            "pullRequestId": pid,
+            "number": idx,
+            "reviewId": rev_id,
+            "headSha": posted_head,
+            "approved": true,
+            "inlineComments": 0,
+            "resolvedThreads": 0,
+            "commentIds": []
+        })
+        .to_string();
+        let _r = conn
+            .execute(
+                "INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+                 VALUES (?1, ?2, 'agent_review_posted', ?3, 30, ?4)",
+                params![evt_id, sid, payload, i64::from(idx)],
+            )
+            .unwrap();
+        for c in 1..=15_u32 {
+            let cid = format!("00000000-0000-7000-e{idx:03}-{c:012}");
+            let rid = format!("00000000-0000-7000-f{idx:03}-{c:012}");
+            let _r = conn
+                .execute(
+                    "INSERT INTO review_comments (id, stream_id, path, side, line, line_text, author_session_id, body, status, created_at, updated_at, severity, review_id)
+                     VALUES (?1, ?2, 'src/lib.rs', 'new', ?3, 'code', ?4, 'Note', 'open', 10, 10, 'nit', ?5)",
+                    params![cid, sid, c, sess_id, rev_id],
+                )
+                .unwrap();
+            let _r = conn
+                .execute(
+                    "INSERT INTO review_comment_replies (id, comment_id, author_session_id, body, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'Reply', 11, 11)",
+                    params![rid, cid, sess_id],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn idle_sync_plan_and_post_agent_reviews_skip_full_open_pr_snapshots() {
+        let (_dir, core) = open_memory_core();
+        let now = Timestamp::from_millis(1_000_000);
+        let open_count = 40_u32;
+        let mut pr_ids = Vec::new();
+        {
+            let conn = core.lock().unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            for i in 1..=open_count {
+                let sid = format!("00000000-0000-7000-8000-{i:012}");
+                let pid = format!("00000000-0000-7000-c000-{i:012}");
+                pr_ids.push(PullRequestId::parse(&pid).unwrap());
+                let head = format!("sha-{i}");
+                let checks = if i == 1 { "pending" } else { "passing" };
+                let snap = heavy_open_pr_snapshot_json(i, &head, checks, "mergeable", None);
+                let _r = conn
+                    .execute(
+                        "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                         VALUES (?1, ?2, '', 'user', 'active', ?3, ?3)",
+                        params![sid, format!("Stream {i}"), i64::from(i)],
+                    )
+                    .unwrap();
+                let _r = conn
+                    .execute(
+                        "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                         VALUES (?1, ?2, 'acme', 'widgets', ?3, 'open', ?4, ?5, ?6)",
+                        params![pid, sid, i, snap, now.as_millis(), i64::from(i)],
+                    )
+                    .unwrap();
+                if i <= 10 {
+                    let posted_head = if i <= 8 {
+                        head.clone()
+                    } else {
+                        format!("older-sha-{i}")
+                    };
+                    seed_posted_review_fixture(&conn, i, &sid, &pid, &head, &posted_head);
+                }
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+        {
+            let mut schedule = core.sync_schedule.lock().unwrap();
+            let recent = Timestamp::from_millis(now.as_millis() - 5_000);
+            for pid in &pr_ids {
+                let _prev = schedule.pull_request_checked.insert(*pid, recent);
+            }
+        }
+
+        let (plan, plan_steps) = measure_steps(&core, || core.sync_plan(true, now).unwrap());
+        let mut report = SyncReport::default();
+        let ((), review_steps) = measure_steps(&core, || core.post_agent_reviews(&mut report));
+        assert!(plan.pull_requests.is_empty());
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.updated, 0);
+
+        // A pending-check PR checked 20s ago IS picked up as due (and only that 1 PR).
+        {
+            let mut schedule = core.sync_schedule.lock().unwrap();
+            let _prev = schedule
+                .pull_request_checked
+                .insert(pr_ids[0], Timestamp::from_millis(now.as_millis() - 20_000));
+        }
+        let due_plan = core.sync_plan(true, now).unwrap();
+        assert_eq!(due_plan.pull_requests.len(), 1);
+        assert_eq!(due_plan.pull_requests[0].id, pr_ids[0]);
+
+        // Structural guard: idle `sync_plan(true, ..)` and `post_agent_reviews` must not
+        // deserialize full `PullRequestSnapshot` blobs for open PRs that aren't due.
+        let minimal_stream_id = "00000000-0000-7000-8000-000000009999";
+        let minimal_pull_id = PullRequestId::parse("00000000-0000-7000-c000-000000009999").unwrap();
+        {
+            let conn = core.lock().unwrap();
+            let _r = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, 'Minimal', '', 'user', 'active', 9999, 9999)",
+                    [minimal_stream_id],
+                )
+                .unwrap();
+            let _r = conn
+                .execute(
+                    "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                     VALUES (?1, ?2, 'acme', 'widgets', 9999, 'open', '{\"checks\":{\"state\":\"passing\"},\"mergeable\":\"mergeable\",\"headSha\":\"sha-9999\"}', ?3, 9999)",
+                    params![minimal_pull_id, minimal_stream_id, now.as_millis()],
+                )
+                .unwrap();
+        }
+        {
+            let mut schedule = core.sync_schedule.lock().unwrap();
+            let recent = Timestamp::from_millis(now.as_millis() - 5_000);
+            let _prev = schedule.pull_request_checked.insert(pr_ids[0], recent);
+            let _prev = schedule
+                .pull_request_checked
+                .insert(minimal_pull_id, recent);
+        }
+        let idle_plan = core.sync_plan(true, now).unwrap();
+        assert!(idle_plan.pull_requests.is_empty());
+        let mut idle_report = SyncReport::default();
+        core.post_agent_reviews(&mut idle_report);
+        assert!(idle_report.errors.is_empty(), "{idle_report:?}");
+        assert_eq!(idle_report.updated, 0);
+        assert!(
+            plan_steps <= 2 && review_steps <= 2,
+            "idle 40-open-PR tick took plan={plan_steps}k + reviews={review_steps}k VM steps"
+        );
+    }
+
+    fn seed_two_round_review(
+        conn: &rusqlite::Connection,
+        idx: u32,
+        sid: StreamId,
+        comment_id: &str,
+        comment_status: &str,
+        seq_base: i64,
+    ) {
+        let sess_id = format!("00000000-0000-7000-b000-{idx:012}");
+        let pid = format!("00000000-0000-7000-c000-{idx:012}");
+        let r1 = format!("00000000-0000-7000-a{idx:03}-000000000001");
+        let r2 = format!("00000000-0000-7000-a{idx:03}-000000000002");
+        let e1 = format!("00000000-0000-7000-9{idx:03}-000000000001");
+        let e2 = format!("00000000-0000-7000-9{idx:03}-000000000002");
+        let _r = conn
+            .execute(
+                "INSERT INTO code_reviews (id, stream_id, session_id, head, snapshot, status, created_at, finished_at, completion_reported, kind)
+                 VALUES (?1, ?3, ?4, 'head-1', 'tree-1', 'completed', 10, 15, 1, 'review'),
+                        (?2, ?3, ?4, 'head-2', 'tree-2', 'completed', 20, 25, 1, 'review')",
+                params![r1, r2, sid, sess_id],
+            )
+            .unwrap();
+        let _r = conn
+            .execute(
+                "INSERT INTO review_comments (id, stream_id, path, side, line, line_text, author_session_id, body, status, created_at, updated_at, severity, review_id)
+                 VALUES (?1, ?2, 'src/mod_0.rs', 'new', 10, 'code', ?3, 'Fix this.', ?4, 10, 20, 'blocking', ?5)",
+                params![comment_id, sid, sess_id, comment_status, r1],
+            )
+            .unwrap();
+        let first_payload = serde_json::json!({
+            "type": "agent_review_posted", "pullRequestId": pid, "number": idx,
+            "reviewId": r1, "headSha": "head-1", "approved": false,
+            "inlineComments": 1, "resolvedThreads": 0, "commentIds": [comment_id]
+        })
+        .to_string();
+        let second_payload = serde_json::json!({
+            "type": "agent_review_posted", "pullRequestId": pid, "number": idx,
+            "reviewId": r2, "headSha": "head-2", "approved": true,
+            "inlineComments": 0, "resolvedThreads": 0, "commentIds": []
+        })
+        .to_string();
+        let _r = conn
+            .execute(
+                "INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+                 VALUES (?1, ?3, 'agent_review_posted', ?4, 16, ?6),
+                        (?2, ?3, 'agent_review_posted', ?5, 26, ?7)",
+                params![e1, e2, sid, first_payload, second_payload, seq_base, seq_base + 1],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn post_agent_reviews_plans_only_unposted_or_closed_earlier_thread_retries() {
+        let (_dir, core) = open_memory_core();
+        let now = Timestamp::from_millis(1_000_000);
+        let closed_comment_id = "00000000-0000-7000-e001-000000000001";
+        let open_comment_id = "00000000-0000-7000-e002-000000000001";
+        let stream_unposted = StreamId::parse("00000000-0000-7000-8000-000000000001").unwrap();
+        let stream_retry = StreamId::parse("00000000-0000-7000-8000-000000000002").unwrap();
+        let stream_still_open = StreamId::parse("00000000-0000-7000-8000-000000000003").unwrap();
+        let stream_cleared = StreamId::parse("00000000-0000-7000-8000-000000000004").unwrap();
+        {
+            let conn = core.lock().unwrap();
+            for (i, (sid, marker)) in [
+                (stream_unposted, None),
+                (stream_retry, Some(closed_comment_id)),
+                (stream_still_open, Some(open_comment_id)),
+                (stream_cleared, None),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let idx = u32::try_from(i + 1).unwrap();
+                let pid = format!("00000000-0000-7000-c000-{idx:012}");
+                let env_id = format!("00000000-0000-7000-d000-{idx:012}");
+                let sess_id = format!("00000000-0000-7000-b000-{idx:012}");
+                let snap =
+                    heavy_open_pr_snapshot_json(idx, "head-2", "passing", "mergeable", marker);
+                let _r = conn
+                    .execute(
+                        "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                         VALUES (?1, ?2, '', 'user', 'active', ?3, ?3)",
+                        params![sid, format!("S{idx}"), i64::from(idx)],
+                    )
+                    .unwrap();
+                let _r = conn
+                    .execute(
+                        "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                         VALUES (?1, ?2, 'acme', 'widgets', ?3, 'open', ?4, ?5, ?6)",
+                        params![pid, sid, idx, snap, now.as_millis(), i64::from(idx)],
+                    )
+                    .unwrap();
+                let _r = conn
+                    .execute(
+                        "INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                         VALUES (?1, ?2, 'standalone', ?3, '', '', '', 'active', 1)",
+                        params![env_id, sid, format!("/nonexistent/{idx}")],
+                    )
+                    .unwrap();
+                let _r = conn
+                    .execute(
+                        "INSERT INTO sessions (id, stream_id, environment_id, title, brief, provider, provider_thread_id, state, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'Review', '', 'codex', ?4, 'idle', 1, 1)",
+                        params![sess_id, sid, env_id, format!("t-{idx}")],
+                    )
+                    .unwrap();
+            }
+
+            // Stream 1: unposted completed review.
+            let _r = conn
+                .execute(
+                    "INSERT INTO code_reviews (id, stream_id, session_id, head, snapshot, status, created_at, finished_at, completion_reported, kind)
+                     VALUES ('00000000-0000-7000-a001-000000000001', ?1, '00000000-0000-7000-b000-000000000001', 'head-2', 'tree-2', 'completed', 10, 20, 1, 'review')",
+                    [stream_unposted],
+                )
+                .unwrap();
+            // Stream 2: earlier comment resolved locally, thread still unresolved on GitHub -> retry!
+            seed_two_round_review(&conn, 2, stream_retry, closed_comment_id, "resolved", 1);
+            // Stream 3: earlier comment still open locally -> skip!
+            seed_two_round_review(&conn, 3, stream_still_open, open_comment_id, "open", 3);
+            // Stream 4: completed review whose comments were cleared -> skip!
+            let _r = conn
+                .execute(
+                    "INSERT INTO code_reviews (id, stream_id, session_id, head, snapshot, status, created_at, finished_at, completion_reported, kind, comments_cleared_at)
+                     VALUES ('00000000-0000-7000-a004-000000000001', ?1, '00000000-0000-7000-b000-000000000004', 'head-2', 'tree-2', 'completed', 10, 20, 1, 'review', 30)",
+                    [stream_cleared],
+                )
+                .unwrap();
+        }
+
+        let conn = core.lock().unwrap();
+        let due = super::super::agent_review::due_agent_reviews(&conn).unwrap();
+        let summary: Vec<(StreamId, bool)> = due
+            .into_iter()
+            .map(|(sid, unposted)| (sid, unposted.is_some()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(stream_unposted, true), (stream_retry, false)]
         );
     }
 }
