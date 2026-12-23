@@ -718,6 +718,14 @@ fn failures_are_reported_and_codex_restarts_after_a_crash() {
     );
     assert!(detail.contains("401 Unauthorized"), "{detail}");
 
+    // Never signed in: Codex only says a header is missing.
+    let (signed_out, _) = h.start_session(stream, "signed_out").unwrap();
+    let signed_out = h.wait_for_state(signed_out.id, SessionState::Failed);
+    let detail = signed_out.summary.session.state_detail.unwrap();
+    assert!(detail.starts_with("Codex isn't signed in."), "{detail}");
+    assert!(detail.contains("`codex login`"), "{detail}");
+    assert!(detail.contains("Missing bearer"), "{detail}");
+
     let (crashing, _) = h.start_session(stream, "crash_with_child").unwrap();
     let crashed = h.wait_for_state(crashing.id, SessionState::Failed);
     let detail = crashed.summary.session.state_detail.unwrap();
