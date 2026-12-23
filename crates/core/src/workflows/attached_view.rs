@@ -26,7 +26,7 @@ use crate::ids::{ActionId, RepositoryId, WorkflowId};
 use crate::prompts::AgentTaskKind;
 use crate::pulls::{PullRequest, PullRequestState};
 use crate::queries::{SessionSummary, StreamSummary};
-use crate::readiness::{CallToAction, RuleId};
+use crate::readiness::{CallToAction, ReadinessCategory, RuleId};
 use crate::service::Core;
 use crate::sessions::{SessionProvider, SessionState};
 use crate::stream_workflow::{WorkflowSessionActivity, WorkflowStage};
@@ -68,6 +68,8 @@ pub enum StreamActionSource {
         state_label: String,
         automatic: bool,
     },
+    /// The stream's own next step, which its workflow has no action for.
+    NextStep { rule: RuleId },
 }
 
 /// One active action for a stream, consumed identically by the stream header
@@ -122,7 +124,8 @@ pub struct AttachedWorkflowView {
     pub review_suggestion: Option<Action>,
     /// The single ordered list of active actions for this stream: live
     /// runtime interrupts first, then the workflow's current step and all
-    /// matching State → Action rules in list order.
+    /// matching State → Action rules in list order. When the stream needs
+    /// you, the button for the step its header names leads.
     pub actions: Vec<StreamWorkflowAction>,
 }
 
@@ -848,6 +851,178 @@ fn build_stream_actions(
     Ok(actions)
 }
 
+/// Whether an active action does the step `rule` asks for.
+fn does_step(action: &StreamWorkflowAction, run: Option<&StreamRun>, rule: RuleId) -> bool {
+    match &action.source {
+        StreamActionSource::StateAction { rule_id, state, .. } => {
+            // One that stopped is run again.
+            *state == rule || (rule == RuleId::WorkflowStopped && last_ran(run, rule_id))
+        }
+        StreamActionSource::NextStep { .. } => true,
+        StreamActionSource::Interrupt => {
+            matches!(rule, RuleId::ApprovalPending | RuleId::SessionNeedsInput)
+                && matches!(action.action, CallToAction::OpenSession { .. })
+        }
+        StreamActionSource::FlowStep { .. } => {
+            run.is_some_and(|run| flow_step_does(&action.action, run, rule))
+        }
+    }
+}
+
+fn last_ran(run: Option<&StreamRun>, id: &str) -> bool {
+    run.and_then(|run| run.steps.last())
+        .is_some_and(|step| step.node_id == id)
+}
+
+fn flow_step_does(action: &CallToAction, run: &StreamRun, rule: RuleId) -> bool {
+    let operation = if let CallToAction::RunAction { action, .. } = action {
+        Some(action.as_ref())
+    } else {
+        None
+    };
+    let starts = matches!(
+        operation,
+        Some(Action::ContinueStreamRun {
+            choice: StreamRunChoice::Start { .. },
+            ..
+        })
+    );
+    let starts_task = |wanted: AgentTaskKind| {
+        starts
+            && run.cursor_node().is_some_and(|node| {
+                matches!(node.body, NodeBody::AgentTask { purpose: Some(purpose), .. } if purpose == wanted)
+            })
+    };
+    // Ready for review moves a manual build on to its review.
+    let ready_for_review = run.is_manual_build()
+        && matches!(
+            operation,
+            Some(Action::ContinueStreamRun {
+                choice: StreamRunChoice::Follow { .. },
+                ..
+            })
+        );
+    // A state action that stopped the workflow is what runs again, not the
+    // step the workflow was waiting at.
+    let state_action_stopped = run.steps.last().is_some_and(|step| {
+        run.definition.attached.as_ref().is_some_and(|attached| {
+            attached
+                .state_actions
+                .iter()
+                .any(|rule| rule.id == step.node_id)
+        })
+    });
+    (rule == RuleId::WorkflowStopped && !state_action_stopped)
+        || (rule == RuleId::PrReadyToCreate && *action == CallToAction::PreparePullRequest)
+        || (rule == RuleId::PrPushNeeded && *action == CallToAction::UpdatePullRequest)
+        || (rule == RuleId::LocalCommentsOpen && starts_task(AgentTaskKind::AddressComments))
+        || (rule == RuleId::Planning
+            && matches!(
+                action,
+                CallToAction::RunAction { .. } | CallToAction::OpenStream { .. }
+            ))
+        || (matches!(
+            rule,
+            RuleId::LocalReviewAvailable | RuleId::LocalReReviewAvailable
+        ) && (ready_for_review || starts_task(AgentTaskKind::LocalReview)))
+        || (matches!(
+            rule,
+            RuleId::PrAgentReviewNeeded | RuleId::PrAgentReReviewNeeded
+        ) && starts_task(AgentTaskKind::LocalReview))
+}
+
+/// The pull request to reopen before a stopped workflow can go on. Every
+/// choice in the workflow is refused while it's closed.
+fn closed_pull(rule: RuleId, pull: Option<&PullRequest>) -> Option<&PullRequest> {
+    pull.filter(|pull| {
+        rule == RuleId::WorkflowStopped && pull.snapshot.state == PullRequestState::Closed
+    })
+}
+
+/// Buttons for a step none of the active actions does: another step of the
+/// attached workflow that does it, or readiness's own.
+fn next_step_actions(
+    conn: &Connection,
+    summary: &StreamSummary,
+    pull: Option<&PullRequest>,
+    run: Option<&StreamRun>,
+) -> Result<Vec<StreamWorkflowAction>, CoreError> {
+    let rule = summary.readiness.rule;
+    // An Issue stays at Planning, so its workflow has no other step to go to.
+    let run = run.filter(|_| summary.stream.kind != crate::domain::StreamKind::Issue);
+    let own = if let Some(closed) = closed_pull(rule, pull) {
+        vec![CallToAction::OpenPullRequest {
+            number: closed.snapshot.number,
+            url: closed.snapshot.url.clone(),
+        }]
+    } else {
+        actions_for_rule(conn, summary, pull, run, rule)?
+    };
+    let mut steps: Vec<_> = own.into_iter().map(|action| (action, None)).collect();
+    if steps.is_empty() {
+        steps = crate::readiness::step_buttons(&summary.readiness, &summary.unread_sources)
+            .into_iter()
+            .map(|step| (step.action, step.unavailable))
+            .collect();
+    }
+    Ok(steps
+        .into_iter()
+        .enumerate()
+        .map(|(index, (action, unavailable))| StreamWorkflowAction {
+            id: format!("next:{rule}:{index}"),
+            label: action.label(),
+            source: StreamActionSource::NextStep { rule },
+            action,
+            primary: false,
+            unavailable,
+            provider: None,
+        })
+        .collect())
+}
+
+/// When the stream needs you, the button for the step its header names comes
+/// first and is the primary one, so the text and the buttons can't disagree.
+fn lead_with_next_step(
+    conn: &Connection,
+    mut actions: Vec<StreamWorkflowAction>,
+    summary: &StreamSummary,
+    pull: Option<&PullRequest>,
+    run: Option<&StreamRun>,
+) -> Result<Vec<StreamWorkflowAction>, CoreError> {
+    let readiness = &summary.readiness;
+    // The header draws Merge itself, with the repository's merge methods.
+    if readiness.category != ReadinessCategory::NeedsYou
+        || readiness.from_stream.is_some()
+        || readiness.rule == RuleId::PrReadyToMerge
+    {
+        return Ok(actions);
+    }
+    let rule = readiness.rule;
+    let answer = if closed_pull(rule, pull).is_some() {
+        None
+    } else {
+        actions
+            .iter()
+            .position(|action| does_step(action, run, rule))
+    };
+    let steps = match answer {
+        Some(index) => vec![actions.remove(index)],
+        None => next_step_actions(conn, summary, pull, run)?,
+    };
+    // After a manual build, moving on leads and reading the result is beside it.
+    let moving_on = rule == RuleId::SessionFinished
+        && !actions.is_empty()
+        && run.is_some_and(StreamRun::is_manual_build);
+    let at = usize::from(moving_on);
+    let after = actions.split_off(at);
+    actions.extend(steps);
+    actions.extend(after);
+    for (index, action) in actions.iter_mut().enumerate() {
+        action.primary = index == 0;
+    }
+    Ok(actions)
+}
+
 /// Calls to action for a specific rule from the stream's attached workflow
 /// (used by Code / Pull Request tab inline buttons like Address comments,
 /// Agent review, Review PR, and Update branch).
@@ -897,15 +1072,22 @@ pub(crate) fn actions_for_rule(
         } else {
             None
         };
+        // Steps of the other side of the pull request opening are refused.
+        let open = pull.is_some_and(|pull| pull.snapshot.state == PullRequestState::Open);
+        let in_stage = |node: &WorkflowNode| {
+            place(&run.definition, &node.id)
+                .is_some_and(|place| (place.stage == WorkflowStage::PullRequest) == open)
+        };
         if let Some(wanted) = wanted
             && let Some(node) = run.definition.nodes.iter().find(|node| {
-                matches!(
-                    node.body,
-                    NodeBody::AgentTask {
-                        purpose: Some(purpose),
-                        ..
-                    } if purpose == wanted
-                )
+                in_stage(node)
+                    && matches!(
+                        node.body,
+                        NodeBody::AgentTask {
+                            purpose: Some(purpose),
+                            ..
+                        } if purpose == wanted
+                    )
             })
         {
             let choice = if run.cursor.as_deref() == Some(node.id.as_str()) {
@@ -1019,6 +1201,7 @@ pub(crate) fn view(
         })
         .and_then(review_suggestion);
     let actions = build_stream_actions(conn, summary, pull, sessions, current, default_agent)?;
+    let actions = lead_with_next_step(conn, actions, summary, pull, current)?;
     Ok(AttachedWorkflowView {
         newer_version,
         now,

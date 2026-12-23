@@ -330,6 +330,32 @@ fn a_person_can_start_a_different_step_from_the_workflow_graph() {
     assert!(!run(&h, stream).steps.last().unwrap().automatic);
 }
 
+/// The header asks to reopen the pull request, so its one primary button opens
+/// it, not a workflow step that's refused while it's closed.
+fn leads_with_the_closed_pull_request(
+    h: &Harness,
+    stream: StreamId,
+    pull: &mergetray_core::pulls::PullRequest,
+) {
+    let detail = h.detail(stream);
+    assert_eq!(detail.summary.readiness.rule, RuleId::WorkflowStopped);
+    let actions = detail.attached_workflow.actions;
+    let primary: Vec<_> = actions
+        .iter()
+        .filter(|action| action.primary)
+        .map(|action| action.action.clone())
+        .collect();
+    assert_eq!(
+        primary,
+        [mergetray_core::readiness::CallToAction::OpenPullRequest {
+            number: pull.snapshot.number,
+            url: pull.snapshot.url.clone(),
+        }],
+        "{actions:#?}"
+    );
+    assert!(actions[0].primary, "{actions:#?}");
+}
+
 #[test]
 fn a_close_outside_mergetray_stops_the_step_and_asks() {
     let h = harness();
@@ -359,6 +385,7 @@ fn a_close_outside_mergetray_stops_the_step_and_asks() {
     assert_eq!(asking.state(), State::NeedsYou);
     assert!(asking.detail().unwrap().contains("closed"));
     assert_eq!(asking.steps.len(), 2, "Planning and one build step");
+    leads_with_the_closed_pull_request(&h, stream, &pull);
 
     // Continuing can't restart work on a closed PR.
     assert!(choose(&h, &asking, start()).is_err());
@@ -375,10 +402,7 @@ fn a_close_outside_mergetray_stops_the_step_and_asks() {
     let asking = run(&h, stream);
     assert_eq!(asking.state(), State::NeedsYou);
     assert!(asking.detail().unwrap().contains("closed"));
-    assert_eq!(
-        h.detail(stream).summary.readiness.rule,
-        RuleId::WorkflowStopped
-    );
+    leads_with_the_closed_pull_request(&h, stream, &pull);
 
     // Stopping it while it asks doesn't make it ask again.
     let _stopped = h

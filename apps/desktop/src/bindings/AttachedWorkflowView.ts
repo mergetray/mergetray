@@ -41,6 +41,7 @@ buildAction: Action | null, reviewSuggestion: Action | null,
 /**
  * The single ordered list of active actions for this stream: live
  * runtime interrupts first, then the workflow's current step and all
- * matching State → Action rules in list order.
+ * matching State → Action rules in list order. When the stream needs
+ * you, the button for the step its header names leads.
  */
 actions: Array<StreamWorkflowAction>, };

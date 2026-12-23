@@ -2,6 +2,7 @@
 import type { Action } from "./Action";
 import type { SessionId } from "./SessionId";
 import type { StreamId } from "./StreamId";
+import type { StreamPlace } from "./StreamPlace";
 import type { WorkflowId } from "./WorkflowId";
 import type { WorkflowRunId } from "./WorkflowRunId";
 
@@ -10,4 +11,4 @@ import type { WorkflowRunId } from "./WorkflowRunId";
  * Actions apply to the stream the next action is about (`from_stream` when
  * it came from a descendant).
  */
-export type CallToAction = { "kind": "run_action", name: string, action: Action, } | { "kind": "prepare_pull_request" } | { "kind": "open_pull_request", number: number, url: string, } | { "kind": "open_session", sessionId: SessionId, } | { "kind": "open_stream", name: string, streamId: StreamId, } | { "kind": "open_workflow_run", workflowId: WorkflowId, runId: WorkflowRunId, } | { "kind": "start_session" } | { "kind": "open_issue_comment", number: number, url: string, } | { "kind": "request_review", number: number, } | { "kind": "commit" } | { "kind": "update_pull_request" };
+export type CallToAction = { "kind": "run_action", name: string, action: Action, } | { "kind": "prepare_pull_request" } | { "kind": "open_pull_request", number: number, url: string, } | { "kind": "open_session", sessionId: SessionId, } | { "kind": "open_stream", name: string, streamId: StreamId, } | { "kind": "open_workflow_run", workflowId: WorkflowId, runId: WorkflowRunId, } | { "kind": "start_session" } | { "kind": "open_issue_comment", number: number, url: string, } | { "kind": "request_review", number: number, } | { "kind": "commit" } | { "kind": "update_pull_request" } | { "kind": "open_place", name: string, place: StreamPlace, };
