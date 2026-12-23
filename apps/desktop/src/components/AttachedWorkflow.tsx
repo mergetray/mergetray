@@ -318,8 +318,8 @@ function Status({
               ? "Working"
               : body?.kind === "planning"
                 ? canBuild
-                  ? "Build it, or Plan to have an agent write the plan into the context doc."
-                  : "Plan to have an agent write the plan into the context doc. Delivery sub-streams build it."
+                  ? "Keep planning in a session, or build it."
+                  : "Keep planning in a session, or build it in a Delivery sub-stream."
                 : isManualBuild(run)
                   ? "Building in your session. Choose Ready for review when you’re ready to move on."
                   : body?.kind === "your_turn"

@@ -659,8 +659,9 @@ impl Core {
     }
 
     /// Builds an Issue's plan in a new Delivery sub-stream, which takes the
-    /// Issue's title (as "BUILD: …"), repository and plan. The Issue keeps planning. If the
-    /// build can't start, the sub-stream stays for the person to start.
+    /// Issue's title (as "BUILD: …"), repository and plan. The Issue keeps
+    /// planning. If the build can't start, the sub-stream stays for the person
+    /// to start.
     pub(crate) fn start_delivery(
         &self,
         id: ActionId,
@@ -679,8 +680,19 @@ impl Core {
                 "Only an Issue builds in a new Delivery sub-stream.",
             ));
         }
+        // An Issue nobody has named goes by the first line of its plan.
+        let name = if issue.title == crate::domain::UNTITLED_STREAM {
+            if issue.intent.trim().is_empty() {
+                return Err(CoreError::invalid(
+                    "Add a title or context before building.",
+                ));
+            }
+            crate::naming::clean_title(&issue.intent).unwrap_or(issue.title)
+        } else {
+            issue.title
+        };
         // "BUILD: " marks what builds the Issue, cut to fit a title.
-        let title: String = format!("BUILD: {}", issue.title)
+        let title: String = format!("BUILD: {name}")
             .chars()
             .take(crate::service::MAX_TITLE_CHARS)
             .collect();

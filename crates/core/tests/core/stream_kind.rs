@@ -556,6 +556,16 @@ fn planning_an_issue_is_told_it_is_an_issue() {
     );
 }
 
+fn start_delivery(issue: StreamId) -> Action {
+    Action::StartDelivery {
+        stream_id: issue,
+        provider: SessionProvider::Codex,
+        model: None,
+        effort: None,
+        approval_level: None,
+    }
+}
+
 fn planned_issue(h: &Harness, name: &str) -> (CloneFixture, StreamId) {
     let fixture = h.register_clone(name);
     let ActionOutcome::StreamCreated { stream } = h
@@ -733,6 +743,46 @@ fn build_it_now_fits_a_long_issue_title() {
     };
     assert!(child.title.starts_with("BUILD: x"), "{}", child.title);
     assert_eq!(child.title.chars().count(), 200);
+}
+
+/// An Issue nobody has named gives its build a name from the plan, not
+/// "BUILD: Untitled stream".
+#[test]
+fn build_it_now_names_the_build_of_an_untitled_issue_from_its_plan() {
+    let h = harness();
+    let (_fixture, issue) = issue_stream(&h, "issue-untitled-build");
+    let _edited = h
+        .dispatch(Action::EditStream {
+            stream_id: issue,
+            title: Some(String::new()),
+            intent: Some("Stream imports in chunks".to_owned()),
+        })
+        .unwrap();
+    assert_eq!(h.detail(issue).summary.stream.title, "Untitled stream");
+    let ActionOutcome::SessionStarted { stream: child, .. } =
+        h.dispatch(start_delivery(issue)).unwrap()
+    else {
+        panic!("Build it now starts a session");
+    };
+    assert_eq!(child.title, "BUILD: Stream imports in chunks");
+}
+
+/// With nothing to build, Build it now is refused before it adds a sub-stream.
+#[test]
+fn build_it_now_is_refused_on_an_issue_with_no_title_or_plan() {
+    let h = harness();
+    let (_fixture, issue) = issue_stream(&h, "issue-empty-build");
+    let _edited = h
+        .dispatch(Action::EditStream {
+            stream_id: issue,
+            title: Some(String::new()),
+            intent: Some(String::new()),
+        })
+        .unwrap();
+    let error = ApiError::from(h.dispatch(start_delivery(issue)).unwrap_err());
+    assert_eq!(error.message, "Add a title or context before building.");
+    assert!(h.detail(issue).descendants.is_empty());
+    assert_eq!(h.log("start_delivery")[0].status, ActionStatus::Failed);
 }
 
 /// While a Build it now sub-stream is open, the Issue offers to open it

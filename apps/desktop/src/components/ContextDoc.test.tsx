@@ -518,19 +518,52 @@ it("saves the title as it gains or loses all its text, without leaving the field
     act(() => {
       field.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     });
-    // Cleared while still in the field: the stream is untitled at once.
+    // Cleared while still in the field: the stream is untitled at once. It's
+    // sent by name, since a stream without a repository can't have a blank one.
     await type("");
-    expect(titles()).toEqual([""]);
+    expect(titles()).toEqual(["Untitled stream"]);
     // The first letter names it at once; the rest waits for leaving the field.
     await type("H");
-    expect(titles()).toEqual(["", "H"]);
+    expect(titles()).toEqual(["Untitled stream", "H"]);
     await type("Hello");
-    expect(titles()).toEqual(["", "H"]);
+    expect(titles()).toEqual(["Untitled stream", "H"]);
     await act(async () => {
       field.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(titles()).toEqual(["", "H", "Hello"]);
+    expect(titles()).toEqual(["Untitled stream", "H", "Hello"]);
+  } finally {
+    doc.close();
+  }
+});
+
+it("puts the title back on Escape, even once clearing it has saved", async () => {
+  const base = await baseDetail();
+  const doc = mount(withDoc(base, { intent: "", revision: 1, proposals: [] }));
+  try {
+    const field = doc.host.querySelector<HTMLTextAreaElement>("textarea.doc-title");
+    if (field === null) throw new Error("No title field");
+    const original = field.value;
+    expect(original).not.toBe("");
+    const titles = () =>
+      dispatch.mock.calls.flatMap(([action]) =>
+        action.type === "edit_stream" ? [action.title] : [],
+      );
+    act(() => {
+      field.focus();
+    });
+    await act(async () => {
+      Reflect.set(HTMLTextAreaElement.prototype, "value", "", field);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(titles()).toEqual(["Untitled stream"]);
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(titles()).toEqual(["Untitled stream", original]);
+    expect(field.value).toBe(original);
   } finally {
     doc.close();
   }

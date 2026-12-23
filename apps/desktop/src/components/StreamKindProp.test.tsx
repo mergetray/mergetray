@@ -4,9 +4,11 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { backend } from "../api";
 import { mockBackend } from "../api/mock";
 import { pendingActions } from "../api/optimistic";
 import { useDispatch } from "../api/queries";
+import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { StreamKindProp } from "./StreamKindProp";
 import { useIssueUnavailable } from "./useIssueUnavailable";
@@ -28,8 +30,7 @@ function Subject({ detail }: { detail: StreamDetail }) {
   );
 }
 
-async function show(detail: StreamDetail) {
-  const client = new QueryClient();
+async function show(detail: StreamDetail, client = new QueryClient()) {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
@@ -129,4 +130,38 @@ it("allows Issue while only Plan's session works, even without a workflow run", 
     view.close();
   }
   await mockBackend.dispatch({ type: "interrupt_session", sessionId });
+});
+
+it("doesn't trust an earlier clean check of the worktree once checking again fails", async () => {
+  const base = await deliveryDetail("Check fails later");
+  let checked: EnvironmentInspection | null = null;
+  for (const { stream } of await mockBackend.listStreams())
+    checked ??= await mockBackend.inspectEnvironment(stream.id);
+  if (checked === null) throw new Error("No stream with a worktree");
+  const detail: StreamDetail = {
+    ...base,
+    environment: { environment: checked.environment, health: checked.health },
+  };
+  const inspect = vi
+    .spyOn(backend, "inspectEnvironment")
+    .mockResolvedValueOnce({ ...checked, changedPaths: 0, commitsAheadOfBase: 0 })
+    .mockRejectedValue(new Error("git failed"));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = await show(detail, client);
+  try {
+    await act(() =>
+      vi.waitFor(() => {
+        expect(view.unavailable()).toBe("available");
+      }),
+    );
+    await act(async () => {
+      await client.refetchQueries();
+      await vi.waitFor(() => {
+        expect(view.unavailable()).toBe("Couldn't check for changes");
+      });
+    });
+  } finally {
+    view.close();
+    inspect.mockRestore();
+  }
 });

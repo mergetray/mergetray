@@ -614,7 +614,7 @@ export function createAttachedWorkflowsMock(
     activeRules: readonly RuleId[],
     interruptActions: readonly StreamWorkflowAction[],
     hasContext: boolean,
-    issue: { repositoryId: string | null; openDelivery: string | null } | null,
+    issue: { openDelivery: string | null } | null,
   ): StreamWorkflowAction[] {
     const actions: StreamWorkflowAction[] = [...interruptActions];
     if (run === null || !isActiveRun(run)) {
@@ -1056,7 +1056,7 @@ export function createAttachedWorkflowsMock(
           activeRules,
           interruptActions,
           hasContext,
-          issue ? { repositoryId, openDelivery } : null,
+          issue ? { openDelivery } : null,
         ),
       };
     },

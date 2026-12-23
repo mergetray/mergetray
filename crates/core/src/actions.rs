@@ -860,8 +860,7 @@ pub enum Action {
     },
     /// Build an Issue's plan: create a Delivery sub-stream titled "BUILD: "
     /// and the Issue's title, with its repository and plan, and start
-    /// building there. The Issue
-    /// keeps planning.
+    /// building there. The Issue keeps planning.
     StartDelivery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]

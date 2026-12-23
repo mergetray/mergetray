@@ -780,8 +780,8 @@ impl Core {
     }
 
     /// Records a session that is starting, linked to its automation run if
-    /// it does one's work. Refuses a build of an Issue stream. Plan's session is marked before its first turn, so
-    /// an edit it makes never ends Planning.
+    /// it does one's work. Refuses a build of an Issue stream. Plan's session
+    /// is marked before its first turn, so an edit it makes never ends Planning.
     pub(super) fn record_new_session(
         &self,
         id: ActionId,

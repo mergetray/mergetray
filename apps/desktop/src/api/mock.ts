@@ -3104,6 +3104,18 @@ function openDeliveryOf(issueId: string): string | null {
   );
 }
 
+/** The title a stream gets from text, as the core's `clean_title` picks it. */
+const firstLine = (text: string) =>
+  Array.from(
+    (text.split("\n").find((line) => line.trim() !== "") ?? "")
+      .trim()
+      .replace(/^[#*\- ]+/, "")
+      .replace(/^["'`*“”]+|["'`*“”]+$/g, "")
+      .trim(),
+  )
+    .slice(0, 200)
+    .join("");
+
 /** As in the core (`readiness::start_delivery`). */
 function startDelivery(issue: Stream, provider: SessionProvider): CallToAction {
   return {
@@ -3821,16 +3833,6 @@ function execute(action: Action, notify = true): ActionOutcome {
         // As in the core: a blank title becomes the issue's title or the
         // intent's first line. The core replaces the latter with a generated
         // title in the background; the preview keeps it.
-        const firstLine = (text: string) =>
-          Array.from(
-            (text.split("\n").find((line) => line.trim() !== "") ?? "")
-              .trim()
-              .replace(/^[#*\- ]+/, "")
-              .replace(/^["'`*“”]+|["'`*“”]+$/g, "")
-              .trim(),
-          )
-            .slice(0, 200)
-            .join("");
         const title =
           action.title.trim() ||
           (source === null ? firstLine(action.intent) : firstLine(sourceFacts(source).title)) ||
@@ -5230,9 +5232,12 @@ function execute(action: Action, notify = true): ActionOutcome {
         const issue = findStream(action.streamId);
         if (issue.kind !== "issue")
           fail({ kind: "invalid", message: "Only an Issue builds in a new Delivery sub-stream." });
+        const name = issue.title === "Untitled stream" ? firstLine(issue.intent) : issue.title;
+        if (name === "")
+          fail({ kind: "invalid", message: "Add a title or context before building." });
         const created = execute({
           type: "create_stream",
-          title: Array.from(`BUILD: ${issue.title}`).slice(0, 200).join(""),
+          title: Array.from(`BUILD: ${name}`).slice(0, 200).join(""),
           intent: issue.intent,
           repositoryId: issue.repositoryId,
           parentId: issue.id,

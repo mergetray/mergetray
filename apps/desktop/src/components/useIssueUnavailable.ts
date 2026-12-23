@@ -27,11 +27,13 @@ export function useIssueUnavailable(detail: StreamDetail): string | null {
     commits: inspection.data?.commitsAheadOfBase ?? null,
     uncommitted: inspection.data?.changedPaths ?? null,
     building,
-    inspection:
-      !inspects || inspection.data !== undefined
-        ? "ready"
-        : inspection.isError
-          ? "failed"
-          : "pending",
+    // A failed check keeps the data of the last good one, so the error counts first.
+    inspection: !inspects
+      ? "ready"
+      : inspection.isError
+        ? "failed"
+        : inspection.data === undefined
+          ? "pending"
+          : "ready",
   });
 }

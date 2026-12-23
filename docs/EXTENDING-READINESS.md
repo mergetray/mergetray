@@ -152,8 +152,8 @@ urgent is next. Either way, the stream stays in Needs you (`status::Underway`) u
 an agent is working. Streams that are only being planned come last there, and creating
 one doesn't send a notification unless an automation made it. `StartStreamWork` always builds, and ends Planning once its
 agent starts. `StartPlanning` helps with the plan and doesn't end Planning.
-An Issue stream never leaves Planning. Once its planning has started (context or a
-session), a finished session doesn't take over with "Review the result": Planning
+An Issue stream never leaves Planning. Once its planning has started (a title, context
+or a session), a finished session doesn't take over with "Review the result": Planning
 stays next ("Continue planning or build"), offering only **Build it now**
 (`StartDelivery`, which creates a Delivery sub-stream titled "BUILD: " plus the Issue's title, from its
 repository and plan and starts building it) as the primary button, or **Open

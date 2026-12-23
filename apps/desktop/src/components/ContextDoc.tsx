@@ -41,7 +41,6 @@ import { windowOf } from "../lib/realms";
 import { fileDropOn } from "../lib/fileDropTarget";
 import { Notice } from "./Notice";
 
-/** How long typing pauses before the doc saves. */
 /** How long an agent's edit stays highlighted on screen before it counts as seen and fades. */
 const SEEN_AFTER_MS = 1000;
 
@@ -170,6 +169,22 @@ function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
   const shown = title === UNTITLED ? "" : title;
   const [draft, setDraft] = useState(shown);
   const editing = useRef(false);
+  // The title when this edit began, for Escape to put back, and the last one
+  // this edit saved, which `title` may not show yet.
+  const original = useRef(shown);
+  const sent = useRef<string | null>(null);
+  const send = (next: string) => {
+    sent.current = next;
+    dispatch.mutate(
+      // By name, since a stream without a repository can't have a blank title.
+      { type: "edit_stream", streamId, title: next === "" ? UNTITLED : next, intent: null },
+      {
+        onError: () => {
+          sent.current = null;
+        },
+      },
+    );
+  };
   const input = useRef<HTMLTextAreaElement>(null);
   // The title wraps: the field grows to fit its lines, at any width.
   useLayoutEffect(() => {
@@ -193,18 +208,11 @@ function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
   const discarding = useRef(false);
   const save = () => {
     editing.current = false;
-    if (discarding.current) {
-      discarding.current = false;
-      setDraft(shown);
-      return;
-    }
-    const next = draft.trim();
     // Clearing the title leaves the stream untitled, as it started.
-    if (next === shown) {
-      setDraft(shown);
-      return;
-    }
-    dispatch.mutate({ type: "edit_stream", streamId, title: next, intent: null });
+    const next = discarding.current ? original.current : draft.trim();
+    discarding.current = false;
+    setDraft(next);
+    if (next !== (sent.current ?? shown)) send(next);
   };
   return (
     <>
@@ -219,14 +227,15 @@ function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
         value={draft}
         onFocus={() => {
           editing.current = true;
+          original.current = shown;
+          sent.current = null;
         }}
         onChange={(value) => {
           // A title is one line of text, even when it wraps; pasted line breaks become spaces.
           const next = value.replace(/\s*\n\s*/g, " ");
           // Gaining its first text or losing its last changes what the stream
           // offers next, so that saves without waiting to leave the field.
-          if (saveDelay(draft, next) === 0)
-            dispatch.mutate({ type: "edit_stream", streamId, title: next.trim(), intent: null });
+          if (saveDelay(draft, next) === 0) send(next.trim());
           setDraft(next);
         }}
         onBlur={save}
