@@ -2858,7 +2858,10 @@ function mockStatus(stream: Stream): StreamStatus {
           ? "needs_you"
           : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
             ? "working"
-            : sources.length > 0 || pendingActions.some((action) => action.category === "needs_you")
+            : // As in the core, agent output alone doesn't end a wait.
+              sources.some(
+                  (source) => own.category !== "waiting" || source.type === "pull_request_update",
+                ) || pendingActions.some((action) => action.category === "needs_you")
               ? "needs_you"
               : own.category === "waiting"
                 ? "waiting"
