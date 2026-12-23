@@ -242,6 +242,19 @@ struct LiveView {
     attached_once: bool,
 }
 
+impl LiveView {
+    /// Claims the view for an attach on connection `conn_gen`. Returns false
+    /// when that connection or a newer one already has it.
+    fn claim(&mut self, conn_gen: u64) -> bool {
+        if self.conn_gen.is_some_and(|current| current >= conn_gen) {
+            return false;
+        }
+        self.conn_gen = Some(conn_gen);
+        self.channel = None;
+        true
+    }
+}
+
 #[derive(Default)]
 struct LiveViews {
     last_token: u64,
@@ -1492,11 +1505,9 @@ fn attach_live_view(
         let Some(view) = live.by_token.get_mut(&token) else {
             return Ok(false);
         };
-        if view.conn_gen == Some(conn_gen) {
+        if !view.claim(conn_gen) {
             return Ok(true);
         }
-        view.conn_gen = Some(conn_gen);
-        view.channel = None;
         (view.target.clone(), view.attached_once)
     };
     let attached = match target {
@@ -2189,6 +2200,24 @@ mod tests {
             late_disconnect_rx.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn a_superseded_connection_cannot_claim_a_live_view() {
+        let mut view = LiveView {
+            target: LiveTarget::Terminal(TerminalId::generate(), Arc::new(|_event| {})),
+            conn_gen: None,
+            channel: None,
+            attached_once: false,
+        };
+        assert!(view.claim(1));
+        assert!(view.claim(2));
+        view.channel = Some(7);
+
+        // A reattach worker from the first connection runs late.
+        assert!(!view.claim(1));
+        assert!(!view.claim(2));
+        assert_eq!((view.conn_gen, view.channel), (Some(2), Some(7)));
     }
 
     #[test]

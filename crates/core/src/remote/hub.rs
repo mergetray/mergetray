@@ -96,6 +96,36 @@ enum Outbound {
     },
 }
 
+impl Outbound {
+    /// Whether this belongs to channel `id`, so has to stay in order with the
+    /// channel's output. A channel's id is also its attach request's.
+    fn is_for_channel(&self, id: u64) -> bool {
+        match self {
+            Self::Session { channel_id, .. } | Self::TerminalOutput { channel_id, .. } => {
+                *channel_id == id
+            }
+            Self::Control(message) => match message {
+                ServerMessage::Response { id: about, .. }
+                | ServerMessage::Error { id: about, .. }
+                | ServerMessage::SessionAttached { id: about }
+                | ServerMessage::TerminalAttached { id: about, .. }
+                | ServerMessage::SessionEvent {
+                    channel_id: about, ..
+                }
+                | ServerMessage::TerminalEvent {
+                    channel_id: about, ..
+                } => *about == id,
+                ServerMessage::HelloOk { .. }
+                | ServerMessage::HelloError { .. }
+                | ServerMessage::StateChanged
+                | ServerMessage::StreamGitChanged { .. }
+                | ServerMessage::Pong { .. }
+                | ServerMessage::Disconnected { .. } => false,
+            },
+        }
+    }
+}
+
 /// Coalesced outbound messages waiting to be written onto one WebSocket.
 /// Replies and live events share one queue, so what a channel sent while
 /// attaching arrives before the reply that it's attached.
@@ -148,11 +178,21 @@ impl OutboundQueue {
                 };
                 frame.extend(output.drain(..output.len().min(MAX_TERMINAL_FRAME_BYTES)));
                 if !output.is_empty() {
-                    self.messages.push_front(Outbound::TerminalOutput {
-                        channel_id,
-                        output,
-                        reset: false,
-                    });
+                    // The rest waits its turn, ahead of what follows it on
+                    // this channel.
+                    let next = self
+                        .messages
+                        .iter()
+                        .position(|queued| queued.is_for_channel(channel_id))
+                        .unwrap_or(self.messages.len());
+                    self.messages.insert(
+                        next,
+                        Outbound::TerminalOutput {
+                            channel_id,
+                            output,
+                            reset: false,
+                        },
+                    );
                 }
                 Some(ServerMessage::TerminalEvent {
                     channel_id,
@@ -166,7 +206,9 @@ impl OutboundQueue {
         if let Some((code, message)) = self.disconnect.take() {
             return Some(ServerMessage::Disconnected { code, message });
         }
-        if let Some(message) = self.pop_message() {
+        // Notices wait for replies, but a busy terminal may never pause.
+        let output_is_next = matches!(self.messages.front(), Some(Outbound::TerminalOutput { .. }));
+        if !output_is_next && let Some(message) = self.pop_message() {
             return Some(message);
         }
         if self.state_changed {
@@ -177,7 +219,7 @@ impl OutboundQueue {
             let _removed = self.git_changed_set.remove(&stream_id);
             return Some(ServerMessage::StreamGitChanged { stream_id });
         }
-        None
+        self.pop_message()
     }
 
     fn is_empty(&self) -> bool {
@@ -321,21 +363,13 @@ impl ConnectionControl {
             return;
         };
         let _open = self.enqueue(|queue| {
-            let unsent = queue
+            // Output joins what's unsent, unless something else on this channel
+            // comes between them.
+            let last = queue
                 .messages
                 .iter_mut()
-                .rev()
-                .find_map(|entry| match entry {
-                    Outbound::TerminalOutput {
-                        channel_id: queued,
-                        output,
-                        reset,
-                    } if *queued == channel_id => Some((output, reset)),
-                    Outbound::TerminalOutput { .. }
-                    | Outbound::Control(_)
-                    | Outbound::Session { .. } => None,
-                });
-            if let Some((output, reset)) = unsent {
+                .rfind(|queued| queued.is_for_channel(channel_id));
+            if let Some(Outbound::TerminalOutput { output, reset, .. }) = last {
                 let whole = output.len().saturating_add(chunk.len());
                 append_scrollback(output, &chunk);
                 *reset |= output.len() < whole;
@@ -517,6 +551,8 @@ impl RemoteHostHub {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::terminals::SCROLLBACK_LIMIT;
 
@@ -692,5 +728,64 @@ mod tests {
         // Once caught up, output flows on without another reset.
         control.push_terminal_event(2, TerminalEvent::output(b"more"));
         assert_eq!(drain_output(&control, 2), b"more");
+    }
+
+    #[test]
+    fn a_noisy_terminal_shares_the_link_with_everything_else() {
+        let (control, _wake_rx) = test_control();
+        let noise = TerminalEvent::output(&vec![b'x'; MAX_TERMINAL_FRAME_BYTES * 2]);
+        control.push_terminal_event(2, noise.clone());
+        control.push_message(ServerMessage::TerminalAttached {
+            id: 2,
+            attached: true,
+        });
+        control.push_terminal_event(3, TerminalEvent::output(b"quiet"));
+        control.push_message(ServerMessage::Pong { seq: None });
+        control.push_state_changed();
+
+        // The program prints faster than the link sends.
+        let mut sent = Vec::new();
+        for _ in 0..16 {
+            control.push_terminal_event(2, noise.clone());
+            let message = serde_json::to_value(control.pop_next().unwrap()).unwrap();
+            sent.push((message["type"].clone(), message["channelId"].clone()));
+        }
+        for expected in [
+            (json!("terminal_attached"), json!(null)),
+            (json!("terminal_event"), json!(3)),
+            (json!("pong"), json!(null)),
+            (json!("state_changed"), json!(null)),
+        ] {
+            assert!(sent.contains(&expected), "{expected:?} starved: {sent:?}");
+        }
+        assert!(!control.is_disconnected());
+    }
+
+    #[test]
+    fn a_terminal_waiting_its_turn_still_sends_all_its_output_before_its_exit() {
+        let (control, _wake_rx) = test_control();
+        let output: Vec<u8> = (0..=u8::MAX)
+            .cycle()
+            .take(MAX_TERMINAL_FRAME_BYTES * 3)
+            .collect();
+        control.push_terminal_event(2, TerminalEvent::output(&output));
+        control.push_message(ServerMessage::Pong { seq: None });
+        control.push_terminal_event(2, TerminalEvent::Exited { code: Some(0) });
+
+        let mut received = Vec::new();
+        let mut exited = false;
+        while let Some(message) = control.pop_next() {
+            let ServerMessage::TerminalEvent { event, .. } = message else {
+                continue;
+            };
+            assert!(!exited, "output after the exit");
+            match event {
+                TerminalEvent::Output { data } => received.extend(BASE64.decode(data).unwrap()),
+                TerminalEvent::Exited { .. } => exited = true,
+                TerminalEvent::TakenOver { .. } => panic!("not taken over"),
+            }
+        }
+        assert!(exited);
+        assert_eq!(received, output);
     }
 }

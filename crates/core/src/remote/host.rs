@@ -1031,6 +1031,8 @@ enum ChannelTarget {
 /// A session or terminal streamed to this connection.
 #[derive(Debug, Clone, Copy)]
 struct Channel {
+    /// Tells this channel from an earlier one that had the same id.
+    reservation: u64,
     target: ChannelTarget,
     /// The core's attachment token, once attached.
     token: Option<u64>,
@@ -1055,13 +1057,25 @@ impl Channel {
 #[derive(Debug, Default)]
 struct ConnectionChannels {
     closed: bool,
+    last_reservation: u64,
     entries: HashMap<u64, Channel>,
 }
 
-/// One channel, as its attach worker and its sink see it.
+impl ConnectionChannels {
+    /// The channel with this id, if it's still the one that was reserved.
+    fn reserved(&mut self, id: u64, reservation: u64) -> Option<&mut Channel> {
+        self.entries
+            .get_mut(&id)
+            .filter(|channel| channel.reservation == reservation)
+    }
+}
+
+/// One channel, as its attach worker and its sink see it. Both can outlive the
+/// channel, whose id the client may use again.
 #[derive(Clone)]
 struct ChannelHandle {
     id: u64,
+    reservation: u64,
     control: Arc<ConnectionControl>,
     channels: Arc<Mutex<ConnectionChannels>>,
 }
@@ -1070,7 +1084,7 @@ impl ChannelHandle {
     fn is_open(&self) -> bool {
         self.channels
             .lock()
-            .is_ok_and(|state| state.entries.contains_key(&self.id))
+            .is_ok_and(|mut state| state.reserved(self.id, self.reservation).is_some())
     }
 
     /// Records that a terminal sends nothing after this. Returns whether the
@@ -1079,7 +1093,7 @@ impl ChannelHandle {
         let Ok(mut state) = self.channels.lock() else {
             return false;
         };
-        let Some(channel) = state.entries.get_mut(&self.id) else {
+        let Some(channel) = state.reserved(self.id, self.reservation) else {
             return false;
         };
         if channel.token.is_some() {
@@ -1093,7 +1107,7 @@ impl ChannelHandle {
     /// channel is live; if not, the token is detached.
     fn finish_attach(&self, core: &Core, target: ChannelTarget, token: u64) -> bool {
         if let Ok(mut state) = self.channels.lock()
-            && let Some(channel) = state.entries.get_mut(&self.id)
+            && let Some(channel) = state.reserved(self.id, self.reservation)
             && !channel.ended
         {
             channel.token = Some(token);
@@ -1101,6 +1115,7 @@ impl ChannelHandle {
         }
         self.remove();
         let unwanted = Channel {
+            reservation: self.reservation,
             target,
             token: Some(token),
             ended: true,
@@ -1110,7 +1125,9 @@ impl ChannelHandle {
     }
 
     fn remove(&self) {
-        if let Ok(mut state) = self.channels.lock() {
+        if let Ok(mut state) = self.channels.lock()
+            && state.reserved(self.id, self.reservation).is_some()
+        {
             let _removed = state.entries.remove(&self.id);
         }
     }
@@ -1233,6 +1250,40 @@ fn drain_outbound(
     OutboundStep::Continue
 }
 
+enum BeforePoll {
+    Wait,
+    GoAgain,
+    CloseConnection,
+}
+
+/// Flushes what's written, and says whether the connection has more to do
+/// before it waits. With the socket full, only its becoming writable makes
+/// progress.
+fn before_poll(
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
+    control: &ConnectionControl,
+    need_write_flush: &mut bool,
+) -> BeforePoll {
+    if control.is_disconnected() {
+        return BeforePoll::GoAgain;
+    }
+    if *need_write_flush {
+        match ws.flush() {
+            Ok(()) => *need_write_flush = false,
+            Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                return BeforePoll::Wait;
+            }
+            Err(_) => return BeforePoll::CloseConnection,
+        }
+    }
+    // Their wake-ups may already be spent, so nothing else would send these.
+    if control.has_pending() {
+        BeforePoll::GoAgain
+    } else {
+        BeforePoll::Wait
+    }
+}
+
 struct ConnectionContext<'a> {
     core: &'a Arc<Core>,
     conn_id: u64,
@@ -1244,10 +1295,11 @@ struct ConnectionContext<'a> {
 }
 
 fn reserve_channel(
-    channels: &Mutex<ConnectionChannels>,
+    control: &Arc<ConnectionControl>,
+    channels: &Arc<Mutex<ConnectionChannels>>,
     id: u64,
     target: ChannelTarget,
-) -> Result<(), ApiError> {
+) -> Result<ChannelHandle, ApiError> {
     let mut state = channels
         .lock()
         .map_err(|_poisoned| ApiError::from(CoreError::LockPoisoned))?;
@@ -1260,15 +1312,23 @@ fn reserve_channel(
     if state.entries.len() >= MAX_ATTACHED_CHANNELS {
         return Err(CoreError::invalid("Too many live views on this connection.").into());
     }
+    state.last_reservation += 1;
+    let reservation = state.last_reservation;
     let _previous = state.entries.insert(
         id,
         Channel {
+            reservation,
             target,
             token: None,
             ended: false,
         },
     );
-    Ok(())
+    Ok(ChannelHandle {
+        id,
+        reservation,
+        control: Arc::clone(control),
+        channels: Arc::clone(channels),
+    })
 }
 
 /// Attaches channel `id` to `target` on a worker, since attaching a session
@@ -1277,16 +1337,14 @@ fn attach_channel(ctx: &mut ConnectionContext<'_>, id: u64, target: ChannelTarge
     if ctx.authed.control.is_disconnected() {
         return;
     }
-    if let Err(error) = reserve_channel(ctx.channels, id, target) {
-        ctx.authed
-            .control
-            .push_message(ServerMessage::Error { id, error });
-        return;
-    }
-    let channel = ChannelHandle {
-        id,
-        control: Arc::clone(&ctx.authed.control),
-        channels: Arc::clone(ctx.channels),
+    let channel = match reserve_channel(&ctx.authed.control, ctx.channels, id, target) {
+        Ok(channel) => channel,
+        Err(error) => {
+            ctx.authed
+                .control
+                .push_message(ServerMessage::Error { id, error });
+            return;
+        }
     };
     let worker_channel = channel.clone();
     let core = Arc::clone(ctx.core);
@@ -1679,17 +1737,10 @@ fn run_authenticated_connection(
             InboundStep::Drained => {}
         }
 
-        // With the socket full, only its becoming writable makes progress.
-        if authed.control.is_disconnected() || (!need_write_flush && authed.control.has_pending()) {
-            continue;
-        }
-
-        if need_write_flush {
-            match ws.flush() {
-                Ok(()) => need_write_flush = false,
-                Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
+        match before_poll(&mut ws, &authed.control, &mut need_write_flush) {
+            BeforePoll::Wait => {}
+            BeforePoll::GoAgain => continue,
+            BeforePoll::CloseConnection => break,
         }
 
         let tcp_flags = if need_write_flush {
@@ -1814,6 +1865,80 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "empty continuation flood was not bounded promptly: {elapsed:?}"
         );
+    }
+
+    fn test_control() -> (Arc<ConnectionControl>, UnixStream) {
+        let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        let control = ConnectionControl::new(DeviceId::generate(), "hash".to_owned(), wake_tx);
+        (Arc::new(control), wake_rx)
+    }
+
+    fn test_core(dir: &std::path::Path) -> Core {
+        let tools = crate::tools::env::ToolPaths::from_path_env(
+            "/usr/bin:/bin",
+            crate::tools::env::PathSource::Fallback,
+            None,
+        );
+        let mut deps = crate::CoreDeps::system(tools, dir.to_path_buf());
+        deps.default_device_name = Some("Laptop".to_owned());
+        Core::open_in_memory(deps).unwrap()
+    }
+
+    #[test]
+    fn messages_left_when_the_socket_drains_are_sent_before_waiting() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect(addr).unwrap();
+            tungstenite::client(format!("ws://{addr}/"), stream)
+                .unwrap()
+                .0
+        });
+        let (server_stream, _) = listener.accept().unwrap();
+        let bounded = HandshakeDeadlineStream::new(
+            server_stream,
+            Instant::now() + Duration::from_secs(10),
+            MAX_HANDSHAKE_RAW_BYTES,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut ws = tungstenite::accept_with_config(bounded, Some(ws_config())).unwrap();
+        let _client = client.join().unwrap();
+
+        // The socket was full, so this stayed queued. It has room again now.
+        let (control, _wake_rx) = test_control();
+        control.push_message(ServerMessage::SessionAttached { id: 1 });
+        let mut need_write_flush = true;
+
+        assert!(matches!(
+            before_poll(&mut ws, &control, &mut need_write_flush),
+            BeforePoll::GoAgain
+        ));
+        assert!(!need_write_flush);
+    }
+
+    #[test]
+    fn a_detached_channel_cannot_touch_the_one_that_reuses_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(dir.path());
+        let (control, _wake_rx) = test_control();
+        let channels = Arc::new(Mutex::new(ConnectionChannels::default()));
+        let target = ChannelTarget::Terminal(TerminalId::generate());
+        let reserve = || reserve_channel(&control, &channels, 1, target).unwrap();
+
+        let old = reserve();
+        old.remove();
+        let new = reserve();
+
+        assert!(!old.is_open());
+        assert!(!old.end());
+        assert!(!old.finish_attach(&core, target, 1));
+        old.remove();
+
+        assert!(new.is_open());
+        assert!(new.finish_attach(&core, target, 2));
+        assert!(!old.end());
+        assert!(new.end());
+        assert!(!new.is_open());
     }
 
     fn read_server_message(ws: &mut WebSocket<TcpStream>) -> ServerMessage {
