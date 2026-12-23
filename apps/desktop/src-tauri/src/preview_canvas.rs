@@ -967,6 +967,7 @@ mod tests {
             repository_id: Some(repository.id),
             parent_id: None,
             source: None,
+            kind: None,
             local_checkout: false,
         }) else {
             panic!("expected a stream");

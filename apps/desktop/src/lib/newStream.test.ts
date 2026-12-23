@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   defaultNewStreamRepository,
   isNew,
+  isUntouched,
   madeStreams,
   markNew,
   subscribeNew,
@@ -39,5 +40,25 @@ describe("made with New stream", () => {
     stop();
     markNew("after-stop");
     expect(seen.map((made) => made.has("made-then-left"))).toEqual([true, false]);
+  });
+});
+
+describe("isUntouched", () => {
+  const empty = (title: string, intent = "") => ({
+    summary: { stream: { title, intent, note: null } },
+    links: [],
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    environment: null,
+    pullRequest: null,
+  });
+
+  it("counts a title as something put in, like context", () => {
+    expect(isUntouched(empty("Untitled stream"))).toBe(true);
+    expect(isUntouched(empty(""))).toBe(true);
+    // A title is enough to archive rather than discard it.
+    expect(isUntouched(empty("Hello moto"))).toBe(false);
+    expect(isUntouched(empty("Untitled stream", "Imports fail"))).toBe(false);
   });
 });

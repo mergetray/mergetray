@@ -317,6 +317,11 @@ pub enum Action {
         source: Option<SourceInput>,
         /// Work in the repository's local checkout instead of a worktree of its own.
         local_checkout: bool,
+        /// Omitted, a stream is an Issue, unless it comes from a linked
+        /// GitHub issue or sits under an Issue: those are Delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        kind: Option<crate::domain::StreamKind>,
     },
     /// Idempotently create or return the hidden singleton Oracle system stream.
     EnsureOracleStream,
@@ -553,6 +558,14 @@ pub enum Action {
     SetWorkType {
         stream_id: StreamId,
         work_type: String,
+    },
+    /// Make the stream an Issue, which plans, or a Delivery, which builds.
+    /// Delivery → Issue is refused once the stream has commits ahead of its
+    /// base, uncommitted changes or a pull request, or while it's building:
+    /// that work ships from a Delivery stream.
+    SetStreamKind {
+        stream_id: StreamId,
+        kind: crate::domain::StreamKind,
     },
     /// Link another external source to an existing stream, such as a second
     /// issue that will be solved in the same pull request. The first issue a
@@ -817,6 +830,13 @@ pub enum Action {
         provider: SessionProvider,
         model: Option<String>,
         effort: Option<String>,
+        /// The person's own message, from the new-session composer. Empty
+        /// plans from the stream's intent alone.
+        #[serde(default)]
+        prompt: String,
+        /// Existing local files to include with the person's message.
+        #[serde(default)]
+        files: Vec<String>,
     },
     /// An agent in the stream says it's about to change code: ends Planning
     /// and moves an attached workflow from Planning to Build. Agents only.
@@ -833,6 +853,21 @@ pub enum Action {
         provider: SessionProvider,
         rows: u16,
         cols: u16,
+        /// A model id; None uses the provider's configured default.
+        model: Option<String>,
+        /// A reasoning effort; None uses the provider's default.
+        effort: Option<String>,
+    },
+    /// Build an Issue's plan: create a Delivery sub-stream titled "BUILD: "
+    /// and the Issue's title, with its repository and plan, and start
+    /// building there. The Issue keeps planning.
+    StartDelivery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        /// The Issue.
+        stream_id: StreamId,
+        provider: SessionProvider,
         /// A model id; None uses the provider's configured default.
         model: Option<String>,
         /// A reasoning effort; None uses the provider's default.
@@ -1358,6 +1393,7 @@ impl Action {
             | Self::DiscardStream { .. }
             | Self::SetNote { .. }
             | Self::SetWorkType { .. }
+            | Self::SetStreamKind { .. }
             | Self::LinkSource { .. }
             | Self::UnlinkSource { .. }
             | Self::RefreshSource { .. }
@@ -1396,6 +1432,7 @@ impl Action {
             | Self::StartPlanning { .. }
             | Self::StartBuilding { .. }
             | Self::StartStreamWork { .. }
+            | Self::StartDelivery { .. }
             | Self::StartIssueWork { .. }
             | Self::RespondToIssueComment { .. }
             | Self::SetSourcesRead { .. }
@@ -1581,6 +1618,9 @@ pub enum ActionOutcome {
     WorkTypeSet {
         stream: Stream,
     },
+    StreamKindSet {
+        stream: Stream,
+    },
     /// The context doc's text or its waiting proposals changed.
     ContextChanged {
         stream: Stream,
@@ -1761,6 +1801,7 @@ impl ActionOutcome {
             | Self::ChangesCommitted { stream, .. }
             | Self::NoteSet { stream }
             | Self::WorkTypeSet { stream }
+            | Self::StreamKindSet { stream }
             | Self::ContextChanged { stream, .. }
             | Self::AgentContextEdited { stream, .. }
             | Self::ContextCommentsChanged { stream, .. }
@@ -1872,6 +1913,7 @@ impl ActionOutcome {
             | Self::AttentionSet { .. }
             | Self::NoteSet { .. }
             | Self::WorkTypeSet { .. }
+            | Self::StreamKindSet { .. }
             | Self::ContextChanged { .. }
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }

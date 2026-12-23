@@ -44,6 +44,16 @@ export function setMockStepMillis(millis: number) {
   CHECK_MILLIS = Math.round(millis / 2);
 }
 
+/** As in the core (`attached_view::mid_sentence`): "Build" reads "build"
+ *  inside a label; acronyms and names keep their capitals. */
+function midSentence(label: string): string {
+  const firstWord = label.split(/\s+/)[0] ?? "";
+  const first = firstWord.charAt(0);
+  const rest = firstWord.slice(1);
+  if (rest === "" || first === first.toLowerCase() || rest !== rest.toLowerCase()) return label;
+  return first.toLowerCase() + label.slice(1);
+}
+
 function agent(purpose?: AgentTaskKind, instructions = "Carry out this step."): NodeBody {
   return {
     kind: "agent_task",
@@ -604,6 +614,7 @@ export function createAttachedWorkflowsMock(
     activeRules: readonly RuleId[],
     interruptActions: readonly StreamWorkflowAction[],
     hasContext: boolean,
+    issue: { openDelivery: string | null } | null,
   ): StreamWorkflowAction[] {
     const actions: StreamWorkflowAction[] = [...interruptActions];
     if (run === null || !isActiveRun(run)) {
@@ -640,6 +651,43 @@ export function createAttachedWorkflowsMock(
       return actions;
     }
 
+    // As in the core: an Issue stays at Planning wherever its run is. It
+    // builds in a Delivery sub-stream (Build it now), or opens the one
+    // already under way (Open build).
+    if (issue !== null) {
+      if (!hasContext) return actions;
+      const nodeId = cursorOf(run) ?? "planning";
+      const source = { kind: "flow_step" as const, nodeId };
+      actions.push(
+        issue.openDelivery !== null
+          ? {
+              id: `flow:${nodeId}:open_build`,
+              label: "Open build",
+              source,
+              action: { kind: "open_stream", name: "Open build", streamId: issue.openDelivery },
+              primary: true,
+              unavailable: null,
+              provider: null,
+            }
+          : {
+              id: `flow:${nodeId}:build`,
+              label: "Build it now",
+              source,
+              action: runCta("Build it now", {
+                type: "start_delivery",
+                streamId,
+                provider: defaultAgent,
+                model: null,
+                effort: null,
+              }),
+              primary: true,
+              unavailable: null,
+              provider: defaultAgent,
+            },
+      );
+      return actions;
+    }
+
     const cursor = cursorOf(run);
     const currentNode =
       cursor === null ? undefined : run.definition.nodes.find((n) => n.id === cursor);
@@ -665,22 +713,6 @@ export function createAttachedWorkflowsMock(
               provider: defaultAgent,
               rows: 0,
               cols: 0,
-              model: null,
-              effort: null,
-            }),
-            primary: false,
-            unavailable: null,
-            provider: defaultAgent,
-          });
-          // Plan leaves the run at Planning, so Build it stays the main button.
-          actions.push({
-            id: `flow:${currentNode.id}:plan`,
-            label: "Plan",
-            source,
-            action: runCta("Plan", {
-              type: "start_planning",
-              streamId,
-              provider: defaultAgent,
               model: null,
               effort: null,
             }),
@@ -748,9 +780,12 @@ export function createAttachedWorkflowsMock(
         case "direct_action": {
           actions.push({
             id: `flow:${currentNode.id}:start`,
-            label: `Run ${currentNode.label}`,
+            label: `Run ${midSentence(currentNode.label)}`,
             source,
-            action: runCta(`Run ${currentNode.label}`, choose({ kind: "start", agent: null })),
+            action: runCta(
+              `Run ${midSentence(currentNode.label)}`,
+              choose({ kind: "start", agent: null }),
+            ),
             primary: false,
             unavailable: null,
             provider: null,
@@ -966,6 +1001,8 @@ export function createAttachedWorkflowsMock(
       activeRules: readonly RuleId[] = [],
       interruptActions: readonly StreamWorkflowAction[] = [],
       hasContext = true,
+      issue = false,
+      openDelivery: string | null = null,
     ): AttachedWorkflowView {
       const run = runs.get(streamId) ?? null;
       if (run !== null) followPull(run);
@@ -985,7 +1022,7 @@ export function createAttachedWorkflowsMock(
         run: run === null ? null : structuredClone(run),
         now: nowLabel,
         buildAction:
-          active && currentBody?.kind === "planning"
+          active && !issue && currentBody?.kind === "planning"
             ? {
                 type: "start_stream_work",
                 streamId,
@@ -1019,6 +1056,7 @@ export function createAttachedWorkflowsMock(
           activeRules,
           interruptActions,
           hasContext,
+          issue ? { openDelivery } : null,
         ),
       };
     },

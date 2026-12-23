@@ -5,10 +5,11 @@ import type { StreamId } from "../bindings/StreamId";
 import { canChangeRepository, repositoryLabel } from "../lib/repository";
 import { ErrorNotice } from "./ErrorNotice";
 import { Menu, type MenuEntry } from "./Menu";
+import { StreamKindProp } from "./StreamKindProp";
 import { WorkType } from "./WorkType";
 
 /**
- * The stream's properties under its title: repository, type and parent.
+ * The stream's properties under its title: repository, type, label and parent.
  * Parent: open it, or make this a sub-stream
  * of another open stream, or a top-level one. A stream can't go under itself
  * or its own sub-streams.
@@ -111,6 +112,7 @@ export function StreamParent({
           </span>
         </span>
       )}
+      <StreamKindProp detail={detail} dispatch={dispatch} />
       <WorkType key={stream.id} stream={stream} />
       <span className="doc-prop">
         <span className="doc-prop-key">Parent</span>

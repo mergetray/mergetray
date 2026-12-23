@@ -52,6 +52,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_update_channel.sql"),
     include_str!("migrations/0022_prepare_pr_only_drafts.sql"),
     include_str!("migrations/0023_queued_message_send_state.sql"),
+    include_str!("migrations/0024_stream_kind.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -793,7 +794,7 @@ pub(crate) fn delete_repository(
 
 // ---- streams -----------------------------------------------------------------
 
-pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id";
+pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id, kind";
 
 pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
     let attention: Attention = row.get(6)?;
@@ -832,14 +833,15 @@ pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
         woken_at: row.get(18)?,
         work_type: row.get(19)?,
         device_id: row.get(20)?,
+        kind: row.get(21)?,
     })
 }
 
 pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), CoreError> {
     let _rows = conn.execute(
         "INSERT INTO streams (id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at,
-             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             stream.id,
             stream.repository_id,
@@ -859,7 +861,8 @@ pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.snooze_scope,
             stream.woken_at,
             stream.work_type,
-            stream.device_id
+            stream.device_id,
+            stream.kind
         ],
     )?;
     Ok(())
@@ -870,7 +873,7 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
         "UPDATE streams SET title = ?2, intent = ?3, attention = ?4, snoozed_until = ?5, updated_at = ?6,
              snoozed_at = ?7, note = ?8, noted_at = ?9, repository_id = ?10, parent_id = ?11,
              parent_relation = ?12, closure_reason = ?13, closed_at = ?14, closed_by = ?15,
-             snooze_scope = ?16, woken_at = ?17, work_type = ?18
+             snooze_scope = ?16, woken_at = ?17, work_type = ?18, kind = ?19
          WHERE id = ?1",
         params![
             stream.id,
@@ -890,7 +893,8 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.closure.as_ref().and_then(|c| c.closed_by),
             stream.snooze_scope,
             stream.woken_at,
-            stream.work_type
+            stream.work_type,
+            stream.kind
         ],
     )?;
     Ok(())

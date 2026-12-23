@@ -83,7 +83,7 @@ export function takeNew(streamId: string): boolean {
 
 /** What a stream holds, as far as deciding whether anyone has put anything in it. */
 interface StreamContents {
-  summary: { stream: Pick<Stream, "intent" | "note"> };
+  summary: { stream: Pick<Stream, "title" | "intent" | "note"> };
   links: readonly unknown[];
   sessions: readonly unknown[];
   terminals: readonly unknown[];
@@ -92,10 +92,11 @@ interface StreamContents {
   pullRequest: unknown;
 }
 
-/** Nothing in it yet: no context, issue, note, worktree, session, terminal, pull request, or sub-stream. A title doesn't count. */
+/** Nothing in it yet: no title, context, issue, note, worktree, session, terminal, pull request, or sub-stream. */
 export function isUntouched(detail: StreamContents): boolean {
   const { stream } = detail.summary;
   return (
+    (stream.title.trim() === "" || stream.title === "Untitled stream") &&
     stream.intent.trim() === "" &&
     stream.note === null &&
     detail.links.length === 0 &&

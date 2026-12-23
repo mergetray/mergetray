@@ -135,6 +135,7 @@ function makeDetail(
       turns: 1,
       pendingApprovals: 0,
       reviewed: false,
+      planning: false,
     })),
     context: {
       ...base.context,

@@ -117,6 +117,7 @@ fn create_stream_action(title: &str) -> Action {
         repository_id: None,
         parent_id: None,
         source: None,
+        kind: None,
         local_checkout: false,
     }
 }

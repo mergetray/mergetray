@@ -586,6 +586,58 @@ fn automatic_agent_review_waits_for_its_turn_while_the_offer_stays() {
 }
 
 #[test]
+fn an_issue_never_starts_an_automatic_state_action() {
+    use mergetray_core::domain::StreamKind;
+    let h = harness();
+    let fixture = h.register_clone("state-action-issue");
+    let repo = fixture.repository;
+    let mut definition = h.create_workflow(Some(repo)).definition;
+    definition.name = "Auto local review".to_owned();
+    definition.target = WorkflowTarget::TriggerStream;
+    definition.nodes.clear();
+    definition.edges.clear();
+    definition.attached = Some(AttachedWorkflow {
+        start: None,
+        nodes: BTreeMap::new(),
+        loops: BTreeMap::new(),
+        state_actions: vec![state_rule(
+            "auto-local-review",
+            RuleId::LocalReviewAvailable,
+            true,
+            None,
+            "Local review",
+            "reply reviewed",
+        )],
+    });
+    h.edit_current(definition.clone());
+    approve(&h, definition.id);
+
+    let steps_as = |kind: StreamKind| {
+        let stream = h.create("Importer", Some(repo), None);
+        let (environment, _) = h.ensure(stream).unwrap();
+        attach(&h, stream, definition.id).unwrap();
+        let _set = h
+            .dispatch(Action::SetStreamKind {
+                stream_id: stream,
+                kind,
+            })
+            .unwrap();
+        // An agent planning an Issue can still leave a commit behind.
+        let _tip = commit(Path::new(&environment.path), "notes");
+        assert_eq!(
+            h.detail(stream).summary.readiness.rule,
+            RuleId::LocalReviewAvailable
+        );
+        for _ in 0..3 {
+            let _pass = h.core.run_workflows();
+        }
+        h.detail(stream).attached_workflow.run.unwrap().steps.len()
+    };
+    assert_eq!(steps_as(StreamKind::Delivery), 1);
+    assert_eq!(steps_as(StreamKind::Issue), 0);
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "verifies migration cleanup, shipped Teammate PR auto-attach, and dual repo defaults"

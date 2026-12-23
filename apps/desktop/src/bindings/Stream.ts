@@ -6,6 +6,7 @@ import type { RepositoryId } from "./RepositoryId";
 import type { SnoozeScope } from "./SnoozeScope";
 import type { StreamClosure } from "./StreamClosure";
 import type { StreamId } from "./StreamId";
+import type { StreamKind } from "./StreamKind";
 import type { StreamNote } from "./StreamNote";
 import type { StreamOrigin } from "./StreamOrigin";
 import type { Timestamp } from "./Timestamp";
@@ -44,11 +45,16 @@ wokenAt: Timestamp | null,
  */
 note: StreamNote | null, 
 /**
- * What the person calls this kind of work, such as Epic or Issue. A
- * label only: every stream works the same whatever it's called.
+ * The person's label for this work, such as Epic or Project. A label
+ * only: unlike `kind`, it changes nothing about how the stream works.
  * Missing from records logged earlier.
  */
 workType: string | null, 
+/**
+ * Delivery builds; Issue plans. Missing from records logged earlier,
+ * which were all Delivery.
+ */
+kind: StreamKind, 
 /**
  * The device that created this stream. `None` for streams created before
  * device identity was recorded, which belong to the local device.

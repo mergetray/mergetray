@@ -434,6 +434,92 @@ fn a_restart_never_repeats_an_agent_step_on_its_own() {
     assert_eq!(visits(&run(&h, stream), "build"), 2);
 }
 
+/// A step MergeTray stopped offers to run it again, never to skip past it:
+/// a person who's done with the work archives the stream.
+#[test]
+fn a_stopped_step_offers_only_to_run_it_again() {
+    let mut h = harness();
+    let database = h.worktrees.path().join("attached-no-move-on.sqlite");
+    tasks::reopen(&mut h, &database);
+    let fixture = h.register_clone("attached-no-move-on");
+    let repo = fixture.repository;
+    let stream = h.create("Restart mid-build", Some(repo), None);
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![
+            agent("build", "hang", Stage::Build, true, true),
+            agent("respond", "reply fixed", Stage::PullRequest, true, false),
+        ]),
+    );
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let session = working(&h, stream, "build");
+
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    let interrupted = run(&h, stream);
+    assert_eq!(interrupted.steps.last().unwrap().status, Step::Interrupted);
+    let detail = interrupted.detail().unwrap();
+    assert!(detail.ends_with("then run it again."), "{detail}");
+
+    let actions = h.detail(stream).attached_workflow.actions;
+    let labels: Vec<_> = actions.iter().map(|action| action.label.as_str()).collect();
+    assert!(
+        labels.iter().any(|label| label.ends_with(" again")),
+        "{labels:?}"
+    );
+    assert!(!labels.contains(&"Move on"), "{labels:?}");
+    assert!(
+        !actions.iter().any(|action| action.id.ends_with(":skip")),
+        "{labels:?}"
+    );
+
+    // The agent left changes behind. The stopped step still speaks for the
+    // stream, not "Review changes before creating a pull request", even
+    // after another restart.
+    let (environment, _) = h.ensure(stream).unwrap();
+    std::fs::write(
+        Path::new(&environment.path).join("partial.txt"),
+        "half done",
+    )
+    .unwrap();
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+
+    // Continuing the stopped step's session hands it to the person. When
+    // that session is stopped too, its work isn't ready for review: the
+    // interrupted session is next, not "Review changes before creating a
+    // pull request".
+    let _sent = h.follow_up(session, "hang").unwrap();
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    let readiness = h.detail(stream).summary.readiness;
+    assert_eq!(readiness.rule, RuleId::SessionInterrupted, "{readiness:#?}");
+    assert!(
+        !readiness
+            .explanation
+            .candidates
+            .iter()
+            .any(|candidate| candidate.rule == RuleId::LocalReviewAvailable),
+        "{readiness:#?}"
+    );
+}
+
 #[test]
 fn switching_during_a_step_lets_it_finish_and_starts_at_the_stage_it_reached() {
     let h = harness();
@@ -675,6 +761,7 @@ fn automatic_steps_cannot_reach_past_their_worktree() {
             parent_id: Some(stream),
             source: None,
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         },
         Action::StartStreamWork {
             approval_level: None,
@@ -1299,6 +1386,8 @@ fn step_session_from_reuses_planning_and_earlier_step_sessions() {
             model: None,
             effort: None,
             approval_level: None,
+            prompt: String::new(),
+            files: Vec::new(),
         })
         .unwrap()
     else {

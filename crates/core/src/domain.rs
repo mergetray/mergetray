@@ -126,6 +126,18 @@ text_enum!(
 );
 
 text_enum!(
+    /// What a stream is for. Delivery builds and ships a change; Issue
+    /// documents a problem or writes a plan, and its Delivery sub-streams
+    /// build it.
+    #[derive(Default)]
+    StreamKind {
+        Issue => "issue",
+        #[default]
+        Delivery => "delivery",
+    }
+);
+
+text_enum!(
     /// Whether a link is the stream's origin or merely related.
     LinkRole {
         Origin => "origin",
@@ -261,11 +273,15 @@ pub struct Stream {
     pub woken_at: Option<Timestamp>,
     /// The person's reminder to themselves, until they clear it.
     pub note: Option<StreamNote>,
-    /// What the person calls this kind of work, such as Epic or Issue. A
-    /// label only: every stream works the same whatever it's called.
+    /// The person's label for this work, such as Epic or Project. A label
+    /// only: unlike `kind`, it changes nothing about how the stream works.
     /// Missing from records logged earlier.
     #[serde(default)]
     pub work_type: Option<String>,
+    /// Delivery builds; Issue plans. Missing from records logged earlier,
+    /// which were all Delivery.
+    #[serde(default)]
+    pub kind: StreamKind,
     /// The device that created this stream. `None` for streams created before
     /// device identity was recorded, which belong to the local device.
     #[serde(default)]

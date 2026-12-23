@@ -1650,6 +1650,8 @@ fn planning_does_not_reuse_a_session_that_addressed_selected_threads() {
         provider: SessionProvider::Codex,
         model: None,
         effort: None,
+        prompt: String::new(),
+        files: Vec::new(),
     });
     assert_ne!(
         addressing, planning,

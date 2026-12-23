@@ -120,13 +120,25 @@ destructive and open-world hints describe tools to clients and grant no rights.
   control observation sessions, resolve approvals or answer questions, or
   request Full access explicitly.
 - Stream metadata and organization (`rename_stream`, `set_stream_note`,
-  `set_stream_work_type`, `set_stream_involvement`, `attach_issue`,
+  `set_stream_work_type`, `set_stream_kind`, `set_stream_involvement`, `attach_issue`,
   `unlink_issue`, `move_stream`, `set_stream_parent`, `set_stream_attention`,
   `mark_stream_read`, `discard_stream`) route through core actions with the same
   subtree-by-default scoping. Reparenting to top-level requires
   `allow_cross_stream_orchestration_mcp`, a session cannot discard its own
   stream, and `Action::EditStream { intent: Some(_) }` remains human-only so
-  context edits stay on `edit_context`.
+  context edits stay on `edit_context`. `set_stream_kind` refuses Delivery →
+  Issue once the stream has commits ahead of its base, uncommitted changes
+  or a pull request, or while a workflow step or non-Plan session is working;
+  `get_stream` and `list_streams` report `kind` beside the free-text
+  `workType` label. An Issue stream never builds: `start_building` (and
+  `StartStreamWork`/`StartIssueWork` from any actor) is refused with "Issue
+  streams plan; create a Delivery sub-stream to build", and a chat or Plan session's
+  brief tells it to plan and use `create_child_stream` instead. A new stream
+  is an Issue unless it comes from a linked GitHub issue or sits under an
+  Issue; `create_stream`/`create_child_stream` create a Delivery stream unless
+  given `kind: "issue"`, so `start_session` can build it later, and refuse
+  `startWork` with `kind: "issue"`. Linking an issue (`attach_issue`) or
+  attaching a pull request turns an Issue stream into a Delivery.
 - Workflow runs via MCP require `allow_workflow_runs_mcp`. Agents can start
   only enabled/approved routines and stream workflows, cannot start, retry, or
   cancel workflows that use Full access, and cannot answer human review gates

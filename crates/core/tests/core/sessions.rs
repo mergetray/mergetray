@@ -177,6 +177,7 @@ fn a_session_starts_in_the_worktree_with_the_streams_brief() {
             parent_id: Some(parent),
             source: Some(SourceInput::GithubIssue { issue: issue(12) }),
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .unwrap()
     {
