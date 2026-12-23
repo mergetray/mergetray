@@ -2399,6 +2399,7 @@ dependencies = [
  "jsonschema",
  "libproc",
  "mergetray-core",
+ "mergetray-types",
  "nix 0.32.0",
  "portable-pty",
  "rlimit",
@@ -2446,6 +2447,17 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "mergetray-types"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "ts-rs",
  "uuid",
 ]
 
