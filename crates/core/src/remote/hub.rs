@@ -618,6 +618,8 @@ mod tests {
 
     fn test_control() -> (ConnectionControl, UnixStream) {
         let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        // As in the host: unread wake-ups must not block a sender.
+        wake_tx.set_nonblocking(true).unwrap();
         let control = ConnectionControl::new(DeviceId::generate(), "hash".to_owned(), wake_tx);
         (control, wake_rx)
     }

@@ -1868,7 +1868,7 @@ mod tests {
     }
 
     fn test_control() -> (Arc<ConnectionControl>, UnixStream) {
-        let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        let (wake_tx, wake_rx) = nonblocking_wake_pair().unwrap();
         let control = ConnectionControl::new(DeviceId::generate(), "hash".to_owned(), wake_tx);
         (Arc::new(control), wake_rx)
     }
