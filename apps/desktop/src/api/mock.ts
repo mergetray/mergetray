@@ -4257,6 +4257,29 @@ function execute(action: Action, notify = true): ActionOutcome {
           source,
           createdAt: now,
         };
+        // The first issue brings a stream that hasn't started to its repository.
+        const target =
+          source.kind === "github_issue"
+            ? repositories.find(
+                ({ repository: { repo } }) =>
+                  repo !== null &&
+                  `${repo.owner}/${repo.name}`.toLowerCase() ===
+                    `${source.issue.repo.owner}/${source.issue.repo.name}`.toLowerCase(),
+              )
+            : undefined;
+        const from = stream.repositoryId;
+        if (
+          target !== undefined &&
+          target.repository.id !== from &&
+          !links.some((l) => l.streamId === stream.id) &&
+          !environments.has(stream.id) &&
+          !mockPulls.some((pull) => pull.streamId === stream.id) &&
+          !mockSessions.some((m) => m.session.streamId === stream.id)
+        ) {
+          stream.repositoryId = target.repository.id;
+          attachedMock.moved(stream.id, target.repository.id);
+          emit(actionId, stream, { type: "stream_moved", from, to: target.repository.id }, now);
+        }
         links.push(link);
         stream.updatedAt = now;
         emit(

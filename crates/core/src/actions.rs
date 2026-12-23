@@ -555,7 +555,9 @@ pub enum Action {
         work_type: String,
     },
     /// Link another external source to an existing stream, such as a second
-    /// issue that will be solved in the same pull request.
+    /// issue that will be solved in the same pull request. The first issue a
+    /// person links moves a stream that hasn't started work to the issue's
+    /// repository, when it's registered.
     LinkSource {
         stream_id: StreamId,
         source: SourceInput,

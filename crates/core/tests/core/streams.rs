@@ -248,6 +248,117 @@ fn a_stream_can_link_several_issues_but_each_only_once() {
     );
 }
 
+fn link_issue(h: &Harness, actor: Actor, stream_id: StreamId, issue: IssueRef) -> Stream {
+    let source = SourceInput::GithubIssue { issue };
+    match h
+        .core
+        .dispatch(actor, Action::LinkSource { stream_id, source })
+        .unwrap()
+    {
+        ActionOutcome::SourceLinked { stream, .. } => stream,
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+fn start_codex(h: &Harness, stream_id: StreamId) -> mergetray_core::sessions::Session {
+    match h
+        .dispatch(Action::StartSession {
+            approval_level: None,
+            execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
+            provider: mergetray_core::sessions::SessionProvider::Codex,
+            stream_id,
+            prompt: "reply hello".to_owned(),
+            files: Vec::new(),
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    {
+        ActionOutcome::SessionStarted { session, .. } => *session,
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+#[test]
+fn linking_the_first_issue_moves_an_unstarted_stream_to_its_repository() {
+    let mut h = harness();
+    let widgets = h.register("https://github.com/acme/widgets");
+    let gadgets = h.register("https://github.com/acme/gadgets");
+    let other = |name: &str| IssueRef {
+        repo: RepoRef::new("acme", name).unwrap(),
+        number: 7,
+    };
+    h.github.add_issue(&issue(12), "Checkout crashes");
+    h.github.add_issue(&other("gadgets"), "Gadget jams");
+    h.github.add_issue(&other("unregistered"), "Elsewhere");
+
+    // From another repository, or from none.
+    for from in [Some(gadgets), None] {
+        let id = h.create("Untitled", from, None);
+        let stream = link_issue(&h, Actor::Human, id, issue(12));
+        assert_eq!(stream.repository_id, Some(widgets));
+        let detail = h.detail(id);
+        assert_eq!(detail.summary.stream.repository_id, Some(widgets));
+        assert!(detail.attached_workflow.run.is_some());
+        assert!(detail.events.iter().any(|event| matches!(
+            event.payload,
+            EventPayload::StreamMoved { from: was, to } if was == from && to == Some(widgets)
+        )));
+
+        // A second issue leaves the repository alone.
+        let stream = link_issue(&h, Actor::Human, id, other("gadgets"));
+        assert_eq!(stream.repository_id, Some(widgets));
+    }
+
+    // Already there: nothing moves.
+    let there = h.create("There", Some(widgets), None);
+    let _stream = link_issue(&h, Actor::Human, there, issue(12));
+    assert!(
+        !h.detail(there)
+            .events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::StreamMoved { .. }))
+    );
+
+    // MergeTray doesn't have the issue's repository.
+    let unmatched = h.create("Unmatched", Some(gadgets), None);
+    let stream = link_issue(&h, Actor::Human, unmatched, other("unregistered"));
+    assert_eq!(stream.repository_id, Some(gadgets));
+
+    // An agent chooses repositories itself, with its own move.
+    let root = h.create("Agent", None, None);
+    let session = start_codex(&h, root);
+    let child = h.create("Child", Some(gadgets), Some(root));
+    let actor = Actor::Agent {
+        session_id: session.id,
+    };
+    let stream = link_issue(&h, actor, child, issue(12));
+    assert_eq!(stream.repository_id, Some(gadgets));
+}
+
+#[test]
+fn linking_an_issue_leaves_a_started_stream_in_its_repository() {
+    let mut h = harness();
+    let _widgets = h.register("https://github.com/acme/widgets");
+    let fixture = h.register_clone("started");
+    let started = fixture.repository;
+    h.github.add_issue(&issue(12), "Checkout crashes");
+    let id = h.create("Started", Some(started), None);
+    let _environment = h
+        .dispatch(Action::EnsureEnvironment { stream_id: id })
+        .unwrap();
+
+    let stream = link_issue(&h, Actor::Human, id, issue(12));
+    assert_eq!(stream.repository_id, Some(started));
+    assert_eq!(h.detail(id).links.len(), 1);
+
+    // A session without a repository has started too.
+    let idea = h.create("Idea", None, None);
+    let _session = start_codex(&h, idea);
+    let stream = link_issue(&h, Actor::Human, idea, issue(12));
+    assert_eq!(stream.repository_id, None);
+}
+
 #[test]
 fn a_comment_after_linking_needs_you_until_answered_done_or_snoozed() {
     let mut h = harness();
