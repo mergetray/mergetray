@@ -273,7 +273,7 @@ function recordActionOutcome(
   } else if (outcome.type === "terminal_opened" || outcome.type === "terminal_closed") {
     if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
     if (setMapEntry(registry.terminals, outcome.terminal.id, deviceId)) changed = true;
-  } else if (outcome.type === "pull_request_recorded") {
+  } else if (outcome.type === "pull_request_recorded" || outcome.type === "pull_request_updated") {
     if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
     if (setMapEntry(registry.pullRequests, outcome.pullRequest.id, deviceId)) changed = true;
   } else if (outcome.type === "review_comments_changed") {

@@ -1010,11 +1010,15 @@ pub enum Action {
     },
     /// Bring the stream's open pull request up to date with its worktree:
     /// commit every uncommitted file with this message, then push. With
-    /// nothing uncommitted, it only pushes.
+    /// nothing uncommitted, it only pushes. Once the push succeeds, it posts
+    /// what's pending on the GitHub threads the person saw listed
+    /// (`reply_comment_ids`); a failure there doesn't undo the push.
     UpdatePullRequest {
         stream_id: StreamId,
         title: String,
         body: String,
+        #[serde(default)]
+        reply_comment_ids: Vec<crate::ids::ReviewCommentId>,
     },
     /// Merge the stream's pull request on GitHub. Without a method, it uses
     /// the repository's preferred one; a method given becomes the preference.
@@ -1726,6 +1730,13 @@ pub enum ActionOutcome {
         /// What changed since the previous snapshot; empty when newly attached.
         changes: Vec<PullRequestChange>,
     },
+    /// Its commits are pushed. `replies_error` says why the review replies
+    /// that go with them weren't all posted.
+    PullRequestUpdated {
+        stream: Stream,
+        pull_request: Box<PullRequest>,
+        replies_error: Option<Box<crate::error::ApiError>>,
+    },
     WorktreeRemoved {
         repository: Repository,
         path: String,
@@ -1818,7 +1829,8 @@ impl ActionOutcome {
             | Self::SessionStarted { stream, .. }
             | Self::SessionUpdated { stream, .. }
             | Self::SessionMessageQueued { stream, .. }
-            | Self::PullRequestRecorded { stream, .. } => (Some(stream), None),
+            | Self::PullRequestRecorded { stream, .. }
+            | Self::PullRequestUpdated { stream, .. } => (Some(stream), None),
             Self::ParentSet { streams } => (streams.first(), None),
             Self::RepositoryRegistered { repository }
             | Self::RepositoryRemoved { repository, .. }
@@ -1938,6 +1950,7 @@ impl ActionOutcome {
             | Self::SessionMessageQueued { .. }
             | Self::SessionSuggestion { .. }
             | Self::PullRequestRecorded { .. }
+            | Self::PullRequestUpdated { .. }
             | Self::WorktreeRemoved { .. }
             | Self::WorktreesPruned { .. }
             | Self::WorktreesCleanedUp { .. }

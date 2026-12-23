@@ -624,6 +624,108 @@ fn pull_request_problems_are_handed_to_an_agent_then_the_run_waits_again() {
     assert_eq!(session.execution_policy, ExecutionPolicy::Ordinary);
 }
 
+/// Pushing is what the step waits for, so the stream moves on with the action
+/// itself, even while GitHub still reports the commit from before the push.
+#[test]
+fn updating_the_pull_request_leaves_the_update_step_at_once() {
+    let h = harness();
+    let fixture = h.register_clone("update-step");
+    let repo = fixture.repository;
+    let stage = Stage::PullRequest;
+    let mut update = your_turn("update", PersonTask::UpdatePullRequest, stage, false);
+    update.placement.while_changed = true;
+    let steps = vec![
+        planning(),
+        agent("build", "reply built", Stage::Build, true, true),
+        your_turn("respond", PersonTask::RespondToPullRequest, stage, true),
+        update,
+        done(),
+    ];
+    let edges = vec![
+        edge("planning", "build", "build"),
+        edge("build", "next", "respond"),
+        edge("respond", "merged", "end"),
+        edge("update", "next", "respond"),
+    ];
+    let mut definition = draft(&h, repo, (steps, edges));
+    definition.attached.as_mut().unwrap().state_actions =
+        vec![mergetray_core::workflows::StateActionRule {
+            id: "fix-checks".to_owned(),
+            state: RuleId::PrChecksFailing,
+            automatic: false,
+            then_node: Some("update".to_owned()),
+            time_limit_minutes: None,
+            node: task_node("fix-checks", "reply fixed".to_owned()),
+        }];
+    let workflow = definition.id;
+    h.edit_current(definition);
+    approve(&h, workflow);
+    let stream = h.create("Update step", Some(repo), None);
+    let path = PathBuf::from(h.environment(stream).path);
+    git(&path, &["commit", "--allow-empty", "-m", "A"]);
+    let pull = h.open_pr(stream, "Update step").unwrap();
+    let before = git_output(&path, &["rev-parse", "HEAD"]);
+    h.github
+        .update_pull_request(pull.snapshot.number, |pr| pr.head_sha.clone_from(&before));
+    let _report = h.core.sync_pull_requests();
+    attach(&h, stream, workflow).unwrap();
+    until(&h, stream, "your turn", |run| {
+        run.cursor.as_deref() == Some("respond")
+    });
+
+    std::fs::write(path.join("a.txt"), "fixed\n").unwrap();
+    choose(
+        &h,
+        &run(&h, stream),
+        Choice::Move {
+            node_id: "update".to_owned(),
+            agent: None,
+            start: false,
+        },
+    )
+    .unwrap();
+    let offers_update = || {
+        h.detail(stream)
+            .attached_workflow
+            .actions
+            .iter()
+            .any(|item| item.action == CallToAction::UpdatePullRequest)
+    };
+    assert!(offers_update());
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::PrPushNeeded
+    );
+
+    let _updated = h
+        .dispatch(Action::UpdatePullRequest {
+            stream_id: stream,
+            title: "Fix".to_owned(),
+            body: String::new(),
+            reply_comment_ids: Vec::new(),
+        })
+        .unwrap();
+
+    // No runner pass, no git check since, and GitHub hasn't caught up.
+    let shown = h.core.stream_detail_cached(stream).unwrap();
+    assert_ne!(shown.summary.readiness.rule, RuleId::PrPushNeeded);
+    let detail = h.detail(stream);
+    assert_eq!(
+        detail.pull_request.as_ref().unwrap().snapshot.head_sha,
+        before
+    );
+    assert_eq!(run(&h, stream).cursor.as_deref(), Some("respond"));
+    assert!(!offers_update());
+    assert_ne!(detail.summary.readiness.rule, RuleId::PrPushNeeded);
+
+    // A commit made after the push is still something to push.
+    git(&path, &["commit", "--allow-empty", "-m", "Later"]);
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::PrPushNeeded
+    );
+}
+
 #[test]
 fn build_it_in_the_header_is_the_workflows_build_step() {
     let h = harness();

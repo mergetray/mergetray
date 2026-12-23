@@ -595,6 +595,38 @@ pub(crate) fn observe_session_code_change(
     start_building(conn, session.stream_id, session_id, None, now)
 }
 
+/// The person updated the pull request: a run waiting for that moves on now
+/// instead of on the runner's next pass.
+pub(crate) fn leave_update_step(
+    conn: &Connection,
+    action_id: ActionId,
+    stream_id: StreamId,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    let Some(mut run) = active(conn, stream_id)? else {
+        return Ok(());
+    };
+    let waiting = run.state() == StreamRunState::NeedsYou
+        && !run.asked_about_close()
+        && run.active_state_action().is_none()
+        && run.cursor_node().is_some_and(|node| {
+            matches!(
+                node.body,
+                NodeBody::YourTurn {
+                    task: PersonTask::UpdatePullRequest
+                }
+            )
+        });
+    let Some(next) = run.target("next").filter(|_| waiting) else {
+        return Ok(());
+    };
+    // The pull request was updated, which is where the person checks
+    // automatic fixes.
+    run.unchecked_fixes = None;
+    run.enter(&next);
+    settle(conn, &mut run, Some(action_id), now)
+}
+
 /// A session in the stream is building: the stream leaves Planning, and an
 /// attached run waiting at Planning moves to Build with this session on it.
 /// Plan's own session, an Issue stream, and a stream with a pull request

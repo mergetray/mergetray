@@ -668,3 +668,54 @@ it("reads Needs you · Continue planning or [Build it] for a planned Delivery st
   const buttons = [...host.querySelectorAll("button")].map((button) => button.textContent.trim());
   expect(buttons).toEqual(["Build it"]);
 });
+
+it("offers to post review replies when that is the next step", () => {
+  const mutate = vi.fn<(action: Action) => void>();
+  const post: Action = {
+    type: "sync_review_comments_to_github",
+    streamId: "stream-1",
+    commentIds: [],
+  };
+  const readiness: Readiness = {
+    ...baseReadiness,
+    rule: "pr_review_sync_pending",
+    nextAction: "Post 3 replies on #42",
+    actions: [
+      {
+        action: { kind: "run_action", name: "Post 3 replies to GitHub", action: post },
+        primary: true,
+        unavailable: null,
+        caution: null,
+      },
+    ],
+  };
+  act(() => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <StreamHeaderActions
+          streamId="stream-1"
+          readiness={readiness}
+          actions={[]}
+          dispatch={{ mutate, isPending: false, variables: undefined }}
+          onSelectStream={vi.fn()}
+          onSessionStarted={vi.fn()}
+          onWorkflowStarted={vi.fn()}
+          onCommit={vi.fn()}
+          onCreatePullRequest={vi.fn()}
+          onUpdatePullRequest={vi.fn()}
+          onMarkDone={vi.fn()}
+          onGo={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  const button = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent === "Post 3 replies to GitHub",
+  );
+  expect(button).toBeDefined();
+  act(() => {
+    button?.click();
+  });
+  expect(mutate).toHaveBeenCalledWith(post);
+  expect(headerHasPrimaryAction(readiness, [])).toBe(true);
+});

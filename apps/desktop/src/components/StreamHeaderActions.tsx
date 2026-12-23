@@ -169,6 +169,18 @@ function findSecondaryMerge(
   return null;
 }
 
+/** Posting review replies, when that's the stream's next step. */
+function findPostReplies(readiness: Readiness, actions: readonly StreamWorkflowAction[]) {
+  const hasInterrupt = actions.some((item) => item.source.kind === "interrupt");
+  if (hasInterrupt || readiness.fromStream !== null) return null;
+  for (const { action } of readiness.actions) {
+    if (action.kind === "run_action" && action.action.type === "sync_review_comments_to_github") {
+      return { label: action.name, action: action.action };
+    }
+  }
+  return null;
+}
+
 /** How many workflow actions show inline: one beside a Merge button, else two. */
 function inlineActionLimit(readiness: Readiness, actions: readonly StreamWorkflowAction[]): number {
   const merge =
@@ -196,7 +208,7 @@ export function headerHasPrimaryAction(
   visibleSessionId?: SessionId | null,
 ): boolean {
   const primaryMerge = findPrimaryMerge(readiness, actions);
-  if (primaryMerge !== null) return true;
+  if (primaryMerge !== null || findPostReplies(readiness, actions) !== null) return true;
   const prominent = actions.filter((item) => !isAmbientHeaderAction(item));
   const inline = prominent.slice(0, inlineActionLimit(readiness, actions));
   return inline.some(
@@ -337,9 +349,11 @@ export function StreamHeaderActions({
   const primaryMerge = findPrimaryMerge(readiness, actions);
   const secondaryMerge = primaryMerge === null ? findSecondaryMerge(readiness, actions) : null;
   const secondaryMergeKind = secondaryMerge?.kind ?? null;
+  const postReplies = findPostReplies(readiness, actions);
   const prominent = actions.filter((item) => !isAmbientHeaderAction(item));
   const ambient = actions.filter(isAmbientHeaderAction);
-  const inlineLimit = primaryMerge === null && secondaryMerge === null ? 2 : 1;
+  const inlineLimit =
+    primaryMerge === null && secondaryMerge === null && postReplies === null ? 2 : 1;
   const inline = prominent.slice(0, inlineLimit);
   const overflow = [...prominent.slice(inlineLimit), ...ambient];
 
@@ -378,6 +392,7 @@ export function StreamHeaderActions({
     overflow.length,
     primaryMerge,
     secondaryMergeKind,
+    postReplies?.label,
   ]);
 
   return (
@@ -466,6 +481,23 @@ export function StreamHeaderActions({
         />
       )}
 
+      {postReplies !== null && (
+        <Button
+          variant="solid"
+          size="standard"
+          disabled={dispatch.isPending}
+          loading={
+            dispatch.isPending && dispatch.variables?.type === "sync_review_comments_to_github"
+          }
+          iconLeft={<PersonIcon />}
+          onClick={() => {
+            dispatch.mutate(postReplies.action);
+          }}
+        >
+          {postReplies.label}
+        </Button>
+      )}
+
       {inline.map((item) => {
         const title = actionTitle(item);
         const icon =
@@ -477,6 +509,7 @@ export function StreamHeaderActions({
         const solid =
           item.primary &&
           primaryMerge === null &&
+          postReplies === null &&
           !isDemotedVisibleSessionAction(item, visibleSessionId);
         return (
           <Button

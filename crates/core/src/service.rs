@@ -207,6 +207,9 @@ pub struct Core {
     pub(crate) pull_observations: crate::pulls::ObservationOrder,
     /// Cached per-stream local git probe results for fast `stream_detail` refreshes.
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
+    /// What this run last pushed to each stream's pull request, until GitHub
+    /// reports it.
+    pub(crate) pushed_heads: Mutex<HashMap<StreamId, crate::pulls::PushedHead>>,
     /// GitHub avatars fetched this run, for the pull request page.
     pub(crate) avatars: Mutex<crate::pulls::AvatarCache>,
     /// Images in pull request comments fetched this run.
@@ -447,6 +450,7 @@ impl Core {
             syncing_replies: Mutex::default(),
             pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),
+            pushed_heads: Mutex::default(),
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             comment_images: Mutex::new(crate::pulls::CommentImageCache::default()),
             claude_models: crate::sessions::claude::KnownModels::default(),
@@ -1645,7 +1649,8 @@ impl Core {
                 stream_id,
                 title,
                 body,
-            } => self.update_pull_request(id, stream_id, &title, &body),
+                reply_comment_ids,
+            } => self.update_pull_request(id, stream_id, &title, &body, &reply_comment_ids),
             Action::CreateAttachedWorkflow => self.create_attached_workflow(id),
             Action::CopyWorkflow { workflow_id } => self.copy_workflow(id, workflow_id),
             Action::ImportWorkflow { yaml } => self.import_workflow(id, &yaml),

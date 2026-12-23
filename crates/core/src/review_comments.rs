@@ -973,6 +973,19 @@ impl Core {
         })
     }
 
+    /// The comments among `comment_ids` with something GitHub can take now.
+    pub(crate) fn pending_github_comments(
+        &self,
+        stream_id: StreamId,
+        comment_ids: &[ReviewCommentId],
+    ) -> Result<Vec<ReviewCommentId>, CoreError> {
+        let comments = stream_comments(&*self.lock()?, stream_id)?;
+        Ok(still_pending(comments, comment_ids)
+            .into_iter()
+            .map(|comment| comment.id)
+            .collect())
+    }
+
     pub(crate) fn sync_review_comments_to_github(
         &self,
         id: ActionId,

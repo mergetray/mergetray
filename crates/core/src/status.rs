@@ -503,9 +503,10 @@ pub(crate) fn attach_pull_request(
     pull: &PullRequest,
     base: Option<&PullRequest>,
     fixed_threads: u32,
+    waiting_for_github: bool,
 ) {
     let pr = &pull.snapshot;
-    let can_merge = readiness::can_merge(pr) && !base_blocks(base);
+    let can_merge = readiness::can_merge(pr) && !base_blocks(base) && !waiting_for_github;
     status.delivery = Some(if phase(pr) == DeliveryPhase::ReadyToMerge && !can_merge {
         DeliveryPhase::InReview
     } else {

@@ -25,6 +25,31 @@ use crate::error::CoreError;
 use crate::ids::{PullRequestId, StreamId};
 use crate::time::Timestamp;
 
+/// How long to wait for GitHub to report a push. After that the branch may
+/// have been reset before GitHub was asked, so what it reports is believed.
+pub(crate) const PUSH_REPORT_LIMIT_MILLIS: i64 = 10 * 60_000;
+
+/// A push to a pull request that GitHub doesn't report yet.
+#[derive(Debug, Clone)]
+pub(crate) struct PushedHead {
+    /// The head GitHub last reported, and any pushed after it before `pushed`.
+    pub(crate) superseded: Vec<String>,
+    pub(crate) pushed: String,
+    pub(crate) pushed_at: Timestamp,
+}
+
+impl PushedHead {
+    /// GitHub reporting `reported` means it hasn't caught up with this push.
+    pub(crate) fn supersedes(&self, reported: &str) -> bool {
+        self.superseded.iter().any(|head| head == reported)
+    }
+
+    /// Whether to keep waiting while GitHub reports `reported`.
+    pub(crate) fn awaited(&self, reported: &str, now: Timestamp) -> bool {
+        self.supersedes(reported) && now < self.pushed_at.plus_millis(PUSH_REPORT_LIMIT_MILLIS)
+    }
+}
+
 pub use actions::SyncReport;
 pub(crate) use actions::SyncSchedule;
 pub(crate) use draft::{
