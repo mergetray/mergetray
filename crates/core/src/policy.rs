@@ -1359,6 +1359,7 @@ fn check_agent_execution_policy(
 
 pub(crate) fn require_workflow_edit_access(
     conn: &rusqlite::Connection,
+    id: crate::ids::ActionId,
     actor: Actor,
     current: &crate::workflows::WorkflowDefinition,
     definition: &crate::workflows::WorkflowDefinition,
@@ -1366,6 +1367,9 @@ pub(crate) fn require_workflow_edit_access(
     if actor != Actor::Human
         && (current.uses_full_access(conn)? || definition.uses_full_access(conn)?)
     {
+        if matches!(actor, Actor::Agent { .. }) {
+            return crate::workflows::person::require(conn, id, "edit a workflow with Full access");
+        }
         return Err(CoreError::invalid(
             "Only a person can edit a workflow with Full access.",
         ));
@@ -1375,6 +1379,7 @@ pub(crate) fn require_workflow_edit_access(
 
 pub(crate) fn require_workflow_enable_access(
     conn: &rusqlite::Connection,
+    id: crate::ids::ActionId,
     actor: Actor,
     workflow: &crate::workflows::Workflow,
 ) -> Result<(), CoreError> {
@@ -1382,6 +1387,13 @@ pub(crate) fn require_workflow_enable_access(
         return Ok(());
     }
     if actor != Actor::Human && workflow.definition.uses_full_access(conn)? {
+        if matches!(actor, Actor::Agent { .. }) {
+            return crate::workflows::person::require(
+                conn,
+                id,
+                "enable a workflow with Full access",
+            );
+        }
         return Err(CoreError::invalid(
             "Only a person can enable a workflow with Full access.",
         ));

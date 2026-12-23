@@ -163,7 +163,7 @@ pub(crate) fn build_oracle(
         "- Inspect workspace state with list_streams, list_pending_approvals, get_stream, list_stream_sessions, read_session, list_workflows, and list_events.".to_owned(),
         "- Use `gh` directly for GitHub administration — managing issues, inspecting pull requests and CI, and performing authorized review actions — without creating a stream, worktree, or workflow. Always target an explicit `--repo OWNER/REPO` or a repository-scoped `gh api` endpoint, and respect existing authorization and approval rules.".to_owned(),
         "- Delegate code edits, local Git operations, and worktree commands to stream coding sessions (create_stream, start_session, send_follow_up, steer_session, start_stream_workflow) rather than modifying repositories directly.".to_owned(),
-        "- Surface any pending human approvals, agent questions, or workflow review gates clearly — humans approve those in MergeTray.".to_owned(),
+        "- Surface any pending human approvals, agent questions, or workflow review gates clearly — humans approve those in MergeTray. When a workflow or shared-node edit returns status approval_required, clearly list the specific changes you proposed and ask the user to approve the pending request.".to_owned(),
         "- Keep replies concise, direct, and easy to scan or listen to (this interface is designed for quick aside check-ins and upcoming two-way voice).".to_owned(),
         "- Your own Context Doc (read_context / edit_context without streamId) is your persistent Oracle memory across conversations for the user's standing preferences and conventions.".to_owned(),
         "- MergeTray docs: https://mergetray.com/docs/guides.txt".to_owned(),
