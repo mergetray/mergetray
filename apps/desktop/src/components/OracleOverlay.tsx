@@ -36,12 +36,13 @@ import {
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
+import { useSetupTools } from "../lib/useSetupTools";
 import { Button } from "./Button";
 import { Dingus } from "./Dingus";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
 import { ChatIcon, CloseIcon, LayersIcon, MicrophoneIcon, PlusIcon, SettingsIcon } from "./Icons";
-import { defaultOracleConfig } from "./OracleSettings";
+import { awaitingOracleAgent, defaultOracleConfig } from "./OracleSettings";
 import { Select } from "./Select";
 import { SessionComposer } from "./SessionComposer";
 import { isActive, SessionView } from "./SessionView";
@@ -648,7 +649,9 @@ function OracleFlyout({
   onClose: () => void;
   onOpenSettings: () => void;
 }) {
-  const config = settings.oracle ?? defaultOracleConfig(settings);
+  const setup = useSetupTools();
+  const config = settings.oracle ?? defaultOracleConfig(settings, setup.tools);
+  const awaitingAgent = awaitingOracleAgent(settings, setup);
   const [tab, setTab] = useState<FlyoutTab>("chat");
   const [selection, setSelection] = useState<
     { kind: "latest" } | { kind: "new" } | { kind: "session"; id: SessionId }
@@ -732,7 +735,8 @@ function OracleFlyout({
           latestSession?.session ??
           null);
 
-  const providerName = SESSION_PROVIDERS[activeSession?.provider ?? config.provider].name;
+  const provider = activeSession?.provider ?? (awaitingAgent ? null : config.provider);
+  const providerName = provider === null ? null : SESSION_PROVIDERS[provider].name;
   const waiting =
     activeSession?.state === "waiting_for_approval" || activeSession?.state === "waiting_for_input";
   const working = activeSession !== null && isActive(activeSession.state) && !waiting;
@@ -769,9 +773,11 @@ function OracleFlyout({
                 pulse={working}
               />
             )}
-            <span className="truncate text-xs text-[var(--text-muted)]" title={providerName}>
-              · {providerName}
-            </span>
+            {providerName !== null && (
+              <span className="truncate text-xs text-[var(--text-muted)]" title={providerName}>
+                · {providerName}
+              </span>
+            )}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -885,6 +891,11 @@ function OracleFlyout({
               }
               agentLabel="Dingus"
             />
+          </div>
+        ) : awaitingAgent ? (
+          <div className="flex flex-1 items-center justify-center gap-2 text-sm text-[var(--text-muted)]">
+            <Spinner label="Starting Dingus" />
+            <span>Starting Dingus…</span>
           </div>
         ) : (
           <OracleNewConversation

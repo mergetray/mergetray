@@ -2079,22 +2079,25 @@ mod tests {
 
     #[test]
     fn migration_0026_drops_only_the_oracle_alpha_feature() {
-        let mut conn = connection_at_version(25);
-        let _changed = conn
-            .execute(
-                "UPDATE settings SET alpha_features =
-                     '[\"expand_build_preview\",\"oracle\",\"split_attention_by_phase\"]'",
-                [],
-            )
-            .unwrap();
-        migrate(&mut conn).unwrap();
-        let features: String = conn
-            .query_row("SELECT alpha_features FROM settings", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(
-            features,
-            r#"["expand_build_preview","split_attention_by_phase"]"#
-        );
+        for (before, after) in [
+            (
+                r#"["expand_build_preview","oracle","split_attention_by_phase"]"#,
+                r#"["expand_build_preview","split_attention_by_phase"]"#,
+            ),
+            // The column is NOT NULL, so dropping the last feature must leave an empty list.
+            (r#"["oracle"]"#, "[]"),
+            ("[]", "[]"),
+        ] {
+            let mut conn = connection_at_version(25);
+            let _changed = conn
+                .execute("UPDATE settings SET alpha_features = ?1", [before])
+                .unwrap();
+            migrate(&mut conn).unwrap();
+            let features: String = conn
+                .query_row("SELECT alpha_features FROM settings", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(features, after, "migrating {before}");
+        }
     }
 
     #[test]

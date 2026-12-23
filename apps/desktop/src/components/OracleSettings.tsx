@@ -1,7 +1,8 @@
+import type { AgentTools } from "../bindings/AgentTools";
 import type { OracleConfig } from "../bindings/OracleConfig";
 import type { OracleVoiceMode } from "../bindings/OracleVoiceMode";
 import type { Settings } from "../bindings/Settings";
-import { agentPath, configuredApproval } from "../lib/agentPreference";
+import { agentPath, configuredApproval, initialDefaultAgent } from "../lib/agentPreference";
 import { defaultApproval } from "../lib/approvalPreference";
 import { AGENTS } from "../lib/sessionProviders";
 import { useSetupTools } from "../lib/useSetupTools";
@@ -19,8 +20,12 @@ const VOICE_MODES: { value: OracleVoiceMode; label: string }[] = [
   { value: "hands_free", label: "Hands-free conversation" },
 ];
 
-export function defaultOracleConfig(settings: Settings): OracleConfig {
-  const provider = settings.defaultAgent ?? "codex";
+/** Dingus's agent until someone picks one: the default agent, or else an installed one. */
+export function defaultOracleConfig(
+  settings: Settings,
+  tools: AgentTools | undefined,
+): OracleConfig {
+  const provider = settings.defaultAgent ?? (tools && initialDefaultAgent(tools)) ?? "codex";
   return {
     provider,
     model: null,
@@ -35,18 +40,34 @@ export function defaultOracleConfig(settings: Settings): OracleConfig {
   };
 }
 
+/** Whether Dingus's agent depends on what is installed, and that isn't known yet. */
+export function awaitingOracleAgent(
+  settings: Settings,
+  { tools, error }: { tools: AgentTools | undefined; error: unknown },
+): boolean {
+  return (
+    settings.oracle === null &&
+    settings.defaultAgent === null &&
+    tools === undefined &&
+    error === null
+  );
+}
+
 /** Agent and upcoming voice configuration for Dingus the Oracle. */
 export function OracleSettings({
   settings,
-  disabled,
+  disabled: busy,
   onChange,
 }: {
   settings: Settings;
   disabled: boolean;
   onChange: (next: Settings) => void;
 }) {
-  const { tools } = useSetupTools();
-  const config = settings.oracle ?? defaultOracleConfig(settings);
+  const setup = useSetupTools();
+  const { tools } = setup;
+  const config = settings.oracle ?? defaultOracleConfig(settings, tools);
+  // A change saves the whole config, so don't save a guessed agent with it.
+  const disabled = busy || awaitingOracleAgent(settings, setup);
   const agents =
     tools === undefined
       ? AGENTS
