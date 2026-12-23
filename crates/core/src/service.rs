@@ -1084,7 +1084,9 @@ impl Core {
                 resolved,
             } => self.resolve_context_thread(id, actor, stream_id, thread_id, resolved),
             Action::DiscardStream { stream_id } => self.discard_stream(id, stream_id),
-            Action::LinkSource { stream_id, source } => self.link_source(id, stream_id, source),
+            Action::LinkSource { stream_id, source } => {
+                self.link_source(id, actor, stream_id, source)
+            }
             Action::UnlinkSource { stream_id, link_id } => {
                 self.unlink_source(id, stream_id, link_id)
             }
@@ -2405,24 +2407,84 @@ impl Core {
                     repository_id: from,
                 });
             }
-            stream.repository_id = repository_id;
-            stream.updated_at = self.now();
-            db::update_stream(tx, &stream)?;
-            self.follow_repository_default(tx, id, &stream)?;
-            db::insert_event(
-                tx,
-                &self.event(
-                    id,
-                    Some(stream.id),
-                    repository_id,
-                    EventPayload::StreamMoved {
-                        from,
-                        to: repository_id,
-                    },
-                ),
-            )?;
+            self.change_repository(tx, id, &mut stream, repository_id)?;
             Ok(ActionOutcome::StreamMoved { stream })
         })
+    }
+
+    /// Puts a stream that nothing ties to its repository in another one.
+    fn change_repository(
+        &self,
+        tx: &Transaction<'_>,
+        id: ActionId,
+        stream: &mut Stream,
+        repository_id: Option<RepositoryId>,
+    ) -> Result<(), CoreError> {
+        let from = stream.repository_id;
+        stream.repository_id = repository_id;
+        stream.updated_at = self.now();
+        db::update_stream(tx, stream)?;
+        self.follow_repository_default(tx, id, stream)?;
+        db::insert_event(
+            tx,
+            &self.event(
+                id,
+                Some(stream.id),
+                repository_id,
+                EventPayload::StreamMoved {
+                    from,
+                    to: repository_id,
+                },
+            ),
+        )
+    }
+
+    /// Moves a stream to the repository of the first issue a person links to
+    /// it, so its work starts where the issue is. The stream stays put once
+    /// anything has started in it, when the issue's repository isn't
+    /// registered, or when its workflow can't make the move.
+    fn follow_first_issue(
+        &self,
+        tx: &Transaction<'_>,
+        id: ActionId,
+        stream: &mut Stream,
+        source: &LinkedSource,
+    ) -> Result<(), CoreError> {
+        let LinkedSource::GithubIssue { issue, .. } = source else {
+            return Ok(());
+        };
+        let current = stream
+            .repository_id
+            .map(|repository_id| db::require_repository(tx, repository_id))
+            .transpose()?
+            .and_then(|repository| repository.repo);
+        // Two clones can share a GitHub repository; keep the one it's in.
+        if current.is_some_and(|repo| repo.key() == issue.repo.key()) {
+            return Ok(());
+        }
+        let Some(repository) = db::find_repository_by_repo(tx, &issue.repo)? else {
+            return Ok(());
+        };
+        let started = self.is_preparing(stream.id)?
+            || db::environment_for_stream(tx, stream.id)?.is_some()
+            || pull_store::for_stream(tx, stream.id)?.is_some()
+            || !session_store::sessions_for_stream(tx, stream.id, 1)?.is_empty();
+        if started || !db::links_for_stream(tx, stream.id)?.is_empty() {
+            return Ok(());
+        }
+        let mut moved = stream.clone();
+        tx.execute_batch("SAVEPOINT follow_first_issue")?;
+        match self.change_repository(tx, id, &mut moved, Some(repository.id)) {
+            Ok(()) => *stream = moved,
+            // The workflow can't move, which shouldn't stop the issue linking.
+            Err(CoreError::Invalid(reason)) => {
+                tracing::info!(%reason, "stream kept its repository when an issue was linked");
+                tx.execute_batch("ROLLBACK TO follow_first_issue")?;
+            }
+            Err(error) => return Err(error),
+        }
+        tx.execute_batch("RELEASE follow_first_issue")?;
+        Ok(())
     }
 
     fn set_parent(
@@ -2981,6 +3043,7 @@ impl Core {
     fn link_source(
         &self,
         id: ActionId,
+        actor: Actor,
         stream_id: StreamId,
         input: SourceInput,
     ) -> Result<ActionOutcome, CoreError> {
@@ -2996,6 +3059,10 @@ impl Core {
             }
             stream.updated_at = self.now();
             db::update_stream(tx, &stream)?;
+            // Agents and automations choose a repository with their own move.
+            if actor == Actor::Human {
+                self.follow_first_issue(tx, id, &mut stream, &source)?;
+            }
             // A linked issue is already written; the stream delivers it.
             self.make_delivery(tx, id, &mut stream)?;
             let link = self.insert_link(tx, id, &stream, source, LinkRole::Related)?;

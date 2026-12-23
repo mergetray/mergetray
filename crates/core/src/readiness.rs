@@ -2167,7 +2167,10 @@ pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
     );
 
     // Unread session output or PR updates when no other NeedsYou item leads.
-    if let Some(unread) = unread_candidate(facts, agent_working) {
+    let waiting = out.iter().any(|candidate| {
+        !candidate.suppressed && candidate.readiness.category == ReadinessCategory::Waiting
+    });
+    if let Some(unread) = unread_candidate(facts, agent_working, waiting) {
         out.push(unread);
     }
 
@@ -2211,15 +2214,22 @@ fn collect_pr_and_local_candidates(
     set_aside
 }
 
-fn unread_candidate(facts: &Facts<'_>, agent_working: bool) -> Option<Candidate> {
+/// While the stream waits on checks or reviewers, agent output is only shown
+/// as unread; an update to the pull request still asks you to look.
+fn unread_candidate(facts: &Facts<'_>, agent_working: bool, waiting: bool) -> Option<Candidate> {
+    use crate::reading::ReadSource;
     if facts.unread_sources.is_empty() {
         return None;
     }
-    let label = if facts
+    let has_output = facts
         .unread_sources
         .iter()
-        .any(|s| matches!(s, crate::reading::ReadSource::SessionOutput { .. }))
-    {
+        .any(|s| matches!(s, ReadSource::SessionOutput { .. }));
+    let has_update = facts
+        .unread_sources
+        .iter()
+        .any(|s| matches!(s, ReadSource::PullRequestUpdate { .. }));
+    let label = if has_output && !(waiting && has_update) {
         "Read agent output"
     } else {
         "Read pull request updates"
@@ -2231,7 +2241,7 @@ fn unread_candidate(facts: &Facts<'_>, agent_working: bool) -> Option<Candidate>
             RuleId::UnreadUpdates,
             ReadinessTarget::Nothing,
         ),
-        agent_working,
+        agent_working || (waiting && !has_update),
     ))
 }
 
@@ -4612,6 +4622,72 @@ mod tests {
         assert_eq!(r.category, ReadinessCategory::Waiting);
         assert_eq!(r.rule, RuleId::PrAwaitingReview);
         assert_eq!(s.group, Some(InboxGroup::Waiting));
+    }
+
+    #[test]
+    fn unread_agent_output_stays_in_waiting_until_nothing_else_is_awaited() {
+        use crate::reading::ReadSource;
+        use crate::status::InboxGroup;
+
+        let pending = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                ..pr(40).checks
+            },
+            ..pr(40)
+        };
+        let output = ReadSource::SessionOutput {
+            session_id: SessionId::generate(),
+            turn_id: "t1".to_owned(),
+        };
+        let update = ReadSource::PullRequestUpdate {
+            event_id: crate::ids::EventId::generate(),
+        };
+        let mut f = facts();
+        f.sessions = vec![session(SessionState::Idle, 0)];
+        f.pull_requests = vec![&pending];
+        f.unread_sources = vec![output.clone()];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrChecksPending);
+        assert_eq!(s.group, Some(InboxGroup::Waiting));
+        assert_eq!(s.unread_sources, vec![output.clone()]);
+
+        // The same while a reviewer has it.
+        let in_review = PullRequestSnapshot {
+            review_requested_from: vec!["ana".to_owned()],
+            ..pr(41)
+        };
+        f.pull_requests = vec![&in_review];
+        assert_eq!(evaluate(&f).rule, RuleId::PrAwaitingReview);
+
+        // News on the pull request itself still asks for a look, and says so.
+        f.pull_requests = vec![&pending];
+        f.unread_sources = vec![output.clone(), update];
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::UnreadUpdates);
+        assert_eq!(r.next_action, "Read pull request updates");
+
+        // Something for you to do outranks the wait.
+        let conflicting = PullRequestSnapshot {
+            mergeable: Mergeability::Conflicting,
+            ..pending.clone()
+        };
+        f.pull_requests = vec![&conflicting];
+        f.unread_sources = vec![output];
+        assert_eq!(evaluate(&f).rule, RuleId::PrConflicts);
+
+        // With nothing awaited, unread output needs you.
+        f.pull_requests = Vec::new();
+        f.sessions[0].reviewed = true;
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::UnreadUpdates);
+        assert_eq!(r.next_action, "Read agent output");
+        assert_eq!(
+            crate::status::project(&f, None).group,
+            Some(InboxGroup::NeedsYou)
+        );
     }
 
     #[test]

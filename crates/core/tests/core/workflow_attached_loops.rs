@@ -1423,6 +1423,24 @@ fn moving_requires_a_compatible_starting_step() {
         .unwrap_err();
     assert!(error.to_string().contains("has no"), "{error}");
     assert_eq!(h.detail(id).summary.stream.repository_id, Some(first));
+
+    // Linking an issue from there still links; only the move is left out.
+    let issue = IssueRef {
+        repo: RepoRef::new("acme", "second").unwrap(),
+        number: 7,
+    };
+    h.github.add_issue(&issue, "Elsewhere");
+    let before = run(&h, id);
+    let _linked = h
+        .dispatch(Action::LinkSource {
+            stream_id: id,
+            source: SourceInput::GithubIssue { issue },
+        })
+        .unwrap();
+    let detail = h.detail(id);
+    assert_eq!(detail.links.len(), 1);
+    assert_eq!(detail.summary.stream.repository_id, Some(first));
+    assert_eq!(run(&h, id).id, before.id);
 }
 
 fn pr_check_loop(h: &Harness, repo: RepositoryId) -> WorkflowId {

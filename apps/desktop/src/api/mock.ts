@@ -25,6 +25,7 @@ import {
   setMockCodeChanges,
 } from "./mockCode";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
+import { promptText } from "../lib/pendingMessages";
 import { repositoryLabel, repositoryName } from "../lib/repository";
 import type { AgentTools } from "../bindings/AgentTools";
 import type { SetupStatus } from "../bindings/SetupStatus";
@@ -2880,7 +2881,10 @@ function mockStatus(stream: Stream): StreamStatus {
           ? "needs_you"
           : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
             ? "working"
-            : sources.length > 0 || pendingActions.some((action) => action.category === "needs_you")
+            : // As in the core, agent output alone doesn't end a wait.
+              sources.some(
+                  (source) => own.category !== "waiting" || source.type === "pull_request_update",
+                ) || pendingActions.some((action) => action.category === "needs_you")
               ? "needs_you"
               : own.category === "waiting"
                 ? "waiting"
@@ -4328,6 +4332,29 @@ function execute(action: Action, notify = true): ActionOutcome {
           source,
           createdAt: now,
         };
+        // The first issue brings a stream that hasn't started to its repository.
+        const target =
+          source.kind === "github_issue"
+            ? repositories.find(
+                ({ repository: { repo } }) =>
+                  repo !== null &&
+                  `${repo.owner}/${repo.name}`.toLowerCase() ===
+                    `${source.issue.repo.owner}/${source.issue.repo.name}`.toLowerCase(),
+              )
+            : undefined;
+        const from = stream.repositoryId;
+        if (
+          target !== undefined &&
+          target.repository.id !== from &&
+          !links.some((l) => l.streamId === stream.id) &&
+          !environments.has(stream.id) &&
+          !mockPulls.some((pull) => pull.streamId === stream.id) &&
+          !mockSessions.some((m) => m.session.streamId === stream.id)
+        ) {
+          stream.repositoryId = target.repository.id;
+          attachedMock.moved(stream.id, target.repository.id);
+          emit(actionId, stream, { type: "stream_moved", from, to: target.repository.id }, now);
+        }
         links.push(link);
         stream.updatedAt = now;
         // As in the core: a linked issue is already written; the stream delivers it.
@@ -5249,7 +5276,7 @@ function execute(action: Action, notify = true): ActionOutcome {
             m.session.provider === "claude_code" ? claudeModel(action.model) : action.model;
         if (action.effort !== null) m.session.reasoningEffort = action.effort;
         if (action.approvalLevel !== undefined) m.session.approvalLevel = action.approvalLevel;
-        runTurn(m, promptWithFiles(action.text, action.files));
+        runTurn(m, promptText(action.text, action.files));
         return {
           type: "session_updated",
           stream: { ...findStream(m.session.streamId) },
@@ -5301,10 +5328,11 @@ function execute(action: Action, notify = true): ActionOutcome {
             message:
               "Antigravity doesn't support steering mid-turn. Queue the message for the next turn instead.",
           });
-        // In the website's demo, a visitor steering the agent hears back from it.
         const turnId = m.session.currentTurnId;
+        if (turnId !== null)
+          addItem(m, turnId, { type: "user_message", text: promptText(action.text, action.files) });
+        // In the website's demo, a visitor steering the agent hears back from it.
         if (WEBSITE_DEMO && turnId !== null) {
-          addItem(m, turnId, { type: "user_message", text: action.text });
           setTimeout(() => {
             addItem(m, turnId, { type: "agent_message", text: demoReply(), finalAnswer: false });
             changed(m);
