@@ -364,6 +364,11 @@ pub struct NextStep {
     pub unavailable: Option<String>,
     /// What taking it now would leave behind, to confirm first.
     pub caution: Option<String>,
+    /// It does what the rule asks for, rather than something else you could do
+    /// meanwhile. Only the core needs it, to choose the header's leading button.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) does_step: bool,
 }
 
 const fn step(action: CallToAction) -> NextStep {
@@ -372,6 +377,7 @@ const fn step(action: CallToAction) -> NextStep {
         primary: false,
         unavailable: None,
         caution: None,
+        does_step: false,
     }
 }
 
@@ -905,11 +911,13 @@ fn counted(actions: Vec<CallToAction>, count: u32) -> Vec<CallToAction> {
         .collect()
 }
 
-/// The first step leads when `primary`; the rest are alternatives.
+/// The first step leads when `primary`, so it does what the rule asks for; the
+/// rest are alternatives.
 fn lead(steps: impl IntoIterator<Item = NextStep>, primary: bool) -> Vec<NextStep> {
     let mut steps: Vec<_> = steps.into_iter().collect();
     if let Some(first) = steps.first_mut() {
         first.primary = primary;
+        first.does_step |= primary;
     }
     steps
 }
@@ -1002,6 +1010,17 @@ fn pull_request_steps(
                         .collect(),
                     local,
                 ),
+                // Never primary, but still the step.
+                RuleId::PrAgentReviewNeeded => (
+                    agents
+                        .into_iter()
+                        .map(|agent| NextStep {
+                            does_step: true,
+                            ..step(agent)
+                        })
+                        .collect(),
+                    local,
+                ),
                 _ => (agents.into_iter().map(step).collect::<Vec<_>>(), local),
             };
             let primary = !first.is_empty()
@@ -1010,7 +1029,10 @@ fn pull_request_steps(
             let mut steps = lead(first, primary);
             steps.extend(review);
             steps.extend(local);
-            steps.push(step(CallToAction::RequestReview { number: pr.number }));
+            steps.push(NextStep {
+                does_step: rule == RuleId::PrReviewNotRequested,
+                ..step(CallToAction::RequestReview { number: pr.number })
+            });
             steps.push(merge);
             steps
         }
@@ -1155,13 +1177,10 @@ fn rule_steps(
             steps.push(step(CallToAction::PreparePullRequest));
             steps
         }
-        RuleId::PrReadyToCreate => vec![
-            NextStep {
-                primary: true,
-                ..step(CallToAction::PreparePullRequest)
-            },
-            commit_step(facts),
-        ],
+        RuleId::PrReadyToCreate => lead(
+            [step(CallToAction::PreparePullRequest), commit_step(facts)],
+            true,
+        ),
         _ => {
             if let Some(pr) = pr {
                 // Your pull request no agent has reviewed can get one beside
@@ -1184,59 +1203,19 @@ fn rule_steps(
             }
             // A pull request's next action already links to it in its label.
             let links = matches!(readiness.target, ReadinessTarget::PullRequest { .. });
+            // Every way to handle a comment or a workflow's result does the step.
+            let does_step = matches!(
+                readiness.target,
+                ReadinessTarget::IssueComment { .. } | ReadinessTarget::WorkflowRun { .. }
+            );
             let actions = calls_to_action(facts, rule, &readiness.target, catalog)
                 .into_iter()
                 .filter(|action| !(links && matches!(action, CallToAction::OpenPullRequest { .. })))
-                .map(step);
+                .map(|action| NextStep {
+                    does_step,
+                    ..step(action)
+                });
             lead(actions, readiness.category == ReadinessCategory::NeedsYou)
-        }
-    }
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Rules not listed have no operation of their own; where_to_do_it lists every rule."
-)]
-/// Whether a step the stream header offers is the one `rule` asks for, rather
-/// than something else you could do meanwhile.
-fn answers(rule: RuleId, offered: &NextStep) -> bool {
-    let operation = match &offered.action {
-        CallToAction::RunAction { action, .. } => Some(action.as_ref()),
-        CallToAction::PreparePullRequest => return rule == RuleId::PrReadyToCreate,
-        CallToAction::UpdatePullRequest => return rule == RuleId::PrPushNeeded,
-        CallToAction::RequestReview { .. } => return rule == RuleId::PrReviewNotRequested,
-        CallToAction::OpenStream { .. } => return rule == RuleId::Planning,
-        CallToAction::OpenSession { .. }
-        | CallToAction::OpenWorkflowRun { .. }
-        | CallToAction::OpenIssueComment { .. }
-        | CallToAction::StartSession => return true,
-        CallToAction::OpenPullRequest { .. }
-        | CallToAction::OpenPlace { .. }
-        | CallToAction::Commit => return false,
-    };
-    match rule {
-        RuleId::WorkflowResult => matches!(
-            operation,
-            Some(Action::AnswerWorkflowReview { .. } | Action::ReviewWorkflowRun { .. })
-        ),
-        RuleId::IssueCommentAwaitsYou => matches!(
-            operation,
-            Some(Action::RespondToIssueComment { .. } | Action::SetCommentState { .. })
-        ),
-        RuleId::Planning => matches!(
-            operation,
-            Some(Action::StartStreamWork { .. } | Action::StartDelivery { .. })
-        ),
-        RuleId::PrReviewSyncPending => {
-            matches!(operation, Some(Action::SyncReviewCommentsToGithub { .. }))
-        }
-        RuleId::PrDraft => matches!(operation, Some(Action::MarkPullRequestReady { .. })),
-        RuleId::PrReadyToMerge => matches!(operation, Some(Action::MergePullRequest { .. })),
-        // Saved person-started workflows for the rule lead its steps. Agent
-        // review is offered beside other steps too, but never as primary.
-        _ => {
-            matches!(operation, Some(Action::StartWorkflowInStream { .. }))
-                && (offered.primary || rule == RuleId::PrAgentReviewNeeded)
         }
     }
 }
@@ -1250,7 +1229,7 @@ pub(crate) fn step_buttons(
     let own: Vec<_> = readiness
         .actions
         .iter()
-        .filter(|offered| answers(readiness.rule, offered))
+        .filter(|offered| offered.does_step)
         .cloned()
         .collect();
     if own.is_empty() {
@@ -5019,6 +4998,10 @@ mod tests {
             assert_eq!(readiness.rule, rule, "{}", readiness.next_action);
             assert_eq!(readiness.category, ReadinessCategory::NeedsYou, "{rule}");
             let steps = step_buttons(&readiness, &f.unread_sources);
+            // Readiness's own recommendation is never swapped for a place.
+            if let Some(primary) = readiness.actions.iter().find(|step| step.primary) {
+                assert_eq!(steps.first(), Some(primary), "{rule}");
+            }
             steps.first().map(|step| step.action.label()).unwrap()
         };
         let code = |review, dirty, unpushed| {
@@ -5113,6 +5096,58 @@ mod tests {
         };
         f.pull_requests = vec![&pushed];
         assert_eq!(label(&f, RuleId::PrAgentReReviewNeeded), "Open Workflow");
+    }
+
+    /// Whatever readiness recommends is the step's button, including your own
+    /// workflow for it, with the step's other answers after it.
+    #[test]
+    fn your_workflow_for_a_step_leads_its_other_answers() {
+        let labels = |f: &Facts<'_>, rule: RuleId| {
+            let mut catalog = crate::tasks::TaskCatalog {
+                definitions: Vec::new(),
+                mappings: Vec::new(),
+                parameters: Vec::new(),
+                built_ins: Vec::new(),
+                workflows: Vec::new(),
+            };
+            let shown = |catalog: &crate::tasks::TaskCatalog| {
+                let readiness = evaluate_with_tasks(f, catalog);
+                assert_eq!(readiness.rule, rule);
+                step_buttons(&readiness, &[])
+                    .iter()
+                    .map(|step| step.action.label())
+                    .collect::<Vec<_>>()
+            };
+            let without = shown(&catalog);
+            catalog.workflows = vec![button("Mine", rule)];
+            (without, shown(&catalog))
+        };
+
+        let mut f = facts();
+        f.awaiting_comments = vec![AwaitingComment {
+            link_id: crate::ids::LinkId::generate(),
+            comment_id: "c1".to_owned(),
+            number: 12,
+            author: "ana".to_owned(),
+            url: "https://github.com/o/r/issues/12#issuecomment-1".to_owned(),
+        }];
+        let (without, with) = labels(&f, RuleId::IssueCommentAwaitsYou);
+        assert_eq!(without, ["Reply on GitHub", "Start a session", "Mark done"]);
+        assert_eq!(
+            with,
+            ["Mine", "Reply on GitHub", "Start a session", "Mark done"]
+        );
+
+        let mut f = facts();
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Audit".to_owned(),
+            review: None,
+        }];
+        let (without, with) = labels(&f, RuleId::WorkflowResult);
+        assert_eq!(without, ["Review result", "Dismiss result"]);
+        assert_eq!(with, ["Mine", "Review result", "Dismiss result"]);
     }
 
     /// MergeTray can't start checks, so the step opens GitHub, not the blocked
