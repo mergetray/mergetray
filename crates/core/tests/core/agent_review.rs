@@ -483,3 +483,135 @@ fn new_local_review_on_same_head_is_checked_after_earlier_mismatch() {
     assert_eq!(f.h.github.reviews.lock().unwrap().len(), 1);
     assert_eq!(f.posted(), [(true, head1)]);
 }
+
+/// "Re-review #N with the agent" always has its button: the shipped workflows
+/// lead with Re-review once the head moves past the agent's review, and don't
+/// offer it while the review still covers the head.
+#[test]
+fn shipped_workflows_lead_with_re_review_only_once_the_head_moves() {
+    use mergetray_core::readiness::RuleId;
+    use mergetray_core::workflows::{StreamActionSource, StreamWorkflowAction};
+    for name in ["Manual", "Semi-automatic"] {
+        let f = fixture(&format!("re-review-button-{}", name.to_lowercase()));
+        let workflow_id =
+            f.h.core
+                .attached_workflows()
+                .unwrap()
+                .into_iter()
+                .find(|workflow| workflow.definition.name == name)
+                .unwrap()
+                .definition
+                .id;
+        let _attached =
+            f.h.dispatch(Action::AttachWorkflow {
+                stream_id: f.stream,
+                workflow_id,
+            })
+            .unwrap();
+        let _pass = f.h.core.run_workflows();
+        let re_review = || -> Option<StreamWorkflowAction> {
+            f.h.detail(f.stream)
+                .attached_workflow
+                .actions
+                .into_iter()
+                .find(|action| {
+                    matches!(
+                        action.source,
+                        StreamActionSource::StateAction {
+                            state: RuleId::PrAgentReReviewNeeded,
+                            ..
+                        }
+                    )
+                })
+        };
+        assert!(re_review().is_none(), "{name}: nothing reviewed yet");
+
+        let _review = f.review(&f.head(), &[]);
+        let _report = f.h.core.sync_pull_requests();
+        assert_eq!(f.posted().len(), 1, "{name}");
+        assert!(re_review().is_none(), "{name}: the review covers the head");
+
+        // Resolving conflicts pushes a merge commit the review hasn't seen.
+        f.h.github
+            .update_pull_request(f.number, |pr| pr.head_sha = "merge-commit".to_owned());
+        let _report = f.h.core.sync_pull_requests();
+        assert_eq!(
+            f.h.detail(f.stream).summary.readiness.rule,
+            RuleId::PrAgentReReviewNeeded,
+            "{name}"
+        );
+        let action = re_review().unwrap_or_else(|| panic!("{name} has no Re-review button"));
+        assert_eq!(
+            (action.label.as_str(), action.primary, action.unavailable),
+            ("Re-review", true, None),
+            "{name}"
+        );
+
+        // With failing checks too, the fix leads and Re-review stays beside it.
+        f.h.github.update_pull_request(f.number, |pr| {
+            pr.checks.state = ChecksState::Failing;
+        });
+        let _report = f.h.core.sync_pull_requests();
+        let action = re_review().unwrap_or_else(|| panic!("{name} dropped Re-review"));
+        assert!(!action.primary, "{name}");
+    }
+}
+
+#[test]
+fn an_automatic_re_review_waits_until_the_head_moves() {
+    use mergetray_core::readiness::RuleId;
+    use mergetray_core::workflows::NodeBody;
+    let f = fixture("re-review-automatic");
+    let mut definition =
+        f.h.core
+            .attached_workflows()
+            .unwrap()
+            .into_iter()
+            .find(|workflow| workflow.definition.name == "Manual")
+            .unwrap()
+            .definition;
+    for rule in &mut definition.attached.as_mut().unwrap().state_actions {
+        if rule.state == RuleId::PrAgentReReviewNeeded {
+            rule.automatic = true;
+            if let NodeBody::AgentTask { instructions, .. } = &mut rule.node.body {
+                "reply reviewed".clone_into(instructions);
+            }
+        }
+    }
+    let workflow_id = definition.id;
+    f.h.edit_current(definition);
+    let revision = f.h.core.workflow(workflow_id).unwrap().workflow.revision;
+    let _approved =
+        f.h.dispatch(Action::ApproveWorkflow {
+            workflow_id,
+            revision,
+        })
+        .unwrap();
+    let _review = f.review(&f.head(), &[]);
+    let _report = f.h.core.sync_pull_requests();
+    let _attached =
+        f.h.dispatch(Action::AttachWorkflow {
+            stream_id: f.stream,
+            workflow_id,
+        })
+        .unwrap();
+    let steps = || {
+        let run = f.h.detail(f.stream).attached_workflow.run.unwrap();
+        run.steps
+            .iter()
+            .filter(|step| step.node_id == "pr-agent-re-review")
+            .count()
+    };
+    for _ in 0..3 {
+        let _pass = f.h.core.run_workflows();
+    }
+    assert_eq!(steps(), 0, "the review covers the head");
+
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha = "pushed".to_owned());
+    let _report = f.h.core.sync_pull_requests();
+    wait_until("the automatic re-review starts", || {
+        let _pass = f.h.core.run_workflows();
+        steps() == 1
+    });
+}

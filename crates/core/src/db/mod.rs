@@ -53,6 +53,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0022_prepare_pr_only_drafts.sql"),
     include_str!("migrations/0023_queued_message_send_state.sql"),
     include_str!("migrations/0024_stream_kind.sql"),
+    include_str!("migrations/0025_pull_request_agent_re_review_action.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -2083,7 +2084,7 @@ mod tests {
         const APPROVED: &str = PREPARE_APPROVED;
         const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
         const RUN: &str = PREPARE_RUN;
-        let mut conn = connection_at_version(21);
+        let conn = connection_at_version(21);
         let semi = json_row(&conn, SAVED, SEMI);
         let old = prepare_step(&semi)["body"]["instructions"].clone();
         assert!(old.as_str().unwrap().contains("run any required checks"));
@@ -2096,7 +2097,8 @@ mod tests {
         });
         insert_stream_run(&conn, "switching", SEMI, true, &switching);
 
-        migrate(&mut conn).unwrap();
+        // Only 0022; later migrations change the definitions too.
+        conn.execute_batch(MIGRATIONS.get(21).unwrap()).unwrap();
 
         let revision: u32 = conn
             .query_row(
@@ -2201,7 +2203,7 @@ mod tests {
     fn migration_0022_keeps_an_edited_prepare_pr_node() {
         const SEMI: &str = "00000000-0000-7002-8000-000000000002";
         const NODE: &str = "00000000-0000-7003-8000-000000000012";
-        let mut conn = connection_at_version(21);
+        let conn = connection_at_version(21);
         let semi = "SELECT definition_json FROM workflows WHERE id = ?1";
         let approved = "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
         let before = [json_row(&conn, semi, SEMI), json_row(&conn, approved, SEMI)];
@@ -2215,7 +2217,8 @@ mod tests {
             )
             .unwrap();
 
-        migrate(&mut conn).unwrap();
+        // Only 0022; later migrations change the definitions too.
+        conn.execute_batch(MIGRATIONS.get(21).unwrap()).unwrap();
 
         let (revision, settings): (u32, String) = conn
             .query_row(
@@ -2241,6 +2244,127 @@ mod tests {
             assert_eq!(step["shared"]["revision"], 1);
         }
         assert_eq!(after, before);
+    }
+
+    const RE_REVIEW: &str = "00000000-0000-7003-8000-000000000013";
+
+    /// The definition with Re-review added after its other state actions.
+    fn with_re_review(definition: &serde_json::Value) -> serde_json::Value {
+        let mut upgraded = definition.clone();
+        let actions = upgraded["attached"]["stateActions"].as_array_mut().unwrap();
+        let mut rule = actions
+            .iter()
+            .find(|rule| rule["id"] == "pr-agent-review")
+            .unwrap()
+            .clone();
+        rule["id"] = "pr-agent-re-review".into();
+        rule["state"] = "pr_agent_re_review_needed".into();
+        rule["automatic"] = false.into();
+        rule["node"]["id"] = "pr-agent-re-review".into();
+        rule["node"]["label"] = "Re-review".into();
+        if rule["node"]["shared"].is_object() {
+            rule["node"]["shared"]["nodeId"] = RE_REVIEW.into();
+            rule["node"]["shared"]["revision"] = 1.into();
+        }
+        actions.push(rule);
+        upgraded
+    }
+
+    #[test]
+    fn migration_0025_adds_re_review_to_shipped_own_stream_workflows() {
+        const MANUAL: &str = "00000000-0000-7002-8000-000000000001";
+        const SEMI: &str = PREPARE_SEMI;
+        const TEAMMATE: &str = "00000000-0000-7002-8000-000000000003";
+        const AGENT_REVIEW: &str = "00000000-0000-7003-8000-000000000006";
+        const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
+        const RUN: &str = PREPARE_RUN;
+        let mut conn = connection_at_version(24);
+        let semi = json_row(&conn, SAVED, SEMI);
+        let manual = json_row(&conn, SAVED, MANUAL);
+        let teammate = json_row(&conn, SAVED, TEAMMATE);
+        // An edited copy: its Agent review runs on its own with other instructions.
+        let mut edited = semi.clone();
+        // One with a workflow-only Agent review.
+        let mut unlinked = semi.clone();
+        for rule in unlinked["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-agent-review" {
+                let _shared = rule["node"].as_object_mut().unwrap().remove("shared");
+            }
+        }
+        // A copy whose Agent review was removed, and one that handles re-reviews.
+        let mut removed = semi.clone();
+        let mut handled = semi.clone();
+        for rule in edited["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-agent-review" {
+                rule["automatic"] = true.into();
+                rule["node"]["body"]["instructions"] = "Mine.".into();
+            }
+        }
+        removed["attached"]["stateActions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule["id"] != "pr-agent-review");
+        for rule in handled["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-merge-base" {
+                rule["state"] = "pr_agent_re_review_needed".into();
+            }
+        }
+        let run = |definition: &serde_json::Value| serde_json::json!({ "revision": 1, "definition": definition });
+        let switching = serde_json::json!({
+            "revision": 1,
+            "definition": manual,
+            "switchTo": { "revision": 1, "definition": semi },
+        });
+        for (id, workflow, active, json) in [
+            ("active", SEMI, true, run(&semi)),
+            ("ended", SEMI, false, run(&semi)),
+            ("edited", SEMI, true, run(&edited)),
+            ("unlinked", SEMI, true, run(&unlinked)),
+            ("removed", SEMI, true, run(&removed)),
+            ("handled", SEMI, true, run(&handled)),
+            ("teammate", TEAMMATE, true, run(&teammate)),
+            ("switching", MANUAL, true, switching),
+        ] {
+            insert_stream_run(&conn, id, workflow, active, &json);
+        }
+
+        migrate(&mut conn).unwrap();
+
+        for (id, before) in [(SEMI, &semi), (MANUAL, &manual)] {
+            assert_eq!(json_row(&conn, SAVED, id), with_re_review(before));
+            assert_eq!(json_row(&conn, APPROVED, id), with_re_review(before));
+        }
+        assert_eq!(json_row(&conn, SAVED, TEAMMATE), teammate);
+        assert_eq!(json_row(&conn, RUN, "active"), run(&with_re_review(&semi)));
+        assert_eq!(
+            json_row(&conn, RUN, "edited"),
+            run(&with_re_review(&edited))
+        );
+        assert_eq!(
+            json_row(&conn, RUN, "unlinked"),
+            run(&with_re_review(&unlinked))
+        );
+        let mut shared = json_row(&conn, SHARED, AGENT_REVIEW);
+        shared["name"] = "Re-review".into();
+        assert_eq!(json_row(&conn, SHARED, RE_REVIEW), shared);
+        assert_eq!(
+            json_row(&conn, RUN, "switching"),
+            serde_json::json!({
+                "revision": 1,
+                "definition": with_re_review(&manual),
+                "switchTo": { "revision": 1, "definition": with_re_review(&semi) },
+            })
+        );
+        for (id, before) in [
+            ("ended", &semi),
+            ("removed", &removed),
+            ("handled", &handled),
+            ("teammate", &teammate),
+        ] {
+            assert_eq!(json_row(&conn, RUN, id), run(before), "{id}");
+        }
     }
 
     #[test]

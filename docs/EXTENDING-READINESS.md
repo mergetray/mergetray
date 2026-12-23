@@ -132,7 +132,8 @@ The first agent review waits for checks and is not primary; a re-review
 of pushed fixes is. Lifecycle steps outrank `session_finished`, and an open pull
 request's state replaces it, so a completed workflow's result never stands in for
 the next step. Agent buttons still come from workflows: the seeded attached
-workflows define `StateActionRule`s (such as `pr_agent_review_needed` and
+workflows define `StateActionRule`s (such as `pr_agent_review_needed`,
+`pr_agent_re_review_needed` and
 teammate PR review/re-review rules) and Flow review/fix loops, and standalone
 `PersonStarted` workflows can also attach to readiness rules including
 `local_re_review_available` and `pr_agent_re_review_needed`. Workflow admission

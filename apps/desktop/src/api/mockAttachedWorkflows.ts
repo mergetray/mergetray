@@ -130,6 +130,7 @@ function ownPrStateActions(): StateActionRule[] {
       "rebase_branch",
       "pr-review",
     ),
+    stateRule("pr-agent-re-review", "pr_agent_re_review_needed", "Re-review", "local_review", null),
   ];
 }
 

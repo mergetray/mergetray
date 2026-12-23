@@ -24,6 +24,6 @@ Open the review session. Its **Agent review** card shows findings, their locatio
 
 Use the **Comments** lens in Code to find threads across files. A moved or changed line can leave a thread marked **Outdated**. Inspect the current code before deciding whether the concern still applies. Threads outside the selected view can also appear under **Comments outside this lens**.
 
-A later review is a separate round. Compare its findings with the earlier round to see whether a fix introduced a new issue. **Clear comments…** deletes local threads and replies (leaving GitHub pull request threads intact) and requires a fresh review. Use it only when you intend to discard the discussion. Resolving a finding preserves its thread.
+When your pull request changes after an agent reviewed it, choose **Re-review** in the stream header. A later review is a separate round. Compare its findings with the earlier round to see whether a fix introduced a new issue. **Clear comments…** deletes local threads and replies (leaving GitHub pull request threads intact) and requires a fresh review. Use it only when you intend to discard the discussion. Resolving a finding preserves its thread.
 
 If a Semi-automatic workflow stops after a review or fix, open **Workflow** for the reason. It can ask for a fresh review, a decision on a blocking finding, or help with a repeated finding. After automatic Claude Code or Pi fixes, it also reminds you to run your repository checks. [When an automatic review stops](/docs/workflows/run-a-workflow-in-a-stream/#when-an-automatic-review-stops)
