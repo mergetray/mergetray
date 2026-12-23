@@ -16009,6 +16009,12 @@ button.cc-quote:hover:not(:disabled) {
   max-height: calc(var(--oracle-height) * 0.15);
 }
 
+/* Attached files scroll once they'd crowd out the draft or push the composer off the chat. */
+.oracle-flyout .session-files {
+  max-height: max(28px, calc(var(--oracle-height) * 0.16));
+  overflow-y: auto;
+}
+
 /* Under Dingus near the top of the window, a new chat has no room for the menu above it. */
 .oracle-flyout[data-placement="below"] .oracle-new-chat .prompt-completions {
   top: 100%;

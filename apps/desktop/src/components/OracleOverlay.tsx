@@ -30,6 +30,7 @@ import {
   MIN_DOCK_WIDTH,
   loadDock,
   maxDockWidth,
+  maxSidebarWidth,
   saveDockOpen,
   saveDockSide,
   saveDockWidth,
@@ -52,6 +53,7 @@ import {
   type ResizeHandle,
   type Size,
 } from "../lib/oraclePosition";
+import { MAX_SIDEBAR_WIDTH } from "../lib/sidebarWidth";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { useSetupTools } from "../lib/useSetupTools";
@@ -209,7 +211,9 @@ const PRESSABLE =
   "a, button, input, textarea, select, summary, label, [role='option'], [role='menu'], .oracle-resize-handle";
 
 /** Whether pressing here in the chat can start dragging it, rather than use what's there. */
-function startsChatDrag({ target, nativeEvent }: MouseEvent<HTMLElement>): boolean {
+function startsChatDrag({ target, currentTarget, nativeEvent }: MouseEvent<HTMLElement>): boolean {
+  // React also passes on events from dialogs the chat opened, which are elsewhere on the page.
+  if (!(target instanceof Node) || !currentTarget.contains(target)) return false;
   if (!(target instanceof HTMLElement))
     return target instanceof Element && !target.closest(PRESSABLE);
   if (target.closest(PRESSABLE) !== null) return false;
@@ -255,10 +259,13 @@ function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
  */
 export function OracleOverlay({
   sidebarWidth = 0,
+  onSidebarLimit,
   onOpenSettings,
 }: {
-  /** The room the sidebar takes, or 0 while it's hidden. */
+  /** The room the sidebar would like, or 0 while it's hidden. */
   sidebarWidth?: number;
+  /** Called with the widest the sidebar can be beside the dock, or at all while there's none. */
+  onSidebarLimit?: (max: number) => void;
   onOpenSettings: () => void;
 }) {
   const settingsQuery = useSettings();
@@ -461,6 +468,12 @@ export function OracleOverlay({
   useLayoutEffect(() => {
     document.documentElement.style.setProperty("--oracle-dock-width", `${String(dockWidth)}px`);
   }, [dockWidth]);
+
+  const sidebarLimit =
+    docked && shown ? maxSidebarWidth(viewport.width, dockWidth) : MAX_SIDEBAR_WIDTH;
+  useLayoutEffect(() => {
+    onSidebarLimit?.(sidebarLimit);
+  }, [onSidebarLimit, sidebarLimit]);
 
   useEffect(() => {
     if (dockSide !== null) saveDockOpen(shown);
@@ -936,12 +949,8 @@ function OracleFlyout({
     setArriving(false);
     setTab(next);
   };
-  const [selection, setSelection] = useState<
-    | { kind: "latest" }
-    | { kind: "new" }
-    /** `started` here just now, so the list may not have it yet. */
-    | { kind: "session"; id: SessionId; started?: true }
-  >({ kind: "latest" });
+  const [selection, setSelection] = useState<Selection>({ kind: "latest" });
+  const sent = selection.kind === "latest" ? undefined : selection.sent;
 
   // Poof in from the button once, when the flyout first mounts.
   const originRef = useRef(origin);
@@ -1032,7 +1041,7 @@ function OracleFlyout({
       : selection.kind === "latest"
         ? (latestSession?.session ?? null)
         : (sessions.find(({ session }) => session.id === selection.id)?.session ??
-          (selection.started ? null : (latestSession?.session ?? null)));
+          (sent !== undefined ? null : (latestSession?.session ?? null)));
 
   const boxStyle: FlyoutStyle = {
     left: `${String(box.left)}px`,
@@ -1059,7 +1068,14 @@ function OracleFlyout({
           })),
         ]}
         onChange={(value) => {
-          setSelection(value === "__new__" ? { kind: "new" } : { kind: "session", id: value });
+          // A new chat that's already showing may have a message on its way.
+          setSelection((current) =>
+            value !== "__new__"
+              ? { kind: "session", id: value }
+              : activeSession === null
+                ? current
+                : { kind: "new" },
+          );
         }}
       />
     </div>
@@ -1252,12 +1268,23 @@ function OracleFlyout({
                 effort: config.effort,
                 approvalLevel: config.approvalLevel ?? defaultApproval[config.provider],
               }}
-              onSend={() => {
+              sent={sent}
+              // A restored dock leaves focus alone until someone asks for a new chat.
+              autoFocus={!restored || selection.kind !== "latest"}
+              onSend={(message) => {
                 // Stay on this view until the session it starts is ready to show.
-                setSelection({ kind: "new" });
-              }}
-              onStarted={(sessionId) => {
-                setSelection({ kind: "session", id: sessionId, started: true });
+                const sending: Selection = { kind: "new", sent: message };
+                setSelection(sending);
+                return (sessionId) => {
+                  // Whatever was picked meanwhile stays.
+                  setSelection((current) =>
+                    current !== sending
+                      ? current
+                      : sessionId === null
+                        ? { kind: "new" }
+                        : { kind: "session", id: sessionId, sent: message },
+                  );
+                };
               }}
             />
           )}
@@ -1286,26 +1313,36 @@ function OracleFlyout({
   );
 }
 
+/** The conversation the chat shows. */
+type Selection =
+  | { kind: "latest" }
+  /** `sent` is its first message, on its way until its session is ready to show. */
+  | { kind: "new"; sent?: string }
+  /** Has `sent` when it was started here just now, so the list may not have it yet. */
+  | { kind: "session"; id: SessionId; sent?: string };
+
 function OracleNewConversation({
   detail,
   provider,
   choice,
+  sent,
+  autoFocus,
   onSend,
-  onStarted,
 }: {
   detail: StreamDetail;
   provider: SessionProvider;
   choice: SessionChoice;
-  onSend: () => void;
-  onStarted: (sessionId: SessionId) => void;
+  /** The first message, shown while its session starts just as it will be there. */
+  sent: string | undefined;
+  autoFocus: boolean;
+  /** Shows the message as sent. Call what it returns with the session, or null if none started. */
+  onSend: (message: string) => (sessionId: SessionId | null) => void;
 }) {
   const start = useDispatch();
   const [draftState, updateDraft] = useSessionDraft(ORACLE_NEW_CHAT_DRAFT_KEY);
   const text = draftState.draft;
   const files = draftState.files;
   const loadSession = useLoadSession();
-  // The first message shows while its session starts, just as it will there.
-  const [sent, setSent] = useState<string | null>(null);
   const chatRef = useRef<HTMLDivElement>(null);
   const motion = useRef<ChatMotion | null>(null);
   const startedId = useRef<SessionId | null>(null);
@@ -1334,42 +1371,40 @@ function OracleNewConversation({
 
   const submit = () => {
     const prompt = text.trim();
-    if (sent !== null || (prompt === "" && files.length === 0)) return;
-    setSent(promptText(prompt, files));
+    if (sent !== undefined || (prompt === "" && files.length === 0)) return;
+    const settle = onSend(promptText(prompt, files));
     const landed = bubbleLanding();
-    onSend();
     updateDraft((current) => ({ ...current, draft: "", files: [] }));
-    start.mutate(
-      {
-        type: "start_session",
-        streamId: detail.summary.stream.id,
-        provider,
-        prompt,
-        files,
-        model: choice.model,
-        effort: choice.effort,
-        ...(choice.approvalLevel !== undefined ? { approvalLevel: choice.approvalLevel } : {}),
-        executionPolicy: { kind: "ordinary" },
+    const started = start.mutateAsync({
+      type: "start_session",
+      streamId: detail.summary.stream.id,
+      provider,
+      prompt,
+      files,
+      model: choice.model,
+      effort: choice.effort,
+      ...(choice.approvalLevel !== undefined ? { approvalLevel: choice.approvalLevel } : {}),
+      executionPolicy: { kind: "ordinary" },
+    });
+    // Not callbacks for `mutate`, which are dropped if this closes before the session starts.
+    void started.then(
+      async (outcome) => {
+        if (outcome.type !== "session_started") return;
+        const { id } = outcome.session;
+        // Let the first message land before its session's view takes over.
+        await Promise.all([loadSession(id), landed]);
+        startedId.current = id;
+        if (chatRef.current !== null) handOff(id, chatRef.current);
+        settle(id);
       },
-      {
-        onSuccess: (outcome) => {
-          if (outcome.type !== "session_started") return;
-          const { id } = outcome.session;
-          // Let the first message land before its session's view takes over.
-          void Promise.all([loadSession(id), landed]).then(() => {
-            startedId.current = id;
-            if (chatRef.current !== null) handOff(id, chatRef.current);
-            onStarted(id);
-          });
-        },
-        onError: () => {
-          setSent(null);
-          updateDraft((current) => ({
-            ...current,
-            draft: current.draft || text,
-            files: current.files.length > 0 ? current.files : files,
-          }));
-        },
+      () => {
+        settle(null);
+        // Back to the composer, ahead of anything typed since.
+        updateDraft((current) => ({
+          ...current,
+          draft: [text, current.draft].filter((part) => part.trim() !== "").join("\n\n"),
+          files: [...new Set([...files, ...current.files])],
+        }));
       },
     );
   };
@@ -1377,7 +1412,7 @@ function OracleNewConversation({
   return (
     <div className="oracle-session-host oracle-new-chat">
       <div ref={chatRef} className="session session-conversation">
-        {sent !== null && (
+        {sent !== undefined && (
           <div key="body" className="session-body">
             <div className="session-scroll">
               <ol className="conversation">
@@ -1411,12 +1446,12 @@ function OracleNewConversation({
             placeholder="Ask Dingus…"
             label="Ask Dingus"
             action="Send"
-            disabled={sent !== null}
-            submitting={sent !== null}
+            disabled={sent !== undefined}
+            submitting={sent !== undefined}
             allowDefault
             hideOptions
             hideHint
-            autoFocus
+            autoFocus={autoFocus}
           />
         </div>
       </div>

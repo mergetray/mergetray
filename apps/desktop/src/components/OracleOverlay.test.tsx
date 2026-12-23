@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Action } from "../bindings/Action";
@@ -16,6 +17,7 @@ import { TextArea } from "./TextArea";
 
 const mutate =
   vi.fn<(action: Action, options?: { onSuccess?: (outcome: unknown) => void }) => void>();
+const mutateAsync = vi.fn<(action: Action) => Promise<unknown>>();
 const loadSession = vi.fn(() => Promise.resolve());
 let mockDetail: StreamDetail | null = null;
 let mockSettings: Settings;
@@ -34,7 +36,7 @@ vi.mock("../api", () => ({
 vi.mock("../api/queries", () => ({
   useSettings: () => ({ data: mockSettings, isLoading: false, isError: false, error: null }),
   useOracleStream: () => ({ data: mockDetail, isLoading: false, isError: false, error: null }),
-  useDispatch: () => ({ mutate, isPending: false, isError: false, error: null }),
+  useDispatch: () => ({ mutate, mutateAsync, isPending: false, isError: false, error: null }),
   useLoadSession: () => loadSession,
 }));
 
@@ -63,6 +65,7 @@ vi.mock("./SessionView", () => ({
         <div className="session-scroll">
           <pre data-testid="nested-scroller" />
         </div>
+        {createPortal(<p data-testid="session-dialog" />, document.body)}
       </div>
     );
   },
@@ -75,15 +78,22 @@ vi.mock("./SessionComposer", () => ({
     files,
     setFiles,
     onSubmit,
+    autoFocus,
   }: {
     text: string;
     onTextChange: (next: string) => void;
     files: string[];
     setFiles: (next: string[] | ((current: string[]) => string[])) => void;
     onSubmit: () => void;
+    autoFocus?: boolean;
   }) => (
     <div data-testid="new-chat-composer">
-      <TextArea label="Ask Dingus" value={text} onChange={onTextChange} />
+      <TextArea
+        label="Ask Dingus"
+        value={text}
+        onChange={onTextChange}
+        autoFocus={autoFocus === true}
+      />
       <div data-testid="attached-files">{files.join(",")}</div>
       <button
         type="button"
@@ -93,6 +103,15 @@ vi.mock("./SessionComposer", () => ({
         }}
       >
         Attach
+      </button>
+      <button
+        type="button"
+        data-testid="clear-files"
+        onClick={() => {
+          setFiles([]);
+        }}
+      >
+        Clear
       </button>
       <button type="button" data-testid="send-chat" onClick={onSubmit}>
         Send
@@ -180,6 +199,9 @@ describe("OracleOverlay", () => {
       });
     }
     mutate.mockReset();
+    mutateAsync.mockReset();
+    // Still on its way, until a test settles it.
+    mutateAsync.mockReturnValue(new Promise(() => undefined));
     sessionViewMounts.length = 0;
     await mockBackend.dispatch({ type: "ensure_oracle_stream" });
     const oracle = await mockBackend.oracleStream();
@@ -673,6 +695,40 @@ describe("OracleOverlay", () => {
       expect(flyoutEl()).toBeNull();
     });
 
+    it("leaves focus alone after a restart with no conversations, until someone starts one", () => {
+      localStorage.setItem("mergetray.oracleDock", "right");
+      const sessions = mockDetail;
+      mockDetail = makeDetail(baseDetail, [], "", 1);
+      renderOverlay();
+      expect(askInput()).not.toBeNull();
+      expect(flyoutEl()?.contains(document.activeElement)).toBe(false);
+      mockDetail = sessions;
+      renderOverlay();
+      click(host.querySelector('button[aria-label="New Oracle conversation"]'));
+      expect(document.activeElement).toBe(askInput());
+    });
+
+    it("has the sidebar give way only while it's docked and open", () => {
+      vi.stubGlobal("innerWidth", 960);
+      const onSidebarLimit = vi.fn<(max: number) => void>();
+      act(() => {
+        root.render(
+          <OracleOverlay
+            sidebarWidth={560}
+            onSidebarLimit={onSidebarLimit}
+            onOpenSettings={() => undefined}
+          />,
+        );
+      });
+      click(fabEl());
+      expect(onSidebarLimit).toHaveBeenLastCalledWith(560);
+      choose("Dock right");
+      // 960 less a 360 dock and 320 for the view.
+      expect(onSidebarLimit).toHaveBeenLastCalledWith(280);
+      click(host.querySelector('button[aria-label="Close Oracle"]'));
+      expect(onSidebarLimit).toHaveBeenLastCalledWith(560);
+    });
+
     it("resizes from its inner edge and remembers the width", () => {
       localStorage.setItem("mergetray.oracleDock", "right");
       renderOverlay();
@@ -874,11 +930,131 @@ describe("OracleOverlay", () => {
 
     // Successful send clears the new-chat draft.
     click(host.querySelector('button[aria-label="Oracle chat"]'));
-    mutate.mockImplementation((_action, options) => {
-      options?.onSuccess?.({ type: "session_started", session: makeSession("sess-new", "New") });
-    });
     click(host.querySelector('[data-testid="send-chat"]'));
-    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(
+      host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]')?.value,
+    ).toBe("");
+  });
+
+  /** Start sessions by hand: each send waits for the returned `succeed` or `fail`. */
+  function holdStart() {
+    const settle: { resolve: (outcome: unknown) => void; reject: (error: Error) => void }[] = [];
+    mutateAsync.mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          settle.push({ resolve, reject });
+        }),
+    );
+    const last = () => {
+      const start = settle.at(-1);
+      if (start === undefined) throw new Error("Expected a session to be starting");
+      return start;
+    };
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+    return {
+      succeed: (session: Session) =>
+        act(async () => {
+          last().resolve({ type: "session_started", session });
+          await flush();
+        }),
+      fail: () =>
+        act(async () => {
+          last().reject(new Error("No worktree"));
+          await flush();
+        }),
+    };
+  }
+  const askInput = () =>
+    host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]');
+  const attached = () => host.querySelector('[data-testid="attached-files"]')?.textContent;
+  const shownSession = () =>
+    host.querySelector('[data-testid="session-view"]')?.getAttribute("data-session");
+  function sendFirst(text: string) {
+    const input = askInput();
+    if (input === null) throw new Error("Expected the new-chat composer");
+    setInputValue(input, text);
+    click(host.querySelector('[data-testid="attach-file"]'));
+    click(host.querySelector('[data-testid="send-chat"]'));
+  }
+  function clearDraft() {
+    const input = askInput();
+    if (input !== null) setInputValue(input, "");
+    act(() => {
+      for (const button of host.querySelectorAll('[data-testid="clear-files"]'))
+        button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+  }
+
+  it("gives back a first message that failed to start while the chat was closed", async () => {
+    mockDetail = makeDetail(baseDetail, [], "", 1);
+    const start = holdStart();
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+    sendFirst("What changed today?");
+    click(host.querySelector('button[aria-label="Close Oracle"]'));
+    expect(flyoutEl()).toBeNull();
+    await start.fail();
+    click(host.querySelector("button.oracle-fab"));
+    expect(askInput()?.value).toBe("What changed today?");
+    expect(attached()).toBe("/tmp/spec.md");
+    clearDraft();
+  });
+
+  it("keeps a first message on screen across a look at Memory, and what's typed after it", async () => {
+    mockDetail = makeDetail(baseDetail, [], "", 1);
+    const start = holdStart();
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+    sendFirst("What changed today?");
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    expect(host.querySelector(".message-user")?.textContent).toContain("What changed today?");
+
+    const input = askInput();
+    if (input) setInputValue(input, "And yesterday?");
+    await start.fail();
+    expect(host.querySelector(".message-user")).toBeNull();
+    expect(askInput()?.value).toBe("What changed today?\n\nAnd yesterday?");
+    expect(attached()).toBe("/tmp/spec.md");
+    clearDraft();
+  });
+
+  it("shows a started session after a look at Memory, but not over another choice", async () => {
+    const pick = (title: string) => {
+      click(host.querySelector('button[aria-label="Oracle conversation"]'));
+      click(
+        [...document.querySelectorAll('[role="option"]')].find(
+          (node) => node.textContent === title,
+        ) ?? null,
+      );
+    };
+    const sessions = [
+      makeSession("sess-a", "Conversation A"),
+      makeSession("sess-b", "Conversation B"),
+    ];
+    const started = makeSession("sess-new", "New");
+    const start = holdStart();
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+
+    click(host.querySelector('button[aria-label="New Oracle conversation"]'));
+    sendFirst("First");
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    mockDetail = makeDetail(baseDetail, [started, ...sessions], "", 1);
+    renderOverlay();
+    await start.succeed(started);
+    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    expect(shownSession()).toBe("sess-new");
+
+    click(host.querySelector('button[aria-label="New Oracle conversation"]'));
+    sendFirst("Second");
+    // Picking what's already shown isn't another choice.
+    pick("New chat");
+    expect(host.querySelector(".message-user")?.textContent).toContain("Second");
+    pick("Conversation B");
+    await start.succeed(started);
+    expect(shownSession()).toBe("sess-b");
   });
 
   it("shows a new chat's first message at once, and until its session is ready", async () => {
@@ -889,14 +1065,7 @@ describe("OracleOverlay", () => {
       host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]');
     const composer = input();
     if (composer) setInputValue(composer, "What changed today?");
-    interface StartOptions {
-      onSuccess?: (outcome: unknown) => void;
-      onError?: (error: unknown) => void;
-    }
-    let options: StartOptions | undefined;
-    mutate.mockImplementation((_action, given: StartOptions | undefined) => {
-      options = given;
-    });
+    const start = holdStart();
     click(host.querySelector('[data-testid="send-chat"]'));
     const bubble = () => host.querySelector(".message-user");
     expect(bubble()?.textContent).toContain("What changed today?");
@@ -905,9 +1074,7 @@ describe("OracleOverlay", () => {
     expect(input()?.value).toBe("");
 
     // It didn't start: the message goes back to the composer.
-    act(() => {
-      options?.onError?.(new Error("No worktree"));
-    });
+    await start.fail();
     expect(bubble()).toBeNull();
     expect(input()?.value).toBe("What changed today?");
 
@@ -924,9 +1091,7 @@ describe("OracleOverlay", () => {
         };
       }),
     );
-    act(() => {
-      options?.onSuccess?.({ type: "session_started", session });
-    });
+    await start.succeed(session);
     expect(bubble()).not.toBeNull();
     await act(async () => {
       loaded();
@@ -953,9 +1118,8 @@ describe("OracleOverlay", () => {
     }
 
     const startedWith = (provider: string) => {
-      expect(mutate).toHaveBeenCalledWith(
+      expect(mutateAsync).toHaveBeenCalledWith(
         expect.objectContaining({ type: "start_session", provider }),
-        expect.anything(),
       );
     };
 
@@ -1296,6 +1460,16 @@ describe("OracleOverlay", () => {
       // Released: the pointer no longer moves it.
       pointer(chatEl(), "pointermove", 300, 300);
       expect(place(flyoutEl())).toEqual({ left: flyout.left + 50, top: flyout.top - 60 });
+    });
+
+    it("stays put when a dialog opened from the chat is pressed", () => {
+      openOverlay();
+      const flyout = place(flyoutEl());
+      const dialog = document.querySelector('[data-testid="session-dialog"]');
+      pointer(dialog, "pointerdown", 100, 400);
+      pointer(dialog, "pointermove", 150, 340);
+      expect(place(flyoutEl())).toEqual(flyout);
+      expect(flyoutEl()?.hasAttribute("data-dragging")).toBe(false);
     });
 
     it("keeps the on-screen size of a window that was shrunk to fit", () => {

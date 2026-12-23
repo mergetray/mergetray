@@ -748,7 +748,11 @@ function SessionContent({
       startedAt ??= now;
       const progress = Math.min(1, (now - startedAt) / SLIDE_MS);
       const bottom = chat ? bottomOf(element) : element.scrollHeight - element.clientHeight;
-      element.scrollTop = from + (bottom - from) * (1 - (1 - progress) ** 3);
+      // Instant even where the page scrolls smoothly, as in the website's demo.
+      element.scrollTo({
+        top: from + (bottom - from) * (1 - (1 - progress) ** 3),
+        behavior: "instant",
+      });
       at = element.scrollTop;
       // Keeps `onScroll` from taking this for the reader's own scrolling.
       lastTop.current = at;

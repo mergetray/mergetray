@@ -73,6 +73,8 @@ function useTypeOn(text: string, complete: boolean) {
   // Text that was there first must not fade in again as more is typed after it.
   const [fresh] = useState(length === 0);
   const instant = reducedMotion();
+  // Keep count, so the reply stays whole if motion is turned back on.
+  if (instant && shown !== length) setShown(length);
   useEffect(() => {
     if (instant) {
       typing.current = { shown: length, speed: 0 };
