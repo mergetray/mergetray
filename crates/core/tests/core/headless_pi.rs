@@ -246,7 +246,7 @@ fn pi_runs_inside_mergetray_and_commands_run_without_a_question() {
     assert!(!kinds.contains(&"approval_requested"), "{kinds:?}");
     assert_eq!(
         h.detail(stream).summary.readiness.next_action,
-        "Review Pi's result"
+        "Continue planning or build it"
     );
 }
 

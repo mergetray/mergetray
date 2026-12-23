@@ -9,6 +9,8 @@ Open **Context** in the stream, paste a GitHub issue URL into the issue field, a
 
 If work hasn’t started, linking the first issue also switches the stream to the issue’s repository when you’ve added it to MergeTray. Check **Repository** under the title; you can still change it there before work starts.
 
+Linking an issue or a pull request to an **Issue** stream changes its **Type** to **Delivery**, since the stream now has work to ship. You can change the type back after linking an issue, but not while the stream has a pull request.
+
 ## Link another issue
 
 Choose **+ Link another issue** when the work addresses several issues. Select a linked issue to read its context, or choose **Open** to see the original in its tracker. If you linked the wrong issue, choose **Unlink** beside its title to remove the association from this stream.

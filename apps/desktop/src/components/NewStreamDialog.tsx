@@ -143,6 +143,8 @@ export function NewStreamDialog({
           parentId,
           source: resolution?.input ?? null,
           localCheckout: selectedRepository !== undefined && localCheckout,
+          // Starting work builds, which an Issue never does.
+          ...(startWork ? { kind: "delivery" as const } : {}),
         });
         if (outcome.type !== "stream_created") return;
         streamId = outcome.stream.id;

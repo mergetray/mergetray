@@ -1236,6 +1236,7 @@ it("enables live edit observation when an undocked window switches to Code", asy
     turns: 1,
     pendingApprovals: 0,
     reviewed: false,
+    planning: false,
     session: {
       id: "undocked-live-session",
       streamId: one,

@@ -40,9 +40,19 @@ fn send_client(ws: &mut TestWs, message: &ClientMessage) {
     ws.send(Message::text(text)).unwrap();
 }
 
+/// Reads a frame, retrying when a signal interrupts the blocking read.
+fn read_frame(ws: &mut TestWs) -> tungstenite::Result<Message> {
+    loop {
+        match ws.read() {
+            Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 fn recv_server(ws: &mut TestWs) -> ServerMessage {
     loop {
-        match ws.read().unwrap() {
+        match read_frame(ws).unwrap() {
             Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
             Message::Ping(_) | Message::Pong(_) => {}
             other => panic!("unexpected WebSocket frame: {other:?}"),
@@ -65,7 +75,7 @@ fn expect_ws_closed(ws: &mut TestWs) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "timed out waiting for WS close");
-        match ws.read() {
+        match read_frame(ws) {
             Ok(Message::Close(_))
             | Err(
                 tungstenite::Error::ConnectionClosed
@@ -231,6 +241,7 @@ fn create_stream_action(title: &str, repository_id: Option<RepositoryId>) -> Act
         repository_id,
         parent_id: None,
         source: None,
+        kind: None,
         local_checkout: false,
     }
 }
@@ -1193,7 +1204,7 @@ fn stop_with_rejects_in_flight_handshake_without_hanging_or_burning_pairing_code
     stop_thread.join().unwrap();
 
     // The upgraded client either receives HelloError + close or sees immediate close.
-    match ws.read() {
+    match read_frame(&mut ws) {
         Ok(Message::Text(text)) => {
             let reply: ServerMessage = serde_json::from_str(text.as_str()).unwrap();
             assert!(

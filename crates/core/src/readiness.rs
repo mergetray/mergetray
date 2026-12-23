@@ -403,6 +403,8 @@ pub enum CallToAction {
     OpenPullRequest { number: u32, url: String },
     /// Open the session.
     OpenSession { session_id: SessionId },
+    /// Open another stream, such as the delivery an Issue is building in.
+    OpenStream { name: String, stream_id: StreamId },
     OpenWorkflowRun {
         workflow_id: crate::ids::WorkflowId,
         run_id: crate::ids::WorkflowRunId,
@@ -763,24 +765,49 @@ fn build_step(facts: &Facts<'_>) -> NextStep {
     }
 }
 
-/// Build it and, while planning, having an agent write the plan instead.
-/// Build it stays the main button, before and after a plan.
+/// Build it. Planning itself goes on in the session composer, so there's no
+/// button for it. An Issue never builds itself: a Delivery sub-stream does.
 fn planning_steps(facts: &Facts<'_>) -> Vec<NextStep> {
-    let build = build_step(facts);
-    let plan = (facts.planning == Planning::Open).then(|| NextStep {
-        unavailable: build.unavailable.clone(),
-        ..step(run(
-            "Plan",
-            Action::StartPlanning {
-                approval_level: None,
-                stream_id: facts.stream_id,
-                provider: facts.default_agent,
-                model: None,
-                effort: None,
-            },
-        ))
-    });
-    lead([build].into_iter().chain(plan), true)
+    if facts.planning == Planning::Issue {
+        return issue_steps(facts);
+    }
+    lead([build_step(facts)], true)
+}
+
+/// Build it now builds the plan in a new Delivery sub-stream, or Open build
+/// opens the one already under way rather than starting another.
+fn issue_steps(facts: &Facts<'_>) -> Vec<NextStep> {
+    if let Some(stream_id) = facts.open_delivery {
+        return lead([step(open_build(stream_id))], true);
+    }
+    let build = NextStep {
+        unavailable: (facts.intent.is_empty() && !facts.has_title)
+            .then(|| "Add context first".to_owned()),
+        ..step(start_delivery(facts.stream_id, facts.default_agent))
+    };
+    lead([build], true)
+}
+
+/// Opens the Delivery sub-stream an Issue is building in.
+pub(crate) fn open_build(stream_id: StreamId) -> CallToAction {
+    CallToAction::OpenStream {
+        name: "Open build".to_owned(),
+        stream_id,
+    }
+}
+
+/// Builds an Issue's plan in a new Delivery sub-stream.
+pub(crate) fn start_delivery(issue: StreamId, provider: SessionProvider) -> CallToAction {
+    run(
+        "Build it now",
+        Action::StartDelivery {
+            approval_level: None,
+            stream_id: issue,
+            provider,
+            model: None,
+            effort: None,
+        },
+    )
 }
 
 /// Commit, offered while there is something to commit.
@@ -834,7 +861,8 @@ fn counted(actions: Vec<CallToAction>, count: u32) -> Vec<CallToAction> {
             | CallToAction::OpenIssueComment { .. }
             | CallToAction::RequestReview { .. }
             | CallToAction::Commit
-            | CallToAction::UpdatePullRequest) => other,
+            | CallToAction::UpdatePullRequest
+            | CallToAction::OpenStream { .. }) => other,
         })
         .collect()
 }
@@ -972,7 +1000,7 @@ fn next_steps(
             | RuleId::Snoozed
             | RuleId::WorktreeBroken
     );
-    if facts.planning != Planning::No
+    if facts.planning == Planning::Open
         && !offered
         && readiness.from_stream.is_none()
         && !facts
@@ -1238,6 +1266,8 @@ pub(crate) enum LocalReviewState {
 pub(crate) enum Planning {
     No,
     Open,
+    /// An Issue stream, which always plans and never builds.
+    Issue,
 }
 
 /// Everything the rules look at for one stream.
@@ -1268,6 +1298,8 @@ pub(crate) struct Facts<'a> {
     pub awaiting_comments: Vec<AwaitingComment>,
     /// Required sub-streams still open; closing waits for them.
     pub open_work: u32,
+    /// An Issue's newest Delivery sub-stream that isn't done yet.
+    pub open_delivery: Option<StreamId>,
     pub open_local_comments: u32,
     /// Open threads on the stream's pull request for agent comments closed
     /// here: posting the re-review of the fixes resolves them.
@@ -2275,12 +2307,17 @@ pub(crate) fn local_comment_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 }
 
 /// Recommend preparation from current Git and the latest review, never an older success.
+/// Work the latest session left interrupted isn't ready for review yet.
 pub(crate) fn local_change_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     if facts
         .pull_requests
         .iter()
         .any(|pull| pull.state != PullRequestState::Closed)
         || facts.sessions.iter().any(|s| s.state.is_active())
+        || facts
+            .sessions
+            .first()
+            .is_some_and(|latest| latest.state == SessionState::Interrupted)
         || facts.environment != Some(EnvironmentHealth::Ready)
     {
         return;
@@ -2501,9 +2538,12 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
         SessionState::Failed => failed_session_rule(facts, latest, out),
         // A finished turn is not proof the work is done: someone should look.
         // Once a pull request is open, its state says what's next instead.
+        // While the stream is still planning, the turn planned: Planning
+        // says what's next.
         SessionState::Idle
             if latest.has_result
                 && !latest.reviewed
+                && facts.planning == Planning::No
                 && !facts
                     .pull_requests
                     .iter()
@@ -2544,7 +2584,7 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
 /// A brand-new untitled stream with nothing typed yet stays quiet until
 /// given a title, context, or a session.
 pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
-    facts.planning == Planning::Open
+    facts.planning != Planning::No
         && !facts.sessions.iter().any(|s| s.state.is_active())
         && (facts.has_title || !facts.intent.trim().is_empty() || !facts.sessions.is_empty())
 }
@@ -2552,15 +2592,13 @@ pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
 /// Planning always has a next step.
 fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     if is_planning(facts) {
-        // Nothing written in the context doc and no session yet: planning
-        // hasn't started.
-        let started = !facts.intent.trim().is_empty() || !facts.sessions.is_empty();
+        // A title, context or a session: planning has started.
         out.push(result(
             ReadinessCategory::NeedsYou,
-            if started {
-                "Continue planning or build it"
+            if facts.planning == Planning::Issue {
+                "Continue planning or build"
             } else {
-                "Start planning"
+                "Continue planning or build it"
             }
             .to_owned(),
             RuleId::Planning,
@@ -2935,6 +2973,7 @@ mod tests {
             pull_requests: Vec::new(),
             awaiting_comments: Vec::new(),
             open_work: 0,
+            open_delivery: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
             rereview_threads: 0,
@@ -3636,7 +3675,8 @@ mod tests {
             .iter()
             .map(|step| {
                 let label = match &step.action {
-                    CallToAction::RunAction { name, .. } => name.clone(),
+                    CallToAction::RunAction { name, .. }
+                    | CallToAction::OpenStream { name, .. } => name.clone(),
                     CallToAction::PreparePullRequest => "Create PR".to_owned(),
                     CallToAction::Commit => "Commit".to_owned(),
                     CallToAction::UpdatePullRequest => "Update PR".to_owned(),
@@ -3721,17 +3761,19 @@ mod tests {
         // While planning, an agent can help with the plan instead. Build it
         // always builds.
         f.planning = Planning::Open;
-        assert_eq!(next(&f), (R::Planning, labels(["*Build it", "Plan"])));
+        // With context, planning has started: it goes on in the composer, so
+        // Build it stands alone.
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it"])));
         // Once there's context or a session, it's planned enough to build.
         assert_eq!(evaluate(&f).next_action, "Continue planning or build it");
         // An untitled stream with blank intent and no sessions stays Quiet instead of NeedsYou with disabled buttons.
         f.intent = "";
         assert_eq!(next(&f), (R::NoIntent, labels([])));
         assert_eq!(evaluate(&f).category, ReadinessCategory::Quiet);
-        // Naming the stream starts planning.
+        // Naming the stream is context too: planning has started.
         f.has_title = true;
-        assert_eq!(next(&f), (R::Planning, labels(["*Build it", "Plan"])));
-        assert_eq!(evaluate(&f).next_action, "Start planning");
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it"])));
+        assert_eq!(evaluate(&f).next_action, "Continue planning or build it");
         assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
         f.has_title = false;
         f.sessions = vec![SessionFact {
@@ -3739,6 +3781,9 @@ mod tests {
             ..session(SessionState::Idle, 0)
         }];
         assert_eq!(evaluate(&f).next_action, "Continue planning or build it");
+        // Planning has started: the composer is where it goes on, so Build it
+        // stands alone (waiting for context, here).
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it!"])));
         f.sessions = Vec::new();
         f.intent = "   ";
         assert_eq!(evaluate(&f).category, ReadinessCategory::Quiet);
@@ -3749,6 +3794,11 @@ mod tests {
         // Agent working: unchanged.
         f.sessions = vec![session(SessionState::Working, 0)];
         assert_eq!(next(&f).0, R::SessionWorking);
+
+        // Build interrupted partway: its changes aren't ready for review.
+        f.sessions = vec![session(SessionState::Interrupted, 0)];
+        f.local_changes = code(true, LocalReviewState::Missing);
+        assert_eq!(next(&f).0, R::SessionInterrupted);
 
         // Initial build complete.
         f.sessions = vec![finished()];
@@ -4294,6 +4344,77 @@ mod tests {
         let readiness = evaluate_with_tasks(&f, &catalog);
         assert_ne!(readiness.rule, R::PrAgentReReviewNeeded);
         assert!(!readiness.next_action.contains("to resolve"));
+    }
+
+    /// An Issue plans and never builds itself: Build it now starts a Delivery
+    /// sub-stream that does the building.
+    #[test]
+    fn an_issue_offers_build_it_now_once_it_has_context_but_never_build_it() {
+        use RuleId as R;
+        let next = |f: &Facts<'_>| {
+            let readiness = evaluate(f);
+            (readiness.rule, shown(&readiness))
+        };
+        // Nothing written yet: the composer's cards are the only choice.
+        let mut f = Facts {
+            planning: Planning::Issue,
+            has_title: false,
+            intent: "",
+            ..facts()
+        };
+        assert_eq!(next(&f), (R::NoIntent, labels([])));
+
+        // A title is context: Build it now leads.
+        f.has_title = true;
+        assert_eq!(evaluate(&f).next_action, "Continue planning or build");
+        assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+
+        // Once planning has started, Build it now leads: it builds the plan
+        // in a new Delivery sub-stream. Planning continues in the Issue's
+        // sessions, so there's no button for it.
+        f.intent = "Imports fail on large files";
+        assert_eq!(evaluate(&f).next_action, "Continue planning or build");
+        assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+        let readiness = evaluate(&f);
+        let Some(CallToAction::RunAction { action, .. }) =
+            readiness.actions.first().map(|step| &step.action)
+        else {
+            panic!("Build it now runs an action");
+        };
+        assert!(
+            matches!(action.as_ref(), Action::StartDelivery { stream_id, .. } if *stream_id == f.stream_id),
+            "{action:?}"
+        );
+
+        // A session counts as planning started too.
+        f.intent = "";
+        f.sessions = vec![session(SessionState::Idle, 0)];
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+
+        // While a delivery it started is open, the Issue opens that one
+        // instead of starting another.
+        let child = StreamId::generate();
+        f.open_delivery = Some(child);
+        assert_eq!(next(&f), (R::Planning, labels(["*Open build"])));
+        assert!(matches!(
+            evaluate(&f).actions.first().map(|step| &step.action),
+            Some(CallToAction::OpenStream { stream_id, .. }) if *stream_id == child
+        ));
+        f.open_delivery = None;
+
+        // Changed files don't bring Build it back: Build it now still leads.
+        f.sessions = vec![SessionFact {
+            changed_files: true,
+            ..session(SessionState::Idle, 0)
+        }];
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+        assert!(!evaluate(&f).actions.iter().any(|step| matches!(
+            &step.action,
+            CallToAction::RunAction { action, .. }
+                if matches!(action.as_ref(), Action::StartStreamWork { .. })
+        )));
     }
 
     #[test]

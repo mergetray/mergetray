@@ -21,7 +21,7 @@ An ordinary session can read full stream details (brief, linked sources, workflo
 
 When a delegated session is idle, failed, or ended, a coordinating agent can send a follow-up or retry the failed turn. While a delegated session is busy, the coordinator can steer it mid-turn (`steer_session`, where supported), queue or cancel a follow-up message, or interrupt and end the session. Reading a session (`read_session`) surfaces pending session approvals and questions, and calling `list_pending_approvals` also surfaces workflow human review gates (`workflowReviews`) and paused stream runs so the coordinator can report what awaits you without resolving approvals itself.
 
-Coordinating agents can also manage stream titles, notes, work types, involvement, linked issues, repository placement (before a worktree or PR exists), parent-child organization, unread markers (`mark_stream_read`), and lifecycle states — reopening, snoozing, marking done (with the same completion checks), cancelling/archiving, or discarding empty streams.
+Coordinating agents can also manage stream titles, notes, labels, types (Issue or Delivery, with `set_stream_kind`; an Issue stream plans and never builds, so its agents create Delivery sub-streams instead; streams agents create are Delivery unless they ask for an Issue), involvement, linked issues, repository placement (before a worktree or PR exists), parent-child organization, unread markers (`mark_stream_read`), and lifecycle states — reopening, snoozing, marking done (with the same completion checks), cancelling/archiving, or discarding empty streams.
 
 ## Catch up and coordinate across repositories
 

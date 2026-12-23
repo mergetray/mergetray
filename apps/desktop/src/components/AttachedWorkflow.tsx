@@ -7,6 +7,7 @@ import type { AttachedWorkflowView } from "../bindings/AttachedWorkflowView";
 import type { NodeBody } from "../bindings/NodeBody";
 import type { ReadinessCategory } from "../bindings/ReadinessCategory";
 import type { SessionId } from "../bindings/SessionId";
+import type { StreamId } from "../bindings/StreamId";
 import type { StreamRun } from "../bindings/StreamRun";
 import type { StreamStepStatus } from "../bindings/StreamStepStatus";
 import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
@@ -68,6 +69,8 @@ interface PanelProps {
   onCreatePullRequest: () => void;
   onUpdatePullRequest: () => void;
   onOpenSession: (id: SessionId) => void;
+  /** Opens another stream, such as the delivery an Issue is building in. */
+  onOpenStream: (id: StreamId) => void;
 }
 
 function isActive(run: StreamRun): boolean {
@@ -201,6 +204,9 @@ function UnifiedStepActions(props: PanelProps & { run: StreamRun }) {
       case "open_session":
         props.onOpenSession(cta.sessionId);
         return;
+      case "open_stream":
+        props.onOpenStream(cta.streamId);
+        return;
       case "open_pull_request":
       case "open_issue_comment":
         void backend.openUrl(cta.url);
@@ -287,7 +293,18 @@ function UnifiedStepActions(props: PanelProps & { run: StreamRun }) {
 }
 
 /** What the workflow is doing, or why it's waiting. */
-function Status({ run, busy, hasActions }: { run: StreamRun; busy: boolean; hasActions: boolean }) {
+function Status({
+  run,
+  busy,
+  hasActions,
+  canBuild,
+}: {
+  run: StreamRun;
+  busy: boolean;
+  hasActions: boolean;
+  /** False for an Issue, which plans and never builds. */
+  canBuild: boolean;
+}) {
   const body = bodyOf(run);
   const text =
     run.state === "finished"
@@ -300,7 +317,9 @@ function Status({ run, busy, hasActions }: { run: StreamRun; busy: boolean; hasA
             : run.state === "running"
               ? "Working"
               : body?.kind === "planning"
-                ? "Build it, or Plan to have an agent write the plan into the context doc."
+                ? canBuild
+                  ? "Keep planning in a session, or build it."
+                  : "Keep planning in a session, or build it in a Delivery sub-stream."
                 : isManualBuild(run)
                   ? "Building in your session. Choose Ready for review when you’re ready to move on."
                   : body?.kind === "your_turn"
@@ -391,7 +410,12 @@ export function AttachedWorkflowPanel(props: PanelProps) {
             )}
           </div>
         </header>
-        <Status run={run} busy={busy} hasActions={view.actions.length > 0} />
+        <Status
+          run={run}
+          busy={busy}
+          hasActions={view.actions.length > 0}
+          canBuild={view.buildAction !== null}
+        />
         {!finished && hasFlow && view.stopsNext.length > 0 && (
           <p className="stream-workflow-detail">Your next stop is {view.stopsNext.join(" or ")}.</p>
         )}

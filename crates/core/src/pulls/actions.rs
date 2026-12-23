@@ -280,6 +280,9 @@ impl Core {
                 store::delete(tx, &own)?;
             }
             also(tx)?;
+            // Its work ships, so the stream delivers it.
+            let mut stream = db::require_stream(tx, stream.id)?;
+            self.make_delivery(tx, id, &mut stream)?;
             store::insert(tx, &pull_request)?;
             db::insert_event(
                 tx,
@@ -294,11 +297,11 @@ impl Core {
                     },
                 ),
             )?;
-            self.record_initial_mention(tx, id, stream, &pull_request)?;
+            self.record_initial_mention(tx, id, &stream, &pull_request)?;
             crate::workflows::attached::attach_for_pull_request(
                 tx,
                 Some(id),
-                stream,
+                &stream,
                 &pull_request.snapshot,
                 now,
             )?;
@@ -343,6 +346,9 @@ impl Core {
                 }
                 store::move_to_stream(tx, pull.id, stream_id)?;
                 pull.stream_id = stream_id;
+                // Its work ships, so the stream delivers it.
+                let mut stream = db::require_stream(tx, stream_id)?;
+                self.make_delivery(tx, id, &mut stream)?;
                 db::insert_event(
                     tx,
                     &self.event(
@@ -586,26 +592,13 @@ impl Core {
             if let Some(existing) = store::by_number(tx, repo, number)? {
                 return Err(already_attached(&existing));
             }
-            let stream = Stream {
-                id: pull_request.stream_id,
-                repository_id: Some(repository_id),
-                parent_id: None,
-                title: title.clone(),
-                intent: String::new(),
-                origin: StreamOrigin::PullRequestSync,
-                attention: Attention::Active,
-                parent_relation: ParentRelation::Work,
-                closure: None,
-                snoozed_until: None,
-                snoozed_at: None,
-                snooze_scope: None,
-                woken_at: None,
-                note: None,
-                work_type: None,
-                device_id: Some(self.device_id),
-                created_at: now,
-                updated_at: now,
-            };
+            let stream = tracked_stream(
+                pull_request.stream_id,
+                repository_id,
+                title.clone(),
+                self.device_id,
+                now,
+            );
             db::insert_stream(tx, &stream)?;
             db::insert_event(
                 tx,
@@ -2485,6 +2478,38 @@ fn already_attached(existing: &PullRequest) -> CoreError {
         ),
         stream_id: Some(existing.stream_id),
         repository_id: None,
+    }
+}
+
+/// The stream a tracked pull request gets: a Delivery stream, since its work
+/// already ships.
+fn tracked_stream(
+    id: StreamId,
+    repository_id: RepositoryId,
+    title: String,
+    device_id: crate::ids::DeviceId,
+    now: Timestamp,
+) -> Stream {
+    Stream {
+        id,
+        repository_id: Some(repository_id),
+        parent_id: None,
+        title,
+        intent: String::new(),
+        origin: StreamOrigin::PullRequestSync,
+        attention: Attention::Active,
+        parent_relation: ParentRelation::Work,
+        closure: None,
+        snoozed_until: None,
+        snoozed_at: None,
+        snooze_scope: None,
+        woken_at: None,
+        note: None,
+        work_type: None,
+        kind: crate::domain::StreamKind::Delivery,
+        device_id: Some(device_id),
+        created_at: now,
+        updated_at: now,
     }
 }
 

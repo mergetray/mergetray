@@ -9379,6 +9379,45 @@ button.overview-context:hover {
   pointer-events: none;
 }
 
+/* Delivery or Issue, under the question: the stream's Type, as in its context header. */
+.session-start-kind {
+  width: 100%;
+  margin-bottom: 14px;
+  transition: opacity 0.22s ease-out;
+}
+
+/* The Issue/Delivery cards fold away once the stream has context. */
+.session-start-kind-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  width: 100%;
+  opacity: 1;
+  transition:
+    grid-template-rows 0.24s ease-out,
+    opacity 0.18s ease-out;
+}
+
+.session-start-kind-collapse > div {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.session-start-kind-collapse[data-collapsed="true"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-start-kind-collapse {
+    transition: none;
+  }
+}
+
+.session-start-launching .session-start-kind {
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* Spaced as in the running session's footer, so the slide lands exactly on it. */
 .session-start-composer .composer-hint {
   margin-top: 10px;

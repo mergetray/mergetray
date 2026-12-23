@@ -10,12 +10,12 @@ Open a stream and choose **Sessions**, then find **Start a session**. Choose an 
 ## Start the first turn
 
 1. Open the stream where the work belongs. Check its **Context** tab for the goal and what counts as done.
-2. In **Sessions**, use **Start a session**. Choose the agent and, if needed, its model, reasoning effort, and **Approval** level.
+2. In **Sessions**, use **Start a session**. Under the heading, pick **Issue** (the default) to document an issue or write a plan, or **Delivery** to build a change. This is the stream's **Type**, the same one shown under its title, so changing either changes both. Once the stream has a title, context or a session, the choice folds away and the composer just continues; change **Type** under the title instead. Choose the agent and, if needed, its model, reasoning effort, and **Approval** level.
 3. Describe the result you want. For example, “Reproduce the sign-out after an update. Tell me which step loses the session before changing any code.” Use **@** to find a file or **Attach files** to include one. Press **Return** to start, or **Shift+Return** for a new line.
 
 The agent receives a brief with the stream’s context and working folder. Expand **Session context** in the session to see what it received at startup. The context doc can change later, so put decisions that future sessions need in the [Context tab](/docs/streams/context-docs-and-comments/). Agents keep it current themselves as the scope, decisions, or plan change.
 
-A new stream starts in **Planning**. The agent decides from your message whether you want a plan or a change. Ask for a plan or research and it writes the plan to the context doc and leaves your files alone; the stream stays in Planning. Ask for a change and it tells MergeTray it's building before its first edit, so the stream moves to **Build**. If it edits code without saying so, the stream moves to Build anyway.
+In an **Issue** stream, the first message starts a planning session: the agent writes the plan to the context doc and leaves your files alone. An Issue stream stays in Planning, even if a session edits files; build it in Delivery [sub-streams](/docs/streams/sub-streams/). In a **Delivery** stream, the stream starts in **Planning** and the agent decides from your message whether you want a plan or a change. Ask for a plan or research and it writes the plan to the context doc and leaves your files alone; the stream stays in Planning. Ask for a change and it tells MergeTray it's building before its first edit, so the stream moves to **Build**. If it edits code without saying so, the stream moves to Build anyway.
 
 ## Follow the work
 

@@ -1,7 +1,117 @@
 // @vitest-environment happy-dom
 import { expect, it } from "vitest";
+
+import type { StreamId } from "../bindings/StreamId";
+import type { StreamKind } from "../bindings/StreamKind";
 import { promptText } from "../lib/pendingMessages";
 import { mockBackend } from "./mock";
+
+async function createStream(title: string, kind: StreamKind): Promise<StreamId> {
+  const [widgets] = await mockBackend.listRepositories();
+  if (!widgets) throw new Error("Expected a preview repository");
+  const created = await mockBackend.dispatch({
+    type: "create_stream",
+    title,
+    intent: "",
+    repositoryId: widgets.repository.id,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+    kind,
+  });
+  if (created.type !== "stream_created") throw new Error("Expected a stream");
+  return created.stream.id;
+}
+
+async function plan(streamId: StreamId, prompt: string, files: string[]) {
+  const outcome = await mockBackend.dispatch({
+    type: "start_planning",
+    provider: "codex",
+    streamId,
+    prompt,
+    files,
+    model: null,
+    effort: null,
+  });
+  if (outcome.type !== "session_started" && outcome.type !== "session_updated")
+    throw new Error("Expected a session");
+  return outcome.session.id;
+}
+
+async function messages(sessionId: string) {
+  const { items } = await mockBackend.sessionDetail(sessionId);
+  return items.flatMap(({ item }) => (item.type === "user_message" ? [item.text] : []));
+}
+
+it("makes an Issue stream Delivery when it opens a pull request", async () => {
+  const id = await createStream("Ship from an issue", "issue");
+  const session = await plan(id, "Plan it", []);
+  await mockBackend.dispatch({ type: "interrupt_session", sessionId: session });
+
+  const outcome = await mockBackend.dispatch({
+    type: "create_pull_request",
+    streamId: id,
+    title: "Ship it",
+    body: "",
+    draft: false,
+    commitRemaining: false,
+  });
+  if (outcome.type !== "pull_request_recorded") throw new Error("Expected a pull request");
+  expect(outcome.stream.kind).toBe("delivery");
+  const detail = await mockBackend.streamDetail(id);
+  expect(detail.summary.stream.kind).toBe("delivery");
+  expect(
+    detail.events.filter(({ payload }) => payload.type === "stream_kind_changed"),
+  ).toMatchObject([{ payload: { from: "issue", to: "delivery" } }]);
+});
+
+it("keeps attached files when Plan continues a session", async () => {
+  const id = await createStream("Plan with files", "issue");
+  const detail = await mockBackend.streamDetail(id);
+  const settings = await mockBackend.settings();
+  await mockBackend.dispatch({
+    type: "set_settings",
+    settings: {
+      ...settings,
+      sessionReuse: [{ repositoryId: detail.summary.stream.repositoryId, action: "stream_work" }],
+    },
+  });
+  try {
+    const first = await plan(id, "Plan it", ["/tmp/first.png"]);
+    await mockBackend.dispatch({ type: "interrupt_session", sessionId: first });
+    const second = await plan(id, "Now this", ["/tmp/second.png"]);
+    expect(second).toBe(first);
+    const [opening, followUp] = await messages(first);
+    expect(opening).toContain("/tmp/first.png");
+    expect(followUp).toContain("Now this");
+    expect(followUp).toContain("/tmp/second.png");
+    await mockBackend.dispatch({ type: "interrupt_session", sessionId: first });
+  } finally {
+    await mockBackend.dispatch({ type: "set_settings", settings });
+  }
+});
+
+it("marks Plan's session, and only Plan's", async () => {
+  const id = await createStream("Plan and chat", "issue");
+  const planned = await plan(id, "Plan it", []);
+  await mockBackend.dispatch({ type: "interrupt_session", sessionId: planned });
+  const chat = await mockBackend.dispatch({
+    type: "start_session",
+    streamId: id,
+    executionPolicy: { kind: "ordinary" },
+    provider: "codex",
+    prompt: "hang",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  if (chat.type !== "session_started") throw new Error("Expected a session");
+  await mockBackend.dispatch({ type: "interrupt_session", sessionId: chat.session.id });
+  const { sessions } = await mockBackend.streamDetail(id);
+  const planning = new Map(sessions.map((summary) => [summary.session.id, summary.planning]));
+  expect(planning.get(planned)).toBe(true);
+  expect(planning.get(chat.session.id)).toBe(false);
+});
 
 it("records a steer with its attached files, as the core does", async () => {
   const streams = await mockBackend.listStreams();

@@ -12,7 +12,8 @@ Press **⌘N** to create a stream. Give it a title you’ll recognize in the sid
 1. Choose **New stream** or press **⌘N**. The new stream opens on its Context tab with the title ready to edit.
 2. Name the work. “Keep people signed in after an update” gives you something to look for when you have several streams open.
 3. Check **Repository** under the title. Choose the repo that owns the work, or **No repository** for a standalone stream. You can change this choice before work starts, here or from the repository name in the first session's heading (“What should we build in …?”), where you can search your repositories, add one, or work without one. Once the repository is locked, its name appears as plain text.
-4. Write down what you know. A reproduction step, a link to an issue, or a sentence about what success looks like is enough to pick up the thread later. If you leave a newly created stream completely empty, MergeTray discards it.
+4. Check **Type**. **Issue** (the default) documents an issue or writes a plan; build it in Delivery [sub-streams](/docs/streams/sub-streams/). **Delivery** builds and ships a change. A sub-stream of an Issue, a stream from a GitHub issue, and a stream you start work on right away are Delivery. Linking an issue or a pull request to an Issue stream makes it Delivery. A stream with commits, uncommitted changes or a pull request stays Delivery, and so does one that's building right now. **Label** is separate: your own name for the work, such as Epic or Project, and it changes nothing about how the stream works.
+5. Write down what you know. A reproduction step, a link to an issue, or a sentence about what success looks like is enough to pick up the thread later. If you leave a newly created stream completely empty, with no title either, MergeTray discards it.
 
 ## Start with an agent
 

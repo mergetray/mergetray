@@ -548,6 +548,36 @@ it("duplicates blocks without the HTML comments inside their text", () => {
   }
 });
 
+it("duplicates on ⌘D, and leaves ⌘⇧D to the app", () => {
+  const { editor, root, selectAll, done } = editorWith("One");
+
+  try {
+    const ce = root.querySelector<HTMLElement>(".ce");
+    const text = ce?.firstChild;
+    if (!ce || !text) throw new Error("Expected a paragraph with text");
+    const range = document.createRange();
+    range.setStart(text, 1);
+    range.collapse(true);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+
+    // With the caret in a block.
+    expect(keydown(ce, { key: "D", metaKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+    expect(count(editor.markdown(), "One")).toBe(1);
+    expect(keydown(ce, { key: "d", metaKey: true }).defaultPrevented).toBe(true);
+    expect(count(editor.markdown(), "One")).toBe(2);
+
+    // With whole blocks selected.
+    selectAll();
+    expect(keydown(root, { key: "D", metaKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+    expect(count(editor.markdown(), "One")).toBe(2);
+    expect(keydown(root, { key: "d", metaKey: true }).defaultPrevented).toBe(true);
+    expect(count(editor.markdown(), "One")).toBe(4);
+  } finally {
+    done();
+  }
+});
+
 it("copies selected blocks without the HTML comments inside their text", () => {
   const markdown = "**A<!-- one --><!-- two -->B** `<!-- literal -->`";
   const { editor, root, selectAll, done } = editorWith(markdown);

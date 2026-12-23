@@ -220,7 +220,8 @@ impl Action {
             | Action::DismissReviewThreads { stream_id, .. }
             | Action::ResolveReviewThreads { stream_id, .. }
             | Action::AddressPullRequestComments { stream_id, .. }
-            | Action::StartPlanning { stream_id, .. } => Policy {
+            | Action::StartPlanning { stream_id, .. }
+            | Action::StartDelivery { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 ..HUMAN
             },
@@ -319,6 +320,7 @@ impl Action {
             | Action::SetInvolvement { stream_id, .. }
             | Action::SetNote { stream_id, .. }
             | Action::SetWorkType { stream_id, .. }
+            | Action::SetStreamKind { stream_id, .. }
             | Action::LinkSource { stream_id, .. }
             | Action::UnlinkSource { stream_id, .. }
             | Action::SetSourcesRead { stream_id, .. } => Policy {

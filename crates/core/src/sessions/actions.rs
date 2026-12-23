@@ -734,7 +734,11 @@ impl Core {
         };
         // Recorded before the first turn starts, so Codex's notifications for it
         // always find their session.
-        self.record_new_session(id, &session, stream.repository_id, launch)?;
+        self.record_new_session(id, &session, stream.repository_id, launch)
+            .inspect_err(|_| {
+                rpc.unload(&thread_id);
+                self.revoke_control_session(session.id);
+            })?;
 
         self.sessions
             .begin_turn_diff(&session, &environment, TurnPurpose::Task)?;
@@ -776,8 +780,8 @@ impl Core {
     }
 
     /// Records a session that is starting, linked to its automation run if
-    /// it does one's work. Plan's session is marked before its first turn, so
-    /// an edit it makes never ends Planning.
+    /// it does one's work. Refuses a build of an Issue stream. Plan's session
+    /// is marked before its first turn, so an edit it makes never ends Planning.
     pub(super) fn record_new_session(
         &self,
         id: ActionId,
@@ -788,6 +792,13 @@ impl Core {
         let preview_setup = launch.preview_setup;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        if launch.brief_kind() == super::brief::BriefKind::Build {
+            // The Type may have changed while the worktree or agent was set up.
+            crate::stream_workflow::refuse_building_an_issue(
+                &db::require_stream(&tx, session.stream_id)?,
+                crate::stream_workflow::StreamWorkflowStage::Implement,
+            )?;
+        }
         store::insert_session(&tx, session)?;
         if launch.purpose == LaunchPurpose::Planning {
             store::mark_planning_session(&tx, session.id)?;

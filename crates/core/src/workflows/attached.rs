@@ -597,8 +597,8 @@ pub(crate) fn observe_session_code_change(
 
 /// A session in the stream is building: the stream leaves Planning, and an
 /// attached run waiting at Planning moves to Build with this session on it.
-/// Plan's own session and a stream with a pull request change nothing.
-/// Returns whether anything moved.
+/// Plan's own session, an Issue stream, and a stream with a pull request
+/// change nothing. Returns whether anything moved.
 pub(crate) fn start_building(
     conn: &Connection,
     stream_id: StreamId,
@@ -606,7 +606,8 @@ pub(crate) fn start_building(
     action_id: Option<ActionId>,
     now: Timestamp,
 ) -> Result<bool, CoreError> {
-    if is_planning_session(conn, stream_id, session_id)?
+    if db::require_stream(conn, stream_id)?.kind == crate::domain::StreamKind::Issue
+        || is_planning_session(conn, stream_id, session_id)?
         || crate::pulls::store::for_stream(conn, stream_id)?.is_some()
     {
         return Ok(false);
@@ -619,6 +620,34 @@ pub(crate) fn start_building(
     let was_planning = crate::stream_workflow::is_planning(conn, stream_id)?;
     crate::stream_workflow::observe_build_started(conn, stream_id, action_id, now)?;
     Ok(moved_run || was_planning)
+}
+
+/// A stream that became an Issue plans again: its run goes back to the
+/// workflow's Planning step, unless a step is running. Returns whether it
+/// moved.
+pub(crate) fn return_to_planning(
+    conn: &Connection,
+    stream_id: StreamId,
+    action_id: Option<ActionId>,
+    now: Timestamp,
+) -> Result<bool, CoreError> {
+    let Some(mut run) = active(conn, stream_id)? else {
+        return Ok(false);
+    };
+    if run.state() != StreamRunState::NeedsYou
+        || run
+            .cursor_node()
+            .is_some_and(|node| matches!(node.body, NodeBody::Planning))
+    {
+        return Ok(false);
+    }
+    let Some(planning) = starting_node(&run.definition, WorkflowStage::Planning).map(str::to_owned)
+    else {
+        return Ok(false);
+    };
+    run.move_to(&planning, None, false)?;
+    save(conn, &run, action_id, now)?;
+    Ok(true)
 }
 
 /// Moves a run waiting at Planning into its Build step, recording `session_id`
@@ -651,7 +680,8 @@ fn enter_build_from_planning(
 }
 
 /// Automatically moves a Planning or manually-entered Build run into Agent review
-/// once Workflow suggestions observes a completed build.
+/// once Workflow suggestions observes a completed build. An Issue stays at
+/// Planning whatever its sessions do.
 pub(crate) fn advance_from_completed_build(
     conn: &Connection,
     stream_id: StreamId,
@@ -661,7 +691,10 @@ pub(crate) fn advance_from_completed_build(
     let Some(mut run) = active(conn, stream_id)? else {
         return Ok(AutoAdvance::Unchanged);
     };
-    if run.state() != StreamRunState::NeedsYou || run.held() {
+    if run.state() != StreamRunState::NeedsYou
+        || run.held()
+        || db::require_stream(conn, stream_id)?.kind == crate::domain::StreamKind::Issue
+    {
         return Ok(AutoAdvance::Unchanged);
     }
     let working: bool = conn.query_row(
@@ -1298,9 +1331,8 @@ pub(crate) fn recover(conn: &mut Connection, now: Timestamp) -> Result<(), CoreE
         let label = run
             .active_node()?
             .map_or_else(|| run.definition.name.clone(), |node| node.label.clone());
-        let detail = format!(
-            "MergeTray stopped during “{label}”. Check what it did, then run it again or move on."
-        );
+        let detail =
+            format!("MergeTray stopped during “{label}”. Check what it did, then run it again.");
         run.complete(StreamStepStatus::Interrupted, Some(detail), now)?;
         settle(&transaction, &mut run, None, now)?;
     }
@@ -1821,6 +1853,17 @@ impl Core {
                 return Err(CoreError::invalid(
                     "This stream's pull request changed. Check where it is, then try again.",
                 ));
+            }
+            // An Issue never builds, so its run waits at Planning. From
+            // anywhere else, the only way on is back to Planning.
+            if !matches!(&choice, StreamRunChoice::Move { node_id, .. }
+            if run.definition.nodes.iter().any(|node| {
+                node.id == *node_id && matches!(node.body, NodeBody::Planning)
+            })) {
+                crate::stream_workflow::refuse_building_an_issue(
+                    &db::require_stream(tx, run.stream_id)?,
+                    StreamWorkflowStage::Implement,
+                )?;
             }
             run.release();
             run.launch_access = LaunchAccess::from_forbid(forbid_full_access);
@@ -2391,6 +2434,11 @@ impl Core {
             {
                 return Ok(None);
             }
+            // The Type may have changed since the caller checked it.
+            crate::stream_workflow::refuse_building_an_issue(
+                &db::require_stream(&tx, stream_id)?,
+                StreamWorkflowStage::Implement,
+            )?;
             let mut run = before.clone();
             run.release();
             if human_started {
@@ -2944,6 +2992,10 @@ fn next_automatic_state_action_with_context(
         return Ok(None);
     }
     let stream = db::require_stream(conn, run.stream_id)?;
+    // An Issue only plans: nothing builds, reviews or ships it on its own.
+    if stream.kind == crate::domain::StreamKind::Issue {
+        return Ok(None);
+    }
     let snoozes = crate::snooze::load_tree(conn, now, run.stream_id)?;
     let attention = crate::snooze::effective_attention(&stream, snoozes.get(&run.stream_id));
     if attention != Attention::Active {

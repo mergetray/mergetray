@@ -87,6 +87,7 @@ fn observation_policy_survives_end_reopen_restart_and_follow_up_and_denies_agent
                 parent_id: Some(stream),
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap_err();
