@@ -550,4 +550,168 @@ describe("OracleOverlay", () => {
     expect(fab()?.getAttribute("data-status")).toBe("idle");
     expect(fab()?.querySelector(".oracle-fab-aura")).toBeNull();
   });
+
+  describe("dragging the window by its header", () => {
+    const FAB_POS_KEY = "mergetray.oracleFabPos";
+    const FLYOUT_SIZE_KEY = "mergetray.oracleFlyoutSize";
+    const savedSize = JSON.stringify({ width: 400, height: 400 });
+
+    beforeEach(() => {
+      vi.stubGlobal("innerWidth", 1320);
+      vi.stubGlobal("innerHeight", 860);
+      localStorage.setItem(FLYOUT_SIZE_KEY, savedSize);
+    });
+
+    const fabEl = () => host.querySelector<HTMLElement>("button.oracle-fab");
+    const headerEl = () => host.querySelector<HTMLElement>(".oracle-flyout-header");
+    const place = (element: HTMLElement | null) => ({
+      left: Number.parseFloat(element?.style.left ?? ""),
+      top: Number.parseFloat(element?.style.top ?? ""),
+    });
+
+    function pointer(
+      element: Element | null,
+      type: string,
+      x: number,
+      y: number,
+      init: PointerEventInit = {},
+    ) {
+      expect(element).not.toBeNull();
+      act(() => {
+        element?.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            pointerId: 1,
+            clientX: x,
+            clientY: y,
+            ...init,
+          }),
+        );
+      });
+    }
+
+    function openOverlay() {
+      renderOverlay();
+      click(fabEl());
+    }
+
+    it("moves the window and Dingus, saves the position, and leaves the saved size alone", () => {
+      openOverlay();
+      const flyout = place(flyoutEl());
+      const fab = place(fabEl());
+
+      pointer(headerEl(), "pointerdown", 100, 400);
+      pointer(headerEl(), "pointermove", 150, 340);
+      expect(place(flyoutEl())).toEqual({ left: flyout.left + 50, top: flyout.top - 60 });
+      expect(place(fabEl())).toEqual({ left: fab.left + 50, top: fab.top - 60 });
+      expect(headerEl()?.classList.contains("oracle-flyout-header-dragging")).toBe(true);
+      expect(localStorage.getItem(FAB_POS_KEY)).toBeNull();
+
+      pointer(headerEl(), "pointerup", 150, 340);
+      expect(headerEl()?.classList.contains("oracle-flyout-header-dragging")).toBe(false);
+      expect(JSON.parse(localStorage.getItem(FAB_POS_KEY) ?? "null")).toEqual({
+        x: fab.left + 50,
+        y: fab.top - 60,
+      });
+      expect(localStorage.getItem(FLYOUT_SIZE_KEY)).toBe(savedSize);
+
+      // Released: the pointer no longer moves it.
+      pointer(headerEl(), "pointermove", 300, 300);
+      expect(place(flyoutEl())).toEqual({ left: flyout.left + 50, top: flyout.top - 60 });
+    });
+
+    it("keeps the on-screen size of a window that was shrunk to fit", () => {
+      const tall = JSON.stringify({ width: 460, height: 1200 });
+      localStorage.setItem(FLYOUT_SIZE_KEY, tall);
+      localStorage.setItem(FAB_POS_KEY, JSON.stringify({ x: 16, y: 600 }));
+      openOverlay();
+      const height = flyoutEl()?.style.height;
+      pointer(headerEl(), "pointerdown", 100, 100);
+      pointer(headerEl(), "pointermove", 100, 150);
+      pointer(headerEl(), "pointerup", 100, 150);
+      expect(flyoutEl()?.style.height).toBe(height);
+      expect(localStorage.getItem(FLYOUT_SIZE_KEY)).toBe(tall);
+    });
+
+    it("ignores small movements, other buttons, and presses on header buttons", () => {
+      openOverlay();
+      const flyout = place(flyoutEl());
+
+      pointer(headerEl(), "pointerdown", 100, 400);
+      pointer(headerEl(), "pointermove", 103, 402);
+      pointer(headerEl(), "pointerup", 103, 402);
+      expect(place(flyoutEl())).toEqual(flyout);
+
+      pointer(headerEl(), "pointerdown", 100, 400, { button: 2 });
+      pointer(headerEl(), "pointermove", 200, 300);
+      expect(place(flyoutEl())).toEqual(flyout);
+
+      const memory = host.querySelector('button[aria-label="Oracle memory"] svg');
+      pointer(memory, "pointerdown", 100, 400);
+      pointer(memory, "pointermove", 200, 300);
+      pointer(memory, "pointerup", 200, 300);
+      expect(place(flyoutEl())).toEqual(flyout);
+      expect(localStorage.getItem(FAB_POS_KEY)).toBeNull();
+      click(host.querySelector('button[aria-label="Oracle memory"]'));
+      expect(host.querySelector('textarea[aria-label="Oracle memory"]')).not.toBeNull();
+    });
+
+    it("keeps focus where it is when the header is pressed, but not its buttons", () => {
+      openOverlay();
+      const press = (element: Element | null) => {
+        const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+        act(() => {
+          element?.dispatchEvent(event);
+        });
+        return event.defaultPrevented;
+      };
+      expect(press(host.querySelector(".oracle-flyout-header h2"))).toBe(true);
+      expect(press(host.querySelector('button[aria-label="Oracle memory"]'))).toBe(false);
+    });
+
+    it.each(["pointercancel", "lostpointercapture"])("ends the drag on %s", (type) => {
+      openOverlay();
+      pointer(headerEl(), "pointerdown", 100, 400);
+      pointer(headerEl(), "pointermove", 150, 340);
+      const moved = place(flyoutEl());
+      pointer(headerEl(), type, 150, 340);
+      pointer(headerEl(), "pointermove", 300, 300);
+      expect(place(flyoutEl())).toEqual(moved);
+      expect(localStorage.getItem(FAB_POS_KEY)).not.toBeNull();
+    });
+
+    it.each([true, false])(
+      "leaves nothing stuck when closed mid-drag (motion: %s)",
+      async (motion) => {
+        setReducedMotion(!motion);
+        openOverlay();
+        pointer(headerEl(), "pointerdown", 100, 400);
+        pointer(headerEl(), "pointermove", 150, 340);
+        const fab = place(fabEl());
+        act(() => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        });
+        expect(JSON.parse(localStorage.getItem(FAB_POS_KEY) ?? "null")).toEqual({
+          x: fab.left,
+          y: fab.top,
+        });
+        if (motion) {
+          // The window is still poofing away, but no longer follows the pointer.
+          pointer(headerEl(), "pointermove", 300, 300);
+          expect(place(fabEl())).toEqual(fab);
+          await finishPoof();
+        }
+        expect(flyoutEl()).toBeNull();
+
+        // Dingus still opens the window, which isn't mid-drag, and still drags.
+        click(fabEl());
+        expect(headerEl()?.classList.contains("oracle-flyout-header-dragging")).toBe(false);
+        pointer(fabEl(), "pointerdown", 100, 700);
+        pointer(fabEl(), "pointermove", 140, 690);
+        pointer(fabEl(), "pointerup", 140, 690);
+        expect(place(fabEl())).toEqual({ left: fab.left + 40, top: fab.top - 10 });
+      },
+    );
+  });
 });
