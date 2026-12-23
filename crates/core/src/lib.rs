@@ -8,6 +8,7 @@
 compile_error!("mergetray-core currently supports macOS and Linux only.");
 
 pub mod actions;
+pub mod automation_score;
 mod claude;
 pub mod code_reviews;
 mod codex;

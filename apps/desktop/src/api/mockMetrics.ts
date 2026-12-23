@@ -3,13 +3,17 @@
  * for a given period); the core computes the real ones from recorded facts.
  */
 
+import type { HandsOffScore } from "../bindings/HandsOffScore";
 import type { Metrics } from "../bindings/Metrics";
 import type { MetricsBucket } from "../bindings/MetricsBucket";
 import type { MetricsQuery } from "../bindings/MetricsQuery";
 import type { ModelUsage } from "../bindings/ModelUsage";
 import type { PeriodTotals } from "../bindings/PeriodTotals";
+import type { Repository } from "../bindings/Repository";
+import type { Suggestion } from "../bindings/Suggestion";
 import type { Tokens } from "../bindings/Tokens";
 import { DAY, HOUR, MINUTE } from "../lib/format";
+import { CUTS } from "../lib/metrics";
 
 /** A repeatable 0–1 value for a bucket and measure. */
 function noise(seed: number): number {
@@ -89,19 +93,95 @@ function modelsFor(totals: PeriodTotals, seed: number): ModelUsage[] {
   });
 }
 
-export function mockMetrics(query: MetricsQuery): Metrics {
-  const bucketDays = query.days <= 31 ? 1 : 7;
+const dismissed = new Set<string>();
+
+/** Hides a sample suggestion until the preview reloads. */
+export function dismissMockSuggestion(id: string): void {
+  dismissed.add(id);
+}
+
+function mockSuggestions(
+  repository: Repository | undefined,
+  semiAutomatic: string,
+): Suggestion[] {
+  const step: Suggestion[] =
+    repository === undefined
+      ? []
+      : [
+          {
+            kind: "step",
+            id: `step:${repository.id}:review`,
+            label: "Agent review",
+            repository:
+              repository.repo === null
+                ? repository.clonePath
+                : `${repository.repo.owner}/${repository.repo.name}`,
+            byHand: 11,
+            streams: 12,
+            accept: {
+              type: "set_repository_workflow",
+              repositoryId: repository.id,
+              workflowId: semiAutomatic,
+              kind: "own_streams",
+            },
+            effects: [
+              "New streams in this repository use Semi-automatic instead of Manual.",
+              "These start on their own: Build, Agent review, Address findings, Review the fixes, Address new findings.",
+              "A stream is marked done when its pull request merges.",
+              "Claude Code and Pi can’t run your repository’s checks in steps that start on their own.",
+            ],
+          },
+        ];
+  const command: Suggestion = {
+    kind: "command",
+    id: "command:pnpm test",
+    command: "pnpm test",
+    approvals: 40,
+    sessions: 9,
+  };
+  return [...step, command].filter((suggestion) => !dismissed.has(suggestion.id));
+}
+
+/** Today has too little to score. */
+function mockHandsOff(days: number): HandsOffScore {
+  const automatic = Math.round(days * 1.6);
+  const byHand = Math.round(days * 0.7);
+  const steps = automatic + byHand;
+  const minimum = 5;
+  const score = steps < minimum ? null : Math.floor((automatic * 100) / steps);
+  const level = score === null || score < 80 ? null : Math.floor(((score - 80) * 11) / 20) + 1;
+  return {
+    automatic,
+    byHand,
+    score,
+    cut: score === null ? null : (CUTS[Math.min(4, Math.floor(score / 20))]?.cut ?? null),
+    level,
+    a5: level !== null && level >= 8,
+    minimum,
+  };
+}
+
+export function mockMetrics(
+  query: MetricsQuery,
+  repository: Repository | undefined,
+  semiAutomatic: string,
+): Metrics {
+  const bucketHours = query.days === 1 ? 1 : query.days <= 31 ? 24 : 168;
+  const bucketDays = bucketHours / 24;
   const count = Math.ceil(query.days / bucketDays);
   const midnight = new Date();
   midnight.setHours(24, 0, 0, 0);
   const end = midnight.getTime();
-  const start = end - count * bucketDays * DAY;
+  const start = end - count * bucketHours * HOUR;
   const day = Math.floor(start / DAY);
+  const now = Date.now();
+  // An hour's sample is a tenth of a day's, or rounding would leave nothing.
+  const scale = Math.max(bucketDays, 0.1);
   const series: MetricsBucket[] = Array.from({ length: count }, (_, index) => {
     const seed = day + index * bucketDays;
-    const totals = bucketTotals(seed, bucketDays);
-    const bucketStart = start + index * bucketDays * DAY;
-    const elapsedTime = Math.min(bucketDays * DAY, Date.now() - bucketStart);
+    const bucketStart = start + index * bucketHours * HOUR;
+    const elapsedTime = Math.max(0, Math.min(bucketHours * HOUR, now - bucketStart));
+    const totals = bucketTotals(seed, elapsedTime === 0 ? 0 : scale);
     return {
       start: bucketStart,
       agentRunningTime: elapsedTime * (0.15 + noise(seed) * 0.55),
@@ -116,14 +196,14 @@ export function mockMetrics(query: MetricsQuery): Metrics {
   };
   const previous = {
     ...sum(
-      Array.from({ length: count }, (_, i) => bucketTotals(day - (i + 1) * bucketDays, bucketDays)),
+      Array.from({ length: count }, (_, i) => bucketTotals(day - (i + 1) * bucketDays, scale)),
     ),
     medianTimeToFinish: 3.4 * DAY,
   };
   return {
     start,
     end,
-    bucketDays,
+    bucketHours,
     agentRunningTime: series.reduce((total, bucket) => total + bucket.agentRunningTime, 0),
     elapsedTime: series.reduce((total, bucket) => total + bucket.elapsedTime, 0),
     current,
@@ -164,6 +244,8 @@ export function mockMetrics(query: MetricsQuery): Metrics {
       mergedWithoutFailures: Math.max(0, current.pullRequestsMerged - 5),
       medianTimeToMerge: 19 * HOUR,
     },
+    handsOff: mockHandsOff(query.days),
+    suggestions: mockSuggestions(repository, semiAutomatic),
     tokensSince: start + 3 * DAY,
     wins: [
       {

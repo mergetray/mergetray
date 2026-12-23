@@ -1,5 +1,6 @@
 /** Formatting for the Metrics view. */
 
+import type { MeatCut } from "../bindings/MeatCut";
 import { DAY, HOUR, MINUTE } from "./format";
 
 /** A duration, short: "45 min", "3.5 h", "2.1 days". */
@@ -57,16 +58,28 @@ export function durationChange(
     : { text: `${String(percent)}% slower`, faster: false };
 }
 
-/** A bucket's label: "Mar 4" for a day, "Mar 4 – 10" for a week. */
-export function bucketLabel(start: number, bucketDays: number): string {
-  const first = new Date(start);
+/** A bucket's label: "2 PM" for an hour, "Mar 4" for a day, "Mar 4 – 10" for a week.
+ *  Days split at the current offset, so one across a clock change can start at 11 PM
+ *  the evening before. Dates are read from about noon, which is always the right day. */
+export function bucketLabel(start: number, bucketHours: number): string {
+  if (bucketHours < 24) {
+    return new Date(start).toLocaleTimeString(undefined, { hour: "numeric" });
+  }
   const day = (date: Date) =>
     date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  if (bucketDays <= 1) return day(first);
-  const last = new Date(start + (bucketDays - 1) * DAY);
+  const noon = start + 12 * HOUR;
+  const first = new Date(noon);
+  if (bucketHours === 24) return day(first);
+  const last = new Date(noon + bucketHours * HOUR - DAY);
   return first.getMonth() === last.getMonth()
     ? `${day(first)} – ${String(last.getDate())}`
     : `${day(first)} – ${day(last)}`;
+}
+
+/** How a chart's bars divide the period. */
+export function bucketWord(bucketHours: number): string {
+  if (bucketHours < 24) return "By hour.";
+  return bucketHours === 24 ? "By day." : "By week.";
 }
 
 /** Minutes east of UTC, as the core expects. */
@@ -139,4 +152,25 @@ function providerName(model: { provider: string; model: string }): string {
   if (/^(anthropic[/:]|claude-)/.test(id)) return "Anthropic";
   if (/^(google[/:]|gemini-)/.test(id)) return "Google";
   return "Other";
+}
+
+// ---- hands-off score ---------------------------------------------------------
+
+/** Lowest first; each covers 20 points. */
+export const CUTS: readonly { cut: MeatCut; name: string; range: string }[] = [
+  { cut: "shank", name: "Shank", range: "0–19" },
+  { cut: "chuck", name: "Chuck", range: "20–39" },
+  { cut: "sirloin", name: "Sirloin", range: "40–59" },
+  { cut: "ribeye", name: "Ribeye", range: "60–79" },
+  { cut: "wagyu", name: "Wagyu", range: "80+" },
+];
+
+/** How full each cut's stretch of the marbling bar is, 0 to 1. */
+export function marbling(score: number): number[] {
+  return CUTS.map((_, index) => Math.min(1, Math.max(0, (score - index * 20) / 20)));
+}
+
+/** How marbled a Wagyu score is, or null below Wagyu. */
+export function levelLabel({ level, a5 }: { level: number | null; a5: boolean }): string | null {
+  return level === null ? null : `${a5 ? "A5 · " : ""}BMS ${String(level)}`;
 }

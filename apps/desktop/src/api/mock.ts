@@ -124,7 +124,7 @@ import { applyAgentPreference, withAgentPreferences } from "../lib/agentPreferen
 
 import { mockTriggers, TASK_PARAMETERS } from "./mockTriggers";
 import { validate, mockWorkflows } from "./mockWorkflows";
-import { mockMetrics } from "./mockMetrics";
+import { dismissMockSuggestion, mockMetrics } from "./mockMetrics";
 import coderabbitDescription from "../lib/fixtures/coderabbit-description.md?raw";
 import coderabbitReview from "../lib/fixtures/coderabbit-review.md?raw";
 
@@ -5710,6 +5710,9 @@ function execute(action: Action, notify = true): ActionOutcome {
           type: "shared_node_archived",
           node: workflowsMock.archiveSharedNode(action.nodeId, now),
         };
+      case "dismiss_suggestion":
+        dismissMockSuggestion(action.suggestionId);
+        return { type: "suggestion_dismissed", suggestionId: action.suggestionId };
       case "create_trigger":
       case "edit_trigger":
       case "delete_trigger":
@@ -7994,7 +7997,18 @@ export const mockBackend: Backend = {
             .map((stream) => ({ terminal: entry.session, streamTitle: stream.title })),
         ),
     ),
-  metrics: (query) => delay(() => mockMetrics(query)),
+  metrics: (query) =>
+    delay(() => {
+      // The sample habit is in the first repository still on Manual.
+      const ids = repositories.map((view) => view.repository.id);
+      const manual = attachedMock
+        .list(ids, () => [])
+        .find((workflow) => workflow.definition.name === "Manual");
+      const repository = repositories.find((view) =>
+        manual?.defaultFor.includes(view.repository.id),
+      )?.repository;
+      return mockMetrics(query, repository, SEMI_AUTOMATIC_WORKFLOW);
+    }),
   listTriggers: () => delay(() => triggersMock.list()),
   // The preview doesn't check workflows attached to streams. The core does.
   validateWorkflow: (definition) => delay(() => validate(definition)),

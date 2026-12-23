@@ -3,28 +3,37 @@
 //! like readiness. The observations it offers (`insights`) are deterministic
 //! rules over those numbers; no model runs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::actions::ActionOutcome;
+use crate::automation_score::{
+    CommandFact, HandsOffScore, StepFact, StepHabit, StepKey, Suggestion, command_suggestions,
+    score,
+};
 use crate::db;
 use crate::domain::{Attention, StreamOrigin};
 use crate::error::CoreError;
 use crate::events::EventPayload;
-use crate::ids::{PullRequestId, RepositoryId, SessionId};
+use crate::ids::{ActionId, PullRequestId, RepositoryId, SessionId};
 use crate::pulls::PullRequestChange;
 use crate::service::Core;
 use crate::sessions::claude::model_display_name;
 use crate::sessions::usage::base_model;
 use crate::sessions::{SessionProvider, TurnStatus};
 use crate::time::Timestamp;
+use crate::workflows::automation::{Proposal, propose, step_facts};
 
 const MINUTE: i64 = 60 * 1000;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
-/// Periods up to this many days are shown day by day; longer ones by week.
+const HOURS_IN_DAY: u32 = 24;
+const HOURS_IN_WEEK: u32 = 7 * HOURS_IN_DAY;
+/// One day is shown by the hour. Periods up to this many days are shown day by
+/// day; longer ones by week.
 const DAILY_UP_TO: u32 = 31;
 
 /// What to measure: the last `days` days up to the end of today, in the
@@ -165,7 +174,8 @@ pub struct Insight {
 pub struct Metrics {
     pub start: Timestamp,
     pub end: Timestamp,
-    pub bucket_days: u32,
+    /// 1, 24, or 168.
+    pub bucket_hours: u32,
     /// Wall-clock time covered by at least one recorded turn, including ongoing
     /// turns and waits for approval or input. Overlapping turns count once.
     #[ts(type = "number")]
@@ -181,6 +191,9 @@ pub struct Metrics {
     /// Most tokens first.
     pub models: Vec<ModelUsage>,
     pub flow: MetricsFlow,
+    pub hands_off: HandsOffScore,
+    /// What could run by itself, from the last 30 days whatever the period.
+    pub suggestions: Vec<Suggestion>,
     /// When token counts start: the earliest recorded. Older sessions have none.
     pub tokens_since: Option<Timestamp>,
     pub wins: Vec<Insight>,
@@ -192,7 +205,7 @@ pub struct Metrics {
 struct Window {
     start: Timestamp,
     end: Timestamp,
-    bucket_days: u32,
+    bucket_hours: u32,
 }
 
 impl Window {
@@ -213,13 +226,20 @@ impl Window {
             .saturating_add(1)
             .saturating_mul(DAY)
             .saturating_sub(offset);
-        let bucket_days = if query.days <= DAILY_UP_TO { 1 } else { 7 };
-        let buckets = query.days.div_ceil(bucket_days);
-        let length = i64::from(buckets.saturating_mul(bucket_days)).saturating_mul(DAY);
+        let bucket_hours = match query.days {
+            1 => 1,
+            2..=DAILY_UP_TO => HOURS_IN_DAY,
+            _ => HOURS_IN_WEEK,
+        };
+        let hours = query
+            .days
+            .saturating_mul(HOURS_IN_DAY)
+            .next_multiple_of(bucket_hours);
+        let length = i64::from(hours).saturating_mul(HOUR);
         Ok(Self {
             start: Timestamp::from_millis(end.saturating_sub(length)),
             end: Timestamp::from_millis(end),
-            bucket_days,
+            bucket_hours,
         })
     }
 
@@ -242,7 +262,7 @@ impl Window {
     }
 
     fn buckets(&self) -> Vec<Span> {
-        let step = i64::from(self.bucket_days).saturating_mul(DAY);
+        let step = i64::from(self.bucket_hours).saturating_mul(HOUR);
         let mut spans = Vec::new();
         let mut start = self.start;
         while start < self.end {
@@ -526,6 +546,37 @@ fn load_approvals(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Commands a person approved or declined.
+fn load_commands(
+    conn: &Connection,
+    repository: Option<RepositoryId>,
+) -> Result<Vec<CommandFact>, CoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT a.session_id, json_extract(a.request_json, '$.command'),
+                a.status = 'accepted', a.resolved_at
+         FROM approvals a
+         JOIN sessions x ON x.id = a.session_id JOIN streams s ON s.id = x.stream_id
+         WHERE s.origin != 'oracle' AND a.kind = 'command'
+           AND a.status IN ('accepted', 'declined') AND a.resolved_at IS NOT NULL
+           AND json_extract(a.request_json, '$.command') IS NOT NULL AND {IN_REPOSITORY}"
+    ))?;
+    let rows = statement.query_map(params![repository], |row| {
+        Ok(CommandFact {
+            session: row.get(0)?,
+            command: row.get(1)?,
+            accepted: row.get(2)?,
+            at: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn load_dismissed(conn: &Connection) -> Result<HashSet<String>, CoreError> {
+    let mut statement = conn.prepare("SELECT id FROM dismissed_suggestions")?;
+    let rows = statement.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 // ---- computing --------------------------------------------------------------
 
 /// Whether the person made the stream, rather than sync for a pull request.
@@ -757,7 +808,91 @@ fn pull_request_flow(flow: &mut MetricsFlow, facts: &Facts, span: Span) {
     flow.median_time_to_merge = median(merge_times);
 }
 
+/// The Hands-off score for `span`, and what's worth automating as of `now`.
+fn automation(
+    conn: &Connection,
+    repository: Option<RepositoryId>,
+    span: Span,
+    now: Timestamp,
+) -> Result<(HandsOffScore, Vec<Suggestion>), CoreError> {
+    let facts = step_facts(conn, repository)?;
+    let dismissed = load_dismissed(conn)?;
+    let mut by_step: BTreeMap<&StepKey, Vec<&StepFact>> = BTreeMap::new();
+    for fact in &facts {
+        by_step.entry(&fact.key).or_default().push(fact);
+    }
+    let mut left_out: HashSet<&StepKey> = HashSet::new();
+    let mut steps = Vec::new();
+    for (key, facts) in by_step {
+        let id = key.suggestion_id();
+        if dismissed.contains(&id) {
+            let _new = left_out.insert(key);
+            continue;
+        }
+        // Only a step that was once worth suggesting can count against anyone.
+        if !facts
+            .iter()
+            .any(|fact| StepHabit::at(&facts, fact.at).is_suggested())
+        {
+            continue;
+        }
+        let habit = StepHabit::at(&facts, now);
+        match propose(conn, key)? {
+            Proposal::Impossible => {
+                let _new = left_out.insert(key);
+            }
+            Proposal::Offer(offer) if habit.is_suggested() => steps.push(Suggestion::Step {
+                id,
+                label: offer.label,
+                repository: offer.repository,
+                by_hand: habit.by_hand,
+                streams: habit.streams,
+                accept: Box::new(offer.action),
+                effects: offer.effects,
+            }),
+            Proposal::Offer(_) | Proposal::Accepted => {}
+        }
+    }
+    let graded = score(
+        &facts,
+        |at| span.contains(at),
+        |key| !left_out.contains(key),
+    );
+    let mut suggestions = steps;
+    suggestions.extend(command_suggestions(&load_commands(conn, repository)?, now));
+    suggestions.retain(|suggestion| !dismissed.contains(suggestion.id()));
+    Ok((graded, suggestions))
+}
+
 impl Core {
+    /// Hides a suggestion for good. A step's also leaves the score: the
+    /// person decides what should run by itself.
+    pub(crate) fn dismiss_suggestion(
+        &self,
+        id: ActionId,
+        suggestion_id: String,
+    ) -> Result<ActionOutcome, CoreError> {
+        let now = self.now();
+        self.commit(id, |tx| {
+            let span = Span {
+                start: now,
+                end: now,
+            };
+            let (_score, suggestions) = automation(tx, None, span, now)?;
+            if !suggestions
+                .iter()
+                .any(|suggestion| suggestion.id() == suggestion_id)
+            {
+                return Err(CoreError::invalid("That suggestion isn’t there anymore."));
+            }
+            let _rows = tx.execute(
+                "INSERT INTO dismissed_suggestions (id, dismissed_at) VALUES (?1, ?2)",
+                params![suggestion_id, now],
+            )?;
+            Ok(ActionOutcome::SuggestionDismissed { suggestion_id })
+        })
+    }
+
     pub fn metrics(&self, query: &MetricsQuery) -> Result<Metrics, CoreError> {
         let now = self.now();
         let window = Window::new(query, now)?;
@@ -766,6 +901,7 @@ impl Core {
         let current = period_totals(&facts, window.span());
         let previous = period_totals(&facts, window.previous());
         let flow = flow(&facts, window.span());
+        let (hands_off, suggestions) = automation(&conn, query.repository_id, window.span(), now)?;
         drop(conn);
         let series = window
             .buckets()
@@ -788,7 +924,7 @@ impl Core {
         Ok(Metrics {
             start: window.start,
             end: window.end,
-            bucket_days: window.bucket_days,
+            bucket_hours: window.bucket_hours,
             agent_running_time: agent_running_time(
                 &facts.turns,
                 Span {
@@ -798,6 +934,8 @@ impl Core {
             ),
             elapsed_time: millis_between(window.start, now),
             models: model_usage(&facts, window.span()),
+            hands_off,
+            suggestions,
             tokens_since: facts.usage.iter().map(|usage| usage.recorded_at).min(),
             current,
             previous,

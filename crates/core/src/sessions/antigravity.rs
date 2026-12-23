@@ -1001,7 +1001,7 @@ fn is_subcommand_cli(basename: &str) -> bool {
 
 /// Splits a simple single shell command into words, returning `None` if it uses
 /// chaining, redirection, command substitution, escapes, or unclosed quotes.
-fn split_simple_command(command: &str) -> Option<Vec<String>> {
+pub(crate) fn split_simple_command(command: &str) -> Option<Vec<String>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
         None,

@@ -6011,6 +6011,165 @@ button.action-summary:hover .action-chevron {
   opacity: 0.35;
 }
 
+/* Hands-off score: one hue, lightest for the lowest cut, stepped separately
+   for the dark surface so the top cut stands out there too. */
+:root {
+  --meat-1: #f3cdc6;
+  --meat-2: #e8a297;
+  --meat-3: #d97468;
+  --meat-4: #bd4743;
+  --meat-5: #8f2429;
+}
+
+:root[data-theme="dark"] {
+  --meat-1: #5a2a2d;
+  --meat-2: #86363a;
+  --meat-3: #b04a4a;
+  --meat-4: #d96f69;
+  --meat-5: #f5a59b;
+}
+
+.meat-heat-1 {
+  background: var(--meat-1);
+}
+.meat-heat-2 {
+  background: var(--meat-2);
+}
+.meat-heat-3 {
+  background: var(--meat-3);
+}
+.meat-heat-4 {
+  background: var(--meat-4);
+}
+.meat-heat-5 {
+  background: var(--meat-5);
+}
+
+.meat-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px 36px;
+  margin: 6px 0;
+}
+
+.meat-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.meat-fact strong {
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.meat-fact .meat-score {
+  font-size: 40px;
+  line-height: 1.1;
+}
+
+.meat-fact .meat-empty {
+  font-size: 24px;
+}
+
+.meat-cut {
+  font-size: 24px;
+}
+
+.meat-bar {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.meat-bar-cut {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.meat-bar-track {
+  height: var(--metrics-bar-height);
+  border-radius: 4px;
+  background: var(--surface-hover);
+  overflow: hidden;
+}
+
+.meat-bar-fill {
+  height: 100%;
+}
+
+.meat-bar-current {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.meat-bar-range {
+  color: var(--text-faint);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.hands-off-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hands-off-suggestions li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.hands-off-suggestion {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hands-off-suggestion p {
+  margin: 0;
+}
+
+.hands-off-buttons {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.hands-off-effects {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  list-style: disc;
+}
+
+@container metrics (max-width: 560px) {
+  .meat-bar-range {
+    display: none;
+  }
+
+  .hands-off-suggestions li {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
 /* Workflow results and trigger deliveries. */
 
 .automation-runs {

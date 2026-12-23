@@ -161,7 +161,8 @@ impl Action {
             | Action::CloseTerminal { .. }
             | Action::CleanUpWorktrees { .. }
             | Action::RetireEnvironment { force: true, .. }
-            | Action::MarkSessionReviewed { .. } => HUMAN,
+            | Action::MarkSessionReviewed { .. }
+            | Action::DismissSuggestion { .. } => HUMAN,
             Action::ReReviewPullRequest { session_id } => Policy {
                 agent: AgentScope::ReReviewPullRequest(*session_id),
                 ..HUMAN

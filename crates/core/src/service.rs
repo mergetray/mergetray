@@ -1583,6 +1583,9 @@ impl Core {
                 self.save_shared_node(tx, id, actor, node_id, expected_revision, settings.clone())
             }),
             Action::ArchiveSharedNode { node_id } => self.archive_shared_node(id, node_id),
+            Action::DismissSuggestion { suggestion_id } => {
+                self.dismiss_suggestion(id, suggestion_id)
+            }
             Action::CancelWorkflowRun { run_id } => {
                 self.stop_workflow_run(id, run_id, StopRequest::Cancel)
             }
