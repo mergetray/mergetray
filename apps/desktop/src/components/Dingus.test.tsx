@@ -33,9 +33,9 @@ describe("Dingus", () => {
     vi.unstubAllGlobals();
   });
 
-  async function render(clicks: number) {
+  async function render(clicks: number, spins = 0) {
     await act(async () => {
-      root.render(<Dingus size={40} mood="idle" clicks={clicks} />);
+      root.render(<Dingus size={40} mood="idle" clicks={clicks} spins={spins} />);
       // Let his scene load.
       for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
     });
@@ -79,6 +79,16 @@ describe("Dingus", () => {
     point(span, "pointerout", 60, 20);
     point(span, "pointerover", 20, 20);
     expect(handle.whirl).toHaveBeenCalledTimes(2);
+  });
+
+  it("spins without being pointed at each time `spins` goes up", async () => {
+    await render(0);
+    expect(handle.whirl).not.toHaveBeenCalled();
+    await render(0, 1);
+    await render(0, 1);
+    expect(handle.whirl).toHaveBeenCalledTimes(1);
+    expect(handle.whirl).toHaveBeenCalledWith(1);
+    expect(handle.bounce).not.toHaveBeenCalled();
   });
 
   it("just bounces when clicked after his spin, though pressing reads as leaving and coming back", async () => {

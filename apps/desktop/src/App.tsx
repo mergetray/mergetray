@@ -895,6 +895,7 @@ export function App() {
 
       <ActionFeedback streams={streams.data ?? []} />
       <OracleOverlay
+        sidebarWidth={sidebarOpen ? sidebarWidth : 0}
         onOpenSettings={() => {
           navigate({ kind: "settings", tab: "general" });
         }}

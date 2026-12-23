@@ -25,7 +25,12 @@ vi.mock("../api", () => ({
 }));
 vi.mock("../api/queries", async (original) => ({
   ...(await original<typeof import("../api/queries")>()),
-  useSessionDetail: () => ({ data: detail, isSuccess: true, isPending: false, isError: false }),
+  useSessionDetail: () => ({
+    data: { ...detail },
+    isSuccess: true,
+    isPending: false,
+    isError: false,
+  }),
   useDispatch: () => ({ mutate, mutateAsync, isPending: false }),
 }));
 const composerRender = vi.fn(() => null);
@@ -101,7 +106,11 @@ const scroll = (value: number) => {
   scroller.dispatchEvent(new Event("scroll"));
 };
 
-async function mountSession(sessions = [detail.summary.session], client = new QueryClient()) {
+async function mountSession(
+  sessions = [detail.summary.session],
+  client = new QueryClient(),
+  chat = false,
+) {
   root = createRoot(host);
   await update(() => {
     root.render(
@@ -111,6 +120,7 @@ async function mountSession(sessions = [detail.summary.session], client = new Qu
           sessions={sessions}
           reviewCode={null}
           onShowComment={() => undefined}
+          chat={chat}
         />
       </QueryClientProvider>,
     );
@@ -244,6 +254,82 @@ it("follows content growth until the reader scrolls up and resumes at the bottom
     resize(scroller);
   });
   expect(top).toBe(1200);
+});
+
+/** Play animation frames by hand. */
+function stubFrames() {
+  let frame: FrameRequestCallback | undefined;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frame = callback;
+    return 1;
+  });
+  vi.stubGlobal("cancelAnimationFrame", () => {
+    frame = undefined;
+  });
+  return (time: number) =>
+    update(() => {
+      const run = frame;
+      frame = undefined;
+      run?.(time);
+    });
+}
+
+const clickLatest = () =>
+  update(() => {
+    const button = host.querySelector(".jump-latest");
+    expect(button).not.toBeNull();
+    button?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+
+it("slides down to the latest message, even as more arrives, then follows", async () => {
+  const play = stubFrames();
+  await update(() => {
+    scroll(100);
+  });
+  await clickLatest();
+  expect(top).toBe(100);
+  await play(1000);
+  await play(1150);
+  expect(top).toBeGreaterThan(100);
+  expect(top).toBeLessThan(600);
+  await update(() => {
+    scroller.dispatchEvent(new Event("scroll"));
+    height = 1400;
+  });
+  await play(5000);
+  expect(top).toBe(1000);
+  expect(host.querySelector(".jump-latest")).toBeNull();
+  await update(() => {
+    height = 1600;
+    resize(scroller);
+  });
+  expect(top).toBe(1200);
+});
+
+it("stops sliding to the latest message when the reader scrolls", async () => {
+  const play = stubFrames();
+  await update(() => {
+    scroll(100);
+  });
+  await clickLatest();
+  await play(1000);
+  await play(1150);
+  await update(() => {
+    scroll(50);
+  });
+  await play(5000);
+  expect(top).toBe(50);
+  expect(host.querySelector(".jump-latest")).not.toBeNull();
+});
+
+it("jumps straight to the latest message with reduced motion", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  await update(() => {
+    scroll(100);
+  });
+  await clickLatest();
+  expect(top).toBe(600);
+  expect(host.querySelector(".jump-latest")).toBeNull();
 });
 
 it.each([
@@ -578,4 +664,205 @@ it("shows a message sent while the session starts, before it has a turn", async 
   await update(() => {
     composer.onTextChange("");
   });
+});
+
+/** The session as Dingus shows it: a chat, with a bubble per message. */
+async function mountChat() {
+  await update(() => {
+    root.unmount();
+  });
+  const client = new QueryClient();
+  await mountSession(undefined, client, true);
+  return () => mountAgain(client);
+}
+async function mountAgain(client: QueryClient) {
+  await update(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <SessionView
+          sessionId="session"
+          sessions={[{ ...detail.summary.session }]}
+          reviewCode={null}
+          onShowComment={() => undefined}
+          chat
+        />
+      </QueryClientProvider>,
+    );
+  });
+}
+const replies = () => [...host.querySelectorAll(".chat-reply")];
+const prompt = {
+  itemId: "prompt",
+  turnId: "turn",
+  completedAt: 1,
+  item: { type: "user_message", text: "Hi" },
+} as const;
+const reply = (text: string, finalAnswer = true) => ({
+  itemId: "message",
+  turnId: "turn",
+  completedAt: 2,
+  item: { type: "agent_message" as const, text, finalAnswer },
+});
+function startTurn() {
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.items = [prompt];
+  detail.summary.session.state = "working";
+  detail.summary.session.currentTurnId = "turn";
+}
+/** Play enough frames for everything received so far to be typed. */
+async function typeAll(play: (time: number) => Promise<void>, from: number) {
+  for (let time = from; time < from + 4000; time += 40) await play(time);
+}
+
+it("keeps one bubble in a chat from the typing dots to the finished reply", async () => {
+  detail.summary.session.provider = "claude_code";
+  startTurn();
+  const play = stubFrames();
+  const rerender = await mountChat();
+  const [bubble] = replies();
+  expect(replies()).toHaveLength(1);
+  expect(bubble?.querySelector(".chat-dots")).not.toBeNull();
+  expect(host.querySelector(".turn-work")).toBeNull();
+
+  await update(() =>
+    onSessionEvent?.({ type: "agent_delta", itemId: "message", delta: "Hello there my " }),
+  );
+  await play(1000);
+  await typeAll(play, 1016);
+  expect(replies()).toEqual([bubble]);
+  expect(bubble?.querySelector(".chat-dots")).toBeNull();
+  expect(bubble?.querySelector(".prose")?.textContent).toBe("Hello there my");
+  // Nothing to copy until it's all there.
+  expect(bubble?.querySelector(".reply-actions")).toBeNull();
+
+  detail.items = [prompt, reply("Hello there my friend")];
+  detail.turns = [
+    { turnId: "turn", status: "completed", startedAt: 1, completedAt: 3, error: null },
+  ];
+  detail.summary.session.state = "idle";
+  detail.summary.session.currentTurnId = null;
+  await rerender();
+  await typeAll(play, 6000);
+  expect(replies()).toEqual([bubble]);
+  expect(bubble?.querySelector(".prose")?.textContent).toBe("Hello there my friend");
+  expect(bubble?.querySelector(".reply-actions")).not.toBeNull();
+});
+
+it("types a chat reply on a few words at a time, even when it arrives whole", async () => {
+  startTurn();
+  const play = stubFrames();
+  const rerender = await mountChat();
+  const text = "One two three four five six seven eight nine ten. ".repeat(6).trim();
+  detail.items = [prompt, reply(text)];
+  await rerender();
+  for (let time = 0; time < 240; time += 40) await play(time);
+  const partial = replies()[0]?.querySelector(".prose")?.textContent ?? "";
+  expect(partial.length).toBeGreaterThan(0);
+  expect(partial.length).toBeLessThan(text.length);
+  expect(text.startsWith(partial)).toBe(true);
+  await typeAll(play, 240);
+  expect(replies()[0]?.querySelector(".prose")?.textContent).toBe(text);
+});
+
+it("shows earlier chat replies at once, and new ones too with reduced motion", async () => {
+  startTurn();
+  detail.items = [prompt, reply("Already here")];
+  stubFrames();
+  await mountChat();
+  expect(replies()[0]?.querySelector(".prose")?.textContent).toBe("Already here");
+
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  detail.items = [prompt];
+  const rerender = await mountChat();
+  detail.items = [prompt, reply("All of it")];
+  await rerender();
+  expect(replies()[0]?.querySelector(".prose")?.textContent).toBe("All of it");
+});
+
+it("keeps a chat's messages out of its steps, which stay closed", async () => {
+  startTurn();
+  detail.items = [
+    prompt,
+    {
+      itemId: "run",
+      turnId: "turn",
+      completedAt: 2,
+      item: {
+        type: "command",
+        command: "ls",
+        cwd: "",
+        status: "completed",
+        exitCode: 0,
+        output: "",
+        outputTruncated: false,
+      },
+    },
+    { ...reply("Looking around", false), itemId: "note", completedAt: 3 },
+    { ...prompt, itemId: "steer", completedAt: 4, item: { type: "user_message", text: "Go on" } },
+  ];
+  await mountChat();
+  const work = host.querySelector(".turn-work");
+  expect(work?.querySelector("button")?.getAttribute("aria-expanded")).toBe("false");
+  const bubbles = [...host.querySelectorAll(".conversation-turn > .message")];
+  expect(bubbles.map((node) => node.querySelector(".prose")?.textContent)).toEqual([
+    "Hi",
+    "Looking around",
+    "Go on",
+  ]);
+});
+
+it("keeps a sent chat bubble in place as its turn is reported", async () => {
+  detail.summary.session.state = "idle";
+  const rerender = await mountChat();
+  const sent = await sendMessage("Hi");
+  const bubble = host.querySelector(".message-user");
+  expect(bubble).not.toBeNull();
+  const dots = replies()[0];
+  expect(dots?.querySelector(".chat-dots")).not.toBeNull();
+  await update(() => {
+    sent.resolve({});
+  });
+  startTurn();
+  await rerender();
+  expect(host.querySelector(".message-user")).toBe(bubble);
+  expect(replies()).toEqual([dots]);
+});
+
+it("doesn't go back to typing dots after a chat's final reply", async () => {
+  startTurn();
+  detail.items = [prompt, reply("That's all")];
+  await mountChat();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 1700)));
+  expect(replies()).toHaveLength(1);
+});
+
+it("hides the typing dots while a chat waits on the person", async () => {
+  startTurn();
+  detail.summary.session.state = "waiting_for_approval";
+  await mountChat();
+  expect(host.querySelector(".chat-dots")).toBeNull();
+});
+
+it("records a finished message before dropping its live text", async () => {
+  startTurn();
+  await update(() => {
+    root.unmount();
+  });
+  const client = new QueryClient();
+  const key = queryKeys.session("session");
+  client.setQueryData(key, detail);
+  const play = stubFrames();
+  await mountSession(undefined, client);
+  await update(() => onSessionEvent?.({ type: "agent_delta", itemId: "message", delta: "Hello" }));
+  await play(16);
+  act(() => {
+    onSessionEvent?.({ type: "item_completed", record: reply("Hello") });
+  });
+  expect(client.getQueryData<SessionDetail>(key)?.items).toHaveLength(2);
+  expect(host.querySelector(".message-streaming")).not.toBeNull();
+  await update(() => undefined);
+  expect(host.querySelector(".message-streaming")).toBeNull();
+  client.clear();
 });

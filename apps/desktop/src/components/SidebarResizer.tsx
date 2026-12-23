@@ -18,6 +18,10 @@ interface SidebarResizerProps {
    * below a readable width. A column on the left of its neighbor passes "next".
    */
   shares?: "previous" | "next";
+  /** The column's edge the handle is on: its left for a column at the window's right. */
+  edge?: "left" | "right";
+  /** The range of widths, for a column that isn't sized like the sidebar. */
+  limits?: { min: number; max: number };
   /** What a double-click resets to. */
   defaultWidth?: number;
   /** Replaces resetting to `defaultWidth` on a double-click, for a width with no fixed default. */
@@ -32,6 +36,8 @@ interface SidebarResizerProps {
 export function SidebarResizer({
   width,
   shares,
+  edge = "right",
+  limits,
   defaultWidth = DEFAULT_SIDEBAR_WIDTH,
   onReset,
   label = "Resize sidebar",
@@ -64,6 +70,13 @@ export function SidebarResizer({
     };
   }, [shares]);
 
+  const clampWidth = (next: number) =>
+    limits
+      ? Math.round(Math.max(limits.min, Math.min(limits.max, next)))
+      : clampSidebarWidth(next, maxWidth);
+  /** Moving the left edge left makes the column wider. */
+  const grows = edge === "left" ? -1 : 1;
+
   const drawn = () =>
     width ?? Math.round(resizer.current?.parentElement?.getBoundingClientRect().width ?? 0);
 
@@ -95,12 +108,13 @@ export function SidebarResizer({
     <div
       ref={resizer}
       className="sidebar-resizer"
+      data-edge={edge}
       role="separator"
       aria-orientation="vertical"
       aria-label={label}
       aria-valuenow={width ?? drawnWidth ?? undefined}
-      aria-valuemin={MIN_SIDEBAR_WIDTH}
-      aria-valuemax={maxWidth}
+      aria-valuemin={limits?.min ?? MIN_SIDEBAR_WIDTH}
+      aria-valuemax={limits?.max ?? maxWidth}
       tabIndex={0}
       title={
         onReset
@@ -118,10 +132,7 @@ export function SidebarResizer({
       onPointerMove={(event) => {
         const current = drag.current;
         if (current === null) return;
-        current.width = clampSidebarWidth(
-          current.startWidth + (event.clientX - current.startX),
-          maxWidth,
-        );
+        current.width = clampWidth(current.startWidth + grows * (event.clientX - current.startX));
         onWidth(current.width, false);
       }}
       onPointerUp={end}
@@ -135,7 +146,7 @@ export function SidebarResizer({
           event.key === "ArrowLeft" ? -KEY_STEP : event.key === "ArrowRight" ? KEY_STEP : 0;
         if (step === 0) return;
         event.preventDefault();
-        onWidth(clampSidebarWidth(drawn() + step, maxWidth), true);
+        onWidth(clampWidth(drawn() + grows * step), true);
       }}
     />
   );

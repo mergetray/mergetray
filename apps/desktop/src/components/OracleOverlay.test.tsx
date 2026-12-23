@@ -15,6 +15,7 @@ import { TextArea } from "./TextArea";
 
 const mutate =
   vi.fn<(action: Action, options?: { onSuccess?: (outcome: unknown) => void }) => void>();
+const loadSession = vi.fn(() => Promise.resolve());
 let mockDetail: StreamDetail | null = null;
 let mockSettings: Settings;
 
@@ -32,7 +33,16 @@ vi.mock("../api/queries", () => ({
   useSettings: () => ({ data: mockSettings, isLoading: false, isError: false, error: null }),
   useOracleStream: () => ({ data: mockDetail, isLoading: false, isError: false, error: null }),
   useDispatch: () => ({ mutate, isPending: false, isError: false, error: null }),
+  useLoadSession: () => loadSession,
 }));
+
+const dingus = vi.hoisted(() => ({
+  whirl: vi.fn(),
+  bounce: vi.fn(),
+  setMood: vi.fn(),
+  dispose: vi.fn(),
+}));
+vi.mock("../lib/dingus/scene", () => ({ mountDingus: vi.fn(() => Promise.resolve(dingus)) }));
 
 vi.mock("./SessionView", () => ({
   isActive: (state: SessionState) =>
@@ -45,7 +55,13 @@ vi.mock("./SessionView", () => ({
       sessionViewMounts.push(sessionId);
       return sessionId;
     });
-    return <div data-testid="session-view" data-session={sessionId} data-mounted-for={initialId} />;
+    return (
+      <div data-testid="session-view" data-session={sessionId} data-mounted-for={initialId}>
+        <div className="session-scroll">
+          <pre data-testid="nested-scroller" />
+        </div>
+      </div>
+    );
   },
 }));
 
@@ -239,6 +255,20 @@ describe("OracleOverlay", () => {
     expect(document.activeElement).toBe(fab);
   });
 
+  it("spins and bounces Dingus when the chat is closed from its controls", async () => {
+    renderOverlay();
+    // Let his scene load.
+    await act(async () => {
+      for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    click(host.querySelector("button.oracle-fab"));
+    dingus.whirl.mockClear();
+    dingus.bounce.mockClear();
+    click(host.querySelector('button[aria-label="Close Oracle"]'));
+    expect(dingus.whirl).toHaveBeenCalledTimes(1);
+    expect(dingus.bounce).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the flyout when reopened mid-poof, and only the last close unmounts it", async () => {
     setReducedMotion(false);
     renderOverlay();
@@ -298,6 +328,468 @@ describe("OracleOverlay", () => {
       element.dispatchEvent(new Event("change", { bubbles: true }));
     });
   }
+
+  it("grows the transcript's top fade as it scrolls away from the first message", () => {
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+    const scroller = host.querySelector<HTMLElement>(".session-scroll");
+    const nested = host.querySelector<HTMLElement>('[data-testid="nested-scroller"]');
+    if (scroller === null || nested === null) throw new Error("Expected the transcript");
+    const scrollTo = (element: HTMLElement, top: number) => {
+      act(() => {
+        element.scrollTop = top;
+        element.dispatchEvent(new Event("scroll"));
+      });
+    };
+    const fade = () => scroller.style.getPropertyValue("--oracle-fade");
+
+    scrollTo(scroller, 40);
+    expect(fade()).toBe("40px");
+    scrollTo(scroller, 900);
+    expect(fade()).toBe("96px");
+    // A code block scrolling inside a bubble leaves the fade alone.
+    scrollTo(nested, 10);
+    expect(fade()).toBe("96px");
+    expect(nested.style.getPropertyValue("--oracle-fade")).toBe("");
+    // Rubber-banding past the top never goes negative.
+    scrollTo(scroller, -20);
+    expect(fade()).toBe("0px");
+  });
+
+  it("puts the conversation picker in the controls only when there's a choice", () => {
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+    const controls = () => host.querySelector('[role="group"][aria-label="Dingus controls"]');
+    const picker = () => controls()?.querySelector('button[aria-label="Oracle conversation"]');
+    expect(picker()).not.toBeNull();
+    expect(picker()).toBeDefined();
+    expect(host.querySelector('button[aria-label^="Voice"]')).toBeNull();
+
+    // Memory has no conversation to pick.
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    expect(picker()).toBeNull();
+    click(host.querySelector('button[aria-label="Oracle chat"]'));
+
+    mockDetail = makeDetail(baseDetail, [makeSession("sess-a", "Conversation A")], "Memory", 1);
+    renderOverlay();
+    expect(controls()).not.toBeNull();
+    expect(picker()).toBeNull();
+  });
+
+  it("slides the controls out beside Dingus only as the chat opens", () => {
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+    const controls = host.querySelector<HTMLElement>('[aria-label="Dingus controls"]');
+    if (controls === null) throw new Error("Expected the controls");
+    // Beside his face, not above the chat, and still over the Design view.
+    expect(controls.closest(".oracle-flyout-content")).toBeNull();
+    expect(flyoutEl()?.contains(controls)).toBe(true);
+    expect(controls.matches(`[${PREVIEW_FADE}]`)).toBe(true);
+    expect(controls.hasAttribute("data-arriving")).toBe(true);
+
+    // Buttons that come back with the Chat tab are just there.
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    expect(controls.hasAttribute("data-arriving")).toBe(false);
+  });
+
+  const pressEscape = () => {
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  };
+
+  const loadDingus = async () => {
+    await act(async () => {
+      for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
+
+  function pointer(element: Element | null, type: string, clientX = 0, clientY = 0) {
+    if (element === null) throw new Error(`Expected something to send ${type} to`);
+    act(() => {
+      element.dispatchEvent(
+        new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientX, clientY }),
+      );
+    });
+  }
+
+  it("closes with a spin when the app is pressed, but not the chat or a dialog", async () => {
+    const outside = document.createElement("div");
+    outside.innerHTML =
+      '<main class="main"><button>Stream</button></main><div role="dialog"><button id="ok">Ok</button></div>';
+    document.body.appendChild(outside);
+    try {
+      renderOverlay();
+      await loadDingus();
+      click(host.querySelector("button.oracle-fab"));
+      pointer(host.querySelector('[data-testid="session-view"]'), "pointerdown");
+      pointer(host.querySelector('[data-testid="session-view"]'), "pointerup");
+      pointer(outside.querySelector("#ok"), "pointerdown");
+      expect(flyoutEl()).not.toBeNull();
+
+      dingus.whirl.mockClear();
+      const stream = outside.querySelector<HTMLElement>(".main button");
+      stream?.focus();
+      pointer(stream, "pointerdown");
+      expect(flyoutEl()).toBeNull();
+      expect(dingus.whirl).toHaveBeenCalledTimes(1);
+      // Focus stays with what was pressed.
+      expect(document.activeElement).toBe(stream);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it("moves Dingus when the chat is dragged, but not by its buttons or text fields", () => {
+    mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+    localStorage.setItem("mergetray.oracleFlyoutSize", JSON.stringify({ width: 400, height: 400 }));
+    renderOverlay();
+    const fab = host.querySelector<HTMLButtonElement>("button.oracle-fab");
+    click(fab);
+    const flyout = flyoutEl();
+    if (flyout === null || fab === null) throw new Error("Expected the open chat");
+    flyout.setPointerCapture = () => undefined;
+    const drag = (element: Element | null) => {
+      pointer(element, "pointerdown", 100, 400);
+      pointer(element, "pointermove", 180, 360);
+      pointer(element, "pointerup", 180, 360);
+    };
+    const start = { left: fab.style.left, top: fab.style.top };
+    drag(host.querySelector("textarea"));
+    drag(host.querySelector('button[aria-label="Oracle memory"]'));
+    expect(fab.style.left).toBe(start.left);
+
+    drag(host.querySelector('[data-testid="new-chat-composer"]'));
+    expect(Number.parseFloat(fab.style.left)).toBe(Number.parseFloat(start.left) + 80);
+    expect(Number.parseFloat(fab.style.top)).toBe(Number.parseFloat(start.top) - 40);
+    expect(localStorage.getItem("mergetray.oracleFabPos")).not.toBeNull();
+    // Dragging the chat doesn't swallow the next click on Dingus.
+    click(fab);
+    expect(flyoutEl()).toBeNull();
+  });
+
+  describe("full screen", () => {
+    const fabEl = () => host.querySelector<HTMLButtonElement>("button.oracle-fab");
+    const scrim = () => host.querySelector(".oracle-scrim[data-shown]");
+    const toggle = (name: "Expand" | "Collapse") =>
+      host.querySelector(`button[aria-label="${name} Oracle"]`);
+
+    it("expands over a blurred app and collapses back to where Dingus was", () => {
+      renderOverlay();
+      click(fabEl());
+      const home = { left: fabEl()?.style.left, width: flyoutEl()?.style.width };
+      const view = host.querySelector('[data-testid="session-view"]');
+      expect(scrim()).toBeNull();
+      // Just left of Close.
+      expect(toggle("Expand")?.nextElementSibling?.getAttribute("aria-label")).toBe("Close Oracle");
+
+      click(toggle("Expand"));
+      const chatLeft = Number.parseFloat(flyoutEl()?.style.left ?? "");
+      expect(fabEl()?.style.left).toBe(`${String(chatLeft + 10)}px`);
+      expect(flyoutEl()?.hasAttribute("data-expanded")).toBe(true);
+      expect(host.querySelector(".oracle-resize-handle")).toBeNull();
+      // The Design tab's native page hides under the blur too.
+      expect(scrim()?.matches(`[${PREVIEW_FADE}]`)).toBe(true);
+      // The same chat, not a fresh one.
+      expect(host.querySelector('[data-testid="session-view"]')).toBe(view);
+
+      click(toggle("Collapse"));
+      expect(scrim()).toBeNull();
+      expect(host.querySelector(`.oracle-scrim[${PREVIEW_FADE}]`)).toBeNull();
+      expect(fabEl()?.style.left).toBe(home.left);
+      expect(flyoutEl()?.style.width).toBe(home.width);
+      expect(host.querySelector(".oracle-resize-handle")).not.toBeNull();
+    });
+
+    it("keeps focus out of the app behind the blur", () => {
+      const main = document.createElement("main");
+      main.className = "main";
+      const behind = document.createElement("button");
+      main.appendChild(behind);
+      document.body.appendChild(main);
+      try {
+        renderOverlay();
+        click(fabEl());
+        act(() => {
+          behind.focus();
+        });
+        expect(document.activeElement).toBe(behind);
+        click(toggle("Expand"));
+        expect(flyoutEl()?.contains(document.activeElement)).toBe(true);
+        act(() => {
+          behind.focus();
+        });
+        expect(flyoutEl()?.contains(document.activeElement)).toBe(true);
+      } finally {
+        main.remove();
+      }
+    });
+
+    it("keeps Dingus in place when dragged, and his saved place", () => {
+      renderOverlay();
+      click(fabEl());
+      click(toggle("Expand"));
+      const fab = fabEl();
+      if (fab === null) throw new Error("Expected Dingus");
+      fab.setPointerCapture = () => undefined;
+      const left = fab.style.left;
+      act(() => {
+        for (const [type, clientX] of [
+          ["pointerdown", 0],
+          ["pointermove", 90],
+          ["pointerup", 90],
+        ] as const) {
+          fab.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, clientX }));
+        }
+      });
+      expect(fab.style.left).toBe(left);
+      expect(localStorage.getItem("mergetray.oracleFabPos")).toBeNull();
+    });
+
+    it("collapses on Esc, then closes on the next", () => {
+      renderOverlay();
+      click(fabEl());
+      click(toggle("Expand"));
+      pressEscape();
+      expect(flyoutEl()?.hasAttribute("data-expanded")).toBe(false);
+      pressEscape();
+      expect(flyoutEl()).toBeNull();
+    });
+
+    it("closes with a spin when the blur is clicked", async () => {
+      renderOverlay();
+      await loadDingus();
+      click(fabEl());
+      click(toggle("Expand"));
+      dingus.whirl.mockClear();
+      click(scrim());
+      expect(flyoutEl()).toBeNull();
+      expect(dingus.whirl).toHaveBeenCalledTimes(1);
+    });
+
+    it("stays full screen until the close finishes, then reopens at the usual size", async () => {
+      setReducedMotion(false);
+      renderOverlay();
+      click(fabEl());
+      const home = fabEl()?.style.left;
+      click(toggle("Expand"));
+      const centered = fabEl()?.style.left;
+      click(host.querySelector('button[aria-label="Close Oracle"]'));
+      // The blur clears as the chat poofs away into Dingus, who then heads home.
+      expect(scrim()).toBeNull();
+      expect(fabEl()?.style.left).toBe(centered);
+      await finishPoof();
+      expect(fabEl()?.style.left).toBe(home);
+
+      click(fabEl());
+      expect(flyoutEl()?.hasAttribute("data-expanded")).toBe(false);
+    });
+  });
+
+  describe("docked", () => {
+    const fabEl = () => host.querySelector<HTMLButtonElement>("button.oracle-fab");
+    const slot = (side: string) => host.querySelector<HTMLElement>(`.oracle-dock-${side}`);
+    const isOpen = (side: string) => slot(side)?.hasAttribute("data-open") === true;
+    const escape = () => {
+      act(() => {
+        document.body.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+        );
+      });
+    };
+    function choose(label: string) {
+      click(host.querySelector('.oracle-dock-menu button[aria-haspopup="menu"]'));
+      const item = [...host.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (element) => element.textContent === label,
+      );
+      if (item === undefined) throw new Error(`Expected a ${label} menu item`);
+      click(item);
+    }
+
+    it("docks either side with the same chat, then floats where Dingus was", () => {
+      renderOverlay();
+      click(fabEl());
+      const home = fabEl()?.style.left;
+      const view = host.querySelector('[data-testid="session-view"]');
+
+      choose("Dock right");
+      expect(isOpen("right")).toBe(true);
+      expect(isOpen("left")).toBe(false);
+      expect(flyoutEl()?.style.left).toBe(`${String(window.innerWidth - 400)}px`);
+      expect(host.querySelector(".oracle-resize-handle")).toBeNull();
+
+      choose("Dock left");
+      expect(isOpen("left")).toBe(true);
+      expect(isOpen("right")).toBe(false);
+      expect(flyoutEl()?.style.left).toBe("0px");
+      expect(host.querySelector('[data-testid="session-view"]')).toBe(view);
+
+      choose("Undock");
+      expect(isOpen("left")).toBe(false);
+      expect(fabEl()?.style.left).toBe(home);
+      expect(flyoutEl()).not.toBeNull();
+    });
+
+    it("stays open when the app is pressed or on Esc, and closes from Dingus", () => {
+      localStorage.setItem("mergetray.oracleDock", "left");
+      const main = document.body.appendChild(document.createElement("main"));
+      main.className = "main";
+      try {
+        renderOverlay();
+        act(() => {
+          main.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        });
+        escape();
+        expect(isOpen("left")).toBe(true);
+        click(fabEl());
+        expect(isOpen("left")).toBe(false);
+        expect(flyoutEl()).toBeNull();
+        click(fabEl());
+        expect(isOpen("left")).toBe(true);
+      } finally {
+        main.remove();
+      }
+    });
+
+    it("comes back docked after a restart without taking focus, unless it was closed", () => {
+      localStorage.setItem("mergetray.oracleDock", "right");
+      renderOverlay();
+      expect(isOpen("right")).toBe(true);
+      expect(flyoutEl()?.contains(document.activeElement)).toBe(false);
+      click(host.querySelector('button[aria-label="Close Oracle"]'));
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(host);
+      renderOverlay();
+      expect(isOpen("right")).toBe(false);
+      expect(flyoutEl()).toBeNull();
+    });
+
+    it("resizes from its inner edge and remembers the width", () => {
+      localStorage.setItem("mergetray.oracleDock", "right");
+      renderOverlay();
+      const resizer = slot("right")?.querySelector<HTMLElement>('[role="separator"]');
+      act(() => {
+        resizer?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      });
+      expect(flyoutEl()?.style.width).toBe("416px");
+      expect(localStorage.getItem("mergetray.oracleDockWidth")).toBe("416");
+    });
+
+    it("goes back to the dock from full screen", () => {
+      localStorage.setItem("mergetray.oracleDock", "left");
+      renderOverlay();
+      click(host.querySelector('button[aria-label="Expand Oracle"]'));
+      expect(flyoutEl()?.hasAttribute("data-expanded")).toBe(true);
+      escape();
+      expect(flyoutEl()?.hasAttribute("data-expanded")).toBe(false);
+      expect(flyoutEl()?.style.left).toBe("0px");
+      expect(isOpen("left")).toBe(true);
+    });
+  });
+
+  it("puffs smoke over the visible chat rather than the empty space around it", () => {
+    setReducedMotion(false);
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+    for (const layer of document.querySelectorAll(".poof-smoke")) layer.remove();
+    const content = host.querySelector<HTMLElement>(".oracle-flyout-content");
+    if (content === null) throw new Error("Expected the chat's content");
+    content.getBoundingClientRect = () => new DOMRect(20, 500, 400, 180);
+
+    click(host.querySelector('button[aria-label="Close Oracle"]'));
+    const smoke = document.querySelector<HTMLElement>(".poof-smoke");
+    expect(smoke?.style.top).toBe("500px");
+    expect(smoke?.style.height).toBe("180px");
+  });
+
+  describe("resizing", () => {
+    const SIZE_KEY = "mergetray.oracleFlyoutSize";
+    const savedSize = (): unknown => JSON.parse(localStorage.getItem(SIZE_KEY) ?? "null");
+
+    /** Open the chat with its content at `share` of the box's height. */
+    function openAt(share: number) {
+      // Taller than the test window has room for, so the box is shorter than the saved height.
+      localStorage.setItem(SIZE_KEY, JSON.stringify({ width: 460, height: 2000 }));
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+      const content = host.querySelector<HTMLElement>(".oracle-flyout-content");
+      if (content === null) throw new Error("Expected the chat's content");
+      const boxHeight = Number.parseFloat(flyoutEl()?.style.height ?? "");
+      expect(boxHeight).toBeGreaterThan(400);
+      Object.defineProperty(content, "offsetHeight", {
+        configurable: true,
+        value: Math.round(boxHeight * share),
+      });
+      return boxHeight;
+    }
+
+    function handle(edge: string) {
+      const element = host.querySelector<HTMLElement>(`.oracle-resize-${edge}`);
+      if (element === null) throw new Error(`Expected the ${edge} resize handle`);
+      element.setPointerCapture = () => undefined;
+      element.hasPointerCapture = () => false;
+      return element;
+    }
+
+    function drag(edge: string, dx: number, dy: number) {
+      const element = handle(edge);
+      const fire = (type: string, clientX: number, clientY: number) => {
+        act(() => {
+          element.dispatchEvent(
+            new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientX, clientY }),
+          );
+        });
+      };
+      fire("pointerdown", 100, 100);
+      fire("pointermove", 100 + dx, 100 + dy);
+      fire("pointerup", 100 + dx, 100 + dy);
+    }
+
+    it("leaves the saved height alone when the chat is shorter than its box", () => {
+      openAt(0.3);
+      drag("n", 0, 100);
+      expect(savedSize()).toEqual({ width: 460, height: 2000 });
+      // The corner still changes the width.
+      drag("ne", 40, 100);
+      expect(savedSize()).toEqual({ width: 500, height: 2000 });
+    });
+
+    it("changes the height when the chat fills its box", () => {
+      const boxHeight = openAt(1);
+      drag("n", 0, 100);
+      expect(savedSize()).toEqual({ width: 460, height: boxHeight - 100 });
+    });
+
+    it("keeps the saved height when only the width is dragged", () => {
+      openAt(1);
+      drag("e", 40, 0);
+      expect(savedSize()).toEqual({ width: 500, height: 2000 });
+    });
+
+    it("goes back to the default size when the corner is double-clicked", () => {
+      openAt(1);
+      drag("corner", 40, 40);
+      expect(savedSize()).not.toBeNull();
+      act(() => {
+        handle("corner").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      });
+      expect(savedSize()).toBeNull();
+      expect(flyoutEl()?.style.width).toBe("460px");
+    });
+
+    it("shows which handles can't change the height", () => {
+      openAt(0.3);
+      const corner = handle("ne");
+      expect(corner.hasAttribute("data-fixed-height")).toBe(false);
+      act(() => {
+        corner.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+      });
+      expect(corner.hasAttribute("data-fixed-height")).toBe(true);
+    });
+  });
 
   it("remounts SessionView with a fresh instance when switching conversations", () => {
     renderOverlay();
@@ -381,6 +873,62 @@ describe("OracleOverlay", () => {
     });
     click(host.querySelector('[data-testid="send-chat"]'));
     expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a new chat's first message at once, and until its session is ready", async () => {
+    mockDetail = makeDetail(baseDetail, [], "", 1);
+    renderOverlay();
+    click(host.querySelector('button[aria-label="Open Dingus the Oracle"]'));
+    const input = () =>
+      host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]');
+    const composer = input();
+    if (composer) setInputValue(composer, "What changed today?");
+    interface StartOptions {
+      onSuccess?: (outcome: unknown) => void;
+      onError?: (error: unknown) => void;
+    }
+    let options: StartOptions | undefined;
+    mutate.mockImplementation((_action, given: StartOptions | undefined) => {
+      options = given;
+    });
+    click(host.querySelector('[data-testid="send-chat"]'));
+    const bubble = () => host.querySelector(".message-user");
+    expect(bubble()?.textContent).toContain("What changed today?");
+    expect(host.querySelector(".chat-dots")).not.toBeNull();
+    expect(input()).toBe(composer);
+    expect(input()?.value).toBe("");
+
+    // It didn't start: the message goes back to the composer.
+    act(() => {
+      options?.onError?.(new Error("No worktree"));
+    });
+    expect(bubble()).toBeNull();
+    expect(input()?.value).toBe("What changed today?");
+
+    click(host.querySelector('[data-testid="send-chat"]'));
+    const session = makeSession("sess-new", "New");
+    mockDetail = makeDetail(baseDetail, [session], "", 1);
+    renderOverlay();
+    expect(host.querySelector('[data-testid="session-view"]')).toBeNull();
+    let loaded: () => void = () => undefined;
+    loadSession.mockReturnValueOnce(
+      new Promise((resolve) => {
+        loaded = () => {
+          resolve(undefined);
+        };
+      }),
+    );
+    act(() => {
+      options?.onSuccess?.({ type: "session_started", session });
+    });
+    expect(bubble()).not.toBeNull();
+    await act(async () => {
+      loaded();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="session-view"]')?.getAttribute("data-session")).toBe(
+      "sess-new",
+    );
   });
 
   it("keeps dirty memory draft and original baseRevision when a newer revision arrives", () => {
@@ -552,7 +1100,76 @@ describe("OracleOverlay", () => {
     expect(fab()?.querySelector(".oracle-fab-aura")).toBeNull();
   });
 
-  describe("dragging the window by its header", () => {
+  describe("default size", () => {
+    const SIZE_KEY = "mergetray.oracleFlyoutSize";
+    const height = () => Number.parseFloat(flyoutEl()?.style.height ?? "");
+    const resizeWindow = (innerHeight: number) => {
+      act(() => {
+        vi.stubGlobal("innerHeight", innerHeight);
+        window.dispatchEvent(new Event("resize"));
+      });
+    };
+    const dragHandle = (edge: string, dx: number, dy: number) => {
+      const element = host.querySelector<HTMLElement>(`.oracle-resize-${edge}`);
+      if (element === null) throw new Error(`Expected the ${edge} resize handle`);
+      for (const [type, x, y] of [
+        ["pointerdown", 100, 100],
+        ["pointermove", 100 + dx, 100 + dy],
+        ["pointerup", 100 + dx, 100 + dy],
+      ] as const)
+        pointer(element, type, x, y);
+    };
+
+    beforeEach(() => {
+      vi.stubGlobal("innerWidth", 1320);
+      vi.stubGlobal("innerHeight", 800);
+      localStorage.removeItem(SIZE_KEY);
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+    });
+
+    it("is 60% of the window's height, and follows it", () => {
+      expect(height()).toBe(480);
+      resizeWindow(1000);
+      expect(height()).toBe(600);
+    });
+
+    it("keeps following the window after the chat is dragged", () => {
+      const chat = host.querySelector(".oracle-flyout-content");
+      pointer(chat, "pointerdown", 100, 400);
+      pointer(chat, "pointermove", 160, 380);
+      pointer(chat, "pointerup", 160, 380);
+      resizeWindow(1000);
+      expect(height()).toBe(600);
+    });
+
+    it("keeps following the window's height after only the width is changed", () => {
+      dragHandle("e", 60, 0);
+      expect(flyoutEl()?.style.width).toBe("520px");
+      expect(JSON.parse(localStorage.getItem(SIZE_KEY) ?? "null")).toEqual({ width: 520 });
+      resizeWindow(1000);
+      expect(height()).toBe(600);
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(host);
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+      expect([flyoutEl()?.style.width, height()]).toEqual(["520px", 600]);
+    });
+
+    it("gives way to a height someone chose", () => {
+      // A chat that fills its box, so its height can be dragged.
+      const chat = host.querySelector(".oracle-flyout-content");
+      if (chat !== null) Object.defineProperty(chat, "offsetHeight", { value: 480 });
+      dragHandle("n", 0, -100);
+      expect(height()).toBe(580);
+      resizeWindow(1000);
+      expect(height()).toBe(580);
+    });
+  });
+
+  describe("dragging the window by the chat", () => {
     const FAB_POS_KEY = "mergetray.oracleFabPos";
     const FLYOUT_SIZE_KEY = "mergetray.oracleFlyoutSize";
     const savedSize = JSON.stringify({ width: 400, height: 400 });
@@ -564,7 +1181,7 @@ describe("OracleOverlay", () => {
     });
 
     const fabEl = () => host.querySelector<HTMLElement>("button.oracle-fab");
-    const headerEl = () => host.querySelector<HTMLElement>(".oracle-flyout-header");
+    const chatEl = () => host.querySelector<HTMLElement>(".oracle-flyout-content");
     const place = (element: HTMLElement | null) => ({
       left: Number.parseFloat(element?.style.left ?? ""),
       top: Number.parseFloat(element?.style.top ?? ""),
@@ -602,15 +1219,15 @@ describe("OracleOverlay", () => {
       const flyout = place(flyoutEl());
       const fab = place(fabEl());
 
-      pointer(headerEl(), "pointerdown", 100, 400);
-      pointer(headerEl(), "pointermove", 150, 340);
+      pointer(chatEl(), "pointerdown", 100, 400);
+      pointer(chatEl(), "pointermove", 150, 340);
       expect(place(flyoutEl())).toEqual({ left: flyout.left + 50, top: flyout.top - 60 });
       expect(place(fabEl())).toEqual({ left: fab.left + 50, top: fab.top - 60 });
-      expect(headerEl()?.classList.contains("oracle-flyout-header-dragging")).toBe(true);
+      expect(flyoutEl()?.hasAttribute("data-dragging")).toBe(true);
       expect(localStorage.getItem(FAB_POS_KEY)).toBeNull();
 
-      pointer(headerEl(), "pointerup", 150, 340);
-      expect(headerEl()?.classList.contains("oracle-flyout-header-dragging")).toBe(false);
+      pointer(chatEl(), "pointerup", 150, 340);
+      expect(flyoutEl()?.hasAttribute("data-dragging")).toBe(false);
       expect(JSON.parse(localStorage.getItem(FAB_POS_KEY) ?? "null")).toEqual({
         x: fab.left + 50,
         y: fab.top - 60,
@@ -618,7 +1235,7 @@ describe("OracleOverlay", () => {
       expect(localStorage.getItem(FLYOUT_SIZE_KEY)).toBe(savedSize);
 
       // Released: the pointer no longer moves it.
-      pointer(headerEl(), "pointermove", 300, 300);
+      pointer(chatEl(), "pointermove", 300, 300);
       expect(place(flyoutEl())).toEqual({ left: flyout.left + 50, top: flyout.top - 60 });
     });
 
@@ -628,24 +1245,39 @@ describe("OracleOverlay", () => {
       localStorage.setItem(FAB_POS_KEY, JSON.stringify({ x: 16, y: 600 }));
       openOverlay();
       const height = flyoutEl()?.style.height;
-      pointer(headerEl(), "pointerdown", 100, 100);
-      pointer(headerEl(), "pointermove", 100, 150);
-      pointer(headerEl(), "pointerup", 100, 150);
+      pointer(chatEl(), "pointerdown", 100, 100);
+      pointer(chatEl(), "pointermove", 100, 150);
+      pointer(chatEl(), "pointerup", 100, 150);
       expect(flyoutEl()?.style.height).toBe(height);
       expect(localStorage.getItem(FLYOUT_SIZE_KEY)).toBe(tall);
     });
 
-    it("ignores small movements, other buttons, and presses on header buttons", () => {
+    it("moves a short chat by the part that shows, and leaves it room to grow", () => {
+      localStorage.setItem(FLYOUT_SIZE_KEY, JSON.stringify({ width: 400, height: 700 }));
+      openOverlay();
+      const chat = chatEl();
+      if (chat !== null) Object.defineProperty(chat, "offsetHeight", { value: 200 });
+      const fab = place(fabEl());
+      const height = flyoutEl()?.style.height;
+      pointer(chat, "pointerdown", 100, 700);
+      pointer(chat, "pointermove", 100, 500);
+      expect(place(fabEl())).toEqual({ left: fab.left, top: fab.top - 200 });
+      pointer(chat, "pointermove", 100, 700);
+      pointer(chat, "pointerup", 100, 700);
+      expect(flyoutEl()?.style.height).toBe(height);
+    });
+
+    it("ignores small movements, other buttons, and presses on buttons", () => {
       openOverlay();
       const flyout = place(flyoutEl());
 
-      pointer(headerEl(), "pointerdown", 100, 400);
-      pointer(headerEl(), "pointermove", 103, 402);
-      pointer(headerEl(), "pointerup", 103, 402);
+      pointer(chatEl(), "pointerdown", 100, 400);
+      pointer(chatEl(), "pointermove", 103, 402);
+      pointer(chatEl(), "pointerup", 103, 402);
       expect(place(flyoutEl())).toEqual(flyout);
 
-      pointer(headerEl(), "pointerdown", 100, 400, { button: 2 });
-      pointer(headerEl(), "pointermove", 200, 300);
+      pointer(chatEl(), "pointerdown", 100, 400, { button: 2 });
+      pointer(chatEl(), "pointermove", 200, 300);
       expect(place(flyoutEl())).toEqual(flyout);
 
       const memory = host.querySelector('button[aria-label="Oracle memory"] svg');
@@ -658,7 +1290,7 @@ describe("OracleOverlay", () => {
       expect(host.querySelector('textarea[aria-label="Oracle memory"]')).not.toBeNull();
     });
 
-    it("keeps focus where it is when the header is pressed, but not its buttons", () => {
+    it("keeps focus where it is when the chat is pressed, but not its buttons", () => {
       openOverlay();
       const press = (element: Element | null) => {
         const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
@@ -667,17 +1299,17 @@ describe("OracleOverlay", () => {
         });
         return event.defaultPrevented;
       };
-      expect(press(host.querySelector(".oracle-flyout-header h2"))).toBe(true);
+      expect(press(host.querySelector(".oracle-flyout-body"))).toBe(true);
       expect(press(host.querySelector('button[aria-label="Oracle memory"]'))).toBe(false);
     });
 
     it.each(["pointercancel", "lostpointercapture"])("ends the drag on %s", (type) => {
       openOverlay();
-      pointer(headerEl(), "pointerdown", 100, 400);
-      pointer(headerEl(), "pointermove", 150, 340);
+      pointer(chatEl(), "pointerdown", 100, 400);
+      pointer(chatEl(), "pointermove", 150, 340);
       const moved = place(flyoutEl());
-      pointer(headerEl(), type, 150, 340);
-      pointer(headerEl(), "pointermove", 300, 300);
+      pointer(chatEl(), type, 150, 340);
+      pointer(chatEl(), "pointermove", 300, 300);
       expect(place(flyoutEl())).toEqual(moved);
       expect(localStorage.getItem(FAB_POS_KEY)).not.toBeNull();
     });
@@ -687,8 +1319,8 @@ describe("OracleOverlay", () => {
       async (motion) => {
         setReducedMotion(!motion);
         openOverlay();
-        pointer(headerEl(), "pointerdown", 100, 400);
-        pointer(headerEl(), "pointermove", 150, 340);
+        pointer(chatEl(), "pointerdown", 100, 400);
+        pointer(chatEl(), "pointermove", 150, 340);
         const fab = place(fabEl());
         act(() => {
           window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -699,7 +1331,7 @@ describe("OracleOverlay", () => {
         });
         if (motion) {
           // The window is still poofing away, but no longer follows the pointer.
-          pointer(headerEl(), "pointermove", 300, 300);
+          pointer(chatEl(), "pointermove", 300, 300);
           expect(place(fabEl())).toEqual(fab);
           await finishPoof();
         }
@@ -707,7 +1339,7 @@ describe("OracleOverlay", () => {
 
         // Dingus still opens the window, which isn't mid-drag, and still drags.
         click(fabEl());
-        expect(headerEl()?.classList.contains("oracle-flyout-header-dragging")).toBe(false);
+        expect(flyoutEl()?.hasAttribute("data-dragging")).toBe(false);
         pointer(fabEl(), "pointerdown", 100, 700);
         pointer(fabEl(), "pointermove", 140, 690);
         pointer(fabEl(), "pointerup", 140, 690);
