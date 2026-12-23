@@ -60,6 +60,8 @@ import { SidebarResizer } from "./components/SidebarResizer";
 import { StreamView } from "./components/StreamView";
 import { VimiumMode } from "./components/VimiumMode";
 import {
+  MAX_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
   loadSidebarOpen,
   loadSidebarWidth,
   saveSidebarOpen,
@@ -258,9 +260,12 @@ export function App() {
 
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [sidebarOpen, setSidebarOpen] = useState(loadSidebarOpen);
+  // Dingus's dock can leave less room for it. The saved width comes back with the room.
+  const [sidebarLimit, setSidebarLimit] = useState(MAX_SIDEBAR_WIDTH);
+  const shownSidebarWidth = Math.min(sidebarWidth, sidebarLimit);
   useEffect(() => {
-    document.documentElement.style.setProperty("--sidebar-width", `${String(sidebarWidth)}px`);
-  }, [sidebarWidth]);
+    document.documentElement.style.setProperty("--sidebar-width", `${String(shownSidebarWidth)}px`);
+  }, [shownSidebarWidth]);
   const toggleSidebar = () => {
     setSidebarOpen(flipSidebar);
   };
@@ -858,7 +863,8 @@ export function App() {
           }
           resizer={
             <SidebarResizer
-              width={sidebarWidth}
+              width={shownSidebarWidth}
+              limits={{ min: MIN_SIDEBAR_WIDTH, max: sidebarLimit }}
               onWidth={(width, done) => {
                 setSidebarWidth(width);
                 if (done) saveSidebarWidth(width);
@@ -895,6 +901,8 @@ export function App() {
 
       <ActionFeedback streams={streams.data ?? []} />
       <OracleOverlay
+        sidebarWidth={sidebarOpen ? sidebarWidth : 0}
+        onSidebarLimit={setSidebarLimit}
         onOpenSettings={() => {
           navigate({ kind: "settings", tab: "general" });
         }}

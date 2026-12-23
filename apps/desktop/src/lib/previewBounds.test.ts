@@ -28,6 +28,17 @@ describe("fadingEdges", () => {
     expect(fadingEdges(document)).toEqual([{ left: 900, top: 400, right: 1300, bottom: 900 }]);
   });
 
+  it("places an overlay positioned inside another one in the viewport", () => {
+    const flyout = fading({ left: 900, top: 400, width: 400, height: 500 });
+    const controls = fading({ left: 0, top: 520, width: 330, height: 32 });
+    flyout.appendChild(controls);
+    Object.defineProperty(controls, "offsetParent", { configurable: true, value: flyout });
+    expect(fadingEdges(document)).toEqual([
+      { left: 900, top: 400, right: 1300, bottom: 900 },
+      { left: 900, top: 920, right: 1230, bottom: 952 },
+    ]);
+  });
+
   it("skips elements with no box, like hidden ones", () => {
     fading({ left: 0, top: 0, width: 0, height: 0 });
     fading({ left: 10, top: 20, width: 60, height: 60 });

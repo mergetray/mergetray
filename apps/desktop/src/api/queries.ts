@@ -950,10 +950,8 @@ export function useStreamCode(streamId: StreamId, scope: CodeScope) {
   });
 }
 
-export function useSessionDetail(sessionId: SessionId) {
-  const client = useQueryClient();
-  const deviceId = useSessionDevice(sessionId);
-  return useQuery({
+function sessionDetailQuery(client: QueryClient, sessionId: SessionId, deviceId?: DeviceId) {
+  return {
     queryKey: queryKeys.session(sessionId, deviceId),
     queryFn: async () => {
       const detail =
@@ -963,7 +961,22 @@ export function useSessionDetail(sessionId: SessionId) {
       recordSessionDetail(client, detail, deviceId);
       return detail;
     },
-  });
+  };
+}
+
+export function useSessionDetail(sessionId: SessionId) {
+  const client = useQueryClient();
+  const deviceId = useSessionDevice(sessionId);
+  return useQuery(sessionDetailQuery(client, sessionId, deviceId));
+}
+
+/** Loads a session on this device ahead of showing it, so its view opens complete. */
+export function useLoadSession(): (sessionId: SessionId) => Promise<void> {
+  const client = useQueryClient();
+  return async (sessionId) => {
+    // The view reports a failed load itself.
+    await client.query(sessionDetailQuery(client, sessionId)).catch(() => undefined);
+  };
 }
 
 /** Agents update themselves while the app runs, and their models change with them. */

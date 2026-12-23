@@ -1,30 +1,50 @@
 import {
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type DOMAttributes,
+  type MouseEvent,
   type PointerEvent,
   type RefObject,
+  type UIEvent,
 } from "react";
 
 import { apiErrorOf } from "../api";
-import { useDispatch, useOracleStream, useSettings } from "../api/queries";
+import { useDispatch, useLoadSession, useOracleStream, useSettings } from "../api/queries";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { defaultApproval } from "../lib/approvalPreference";
 import { isContentEditableTarget, openDialog } from "../lib/keyboardTargets";
-import { cancelPoof, poofIn, poofOut } from "../lib/poof";
+import { bubbleLanding, createChatMotion, handOff, type ChatMotion } from "../lib/chatMotion";
+import { promptText } from "../lib/pendingMessages";
+import { cancelPoof, glideFrom, poofIn, poofOut, settleIn } from "../lib/poof";
 import {
-  DEFAULT_FLYOUT_SIZE,
+  DEFAULT_DOCK_WIDTH,
+  MIN_DOCK_WIDTH,
+  loadDock,
+  maxDockWidth,
+  maxSidebarWidth,
+  saveDockOpen,
+  saveDockSide,
+  saveDockWidth,
+  type DockSide,
+} from "../lib/oracleDock";
+import {
   FAB_SIZE,
   MIN_FLYOUT_SIZE,
   clampFabPosition,
+  controlsGeometry,
   defaultFabPosition,
+  defaultFlyoutSize,
+  dockedGeometry,
+  expandedGeometry,
   flyoutGeometry,
   moveFlyout,
   resizeFlyout,
@@ -33,21 +53,34 @@ import {
   type ResizeHandle,
   type Size,
 } from "../lib/oraclePosition";
-import { SESSION_PROVIDERS } from "../lib/sessionProviders";
+import { MAX_SIDEBAR_WIDTH } from "../lib/sidebarWidth";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { useSetupTools } from "../lib/useSetupTools";
 import { Button } from "./Button";
+import { ChatReply } from "./ChatReply";
 import { Dingus } from "./Dingus";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
-import { ChatIcon, CloseIcon, LayersIcon, MicrophoneIcon, PlusIcon, SettingsIcon } from "./Icons";
+import {
+  ChatIcon,
+  CloseIcon,
+  CollapseIcon,
+  ExpandIcon,
+  LayersIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+  PlusIcon,
+  SettingsIcon,
+} from "./Icons";
+import { Menu } from "./Menu";
 import { awaitingOracleAgent, defaultOracleConfig } from "./OracleSettings";
+import { Prose } from "./Prose";
 import { Select } from "./Select";
 import { SessionComposer } from "./SessionComposer";
-import { isActive, SessionView } from "./SessionView";
+import { SessionView } from "./SessionView";
+import { SidebarResizer } from "./SidebarResizer";
 import { Spinner } from "./Spinner";
-import { StatusDot } from "./StatusDot";
 import { TextArea } from "./TextArea";
 import { useSessionDraft, type SessionChoice } from "./useSessionDraft";
 
@@ -55,6 +88,10 @@ const FAB_POS_KEY = "mergetray.oracleFabPos";
 const FLYOUT_SIZE_KEY = "mergetray.oracleFlyoutSize";
 const HIDDEN_KEY = "mergetray.oracleHidden";
 const DRAG_THRESHOLD_PX = 5;
+/** How tall the transcript's top fade grows as it scrolls. */
+const MAX_FADE_PX = 96;
+/** The app itself: pressing it closes the chat, and full screen covers it. */
+const APP_BEHIND = ".app-chrome, .sidebar-slot, .main";
 const ORACLE_NEW_CHAT_DRAFT_KEY = "oracle:new";
 
 interface OracleMemoryDraft {
@@ -80,34 +117,28 @@ function useOracleMemoryDraft() {
   return [draft, setOracleMemoryDraft] as const;
 }
 
-function loadFlyoutSize(): Size {
+/** What someone has resized. The rest follows `defaultFlyoutSize`. */
+type ChosenSize = Partial<Size>;
+
+function loadFlyoutSize(): ChosenSize {
   const raw = readStored(FLYOUT_SIZE_KEY);
-  if (raw !== null) {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        "width" in parsed &&
-        "height" in parsed &&
-        typeof parsed.width === "number" &&
-        typeof parsed.height === "number" &&
-        Number.isFinite(parsed.width) &&
-        Number.isFinite(parsed.height)
-      ) {
-        return {
-          width: Math.max(MIN_FLYOUT_SIZE.width, Math.round(parsed.width)),
-          height: Math.max(MIN_FLYOUT_SIZE.height, Math.round(parsed.height)),
-        };
-      }
-    } catch {
-      // Ignore invalid saved dimensions and fall back to default size.
-    }
+  if (raw === null) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return {};
+    const chosen: ChosenSize = {};
+    if ("width" in parsed && typeof parsed.width === "number" && Number.isFinite(parsed.width))
+      chosen.width = Math.max(MIN_FLYOUT_SIZE.width, Math.round(parsed.width));
+    if ("height" in parsed && typeof parsed.height === "number" && Number.isFinite(parsed.height))
+      chosen.height = Math.max(MIN_FLYOUT_SIZE.height, Math.round(parsed.height));
+    return chosen;
+  } catch {
+    // Ignore invalid saved dimensions and fall back to the default size.
+    return {};
   }
-  return DEFAULT_FLYOUT_SIZE;
 }
 
-function saveFlyoutSize(size: Size) {
+function saveFlyoutSize(size: ChosenSize) {
   writeStored(FLYOUT_SIZE_KEY, JSON.stringify(size));
 }
 
@@ -160,8 +191,38 @@ function focusFlyout(flyout: HTMLElement) {
   focusable.focus();
 }
 
-function onButton(target: EventTarget): boolean {
-  return target instanceof Element && target.closest("button") !== null;
+/**
+ * Fade the transcript's top edge by as much as it has scrolled, so the first message
+ * is never faded once it's fully in view. Read by `.session-scroll`'s mask in styles.css.
+ */
+function fadeScrolledTop({ target }: UIEvent<HTMLElement>) {
+  // Code blocks and tables inside a bubble scroll too.
+  if (!(target instanceof HTMLElement) || !target.classList.contains("session-scroll")) return;
+  const fade = `${String(Math.min(MAX_FADE_PX, Math.max(0, Math.round(target.scrollTop))))}px`;
+  if (target.style.getPropertyValue("--oracle-fade") === fade) return;
+  target.style.setProperty("--oracle-fade", fade);
+}
+
+/** `--oracle-height` lets styles.css fit the footer to the room the chat has. */
+type FlyoutStyle = CSSProperties & { "--oracle-height": string };
+
+/** What does its own thing when pressed, so the chat can't be dragged by it. */
+const PRESSABLE =
+  "a, button, input, textarea, select, summary, label, [role='option'], [role='menu'], .oracle-resize-handle";
+
+/** Whether pressing here in the chat can start dragging it, rather than use what's there. */
+function startsChatDrag({ target, currentTarget, nativeEvent }: MouseEvent<HTMLElement>): boolean {
+  // React also passes on events from dialogs the chat opened, which are elsewhere on the page.
+  if (!(target instanceof Node) || !currentTarget.contains(target)) return false;
+  if (!(target instanceof HTMLElement))
+    return target instanceof Element && !target.closest(PRESSABLE);
+  if (target.closest(PRESSABLE) !== null) return false;
+  // On the scrollbar of a code block or the like, past its content.
+  const { clientWidth, clientHeight } = target;
+  return !(
+    (clientHeight > 0 && nativeEvent.offsetY > clientHeight && target.scrollWidth > clientWidth) ||
+    (clientWidth > 0 && nativeEvent.offsetX > clientWidth && target.scrollHeight > clientHeight)
+  );
 }
 
 type FlyoutTab = "chat" | "memory";
@@ -192,27 +253,49 @@ function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
 
 /**
  * Floating Oracle button (draggable, starts bottom-left) and anchored flyout overlay.
- * Stays non-modal so the user can browse streams and sessions while steering the Oracle.
+ * The app stays usable behind it, and pressing the app closes the chat. Expanded to full
+ * screen, it blurs and covers the app instead. Docked, it's a column of the app's own at the
+ * window's edge, which stays open until it's closed.
  */
-export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }) {
+export function OracleOverlay({
+  sidebarWidth = 0,
+  onSidebarLimit,
+  onOpenSettings,
+}: {
+  /** The room the sidebar would like, or 0 while it's hidden. */
+  sidebarWidth?: number;
+  /** Called with the widest the sidebar can be beside the dock, or at all while there's none. */
+  onSidebarLimit?: (max: number) => void;
+  onOpenSettings: () => void;
+}) {
   const settingsQuery = useSettings();
   const settings = settingsQuery.data;
 
-  const [open, setOpen] = useState(false);
+  // ⌘D hides Dingus altogether, across restarts.
+  const [hidden, setHidden] = useState(() => readStored(HIDDEN_KEY) === "true");
+  const [savedDock] = useState(loadDock);
+  /** The side he's docked at, or null while he floats. Closing the chat keeps it. */
+  const [dockSide, setDockSide] = useState(savedDock.side);
+  const [chosenDockWidth, setDockWidth] = useState(savedDock.width);
+  const [open, setOpen] = useState(savedDock.open && !hidden);
+  /** Docked and open since the app started, so it neither poofs in nor takes focus. */
+  const [restored, setRestored] = useState(open);
   // True while the open flyout poofs away; it stays mounted until the puff clears.
   const [closing, setClosing] = useState(false);
   const closeTokenRef = useRef(0);
   const flyoutRef = useRef<HTMLElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const shown = open && !closing;
-  // ⌘D hides Dingus altogether, across restarts.
-  const [hidden, setHidden] = useState(() => readStored(HIDDEN_KEY) === "true");
   // True while a hidden Dingus's button poofs away; it stays mounted until the puff clears.
   const [leaving, setLeaving] = useState(false);
   const leaveTokenRef = useRef(0);
   const poofFabInRef = useRef(false);
   const [viewport, setViewport] = useState<Size>(viewportSize);
   const [fabPos, setFabPos] = useState<Point>(() => loadFabPosition(viewportSize()));
-  const [flyoutSize, setFlyoutSize] = useState<Size>(loadFlyoutSize);
+  const [chosenSize, setChosenSize] = useState<ChosenSize>(loadFlyoutSize);
+  const flyoutSize: Size = { ...defaultFlyoutSize(viewport), ...chosenSize };
+  /** Full screen. It lasts until the chat closes, and leaves the saved place and size alone. */
+  const [expanded, setExpanded] = useState(false);
   const [dragging, setDragging] = useState(false);
   const dragRef = useRef<{
     pointerId: number;
@@ -223,13 +306,14 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     moved: boolean;
   } | null>(null);
 
-  const [movingFlyout, setMovingFlyout] = useState(false);
   const flyoutDragRef = useRef<{
     pointerId: number;
-    header: HTMLElement;
+    element: HTMLElement;
     startX: number;
     startY: number;
+    /** The chat as shown, which can be shorter than the flyout's box. */
     startBox: FlyoutBox;
+    fillsBox: boolean;
     /** Where the drag has put Dingus, once it passes the threshold. */
     fab: Point | null;
   } | null>(null);
@@ -240,6 +324,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const suppressClickRef = useRef(false);
   /** Each click bounces Dingus. */
   const [fabClicks, setFabClicks] = useState(0);
+  /** Pointing at Dingus spins him; closing the chat any other way does it for him. */
+  const [fabSpins, setFabSpins] = useState(0);
   const fabRef = useRef<HTMLButtonElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   /** What had focus before Dingus's button took it, for when the button goes away. */
@@ -247,7 +333,48 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const restoreFocusOnCloseRef = useRef(true);
   const wasOpenRef = useRef(false);
 
-  const fabCenter = (): Point => ({ x: fabPos.x + FAB_SIZE / 2, y: fabPos.y + FAB_SIZE / 2 });
+  const fullScreen = expandedGeometry(viewport);
+  const dockLimits = { min: MIN_DOCK_WIDTH, max: maxDockWidth(viewport.width, sidebarWidth) };
+  const dockWidth = Math.min(chosenDockWidth, dockLimits.max);
+  const docked = dockSide !== null && open;
+  const dockedAt = (side: DockSide) => dockedGeometry(viewport, side, dockWidth);
+  /** Where he is while his chat is open, unless it's full screen. */
+  const restingPlace = (side: DockSide | null) => (side === null ? fabPos : dockedAt(side).fab);
+  /** Full screen and the dock have their own place for them, so nothing there can be dragged. */
+  const anchored = expanded || docked;
+  const fabPlace = expanded ? fullScreen.fab : docked ? dockedAt(dockSide).fab : fabPos;
+  const fabCenter = (): Point => ({
+    x: fabPlace.x + FAB_SIZE / 2,
+    y: fabPlace.y + FAB_SIZE / 2,
+  });
+
+  /** Glide Dingus over from where he was to where he's about to be. */
+  const glideFabTo = (to: Point) => {
+    if (fabRef.current === null || (to.x === fabPlace.x && to.y === fabPlace.y)) return;
+    glideFrom(fabRef.current, { x: fabPlace.x - to.x, y: fabPlace.y - to.y });
+  };
+
+  const toggleExpanded = () => {
+    glideFabTo(expanded ? restingPlace(dockSide) : fullScreen.fab);
+    setExpanded(!expanded);
+    if (flyoutRef.current !== null) settleIn(flyoutRef.current);
+  };
+
+  /** Dock the open chat at a side, or float it again. */
+  const changeDock = (side: DockSide | null) => {
+    glideFabTo(restingPlace(side));
+    setExpanded(false);
+    setDockSide(side);
+    saveDockSide(side);
+    if (flyoutRef.current !== null) settleIn(flyoutRef.current);
+  };
+
+  /** The chat is gone: Dingus floats, back where he was. */
+  const finishClose = () => {
+    glideFabTo(fabPos);
+    setOpen(false);
+    setExpanded(false);
+  };
 
   const returnFocus = () => {
     focusReturnTarget(returnFocusRef.current, fabRef.current);
@@ -267,6 +394,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       return;
     }
     restoreFocusOnCloseRef.current = true;
+    glideFabTo(restingPlace(dockSide));
     setOpen(true);
   };
 
@@ -274,11 +402,11 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     const drag = flyoutDragRef.current;
     if (drag === null) return;
     flyoutDragRef.current = null;
-    if (drag.header.hasPointerCapture(drag.pointerId)) {
-      drag.header.releasePointerCapture(drag.pointerId);
+    if (drag.element.hasPointerCapture(drag.pointerId)) {
+      drag.element.releasePointerCapture(drag.pointerId);
     }
     if (drag.fab !== null) {
-      setMovingFlyout(false);
+      setDragging(false);
       saveFabPosition(drag.fab);
     }
   };
@@ -287,11 +415,13 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     if (!open || closing) return;
     // The window may close under the pointer (Esc), and then never sees it released.
     endFlyoutDrag();
+    setRestored(false);
     restoreFocusOnCloseRef.current = restoreFocus;
     const flyout = flyoutRef.current;
-    const poof = flyout === null ? null : poofOut(flyout, fabCenter());
+    const poof =
+      flyout === null ? null : poofOut(flyout, fabCenter(), contentRef.current ?? undefined);
     if (poof === null) {
-      setOpen(false);
+      finishClose();
       return;
     }
     // The poofing window is inert, so hand focus back now rather than once it unmounts.
@@ -303,9 +433,51 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     void poof.then(() => {
       if (token !== closeTokenRef.current) return;
       setClosing(false);
-      setOpen(false);
+      finishClose();
     });
   };
+
+  /** Close with a little spin and bounce, much as when Dingus himself is clicked. */
+  const dismiss = (restoreFocus = true) => {
+    setFabSpins((count) => count + 1);
+    setFabClicks((count) => count + 1);
+    closeFlyout(restoreFocus);
+  };
+
+  // Pressing the app closes the chat, and still does what it would have. Dialogs, menus and
+  // notices above the app don't count. In full screen the scrim takes the click instead.
+  // Docked, the chat is beside the app, so it stays.
+  const onPressOutside = useEffectEvent((event: globalThis.PointerEvent) => {
+    if (docked) return;
+    if (event.button !== 0 || !(event.target instanceof Element)) return;
+    // Focus goes to what was pressed.
+    if (event.target.closest(APP_BEHIND) !== null) dismiss(false);
+  });
+  useEffect(() => {
+    if (!shown) return;
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      onPressOutside(event);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [shown]);
+
+  // The sidebar's controls move over for a dock on the left (`.app-chrome` in styles.css).
+  useLayoutEffect(() => {
+    document.documentElement.style.setProperty("--oracle-dock-width", `${String(dockWidth)}px`);
+  }, [dockWidth]);
+
+  const sidebarLimit =
+    docked && shown ? maxSidebarWidth(viewport.width, dockWidth) : MAX_SIDEBAR_WIDTH;
+  useLayoutEffect(() => {
+    onSidebarLimit?.(sidebarLimit);
+  }, [onSidebarLimit, sidebarLimit]);
+
+  useEffect(() => {
+    if (dockSide !== null) saveDockOpen(shown);
+  }, [dockSide, shown]);
 
   const hideDingus = () => {
     const fab = fabRef.current;
@@ -370,6 +542,22 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     wasOpenRef.current = open;
   }, [open]);
 
+  // Tabbing, or the app moving focus itself, can't reach what full screen covers.
+  const covering = shown && expanded;
+  useEffect(() => {
+    if (!covering) return;
+    const keepFocus = () => {
+      const focused = document.activeElement;
+      if (focused?.closest(APP_BEHIND) == null || flyoutRef.current === null) return;
+      focusFlyout(flyoutRef.current);
+    };
+    keepFocus();
+    document.addEventListener("focusin", keepFocus);
+    return () => {
+      document.removeEventListener("focusin", keepFocus);
+    };
+  }, [covering]);
+
   // Lazily create the hidden singleton Oracle stream the first time the flyout opens.
   useEffect(() => {
     if (!open) {
@@ -394,8 +582,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     };
   }, []);
 
-  // ⌘D hides Dingus or brings him back with his chat open; ⌘⇧D toggles just the chat; Esc closes it.
-  // Command only: ⌃D is end-of-input in a terminal.
+  // ⌘D hides Dingus or brings him back with his chat open; ⌘⇧D toggles just the chat. Command
+  // only: ⌃D is end-of-input in a terminal. Esc leaves full screen, then closes the chat.
   useGlobalKeydown((event) => {
     if (settings === undefined) return;
     if (
@@ -413,14 +601,16 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
         if (hidden) showDingus();
         else hideDingus();
       } else if (!hidden) {
-        if (shown) closeFlyout(true);
+        if (shown) dismiss();
         else openFlyout();
       }
       return;
     }
-    if (event.key === "Escape" && shown && !openDialog()) {
+    // A docked chat is part of the window, so Esc is the app's.
+    if (event.key === "Escape" && shown && (expanded || !docked) && !openDialog()) {
       event.preventDefault();
-      closeFlyout(true);
+      if (expanded) toggleExpanded();
+      else dismiss();
     }
   });
 
@@ -439,18 +629,21 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
         : fabStatus === "unread"
           ? `${fabLabelBase} (new reply)`
           : fabLabelBase;
+  const dragHint = anchored ? "" : " · drag to move";
   const fabTitle =
     fabStatus === "working"
-      ? "Dingus is working (⌘⇧D · drag to move)"
+      ? `Dingus is working (⌘⇧D${dragHint})`
       : fabStatus === "waiting"
-        ? "Dingus is waiting for you (⌘⇧D · drag to move)"
+        ? `Dingus is waiting for you (⌘⇧D${dragHint})`
         : fabStatus === "unread"
-          ? "Dingus has a reply for you (⌘⇧D · drag to move)"
-          : "Dingus the Oracle (⌘⇧D · drag to move)";
+          ? `Dingus has a reply for you (⌘⇧D${dragHint})`
+          : `Dingus the Oracle (⌘⇧D${dragHint})`;
 
-  const onPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
+  // Dragging Dingus moves his chat with him.
+  const startDrag = (event: PointerEvent<HTMLElement>) => {
     if (event.button !== 0) return;
     suppressClickRef.current = false;
+    if (anchored) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = {
       pointerId: event.pointerId,
@@ -462,7 +655,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     };
   };
 
-  const onPointerMove = (event: PointerEvent<HTMLButtonElement>) => {
+  const moveDrag = (event: PointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (drag?.pointerId !== event.pointerId) return;
     const dx = event.clientX - drag.startX;
@@ -473,7 +666,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     setFabPos(clampFabPosition({ x: drag.originX + dx, y: drag.originY + dy }, viewport));
   };
 
-  const finishDrag = (event: PointerEvent<HTMLButtonElement>, cancelled: boolean) => {
+  const finishDrag = (event: PointerEvent<HTMLElement>, cancelled: boolean) => {
     const drag = dragRef.current;
     if (drag?.pointerId !== event.pointerId) return;
     dragRef.current = null;
@@ -481,7 +674,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     if (drag.moved) {
-      if (!cancelled) {
+      // Letting go of Dingus also clicks him.
+      if (!cancelled && event.currentTarget === fabRef.current) {
         suppressClickRef.current = true;
       }
       setDragging(false);
@@ -499,17 +693,32 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     else openFlyout();
   };
 
-  const flyout = flyoutGeometry(fabPos, viewport, flyoutSize);
+  const flyout = expanded
+    ? fullScreen.box
+    : docked
+      ? dockedAt(dockSide).box
+      : flyoutGeometry(fabPos, viewport, flyoutSize);
 
+  // Dragging the chat moves it with the pointer, and Dingus to whichever corner of it fits.
   const startFlyoutDrag = (event: PointerEvent<HTMLElement>) => {
-    if (event.button !== 0 || closing || onButton(event.target)) return;
+    if (event.button !== 0 || closing || anchored || !startsChatDrag(event)) return;
+    const shownHeight = contentRef.current?.offsetHeight ?? 0;
+    const fillsBox = shownHeight === 0 || shownHeight >= flyout.height - 1;
     event.currentTarget.setPointerCapture(event.pointerId);
     flyoutDragRef.current = {
       pointerId: event.pointerId,
-      header: event.currentTarget,
+      element: event.currentTarget,
       startX: event.clientX,
       startY: event.clientY,
-      startBox: flyout,
+      startBox: fillsBox
+        ? flyout
+        : {
+            ...flyout,
+            height: shownHeight,
+            top:
+              flyout.placement === "above" ? flyout.top + flyout.height - shownHeight : flyout.top,
+          },
+      fillsBox,
       fab: null,
     };
   };
@@ -520,9 +729,11 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     const delta = { x: event.clientX - drag.startX, y: event.clientY - drag.startY };
     if (drag.fab === null) {
       if (Math.hypot(delta.x, delta.y) < DRAG_THRESHOLD_PX) return;
-      setMovingFlyout(true);
-      // Move the window at the size it's shown, which may be shrunk to fit. The saved size stays.
-      setFlyoutSize({ width: drag.startBox.width, height: drag.startBox.height });
+      setDragging(true);
+      // If it was shrunk to fit, move the window at the size it's shown. The saved size stays.
+      const { width, height } = drag.startBox;
+      if (drag.fillsBox && (width < flyoutSize.width || height < flyoutSize.height))
+        setChosenSize({ width, height });
     }
     drag.fab = moveFlyout(drag.startBox, delta, flyout, viewport);
     setFabPos(drag.fab);
@@ -532,15 +743,65 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     if (flyoutDragRef.current?.pointerId === event.pointerId) endFlyoutDrag();
   };
 
-  if (hidden && !leaving && !open) return null;
+  // Both always there, so opening, closing and changing sides can slide the app over.
+  const docks = (["left", "right"] as const).map((side) => {
+    const showing = docked && shown && dockSide === side;
+    return (
+      <div
+        key={side}
+        className={`oracle-dock oracle-dock-${side}`}
+        data-open={showing ? "" : undefined}
+        data-tauri-drag-region
+      >
+        {showing && !expanded && (
+          <SidebarResizer
+            width={dockWidth}
+            edge={side === "left" ? "right" : "left"}
+            limits={dockLimits}
+            defaultWidth={Math.min(DEFAULT_DOCK_WIDTH, dockLimits.max)}
+            label="Resize Dingus's panel"
+            onWidth={(width, done) => {
+              setDockWidth(width);
+              if (done) saveDockWidth(width);
+            }}
+          />
+        )}
+      </div>
+    );
+  });
+
+  if (hidden && !leaving && !open) return docks;
 
   return (
     <>
+      {docks}
+      {open && (
+        <div
+          className="oracle-scrim"
+          data-shown={covering ? "" : undefined}
+          {...(covering ? { "data-preview-fade": "" } : {})}
+          onClick={(event) => {
+            if (event.target !== event.currentTarget) return;
+            if (docked) toggleExpanded();
+            else dismiss();
+          }}
+        >
+          <div className="oracle-scrim-titlebar" data-tauri-drag-region />
+        </div>
+      )}
       {open && (
         <OracleFlyout
           elementRef={flyoutRef}
+          contentRef={contentRef}
           origin={fabCenter()}
           box={flyout}
+          controls={controlsGeometry(fabPlace, flyout)}
+          chosenSize={chosenSize}
+          expanded={expanded}
+          onToggleExpanded={toggleExpanded}
+          dockSide={dockSide}
+          onDock={changeDock}
+          restored={restored}
           viewport={viewport}
           settings={settings}
           detail={detail}
@@ -553,11 +814,14 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
                 : null
           }
           onResize={(next, commit) => {
-            setFlyoutSize(next);
+            setChosenSize(next);
             if (commit) saveFlyoutSize(next);
           }}
-          moving={movingFlyout}
-          headerDrag={{
+          onResetSize={() => {
+            setChosenSize({});
+            forgetStored(FLYOUT_SIZE_KEY);
+          }}
+          chatDrag={{
             onPointerDown: startFlyoutDrag,
             onPointerMove: moveFlyoutDrag,
             onPointerUp: finishFlyoutDrag,
@@ -565,10 +829,13 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
             onLostPointerCapture: finishFlyoutDrag,
           }}
           onClose={() => {
-            closeFlyout(true);
+            dismiss();
           }}
+          dragging={dragging}
           onOpenSettings={() => {
-            closeFlyout(false);
+            // Docked, it can stay open beside them.
+            if (!docked) closeFlyout(false);
+            else if (expanded) toggleExpanded();
             onOpenSettings();
           }}
         />
@@ -577,11 +844,11 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
         ref={fabRef}
         type="button"
         data-preview-fade=""
-        className={`oracle-fab${shown ? " oracle-fab-open" : ""}${dragging ? " oracle-fab-dragging" : ""}${working ? " oracle-fab-working" : ""}${needsYou ? " oracle-fab-needs-you" : ""}`}
+        className={`oracle-fab${shown ? " oracle-fab-open" : ""}${anchored ? " oracle-fab-anchored" : ""}${dragging ? " oracle-fab-dragging" : ""}${working ? " oracle-fab-working" : ""}${needsYou ? " oracle-fab-needs-you" : ""}`}
         data-status={fabStatus}
         style={{
-          left: `${String(fabPos.x)}px`,
-          top: `${String(fabPos.y)}px`,
+          left: `${String(fabPlace.x)}px`,
+          top: `${String(fabPlace.y)}px`,
           width: `${String(FAB_SIZE)}px`,
           height: `${String(FAB_SIZE)}px`,
         }}
@@ -595,8 +862,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
           }
         }}
         onClick={onFabClick}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
+        onPointerDown={startDrag}
+        onPointerMove={moveDrag}
         onPointerUp={(event) => {
           finishDrag(event, false);
         }}
@@ -610,6 +877,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
             size={FAB_SIZE}
             mood={working ? "thinking" : needsYou ? "calling" : "idle"}
             clicks={fabClicks}
+            spins={fabSpins}
           />
         </span>
       </button>
@@ -619,30 +887,52 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
 
 function OracleFlyout({
   elementRef: flyoutRef,
+  contentRef,
   origin,
   box,
+  controls,
+  chosenSize,
+  expanded,
+  onToggleExpanded,
+  dockSide,
+  onDock,
+  restored,
   viewport,
   settings,
   detail,
   loading,
   error,
   onResize,
-  moving,
-  headerDrag,
+  onResetSize,
+  dragging,
+  chatDrag,
   onClose,
   onOpenSettings,
 }: {
   elementRef: RefObject<HTMLElement | null>;
+  /** The chat, which can be shorter than the flyout's box. */
+  contentRef: RefObject<HTMLDivElement | null>;
   origin: Point;
   box: FlyoutBox;
+  /** Where the controls go beside Dingus, relative to the box. */
+  controls: ReturnType<typeof controlsGeometry>;
+  chosenSize: ChosenSize;
+  /** Full screen: centered over a blurred app, with nothing to resize. */
+  expanded: boolean;
+  onToggleExpanded: () => void;
+  dockSide: DockSide | null;
+  onDock: (side: DockSide | null) => void;
+  /** Already open when the app started. */
+  restored: boolean;
   viewport: Size;
   settings: Settings;
   detail: StreamDetail | null;
   loading: boolean;
   error: unknown;
-  onResize: (size: Size, commit: boolean) => void;
-  moving: boolean;
-  headerDrag: Pick<
+  onResize: (size: ChosenSize, commit: boolean) => void;
+  onResetSize: () => void;
+  dragging: boolean;
+  chatDrag: Pick<
     DOMAttributes<HTMLElement>,
     "onPointerDown" | "onPointerMove" | "onPointerUp" | "onPointerCancel" | "onLostPointerCapture"
   >;
@@ -653,18 +943,26 @@ function OracleFlyout({
   const config = settings.oracle ?? defaultOracleConfig(settings, setup.tools);
   const awaitingAgent = awaitingOracleAgent(settings, setup);
   const [tab, setTab] = useState<FlyoutTab>("chat");
-  const [selection, setSelection] = useState<
-    { kind: "latest" } | { kind: "new" } | { kind: "session"; id: SessionId }
-  >({ kind: "latest" });
+  // The controls slide out as the chat opens. Ones that return on a tab change don't.
+  const [arriving, setArriving] = useState(!restored);
+  const showTab = (next: FlyoutTab) => {
+    setArriving(false);
+    setTab(next);
+  };
+  const [selection, setSelection] = useState<Selection>({ kind: "latest" });
+  const sent = selection.kind === "latest" ? undefined : selection.sent;
 
   // Poof in from the button once, when the flyout first mounts.
   const originRef = useRef(origin);
+  const restoredRef = useRef(restored);
   useLayoutEffect(() => {
-    if (flyoutRef.current !== null) poofIn(flyoutRef.current, originRef.current);
-  }, [flyoutRef]);
+    if (flyoutRef.current !== null && !restoredRef.current) {
+      poofIn(flyoutRef.current, originRef.current, contentRef.current ?? undefined);
+    }
+  }, [flyoutRef, contentRef]);
 
   useEffect(() => {
-    if (flyoutRef.current !== null) focusFlyout(flyoutRef.current);
+    if (flyoutRef.current !== null && !restoredRef.current) focusFlyout(flyoutRef.current);
   }, [flyoutRef]);
   const resizeRef = useRef<{
     pointerId: number;
@@ -672,7 +970,7 @@ function OracleFlyout({
     startX: number;
     startY: number;
     startSize: Size;
-    lastSize: Size;
+    lastSize: ChosenSize;
   } | null>(null);
 
   const verticalHandle: "n" | "s" = box.placement === "above" ? "n" : "s";
@@ -686,30 +984,41 @@ function OracleFlyout({
         ? "se"
         : "sw";
 
+  // A chat shorter than its box has no height to drag: the box's edge isn't where the chat ends.
+  // Kept for the handles' cursors; a drag measures again as it starts.
+  const [fixedHeight, setFixedHeight] = useState(false);
+  const shorterThanBox = () =>
+    contentRef.current !== null && contentRef.current.offsetHeight < box.height - 1;
+
   const startResize = (handle: ResizeHandle, event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    const fixed = shorterThanBox();
+    setFixedHeight(fixed);
+    if (fixed && handle === verticalHandle) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    const startSize = { width: box.width, height: box.height };
     resizeRef.current = {
       pointerId: event.pointerId,
-      handle,
+      handle: fixed ? horizontalHandle : handle,
       startX: event.clientX,
       startY: event.clientY,
-      startSize,
-      lastSize: startSize,
+      startSize: { width: box.width, height: box.height },
+      lastSize: chosenSize,
     };
   };
 
   const moveResize = (event: PointerEvent<HTMLDivElement>) => {
     const active = resizeRef.current;
     if (active?.pointerId !== event.pointerId) return;
-    const next = resizeFlyout(
+    const resized = resizeFlyout(
       active.startSize,
       active.handle,
       { x: event.clientX - active.startX, y: event.clientY - active.startY },
       viewport,
     );
+    // Dragging only the width leaves the height as it was: chosen earlier, or the default.
+    const widthOnly = active.handle === horizontalHandle;
+    const next = widthOnly ? { ...chosenSize, width: resized.width } : resized;
     active.lastSize = next;
     onResize(next, false);
   };
@@ -732,15 +1041,45 @@ function OracleFlyout({
       : selection.kind === "latest"
         ? (latestSession?.session ?? null)
         : (sessions.find(({ session }) => session.id === selection.id)?.session ??
-          latestSession?.session ??
-          null);
+          (sent !== undefined ? null : (latestSession?.session ?? null)));
 
-  const provider = activeSession?.provider ?? (awaitingAgent ? null : config.provider);
-  const providerName = provider === null ? null : SESSION_PROVIDERS[provider].name;
-  const waiting =
-    activeSession?.state === "waiting_for_approval" || activeSession?.state === "waiting_for_input";
-  const working = activeSession !== null && isActive(activeSession.state) && !waiting;
-  const unread = (detail?.summary.unreadSources.length ?? 0) > 0;
+  const boxStyle: FlyoutStyle = {
+    left: `${String(box.left)}px`,
+    top: `${String(box.top)}px`,
+    width: `${String(box.width)}px`,
+    height: `${String(box.height)}px`,
+    "--oracle-height": `${String(box.height)}px`,
+  };
+
+  const docked = dockSide !== null && !expanded;
+  const anchored = docked || expanded;
+  const picker = tab === "chat" && sessions.length > 1 && (
+    <div className="oracle-conversation-picker">
+      <Select
+        size="large"
+        fill
+        label="Oracle conversation"
+        value={activeSession?.id ?? "__new__"}
+        options={[
+          { value: "__new__", label: "New chat" },
+          ...sessions.map(({ session }) => ({
+            value: session.id,
+            label: session.title || "Conversation",
+          })),
+        ]}
+        onChange={(value) => {
+          // A new chat that's already showing may have a message on its way.
+          setSelection((current) =>
+            value !== "__new__"
+              ? { kind: "session", id: value }
+              : activeSession === null
+                ? current
+                : { kind: "new" },
+          );
+        }}
+      />
+    </div>
+  );
 
   return (
     <aside
@@ -749,201 +1088,275 @@ function OracleFlyout({
       className="oracle-flyout"
       aria-label="Dingus the Oracle"
       data-preview-fade=""
-      style={{
-        left: `${String(box.left)}px`,
-        top: `${String(box.top)}px`,
-        width: `${String(box.width)}px`,
-        height: `${String(box.height)}px`,
+      data-placement={box.placement}
+      data-align={box.horizontalAlign}
+      data-expanded={expanded ? "" : undefined}
+      data-docked={docked ? dockSide : undefined}
+      data-anchored={anchored ? "" : undefined}
+      data-dragging={dragging ? "" : undefined}
+      onScrollCapture={fadeScrolledTop}
+      {...chatDrag}
+      onMouseDown={(event) => {
+        // Pressing the chat to drag shouldn't take focus from the composer.
+        if (!anchored && startsChatDrag(event)) event.preventDefault();
       }}
+      style={boxStyle}
     >
-      <header
-        className={`oracle-flyout-header${moving ? " oracle-flyout-header-dragging" : ""}`}
-        {...headerDrag}
-        onMouseDown={(event) => {
-          // Pressing the header to drag shouldn't take focus from the composer.
-          if (!onButton(event.target)) event.preventDefault();
-        }}
-      >
-        <div className="flex min-w-0 flex-1 items-center">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <h2 className="truncate text-sm font-semibold">Dingus the Oracle</h2>
-            {(working || waiting || unread) && (
-              <StatusDot
-                tone={waiting || (!working && unread) ? "warning" : "accent"}
-                pulse={working}
-              />
-            )}
-            {providerName !== null && (
-              <span className="truncate text-xs text-[var(--text-muted)]" title={providerName}>
-                · {providerName}
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <IconButton
-            size="compact"
-            label="Oracle chat"
-            title="Chat"
-            pressed={tab === "chat"}
-            onClick={() => {
-              setTab("chat");
-            }}
-          >
-            <ChatIcon />
-          </IconButton>
-          {tab === "chat" && activeSession !== null && (
-            <IconButton
-              size="compact"
-              label="New Oracle conversation"
-              title="New conversation"
-              onClick={() => {
-                setSelection({ kind: "new" });
-              }}
-            >
-              <PlusIcon />
-            </IconButton>
-          )}
-          <IconButton
-            size="compact"
-            label="Oracle memory"
-            title="Memory"
-            pressed={tab === "memory"}
-            onClick={() => {
-              setTab((current) => (current === "memory" ? "chat" : "memory"));
-            }}
-          >
-            <LayersIcon />
-          </IconButton>
-          <IconButton
-            size="compact"
-            label="Voice input (coming next)"
-            title="Voice (coming next)"
-            disabled
-          >
-            <MicrophoneIcon />
-          </IconButton>
-          <IconButton
-            size="compact"
-            label="Oracle settings"
-            title="Settings"
-            onClick={onOpenSettings}
-          >
-            <SettingsIcon />
-          </IconButton>
-          <IconButton size="compact" label="Close Oracle" title="Close (Esc)" onClick={onClose}>
-            <CloseIcon />
-          </IconButton>
-        </div>
-      </header>
-      {tab === "chat" && sessions.length > 1 && (
-        <div className="oracle-conversation-bar">
-          <Select
-            size="standard"
-            fill
-            label="Oracle conversation"
-            value={activeSession?.id ?? "__new__"}
-            options={[
-              { value: "__new__", label: "New chat" },
-              ...sessions.map(({ session }) => ({
-                value: session.id,
-                label: session.title || "Conversation",
-              })),
-            ]}
-            onChange={(value) => {
-              setSelection(value === "__new__" ? { kind: "new" } : { kind: "session", id: value });
-            }}
-          />
+      {docked && (
+        <div className="oracle-dock-header" data-tauri-drag-region>
+          {picker}
         </div>
       )}
-
-      <div className="oracle-flyout-body">
-        {error !== null && (
-          <div className="p-3">
-            <ErrorNotice error={apiErrorOf(error)} />
-          </div>
-        )}
-        {loading || (detail === null && error === null) ? (
-          <div className="flex flex-1 items-center justify-center gap-2 text-sm text-[var(--text-muted)]">
-            <Spinner label="Starting Dingus" />
-            <span>Starting Dingus…</span>
-          </div>
-        ) : detail === null ? null : tab === "memory" ? (
-          <OracleMemoryPanel detail={detail} />
-        ) : activeSession !== null ? (
-          <div className="oracle-session-host">
-            <SessionView
-              key={activeSession.id}
-              sessionId={activeSession.id}
-              sessions={sessions.map(({ session }) => session)}
-              reviewCode={null}
-              onShowComment={() => undefined}
-              hideOptions
-              hideHint
-              configuredChoice={
-                activeSession.provider === config.provider
-                  ? {
-                      model: config.model,
-                      effort: config.effort,
-                      approvalLevel: config.approvalLevel ?? defaultApproval[config.provider],
-                    }
-                  : undefined
-              }
-              agentLabel="Dingus"
-            />
-          </div>
-        ) : awaitingAgent ? (
-          <div className="flex flex-1 items-center justify-center gap-2 text-sm text-[var(--text-muted)]">
-            <Spinner label="Starting Dingus" />
-            <span>Starting Dingus…</span>
-          </div>
-        ) : (
-          <OracleNewConversation
-            detail={detail}
-            provider={config.provider}
-            choice={{
-              model: config.model,
-              effort: config.effort,
-              approvalLevel: config.approvalLevel ?? defaultApproval[config.provider],
-            }}
-            onStarted={(sessionId) => {
-              setSelection({ kind: "session", id: sessionId });
-            }}
-          />
-        )}
-      </div>
-      {[verticalHandle, horizontalHandle, cornerHandle].map((handle) => (
-        <div
-          key={handle}
-          className={`oracle-resize-handle oracle-resize-${handle}${handle === cornerHandle ? " oracle-resize-corner" : ""}`}
-          aria-hidden="true"
-          onPointerDown={(event) => {
-            startResize(handle, event);
+      <div
+        className="oracle-controls"
+        role="group"
+        aria-label="Dingus controls"
+        data-preview-fade=""
+        data-arriving={arriving ? "" : undefined}
+        style={{
+          left: `${String(controls.left)}px`,
+          top: `${String(controls.top)}px`,
+          width: `${String(controls.width)}px`,
+        }}
+      >
+        <IconButton
+          size="large"
+          label="Oracle chat"
+          title="Chat"
+          pressed={tab === "chat"}
+          onClick={() => {
+            showTab("chat");
           }}
-          onPointerMove={moveResize}
-          onPointerUp={endResize}
-          onPointerCancel={endResize}
-        />
-      ))}
+        >
+          <ChatIcon />
+        </IconButton>
+        {tab === "chat" && activeSession !== null && (
+          <IconButton
+            size="large"
+            label="New Oracle conversation"
+            title="New conversation"
+            onClick={() => {
+              setSelection({ kind: "new" });
+            }}
+          >
+            <PlusIcon />
+          </IconButton>
+        )}
+        {!docked && picker}
+        <IconButton
+          size="large"
+          label="Oracle memory"
+          title="Memory"
+          pressed={tab === "memory"}
+          onClick={() => {
+            showTab(tab === "memory" ? "chat" : "memory");
+          }}
+        >
+          <LayersIcon />
+        </IconButton>
+        <IconButton size="large" label="Oracle settings" title="Settings" onClick={onOpenSettings}>
+          <SettingsIcon />
+        </IconButton>
+        <div className="oracle-dock-menu">
+          <Menu
+            label="Dock Dingus"
+            title="Dock"
+            icon={dockSide === "left" ? <PanelLeftIcon /> : <PanelRightIcon />}
+            align="end"
+            variant="ghost"
+            size="large"
+            items={[
+              ...(dockSide === "left"
+                ? []
+                : [
+                    {
+                      label: "Dock left",
+                      onSelect: () => {
+                        onDock("left");
+                      },
+                    },
+                  ]),
+              ...(dockSide === "right"
+                ? []
+                : [
+                    {
+                      label: "Dock right",
+                      onSelect: () => {
+                        onDock("right");
+                      },
+                    },
+                  ]),
+              ...(dockSide === null
+                ? []
+                : [
+                    {
+                      label: "Undock",
+                      onSelect: () => {
+                        onDock(null);
+                      },
+                    },
+                  ]),
+            ]}
+          />
+        </div>
+        <IconButton
+          size="large"
+          label={expanded ? "Collapse Oracle" : "Expand Oracle"}
+          title={expanded ? "Collapse (Esc)" : "Expand"}
+          onClick={onToggleExpanded}
+        >
+          {expanded ? <CollapseIcon /> : <ExpandIcon />}
+        </IconButton>
+        <IconButton
+          size="large"
+          label="Close Oracle"
+          title={anchored ? "Close" : "Close (Esc)"}
+          onClick={onClose}
+        >
+          <CloseIcon />
+        </IconButton>
+      </div>
+
+      <div ref={contentRef} className="oracle-flyout-content">
+        <div className="oracle-flyout-body">
+          {error !== null && (
+            <div className="oracle-notice">
+              <ErrorNotice error={apiErrorOf(error)} />
+            </div>
+          )}
+          {loading || (detail === null && error === null) ? (
+            <div className="oracle-loading">
+              <Spinner label="Starting Dingus" />
+              <span>Starting Dingus…</span>
+            </div>
+          ) : detail === null ? null : tab === "memory" ? (
+            <OracleMemoryPanel detail={detail} />
+          ) : activeSession !== null ? (
+            <div className="oracle-session-host">
+              <SessionView
+                key={activeSession.id}
+                sessionId={activeSession.id}
+                sessions={sessions.map(({ session }) => session)}
+                reviewCode={null}
+                onShowComment={() => undefined}
+                hideOptions
+                hideHint
+                configuredChoice={
+                  activeSession.provider === config.provider
+                    ? {
+                        model: config.model,
+                        effort: config.effort,
+                        approvalLevel: config.approvalLevel ?? defaultApproval[config.provider],
+                      }
+                    : undefined
+                }
+                agentLabel="Dingus"
+                chat
+              />
+            </div>
+          ) : awaitingAgent ? (
+            <div className="oracle-loading">
+              <Spinner label="Starting Dingus" />
+              <span>Starting Dingus…</span>
+            </div>
+          ) : (
+            <OracleNewConversation
+              detail={detail}
+              provider={config.provider}
+              choice={{
+                model: config.model,
+                effort: config.effort,
+                approvalLevel: config.approvalLevel ?? defaultApproval[config.provider],
+              }}
+              sent={sent}
+              // A restored dock leaves focus alone until someone asks for a new chat.
+              autoFocus={!restored || selection.kind !== "latest"}
+              onSend={(message) => {
+                // Stay on this view until the session it starts is ready to show.
+                const sending: Selection = { kind: "new", sent: message };
+                setSelection(sending);
+                return (sessionId) => {
+                  // Whatever was picked meanwhile stays.
+                  setSelection((current) =>
+                    current !== sending
+                      ? current
+                      : sessionId === null
+                        ? { kind: "new" }
+                        : { kind: "session", id: sessionId, sent: message },
+                  );
+                };
+              }}
+            />
+          )}
+        </div>
+        {(anchored ? [] : [verticalHandle, horizontalHandle, cornerHandle]).map((handle) => (
+          <div
+            key={handle}
+            className={`oracle-resize-handle oracle-resize-${handle}${handle === cornerHandle ? " oracle-resize-corner" : ""}`}
+            data-fixed-height={fixedHeight ? "" : undefined}
+            aria-hidden="true"
+            title={handle === cornerHandle ? "Drag to resize, double-click to reset" : undefined}
+            onDoubleClick={handle === cornerHandle ? onResetSize : undefined}
+            onPointerEnter={() => {
+              if (resizeRef.current === null) setFixedHeight(shorterThanBox());
+            }}
+            onPointerDown={(event) => {
+              startResize(handle, event);
+            }}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+          />
+        ))}
+      </div>
     </aside>
   );
 }
+
+/** The conversation the chat shows. */
+type Selection =
+  | { kind: "latest" }
+  /** `sent` is its first message, on its way until its session is ready to show. */
+  | { kind: "new"; sent?: string }
+  /** Has `sent` when it was started here just now, so the list may not have it yet. */
+  | { kind: "session"; id: SessionId; sent?: string };
 
 function OracleNewConversation({
   detail,
   provider,
   choice,
-  onStarted,
+  sent,
+  autoFocus,
+  onSend,
 }: {
   detail: StreamDetail;
   provider: SessionProvider;
   choice: SessionChoice;
-  onStarted: (sessionId: SessionId) => void;
+  /** The first message, shown while its session starts just as it will be there. */
+  sent: string | undefined;
+  autoFocus: boolean;
+  /** Shows the message as sent. Call what it returns with the session, or null if none started. */
+  onSend: (message: string) => (sessionId: SessionId | null) => void;
 }) {
   const start = useDispatch();
   const [draftState, updateDraft] = useSessionDraft(ORACLE_NEW_CHAT_DRAFT_KEY);
   const text = draftState.draft;
   const files = draftState.files;
+  const loadSession = useLoadSession();
+  const chatRef = useRef<HTMLDivElement>(null);
+  const motion = useRef<ChatMotion | null>(null);
+  const startedId = useRef<SessionId | null>(null);
+  useLayoutEffect(() => {
+    const chat = chatRef.current;
+    if (chat === null) return;
+    motion.current = createChatMotion(chat);
+    return () => {
+      if (startedId.current !== null) handOff(startedId.current, chat);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    motion.current?.update();
+  }, [sent]);
 
   const setText = (next: string) => {
     updateDraft((current) => ({ ...current, draft: next }));
@@ -958,56 +1371,89 @@ function OracleNewConversation({
 
   const submit = () => {
     const prompt = text.trim();
-    if (prompt === "" && files.length === 0) return;
-    start.mutate(
-      {
-        type: "start_session",
-        streamId: detail.summary.stream.id,
-        provider,
-        prompt,
-        files,
-        model: choice.model,
-        effort: choice.effort,
-        ...(choice.approvalLevel !== undefined ? { approvalLevel: choice.approvalLevel } : {}),
-        executionPolicy: { kind: "ordinary" },
+    if (sent !== undefined || (prompt === "" && files.length === 0)) return;
+    const settle = onSend(promptText(prompt, files));
+    const landed = bubbleLanding();
+    updateDraft((current) => ({ ...current, draft: "", files: [] }));
+    const started = start.mutateAsync({
+      type: "start_session",
+      streamId: detail.summary.stream.id,
+      provider,
+      prompt,
+      files,
+      model: choice.model,
+      effort: choice.effort,
+      ...(choice.approvalLevel !== undefined ? { approvalLevel: choice.approvalLevel } : {}),
+      executionPolicy: { kind: "ordinary" },
+    });
+    // Not callbacks for `mutate`, which are dropped if this closes before the session starts.
+    void started.then(
+      async (outcome) => {
+        if (outcome.type !== "session_started") return;
+        const { id } = outcome.session;
+        // Let the first message land before its session's view takes over.
+        await Promise.all([loadSession(id), landed]);
+        startedId.current = id;
+        if (chatRef.current !== null) handOff(id, chatRef.current);
+        settle(id);
       },
-      {
-        onSuccess: (outcome) => {
-          updateDraft((current) => ({ ...current, draft: "", files: [] }));
-          if (outcome.type === "session_started") {
-            onStarted(outcome.session.id);
-          }
-        },
+      () => {
+        settle(null);
+        // Back to the composer, ahead of anything typed since.
+        updateDraft((current) => ({
+          ...current,
+          draft: [text, current.draft].filter((part) => part.trim() !== "").join("\n\n"),
+          files: [...new Set([...files, ...current.files])],
+        }));
       },
     );
   };
 
   return (
-    <div className="session-conversation oracle-new-chat">
-      <div className="oracle-new-chat-spacer">
-        {start.isError && <ErrorNotice error={apiErrorOf(start.error)} />}
-      </div>
-      <div className="oracle-new-chat-composer">
-        <SessionComposer
-          streamId={detail.summary.stream.id}
-          provider={provider}
-          text={text}
-          onTextChange={setText}
-          files={files}
-          setFiles={setFiles}
-          choice={choice}
-          onChoiceChange={() => undefined}
-          onSubmit={submit}
-          placeholder="Ask Dingus…"
-          label="Ask Dingus"
-          action="Send"
-          disabled={start.isPending}
-          submitting={start.isPending}
-          allowDefault
-          hideOptions
-          hideHint
-          autoFocus
-        />
+    <div className="oracle-session-host oracle-new-chat">
+      <div ref={chatRef} className="session session-conversation">
+        {sent !== undefined && (
+          <div key="body" className="session-body">
+            <div className="session-scroll">
+              <ol className="conversation">
+                <li>
+                  <section className="conversation-turn">
+                    <div className="message message-user">
+                      <span className="message-author">You</span>
+                      <div className="prompt-content">
+                        <Prose text={sent} />
+                      </div>
+                    </div>
+                    <ChatReply text={null} live first agent="Dingus" />
+                  </section>
+                </li>
+              </ol>
+            </div>
+          </div>
+        )}
+        <div key="footer" className="session-footer">
+          {start.isError && <ErrorNotice error={apiErrorOf(start.error)} />}
+          <SessionComposer
+            streamId={detail.summary.stream.id}
+            provider={provider}
+            text={text}
+            onTextChange={setText}
+            files={files}
+            setFiles={setFiles}
+            choice={choice}
+            onChoiceChange={() => undefined}
+            onSubmit={submit}
+            placeholder="Ask Dingus…"
+            label="Ask Dingus"
+            action="Send"
+            disabled={sent !== undefined}
+            submitting={sent !== undefined}
+            allowDefault
+            hideOptions
+            hideHint
+            autoFocus={autoFocus}
+          />
+        </div>
       </div>
     </div>
   );
@@ -1039,7 +1485,7 @@ function OracleMemoryPanel({ detail }: { detail: StreamDetail }) {
 
   return (
     <form
-      className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3"
+      className="oracle-memory"
       onSubmit={(event) => {
         event.preventDefault();
         if (draft === null) return;
