@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Action } from "../bindings/Action";
+import type { AgentTools } from "../bindings/AgentTools";
 import type { ReadSource } from "../bindings/ReadSource";
 import type { Session } from "../bindings/Session";
 import type { SessionState } from "../bindings/SessionState";
@@ -17,6 +18,7 @@ const mutate =
   vi.fn<(action: Action, options?: { onSuccess?: (outcome: unknown) => void }) => void>();
 let mockDetail: StreamDetail | null = null;
 let mockSettings: Settings;
+let mockTools: { tools: AgentTools | undefined; error: Error | null };
 
 const sessionViewMounts: string[] = [];
 
@@ -33,6 +35,8 @@ vi.mock("../api/queries", () => ({
   useOracleStream: () => ({ data: mockDetail, isLoading: false, isError: false, error: null }),
   useDispatch: () => ({ mutate, isPending: false, isError: false, error: null }),
 }));
+
+vi.mock("../lib/useSetupTools", () => ({ useSetupTools: () => mockTools }));
 
 vi.mock("./SessionView", () => ({
   isActive: (state: SessionState) =>
@@ -168,7 +172,6 @@ describe("OracleOverlay", () => {
     baseDetail = oracle;
     mockSettings = {
       ...(await mockBackend.settings()),
-      alphaFeatures: ["oracle"],
       oracle: {
         provider: "codex",
         model: null,
@@ -176,6 +179,10 @@ describe("OracleOverlay", () => {
         approvalLevel: null,
         voice: null,
       },
+    };
+    mockTools = {
+      tools: { codex: "/bin/codex", claude: "/bin/claude", pi: null, agy: null },
+      error: null,
     };
     mockDetail = makeDetail(
       baseDetail,
@@ -381,6 +388,59 @@ describe("OracleOverlay", () => {
     });
     click(host.querySelector('[data-testid="send-chat"]'));
     expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  describe("with no Oracle settings and no default agent", () => {
+    const composer = () => host.querySelector('[data-testid="new-chat-composer"]');
+
+    beforeEach(() => {
+      mockSettings = { ...mockSettings, defaultAgent: null, oracle: null };
+      mockDetail = makeDetail(baseDetail, [], "Saved memory", 1);
+    });
+
+    function sendFirstMessage() {
+      const input = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]');
+      if (input === null) throw new Error("Expected the new-chat composer");
+      setInputValue(input, "Hello");
+      click(host.querySelector('[data-testid="send-chat"]'));
+    }
+
+    const startedWith = (provider: string) => {
+      expect(mutate).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "start_session", provider }),
+        expect.anything(),
+      );
+    };
+
+    it("starts with an installed agent when Codex isn't installed", () => {
+      mockTools = {
+        tools: { codex: null, claude: "/bin/claude", pi: null, agy: null },
+        error: null,
+      };
+      renderOverlay();
+      click(host.querySelector('button[aria-label="Open Dingus the Oracle"]'));
+      sendFirstMessage();
+      startedWith("claude_code");
+    });
+
+    it("waits to know what is installed before offering a new chat", () => {
+      mockTools = { tools: undefined, error: null };
+      renderOverlay();
+      click(host.querySelector('button[aria-label="Open Dingus the Oracle"]'));
+      expect(composer()).toBeNull();
+
+      mockTools = { tools: { codex: null, claude: null, pi: "/bin/pi", agy: null }, error: null };
+      renderOverlay();
+      sendFirstMessage();
+      startedWith("pi");
+    });
+
+    it("still offers a new chat when the check for agents fails", () => {
+      mockTools = { tools: undefined, error: new Error("No tools") };
+      renderOverlay();
+      click(host.querySelector('button[aria-label="Open Dingus the Oracle"]'));
+      expect(composer()).not.toBeNull();
+    });
   });
 
   it("keeps dirty memory draft and original baseRevision when a newer revision arrives", () => {
@@ -803,24 +863,14 @@ describe("OracleOverlay", () => {
       expect(out()).toEqual({ dingus: true, chat: false });
     });
 
-    it("comes back when the alpha is turned off and on, and ignores shortcuts while it's off", () => {
+    it("is there with no alpha features on or settings of his own", () => {
+      mockSettings = { ...mockSettings, alphaFeatures: [], oracle: null };
       renderOverlay();
+      expect(out()).toEqual({ dingus: true, chat: false });
       pressD();
-      const on = mockSettings;
-      mockSettings = { ...on, alphaFeatures: [] };
-      renderOverlay();
-      expect(pressD().defaultPrevented).toBe(false);
-      expect(pressShiftD().defaultPrevented).toBe(false);
       expect(fabEl()).toBeNull();
-      mockSettings = on;
-      renderOverlay();
-      expect(out()).toEqual({ dingus: true, chat: false });
-      act(() => {
-        root.unmount();
-      });
-      root = createRoot(host);
-      renderOverlay();
-      expect(out()).toEqual({ dingus: true, chat: false });
+      pressD();
+      expect(out()).toEqual({ dingus: true, chat: true });
     });
 
     it("poofs Dingus and his chat away together", async () => {

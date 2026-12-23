@@ -36,12 +36,13 @@ import {
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
+import { useSetupTools } from "../lib/useSetupTools";
 import { Button } from "./Button";
 import { Dingus } from "./Dingus";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
 import { ChatIcon, CloseIcon, LayersIcon, MicrophoneIcon, PlusIcon, SettingsIcon } from "./Icons";
-import { defaultOracleConfig } from "./OracleSettings";
+import { awaitingOracleAgent, defaultOracleConfig } from "./OracleSettings";
 import { Select } from "./Select";
 import { SessionComposer } from "./SessionComposer";
 import { isActive, SessionView } from "./SessionView";
@@ -196,7 +197,6 @@ function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
 export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }) {
   const settingsQuery = useSettings();
   const settings = settingsQuery.data;
-  const enabled = settings?.alphaFeatures.includes("oracle") === true;
 
   const [open, setOpen] = useState(false);
   // True while the open flyout poofs away; it stays mounted until the puff clears.
@@ -234,7 +234,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     fab: Point | null;
   } | null>(null);
 
-  const oracleQuery = useOracleStream(enabled);
+  const oracleQuery = useOracleStream();
   const ensureOracle = useDispatch(undefined, { quiet: true, optimistic: false });
   const ensuredRef = useRef(false);
   const suppressClickRef = useRef(false);
@@ -360,13 +360,6 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     poofIn(fab, { x: left + width / 2, y: top + height / 2 });
   }, [hidden]);
 
-  // Turning the alpha off forgets that he was hidden, so turning it on always shows him.
-  const alphaOff = settings !== undefined && !enabled;
-  if (alphaOff && hidden) setHidden(false);
-  useEffect(() => {
-    if (alphaOff) forgetStored(HIDDEN_KEY);
-  }, [alphaOff]);
-
   useEffect(() => {
     if (wasOpenRef.current && !open) {
       if (restoreFocusOnCloseRef.current) {
@@ -383,12 +376,11 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       ensuredRef.current = false;
       return;
     }
-    if (!enabled) return;
     if (oracleQuery.isLoading || oracleQuery.data !== null) return;
     if (ensuredRef.current || ensureOracle.isPending) return;
     ensuredRef.current = true;
     ensureOracle.mutate({ type: "ensure_oracle_stream" });
-  }, [enabled, open, oracleQuery.isLoading, oracleQuery.data, ensureOracle]);
+  }, [open, oracleQuery.isLoading, oracleQuery.data, ensureOracle]);
 
   useEffect(() => {
     const onResize = () => {
@@ -405,7 +397,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   // ⌘D hides Dingus or brings him back with his chat open; ⌘⇧D toggles just the chat; Esc closes it.
   // Command only: ⌃D is end-of-input in a terminal.
   useGlobalKeydown((event) => {
-    if (!enabled) return;
+    if (settings === undefined) return;
     if (
       event.metaKey &&
       !event.ctrlKey &&
@@ -432,7 +424,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     }
   });
 
-  if (settings === undefined || !enabled) return null;
+  if (settings === undefined) return null;
 
   const detail = oracleQuery.data ?? null;
   const fabStatus = oracleFabStatus(detail);
@@ -657,7 +649,9 @@ function OracleFlyout({
   onClose: () => void;
   onOpenSettings: () => void;
 }) {
-  const config = settings.oracle ?? defaultOracleConfig(settings);
+  const setup = useSetupTools();
+  const config = settings.oracle ?? defaultOracleConfig(settings, setup.tools);
+  const awaitingAgent = awaitingOracleAgent(settings, setup);
   const [tab, setTab] = useState<FlyoutTab>("chat");
   const [selection, setSelection] = useState<
     { kind: "latest" } | { kind: "new" } | { kind: "session"; id: SessionId }
@@ -741,7 +735,8 @@ function OracleFlyout({
           latestSession?.session ??
           null);
 
-  const providerName = SESSION_PROVIDERS[activeSession?.provider ?? config.provider].name;
+  const provider = activeSession?.provider ?? (awaitingAgent ? null : config.provider);
+  const providerName = provider === null ? null : SESSION_PROVIDERS[provider].name;
   const waiting =
     activeSession?.state === "waiting_for_approval" || activeSession?.state === "waiting_for_input";
   const working = activeSession !== null && isActive(activeSession.state) && !waiting;
@@ -778,9 +773,11 @@ function OracleFlyout({
                 pulse={working}
               />
             )}
-            <span className="truncate text-xs text-[var(--text-muted)]" title={providerName}>
-              · {providerName}
-            </span>
+            {providerName !== null && (
+              <span className="truncate text-xs text-[var(--text-muted)]" title={providerName}>
+                · {providerName}
+              </span>
+            )}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -894,6 +891,11 @@ function OracleFlyout({
               }
               agentLabel="Dingus"
             />
+          </div>
+        ) : awaitingAgent ? (
+          <div className="flex flex-1 items-center justify-center gap-2 text-sm text-[var(--text-muted)]">
+            <Spinner label="Starting Dingus" />
+            <span>Starting Dingus…</span>
           </div>
         ) : (
           <OracleNewConversation

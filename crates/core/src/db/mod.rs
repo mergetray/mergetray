@@ -54,6 +54,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0023_queued_message_send_state.sql"),
     include_str!("migrations/0024_stream_kind.sql"),
     include_str!("migrations/0025_pull_request_agent_re_review_action.sql"),
+    include_str!("migrations/0026_promote_oracle.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -2074,6 +2075,29 @@ mod tests {
             .find(|node| node["id"] == "prepare-pr")
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn migration_0026_drops_only_the_oracle_alpha_feature() {
+        for (before, after) in [
+            (
+                r#"["expand_build_preview","oracle","split_attention_by_phase"]"#,
+                r#"["expand_build_preview","split_attention_by_phase"]"#,
+            ),
+            // The column is NOT NULL, so dropping the last feature must leave an empty list.
+            (r#"["oracle"]"#, "[]"),
+            ("[]", "[]"),
+        ] {
+            let mut conn = connection_at_version(25);
+            let _changed = conn
+                .execute("UPDATE settings SET alpha_features = ?1", [before])
+                .unwrap();
+            migrate(&mut conn).unwrap();
+            let features: String = conn
+                .query_row("SELECT alpha_features FROM settings", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(features, after, "migrating {before}");
+        }
     }
 
     #[test]
