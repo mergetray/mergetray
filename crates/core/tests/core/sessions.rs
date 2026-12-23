@@ -1124,7 +1124,8 @@ fn attached_images_are_read_before_a_session_starts() {
             refused.display()
         );
     }
-    assert!(h.core.attached_image("shot.png").is_err());
+    let relative = h.core.attached_image("shot.png").unwrap_err().to_string();
+    assert!(relative.contains("must be an absolute path"), "{relative}");
 }
 
 #[test]

@@ -1219,15 +1219,15 @@ enum OutboundStep {
 /// for its request, since writing it would close the whole connection.
 fn encode_outbound(message: &ServerMessage) -> serde_json::Result<String> {
     let text = serde_json::to_string(message)?;
-    match message {
-        ServerMessage::Response { id, .. } if text.len() > MAX_REPLY_BYTES => {
-            serde_json::to_string(&ServerMessage::Error {
-                id: *id,
-                error: CoreError::invalid("This is too large to send to another computer.").into(),
-            })
-        }
-        _ => Ok(text),
+    if let ServerMessage::Response { id, .. } = message
+        && text.len() > MAX_REPLY_BYTES
+    {
+        return serde_json::to_string(&ServerMessage::Error {
+            id: *id,
+            error: CoreError::invalid("This is too large to send to another computer.").into(),
+        });
     }
+    Ok(text)
 }
 
 fn drain_outbound(
