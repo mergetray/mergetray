@@ -180,6 +180,12 @@ fn session_and_diagnostics_wire_samples(
             json!({"method": "comment_image", "url": "https://example.com/a.gif"}),
         ),
         (
+            Request::AttachedImage {
+                path: "/tmp/shot.png".to_owned(),
+            },
+            json!({"method": "attached_image", "path": "/tmp/shot.png"}),
+        ),
+        (
             Request::SessionFilePath {
                 session_id,
                 path: "src/lib.rs".to_owned(),

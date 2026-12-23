@@ -1102,6 +1102,32 @@ fn session_screenshots_are_read_from_the_working_folder() {
 }
 
 #[test]
+fn attached_images_are_read_before_a_session_starts() {
+    let h = harness();
+    let folder = tempfile::tempdir().unwrap();
+    let image = folder.path().join("shot.PNG");
+    std::fs::write(&image, b"png").unwrap();
+    assert_eq!(
+        h.core.attached_image(image.to_str().unwrap()).unwrap(),
+        "data:image/png;base64,cG5n"
+    );
+
+    let text = folder.path().join("notes.txt");
+    std::fs::write(&text, b"private").unwrap();
+    let link = folder.path().join("link.png");
+    std::os::unix::fs::symlink(&text, &link).unwrap();
+    let missing = folder.path().join("missing.png");
+    for refused in [&text, &link, &missing] {
+        assert!(
+            h.core.attached_image(refused.to_str().unwrap()).is_err(),
+            "{} should be refused",
+            refused.display()
+        );
+    }
+    assert!(h.core.attached_image("shot.png").is_err());
+}
+
+#[test]
 fn session_images_reject_agent_authored_outside_links_and_symlinks() {
     let h = harness();
     let fixture = h.register_clone("widgets");

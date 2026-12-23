@@ -1013,6 +1013,21 @@ pub(crate) async fn comment_image(
 }
 
 #[tauri::command]
+pub(crate) async fn attached_image(
+    router: State<'_, RemoteRouter>,
+    path: String,
+    device_id: Option<DeviceId>,
+) -> Result<String, ApiError> {
+    routed(
+        &router,
+        device_id,
+        Request::AttachedImage { path },
+        |response| expect_response!(response, Response::AttachedImage(data) => data),
+    )
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn session_image(
     router: State<'_, RemoteRouter>,
     session_id: SessionId,

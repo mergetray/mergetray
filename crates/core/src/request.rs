@@ -156,6 +156,9 @@ pub enum Request {
     CommentImage {
         url: String,
     },
+    AttachedImage {
+        path: String,
+    },
     SessionFilePath {
         session_id: SessionId,
         path: String,
@@ -233,6 +236,7 @@ pub enum Response {
     SessionImage(String),
     PullRequestAvatar(String),
     CommentImage(String),
+    AttachedImage(String),
     SessionFilePath(String),
     ContextImage(String),
     SessionDetail(Box<SessionDetail>),
@@ -287,6 +291,7 @@ impl Response {
             Self::SessionImage(value)
             | Self::PullRequestAvatar(value)
             | Self::CommentImage(value)
+            | Self::AttachedImage(value)
             | Self::SessionFilePath(value)
             | Self::ContextImage(value) => serde_json::to_value(value),
             Self::SessionDetail(value) => serde_json::to_value(value),
@@ -428,6 +433,7 @@ impl Core {
                 Response::PullRequestAvatar(self.pull_request_avatar(&url)?)
             }
             Request::CommentImage { url } => Response::CommentImage(self.comment_image(&url)?),
+            Request::AttachedImage { path } => Response::AttachedImage(self.attached_image(&path)?),
             Request::SessionFilePath { session_id, path } => {
                 Response::SessionFilePath(self.session_file_path(session_id, &path)?)
             }

@@ -102,6 +102,7 @@ export const tauriBackend: Backend = {
     call("session_image", deviceArgs({ sessionId, path }, deviceId)),
   pullRequestAvatar: (url, deviceId) => call("pull_request_avatar", deviceArgs({ url }, deviceId)),
   commentImage: (url, deviceId) => call("comment_image", deviceArgs({ url }, deviceId)),
+  attachedImage: (path, deviceId) => call("attached_image", deviceArgs({ path }, deviceId)),
   sessionFilePath: (sessionId, path, deviceId) =>
     call("session_file_path", deviceArgs({ sessionId, path }, deviceId)),
   contextImage: (streamId, path, deviceId) =>

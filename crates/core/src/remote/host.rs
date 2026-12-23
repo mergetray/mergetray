@@ -73,6 +73,10 @@ const MAX_HANDSHAKE_RAW_BYTES: usize = 128 * 1024;
 /// Maximum WebSocket frame/message and write buffer sizes for authenticated peers.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Largest reply sent to a peer. The rest of the write buffer is left for
+/// frames written just before it, which can still be waiting there.
+const MAX_REPLY_BYTES: usize = MAX_MESSAGE_BYTES - 256 * 1024;
+
 /// Idle interval before sending a WebSocket keepalive ping.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -1211,6 +1215,21 @@ enum OutboundStep {
     CloseConnection,
 }
 
+/// Encodes `message` for the wire. A reply too large to send becomes an error
+/// for its request, since writing it would close the whole connection.
+fn encode_outbound(message: &ServerMessage) -> serde_json::Result<String> {
+    let text = serde_json::to_string(message)?;
+    match message {
+        ServerMessage::Response { id, .. } if text.len() > MAX_REPLY_BYTES => {
+            serde_json::to_string(&ServerMessage::Error {
+                id: *id,
+                error: CoreError::invalid("This is too large to send to another computer.").into(),
+            })
+        }
+        _ => Ok(text),
+    }
+}
+
 fn drain_outbound(
     ws: &mut WebSocket<HandshakeDeadlineStream>,
     control: &ConnectionControl,
@@ -1233,7 +1252,7 @@ fn drain_outbound(
             break;
         };
         let is_disconnect = matches!(message, ServerMessage::Disconnected { .. });
-        let Ok(text) = serde_json::to_string(&message) else {
+        let Ok(text) = encode_outbound(&message) else {
             return OutboundStep::CloseConnection;
         };
         match ws.write(Message::text(text)) {

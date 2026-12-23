@@ -468,6 +468,8 @@ export const queryKeys = {
     withDeviceKey(["session-image", id, href] as const, deviceId),
   pullRequestAvatar: (url: string | null, deviceId?: DeviceId) =>
     withDeviceKey(["pull-request-avatar", url] as const, deviceId),
+  attachedImage: (path: string, deviceId?: DeviceId) =>
+    withDeviceKey(["attached-image", path] as const, deviceId),
   commentImage: (url: string, deviceId?: DeviceId) =>
     withDeviceKey(["comment-image", url] as const, deviceId),
   appUpdateStatus: ["app-update-status"] as const,
@@ -1262,6 +1264,20 @@ export function useSessionImage(sessionId: SessionId | null, href: string, enabl
   });
 }
 
+/** An image attached to an unsent message, read from the stream's device. Read
+ * again each time it's attached, since the file can change on disk. */
+export function useAttachedImage(streamId: StreamId, path: string, enabled: boolean) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.attachedImage(path, deviceId),
+    queryFn: () =>
+      deviceId === undefined ? backend.attachedImage(path) : backend.attachedImage(path, deviceId),
+    enabled,
+    retry: false,
+    staleTime: 0,
+  });
+}
+
 /** An image in a pull request comment, loaded by the core, as a data URL. */
 export const useCommentImage = (url: string, enabled: boolean, deviceId?: DeviceId) =>
   useQuery({
@@ -1349,6 +1365,7 @@ const NEVER_INVALIDATE_QUERIES = new Set<string>([
   queryKeys.sessionImage(null, "")[0],
   queryKeys.pullRequestAvatar(null)[0],
   queryKeys.commentImage("")[0],
+  queryKeys.attachedImage("")[0],
   "mermaid",
   queryKeys.sessionSuggestion("", undefined)[0],
   queryKeys.pullRequestDraft("")[0],
