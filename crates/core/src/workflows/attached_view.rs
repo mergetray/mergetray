@@ -642,6 +642,12 @@ fn push_state_action_items(
         if !crate::queries::supplemental_rule_holds(conn, summary, pull, rule.state)? {
             continue;
         }
+        // Any posted review admits a re-review; offer it only when one is needed.
+        if rule.state == RuleId::PrAgentReReviewNeeded
+            && !crate::queries::readiness_holds(summary, rule.state)
+        {
+            continue;
+        }
         let label = if rule.state == RuleId::LocalCommentsOpen && open_comments > 0 {
             format!("{} ({open_comments})", rule.node.label)
         } else {
@@ -822,14 +828,15 @@ fn build_stream_actions(
     // Mark the first non-ambient action primary so the header and Workflow tab agree.
     // Agent review is offered on any pull request no agent has reviewed, but
     // leads only when it's the stream's next step (not while checks run, say).
+    // Re-review leads on the same terms.
     let offered_only = |action: &StreamWorkflowAction| {
         matches!(
             action.source,
             StreamActionSource::StateAction {
-                state: RuleId::PrAgentReviewNeeded,
+                state: state @ (RuleId::PrAgentReviewNeeded | RuleId::PrAgentReReviewNeeded),
                 ..
-            }
-        ) && summary.readiness.rule != RuleId::PrAgentReviewNeeded
+            } if state != summary.readiness.rule
+        )
     };
     if let Some(first) = actions
         .iter_mut()

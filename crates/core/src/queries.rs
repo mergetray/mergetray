@@ -1389,7 +1389,7 @@ pub(crate) fn supplemental_rule_holds(
 }
 
 /// The rule is the stream's own next step, or one of its pending actions.
-fn readiness_holds(summary: &StreamSummary, rule: readiness::RuleId) -> bool {
+pub(crate) fn readiness_holds(summary: &StreamSummary, rule: readiness::RuleId) -> bool {
     summary
         .status
         .pending_actions
@@ -1458,14 +1458,18 @@ impl StreamRuleContext {
     /// Whether an automatic State → Action rule may fire. Agent review on your
     /// pull request is offered whenever no agent has reviewed it, but starts on
     /// its own only when it's the stream's next step: not on a draft, while
-    /// checks run, or with threads open.
+    /// checks run, or with threads open. A re-review likewise waits until the
+    /// pull request has moved past the agent's review.
     pub(crate) fn automatic_rule_holds(
         &self,
         conn: &Connection,
         rule: readiness::RuleId,
     ) -> Result<bool, CoreError> {
         let holds = supplemental_rule_holds(conn, &self.summary, self.pull.as_ref(), rule)?;
-        if rule == readiness::RuleId::PrAgentReviewNeeded {
+        if matches!(
+            rule,
+            readiness::RuleId::PrAgentReviewNeeded | readiness::RuleId::PrAgentReReviewNeeded
+        ) {
             Ok(readiness_holds(&self.summary, rule) && holds)
         } else {
             Ok(holds)
