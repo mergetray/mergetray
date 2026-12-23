@@ -149,13 +149,17 @@ change is pending. A person resolves the individual request in MergeTray.
 Provider permission to invoke a tool cannot approve the proposed change.
 
 - [Workflow changes](../crates/core/src/workflows/person.rs) require approval
-  to enable or resume a workflow, edit an enabled workflow, archive a stream
-  workflow, or change what starts an enabled workflow. That last case covers
+  to enable or resume a workflow, edit an enabled workflow, edit any workflow
+  that uses Full access (before or after the change), edit a shared node used
+  by an enabled or Full-access workflow, archive a stream workflow, or change
+  what starts an enabled workflow. That last case covers
   editing its trigger and adding, editing or resuming a trigger source.
   Saving preview setup (a list of named servers, a single command, or an
   unavailable reason) uses the same path; the card shows the servers before
   and after. The handler turns `WorkflowApprovalRequired` into a
-  proposal during an active turn. Acceptance checks the saved prior state
+  proposal during an active turn, including a plain-language summary of what
+  changes and whether Full access applies. Acceptance checks the saved prior
+  state (including whether Full access applied when the request was created)
   and applies the action as a human. If stale, decline and request a fresh
   proposal. Saving setup does not start any server.
 - [Context images](../crates/core/src/context_images.rs) inside the session's
@@ -165,10 +169,8 @@ Provider permission to invoke a tool cannot approve the proposed change.
   when targeting another stream) to collect the Markdown link. Insert it with
   `edit_context`.
 - Some operations are refused outright. Agents cannot change workflow kind,
-  edit a workflow whose current or proposed definition uses Full access,
-  or enable one with Full access. The edit restriction also applies to every
-  workflow affected by a shared node edit. Create HTTP and link source secrets in
-  the app. MCP reads omit stored secrets.
+  or start, retry, or cancel a workflow that uses Full access. Create HTTP and
+  link source secrets in the app. MCP reads omit stored secrets.
 
 ## Add or change a tool
 

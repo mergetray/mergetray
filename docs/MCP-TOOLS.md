@@ -236,7 +236,7 @@ Save a starter routine draft (a triggered workflow with a trigger and an end; do
 
 **WorkflowConfiguration** · `(definition, expectedRevision)`
 
-Replace the full definition of any workflow (stream workflow or routine). Pass its current revision as expectedRevision; stale edits are refused. Draft and paused workflows may be incomplete. Editing an enabled workflow requests human approval in an agent session. Changing provider, model, effort, or approval level on a step linked to a shared node automatically records per-workflow overrides.
+Replace the full definition of any workflow (stream workflow or routine). Pass its current revision as expectedRevision; stale edits are refused. Draft and paused workflows may be incomplete. Editing an enabled workflow or any workflow using Full access requests human approval in an agent session (a response with status approval_required means nothing has been applied until the person approves). Changing provider, model, effort, or approval level on a step linked to a shared node automatically records per-workflow overrides.
 
 ### `enable_workflow`
 
@@ -278,7 +278,7 @@ Create a new shared agent node that workflows can link to.
 
 **WorkflowConfiguration** · `(dryRun?, expectedRevision, nodeId, settings)`
 
-Update a shared agent node and propagate changes to referencing workflows. Pass its current revision as expectedRevision; stale edits are refused. Set dryRun: true to preview the diff, affected workflows, and whether human approval is required without applying changes. Editing a node used by an enabled workflow requests human approval in an agent session.
+Update a shared agent node and propagate changes to referencing workflows. Pass its current revision as expectedRevision; stale edits are refused. Set dryRun: true to preview the diff, affected workflows, and whether human approval is required without applying changes. Editing a node used by an enabled workflow or a workflow using Full access requests human approval in an agent session.
 
 ### `archive_shared_node`
 
@@ -290,7 +290,7 @@ Archive an unused shared agent node permanently. Refused while any unarchived wo
 
 **WorkflowConfiguration** · `(expectedRevision, preserveOverrides?, sharedNodeId, stepId, workflowId)`
 
-Replace a standalone agent step in a workflow with an existing shared node while preserving all workflow connections, step ID, and session continuation settings. Optionally retain existing agent, model, effort, or approval settings as per-workflow overrides. Editing an enabled workflow requests human approval in an agent session.
+Replace a standalone agent step in a workflow with an existing shared node while preserving all workflow connections, step ID, and session continuation settings. Optionally retain existing agent, model, effort, or approval settings as per-workflow overrides. Editing an enabled workflow or any workflow using Full access requests human approval in an agent session.
 
 ### `list_workflow_targets`
 
