@@ -15268,6 +15268,13 @@ button.cc-quote:hover:not(:disabled) {
   border-bottom: 1px solid var(--border);
   background: var(--surface-muted);
   flex-shrink: 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.oracle-flyout-header-dragging {
+  cursor: grabbing;
 }
 
 .oracle-conversation-bar {

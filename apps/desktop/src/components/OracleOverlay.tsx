@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type DOMAttributes,
   type PointerEvent,
   type RefObject,
 } from "react";
@@ -25,7 +26,9 @@ import {
   clampFabPosition,
   defaultFabPosition,
   flyoutGeometry,
+  moveFlyout,
   resizeFlyout,
+  type FlyoutBox,
   type Point,
   type ResizeHandle,
   type Size,
@@ -156,6 +159,10 @@ function focusFlyout(flyout: HTMLElement) {
   focusable.focus();
 }
 
+function onButton(target: EventTarget): boolean {
+  return target instanceof Element && target.closest("button") !== null;
+}
+
 type FlyoutTab = "chat" | "memory";
 type OracleFabStatus = "idle" | "working" | "waiting" | "unread";
 
@@ -216,6 +223,17 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     moved: boolean;
   } | null>(null);
 
+  const [movingFlyout, setMovingFlyout] = useState(false);
+  const flyoutDragRef = useRef<{
+    pointerId: number;
+    header: HTMLElement;
+    startX: number;
+    startY: number;
+    startBox: FlyoutBox;
+    /** Where the drag has put Dingus, once it passes the threshold. */
+    fab: Point | null;
+  } | null>(null);
+
   const oracleQuery = useOracleStream(enabled);
   const ensureOracle = useDispatch(undefined, { quiet: true, optimistic: false });
   const ensuredRef = useRef(false);
@@ -252,8 +270,23 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     setOpen(true);
   };
 
+  const endFlyoutDrag = () => {
+    const drag = flyoutDragRef.current;
+    if (drag === null) return;
+    flyoutDragRef.current = null;
+    if (drag.header.hasPointerCapture(drag.pointerId)) {
+      drag.header.releasePointerCapture(drag.pointerId);
+    }
+    if (drag.fab !== null) {
+      setMovingFlyout(false);
+      saveFabPosition(drag.fab);
+    }
+  };
+
   const closeFlyout = (restoreFocus = true) => {
     if (!open || closing) return;
+    // The window may close under the pointer (Esc), and then never sees it released.
+    endFlyoutDrag();
     restoreFocusOnCloseRef.current = restoreFocus;
     const flyout = flyoutRef.current;
     const poof = flyout === null ? null : poofOut(flyout, fabCenter());
@@ -476,6 +509,37 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
 
   const flyout = flyoutGeometry(fabPos, viewport, flyoutSize);
 
+  const startFlyoutDrag = (event: PointerEvent<HTMLElement>) => {
+    if (event.button !== 0 || closing || onButton(event.target)) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    flyoutDragRef.current = {
+      pointerId: event.pointerId,
+      header: event.currentTarget,
+      startX: event.clientX,
+      startY: event.clientY,
+      startBox: flyout,
+      fab: null,
+    };
+  };
+
+  const moveFlyoutDrag = (event: PointerEvent<HTMLElement>) => {
+    const drag = flyoutDragRef.current;
+    if (drag?.pointerId !== event.pointerId) return;
+    const delta = { x: event.clientX - drag.startX, y: event.clientY - drag.startY };
+    if (drag.fab === null) {
+      if (Math.hypot(delta.x, delta.y) < DRAG_THRESHOLD_PX) return;
+      setMovingFlyout(true);
+      // Move the window at the size it's shown, which may be shrunk to fit. The saved size stays.
+      setFlyoutSize({ width: drag.startBox.width, height: drag.startBox.height });
+    }
+    drag.fab = moveFlyout(drag.startBox, delta, flyout, viewport);
+    setFabPos(drag.fab);
+  };
+
+  const finishFlyoutDrag = (event: PointerEvent<HTMLElement>) => {
+    if (flyoutDragRef.current?.pointerId === event.pointerId) endFlyoutDrag();
+  };
+
   if (hidden && !leaving && !open) return null;
 
   return (
@@ -499,6 +563,14 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
           onResize={(next, commit) => {
             setFlyoutSize(next);
             if (commit) saveFlyoutSize(next);
+          }}
+          moving={movingFlyout}
+          headerDrag={{
+            onPointerDown: startFlyoutDrag,
+            onPointerMove: moveFlyoutDrag,
+            onPointerUp: finishFlyoutDrag,
+            onPointerCancel: finishFlyoutDrag,
+            onLostPointerCapture: finishFlyoutDrag,
           }}
           onClose={() => {
             closeFlyout(true);
@@ -563,18 +635,25 @@ function OracleFlyout({
   loading,
   error,
   onResize,
+  moving,
+  headerDrag,
   onClose,
   onOpenSettings,
 }: {
   elementRef: RefObject<HTMLElement | null>;
   origin: Point;
-  box: ReturnType<typeof flyoutGeometry>;
+  box: FlyoutBox;
   viewport: Size;
   settings: Settings;
   detail: StreamDetail | null;
   loading: boolean;
   error: unknown;
   onResize: (size: Size, commit: boolean) => void;
+  moving: boolean;
+  headerDrag: Pick<
+    DOMAttributes<HTMLElement>,
+    "onPointerDown" | "onPointerMove" | "onPointerUp" | "onPointerCancel" | "onLostPointerCapture"
+  >;
   onClose: () => void;
   onOpenSettings: () => void;
 }) {
@@ -682,7 +761,14 @@ function OracleFlyout({
         height: `${String(box.height)}px`,
       }}
     >
-      <header className="oracle-flyout-header">
+      <header
+        className={`oracle-flyout-header${moving ? " oracle-flyout-header-dragging" : ""}`}
+        {...headerDrag}
+        onMouseDown={(event) => {
+          // Pressing the header to drag shouldn't take focus from the composer.
+          if (!onButton(event.target)) event.preventDefault();
+        }}
+      >
         <div className="flex min-w-0 flex-1 items-center">
           <div className="flex min-w-0 items-center gap-1.5">
             <h2 className="truncate text-sm font-semibold">Dingus the Oracle</h2>

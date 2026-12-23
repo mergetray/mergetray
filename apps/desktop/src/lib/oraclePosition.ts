@@ -1,6 +1,8 @@
 export const FAB_SIZE = 60;
 export const VIEWPORT_MARGIN = 16;
 export const FLYOUT_GAP = 12;
+/** How decisively another corner must win before Dingus hops, so pointer jitter can't flip him. */
+const HOP_MARGIN = 8;
 
 export const DEFAULT_FLYOUT_SIZE: Size = { width: 460, height: 700 };
 export const MIN_FLYOUT_SIZE: Size = { width: 320, height: 340 };
@@ -100,4 +102,86 @@ export function flyoutGeometry(fab: Point, viewport: Size, preferred: Size): Fly
   const left = clamp(rawLeft, VIEWPORT_MARGIN, viewport.width - VIEWPORT_MARGIN - width);
 
   return { left, top, width, height, placement, horizontalAlign };
+}
+
+/** A span of window positions along one axis. */
+interface Range {
+  min: number;
+  max: number;
+}
+
+/**
+ * Whether to swap to the other side of an axis: only when it gets the window closer to the
+ * target. Sides that overlap already leave room before swapping back; the rest need a margin.
+ */
+function shouldHop(target: number, current: Range, other: Range): boolean {
+  const miss = (range: Range) => Math.abs(target - clamp(target, range.min, range.max));
+  const overlap = Math.min(current.max, other.max) - Math.max(current.min, other.min);
+  return miss(current) - miss(other) > clamp(HOP_MARGIN - overlap, 0, HOP_MARGIN);
+}
+
+/**
+ * Finds the button position that puts the flyout at `start` + `delta`, or as near as fits.
+ * The inverse of `flyoutGeometry`: the button stays on `current`'s corner of the window, and hops
+ * to another when that gets the window closer. The axes are independent, so each picks its side.
+ */
+export function moveFlyout(
+  start: FlyoutBox,
+  delta: Point,
+  current: Pick<FlyoutBox, "placement" | "horizontalAlign">,
+  viewport: Size,
+): Point {
+  const { width, height } = start;
+  const target = { x: start.left + delta.x, y: start.top + delta.y };
+
+  // The button's coordinates where `flyoutGeometry` changes sides.
+  const middle = { x: (viewport.width - FAB_SIZE) / 2, y: (viewport.height - FAB_SIZE) / 2 };
+  const last = clampFabPosition({ x: Infinity, y: Infinity }, viewport);
+
+  // From the window's top or left edge to the button's, on each side.
+  const offset = {
+    above: height + FLYOUT_GAP,
+    below: -(FAB_SIZE + FLYOUT_GAP),
+    left: 0,
+    right: width - FAB_SIZE,
+  };
+
+  // Where the window can go with the button on each side, in its half, and both on screen.
+  // If a cramped viewport leaves no such place, `clamp` falls back to `min`.
+  const above = {
+    min: Math.min(Math.max(middle.y, VIEWPORT_MARGIN + offset.above), last.y) - offset.above,
+    max: last.y - offset.above,
+  };
+  const below = {
+    min: VIEWPORT_MARGIN - offset.below,
+    max: Math.min(
+      Math.ceil(middle.y) - 1 - offset.below,
+      viewport.height - VIEWPORT_MARGIN - height,
+    ),
+  };
+  const left = {
+    min: VIEWPORT_MARGIN,
+    max: Math.min(middle.x, viewport.width - VIEWPORT_MARGIN - width),
+  };
+  const right = {
+    min: Math.max(Math.floor(middle.x) + 1 - offset.right, VIEWPORT_MARGIN),
+    max: last.x - offset.right,
+  };
+
+  const vertical = { above, below };
+  const otherPlacement = current.placement === "above" ? "below" : "above";
+  const placement = shouldHop(target.y, vertical[current.placement], vertical[otherPlacement])
+    ? otherPlacement
+    : current.placement;
+
+  const horizontal = { left, right };
+  const otherAlign = current.horizontalAlign === "left" ? "right" : "left";
+  const align = shouldHop(target.x, horizontal[current.horizontalAlign], horizontal[otherAlign])
+    ? otherAlign
+    : current.horizontalAlign;
+
+  return {
+    x: clamp(target.x, horizontal[align].min, horizontal[align].max) + offset[align],
+    y: clamp(target.y, vertical[placement].min, vertical[placement].max) + offset[placement],
+  };
 }
