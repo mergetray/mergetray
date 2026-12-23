@@ -23,24 +23,7 @@ use crate::triggers::sources::{TriggerSource, TriggerSourceInput};
 use crate::triggers::{DeliveryStatus, Trigger, TriggerDefinition};
 use crate::workflows::{Workflow, WorkflowDefinition};
 
-text_enum!(
-    /// Who invoked an action.
-    ActorKind {
-        Human => "human",
-        Hook => "hook",
-        Sync => "sync",
-        /// MergeTray's automation runner, doing what an enabled automation says.
-        Automation => "automation",
-        /// A coding session asking MergeTray to act on its stream tree.
-        Agent => "agent",
-        /// A delivery to a trigger from outside, through a source that
-        /// presents a secret (HTTP, a link or command).
-        External => "external",
-        /// A source MergeTray polls (GitHub), delivering a new item to its
-        /// trigger.
-        Source => "source",
-    }
-);
+pub use crate::domain::ActorKind;
 
 /// The caller's provenance. Coding sessions must carry their existing
 /// MergeTray identity when requesting an action.

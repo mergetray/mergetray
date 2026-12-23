@@ -54,6 +54,7 @@ test("docs-only and repo-meta changes run nothing", () => {
 
 test("pure core Rust sources run only the Linux rust-core lane", () => {
   for (const file of [
+    "crates/types/src/lib.rs",
     "crates/core/src/lib.rs",
     "crates/core/tests/core/main.rs",
   ]) {
@@ -146,7 +147,12 @@ test("website, docs, scripts, and other workflows run the website lane", () => {
 
 test("dependency manifests run the licenses lane and the notice tests with the lanes they build", () => {
   // The website lane's script tests check the generated notices' content.
-  for (const file of ["Cargo.lock", "Cargo.toml", "crates/core/Cargo.toml"]) {
+  for (const file of [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/types/Cargo.toml",
+    "crates/core/Cargo.toml",
+  ]) {
     assert.deepEqual(
       classifyChanges([file]),
       {

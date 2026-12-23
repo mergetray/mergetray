@@ -564,7 +564,7 @@ test("--lane rust runs the Rust checks and the bindings check on macOS", async (
   });
 });
 
-test("--lane rust-core runs mergetray-core checks and bindings verification on Linux and macOS", async () => {
+test("--lane rust-core runs mergetray-types and mergetray-core checks and bindings verification on Linux and macOS", async () => {
   for (const os of ["Linux", "Darwin"]) {
     await withFakeSysctl(8, async (ctx) => {
       const calls = await withFakeTools(ctx);
@@ -576,8 +576,8 @@ test("--lane rust-core runs mergetray-core checks and bindings verification on L
         ["cargo fmt", "cargo clippy", "cargo test", "git diff", "git ls-files"],
         os,
       );
-      assert.match(log[1], /-p mergetray-core --all-targets --locked/);
-      assert.match(log[2], /-p mergetray-core --locked --quiet/);
+      assert.match(log[1], /-p mergetray-types -p mergetray-core --all-targets --locked/);
+      assert.match(log[2], /-p mergetray-types -p mergetray-core --locked --quiet/);
       assert.match(result.stdout, /bindings are committed and current/);
     });
   }
@@ -729,7 +729,7 @@ test("--changed runs only the lanes the branch's changes need", async () => {
     assert.equal(result.code, 0, result.stderr);
     const log = await calls();
     assert.deepEqual(commands(log), ["cargo fmt", "cargo clippy", "cargo test"]);
-    assert.match(log[1], /-p mergetray-core/);
+    assert.match(log[1], /-p mergetray-types -p mergetray-core/);
     assert.match(result.stdout, /bindings are committed and current/);
   });
 });
@@ -812,7 +812,7 @@ exit 0
     const result = await runCheck(ctx, ["--lane", "rust-core"], { os: "Linux", ci: true });
     assert.equal(result.code, 1);
     assert.match(result.stdout, /a lint fired/);
-    assert.match(result.stderr, /Failed:.*\n  clippy \(mergetray-core/);
+    assert.match(result.stderr, /Failed:.*\n  clippy \(rust-core/);
     const log = await calls();
     assert.ok(log.includes("cargo clippy target/clippy"), log.join("\n"));
   });
