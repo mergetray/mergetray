@@ -26,8 +26,8 @@ To reach a control without a mouse, press **⌘;** and type the label beside it.
 | Back / forward | ⌘[ / ⌘] |
 | Show or hide the sidebar | ⌘B |
 | Zoom in / out / actual size | ⌘+ or ⌘= / ⌘- / ⌘0 |
-| Show or hide Dingus the Oracle (Alpha) | ⌘D |
-| Open or close Dingus's chat (Alpha) | ⌘⇧D |
+| Show or hide Dingus the Oracle | ⌘D |
+| Open or close Dingus's chat | ⌘⇧D |
 | Search stream titles and intents | / |
 | Open the first stream search result | Return |
 | Find text in the open stream | ⌘F or ⌃F |

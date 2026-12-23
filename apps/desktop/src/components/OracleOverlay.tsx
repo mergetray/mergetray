@@ -54,6 +54,7 @@ import {
 } from "../lib/oraclePosition";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
+import { useSetupTools } from "../lib/useSetupTools";
 import { Button } from "./Button";
 import { ChatReply } from "./ChatReply";
 import { Dingus } from "./Dingus";
@@ -71,7 +72,7 @@ import {
   SettingsIcon,
 } from "./Icons";
 import { Menu } from "./Menu";
-import { defaultOracleConfig } from "./OracleSettings";
+import { awaitingOracleAgent, defaultOracleConfig } from "./OracleSettings";
 import { Prose } from "./Prose";
 import { Select } from "./Select";
 import { SessionComposer } from "./SessionComposer";
@@ -262,7 +263,6 @@ export function OracleOverlay({
 }) {
   const settingsQuery = useSettings();
   const settings = settingsQuery.data;
-  const enabled = settings?.alphaFeatures.includes("oracle") === true;
 
   // ⌘D hides Dingus altogether, across restarts.
   const [hidden, setHidden] = useState(() => readStored(HIDDEN_KEY) === "true");
@@ -311,7 +311,7 @@ export function OracleOverlay({
     fab: Point | null;
   } | null>(null);
 
-  const oracleQuery = useOracleStream(enabled);
+  const oracleQuery = useOracleStream();
   const ensureOracle = useDispatch(undefined, { quiet: true, optimistic: false });
   const ensuredRef = useRef(false);
   const suppressClickRef = useRef(false);
@@ -519,13 +519,6 @@ export function OracleOverlay({
     poofIn(fab, { x: left + width / 2, y: top + height / 2 });
   }, [hidden]);
 
-  // Turning the alpha off forgets that he was hidden, so turning it on always shows him.
-  const alphaOff = settings !== undefined && !enabled;
-  if (alphaOff && hidden) setHidden(false);
-  useEffect(() => {
-    if (alphaOff) forgetStored(HIDDEN_KEY);
-  }, [alphaOff]);
-
   useEffect(() => {
     if (wasOpenRef.current && !open) {
       if (restoreFocusOnCloseRef.current) {
@@ -558,12 +551,11 @@ export function OracleOverlay({
       ensuredRef.current = false;
       return;
     }
-    if (!enabled) return;
     if (oracleQuery.isLoading || oracleQuery.data !== null) return;
     if (ensuredRef.current || ensureOracle.isPending) return;
     ensuredRef.current = true;
     ensureOracle.mutate({ type: "ensure_oracle_stream" });
-  }, [enabled, open, oracleQuery.isLoading, oracleQuery.data, ensureOracle]);
+  }, [open, oracleQuery.isLoading, oracleQuery.data, ensureOracle]);
 
   useEffect(() => {
     const onResize = () => {
@@ -580,7 +572,7 @@ export function OracleOverlay({
   // ⌘D hides Dingus or brings him back with his chat open; ⌘⇧D toggles just the chat. Command
   // only: ⌃D is end-of-input in a terminal. Esc leaves full screen, then closes the chat.
   useGlobalKeydown((event) => {
-    if (!enabled) return;
+    if (settings === undefined) return;
     if (
       event.metaKey &&
       !event.ctrlKey &&
@@ -609,7 +601,7 @@ export function OracleOverlay({
     }
   });
 
-  if (settings === undefined || !enabled) return null;
+  if (settings === undefined) return null;
 
   const detail = oracleQuery.data ?? null;
   const fabStatus = oracleFabStatus(detail);
@@ -934,7 +926,9 @@ function OracleFlyout({
   onClose: () => void;
   onOpenSettings: () => void;
 }) {
-  const config = settings.oracle ?? defaultOracleConfig(settings);
+  const setup = useSetupTools();
+  const config = settings.oracle ?? defaultOracleConfig(settings, setup.tools);
+  const awaitingAgent = awaitingOracleAgent(settings, setup);
   const [tab, setTab] = useState<FlyoutTab>("chat");
   // The controls slide out as the chat opens. Ones that return on a tab change don't.
   const [arriving, setArriving] = useState(!restored);
@@ -1243,6 +1237,11 @@ function OracleFlyout({
                 agentLabel="Dingus"
                 chat
               />
+            </div>
+          ) : awaitingAgent ? (
+            <div className="oracle-loading">
+              <Spinner label="Starting Dingus" />
+              <span>Starting Dingus…</span>
             </div>
           ) : (
             <OracleNewConversation

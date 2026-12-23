@@ -743,11 +743,10 @@ export function usePullRequests() {
   });
 }
 
-export function useOracleStream(enabled = true) {
+export function useOracleStream() {
   return useQuery({
     queryKey: queryKeys.oracleStream,
     queryFn: () => backend.oracleStream(),
-    enabled,
     refetchOnWindowFocus: "always",
   });
 }

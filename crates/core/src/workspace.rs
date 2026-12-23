@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::actions::{ActionOutcome, RepositoryCommand};
 use crate::db;
+use crate::device::DeviceIdentity;
 use crate::domain::{
     Environment, EnvironmentKind, EnvironmentState, Repository, Stream, TerminalEndReason,
     TerminalSession,
@@ -16,7 +17,7 @@ use crate::error::CoreError;
 use crate::events::EventPayload;
 use crate::ids::{ActionId, EnvironmentId, RepositoryId, StreamId, TerminalId};
 use crate::service::Core;
-use crate::terminals::{SpawnRequest, TerminalEvent, TerminalSink};
+use crate::terminals::{Attachment, SpawnRequest, TerminalEvent, TerminalSink};
 use crate::tools::git::{Git, GitWorktree};
 
 /// Coordinates in-flight environment preparation with repository removal.
@@ -1283,8 +1284,8 @@ impl Core {
         })
     }
 
-    /// Attaches a viewer to a terminal. A running terminal sends its scrollback
-    /// and then live output, and returns an attachment token for
+    /// Attaches a local viewer to a terminal. A running terminal sends its
+    /// scrollback and then live output, and returns an attachment token for
     /// [`Core::detach_terminal`]. An ended one sends its saved scrollback and
     /// exit, and returns `None`.
     pub fn attach_terminal(
@@ -1292,8 +1293,30 @@ impl Core {
         terminal_id: TerminalId,
         sink: &TerminalSink,
     ) -> Result<Option<u64>, CoreError> {
-        if let Some(token) = self.terminals.attach(terminal_id, sink.clone())? {
-            return Ok(Some(token));
+        let viewer = self.device_identity()?;
+        self.attach_terminal_as(terminal_id, viewer, false, sink, &|| true)
+    }
+
+    /// Attaches a viewer on `device` to a terminal. The viewer it replaces
+    /// receives [`TerminalEvent::TakenOver`]. With `resume`, a terminal that
+    /// another device is viewing stays there: `sink` receives that event
+    /// instead, and this returns `None`. So does a viewer no longer `wanted` when
+    /// its turn comes, which replaces nobody.
+    pub fn attach_terminal_as(
+        &self,
+        terminal_id: TerminalId,
+        device: DeviceIdentity,
+        resume: bool,
+        sink: &TerminalSink,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Option<u64>, CoreError> {
+        match self
+            .terminals
+            .attach(terminal_id, device, resume, sink.clone(), wanted)?
+        {
+            Attachment::Attached(token) => return Ok(Some(token)),
+            Attachment::HeldElsewhere | Attachment::Unwanted => return Ok(None),
+            Attachment::NotRunning => {}
         }
         let conn = self.lock()?;
         let terminal = db::load_terminal(&conn, terminal_id)?

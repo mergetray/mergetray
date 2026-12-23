@@ -498,6 +498,35 @@ it("keeps the turn subtree mounted when the active turn finishes", async () => {
   client.clear();
 });
 
+it("forgets commands that were running before the session was attached again", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.summary.session.currentTurnId = "turn";
+  await mountSession();
+  await update(() =>
+    onSessionEvent?.({
+      type: "item_started",
+      itemId: "command",
+      item: {
+        type: "command",
+        command: "make widgets",
+        cwd: "/",
+        status: "in_progress",
+        exitCode: null,
+        output: "",
+        outputTruncated: false,
+      },
+    }),
+  );
+  expect(host.textContent).toContain("make widgets");
+  await update(() => onSessionEvent?.({ type: "snapshot", streaming: [] }));
+  expect(host.textContent).not.toContain("make widgets");
+});
+
 /** Types and sends a message whose dispatch settles when the test says so. */
 async function sendMessage(text: string) {
   let resolve: (outcome: unknown) => void = () => undefined;
