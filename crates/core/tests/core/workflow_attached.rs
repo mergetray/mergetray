@@ -353,7 +353,10 @@ fn leads_with_the_closed_pull_request(
         }],
         "{actions:#?}"
     );
-    assert!(actions[0].primary, "{actions:#?}");
+    assert!(
+        actions.first().is_some_and(|action| action.primary),
+        "{actions:#?}"
+    );
 }
 
 #[test]

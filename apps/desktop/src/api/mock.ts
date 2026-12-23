@@ -2219,6 +2219,27 @@ function mockReadiness(stream: Stream): Readiness {
       },
       "pr_merge_queue_rejected",
     );
+  if (
+    pr &&
+    !pr.snapshot.isDraft &&
+    !pr.snapshot.inMergeQueue &&
+    pr.snapshot.mergeable === "mergeable" &&
+    pr.snapshot.checks.state === "none" &&
+    pr.snapshot.mergeState === "blocked" &&
+    pr.snapshot.reviewDecision !== "review_required"
+  )
+    return make(
+      "needs_you",
+      `Start checks on #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_checks_not_started",
+    );
   // As in the core, a person still asked to review keeps it waiting.
   if (pr?.snapshot.approvedBy.length && (pr.snapshot.autoMerge || !awaitingAPerson(pr.snapshot)))
     return make(

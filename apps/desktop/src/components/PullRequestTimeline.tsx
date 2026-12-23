@@ -768,6 +768,8 @@ function mergeBlocker(s: PullRequestSnapshot, ahead: boolean, fixed: number): st
   if (s.checks.state === "failing") return "A check is failing";
   if (s.reviewDecision === "changes_requested") return "Changes were requested";
   if (s.reviewDecision === "review_required") return "A review is required";
+  if (s.mergeState === "blocked" && s.mergeable === "mergeable" && s.checks.state === "none")
+    return "Checks haven’t run yet";
   if (s.mergeState === "blocked") return "Branch protection blocks merging";
   if (s.mergeState === "behind") return "The branch is behind its base";
   return null;

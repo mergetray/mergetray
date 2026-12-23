@@ -335,17 +335,18 @@ function runCta(name: string, action: Action): CallToAction {
 
 /** As in the core (`attached_view::lead_with_next_step`): when the stream
  *  needs you, the button for the step its header names leads. The preview has
- *  no Flow step or place to fall back to beyond readiness's own and Code. */
+ *  no Flow step or place to fall back to beyond readiness's own, Code, and
+ *  GitHub for checks that haven't started. */
 export function leadWithNextStep(
   actions: StreamWorkflowAction[],
-  { category, rule, actions: offered }: Readiness,
+  { category, rule, target, actions: offered }: Readiness,
 ): StreamWorkflowAction[] {
   if (category !== "needs_you" || rule === "pr_ready_to_merge") return actions;
-  const step = offered.find((item) => item.primary)?.action ?? {
-    kind: "open_place",
-    name: "Open Code",
-    place: "code",
-  };
+  const place: CallToAction =
+    rule === "pr_checks_not_started" && target.kind === "pull_request"
+      ? { kind: "open_pull_request", number: target.number, url: target.url }
+      : { kind: "open_place", name: "Open Code", place: "code" };
+  const step = offered.find((item) => item.primary)?.action ?? place;
   const own = actions.find((item) => {
     switch (item.source.kind) {
       case "state_action":
@@ -371,7 +372,9 @@ export function leadWithNextStep(
             ? "Update PR"
             : step.kind === "open_session"
               ? "Open session"
-              : "Open",
+              : step.kind === "open_pull_request"
+                ? `Open #${String(step.number)} on GitHub`
+                : "Open",
     source: { kind: "next_step", rule },
     action: step,
     primary: true,
