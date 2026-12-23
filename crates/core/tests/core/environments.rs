@@ -892,6 +892,37 @@ fn failed_terminal_spawn_leaves_no_orphan_row_and_instant_exit_is_recorded() {
 }
 
 #[test]
+fn a_viewer_that_left_before_attaching_takes_the_terminal_from_nobody() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Cancelled attach", Some(fixture.repository), None);
+    let (terminal, _) = h.open_terminal(stream);
+    let current = Arc::new(Viewer::default());
+    let _token = h
+        .core
+        .attach_terminal(terminal.id, &current.sink())
+        .unwrap()
+        .unwrap();
+
+    let late = Arc::new(Viewer::default());
+    let device = h.core.device_identity().unwrap();
+    let attached = h
+        .core
+        .attach_terminal_as(terminal.id, device, false, &late.sink(), &|| false)
+        .unwrap();
+
+    assert_eq!(attached, None);
+    assert!(current.takeovers().is_empty());
+    h.core
+        .write_terminal(terminal.id, b"echo still-$((40 + 2))\n")
+        .unwrap();
+    wait_until("the current viewer keeps its output", || {
+        current.text().contains("still-42")
+    });
+    assert!(late.text().is_empty());
+}
+
+#[test]
 fn attaching_a_new_terminal_viewer_reports_taken_over_with_device_identity() {
     let h = harness();
     let fixture = h.register_clone("widgets");
@@ -921,6 +952,7 @@ fn attaching_a_new_terminal_viewer_reports_taken_over_with_device_identity() {
             remote_device.clone(),
             false,
             &remote_viewer.sink(),
+            &|| true,
         )
         .unwrap()
         .unwrap();
@@ -957,7 +989,13 @@ fn attaching_a_new_terminal_viewer_reports_taken_over_with_device_identity() {
     let reconnected = Arc::new(Viewer::default());
     let refused = h
         .core
-        .attach_terminal_as(terminal.id, remote_device, true, &reconnected.sink())
+        .attach_terminal_as(
+            terminal.id,
+            remote_device,
+            true,
+            &reconnected.sink(),
+            &|| true,
+        )
         .unwrap();
     assert_eq!(refused, None);
     assert_eq!(
@@ -970,7 +1008,13 @@ fn attaching_a_new_terminal_viewer_reports_taken_over_with_device_identity() {
     let same_device = Arc::new(Viewer::default());
     let resumed = h
         .core
-        .attach_terminal_as(terminal.id, local_device, true, &same_device.sink())
+        .attach_terminal_as(
+            terminal.id,
+            local_device,
+            true,
+            &same_device.sink(),
+            &|| true,
+        )
         .unwrap();
     assert!(resumed.is_some());
     assert!(same_device.text().contains("remote-only-marker"));

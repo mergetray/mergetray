@@ -53,6 +53,10 @@ const MAX_OUTBOUND_FRAMES_PER_TURN: usize = 64;
 /// Maximum live session and terminal channels attached on one connection.
 const MAX_ATTACHED_CHANNELS: usize = 64;
 
+/// Maximum attaches still running on one connection. Detaching frees a channel
+/// at once, but not the worker attaching it.
+const MAX_ATTACH_WORKERS: usize = 64;
+
 /// Writes and resizes waiting on one terminal.
 const MAX_TERMINAL_INPUT_QUEUE: usize = 256;
 
@@ -1058,6 +1062,8 @@ impl Channel {
 struct ConnectionChannels {
     closed: bool,
     last_reservation: u64,
+    /// Attach workers still running, including those of detached channels.
+    attaching: usize,
     entries: HashMap<u64, Channel>,
 }
 
@@ -1067,6 +1073,17 @@ impl ConnectionChannels {
         self.entries
             .get_mut(&id)
             .filter(|channel| channel.reservation == reservation)
+    }
+}
+
+/// One running attach worker, counted until dropped.
+struct AttachSlot(Arc<Mutex<ConnectionChannels>>);
+
+impl Drop for AttachSlot {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.attaching = state.attaching.saturating_sub(1);
+        }
     }
 }
 
@@ -1142,6 +1159,14 @@ impl ChannelHandle {
 enum TerminalInput {
     Write(String),
     Resize { rows: u16, cols: u16 },
+}
+
+/// The worker typing into one terminal, as the connection sees it.
+#[derive(Clone)]
+struct TerminalInputWorker {
+    tx: SyncSender<(u64, TerminalInput)>,
+    /// Inputs accepted but not yet typed.
+    unfinished: Arc<AtomicUsize>,
 }
 
 struct ConnectionCleanup {
@@ -1290,7 +1315,7 @@ struct ConnectionContext<'a> {
     authed: &'a AuthenticatedPeer,
     in_flight: &'a Arc<AtomicUsize>,
     channels: &'a Arc<Mutex<ConnectionChannels>>,
-    terminal_inputs: &'a mut HashMap<TerminalId, SyncSender<(u64, TerminalInput)>>,
+    terminal_inputs: &'a mut HashMap<TerminalId, TerminalInputWorker>,
     workers: &'a mut Vec<JoinHandle<()>>,
 }
 
@@ -1299,7 +1324,7 @@ fn reserve_channel(
     channels: &Arc<Mutex<ConnectionChannels>>,
     id: u64,
     target: ChannelTarget,
-) -> Result<ChannelHandle, ApiError> {
+) -> Result<(ChannelHandle, AttachSlot), ApiError> {
     let mut state = channels
         .lock()
         .map_err(|_poisoned| ApiError::from(CoreError::LockPoisoned))?;
@@ -1309,9 +1334,10 @@ fn reserve_channel(
     if state.entries.contains_key(&id) {
         return Err(CoreError::invalid("That channel is already attached.").into());
     }
-    if state.entries.len() >= MAX_ATTACHED_CHANNELS {
+    if state.entries.len() >= MAX_ATTACHED_CHANNELS || state.attaching >= MAX_ATTACH_WORKERS {
         return Err(CoreError::invalid("Too many live views on this connection.").into());
     }
+    state.attaching += 1;
     state.last_reservation += 1;
     let reservation = state.last_reservation;
     let _previous = state.entries.insert(
@@ -1323,22 +1349,23 @@ fn reserve_channel(
             ended: false,
         },
     );
-    Ok(ChannelHandle {
+    let channel = ChannelHandle {
         id,
         reservation,
         control: Arc::clone(control),
         channels: Arc::clone(channels),
-    })
+    };
+    Ok((channel, AttachSlot(Arc::clone(channels))))
 }
 
 /// Attaches channel `id` to `target` on a worker, since attaching a session
-/// can ask its agent for history. The channel limit bounds the workers.
+/// can ask its agent for history.
 fn attach_channel(ctx: &mut ConnectionContext<'_>, id: u64, target: ChannelTarget, resume: bool) {
     if ctx.authed.control.is_disconnected() {
         return;
     }
-    let channel = match reserve_channel(&ctx.authed.control, ctx.channels, id, target) {
-        Ok(channel) => channel,
+    let (channel, slot) = match reserve_channel(&ctx.authed.control, ctx.channels, id, target) {
+        Ok(reserved) => reserved,
         Err(error) => {
             ctx.authed
                 .control
@@ -1360,6 +1387,8 @@ fn attach_channel(ctx: &mut ConnectionContext<'_>, id: u64, target: ChannelTarge
                     attach_terminal_channel(&core, &worker_channel, terminal_id, device, resume)
                 }
             };
+            // Freed before the reply, so a client that waits for it can attach again.
+            drop(slot);
             match attached {
                 Ok(reply) => worker_channel.control.push_message(reply),
                 Err(error) => worker_channel.fail(error.into()),
@@ -1409,13 +1438,15 @@ fn attach_terminal_channel(
             viewer.control.push_terminal_event(viewer.id, event);
         }
     });
-    let attached =
-        if let Some(token) = core.attach_terminal_as(terminal_id, device, resume, &sink)? {
-            channel.finish_attach(core, ChannelTarget::Terminal(terminal_id), token)
-        } else {
-            channel.remove();
-            false
-        };
+    let wanted = || channel.is_open();
+    let attached = if let Some(token) =
+        core.attach_terminal_as(terminal_id, device, resume, &sink, &wanted)?
+    {
+        channel.finish_attach(core, ChannelTarget::Terminal(terminal_id), token)
+    } else {
+        channel.remove();
+        false
+    };
     Ok(ServerMessage::TerminalAttached {
         id: channel.id,
         attached,
@@ -1439,10 +1470,12 @@ fn detach_channel(ctx: &ConnectionContext<'_>, channel_id: u64) {
 fn start_terminal_input(
     ctx: &ConnectionContext<'_>,
     terminal_id: TerminalId,
-) -> io::Result<SyncSender<(u64, TerminalInput)>> {
+) -> io::Result<TerminalInputWorker> {
     let (tx, rx) = mpsc::sync_channel::<(u64, TerminalInput)>(MAX_TERMINAL_INPUT_QUEUE);
     let core = Arc::clone(ctx.core);
     let control = Arc::clone(&ctx.authed.control);
+    let unfinished = Arc::new(AtomicUsize::new(0));
+    let worker_unfinished = Arc::clone(&unfinished);
     let _worker = thread::Builder::new()
         .name(format!("remote-input-{}-{terminal_id}", ctx.conn_id))
         .spawn(move || {
@@ -1456,6 +1489,7 @@ fn start_terminal_input(
                         core.resize_terminal(terminal_id, rows, cols)
                     }
                 };
+                let _previous = worker_unfinished.fetch_sub(1, Ordering::AcqRel);
                 control.push_message(match done {
                     Ok(()) => ServerMessage::Response {
                         id,
@@ -1468,7 +1502,7 @@ fn start_terminal_input(
                 });
             }
         })?;
-    Ok(tx)
+    Ok(TerminalInputWorker { tx, unfinished })
 }
 
 fn queue_terminal_input(
@@ -1478,15 +1512,21 @@ fn queue_terminal_input(
     input: TerminalInput,
 ) {
     let error = match terminal_input(ctx, terminal_id) {
-        Ok(tx) => match tx.try_send((id, input)) {
-            Ok(()) => return,
-            Err(TrySendError::Full(_)) => {
-                CoreError::invalid("The terminal isn't reading its input.").into()
+        Ok(worker) => {
+            let _previous = worker.unfinished.fetch_add(1, Ordering::AcqRel);
+            let Err(refused) = worker.tx.try_send((id, input)) else {
+                return;
+            };
+            let _previous = worker.unfinished.fetch_sub(1, Ordering::AcqRel);
+            match refused {
+                TrySendError::Full(_) => {
+                    CoreError::invalid("The terminal isn't reading its input.").into()
+                }
+                TrySendError::Disconnected(_) => {
+                    ApiError::internal("Terminal input stopped.".to_owned())
+                }
             }
-            Err(TrySendError::Disconnected(_)) => {
-                ApiError::internal("Terminal input stopped.".to_owned())
-            }
-        },
+        }
         Err(error) => ApiError::internal(format!("Could not start terminal input: {error}")),
     };
     ctx.authed
@@ -1497,21 +1537,30 @@ fn queue_terminal_input(
 fn terminal_input(
     ctx: &mut ConnectionContext<'_>,
     terminal_id: TerminalId,
-) -> io::Result<SyncSender<(u64, TerminalInput)>> {
-    if let Some(tx) = ctx.terminal_inputs.get(&terminal_id) {
-        return Ok(tx.clone());
+) -> io::Result<TerminalInputWorker> {
+    if let Some(worker) = ctx.terminal_inputs.get(&terminal_id) {
+        return Ok(worker.clone());
     }
-    // Workers for terminals no longer in view finish what they have and stop.
     if let Ok(state) = ctx.channels.lock() {
-        ctx.terminal_inputs.retain(|id, _| {
-            state.entries.values().any(
+        forget_idle_inputs(ctx.terminal_inputs, &state);
+    }
+    let worker = start_terminal_input(ctx, terminal_id)?;
+    let _previous = ctx.terminal_inputs.insert(terminal_id, worker.clone());
+    Ok(worker)
+}
+
+/// Stops the input workers of terminals no longer in view. One with input left
+/// is kept, or a second worker could type later input ahead of it.
+fn forget_idle_inputs(
+    inputs: &mut HashMap<TerminalId, TerminalInputWorker>,
+    channels: &ConnectionChannels,
+) {
+    inputs.retain(|id, worker| {
+        worker.unfinished.load(Ordering::Acquire) > 0
+            || channels.entries.values().any(
                 |channel| matches!(channel.target, ChannelTarget::Terminal(open) if open == *id),
             )
-        });
-    }
-    let tx = start_terminal_input(ctx, terminal_id)?;
-    let _previous = ctx.terminal_inputs.insert(terminal_id, tx.clone());
-    Ok(tx)
+    });
 }
 
 fn handle_request(ctx: &mut ConnectionContext<'_>, id: u64, request: Request) {
@@ -1923,7 +1972,7 @@ mod tests {
         let (control, _wake_rx) = test_control();
         let channels = Arc::new(Mutex::new(ConnectionChannels::default()));
         let target = ChannelTarget::Terminal(TerminalId::generate());
-        let reserve = || reserve_channel(&control, &channels, 1, target).unwrap();
+        let reserve = || reserve_channel(&control, &channels, 1, target).unwrap().0;
 
         let old = reserve();
         old.remove();
@@ -1939,6 +1988,42 @@ mod tests {
         assert!(!old.end());
         assert!(new.end());
         assert!(!new.is_open());
+    }
+
+    #[test]
+    fn detaching_does_not_free_the_worker_still_attaching() {
+        let (control, _wake_rx) = test_control();
+        let channels = Arc::new(Mutex::new(ConnectionChannels::default()));
+        let target = ChannelTarget::Session(SessionId::generate());
+        let mut slots = Vec::new();
+        for id in 0..u64::try_from(MAX_ATTACH_WORKERS).unwrap() {
+            let (channel, slot) = reserve_channel(&control, &channels, id, target).unwrap();
+            channel.remove();
+            slots.push(slot);
+        }
+        assert!(reserve_channel(&control, &channels, 1_000, target).is_err());
+
+        // One finishing makes room for another.
+        drop(slots.pop());
+        assert!(reserve_channel(&control, &channels, 1_000, target).is_ok());
+    }
+
+    #[test]
+    fn a_terminal_out_of_view_keeps_its_input_worker_until_it_has_typed_everything() {
+        let worker = |unfinished| TerminalInputWorker {
+            tx: mpsc::sync_channel(1).0,
+            unfinished: Arc::new(AtomicUsize::new(unfinished)),
+        };
+        let (busy, idle) = (TerminalId::generate(), TerminalId::generate());
+        let mut inputs = HashMap::from([(busy, worker(1)), (idle, worker(0))]);
+
+        forget_idle_inputs(&mut inputs, &ConnectionChannels::default());
+        assert!(inputs.contains_key(&busy));
+        assert!(!inputs.contains_key(&idle));
+
+        inputs[&busy].unfinished.store(0, Ordering::Release);
+        forget_idle_inputs(&mut inputs, &ConnectionChannels::default());
+        assert!(inputs.is_empty());
     }
 
     fn read_server_message(ws: &mut WebSocket<TcpStream>) -> ServerMessage {

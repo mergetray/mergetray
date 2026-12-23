@@ -1294,26 +1294,28 @@ impl Core {
         sink: &TerminalSink,
     ) -> Result<Option<u64>, CoreError> {
         let viewer = self.device_identity()?;
-        self.attach_terminal_as(terminal_id, viewer, false, sink)
+        self.attach_terminal_as(terminal_id, viewer, false, sink, &|| true)
     }
 
     /// Attaches a viewer on `device` to a terminal. The viewer it replaces
     /// receives [`TerminalEvent::TakenOver`]. With `resume`, a terminal that
     /// another device is viewing stays there: `sink` receives that event
-    /// instead, and this returns `None`.
+    /// instead, and this returns `None`. So does a viewer no longer `wanted` when
+    /// its turn comes, which replaces nobody.
     pub fn attach_terminal_as(
         &self,
         terminal_id: TerminalId,
         device: DeviceIdentity,
         resume: bool,
         sink: &TerminalSink,
+        wanted: &dyn Fn() -> bool,
     ) -> Result<Option<u64>, CoreError> {
         match self
             .terminals
-            .attach(terminal_id, device, resume, sink.clone())?
+            .attach(terminal_id, device, resume, sink.clone(), wanted)?
         {
             Attachment::Attached(token) => return Ok(Some(token)),
-            Attachment::HeldElsewhere => return Ok(None),
+            Attachment::HeldElsewhere | Attachment::Unwanted => return Ok(None),
             Attachment::NotRunning => {}
         }
         let conn = self.lock()?;

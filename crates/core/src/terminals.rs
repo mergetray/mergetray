@@ -121,6 +121,8 @@ pub(crate) enum Attachment {
     Attached(u64),
     /// A resuming viewer found another device viewing the terminal.
     HeldElsewhere,
+    /// The viewer went away before it was attached.
+    Unwanted,
     NotRunning,
 }
 
@@ -345,13 +347,16 @@ impl TerminalManager {
     /// sent first, under the same lock as live output, so nothing is lost or
     /// duplicated. The replaced viewer receives [`TerminalEvent::TakenOver`]
     /// naming `device`. When `resume` is set, a terminal that another device is
-    /// viewing stays there, and it's `sink` that receives the event.
+    /// viewing stays there, and it's `sink` that receives the event. `wanted` is
+    /// asked at the moment of replacing, so a viewer that has already gone
+    /// can't take the terminal from one that came after it.
     pub(crate) fn attach(
         &self,
         id: TerminalId,
         device: DeviceIdentity,
         resume: bool,
         sink: TerminalSink,
+        wanted: &dyn Fn() -> bool,
     ) -> Result<Attachment, CoreError> {
         let Some(shared) = lock(&self.live)?
             .get(&id)
@@ -361,6 +366,9 @@ impl TerminalManager {
         };
         let token = self.attachments.fetch_add(1, Ordering::SeqCst);
         let mut state = lock(&shared)?;
+        if !wanted() {
+            return Ok(Attachment::Unwanted);
+        }
         if resume
             && let Some(holder) = &state.viewer
             && holder.device.id != device.id
