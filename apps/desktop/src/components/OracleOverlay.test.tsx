@@ -440,10 +440,10 @@ describe("OracleOverlay", () => {
       outsideButton.focus();
       expect(document.activeElement).toBe(outsideButton);
 
-      // Open via Ctrl+Shift+O with an existing conversation -> focus moves into the flyout.
+      // Open via ⌘⇧D with an existing conversation -> focus moves into the flyout.
       act(() => {
         window.dispatchEvent(
-          new KeyboardEvent("keydown", { key: "O", ctrlKey: true, shiftKey: true, bubbles: true }),
+          new KeyboardEvent("keydown", { key: "D", metaKey: true, shiftKey: true, bubbles: true }),
         );
       });
       const flyout = host.querySelector('aside[aria-label="Dingus the Oracle"]');
@@ -549,5 +549,225 @@ describe("OracleOverlay", () => {
     renderOverlay();
     expect(fab()?.getAttribute("data-status")).toBe("idle");
     expect(fab()?.querySelector(".oracle-fab-aura")).toBeNull();
+  });
+
+  describe("shortcuts", () => {
+    const fabEl = () => host.querySelector<HTMLButtonElement>("button.oracle-fab");
+
+    function press(init: KeyboardEventInit, target: EventTarget = document.body) {
+      const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event;
+    }
+    const pressD = () => press({ key: "d", metaKey: true });
+    const pressShiftD = () => press({ key: "D", metaKey: true, shiftKey: true });
+
+    /** Whether Dingus and his chat are out. */
+    const out = () => ({
+      dingus: fabEl() !== null && !fabEl()?.inert,
+      chat: flyoutEl() !== null && !flyoutEl()?.inert,
+    });
+
+    /** Play every running poof to its end and let it settle. */
+    async function finishPoofs() {
+      await act(async () => {
+        for (const element of [fabEl(), flyoutEl()]) {
+          for (const animation of element?.getAnimations() ?? []) animation.finish();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    function withButton(run: (button: HTMLButtonElement) => void) {
+      const button = document.body.appendChild(document.createElement("button"));
+      try {
+        run(button);
+      } finally {
+        button.remove();
+      }
+    }
+
+    it("⌘D hides Dingus with his chat, and brings him back with it open and focused", () => {
+      renderOverlay();
+      pressShiftD();
+      expect(out()).toEqual({ dingus: true, chat: true });
+      pressD();
+      expect(fabEl()).toBeNull();
+      expect(flyoutEl()).toBeNull();
+      pressD();
+      expect(out()).toEqual({ dingus: true, chat: true });
+      expect(flyoutEl()?.contains(document.activeElement)).toBe(true);
+    });
+
+    it("⌘D hides Dingus when his chat is closed", () => {
+      renderOverlay();
+      expect(out()).toEqual({ dingus: true, chat: false });
+      pressD();
+      expect(fabEl()).toBeNull();
+    });
+
+    it("⌘⇧D toggles only the chat, and does nothing while Dingus is hidden", () => {
+      renderOverlay();
+      pressShiftD();
+      expect(out()).toEqual({ dingus: true, chat: true });
+      pressShiftD();
+      expect(out()).toEqual({ dingus: true, chat: false });
+      pressD();
+      pressShiftD();
+      expect(fabEl()).toBeNull();
+      expect(flyoutEl()).toBeNull();
+    });
+
+    it("stays hidden after a restart", () => {
+      renderOverlay();
+      pressD();
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(host);
+      renderOverlay();
+      expect(fabEl()).toBeNull();
+      pressD();
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(host);
+      renderOverlay();
+      expect(out()).toEqual({ dingus: true, chat: false });
+    });
+
+    it("comes back when the alpha is turned off and on, and ignores shortcuts while it's off", () => {
+      renderOverlay();
+      pressD();
+      const on = mockSettings;
+      mockSettings = { ...on, alphaFeatures: [] };
+      renderOverlay();
+      expect(pressD().defaultPrevented).toBe(false);
+      expect(pressShiftD().defaultPrevented).toBe(false);
+      expect(fabEl()).toBeNull();
+      mockSettings = on;
+      renderOverlay();
+      expect(out()).toEqual({ dingus: true, chat: false });
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(host);
+      renderOverlay();
+      expect(out()).toEqual({ dingus: true, chat: false });
+    });
+
+    it("poofs Dingus and his chat away together", async () => {
+      setReducedMotion(false);
+      renderOverlay();
+      pressShiftD();
+      pressD();
+      expect(fabEl()).not.toBeNull();
+      expect(out()).toEqual({ dingus: false, chat: false });
+      // On his way out, ⌘⇧D can't call the chat back.
+      pressShiftD();
+      expect(out()).toEqual({ dingus: false, chat: false });
+      await finishPoofs();
+      expect(fabEl()).toBeNull();
+      expect(flyoutEl()).toBeNull();
+    });
+
+    it("⌘D mid-poof brings both back, and only the last hide removes them", async () => {
+      setReducedMotion(false);
+      renderOverlay();
+      pressShiftD();
+      const [fab, flyout] = [fabEl(), flyoutEl()];
+      pressD();
+      pressD();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(fabEl()).toBe(fab);
+      expect(flyoutEl()).toBe(flyout);
+      expect(out()).toEqual({ dingus: true, chat: true });
+      expect(flyout?.contains(document.activeElement)).toBe(true);
+      pressD();
+      await finishPoofs();
+      expect(fabEl()).toBeNull();
+      expect(flyoutEl()).toBeNull();
+    });
+
+    it("returns focus to where it was before the chat opened", () => {
+      withButton((button) => {
+        renderOverlay();
+        button.focus();
+        pressShiftD();
+        expect(document.activeElement).not.toBe(button);
+        pressD();
+        expect(document.activeElement).toBe(button);
+      });
+    });
+
+    it("returns focus past Dingus's button when the chat was opened from it", () => {
+      for (const reduce of [true, false]) {
+        setReducedMotion(reduce);
+        withButton((button) => {
+          renderOverlay();
+          if (fabEl() === null) pressD();
+          if (flyoutEl() !== null) pressShiftD();
+          button.focus();
+          act(() => {
+            fabEl()?.focus();
+          });
+          click(fabEl());
+          expect(flyoutEl()?.contains(document.activeElement)).toBe(true);
+          pressD();
+          expect(document.activeElement).toBe(button);
+        });
+      }
+    });
+
+    it("leaves focus alone when it had already moved out of the chat", () => {
+      withButton((before) => {
+        withButton((elsewhere) => {
+          renderOverlay();
+          before.focus();
+          pressShiftD();
+          elsewhere.focus();
+          pressD();
+          expect(document.activeElement).toBe(elsewhere);
+        });
+      });
+    });
+
+    it("ignores held keys, other modifiers, and keys something else handled", () => {
+      renderOverlay();
+      press({ key: "d", metaKey: true, repeat: true });
+      press({ key: "D", metaKey: true, shiftKey: true, repeat: true });
+      press({ key: "d", ctrlKey: true });
+      press({ key: "D", ctrlKey: true, shiftKey: true });
+      press({ key: "d", metaKey: true, altKey: true });
+      press({ key: "O", metaKey: true, shiftKey: true });
+      expect(out()).toEqual({ dingus: true, chat: false });
+
+      withButton((button) => {
+        button.addEventListener("keydown", (event) => {
+          event.preventDefault();
+        });
+        press({ key: "d", metaKey: true }, button);
+        press({ key: "D", metaKey: true, shiftKey: true }, button);
+      });
+      expect(out()).toEqual({ dingus: true, chat: false });
+    });
+
+    it("leaves ⌘D to editable rich text, but still toggles the chat from there", () => {
+      const editable = document.body.appendChild(document.createElement("div"));
+      editable.contentEditable = "true";
+      try {
+        renderOverlay();
+        press({ key: "d", metaKey: true }, editable);
+        expect(out()).toEqual({ dingus: true, chat: false });
+        press({ key: "D", metaKey: true, shiftKey: true }, editable);
+        expect(out()).toEqual({ dingus: true, chat: true });
+      } finally {
+        editable.remove();
+      }
+    });
   });
 });

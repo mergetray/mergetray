@@ -16,7 +16,7 @@ import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { defaultApproval } from "../lib/approvalPreference";
-import { openDialog } from "../lib/keyboardTargets";
+import { isContentEditableTarget, openDialog } from "../lib/keyboardTargets";
 import { cancelPoof, poofIn, poofOut } from "../lib/poof";
 import {
   DEFAULT_FLYOUT_SIZE,
@@ -31,7 +31,7 @@ import {
   type Size,
 } from "../lib/oraclePosition";
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
-import { readStored, writeStored } from "../lib/storage";
+import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { Button } from "./Button";
 import { Dingus } from "./Dingus";
@@ -49,6 +49,7 @@ import { useSessionDraft, type SessionChoice } from "./useSessionDraft";
 
 const FAB_POS_KEY = "mergetray.oracleFabPos";
 const FLYOUT_SIZE_KEY = "mergetray.oracleFlyoutSize";
+const HIDDEN_KEY = "mergetray.oracleHidden";
 const DRAG_THRESHOLD_PX = 5;
 const ORACLE_NEW_CHAT_DRAFT_KEY = "oracle:new";
 
@@ -196,6 +197,12 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const closeTokenRef = useRef(0);
   const flyoutRef = useRef<HTMLElement | null>(null);
   const shown = open && !closing;
+  // ⌘D hides Dingus altogether, across restarts.
+  const [hidden, setHidden] = useState(() => readStored(HIDDEN_KEY) === "true");
+  // True while a hidden Dingus's button poofs away; it stays mounted until the puff clears.
+  const [leaving, setLeaving] = useState(false);
+  const leaveTokenRef = useRef(0);
+  const poofFabInRef = useRef(false);
   const [viewport, setViewport] = useState<Size>(viewportSize);
   const [fabPos, setFabPos] = useState<Point>(() => loadFabPosition(viewportSize()));
   const [flyoutSize, setFlyoutSize] = useState<Size>(loadFlyoutSize);
@@ -217,6 +224,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   const [fabClicks, setFabClicks] = useState(0);
   const fabRef = useRef<HTMLButtonElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  /** What had focus before Dingus's button took it, for when the button goes away. */
+  const beforeFabRef = useRef<HTMLElement | null>(null);
   const restoreFocusOnCloseRef = useRef(true);
   const wasOpenRef = useRef(false);
 
@@ -227,6 +236,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   };
 
   const openFlyout = () => {
+    returnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (closing) {
       // Reopened mid-poof: keep the window instead.
       closeTokenRef.current += 1;
@@ -237,8 +248,6 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       setClosing(false);
       return;
     }
-    returnFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     restoreFocusOnCloseRef.current = true;
     setOpen(true);
   };
@@ -264,6 +273,66 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       setOpen(false);
     });
   };
+
+  const hideDingus = () => {
+    const fab = fabRef.current;
+    // Take focus out of what's going away, but leave it alone anywhere else.
+    const focused = document.activeElement;
+    if (focused === fab || flyoutRef.current?.contains(focused) === true) {
+      const previous = [returnFocusRef.current, beforeFabRef.current].find(
+        (element) => element?.isConnected === true && element !== fab,
+      );
+      previous?.focus();
+      if (document.activeElement === focused && focused instanceof HTMLElement) focused.blur();
+    }
+    closeFlyout(false);
+    if (dragRef.current !== null) {
+      if (dragRef.current.moved) saveFabPosition(fabPos);
+      dragRef.current = null;
+      setDragging(false);
+    }
+    writeStored(HIDDEN_KEY, "true");
+    setHidden(true);
+    const poof = fab === null ? null : poofOut(fab, fabCenter());
+    if (poof === null) return;
+    leaveTokenRef.current += 1;
+    const token = leaveTokenRef.current;
+    setLeaving(true);
+    void poof.then(() => {
+      if (token === leaveTokenRef.current) setLeaving(false);
+    });
+  };
+
+  const showDingus = () => {
+    if (leaving) {
+      // Called back mid-poof: keep the button instead.
+      leaveTokenRef.current += 1;
+      if (fabRef.current !== null) cancelPoof(fabRef.current);
+      setLeaving(false);
+    } else {
+      poofFabInRef.current = true;
+    }
+    forgetStored(HIDDEN_KEY);
+    setHidden(false);
+    openFlyout();
+  };
+
+  // Poof the button in when ⌘D brings it back, but not when the app starts.
+  useLayoutEffect(() => {
+    if (hidden || !poofFabInRef.current) return;
+    poofFabInRef.current = false;
+    const fab = fabRef.current;
+    if (fab === null) return;
+    const { left, top, width, height } = fab.getBoundingClientRect();
+    poofIn(fab, { x: left + width / 2, y: top + height / 2 });
+  }, [hidden]);
+
+  // Turning the alpha off forgets that he was hidden, so turning it on always shows him.
+  const alphaOff = settings !== undefined && !enabled;
+  if (alphaOff && hidden) setHidden(false);
+  useEffect(() => {
+    if (alphaOff) forgetStored(HIDDEN_KEY);
+  }, [alphaOff]);
 
   useEffect(() => {
     if (wasOpenRef.current && !open) {
@@ -300,18 +369,28 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     };
   }, []);
 
-  // ⌘⇧O / Ctrl+Shift+O toggles the Oracle overlay; Esc closes it when open.
+  // ⌘D hides Dingus or brings him back with his chat open; ⌘⇧D toggles just the chat; Esc closes it.
+  // Command only: ⌃D is end-of-input in a terminal.
   useGlobalKeydown((event) => {
     if (!enabled) return;
     if (
-      (event.metaKey || event.ctrlKey) &&
-      event.shiftKey &&
+      event.metaKey &&
+      !event.ctrlKey &&
       !event.altKey &&
-      event.key.toLowerCase() === "o"
+      event.key.toLowerCase() === "d" &&
+      !event.defaultPrevented
     ) {
+      // In editable text, ⌘D duplicates the block.
+      if (!event.shiftKey && isContentEditableTarget(event.target)) return;
       event.preventDefault();
-      if (shown) closeFlyout(true);
-      else openFlyout();
+      if (event.repeat) return;
+      if (!event.shiftKey) {
+        if (hidden) showDingus();
+        else hideDingus();
+      } else if (!hidden) {
+        if (shown) closeFlyout(true);
+        else openFlyout();
+      }
       return;
     }
     if (event.key === "Escape" && shown && !openDialog()) {
@@ -337,12 +416,12 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
           : fabLabelBase;
   const fabTitle =
     fabStatus === "working"
-      ? "Dingus is working (⌘⇧O · drag to move)"
+      ? "Dingus is working (⌘⇧D · drag to move)"
       : fabStatus === "waiting"
-        ? "Dingus is waiting for you (⌘⇧O · drag to move)"
+        ? "Dingus is waiting for you (⌘⇧D · drag to move)"
         : fabStatus === "unread"
-          ? "Dingus has a reply for you (⌘⇧O · drag to move)"
-          : "Dingus the Oracle (⌘⇧O · drag to move)";
+          ? "Dingus has a reply for you (⌘⇧D · drag to move)"
+          : "Dingus the Oracle (⌘⇧D · drag to move)";
 
   const onPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return;
@@ -397,6 +476,8 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
 
   const flyout = flyoutGeometry(fabPos, viewport, flyoutSize);
 
+  if (hidden && !leaving && !open) return null;
+
   return (
     <>
       {open && (
@@ -443,6 +524,12 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
         aria-label={fabAriaLabel}
         aria-expanded={shown}
         title={fabTitle}
+        onFocus={(event) => {
+          const from = event.relatedTarget;
+          if (from instanceof HTMLElement && flyoutRef.current?.contains(from) !== true) {
+            beforeFabRef.current = from;
+          }
+        }}
         onClick={onFabClick}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
