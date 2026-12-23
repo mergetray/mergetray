@@ -338,7 +338,7 @@ fn manual_state_actions_offer_multiple_choices_and_handoff_to_flow_step() {
                 .iter()
                 .any(|s| s.node_id == "after-fix" && s.status == Step::Succeeded)
             && run.cursor.as_deref() == Some("respond")
-            && run.state == State::NeedsYou
+            && run.state() == State::NeedsYou
         {
             break;
         }
@@ -354,7 +354,7 @@ fn manual_state_actions_offer_multiple_choices_and_handoff_to_flow_step() {
                 .iter()
                 .any(|s| s.node_id == "after-fix" && s.status == Step::Succeeded)
             && run.cursor.as_deref() == Some("respond")
-            && run.state == State::NeedsYou,
+            && run.state() == State::NeedsYou,
         "unexpected run state: {run:#?}\nhealth: {:?}",
         h.core.list_workflows()
     );
@@ -414,7 +414,7 @@ fn automatic_state_actions_run_first_matching_in_order_once_per_occurrence() {
     wait_until("both automatic rules run once in list order", || {
         let _pass = h.core.run_workflows();
         let run = h.detail(stream).attached_workflow.run.unwrap();
-        run.steps.len() >= 2 && run.state == State::NeedsYou
+        run.steps.len() >= 2 && run.state() == State::NeedsYou
     });
     let run = h.detail(stream).attached_workflow.run.unwrap();
     let ids: Vec<&str> = run.steps.iter().map(|s| s.node_id.as_str()).collect();
@@ -565,7 +565,7 @@ fn automatic_agent_review_waits_for_its_turn_while_the_offer_stays() {
     wait_until("the automatic review runs", || {
         let _pass = h.core.run_workflows();
         let run = h.detail(stream).attached_workflow.run.unwrap();
-        !run.steps.is_empty() && run.state == State::NeedsYou
+        !run.steps.is_empty() && run.state() == State::NeedsYou
     });
     let run = h.detail(stream).attached_workflow.run.unwrap();
     let ids: Vec<&str> = run.steps.iter().map(|s| s.node_id.as_str()).collect();
@@ -959,7 +959,7 @@ fn branch_update_state_actions_are_never_marked_primary() {
     attach(&h, stream, semi_id).unwrap();
 
     let detail = h.detail(stream);
-    assert_eq!(detail.summary.readiness.rule, RuleId::PrReadyToMerge);
+    assert_eq!(detail.summary.readiness.rule, RuleId::PrMergeBlocked);
     assert!(
         !detail
             .attached_workflow
@@ -1117,7 +1117,7 @@ fn state_action_honors_step_and_default_antigravity_approval_level() {
             run.steps
                 .iter()
                 .any(|s| s.node_id == rule_id && s.status == Step::Succeeded)
-                && run.state == State::NeedsYou
+                && run.state() == State::NeedsYou
         });
         let session_id = run(&h, stream)
             .steps

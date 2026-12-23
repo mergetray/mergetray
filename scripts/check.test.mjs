@@ -478,7 +478,7 @@ async function withFakeTools(ctx) {
   };
 }
 
-async function runCheck(ctx, args, { os = "Darwin" } = {}) {
+async function runCheck(ctx, args, { os = "Darwin", ci = false } = {}) {
   try {
     const { stdout, stderr } = await execFileAsync(checkScript, args, {
       cwd: repoRoot,
@@ -487,6 +487,7 @@ async function runCheck(ctx, args, { os = "Darwin" } = {}) {
         PATH: ctx.path,
         CHECK_LOCK_FILE: ctx.lockFile,
         FAKE_UNAME: os,
+        ...(ci ? { CI: "1" } : {}),
       }),
     });
     return { code: 0, stdout, stderr };
@@ -685,5 +686,134 @@ test("stopping a --lane run stops its running step and frees the lock", async ()
         await exited;
       }
     }
+  });
+});
+
+// Fake tools whose git reports these changes against the merge base.
+async function withChanges(ctx, { changed = [], untracked = [], base = "abc123" }) {
+  const calls = await withFakeTools(ctx);
+  const log = join(ctx.dir, "calls.log");
+  await writeFile(
+    join(ctx.dir, "git"),
+    `#!/bin/sh
+echo "git $*" >> "${log}"
+case "$*" in
+  *merge-base*) ${base ? `echo ${base}` : "exit 1"} ;;
+  *"diff --name-only"*) printf '%s' '${changed.map((file) => `${file}\n`).join("")}' ;;
+  *"ls-files --others --exclude-standard") printf '%s' '${untracked.map((file) => `${file}\n`).join("")}' ;;
+esac
+exit 0
+`,
+    "utf8",
+  );
+  // The lane rules are the real ones; other scripts are only logged.
+  await writeFile(
+    join(ctx.dir, "node"),
+    `#!/bin/sh
+case "$1" in
+  scripts/ci-changes.mjs) exec "${process.execPath}" "$@" ;;
+esac
+echo "node $*" >> "${log}"
+`,
+    "utf8",
+  );
+  return async () => (await calls()).filter((line) => !line.startsWith("git "));
+}
+
+const commands = (log) => log.map((line) => line.split(" ").slice(0, 2).join(" "));
+
+test("--changed runs only the lanes the branch's changes need", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withChanges(ctx, { changed: ["crates/core/src/lib.rs"] });
+    const result = await runCheck(ctx, ["--changed"]);
+    assert.equal(result.code, 0, result.stderr);
+    const log = await calls();
+    assert.deepEqual(commands(log), ["cargo fmt", "cargo clippy", "cargo test"]);
+    assert.match(log[1], /-p mergetray-core/);
+    assert.match(result.stdout, /bindings are committed and current/);
+  });
+});
+
+test("--changed counts untracked files and skips Rust for interface changes", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withChanges(ctx, { untracked: ["apps/desktop/src/new.ts"] });
+    const result = await runCheck(ctx, ["--changed"]);
+    assert.equal(result.code, 0, result.stderr);
+    const log = await calls();
+    assert.ok(log.some((line) => line.startsWith("pnpm exec tsc")));
+    assert.ok(!log.some((line) => line.startsWith("cargo")), log.join("\n"));
+  });
+});
+
+test("--changed compiles the workspace once when both Rust lanes are needed", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withChanges(ctx, {
+      changed: ["crates/core/src/lib.rs", "apps/desktop/src-tauri/src/main.rs"],
+    });
+    const result = await runCheck(ctx, ["--changed"]);
+    assert.equal(result.code, 0, result.stderr);
+    const log = await calls();
+    assert.deepEqual(commands(log), ["cargo fmt", "cargo clippy", "cargo test"]);
+    assert.match(log[1], /--workspace/);
+  });
+});
+
+test("--changed runs nothing for documentation, and everything without a base", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withChanges(ctx, { changed: ["README.md"] });
+    const result = await runCheck(ctx, ["--changed"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(await calls(), []);
+    assert.match(result.stdout, /No checks needed/);
+  });
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withChanges(ctx, { base: "" });
+    const result = await runCheck(ctx, ["--changed"]);
+    assert.equal(result.code, 0, result.stderr);
+    const log = await calls();
+    for (const tool of ["cargo test --workspace", "pnpm exec vitest", "node scripts/build-website"]) {
+      assert.ok(log.some((line) => line.startsWith(tool)), `${tool}\n${log.join("\n")}`);
+    }
+  });
+});
+
+test("--changed can't be combined with --lane", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const result = await runCheck(ctx, ["--changed", "--lane", "desktop"]);
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /Usage/);
+  });
+});
+
+test("on CI, rust-core runs clippy beside the tests and still reports its failure", async () => {
+  await withFakeSysctl(8, async (ctx) => {
+    const calls = await withFakeTools(ctx);
+    // Clippy finishes only once the tests have started.
+    await writeFile(
+      join(ctx.dir, "cargo"),
+      `#!/bin/sh
+echo "cargo $1 $CARGO_TARGET_DIR" >> "${join(ctx.dir, "calls.log")}"
+case "$1" in
+  test) : > "${join(ctx.dir, "testing")}" ;;
+  clippy)
+    i=0
+    while [ ! -f "${join(ctx.dir, "testing")}" ]; do
+      i=$((i + 1)); [ "$i" -lt 100 ] || exit 9
+      sleep 0.05
+    done
+    echo "a lint fired"
+    exit 1
+    ;;
+esac
+exit 0
+`,
+      "utf8",
+    );
+    const result = await runCheck(ctx, ["--lane", "rust-core"], { os: "Linux", ci: true });
+    assert.equal(result.code, 1);
+    assert.match(result.stdout, /a lint fired/);
+    assert.match(result.stderr, /Failed:.*\n  clippy \(mergetray-core/);
+    const log = await calls();
+    assert.ok(log.includes("cargo clippy target/clippy"), log.join("\n"));
   });
 });

@@ -127,8 +127,8 @@ fn environment_and_terminal_wire_samples(
             json!({"method": "inspect_environment", "streamId": stream_id}),
         ),
         (
-            Request::StreamPreview { stream_id },
-            json!({"method": "stream_preview", "streamId": stream_id}),
+            Request::StreamPreviews { stream_id },
+            json!({"method": "stream_previews", "streamId": stream_id}),
         ),
         (
             Request::DetachTerminal {
@@ -411,7 +411,7 @@ fn core_query_requests(
             input: "#42".to_owned(),
             repository_id: Some(repository),
         },
-        Request::StreamPreview { stream_id },
+        Request::StreamPreviews { stream_id },
         Request::WriteTerminal {
             terminal_id,
             data: String::new(),

@@ -161,6 +161,8 @@ text_enum!(
         PrReviewAvailable => "pr_review_available",
         PrReReviewAvailable => "pr_re_review_available",
         PrBranchUpdateAvailable => "pr_branch_update_available",
+        /// Unread agent output or pull request updates when no other action leads.
+        UnreadUpdates => "unread_updates",
     }
 );
 
@@ -183,24 +185,27 @@ impl RuleId {
             Self::PrChangesRequested => 12,
             Self::PrChecksFailing => 13,
             Self::PrMergeQueueRejected => 14,
-            Self::PrChecksPending => 15,
-            Self::PrAwaitingReReview => 16,
-            Self::PrAutoMerge | Self::PrMergeQueued => 17,
-            Self::PrReadyToMerge => 18,
-            Self::PrAwaitingReview => 19,
-            Self::AgentReviewFailed => 20,
-            Self::PrReviewNotRequested => 21,
-            Self::PrReviewRequestedFromYou => 22,
-            Self::PrChangedSinceYourReview => 23,
-            Self::PrWaitingForChanges => 24,
-            Self::PrYouApproved => 25,
-            Self::PrNotYours => 26,
-            Self::SessionWorking => 27,
-            Self::AgentReviewFinished | Self::WorkflowWorking => 28,
-            Self::SessionFailed => 29,
+            // A failed or unread agent review beats asking for another; agent
+            // review ranks above Merge and Request review so automatic agent
+            // review starts.
+            Self::AgentReviewFailed | Self::AgentReviewFinished => 15,
+            Self::PrAgentReviewNeeded | Self::PrAgentReReviewNeeded => 16,
+            Self::PrChecksPending => 17,
+            Self::PrAwaitingReReview => 18,
+            Self::PrAutoMerge | Self::PrMergeQueued => 19,
+            Self::PrReadyToMerge => 20,
+            Self::PrAwaitingReview => 21,
+            Self::PrReviewNotRequested => 22,
+            Self::PrReviewRequestedFromYou => 23,
+            Self::PrChangedSinceYourReview => 24,
+            Self::PrWaitingForChanges => 25,
+            Self::PrYouApproved => 26,
+            Self::PrNotYours => 27,
+            Self::SessionWorking => 28,
+            Self::WorkflowWorking => 29,
+            Self::SessionFailed => 30,
             // The next lifecycle step outranks reading what an agent finished:
             // its result stays unread until someone opens it.
-            Self::PrAgentReviewNeeded | Self::PrAgentReReviewNeeded => 30,
             Self::PrReadyToCreate
             | Self::LocalChangesUncommitted
             | Self::LocalReviewAvailable
@@ -209,15 +214,16 @@ impl RuleId {
             Self::SessionFinished => 32,
             Self::SessionInterrupted | Self::Planning | Self::ReadyToBuild => 33,
             Self::AutomationUnresolved => 34,
-            Self::PrMerged => 35,
-            Self::PrClosed => 36,
-            Self::NoIntent => 37,
-            Self::NoSessions => 38,
-            Self::Nothing => 39,
-            Self::PrMergeBlocked => 40,
-            Self::PrBaseNotMerged => 41,
+            Self::UnreadUpdates => 35,
+            Self::PrMerged => 36,
+            Self::PrClosed => 37,
+            Self::NoIntent => 38,
+            Self::NoSessions => 39,
+            Self::Nothing => 40,
+            Self::PrMergeBlocked => 41,
+            Self::PrBaseNotMerged => 42,
             Self::PrReviewAvailable | Self::PrReReviewAvailable | Self::PrBranchUpdateAvailable => {
-                42
+                43
             }
         }
     }
@@ -864,8 +870,20 @@ fn pull_request_steps(
         .copied()
         .and_then(local_work_left_behind);
     // While checks run, Merge asks GitHub to merge once they pass.
-    let when_ready = can_merge_when_ready(pr);
-    let unavailable = if when_ready {
+    let base_blocker = facts
+        .base_pull_request
+        .filter(|(_, state)| *state != PullRequestState::Merged)
+        .map(|(number, state)| {
+            if state == PullRequestState::Closed {
+                format!("Base PR #{number} closed without merge")
+            } else {
+                format!("Wait for #{number} to merge")
+            }
+        });
+    let when_ready = base_blocker.is_none() && can_merge_when_ready(pr);
+    let unavailable = if let Some(reason) = base_blocker {
+        Some(reason)
+    } else if when_ready {
         pr.auto_merge.then(|| "Auto-merge is on".to_owned())
     } else {
         merge_blocker(pr)
@@ -1259,6 +1277,38 @@ pub(crate) struct Facts<'a> {
     pub rereview_threads: u32,
     pub github_resolution_pending: bool,
     pub agent_review: Option<AgentReviewFact>,
+    /// The observed base PR for the primary pull request, if stacked.
+    pub base_pull_request: Option<(u32, PullRequestState)>,
+    /// Unread session output or PR updates for this stream.
+    pub unread_sources: Vec<crate::reading::ReadSource>,
+}
+
+/// A candidate produced by the unified readiness/status engine.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    pub readiness: Readiness,
+    pub suppressed: bool,
+    pub priority: u8,
+}
+
+impl Candidate {
+    const fn active(readiness: Readiness) -> Self {
+        let priority = readiness.rule.priority();
+        Self {
+            readiness,
+            suppressed: false,
+            priority,
+        }
+    }
+
+    const fn with_suppression(readiness: Readiness, suppressed: bool) -> Self {
+        let priority = readiness.rule.priority();
+        Self {
+            readiness,
+            suppressed,
+            priority,
+        }
+    }
 }
 
 impl Facts<'_> {
@@ -1266,7 +1316,13 @@ impl Facts<'_> {
     fn pull_request_rules(&self, pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
         self.github_review_sync_rule(pr, out);
         let work = Some(self.pull_request_work());
-        pull_request_rules_with(pr, work, self.fixed_review_threads, out);
+        let base = self
+            .pull_requests
+            .first()
+            .is_some_and(|first| first.number == pr.number)
+            .then_some(self.base_pull_request)
+            .flatten();
+        pull_request_rules_with(pr, work, self.fixed_review_threads, base, out);
     }
 
     pub(crate) fn github_review_sync_rule(
@@ -1411,17 +1467,7 @@ pub(crate) fn result(
 
 /// Rules for one open pull request, most urgent first.
 pub(crate) fn pull_request_rules(pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
-    pull_request_rules_with(pr, None, 0, out);
-}
-
-/// Rules for one open pull request, given how many of its open threads are
-/// for agent comments already closed here.
-pub(crate) fn pull_request_rules_fixed_here(
-    pr: &PullRequestSnapshot,
-    fixed: u32,
-    out: &mut Vec<Readiness>,
-) {
-    pull_request_rules_with(pr, None, fixed, out);
+    pull_request_rules_with(pr, None, 0, None, out);
 }
 
 /// Rules for one open pull request, with what the stream knows about it.
@@ -1429,10 +1475,11 @@ fn pull_request_rules_with(
     pr: &PullRequestSnapshot,
     work: Option<PullRequestWork<'_>>,
     fixed: u32,
+    base: Option<(u32, PullRequestState)>,
     out: &mut Vec<Readiness>,
 ) {
     if pr.is_yours() {
-        your_pull_request_rules(pr, work, fixed, out);
+        your_pull_request_rules(pr, work, fixed, base, out);
     } else {
         their_pull_request_rules(pr, out);
     }
@@ -1471,14 +1518,17 @@ fn your_pull_request_rules(
     pr: &PullRequestSnapshot,
     work: Option<PullRequestWork<'_>>,
     fixed: u32,
+    base: Option<(u32, PullRequestState)>,
     out: &mut Vec<Readiness>,
 ) {
     use ReadinessCategory::{NeedsYou, Waiting};
     let n = pr.number;
+    let base_blocks = base.is_some_and(|(_, state)| state != PullRequestState::Merged);
+    let mergeable_now = can_merge(pr) && !base_blocks;
     let target = ReadinessTarget::PullRequest {
         number: n,
         url: pr.url.clone(),
-        can_merge: can_merge(pr),
+        can_merge: mergeable_now,
         merge_queue_enabled: pr.merge_queue_enabled,
     };
     let changes_requested = !pr.changes_requested_by.is_empty()
@@ -1489,6 +1539,7 @@ fn your_pull_request_rules(
     let agent_approved = !changes_requested
         && !local_fixes(pr, work)
         && agent_review.is_some_and(|review| review.approved && review.head_sha == pr.head_sha);
+    let start_len = out.len();
     let mut push = |category, action: String, rule: RuleId| {
         out.push(result(category, action, rule, target.clone()));
     };
@@ -1540,41 +1591,121 @@ fn your_pull_request_rules(
         );
         return;
     }
+    your_pr_review_and_merge_rules(
+        pr,
+        target,
+        base,
+        PrReviewFlags {
+            base_blocks,
+            mergeable_now,
+            approved,
+            agent_approved,
+            changes_requested,
+            changes_pushed,
+        },
+        start_len,
+        out,
+    );
+}
+
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Precomputed PR state flags passed from your_pull_request_rules."
+)]
+struct PrReviewFlags {
+    base_blocks: bool,
+    mergeable_now: bool,
+    approved: bool,
+    agent_approved: bool,
+    changes_requested: bool,
+    changes_pushed: bool,
+}
+
+fn your_pr_review_and_merge_rules(
+    pr: &PullRequestSnapshot,
+    target: ReadinessTarget,
+    base: Option<(u32, PullRequestState)>,
+    flags: PrReviewFlags,
+    start_len: usize,
+    out: &mut Vec<Readiness>,
+) {
+    use ReadinessCategory::{NeedsYou, Waiting};
+    let n = pr.number;
     if pr.checks.state == ChecksState::Pending {
-        push(
+        out.push(result(
             Waiting,
             format!("Checks running on #{n}"),
             RuleId::PrChecksPending,
-        );
+            target.clone(),
+        ));
     }
-    if changes_pushed {
-        push(
+    if flags.changes_pushed {
+        out.push(result(
             Waiting,
             format!(
                 "Wait for {} to re-review #{n}",
                 reviewers(&pr.changes_requested_by, &pr.bot_reviewers)
             ),
             RuleId::PrAwaitingReReview,
-        );
+            target.clone(),
+        ));
     }
-    if let Some((category, label, rule)) = ready_to_merge(pr, approved, agent_approved) {
-        push(category, label, rule);
+    if let Some((base_number, base_state)) =
+        base.filter(|(_, state)| *state != PullRequestState::Merged)
+    {
+        let closed = base_state == PullRequestState::Closed;
+        out.push(result(
+            if closed { NeedsYou } else { Waiting },
+            if closed {
+                format!("Resolve base PR #{base_number} closed without merge")
+            } else {
+                format!("Wait for #{base_number} to merge")
+            },
+            RuleId::PrBaseNotMerged,
+            target.clone(),
+        ));
     }
-    if pr.review_requested_from.is_empty() {
-        push(
-            Waiting,
-            format!("No review requested on #{n}"),
-            RuleId::PrReviewNotRequested,
-        );
-    } else {
-        push(
+    if !flags.changes_pushed
+        && let Some((category, label, rule)) = ready_to_merge(
+            pr,
+            flags.mergeable_now,
+            flags.approved,
+            flags.agent_approved,
+        )
+    {
+        out.push(result(category, label, rule, target.clone()));
+    }
+    if !pr.review_requested_from.is_empty() {
+        out.push(result(
             Waiting,
             format!(
                 "Wait for {} to review #{n}",
                 reviewers(&pr.review_requested_from, &pr.review_requested_from_bots)
             ),
             RuleId::PrAwaitingReview,
-        );
+            target.clone(),
+        ));
+    } else if !pr.is_draft
+        && !flags.approved
+        && !flags.changes_requested
+        && pr.checks.state != ChecksState::Pending
+        && !can_merge(pr)
+    {
+        out.push(result(
+            NeedsYou,
+            format!("Request review on #{n}"),
+            RuleId::PrReviewNotRequested,
+            target.clone(),
+        ));
+    }
+    if !flags.mergeable_now && !flags.base_blocks && out.len() == start_len {
+        out.push(result(
+            Waiting,
+            format!("Wait for merge eligibility on #{n}"),
+            RuleId::PrMergeBlocked,
+            target,
+        ));
     }
 }
 
@@ -1598,18 +1729,16 @@ fn merge_queue_rejection_label(pr: &PullRequestSnapshot) -> Option<String> {
     )
 }
 
-/// Approved by a person, or by the agent at this head, with checks passing:
-/// merge it, or wait for auto-merge.
+/// Eligible to merge on GitHub, with no pending reviewers: merge it, or wait
+/// for auto-merge.
 fn ready_to_merge(
     pr: &PullRequestSnapshot,
+    mergeable_now: bool,
     approved: bool,
     agent_approved: bool,
 ) -> Option<(ReadinessCategory, String, RuleId)> {
     let n = pr.number;
-    if !(approved || agent_approved)
-        || !matches!(pr.checks.state, ChecksState::Passing | ChecksState::None)
-        || (pr.review_requested_from_a_person() && !pr.auto_merge)
-    {
+    if !mergeable_now || (!pr.review_requested_from.is_empty() && !pr.auto_merge) {
         return None;
     }
     Some(if pr.auto_merge {
@@ -1624,10 +1753,16 @@ fn ready_to_merge(
             format!("#{n} · approved, checks passing"),
             RuleId::PrReadyToMerge,
         )
-    } else {
+    } else if agent_approved {
         (
             ReadinessCategory::NeedsYou,
             format!("#{n} · agent approved, checks passing"),
+            RuleId::PrReadyToMerge,
+        )
+    } else {
+        (
+            ReadinessCategory::NeedsYou,
+            format!("Merge #{n}"),
             RuleId::PrReadyToMerge,
         )
     })
@@ -1893,56 +2028,115 @@ fn agent_is_working(facts: &Facts<'_>) -> bool {
             .any(|s| matches!(s.state, SessionState::Working | SessionState::Starting))
 }
 
-fn evaluate_candidates(facts: &Facts<'_>) -> Readiness {
-    let results = workflow_results(facts);
-    if let Some((_, result)) = facts
-        .workflow_results
-        .iter()
-        .zip(&results)
-        .find(|(run, _)| run.review.is_some())
-    {
-        return result.clone();
-    }
+/// Generate the unified candidate list for a stream. Both `readiness` (header)
+/// and `status` (inbox, pending actions, notifications) derive from this list.
+pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
     match facts.attention {
         Attention::Done => {
-            return result(
+            return vec![Candidate::active(result(
                 ReadinessCategory::Done,
                 "Archived".to_owned(),
                 RuleId::Done,
                 ReadinessTarget::Nothing,
-            );
+            ))];
         }
         Attention::Snoozed => {
-            return result(
+            return vec![Candidate::active(result(
                 ReadinessCategory::Quiet,
                 "Snoozed".to_owned(),
                 RuleId::Snoozed,
                 ReadinessTarget::Nothing,
-            );
+            ))];
         }
         Attention::Active => {}
     }
-    let mut candidates = Vec::new();
-    input_rules(facts, &mut candidates);
-    // Someone is waiting on the person in a linked issue's conversation:
-    // before any code exists, this is the work.
-    if let Some(comment) = facts.awaiting_comments.first() {
-        candidates.push(result(
-            ReadinessCategory::NeedsYou,
-            "Reply or start a session".to_owned(),
-            RuleId::IssueCommentAwaitsYou,
-            ReadinessTarget::IssueComment {
-                link_id: comment.link_id,
-                comment_id: comment.comment_id.clone(),
-                number: comment.number,
-                url: comment.url.clone(),
-            },
+
+    let agent_working = agent_is_working(facts);
+    let mut out = Vec::new();
+
+    // Workflow questions interrupt working; finished workflow results wait until
+    // work stops and rank below other actionable NeedsYou items.
+    let results = workflow_results(facts);
+    for (fact, res) in facts.workflow_results.iter().zip(results) {
+        if fact.review.is_some() {
+            out.push(Candidate {
+                readiness: res,
+                suppressed: false,
+                priority: 0,
+            });
+        } else {
+            out.push(Candidate {
+                readiness: res,
+                suppressed: agent_working,
+                priority: 34,
+            });
+        }
+    }
+
+    // Approvals, agent questions, and broken worktrees interrupt working.
+    let mut inputs = Vec::new();
+    input_rules(facts, &mut inputs);
+    out.extend(inputs.into_iter().map(Candidate::active));
+
+    // Issue comments wait while an agent works.
+    for comment in &facts.awaiting_comments {
+        out.push(Candidate::with_suppression(
+            result(
+                ReadinessCategory::NeedsYou,
+                "Reply or start a session".to_owned(),
+                RuleId::IssueCommentAwaitsYou,
+                ReadinessTarget::IssueComment {
+                    link_id: comment.link_id,
+                    comment_id: comment.comment_id.clone(),
+                    number: comment.number,
+                    url: comment.url.clone(),
+                },
+            ),
+            agent_working,
         ));
     }
-    // While an agent works in the stream, what its pull requests ask of you
-    // waits: you've handed the work off. It's back if still true when the
-    // agent stops. Approvals and questions (above) still come first.
-    let agent_working = agent_is_working(facts);
+
+    // Pull request rules: NeedsYou items wait while an agent works.
+    let set_aside = collect_pr_and_local_candidates(facts, agent_working, &mut out);
+
+    // Sessions and attached workflow activity.
+    let mut session_and_run = Vec::new();
+    session_rules(facts, set_aside, &mut session_and_run);
+    attached_run_rule(facts, &mut session_and_run);
+    for candidate in session_and_run {
+        let suppressed = agent_working
+            && !matches!(
+                candidate.rule,
+                RuleId::SessionWorking | RuleId::WorkflowWorking
+            );
+        out.push(Candidate::with_suppression(candidate, suppressed));
+    }
+
+    // Wrap-up, planning, and quiet fallbacks wait while an agent works.
+    let mut quiet = Vec::new();
+    quiet_rules(facts, &mut quiet);
+    out.extend(
+        quiet
+            .into_iter()
+            .map(|c| Candidate::with_suppression(c, agent_working)),
+    );
+
+    // Unread session output or PR updates when no other NeedsYou item leads.
+    let waiting = out.iter().any(|candidate| {
+        !candidate.suppressed && candidate.readiness.category == ReadinessCategory::Waiting
+    });
+    if let Some(unread) = unread_candidate(facts, agent_working, waiting) {
+        out.push(unread);
+    }
+
+    out
+}
+
+fn collect_pr_and_local_candidates(
+    facts: &Facts<'_>,
+    agent_working: bool,
+    out: &mut Vec<Candidate>,
+) -> Option<(u32, String)> {
     let mut pr_candidates = Vec::new();
     for pr in facts
         .pull_requests
@@ -1952,32 +2146,62 @@ fn evaluate_candidates(facts: &Facts<'_>) -> Readiness {
         facts.pull_request_rules(pr, &mut pr_candidates);
     }
     pr_candidates.sort_by_key(|candidate| (candidate.category.rank(), candidate.rule.priority()));
-    let suppressed: Vec<_> = pr_candidates
-        .iter()
-        .filter(|candidate| agent_working && candidate.category == ReadinessCategory::NeedsYou)
-        .map(|candidate| candidate.candidate(true))
-        .collect();
     let mut set_aside = None;
-    if agent_working {
-        pr_candidates.retain(|candidate| {
-            let waits = candidate.category == ReadinessCategory::NeedsYou;
-            if waits
-                && set_aside.is_none()
-                && let ReadinessTarget::PullRequest { number, .. } = candidate.target
-            {
-                set_aside = Some((number, candidate.next_action.clone()));
-            }
-            !waits
-        });
+    for candidate in pr_candidates {
+        let suppressed = agent_working && candidate.category == ReadinessCategory::NeedsYou;
+        if suppressed
+            && set_aside.is_none()
+            && let ReadinessTarget::PullRequest { number, .. } = candidate.target
+        {
+            set_aside = Some((number, candidate.next_action.clone()));
+        }
+        out.push(Candidate::with_suppression(candidate, suppressed));
     }
-    if !agent_working {
-        local_comment_rules(facts, &mut candidates);
-        local_change_rules(facts, &mut candidates);
+
+    let mut local = Vec::new();
+    local_comment_rules(facts, &mut local);
+    local_change_rules(facts, &mut local);
+    out.extend(
+        local
+            .into_iter()
+            .map(|c| Candidate::with_suppression(c, agent_working)),
+    );
+    set_aside
+}
+
+/// While the stream waits on checks or reviewers, agent output is only shown
+/// as unread; an update to the pull request still asks you to look.
+fn unread_candidate(facts: &Facts<'_>, agent_working: bool, waiting: bool) -> Option<Candidate> {
+    use crate::reading::ReadSource;
+    if facts.unread_sources.is_empty() {
+        return None;
     }
-    candidates.extend(pr_candidates);
-    session_rules(facts, set_aside, &mut candidates);
-    attached_run_rule(facts, &mut candidates);
-    quiet_rules(facts, &mut candidates);
+    let has_output = facts
+        .unread_sources
+        .iter()
+        .any(|s| matches!(s, ReadSource::SessionOutput { .. }));
+    let has_update = facts
+        .unread_sources
+        .iter()
+        .any(|s| matches!(s, ReadSource::PullRequestUpdate { .. }));
+    let label = if has_output && !(waiting && has_update) {
+        "Read agent output"
+    } else {
+        "Read pull request updates"
+    };
+    Some(Candidate::with_suppression(
+        result(
+            ReadinessCategory::NeedsYou,
+            label.to_owned(),
+            RuleId::UnreadUpdates,
+            ReadinessTarget::Nothing,
+        ),
+        agent_working || (waiting && !has_update),
+    ))
+}
+
+/// Pick the winning readiness recommendation from the unified candidate list.
+pub(crate) fn winner(all: &[Candidate]) -> Readiness {
     let nothing = || {
         result(
             ReadinessCategory::Quiet,
@@ -1986,18 +2210,18 @@ fn evaluate_candidates(facts: &Facts<'_>) -> Readiness {
             ReadinessTarget::Nothing,
         )
     };
-    let mut winner = most_urgent(candidates).unwrap_or_else(nothing);
-    // Completed output stays in pending actions, but must not hide the next
-    // lifecycle operation. Keep it as the fallback when no work is actionable.
-    if matches!(
-        winner.rule,
-        RuleId::NoIntent | RuleId::NoSessions | RuleId::Nothing | RuleId::SessionFinished
-    ) && let Some(result) = results.into_iter().next()
-    {
-        winner = result;
-    }
-    winner.explanation.candidates.extend(suppressed);
+    let mut active: Vec<&Candidate> = all.iter().filter(|c| !c.suppressed).collect();
+    active.sort_by_key(|c| (c.readiness.category.rank(), c.priority));
+    let mut winner = active.first().map_or_else(nothing, |c| c.readiness.clone());
+    winner.explanation.candidates = all
+        .iter()
+        .map(|c| c.readiness.candidate(c.suppressed))
+        .collect();
     winner
+}
+
+fn evaluate_candidates(facts: &Facts<'_>) -> Readiness {
+    winner(&candidates(facts))
 }
 
 fn attached_run_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
@@ -2119,11 +2343,10 @@ fn session_target(id: SessionId) -> ReadinessTarget {
 /// Things only a person can supply: approvals, answers, a working folder.
 pub(crate) fn input_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     use ReadinessCategory::NeedsYou;
-    for waiting in facts
-        .sessions
-        .iter()
-        .filter(|s| s.pending_approvals > 0 && s.state != SessionState::WaitingForInput)
-    {
+    for waiting in facts.sessions.iter().filter(|s| {
+        (s.pending_approvals > 0 || s.state == SessionState::WaitingForApproval)
+            && s.state != SessionState::WaitingForInput
+    }) {
         out.push(result(
             NeedsYou,
             format!("Approve {}'s request", waiting.provider.name()),
@@ -2213,12 +2436,10 @@ fn failed_session_rule(facts: &Facts<'_>, latest: &SessionFact, out: &mut Vec<Re
 /// What agent sessions are doing, and what their outcomes ask of you.
 fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec<Readiness>) {
     use ReadinessCategory::{NeedsYou, Quiet, Working};
-    let working = facts.sessions.iter().find(|s| {
-        matches!(
-            s.state,
-            SessionState::Working | SessionState::Starting | SessionState::WaitingForApproval
-        )
-    });
+    let working = facts
+        .sessions
+        .iter()
+        .find(|s| matches!(s.state, SessionState::Working | SessionState::Starting));
     if let Some(working) = working {
         let agent = working.provider.name();
         let (next_action, target) = if let Some(n) = working.reviews {
@@ -2349,7 +2570,7 @@ fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 }
 
 fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
-    use ReadinessCategory::{NeedsYou, Quiet};
+    use ReadinessCategory::Quiet;
     let any_open = facts
         .pull_requests
         .iter()
@@ -2363,7 +2584,7 @@ fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
             .find(|pr| pr.state == PullRequestState::Merged)
     {
         out.push(result(
-            NeedsYou,
+            Quiet,
             format!(
                 "#{} merged into {}: archive the stream",
                 merged.number, merged.base_branch
@@ -2403,15 +2624,7 @@ fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
             ReadinessTarget::Intent,
         ));
     }
-    // Doesn't replace what a session's outcome already suggests.
-    if !out.iter().any(|candidate| {
-        matches!(
-            candidate.rule,
-            RuleId::SessionReviewedChanges | RuleId::SessionInterrupted
-        )
-    }) {
-        planning_rule(facts, out);
-    }
+    planning_rule(facts, out);
     if facts.sessions.is_empty() {
         out.push(result(
             Quiet,
@@ -2423,6 +2636,7 @@ fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 }
 
 /// Category, then explicit rule priority, then source order.
+#[cfg(test)]
 pub(crate) fn most_urgent(candidates: impl IntoIterator<Item = Readiness>) -> Option<Readiness> {
     let mut candidates: Vec<_> = candidates.into_iter().collect();
     candidates.sort_by_key(|candidate| (candidate.category.rank(), candidate.rule.priority()));
@@ -2726,6 +2940,8 @@ mod tests {
             rereview_threads: 0,
             github_resolution_pending: false,
             agent_review: None,
+            base_pull_request: None,
+            unread_sources: Vec::new(),
         }
     }
 
@@ -3624,6 +3840,7 @@ mod tests {
             },
             ..pr(9)
         };
+        f.workflow_results.clear();
         f.pull_requests = vec![&running];
         assert_eq!(
             next(&f),
@@ -3944,14 +4161,14 @@ mod tests {
         f.pull_requests = vec![&team_asked];
         assert_eq!(evaluate(&f).rule, RuleId::PrAwaitingReview);
 
-        // Only an agent was asked: the agent's approval still readies it.
+        // A pending bot review keeps the PR waiting (Merge stays offered).
         let agent_asked = PullRequestSnapshot {
             review_requested_from: vec!["Copilot".to_owned()],
             review_requested_from_bots: vec!["Copilot".to_owned()],
             ..asked.clone()
         };
         f.pull_requests = vec![&agent_asked];
-        assert_eq!(evaluate(&f).rule, RuleId::PrReadyToMerge);
+        assert_eq!(evaluate(&f).rule, RuleId::PrAwaitingReview);
 
         // ana approved, so nobody is still asked: merge it.
         let approved = PullRequestSnapshot {
@@ -4077,5 +4294,353 @@ mod tests {
         let readiness = evaluate_with_tasks(&f, &catalog);
         assert_ne!(readiness.rule, R::PrAgentReReviewNeeded);
         assert!(!readiness.next_action.contains("to resolve"));
+    }
+
+    #[test]
+    fn unified_engine_while_working_cases_1_to_6() {
+        use crate::status::InboxGroup;
+        use crate::workflows::attached::RunActivity;
+
+        // Case 1: Issue comment awaits a reply while an agent works -> Working
+        let mut f = facts();
+        f.sessions = vec![session(SessionState::Working, 0)];
+        f.awaiting_comments = vec![AwaitingComment {
+            link_id: crate::ids::LinkId::generate(),
+            comment_id: "c1".to_owned(),
+            number: 12,
+            author: "ana".to_owned(),
+            url: "https://github.com/o/r/issues/12#issuecomment-1".to_owned(),
+        }];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Working);
+        assert_eq!(s.group, Some(InboxGroup::Working));
+        // Still in pending_actions for automatic workflow rules
+        assert!(
+            s.pending_actions
+                .iter()
+                .any(|a| a.rule == RuleId::IssueCommentAwaitsYou)
+        );
+
+        // Case 2: Unread agent PR review while another agent works -> Working
+        let mut f = facts();
+        let mut reviewed = session(SessionState::Idle, 0);
+        reviewed.has_result = true;
+        reviewed.reviewed = false;
+        reviewed.reviews = Some(12);
+        f.sessions = vec![session(SessionState::Working, 0), reviewed];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Working);
+        assert_eq!(s.group, Some(InboxGroup::Working));
+
+        // Case 4: Workflow asks a question while an agent works -> NeedsYou
+        let mut f = facts();
+        f.sessions = vec![session(SessionState::Working, 0)];
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Check".to_owned(),
+            review: Some(("Continue?".to_owned(), Vec::new(), 0)),
+        }];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::WorkflowResult);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 5: Between workflow steps (RunActivity::Busy) with failed last session,
+        // merged PR, or planning still open -> Working
+        let merged = PullRequestSnapshot {
+            state: PullRequestState::Merged,
+            ..pr(15)
+        };
+        let mut f = facts();
+        f.attached_run = Some(RunActivity::Busy("Build".to_owned()));
+        f.sessions = vec![session(SessionState::Failed, 0)];
+        f.pull_requests = vec![&merged];
+        f.planning = Planning::Open;
+        f.has_title = true;
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Working);
+        assert_eq!(s.group, Some(InboxGroup::Working));
+
+        // Case 6: Session is WaitingForApproval with 0 pending_approvals -> NeedsYou
+        let mut f = facts();
+        let waiting = session(SessionState::WaitingForApproval, 0);
+        f.sessions = vec![waiting];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::ApprovalPending);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+    }
+
+    #[test]
+    fn unified_engine_sessions_results_and_planning_cases_8_9_11() {
+        use crate::status::InboxGroup;
+
+        // Case 8: Last session failed (no workflow stop reason) -> NeedsYou in both
+        let mut f = facts();
+        let open_pr = PullRequestSnapshot {
+            review_requested_from: vec!["ana".to_owned()],
+            ..pr(20)
+        };
+        f.pull_requests = vec![&open_pr];
+        f.sessions = vec![session(SessionState::Failed, 0)];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::SessionFailed);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 9: Finished workflow result while PR is waiting on others -> NeedsYou
+        let mut f = facts();
+        f.pull_requests = vec![&open_pr];
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Audit".to_owned(),
+            review: None,
+        }];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::WorkflowResult);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 11: Still planning, last session was interrupted -> NeedsYou in both
+        let mut f = facts();
+        f.planning = Planning::Open;
+        f.has_title = true;
+        f.sessions = vec![session(SessionState::Interrupted, 0)];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::Planning);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+    }
+
+    #[test]
+    fn unified_engine_pull_request_cases_13_to_18() {
+        use crate::status::InboxGroup;
+
+        // Case 13: Approved with checks passing, but GitHub won't merge yet (behind/blocked) -> Waiting
+        let behind = PullRequestSnapshot {
+            approved_by: vec!["ana".to_owned()],
+            review_decision: Some(ReviewDecision::Approved),
+            merge_state: "behind".to_owned(),
+            ..pr(30)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&behind];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrMergeBlocked);
+        assert_eq!(s.group, Some(InboxGroup::Waiting));
+
+        // Case 14: No agent has reviewed it -> NeedsYou: Get an agent review (beats Merge)
+        let clean = PullRequestSnapshot {
+            review_decision: None,
+            merge_state: "clean".to_owned(),
+            ..pr(31)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&clean];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrAgentReviewNeeded);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 15: Pushed since agent's review while checks run -> NeedsYou: Re-review
+        let pending = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                ..pr(32).checks
+            },
+            head_sha: "c2".to_owned(),
+            ..pr(32)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&pending];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: "c1".to_owned(),
+            approved: false,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrAgentReReviewNeeded);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 16: Agent reviewed without approving, nothing open, no one asked -> NeedsYou (Merge or Request review)
+        let mut f = facts();
+        f.pull_requests = vec![&clean];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: clean.head_sha.clone(),
+            approved: false,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrReadyToMerge);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 17: Agent approved, but GitHub requires a person's approval and no one is asked -> Request review
+        let needs_person = PullRequestSnapshot {
+            review_decision: Some(ReviewDecision::ReviewRequired),
+            merge_state: "blocked".to_owned(),
+            ..pr(33)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&needs_person];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: needs_person.head_sha.clone(),
+            approved: true,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrReviewNotRequested);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 18: GitHub allows merging, but a bot's review is pending -> Waiting
+        let bot_pending = PullRequestSnapshot {
+            review_decision: None,
+            merge_state: "clean".to_owned(),
+            review_requested_from: vec!["coderabbit".to_owned()],
+            review_requested_from_bots: vec!["coderabbit".to_owned()],
+            ..pr(34)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&bot_pending];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: bot_pending.head_sha.clone(),
+            approved: true,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrAwaitingReview);
+        assert_eq!(s.group, Some(InboxGroup::Waiting));
+    }
+
+    #[test]
+    fn unread_agent_output_stays_in_waiting_until_nothing_else_is_awaited() {
+        use crate::reading::ReadSource;
+        use crate::status::InboxGroup;
+
+        let pending = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                ..pr(40).checks
+            },
+            ..pr(40)
+        };
+        let output = ReadSource::SessionOutput {
+            session_id: SessionId::generate(),
+            turn_id: "t1".to_owned(),
+        };
+        let update = ReadSource::PullRequestUpdate {
+            event_id: crate::ids::EventId::generate(),
+        };
+        let mut f = facts();
+        f.sessions = vec![session(SessionState::Idle, 0)];
+        f.pull_requests = vec![&pending];
+        f.unread_sources = vec![output.clone()];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrChecksPending);
+        assert_eq!(s.group, Some(InboxGroup::Waiting));
+        assert_eq!(s.unread_sources, vec![output.clone()]);
+
+        // The same while a reviewer has it.
+        let in_review = PullRequestSnapshot {
+            review_requested_from: vec!["ana".to_owned()],
+            ..pr(41)
+        };
+        f.pull_requests = vec![&in_review];
+        assert_eq!(evaluate(&f).rule, RuleId::PrAwaitingReview);
+
+        // News on the pull request itself still asks for a look, and says so.
+        f.pull_requests = vec![&pending];
+        f.unread_sources = vec![output.clone(), update];
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::UnreadUpdates);
+        assert_eq!(r.next_action, "Read pull request updates");
+
+        // Something for you to do outranks the wait.
+        let conflicting = PullRequestSnapshot {
+            mergeable: Mergeability::Conflicting,
+            ..pending.clone()
+        };
+        f.pull_requests = vec![&conflicting];
+        f.unread_sources = vec![output];
+        assert_eq!(evaluate(&f).rule, RuleId::PrConflicts);
+
+        // With nothing awaited, unread output needs you.
+        f.pull_requests = Vec::new();
+        f.sessions[0].reviewed = true;
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::UnreadUpdates);
+        assert_eq!(r.next_action, "Read agent output");
+        assert_eq!(
+            crate::status::project(&f, None).group,
+            Some(InboxGroup::NeedsYou)
+        );
+    }
+
+    #[test]
+    fn unified_engine_other_cases_19_20_22() {
+        use crate::status::InboxGroup;
+
+        // Case 19: PR merged and read -> Quiet / Idle
+        let merged = PullRequestSnapshot {
+            state: PullRequestState::Merged,
+            ..pr(35)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&merged];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Quiet);
+        assert_eq!(r.rule, RuleId::PrMerged);
+        assert_eq!(s.group, Some(InboxGroup::Idle));
+
+        // Case 20: Snoozed or archived wins over workflow question
+        let mut f = facts();
+        f.attention = Attention::Snoozed;
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Check".to_owned(),
+            review: Some(("Continue?".to_owned(), Vec::new(), 0)),
+        }];
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::Snoozed);
+        f.attention = Attention::Done;
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::Done);
+
+        // Case 22: Teammate's PR you only commented on, GitHub blocking it -> Quiet / Idle
+        let teammate = PullRequestSnapshot {
+            viewer_is_author: false,
+            author: Some("ana".to_owned()),
+            viewer_review: Some(ReviewState::Commented),
+            merge_state: "blocked".to_owned(),
+            review_decision: Some(ReviewDecision::ReviewRequired),
+            ..pr(36)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&teammate];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Quiet);
+        assert_eq!(r.rule, RuleId::PrNotYours);
+        assert_eq!(s.group, Some(InboxGroup::Idle));
     }
 }

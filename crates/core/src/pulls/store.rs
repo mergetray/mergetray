@@ -176,6 +176,24 @@ pub(crate) fn all(conn: &Connection) -> Result<Vec<PullRequest>, CoreError> {
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Every pull request for stream summary projection: full snapshots for open
+/// pull requests (via `pull_requests_open`), and compact header-only snapshots
+/// from `pull_request_summaries` for closed/merged history so `list_streams`
+/// avoids reading and deserializing historical bodies, threads, timelines,
+/// files, deployments, and avatars.
+pub(crate) fn all_for_summaries(conn: &Connection) -> Result<Vec<PullRequest>, CoreError> {
+    let mut pulls = open(conn)?;
+    let mut statement = conn.prepare_cached(
+        "SELECT pull_request_id, stream_id, repo_owner, repo_name, summary_json, fetched_at, created_at
+         FROM pull_request_summaries",
+    )?;
+    for pull in statement.query_map([], from_row)? {
+        pulls.push(pull?);
+    }
+    pulls.sort_by_key(|pull| (pull.created_at, pull.id));
+    Ok(pulls)
+}
+
 pub(crate) fn for_streams(
     conn: &Connection,
     stream_ids: &[StreamId],
@@ -221,6 +239,56 @@ pub(crate) fn open(conn: &Connection) -> Result<Vec<PullRequest>, CoreError> {
     ))?;
     Ok(statement
         .query_map([], from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Open pull request fields needed to decide polling intervals, without
+/// deserializing full `snapshot_json` blobs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpenPullSchedule {
+    pub id: PullRequestId,
+    pub stream_id: StreamId,
+    pub checks_state: super::ChecksState,
+    pub mergeable: super::Mergeability,
+}
+
+pub(crate) fn open_schedule_info(conn: &Connection) -> Result<Vec<OpenPullSchedule>, CoreError> {
+    // Literal `'open'` lets SQLite use the `pull_requests_open` partial index.
+    let mut statement = conn.prepare_cached(
+        "SELECT id, stream_id,
+                json_extract(snapshot_json, '$.checks.state'),
+                json_extract(snapshot_json, '$.mergeable')
+         FROM pull_requests
+         WHERE state = 'open'
+         ORDER BY created_at, id",
+    )?;
+    Ok(statement
+        .query_map([], |row| {
+            Ok(OpenPullSchedule {
+                id: row.get(0)?,
+                stream_id: row.get(1)?,
+                checks_state: row.get(2)?,
+                mergeable: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Loads specific pull requests in creation order.
+pub(crate) fn by_ids(
+    conn: &Connection,
+    ids: &[PullRequestId],
+) -> Result<Vec<PullRequest>, CoreError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM pull_requests
+         WHERE id IN (SELECT value FROM json_each(?1))
+         ORDER BY created_at, id"
+    ))?;
+    Ok(statement
+        .query_map([serde_json::to_string(ids)?], from_row)?
         .collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -285,5 +353,96 @@ mod tests {
             hundreds < 10,
             "open() took {hundreds} hundred VM steps instead of using a partial open index"
         );
+    }
+
+    #[test]
+    fn all_for_summaries_keeps_open_details_and_strips_historical_blobs() {
+        let conn = crate::db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let make_json = |number: u32, state: &str| {
+            serde_json::json!({
+                "number": number,
+                "title": format!("PR #{number}"),
+                "body": "B".repeat(2048),
+                "url": format!("https://github.com/acme/widgets/pull/{number}"),
+                "state": state,
+                "isDraft": false,
+                "headBranch": format!("branch-{number}"),
+                "headSha": format!("sha-{number}"),
+                "baseBranch": "main",
+                "author": "alice",
+                "viewerIsAuthor": true,
+                "reviewRequestedFromViewer": false,
+                "approvedBy": ["bob"],
+                "changesRequestedBy": [],
+                "reviewRequestedFrom": [],
+                "unresolvedThreads": 1,
+                "reviewThreads": [{"id": "t1", "resolved": false, "outdated": false, "body": "thread body", "createdAt": "2026-05-01T00:00:00Z", "comments": 1}],
+                "checks": {"state": "passing", "passed": 2, "failed": 0, "pending": 0, "failing": [], "runs": []},
+                "mergeable": "mergeable",
+                "mergeState": "clean",
+                "autoMerge": false,
+                "additions": 12,
+                "deletions": 3,
+                "changedFiles": 1,
+                "files": [{"path": "src/main.rs", "additions": 12, "deletions": 3}],
+                "updatedAt": "2026-05-01T00:00:00Z",
+                "timeline": [{"kind": "comment", "text": "c", "occurredAt": "", "body": "timeline body"}],
+                "deployments": [{"environment": "prod", "state": "active", "url": null, "sha": "sha", "creator": null, "updatedAt": ""}],
+                "avatars": {"alice": "https://example.com/a.png"}
+            })
+            .to_string()
+        };
+        for (i, state) in [(1_u32, "merged"), (2, "open"), (3, "closed"), (4, "open")] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                     VALUES (?1, ?2, 'acme', 'widgets', ?3, ?4, ?5, 1000, ?6)",
+                    params![
+                        format!("00000000-0000-7000-c000-{i:012}"),
+                        format!("00000000-0000-7000-8000-{i:012}"),
+                        i,
+                        state,
+                        make_json(i, state),
+                        i64::from(i) * 100
+                    ],
+                )
+                .unwrap();
+        }
+
+        let summary_pulls = all_for_summaries(&conn).unwrap();
+        let full_pulls = all(&conn).unwrap();
+
+        let summary_numbers: Vec<u32> = summary_pulls.iter().map(|p| p.snapshot.number).collect();
+        let full_numbers: Vec<u32> = full_pulls.iter().map(|p| p.snapshot.number).collect();
+        assert_eq!(summary_numbers, vec![1, 2, 3, 4]);
+        assert_eq!(summary_numbers, full_numbers);
+
+        // Open PRs retain full snapshots (including review_threads and timeline).
+        for idx in [1, 3] {
+            assert_eq!(summary_pulls[idx], full_pulls[idx]);
+            assert_eq!(summary_pulls[idx].snapshot.review_threads.len(), 1);
+            assert_eq!(summary_pulls[idx].snapshot.timeline.len(), 1);
+        }
+        // Historical closed/merged PRs omit heavy blobs while preserving summary metadata.
+        for idx in [0, 2] {
+            let pull = &summary_pulls[idx];
+            let full = &full_pulls[idx];
+            assert_eq!(pull.id, full.id);
+            assert_eq!(pull.stream_id, full.stream_id);
+            assert_eq!(pull.repo, full.repo);
+            assert_eq!(pull.fetched_at, full.fetched_at);
+            assert_eq!(pull.created_at, full.created_at);
+            assert_eq!(pull.snapshot.state, full.snapshot.state);
+            assert_eq!(pull.snapshot.head_branch, full.snapshot.head_branch);
+            assert_eq!(pull.snapshot.base_branch, full.snapshot.base_branch);
+            assert_eq!(pull.snapshot.approved_by, full.snapshot.approved_by);
+            assert!(pull.snapshot.body.is_empty());
+            assert!(pull.snapshot.review_threads.is_empty());
+            assert!(pull.snapshot.timeline.is_empty());
+            assert!(pull.snapshot.files.is_empty());
+            assert!(pull.snapshot.deployments.is_empty());
+            assert!(pull.snapshot.avatars.is_empty());
+        }
     }
 }

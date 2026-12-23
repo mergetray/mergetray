@@ -173,7 +173,7 @@ pub struct Core {
     pub(crate) device_id: DeviceId,
     pub(crate) action_gate: RwLock<()>,
     pub(crate) updates: Mutex<crate::updates::UpdateStatus>,
-    pub(crate) update_check: Mutex<Option<Timestamp>>,
+    pub(crate) update_check: Mutex<Option<(Timestamp, crate::settings::UpdateChannel)>>,
     pub(crate) deps: CoreDeps,
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) codex: CodexServer,
@@ -296,6 +296,13 @@ fn settle_previous_run(conn: &mut Connection, now: Timestamp) -> Result<(), Core
         tracing::warn!(
             orphaned_sessions,
             "marked sessions from a previous run as interrupted"
+        );
+    }
+    let held_messages = session_store::hold_interrupted_sends(conn)?;
+    if held_messages > 0 {
+        tracing::warn!(
+            held_messages,
+            "held queued messages a previous run was sending"
         );
     }
     crate::workflows::runs::recover(conn, now)?;
@@ -799,20 +806,17 @@ impl Core {
                 repository_id,
                 launch_command,
                 checks_command,
-                preview_command,
-                preview_teardown_command,
-                preview_url,
-            } => self.set_repository_commands(
-                id,
+            } => {
+                self.set_repository_commands(id, repository_id, [&launch_command, &checks_command])
+            }
+            Action::SetRepositoryServers {
                 repository_id,
-                [
-                    &launch_command,
-                    &checks_command,
-                    &preview_command,
-                    &preview_teardown_command,
-                    &preview_url,
-                ],
-            ),
+                servers,
+            } => self.set_repository_servers(id, repository_id, &servers),
+            Action::RediscoverPreviewServers {
+                repository_id,
+                provider,
+            } => self.rediscover_preview_servers(id, actor, repository_id, provider),
             Action::SetRepositoryAgentConfigTrust {
                 repository_id,
                 trusted,
@@ -1078,7 +1082,9 @@ impl Core {
                 resolved,
             } => self.resolve_context_thread(id, actor, stream_id, thread_id, resolved),
             Action::DiscardStream { stream_id } => self.discard_stream(id, stream_id),
-            Action::LinkSource { stream_id, source } => self.link_source(id, stream_id, source),
+            Action::LinkSource { stream_id, source } => {
+                self.link_source(id, actor, stream_id, source)
+            }
             Action::UnlinkSource { stream_id, link_id } => {
                 self.unlink_source(id, stream_id, link_id)
             }
@@ -1116,10 +1122,17 @@ impl Core {
                 cols,
             } => self.run_repository_command(id, stream_id, command, rows, cols),
             Action::CloseTerminal { terminal_id } => self.close_terminal(id, terminal_id),
+            Action::StartPreview {
+                stream_id,
+                server_id,
+                rows,
+                cols,
+            } => self.start_preview(id, stream_id, server_id, (rows, cols)),
             Action::StopPreview {
                 stream_id,
+                server_id,
                 teardown_command,
-            } => self.stop_preview(id, stream_id, teardown_command.as_deref()),
+            } => self.stop_preview(id, stream_id, server_id, teardown_command.as_deref()),
             Action::SetUpPreview {
                 stream_id,
                 provider,
@@ -1255,7 +1268,10 @@ impl Core {
                 session_id,
                 message_id,
             } => self.cancel_queued_message(id, session_id, &message_id),
-            Action::SendQueuedMessage { session_id } => self.send_queued_message(id, session_id),
+            Action::SendQueuedMessage {
+                session_id,
+                message_id,
+            } => self.send_queued_message(id, session_id, message_id.as_deref()),
             Action::InterruptSession { session_id } => self.interrupt_session(id, session_id),
             Action::ResolveApproval {
                 approval_id,
@@ -1756,9 +1772,6 @@ impl Core {
             checks_command: String::new(),
             excluded_files: Vec::new(),
             merge_method: None,
-            preview_command: String::new(),
-            preview_teardown_command: String::new(),
-            preview_url: String::new(),
             preview_unavailable: String::new(),
             agent_config_trusted: None,
         };
@@ -1927,38 +1940,16 @@ impl Core {
         &self,
         id: ActionId,
         repository_id: RepositoryId,
-        [
-            launch_command,
-            checks_command,
-            preview_command,
-            preview_teardown_command,
-            preview_url,
-        ]: [&str; 5],
+        [launch_command, checks_command]: [&str; 2],
     ) -> Result<ActionOutcome, CoreError> {
         self.commit(id, |tx| {
             let mut repository = db::require_repository(tx, repository_id)?;
-            let preview_url = preview_url.trim();
-            if !preview_url.is_empty() && crate::previews::web_url(preview_url).is_none() {
-                return Err(CoreError::invalid(
-                    "Preview URL must be an http:// or https:// address.",
-                ));
-            }
-            preview_url.clone_into(&mut repository.preview_url);
             launch_command
                 .trim()
                 .clone_into(&mut repository.launch_command);
             checks_command
                 .trim()
                 .clone_into(&mut repository.checks_command);
-            preview_command
-                .trim()
-                .clone_into(&mut repository.preview_command);
-            if !repository.preview_command.is_empty() {
-                repository.preview_unavailable.clear();
-            }
-            preview_teardown_command
-                .trim()
-                .clone_into(&mut repository.preview_teardown_command);
             db::update_repository_commands(tx, &repository)?;
             db::insert_event(
                 tx,
@@ -2048,6 +2039,24 @@ impl Core {
             )?;
             Ok(ActionOutcome::RepositoryExcludedFilesSaved { repository })
         })
+    }
+
+    /// Creates a stream in `repository_id`, the way a person would.
+    pub(crate) fn create_stream_for(
+        &self,
+        id: ActionId,
+        actor: Actor,
+        title: &str,
+        repository_id: RepositoryId,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.create_stream(
+            id,
+            actor,
+            (title, ""),
+            (Some(repository_id), None),
+            None,
+            false,
+        )
     }
 
     fn create_stream(
@@ -2371,24 +2380,84 @@ impl Core {
                     repository_id: from,
                 });
             }
-            stream.repository_id = repository_id;
-            stream.updated_at = self.now();
-            db::update_stream(tx, &stream)?;
-            self.follow_repository_default(tx, id, &stream)?;
-            db::insert_event(
-                tx,
-                &self.event(
-                    id,
-                    Some(stream.id),
-                    repository_id,
-                    EventPayload::StreamMoved {
-                        from,
-                        to: repository_id,
-                    },
-                ),
-            )?;
+            self.change_repository(tx, id, &mut stream, repository_id)?;
             Ok(ActionOutcome::StreamMoved { stream })
         })
+    }
+
+    /// Puts a stream that nothing ties to its repository in another one.
+    fn change_repository(
+        &self,
+        tx: &Transaction<'_>,
+        id: ActionId,
+        stream: &mut Stream,
+        repository_id: Option<RepositoryId>,
+    ) -> Result<(), CoreError> {
+        let from = stream.repository_id;
+        stream.repository_id = repository_id;
+        stream.updated_at = self.now();
+        db::update_stream(tx, stream)?;
+        self.follow_repository_default(tx, id, stream)?;
+        db::insert_event(
+            tx,
+            &self.event(
+                id,
+                Some(stream.id),
+                repository_id,
+                EventPayload::StreamMoved {
+                    from,
+                    to: repository_id,
+                },
+            ),
+        )
+    }
+
+    /// Moves a stream to the repository of the first issue a person links to
+    /// it, so its work starts where the issue is. The stream stays put once
+    /// anything has started in it, when the issue's repository isn't
+    /// registered, or when its workflow can't make the move.
+    fn follow_first_issue(
+        &self,
+        tx: &Transaction<'_>,
+        id: ActionId,
+        stream: &mut Stream,
+        source: &LinkedSource,
+    ) -> Result<(), CoreError> {
+        let LinkedSource::GithubIssue { issue, .. } = source else {
+            return Ok(());
+        };
+        let current = stream
+            .repository_id
+            .map(|repository_id| db::require_repository(tx, repository_id))
+            .transpose()?
+            .and_then(|repository| repository.repo);
+        // Two clones can share a GitHub repository; keep the one it's in.
+        if current.is_some_and(|repo| repo.key() == issue.repo.key()) {
+            return Ok(());
+        }
+        let Some(repository) = db::find_repository_by_repo(tx, &issue.repo)? else {
+            return Ok(());
+        };
+        let started = self.is_preparing(stream.id)?
+            || db::environment_for_stream(tx, stream.id)?.is_some()
+            || pull_store::for_stream(tx, stream.id)?.is_some()
+            || !session_store::sessions_for_stream(tx, stream.id, 1)?.is_empty();
+        if started || !db::links_for_stream(tx, stream.id)?.is_empty() {
+            return Ok(());
+        }
+        let mut moved = stream.clone();
+        tx.execute_batch("SAVEPOINT follow_first_issue")?;
+        match self.change_repository(tx, id, &mut moved, Some(repository.id)) {
+            Ok(()) => *stream = moved,
+            // The workflow can't move, which shouldn't stop the issue linking.
+            Err(CoreError::Invalid(reason)) => {
+                tracing::info!(%reason, "stream kept its repository when an issue was linked");
+                tx.execute_batch("ROLLBACK TO follow_first_issue")?;
+            }
+            Err(error) => return Err(error),
+        }
+        tx.execute_batch("RELEASE follow_first_issue")?;
+        Ok(())
     }
 
     fn set_parent(
@@ -2465,7 +2534,7 @@ impl Core {
 
     /// Deletes a stream nobody has put anything in. Its events and read marks
     /// go with it; the action log keeps what was done.
-    fn discard_stream(
+    pub(crate) fn discard_stream(
         &self,
         id: ActionId,
         stream_id: StreamId,
@@ -2587,7 +2656,7 @@ impl Core {
         // Hold the same per-stream claim as preview start/stop until closing
         // commits, so another start cannot slip in after cleanup.
         let _preview_claim = (attention == Attention::Done)
-            .then(|| self.claim_preview_operation(stream_id))
+            .then(|| self.claim_preview_operation(stream_id, None))
             .transpose()?;
         if attention == Attention::Done {
             {
@@ -2597,7 +2666,7 @@ impl Core {
                     self.check_for_closing(&tx, actor, stream_id)?;
                 }
             }
-            self.tear_down_preview(id, stream_id)?;
+            self.tear_down_preview(id, stream_id, None)?;
         }
         let outcome = self.commit(id, |tx| {
             let mut stream = db::require_stream(tx, stream_id)?;
@@ -2776,6 +2845,7 @@ impl Core {
     fn link_source(
         &self,
         id: ActionId,
+        actor: Actor,
         stream_id: StreamId,
         input: SourceInput,
     ) -> Result<ActionOutcome, CoreError> {
@@ -2791,6 +2861,10 @@ impl Core {
             }
             stream.updated_at = self.now();
             db::update_stream(tx, &stream)?;
+            // Agents and automations choose a repository with their own move.
+            if actor == Actor::Human {
+                self.follow_first_issue(tx, id, &mut stream, &source)?;
+            }
             let link = self.insert_link(tx, id, &stream, source, LinkRole::Related)?;
             Ok(ActionOutcome::SourceLinked {
                 stream,

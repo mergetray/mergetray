@@ -4,19 +4,46 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use mergetray_core::error::CoreError;
+use mergetray_core::settings::UpdateChannel;
 use mergetray_core::updates::{AppUpdater, UpdateInfo};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH};
 use tauri_plugin_updater::{Update, UpdaterExt};
+
+/// Where `preview-macos.yml` publishes builds of main. Signed with the same key
+/// as releases. The stable feed is in `tauri.updater.conf.json`.
+const PREVIEW_FEED: &str =
+    "https://github.com/mergetray/mergetray/releases/download/preview/latest.json";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct DesktopUpdater {
     app: tauri::AppHandle,
-    feed: Option<Arc<ConditionalFeed>>,
+    stable: ChannelFeed,
+    preview: ChannelFeed,
     pending: Mutex<Option<Update>>,
+    /// The channel `pending` came from.
+    checked: Mutex<Option<UpdateChannel>>,
     cancellation: UpdateCancellation,
+}
+
+struct ChannelFeed {
+    endpoints: Vec<reqwest::Url>,
+    conditional: Option<Arc<ConditionalFeed>>,
+}
+
+impl ChannelFeed {
+    fn new(endpoints: Vec<reqwest::Url>) -> Result<Self, CoreError> {
+        let conditional = conditional_feed_url(&endpoints)
+            .map(|url| ConditionalFeed::new(url, !cfg!(feature = "local-updater-test")))
+            .transpose()?
+            .map(Arc::new);
+        Ok(Self {
+            endpoints,
+            conditional,
+        })
+    }
 }
 
 fn update_error(error: impl std::fmt::Display) -> CoreError {
@@ -50,25 +77,58 @@ pub(crate) fn configure(
     {
         return Err("Normal builds require HTTPS update transport.".into());
     }
-    let feed = conditional_feed_url(&config.endpoints)
-        .map(|url| ConditionalFeed::new(url, !cfg!(feature = "local-updater-test")))
-        .transpose()?
-        .map(Arc::new);
+    // Local tests never leave the loopback feed, whichever channel is chosen.
+    let preview = if cfg!(feature = "local-updater-test") {
+        config.endpoints.clone()
+    } else {
+        vec![PREVIEW_FEED.parse()?]
+    };
     app.handle()
         .plugin(tauri_plugin_updater::Builder::new().build())?;
     Ok(Some(Arc::new(DesktopUpdater {
         app: app.handle().clone(),
-        feed,
+        stable: ChannelFeed::new(config.endpoints)?,
+        preview: ChannelFeed::new(preview)?,
         pending: Mutex::new(None),
+        checked: Mutex::new(None),
         cancellation: UpdateCancellation::default(),
     })))
 }
 
 impl DesktopUpdater {
-    fn fetch_full_update(&self) -> Result<Option<UpdateInfo>, CoreError> {
+    const fn feed(&self, channel: UpdateChannel) -> &ChannelFeed {
+        match channel {
+            UpdateChannel::Stable => &self.stable,
+            UpdateChannel::Preview => &self.preview,
+        }
+    }
+
+    /// Forgets the last check when the channel changes: a feed's cached answer
+    /// is only good while `pending` still holds the update it describes.
+    fn switch_to(&self, channel: UpdateChannel) -> Result<(), CoreError> {
+        let mut checked = self
+            .checked
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+        if *checked != Some(channel) {
+            *self
+                .pending
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)? = None;
+            if let Some(feed) = &self.feed(channel).conditional {
+                feed.clear();
+            }
+            *checked = Some(channel);
+        }
+        Ok(())
+    }
+
+    fn fetch_full_update(&self, channel: UpdateChannel) -> Result<Option<UpdateInfo>, CoreError> {
         let updater = self
             .app
             .updater_builder()
+            .endpoints(self.feed(channel).endpoints.clone())
+            .map_err(update_error)?
             .timeout(CHECK_TIMEOUT)
             .configure_client(|client| {
                 client
@@ -107,14 +167,15 @@ impl AppUpdater for DesktopUpdater {
         self.app.package_info().version.to_string()
     }
 
-    fn check(&self) -> Result<Option<UpdateInfo>, CoreError> {
+    fn check(&self, channel: UpdateChannel) -> Result<Option<UpdateInfo>, CoreError> {
         if self.cancellation.is_cancelled() {
             return Err(update_error("The engine is stopping."));
         }
-        if let Some(feed) = &self.feed {
-            feed.check_with(&self.cancellation, || self.fetch_full_update())
+        self.switch_to(channel)?;
+        if let Some(feed) = &self.feed(channel).conditional {
+            feed.check_with(&self.cancellation, || self.fetch_full_update(channel))
         } else {
-            self.fetch_full_update()
+            self.fetch_full_update(channel)
         }
     }
 
@@ -138,8 +199,10 @@ impl AppUpdater for DesktopUpdater {
             if matches!(&error, tauri_plugin_updater::Error::Network(message)
                 if message == "Download request failed with status: 404 Not Found")
             {
-                if let Some(feed) = &self.feed {
-                    feed.clear();
+                for feed in [&self.stable, &self.preview] {
+                    if let Some(feed) = &feed.conditional {
+                        feed.clear();
+                    }
                 }
                 CoreError::UpdateDownloadNotFound
             } else {

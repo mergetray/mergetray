@@ -20,6 +20,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
+import { pendingMessages, promptText, turnOf, unconfirmed } from "../lib/pendingMessages";
 import { arrived, isArriving } from "../lib/sessionLaunch";
 
 import { apiErrorOf, backend } from "../api";
@@ -44,8 +45,9 @@ import type { SessionTurn } from "../bindings/SessionTurn";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionState } from "../bindings/SessionState";
 import { plainText } from "../lib/markdown";
-import { absoluteDate, relativeTime } from "../lib/format";
+import { absoluteDate, relativeTime, shortDate, startsNewSitting } from "../lib/format";
 import { readStored, writeStored } from "../lib/storage";
+import { useToday } from "../lib/useToday";
 import {
   anyFailed,
   changeTotals,
@@ -241,10 +243,14 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
               ? current
               : { streaming, running };
           });
-          client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
-            old && !old.items.some((record) => record.itemId === event.record.itemId)
-              ? { ...old, items: [...old.items, event.record] }
-              : old,
+          client.setQueryData<{ items: SessionItemRecord[] }>(
+            key,
+            (old) =>
+              old && !old.items.some((record) => record.itemId === event.record.itemId)
+                ? { ...old, items: [...old.items, event.record] }
+                : old,
+            // The rest of the detail is as old as its last fetch.
+            { updatedAt: client.getQueryState(key)?.dataUpdatedAt ?? 0 },
           );
           break;
         case "changed":
@@ -437,9 +443,33 @@ function SessionContent({
   }, [sessionId]);
   const dispatch = useDispatch();
   const [{ draft, files, choice }, setComposer] = useSessionDraft(sessionId);
+  const sentMessages = useSyncExternalStore(pendingMessages.subscribe, () =>
+    pendingMessages.of(sessionId),
+  );
+  const sending = sentMessages.some((message) => message.acceptedAt === null);
+  const { data: transcript, dataUpdatedAt: fetchedAt } = detail;
+  const waiting = useMemo(
+    () =>
+      transcript === undefined
+        ? []
+        : unconfirmed(sentMessages, {
+            turns: transcript.turns,
+            items: transcript.items,
+            active: isActive(transcript.summary.session.state),
+            currentTurnId: transcript.summary.session.currentTurnId,
+            fetchedAt,
+          }),
+    [sentMessages, transcript, fetchedAt],
+  );
+  // Cleared together: a record that confirmed one steer must not confirm its twin.
+  const allConfirmed = transcript !== undefined && !sending && waiting.length === 0;
+  useEffect(() => {
+    if (allConfirmed) pendingMessages.clear(sessionId);
+  }, [allConfirmed, sentMessages, sessionId]);
   const lastTurn = detail.data?.turns.at(-1);
   const readyForSuggestion =
     !dispatch.isPending &&
+    waiting.length === 0 &&
     detail.data?.summary.session.state === "idle" &&
     detail.data.summary.session.endedAt === null &&
     lastTurn?.status === "completed" &&
@@ -551,6 +581,46 @@ function SessionContent({
     }
     return turns;
   }, [detail.data?.items]);
+  // Sent messages the transcript lacks, under the turn each belongs to. A
+  // follow-up's own turn can be reported before the message in it.
+  const { waitingByTurn, starting } = useMemo(() => {
+    const byTurn = new Map<string, SessionItemRecord[]>();
+    const unplaced: SessionItemRecord[] = [];
+    for (const message of waiting) {
+      const turnId =
+        transcript &&
+        turnOf(message, {
+          turns: transcript.turns,
+          items: transcript.items,
+          currentTurnId: transcript.summary.session.currentTurnId,
+        });
+      const record: SessionItemRecord = {
+        itemId: message.id,
+        turnId: turnId ?? message.id,
+        item: { type: "user_message", text: message.text },
+        completedAt: message.sentAt,
+      };
+      if (turnId === undefined) {
+        unplaced.push(record);
+      } else {
+        byTurn.set(turnId, [...(byTurn.get(turnId) ?? itemsByTurn.get(turnId) ?? []), record]);
+      }
+    }
+    const first = unplaced[0];
+    const starting: { turn: SessionTurn; records: SessionItemRecord[] } | null = first
+      ? {
+          turn: {
+            turnId: first.itemId,
+            status: "in_progress",
+            error: null,
+            startedAt: first.completedAt,
+            completedAt: null,
+          },
+          records: unplaced,
+        }
+      : null;
+    return { waitingByTurn: byTurn, starting };
+  }, [waiting, transcript, itemsByTurn]);
   const questionsByTurn = useMemo(() => {
     const turns = new Map<string, Approval[]>();
     for (const approval of detail.data?.approvals ?? []) {
@@ -662,6 +732,7 @@ function SessionContent({
   const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
   const observation = session.executionPolicy.kind === "observation";
   const active = isActive(session.state);
+  const queueHeld = detail.data.queuedMessages.some((queued) => queued.sendError !== null);
   const steerable = session.provider !== "antigravity";
   const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
 
@@ -684,37 +755,53 @@ function SessionContent({
   };
 
   const send = () => {
-    if (dispatch.isPending || (draft.trim() === "" && files.length === 0)) return;
+    if (dispatch.isPending || sending || (draft.trim() === "" && files.length === 0)) return;
     if (active && !steerable) {
       queue();
       return;
     }
     followLatest();
-    dispatch.mutate(
-      active
-        ? { type: "steer_session", sessionId, text: draft, files }
-        : {
-            type: "send_follow_up",
-            ...approvalChange,
-            sessionId,
-            text: draft,
-            files,
-            model: picked.model !== current.model ? picked.model : null,
-            effort: picked.effort !== current.effort ? picked.effort : null,
-          },
-      {
-        onSuccess: () => {
-          if (!active) rememberApproval(session.provider, approvalLevel);
-        },
-        onError: () => {
-          setComposer((value) => ({
-            draft: value.draft || draft,
-            files: value.files.length ? value.files : files,
-            choice: value.choice ?? choice,
-          }));
-        },
-      },
-    );
+    const steers = active ? session.currentTurnId : null;
+    const pendingId = pendingMessages.add(sessionId, {
+      text: promptText(draft, files),
+      steers,
+      known: new Set(
+        steers === null
+          ? detail.data.turns.map((turn) => turn.turnId)
+          : detail.data.items.map((record) => record.itemId),
+      ),
+    });
+    // The promise settles even after this view unmounts, unlike mutate's callbacks.
+    dispatch
+      .mutateAsync(
+        active
+          ? { type: "steer_session", sessionId, text: draft, files }
+          : {
+              type: "send_follow_up",
+              ...approvalChange,
+              sessionId,
+              text: draft,
+              files,
+              model: picked.model !== current.model ? picked.model : null,
+              effort: picked.effort !== current.effort ? picked.effort : null,
+            },
+      )
+      .then((outcome) => {
+        pendingMessages.accept(
+          sessionId,
+          pendingId,
+          outcome.type === "session_updated" ? outcome.session.currentTurnId : null,
+        );
+        if (!active) rememberApproval(session.provider, approvalLevel);
+      })
+      .catch(() => {
+        pendingMessages.remove(sessionId, pendingId);
+        setComposer((value) => ({
+          draft: value.draft || draft,
+          files: value.files.length ? value.files : files,
+          choice: value.choice ?? choice,
+        }));
+      });
     setComposer(() => ({ draft: "", files: [], choice: null }));
   };
 
@@ -774,9 +861,14 @@ function SessionContent({
             />
           )}
           <ol className="conversation">
-            {detail.data.turns.map((turn) => {
+            {detail.data.turns.map((turn, index, turns) => {
               const isCurrent = turn.turnId === session.currentTurnId;
+              const previous = turns[index - 1];
               const turnProps = {
+                showDate: startsNewSitting(
+                  previous ? (previous.completedAt ?? previous.startedAt) : null,
+                  turn.startedAt,
+                ),
                 attached: cardsByTurn.get(turn.turnId)?.attached,
                 outcome: cardsByTurn.get(turn.turnId)?.outcome,
                 onSendReply: sendReply,
@@ -790,13 +882,15 @@ function SessionContent({
                   (source) => source.type === "session_output" && source.turnId === turn.turnId,
                 ),
                 scroller,
-                records: itemsByTurn.get(turn.turnId) ?? EMPTY_RECORDS,
+                records:
+                  waitingByTurn.get(turn.turnId) ?? itemsByTurn.get(turn.turnId) ?? EMPTY_RECORDS,
                 questions: questionsByTurn.get(turn.turnId) ?? EMPTY_QUESTIONS,
                 active: active && isCurrent,
                 state: isCurrent ? session.state : ("idle" as const),
                 agent,
                 provider: session.provider,
                 hideError:
+                  starting === null &&
                   turn === detail.data.turns.at(-1) &&
                   turn.error === session.stateDetail &&
                   (session.state === "failed" || session.state === "interrupted"),
@@ -812,6 +906,31 @@ function SessionContent({
                 </li>
               );
             })}
+            {starting !== null && (
+              <li>
+                <ConversationTurn
+                  showDate={startsNewSitting(
+                    lastTurn ? (lastTurn.completedAt ?? lastTurn.startedAt) : null,
+                    starting.turn.startedAt,
+                  )}
+                  onSendReply={undefined}
+                  turn={starting.turn}
+                  sessionId={sessionId}
+                  streamId={session.streamId}
+                  readable={false}
+                  unread={false}
+                  scroller={scroller}
+                  records={starting.records}
+                  questions={EMPTY_QUESTIONS}
+                  live={EMPTY_LIVE}
+                  active
+                  state="starting"
+                  agent={agent}
+                  provider={session.provider}
+                  hideError={false}
+                />
+              </li>
+            )}
           </ol>
           {detail.data.refillResumeAt !== null && (
             <div role="status">
@@ -828,7 +947,8 @@ function SessionContent({
               </Button>
             </div>
           )}
-          {session.stateDetail !== null &&
+          {starting === null &&
+            session.stateDetail !== null &&
             (session.state === "failed" || session.state === "interrupted") && (
               <SessionFailureNotice
                 provider={session.provider}
@@ -864,22 +984,7 @@ function SessionContent({
       </div>
 
       <div className="session-footer">
-        {pending.length > 0 && (
-          <div className="session-pending">
-            {pending.map((approval) =>
-              approval.kind === "question" ? (
-                <QuestionCard key={approval.id} approval={approval} agent={agent} />
-              ) : (
-                <ApprovalCard
-                  key={approval.id}
-                  approval={approval}
-                  agent={agent}
-                  canApproveForSession={codex || session.provider === "antigravity"}
-                />
-              ),
-            )}
-          </div>
-        )}
+        <PendingApprovals session={session} approvals={pending} />
 
         {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
 
@@ -897,14 +1002,32 @@ function SessionContent({
             {detail.data.queuedMessages.map((queued) => (
               <div className="queued-message" key={queued.id}>
                 <span className="queued-message-badge">
-                  {active || (session.state === "idle" && session.endedAt === null)
-                    ? "Queued"
-                    : "Queued · paused"}
+                  {queued.sendError !== null
+                    ? "Held"
+                    : !queueHeld &&
+                        (active || (session.state === "idle" && session.endedAt === null))
+                      ? "Queued"
+                      : "Queued · paused"}
                 </span>
                 <span className="queued-message-text">
                   {queued.text ||
                     `${String(queued.files.length)} attached file${queued.files.length === 1 ? "" : "s"}`}
                 </span>
+                {queued.sendError !== null && !active && session.endedAt === null && (
+                  <Button
+                    size="compact"
+                    disabled={dispatch.isPending}
+                    onClick={() => {
+                      dispatch.mutate({
+                        type: "send_queued_message",
+                        sessionId,
+                        messageId: queued.id,
+                      });
+                    }}
+                  >
+                    Send again
+                  </Button>
+                )}
                 <button
                   type="button"
                   className="queued-message-remove"
@@ -920,6 +1043,9 @@ function SessionContent({
                 >
                   ×
                 </button>
+                {queued.sendError !== null && (
+                  <p className="queued-message-error">{queued.sendError}</p>
+                )}
               </div>
             ))}
           </div>
@@ -961,8 +1087,10 @@ function SessionContent({
                 : `Queue for ${agentLabel ?? agent}`
               : "Send follow-up"
           }
-          disabled={dispatch.isPending}
-          submitting={dispatch.isPending && dispatch.variables.type !== "interrupt_session"}
+          disabled={dispatch.isPending || sending}
+          submitting={
+            sending || (dispatch.isPending && dispatch.variables.type !== "interrupt_session")
+          }
           interrupting={dispatch.isPending && dispatch.variables.type === "interrupt_session"}
           allowDefault={false}
           hideOptions={hideOptions}
@@ -1030,7 +1158,10 @@ const ConversationTurn = memo(function ConversationTurn({
   attached,
   outcome,
   onSendReply,
+  showDate,
 }: {
+  /** Date the turn: off when it follows closely on the one before. */
+  showDate: boolean;
   /** Shown under the prompt: the comments an addressing run was given. */
   attached?: ReactNode;
   /** Shown after the reply: what a review round found. */
@@ -1195,9 +1326,7 @@ const ConversationTurn = memo(function ConversationTurn({
       className="conversation-turn"
       aria-label={`Turn started ${absoluteDate(turn.startedAt)}`}
     >
-      <time className="turn-date" dateTime={new Date(turn.startedAt).toISOString()}>
-        {absoluteDate(turn.startedAt)}
-      </time>
+      {showDate && <StartTime at={turn.startedAt} />}
       {prompts.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
       ))}
@@ -1318,12 +1447,15 @@ const ConversationTurn = memo(function ConversationTurn({
           )}
         </ol>
       </Disclosure>
-      {output.map((record) => (
+      {output.map((record, index) => (
         <TranscriptItem
           key={record.itemId}
           item={record.item}
           agent={agent}
           onSendReply={onSendReply}
+          // The last answer carries when the turn finished.
+          finishedAt={index === output.length - 1 ? turn.completedAt : null}
+          startedAt={turn.startedAt}
         />
       ))}
       {outcome}
@@ -1332,14 +1464,40 @@ const ConversationTurn = memo(function ConversationTurn({
       {turn.error && !hideError && (
         <SessionFailureNotice tone="danger" provider={provider} error={turn.error} />
       )}
-      {turn.completedAt !== null && (
-        <time className="turn-date" dateTime={new Date(turn.completedAt).toISOString()}>
-          Finished {absoluteDate(turn.completedAt)}
-        </time>
+      {output.length === 0 && turn.completedAt !== null && (
+        <TurnTime className="turn-finished" at={turn.completedAt} reference={turn.startedAt} />
       )}
     </section>
   );
 });
+
+/** When a turn started, dated unless it's today. */
+function StartTime({ at }: { at: number }) {
+  // Re-renders at midnight, so yesterday's stamps gain their date.
+  const today = useToday();
+  return <TurnTime className="turn-date" at={at} reference={today} />;
+}
+
+/**
+ * A short stamp with the full date on hover. It drops the date when `at` is
+ * on the same day as `reference`: today for a start, the turn's start for a
+ * finish, so a reply never repeats the date its turn already shows.
+ */
+function TurnTime({
+  at,
+  reference,
+  className,
+}: {
+  at: number;
+  reference: number;
+  className: string;
+}) {
+  return (
+    <time className={className} dateTime={new Date(at).toISOString()} title={absoluteDate(at)}>
+      {shortDate(at, reference)}
+    </time>
+  );
+}
 
 function isToolEntry(entry: { item?: SessionItem; question?: Approval }): boolean {
   return (
@@ -1383,6 +1541,35 @@ function DiffCounts({ totals }: { totals: Pick<ChangeTotals, "additions" | "dele
       )}
       {totals.deletions > 0 && <span className="diff-delete">−{totals.deletions}</span>}
     </span>
+  );
+}
+
+/** A session's open approvals and questions, answered in place. */
+export function PendingApprovals({
+  session,
+  approvals,
+}: {
+  session: Session;
+  approvals: readonly Approval[];
+}) {
+  if (approvals.length === 0) return null;
+  const agent = SESSION_PROVIDERS[session.provider].name;
+  const canApproveForSession = session.provider === "codex" || session.provider === "antigravity";
+  return (
+    <div className="session-pending">
+      {approvals.map((approval) =>
+        approval.kind === "question" ? (
+          <QuestionCard key={approval.id} approval={approval} agent={agent} />
+        ) : (
+          <ApprovalCard
+            key={approval.id}
+            approval={approval}
+            agent={agent}
+            canApproveForSession={canApproveForSession}
+          />
+        ),
+      )}
+    </div>
   );
 }
 
@@ -1668,9 +1855,15 @@ const TranscriptItem = memo(function TranscriptItem({
   live = false,
   openStorageKey,
   onSendReply,
+  finishedAt = null,
+  startedAt,
 }: {
   item: SessionItem;
   onSendReply?: ((text: string) => void) | undefined;
+  /** When the turn finished, shown after this answer's actions. */
+  finishedAt?: number | null;
+  /** When the turn started: the finish time is dated only if it's another day. */
+  startedAt?: number;
   agent: string;
   live?: boolean;
   openStorageKey?: string;
@@ -1720,6 +1913,13 @@ const TranscriptItem = memo(function TranscriptItem({
                 >
                   Send to session
                 </Button>
+              )}
+              {finishedAt !== null && (
+                <TurnTime
+                  className="reply-time"
+                  at={finishedAt}
+                  reference={startedAt ?? finishedAt}
+                />
               )}
             </CopyMessage>
           )}

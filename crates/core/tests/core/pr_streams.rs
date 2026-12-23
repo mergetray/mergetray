@@ -548,7 +548,7 @@ fn sync_marks_pull_request_streams_done_and_wakes_them_only_when_needed() {
         h.readiness_of(stream),
         (
             ReadinessCategory::NeedsYou,
-            format!("#{number} merged into main: archive the stream")
+            "Read pull request updates".to_owned()
         )
     );
 

@@ -1351,6 +1351,7 @@ fn failed_remote_action_notifies_host_and_remote_observers() {
             request: Box::new(Request::Dispatch {
                 action: Box::new(Action::StopPreview {
                     stream_id: StreamId::generate(),
+                    server_id: None,
                     teardown_command: None,
                 }),
             }),

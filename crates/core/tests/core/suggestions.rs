@@ -155,7 +155,7 @@ fn finished_build_auto_advances_to_review_and_respects_manual_move_back() {
     assert_ne!(after.stream_workflow.current, Some(Stage::Planning));
     assert_eq!(after.attached_workflow.now.as_deref(), Some("Agent review"));
     let run = after.attached_workflow.run.unwrap();
-    assert_eq!(run.state, StreamRunState::NeedsYou);
+    assert_eq!(run.state(), StreamRunState::NeedsYou);
     assert!(after.attached_workflow.review_suggestion.is_none());
     // Build step records the manual session so Same session as Build works later.
     let build_step = run

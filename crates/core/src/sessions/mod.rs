@@ -331,6 +331,9 @@ pub struct QueuedMessage {
     pub id: String,
     pub text: String,
     pub files: Vec<String>,
+    /// Why the last attempt to send it failed. It then waits for a person to
+    /// send it again or remove it.
+    pub send_error: Option<String>,
     pub created_at: Timestamp,
 }
 

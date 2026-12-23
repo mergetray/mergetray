@@ -959,7 +959,7 @@ it("undocks a panel into a window of its own", async () => {
     await settle(50);
     expect(opened).toHaveBeenCalledOnce();
     expect(String(opened.mock.calls[0]?.[0])).toMatch(
-      /\/popout\.html\?window=[\w-]+&from=main&left=-?\d+&top=-?\d+$/,
+      /\/popout\.html\?window=[\w-]+&from=main&units=page&left=-?\d+&top=-?\d+$/,
     );
     // A window that doesn't open leaves the panel where it was.
     expect(

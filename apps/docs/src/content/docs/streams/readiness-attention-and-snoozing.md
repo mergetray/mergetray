@@ -15,7 +15,7 @@ New streams start in Planning. Choose **Build it** to start implementation, or *
 | --- | --- |
 | Needs you | There’s an action for you or something unread to look at. Open the stream to see which. |
 | Working | Work is running. You can check progress or move on to another stream. |
-| Waiting | The next step belongs elsewhere, such as a requested review. |
+| Waiting | The next step belongs elsewhere, such as running checks or a requested review. A bold title means an agent’s reply is unread. |
 | Idle | There’s no current action or running work driving the stream. You can still start another session. |
 
 A Done stream leaves the inbox, even when something in it is still unread. It comes back to **Needs you** only if something new happens after you mark it Done, or after a workflow archives it.

@@ -257,14 +257,11 @@ fn your_own_pull_request_gets_a_comment_review_and_sync_posts_it() {
     let _review = f.review(&head, &[]);
 
     let _report = f.h.core.sync_pull_requests();
-    // Its approval counts while the head it reviewed is the head.
+    // Agent approved, but GitHub still requires a person's review and no one is asked.
     let readiness = rule(&f);
     assert_eq!(
         (readiness.rule, readiness.next_action.as_str()),
-        (
-            RuleId::PrReadyToMerge,
-            "#1 · agent approved, checks passing"
-        )
+        (RuleId::PrReviewNotRequested, "Request review on #1")
     );
 
     let reviews = f.h.github.reviews.lock().unwrap().clone();
@@ -373,4 +370,116 @@ fn resolving_one_finding_keeps_same_text_at_another_line_open() {
             .unwrap()
             .resolved
     );
+}
+
+fn reopen_with_git_counter(f: &mut Fixture) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let log = f.h.worktrees.path().join("git-invocations.log");
+    let bin_dir = f.h.worktrees.path().join("counting-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let wrapper = bin_dir.join("git");
+    let mut core_deps = deps(f.h.github.clone(), f.h.clock.clone(), f.h.worktrees.path());
+    let real_git = core_deps.tools.git_path().unwrap().to_path_buf();
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
+    let mut wrapped_tools = ToolPaths::from_path_env(&path_env, PathSource::Fallback, None);
+    wrapped_tools.isolate_git_config();
+    wrapped_tools.gh = None;
+    wrapped_tools.codex.clone_from(&core_deps.tools.codex);
+    wrapped_tools.claude.clone_from(&core_deps.tools.claude);
+    wrapped_tools.agy.clone_from(&core_deps.tools.agy);
+    wrapped_tools.pi.clone_from(&core_deps.tools.pi);
+    wrapped_tools.tailscale = None;
+    core_deps.tools = wrapped_tools;
+    tasks::release(&mut f.h);
+    f.h.core = Arc::new(Core::open(&f.database, core_deps).unwrap());
+    log
+}
+
+fn git_invocation_count(log: &Path) -> usize {
+    std::fs::read_to_string(log).map_or(0, |s| s.lines().count())
+}
+
+#[test]
+fn unpushed_local_review_does_not_recheck_git_tree_every_sync_tick() {
+    let mut f = fixture("agent-review-unpushed");
+    let log = reopen_with_git_counter(&mut f);
+    let path = PathBuf::from(f.h.environment(f.stream).path);
+
+    // Make a local unpushed commit that changes the tree, then record a
+    // completed local review of that unpushed tree.
+    std::fs::write(path.join("local-fix.txt"), "unpushed fix\n").unwrap();
+    git(&path, &["add", "local-fix.txt"]);
+    git(&path, &["commit", "-m", "Local unpushed fix"]);
+    let head2 = git_output(&path, &["rev-parse", "HEAD"]);
+    let _review = f.review(&head2, &[]);
+
+    // First sync_due checks the tree against head1, sees a mismatch, and waits quietly.
+    let first = f.h.core.sync_due();
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+    let first_git_calls = git_invocation_count(&log);
+    assert!(
+        first_git_calls >= 4,
+        "expected first unpushed check to invoke git (got {first_git_calls})"
+    );
+
+    // Subsequent 5-second sync_due ticks for the same (review, head1) must not spawn git again.
+    std::fs::write(&log, "").unwrap();
+    let second = f.h.core.sync_due();
+    let third = f.h.core.sync_due();
+    assert!(second.errors.is_empty(), "{second:?}");
+    assert!(third.errors.is_empty(), "{third:?}");
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+    let idle_git_calls = git_invocation_count(&log);
+    assert_eq!(
+        idle_git_calls, 0,
+        "repeated sync_due ticks for an unpushed review spawned git {idle_git_calls} times"
+    );
+
+    // Once the commit is pushed (GitHub head_sha updates to head2), the next sync posts it.
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha.clone_from(&head2));
+    let pull_request_id = f.h.detail(f.stream).pull_request.unwrap().id;
+    let _refreshed =
+        f.h.dispatch(Action::RefreshPullRequest { pull_request_id })
+            .unwrap();
+    let posted = f.h.core.sync_due();
+    assert!(posted.errors.is_empty(), "{posted:?}");
+    assert_eq!(f.h.github.reviews.lock().unwrap().len(), 1);
+    assert_eq!(f.posted(), [(true, head2)]);
+}
+
+#[test]
+fn new_local_review_on_same_head_is_checked_after_earlier_mismatch() {
+    let f = fixture("agent-review-new-review-same-head");
+    let head1 = f.head();
+    let path = PathBuf::from(f.h.environment(f.stream).path);
+
+    // First review was taken on a dirty/unpushed tree -> mismatches head1.
+    std::fs::write(path.join("unpushed.txt"), "draft\n").unwrap();
+    git(&path, &["add", "unpushed.txt"]);
+    let _mismatched = f.review(&head1, &[]);
+    let first = f.h.core.sync_due();
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+
+    // Revert the unpushed change and complete a fresh review of head1's actual tree.
+    git(&path, &["reset", "--hard", "HEAD"]);
+    f.h.clock.advance_millis(1_000);
+    let _matching = f.review(&head1, &[]);
+    let second = f.h.core.sync_due();
+    assert!(second.errors.is_empty(), "{second:?}");
+    assert_eq!(f.h.github.reviews.lock().unwrap().len(), 1);
+    assert_eq!(f.posted(), [(true, head1)]);
 }

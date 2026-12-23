@@ -285,13 +285,20 @@ pub enum Action {
         repository_id: RepositoryId,
         launch_command: String,
         checks_command: String,
-        /// Actions logged before previews existed had none.
-        #[serde(default)]
-        preview_command: String,
-        #[serde(default)]
-        preview_teardown_command: String,
-        #[serde(default)]
-        preview_url: String,
+    },
+    /// Replace the repository's servers: the commands that serve its web
+    /// pages in Design. Servers keep their ids by id, then by name.
+    SetRepositoryServers {
+        repository_id: RepositoryId,
+        servers: Vec<crate::previews::ServerSpec>,
+    },
+    /// Start an agent session, in a new stream, that works out the
+    /// repository's servers again and saves them after approval.
+    RediscoverPreviewServers {
+        repository_id: RepositoryId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
     },
     SetRepositoryAgentConfigTrust {
         repository_id: RepositoryId,
@@ -548,7 +555,9 @@ pub enum Action {
         work_type: String,
     },
     /// Link another external source to an existing stream, such as a second
-    /// issue that will be solved in the same pull request.
+    /// issue that will be solved in the same pull request. The first issue a
+    /// person links moves a stream that hasn't started work to the issue's
+    /// repository, when it's registered.
     LinkSource {
         stream_id: StreamId,
         source: SourceInput,
@@ -619,9 +628,19 @@ pub enum Action {
     CloseTerminal {
         terminal_id: TerminalId,
     },
-    /// Stop this stream's preview and tear down resources it owns.
+    /// Start one of the repository's servers in the stream.
+    StartPreview {
+        stream_id: StreamId,
+        server_id: crate::ids::ServerId,
+        rows: u16,
+        cols: u16,
+    },
+    /// Stop a server in this stream and tear down resources it owns. Without
+    /// a server (as logged before servers), every one the stream runs.
     StopPreview {
         stream_id: StreamId,
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
         /// A person's correction to this preview's saved cleanup command.
         #[serde(default)]
         teardown_command: Option<String>,
@@ -744,9 +763,12 @@ pub enum Action {
         session_id: SessionId,
         message_id: String,
     },
-    /// Send the next queued message once the session is idle. Runner only.
+    /// Send a queued message once the session isn't busy. The runner sends the
+    /// next one (no `message_id`) and tries it once; after a failed send, a
+    /// person names the held message to send it again.
     SendQueuedMessage {
         session_id: SessionId,
+        message_id: Option<String>,
     },
     InterruptSession {
         session_id: SessionId,
@@ -1296,6 +1318,8 @@ impl Action {
             | Self::RegisterRepository { .. }
             | Self::RemoveRepository { .. }
             | Self::SetRepositoryCommands { .. }
+            | Self::SetRepositoryServers { .. }
+            | Self::RediscoverPreviewServers { .. }
             | Self::SetRepositoryAgentConfigTrust { .. }
             | Self::SetRepositoryExcludedFiles { .. }
             | Self::CreateStream { .. }
@@ -1347,6 +1371,7 @@ impl Action {
             | Self::OpenTerminal { .. }
             | Self::RunRepositoryCommand { .. }
             | Self::CloseTerminal { .. }
+            | Self::StartPreview { .. }
             | Self::StopPreview { .. }
             | Self::EditPageStyles { .. }
             | Self::SetUpPreview { .. }

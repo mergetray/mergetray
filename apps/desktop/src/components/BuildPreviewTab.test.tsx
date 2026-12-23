@@ -5,22 +5,38 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { backend } from "../api";
 import { mockBackend } from "../api/mock";
-import type { StreamPreview } from "../bindings/StreamPreview";
+import type { Approval } from "../bindings/Approval";
+import type { ServerState } from "../bindings/ServerState";
+import type { SessionDetail } from "../bindings/SessionDetail";
+import type { StreamPreviews } from "../bindings/StreamPreviews";
 import { canvasAddress } from "../lib/previewCanvas";
 import { BuildPreviewTab } from "./BuildPreviewTab";
 
 const origin = "http://localhost:5173";
 const mutate = vi.hoisted(() => vi.fn());
-let preview: StreamPreview | undefined = {
+const server = {
+  id: "server",
+  name: "Web app",
+  command: "pnpm dev",
+  teardownCommand: "",
+  url: "",
+};
+const previews = (
+  state: ServerState,
+  setup: StreamPreviews["setup"] = { state: "ready", rediscovering: null },
+): StreamPreviews => ({ setup, servers: [{ server, archived: false, state }] });
+let preview: StreamPreviews | undefined = previews({
   state: "running",
   terminalId: "preview",
   url: `${origin}/`,
-};
+});
+let setupSession: SessionDetail | undefined;
 vi.mock("../api/queries", () => ({
-  useStreamPreview: () => ({
+  useStreamPreviews: () => ({
     data: preview,
   }),
   useDispatch: () => ({ mutate, isPending: false, isError: false }),
+  useSessionDetail: () => ({ data: setupSession }),
 }));
 
 afterEach(() => {
@@ -28,7 +44,88 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   mutate.mockClear();
-  preview = { state: "running", terminalId: "preview", url: `${origin}/` };
+  preview = previews({ state: "running", terminalId: "preview", url: `${origin}/` });
+  setupSession = undefined;
+});
+
+it("shows the setup agent's pending approval while the preview is being set up", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const stream = (await mockBackend.listStreams())[0];
+  if (!stream) throw new Error("Expected a preview stream");
+  const detail = await mockBackend.streamDetail(stream.stream.id);
+  const session = (
+    await Promise.all(
+      (await mockBackend.listStreams()).map((each) => mockBackend.streamDetail(each.stream.id)),
+    )
+  ).flatMap((each) => each.sessions)[0];
+  if (!session) throw new Error("Expected a session");
+  const base = await mockBackend.sessionDetail(session.session.id);
+  const approval = (reason: string, status: Approval["status"]): Approval => ({
+    id: crypto.randomUUID(),
+    sessionId: session.session.id,
+    turnId: "turn",
+    kind: "workflow_change",
+    status,
+    decision: status === "pending" ? null : "accept",
+    request: {
+      itemId: "preview-setup",
+      command: "pnpm dev",
+      cwd: null,
+      reason,
+      permissions: null,
+      configuration: null,
+      path: null,
+      copiedPath: null,
+      questions: [],
+    },
+    createdAt: 0,
+    resolvedAt: status === "pending" ? null : 1,
+  });
+  setupSession = {
+    ...base,
+    approvals: [
+      approval("Save preview command for app?", "pending"),
+      approval("Mark preview unavailable for app?", "accepted"),
+    ],
+  };
+  preview = previews(
+    { state: "stopped", terminalId: null },
+    { state: "setting_up", streamId: stream.stream.id, sessionId: session.session.id },
+  );
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const render = () => {
+    act(() => {
+      root.render(
+        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
+      );
+    });
+  };
+  const cards = () =>
+    [...host.querySelectorAll(".preview-approvals .approval strong")].map((c) => c.textContent);
+  try {
+    render();
+    expect(cards()).toEqual(["Save preview command for app?"]);
+
+    // Nothing pending: no empty box taking up the tab's gap.
+    setupSession = { ...setupSession, approvals: setupSession.approvals.slice(1) };
+    render();
+    expect(host.querySelector(".preview-approvals")).toBeNull();
+
+    // Once setup is over, the cards go even if the session still has one.
+    setupSession = {
+      ...setupSession,
+      approvals: [approval("Save preview command for app?", "pending")],
+    };
+    preview = previews({ state: "stopped", terminalId: null });
+    render();
+    expect(host.querySelector(".preview-approvals")).toBeNull();
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
+  }
 });
 
 it("tracks frame navigation and reloads the current page without remounting it", async () => {
@@ -86,10 +183,11 @@ it("tracks frame navigation and reloads the current page without remounting it",
     });
     expect(mutate).toHaveBeenCalledWith({
       type: "stop_preview",
+      serverId: "server",
       teardownCommand: null,
       streamId: detail.summary.stream.id,
     });
-    preview = { state: "stopped", terminalId: null };
+    preview = previews({ state: "stopped", terminalId: null });
     act(() => {
       root.render(
         <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
@@ -100,23 +198,46 @@ it("tracks frame navigation and reloads the current page without remounting it",
     expect(power()).toBe(stop);
     expect(says()).toBe("Start");
     expect(stop.disabled).toBe(false);
-    const emptyStart = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent.includes("Start the preview"),
+    // The servers are listed, each with its own Start.
+    expect(host.querySelector(".server-list")?.textContent).toContain("pnpm dev");
+    const rowStart = [...host.querySelectorAll<HTMLButtonElement>(".server-list button")].find(
+      (b) => b.textContent === "Start",
     );
-    expect(emptyStart).toBeDefined();
-
-    preview = {
-      state: "setting_up",
+    act(() => {
+      rowStart?.click();
+    });
+    expect(mutate).toHaveBeenLastCalledWith({
+      type: "start_preview",
+      serverId: "server",
       streamId: detail.summary.stream.id,
-      sessionId: "setup-session",
-    };
+      rows: 24,
+      cols: 100,
+    });
+
+    // While an agent works the servers out again, the saved ones still start.
+    const openSession = vi.fn();
+    preview = previews(
+      { state: "stopped", terminalId: null },
+      {
+        state: "ready",
+        rediscovering: { streamId: detail.summary.stream.id, sessionId: "setup-session" },
+      },
+    );
     act(() => {
       root.render(
-        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
+        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={openSession} />,
       );
     });
     expect(says()).toBe("Start");
-    expect(power()?.disabled).toBe(true);
+    expect(power()?.disabled).toBe(false);
+    expect(host.querySelector(".server-list")).not.toBeNull();
+    const showSession = [...host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Show session",
+    );
+    act(() => {
+      showSession?.click();
+    });
+    expect(openSession).toHaveBeenCalledWith("setup-session");
   } finally {
     act(() => {
       root.unmount();
@@ -135,6 +256,7 @@ it("always shows the page on the canvas", async () => {
       return Promise.resolve();
     }),
     place: vi.fn(() => Promise.resolve()),
+    veil: vi.fn(() => Promise.resolve()),
     go: vi.fn(() => Promise.resolve()),
     url: () => Promise.resolve(location),
     close: vi.fn(() => Promise.resolve()),

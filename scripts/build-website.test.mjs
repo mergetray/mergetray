@@ -124,6 +124,7 @@ test("finalizeHtmlPages redirects top-level /demo/ visits, marks demo noindex, a
     const home = await readFile(join(tempDir, "index.html"), "utf8");
     assert.match(home, /import\("\/plausible\.js"\)/);
     assert.match(home, /fileDownloads:\s*true/);
+    assert.match(home, /outboundLinks:\s*true/);
     assert.doesNotMatch(home, /noindex/);
     assert.doesNotMatch(home, /location\.replace/);
 

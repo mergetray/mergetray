@@ -147,6 +147,8 @@ impl Action {
             | Action::RegisterRepository { .. }
             | Action::RemoveRepository { .. }
             | Action::SetRepositoryCommands { .. }
+            | Action::SetRepositoryServers { .. }
+            | Action::RediscoverPreviewServers { .. }
             | Action::SetRepositoryAgentConfigTrust { .. }
             | Action::SetRepositoryExcludedFiles { .. }
             | Action::SuggestSessionFollowUp { .. }
@@ -205,6 +207,7 @@ impl Action {
             | Action::UseLocalCheckout { stream_id, .. }
             | Action::ReleaseEnvironment { stream_id, .. }
             | Action::RunRepositoryCommand { stream_id, .. }
+            | Action::StartPreview { stream_id, .. }
             | Action::OpenTerminal { stream_id, .. }
             | Action::SetUpPreview { stream_id, .. }
             | Action::StartAgentTask { stream_id, .. }
@@ -266,11 +269,15 @@ impl Action {
             | Action::ExpireWorkflow { .. }
             | Action::ExpireWorkflowRun { .. }
             | Action::AdvanceWorkflowRun { .. }
-            | Action::ResumeAfterRefill { .. }
-            | Action::SendQueuedMessage { .. } => Policy {
+            | Action::ResumeAfterRefill { .. } => Policy {
                 automation: true,
                 denial: "Only the automation runner can take this action.",
                 human: false,
+                ..HUMAN
+            },
+            Action::SendQueuedMessage { .. } => Policy {
+                automation: true,
+                denial: "Only a person or the automation runner can send a queued message.",
                 ..HUMAN
             },
             Action::AnswerWorkflowReview { .. } => Policy {
@@ -1153,7 +1160,7 @@ pub(crate) fn stream_run_uses_full_access(
     conn: &rusqlite::Connection,
     run: &crate::workflows::attached::StreamRun,
 ) -> Result<bool, CoreError> {
-    if let Some(agent) = &run.agent {
+    if let Some(agent) = run.agent() {
         if agent
             .approval_level
             .is_some_and(crate::sessions::ApprovalLevel::is_full_access)

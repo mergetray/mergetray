@@ -51,21 +51,44 @@ fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port() == b.port()
 }
 
-/// The query's `left` and `top`, in logical pixels: from the content of the
-/// window named by `from`, or from the screen's top left without one.
-fn requested_spot(url: &Url) -> Option<(Option<String>, f64, f64)> {
-    let mut from = None;
+/// What a `window.open` from the dock asks for, in points.
+#[derive(Debug, Default)]
+struct Requested {
+    /// The window `spot` is measured from, or the screen without one.
+    from: Option<String>,
+    /// The content's top left: from `from`'s content, or the screen's top left.
+    spot: Option<(f64, f64)>,
+    /// The content's size.
+    size: Option<(f64, f64)>,
+}
+
+/// Reads the query's `from`, `left`, and `top`, and the features' size,
+/// converting to points at the app's `zoom`. `units=page` marks the size as
+/// measured in the page (a panel being undocked), where CSS pixels scale with
+/// the zoom; so is a spot inside `from`. A spot on the screen came from
+/// [`window_under_pointer`] or a saved place, and a saved size from
+/// [`place_of`], so those are points already.
+fn requested(url: &Url, size: Option<(f64, f64)>, zoom: f64) -> Requested {
+    let mut asked = Requested::default();
     let mut left = None;
     let mut top = None;
+    let mut in_page = false;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
-            "from" => from = Some(value.into_owned()),
+            "from" => asked.from = Some(value.into_owned()),
             "left" => left = value.parse::<f64>().ok(),
             "top" => top = value.parse::<f64>().ok(),
+            "units" => in_page = value == "page",
             _ => {}
         }
     }
-    Some((from, left?, top?))
+    let spot_scale = if asked.from.is_some() { zoom } else { 1.0 };
+    asked.spot = left
+        .zip(top)
+        .map(|(left, top)| (left * spot_scale, top * spot_scale));
+    let size_scale = if in_page { zoom } else { 1.0 };
+    asked.size = size.map(|(width, height)| (width * size_scale, height * size_scale));
+    asked
 }
 
 /// The window's id: the one the dock chose, so the interface can name the
@@ -86,12 +109,12 @@ fn window_id(url: &Url) -> String {
 /// opens on the same display, or where it was dropped on the desktop.
 /// `WebKit` reports the `window.open` position bottom-up on macOS, so it isn't
 /// used.
-fn requested_position(app: &AppHandle, url: &Url) -> Option<(f64, f64)> {
-    let (from, left, top) = requested_spot(url)?;
-    let Some(from) = from else {
+fn requested_position(app: &AppHandle, asked: &Requested) -> Option<(f64, f64)> {
+    let (left, top) = asked.spot?;
+    let Some(from) = &asked.from else {
         return Some((left, top));
     };
-    let window = app.get_window(&from)?;
+    let window = app.get_window(from)?;
     let scale = window.scale_factor().ok()?;
     let origin = window.inner_position().ok()?.to_logical::<f64>(scale);
     Some((origin.x + left, origin.y + top))
@@ -250,8 +273,14 @@ fn report_place(app: &AppHandle, label: &str) {
     }
 }
 
+/// A spot `x`, `y` points into a window's content, in the CSS pixels of its
+/// page at the app's `zoom`.
+fn page_point(x: f64, y: f64, zoom: f64) -> (f64, f64) {
+    (x / zoom, y / zoom)
+}
+
 /// Which of the app's windows is under the pointer, and where in it, in
-/// logical pixels from its content. Without one, `x` and `y` are the pointer's
+/// CSS pixels from its page. Without one, `x` and `y` are the pointer's
 /// place on the screen.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -286,10 +315,11 @@ pub(crate) async fn window_under_pointer(app: AppHandle) -> Result<PointerSpot, 
         let y = cursor.y - f64::from(origin.y);
         if x >= 0.0 && y >= 0.0 && x < f64::from(size.width) && y < f64::from(size.height) {
             let scale = window.scale_factor().map_err(failed)?;
+            let (x, y) = page_point(x / scale, y / scale, crate::zoom::current(&app));
             return Ok(PointerSpot {
                 window: Some(label),
-                x: x / scale,
-                y: y / scale,
+                x,
+                y,
             });
         }
     }
@@ -338,11 +368,16 @@ pub(crate) fn open(
     // A missing, empty, or tiny size (a panel hidden when it was undocked,
     // or a window saved with no size) opens at the default size instead, so
     // the window is never too small to see.
-    let (width, height) = panel_size(features.size().map(|size| (size.width, size.height)));
+    let asked = requested(
+        &url,
+        features.size().map(|size| (size.width, size.height)),
+        crate::zoom::current(app),
+    );
+    let (width, height) = panel_size(asked.size);
     // A saved place on a display that's gone, or with too little of the
     // window on a display, opens at the default place instead, rather than
     // off the screen.
-    let position = requested_position(app, &url)
+    let position = requested_position(app, &asked)
         .filter(|&(x, y)| usable_on_a_display(x, y, width, height, &displays(app)));
     let label = format!("{LABEL_PREFIX}{}", window_id(&url));
     // After the features, so this size replaces theirs.
@@ -357,6 +392,8 @@ pub(crate) fn open(
     let built = builder.title("").build();
     match built {
         Ok(window) => {
+            // At the app's zoom, like every other window.
+            crate::zoom::apply_to(app, window.as_ref());
             let app = app.clone();
             window.on_window_event(move |event| {
                 if matches!(event, WindowEvent::CloseRequested { .. }) {
@@ -380,9 +417,56 @@ pub(crate) fn open(
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_HEIGHT, DEFAULT_WIDTH, Display, MIN_HEIGHT, MIN_WIDTH, panel_size, place_from,
-        title_bar_on_a_display, usable_on_a_display,
+        DEFAULT_HEIGHT, DEFAULT_WIDTH, Display, MIN_HEIGHT, MIN_WIDTH, page_point, panel_size,
+        place_from, requested, title_bar_on_a_display, usable_on_a_display,
     };
+    use tauri::Url;
+
+    fn url(query: &str) -> Url {
+        Url::parse(&format!("http://localhost:1420/popout.html?{query}")).unwrap()
+    }
+
+    #[test]
+    fn undocking_from_a_zoomed_window_converts_the_panels_place_to_points() {
+        let asked = requested(
+            &url("window=a&from=main&left=100&top=50&units=page"),
+            Some((400.0, 300.0)),
+            1.5,
+        );
+        assert_eq!(asked.from.as_deref(), Some("main"));
+        assert_eq!(asked.spot, Some((150.0, 75.0)));
+        assert_eq!(asked.size, Some((600.0, 450.0)));
+    }
+
+    #[test]
+    fn a_panel_dropped_on_the_desktop_keeps_its_screen_spot_but_scales_its_size() {
+        // The spot comes from `window_under_pointer`, already in points.
+        let asked = requested(
+            &url("window=a&left=900&top=400&units=page"),
+            Some((400.0, 300.0)),
+            1.5,
+        );
+        assert_eq!(asked.from, None);
+        assert_eq!(asked.spot, Some((900.0, 400.0)));
+        assert_eq!(asked.size, Some((600.0, 450.0)));
+    }
+
+    #[test]
+    fn a_saved_window_reopens_where_it_was_at_any_zoom() {
+        // Saved places are measured in points already.
+        let asked = requested(&url("window=a&left=900&top=400"), Some((800.0, 600.0)), 1.5);
+        assert_eq!(asked.spot, Some((900.0, 400.0)));
+        assert_eq!(asked.size, Some((800.0, 600.0)));
+        let unplaced = requested(&url("window=a"), None, 1.5);
+        assert_eq!(unplaced.spot, None);
+        assert_eq!(unplaced.size, None);
+    }
+
+    #[test]
+    fn the_pointer_is_reported_in_the_zoomed_pages_pixels() {
+        assert_eq!(page_point(150.0, 75.0, 1.5), (100.0, 50.0));
+        assert_eq!(page_point(150.0, 75.0, 1.0), (150.0, 75.0));
+    }
 
     const LAPTOP: Display = Display {
         left: 0.0,

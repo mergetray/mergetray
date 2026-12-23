@@ -152,11 +152,12 @@ Provider permission to invoke a tool cannot approve the proposed change.
   to enable or resume a workflow, edit an enabled workflow, archive a stream
   workflow, or change what starts an enabled workflow. That last case covers
   editing its trigger and adding, editing or resuming a trigger source.
-  Saving preview setup (including an unavailable reason)
-  uses the same path. The handler turns `WorkflowApprovalRequired` into a
+  Saving preview setup (a list of named servers, a single command, or an
+  unavailable reason) uses the same path; the card shows the servers before
+  and after. The handler turns `WorkflowApprovalRequired` into a
   proposal during an active turn. Acceptance checks the saved prior state
   and applies the action as a human. If stale, decline and request a fresh
-  proposal. Saving setup does not launch the preview.
+  proposal. Saving setup does not start any server.
 - [Context images](../crates/core/src/context_images.rs) inside the session's
   own worktree can copy directly (including into another stream in scope via
   `streamId`, preserving per-stream image storage). For an outside image, after
@@ -190,13 +191,12 @@ Provider permission to invoke a tool cannot approve the proposed change.
 4. Regenerate the catalog and review its diff. The normal unit test
    `catalog_is_current` checks the rendered output without writing files.
 
-From the repository root, run the generator and focused checks, then the
-full gate before committing.
+From the repository root, run the generator and focused checks before
+committing. CI runs the full gate (`./scripts/check.sh`) on the pull request.
 
 ```sh
 cargo test -p mergetray-core --lib regenerate_mcp_catalog -- --ignored
 cargo test -p mergetray-core --lib external_actions
 cargo test -p mergetray-core --test core -- external_actions:: automation_configuration:: session_mcp setting_up_the_preview \
   workflow_memory_uses_the_session_bridge workflow_review_preserves_findings
-./scripts/check.sh
 ```

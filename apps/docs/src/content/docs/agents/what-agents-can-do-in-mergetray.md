@@ -75,6 +75,7 @@ Agents can inspect recorded payloads and rejection reasons, configure [trigger c
 
 - An agent can save draft edits, pause a routine or permanently archive a routine without a separate approval. To activate a stream workflow, review its steps and choose **Turn on** yourself. Stream workflows can’t be paused.
 - MergeTray asks before an agent enables or resumes a routine, edits an enabled workflow, edits a shared node used by an enabled workflow, changes a trigger used by an enabled workflow or archives a stream workflow. Review the proposed change in the session. Choose **Approve** to apply it or **Decline** to keep the current settings.
+- The agent MergeTray starts to work out a repository’s [Design servers](/docs/code/build-previews/) proposes them, and you approve them before they’re saved. Saving starts nothing. Other agents can’t change a repository’s servers.
 - Only a person can edit, enable, start, retry, or cancel a workflow that uses **Full access**, or answer a workflow human review gate.
 
 [Automatic steps in a stream](/docs/workflows/run-a-workflow-in-a-stream/) can work on files, local reviews and context. They decline requests for more access. They can’t delegate work, read session history or configure automation, even with the setting on. [Observation-only tasks](/docs/agents/choose-agents-models-and-permissions/) also lack those tools and can’t change MergeTray data.

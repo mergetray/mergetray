@@ -688,7 +688,7 @@ fn build_stream_actions(
         return Ok(actions);
     };
 
-    if matches!(run.state, StreamRunState::Ready | StreamRunState::Running) {
+    if matches!(run.state(), StreamRunState::Ready | StreamRunState::Running) {
         actions.push(StreamWorkflowAction {
             id: format!("interrupt:stop:{}", run.id),
             label: "Stop".to_owned(),
@@ -698,7 +698,7 @@ fn build_stream_actions(
             unavailable: None,
             provider: None,
         });
-        if run.workflow_id != manual() && run.switch_to.is_none() {
+        if run.workflow_id != manual() && run.switch_to().is_none() {
             actions.push(StreamWorkflowAction {
                 id: format!("interrupt:take_over:{}", run.id),
                 label: "Take over".to_owned(),
@@ -767,7 +767,7 @@ pub(crate) fn actions_for_rule(
     active_run: Option<&StreamRun>,
     rule: RuleId,
 ) -> Result<Vec<CallToAction>, CoreError> {
-    let Some(run) = active_run.filter(|run| run.state == StreamRunState::NeedsYou) else {
+    let Some(run) = active_run.filter(|run| run.state() == StreamRunState::NeedsYou) else {
         return Ok(Vec::new());
     };
     if !crate::queries::supplemental_rule_holds(conn, summary, pull, rule)? {
@@ -884,7 +884,7 @@ pub(crate) fn view(
         }
     } else if let Some(run) = run
         .as_ref()
-        .filter(|run| run.state == StreamRunState::Finished)
+        .filter(|run| run.state() == StreamRunState::Finished)
     {
         now = run
             .cursor
@@ -914,7 +914,7 @@ pub(crate) fn view(
         });
     let review_suggestion = current
         .filter(|run| {
-            run.state == StreamRunState::NeedsYou
+            run.state() == StreamRunState::NeedsYou
                 && (stage == Some(WorkflowStage::Planning) || run.is_manual_build())
                 && matches!(
                     activity,
