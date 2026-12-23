@@ -7,6 +7,7 @@ import type { Action } from "../bindings/Action";
 import type { SessionDetail } from "../bindings/SessionDetail";
 import type { SessionEvent } from "../bindings/SessionEvent";
 import type { SessionComposer } from "./SessionComposer";
+import { handOff } from "../lib/chatMotion";
 import { pendingMessages } from "../lib/pendingMessages";
 import { queryKeys } from "../api/queries";
 import { SessionView } from "./SessionView";
@@ -320,6 +321,40 @@ it("stops sliding to the latest message when the reader scrolls", async () => {
   await play(5000);
   expect(top).toBe(50);
   expect(host.querySelector(".jump-latest")).not.toBeNull();
+});
+
+it("slides with the frames of the window the transcript is in", async () => {
+  const mainFrame = vi.fn(() => 1);
+  vi.stubGlobal("requestAnimationFrame", mainFrame);
+  await update(() => {
+    scroll(100);
+  });
+  let frame: FrameRequestCallback | undefined;
+  // An undocked panel's window.
+  const panel = {
+    ResizeObserver: window.ResizeObserver,
+    requestAnimationFrame: (callback: FrameRequestCallback) => {
+      frame = callback;
+      return 1;
+    },
+    cancelAnimationFrame: () => {
+      frame = undefined;
+    },
+  };
+  Object.defineProperty(scroller, "ownerDocument", {
+    configurable: true,
+    value: { defaultView: panel },
+  });
+  await clickLatest();
+  for (const time of [1000, 2000]) {
+    await update(() => {
+      const run = frame;
+      frame = undefined;
+      run?.(time);
+    });
+  }
+  expect(top).toBe(600);
+  expect(mainFrame).not.toHaveBeenCalled();
 });
 
 it("jumps straight to the latest message with reduced motion", async () => {
@@ -865,6 +900,50 @@ it("doesn't go back to typing dots after a chat's final reply", async () => {
   await mountChat();
   await act(() => new Promise((resolve) => setTimeout(resolve, 1700)));
   expect(replies()).toHaveLength(1);
+});
+
+it.each(["", " \n"])("leaves out a chat's finished reply with no words (%j)", async (text) => {
+  startTurn();
+  detail.items = [prompt, reply(text)];
+  detail.turns = [
+    { turnId: "turn", status: "completed", startedAt: 1, completedAt: 3, error: null },
+  ];
+  detail.summary.session.state = "idle";
+  detail.summary.session.currentTurnId = null;
+  await mountChat();
+  expect(replies()).toEqual([]);
+
+  detail.items = [prompt, { ...reply("Here it is"), itemId: "real" }, reply(text)];
+  await mountChat();
+  expect(replies().map((node) => node.querySelector(".prose")?.textContent)).toEqual([
+    "Here it is",
+  ]);
+  expect(host.querySelector(".chat-dots")).toBeNull();
+});
+
+it.each([
+  ["takes the cursor when it's still in the new chat", "chat", true],
+  ["takes the cursor when it's nowhere", "nothing", true],
+  ["leaves the cursor where someone is typing outside the chat", "outside", false],
+] as const)("%s", async (_label, place, takes) => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  const newChat = document.createElement("div");
+  const inChat = document.createElement("textarea");
+  newChat.append(inChat);
+  const outside = document.createElement("textarea");
+  document.body.append(newChat, outside);
+  try {
+    inChat.focus();
+    handOff("session", newChat);
+    // The session's view can come much later than the hand-off.
+    if (place === "outside") outside.focus();
+    else if (place === "nothing") inChat.blur();
+    await mountChat();
+    expect(composer.autoFocus).toBe(takes);
+  } finally {
+    newChat.remove();
+    outside.remove();
+  }
 });
 
 it("hides the typing dots while a chat waits on the person", async () => {

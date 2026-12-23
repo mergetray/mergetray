@@ -21,7 +21,7 @@ import {
   type SetStateAction,
 } from "react";
 import { pendingMessages, promptText, turnOf, unconfirmed } from "../lib/pendingMessages";
-import { bottomOf, createChatMotion, isHandedOff, type ChatMotion } from "../lib/chatMotion";
+import { bottomOf, createChatMotion, takesFocus, type ChatMotion } from "../lib/chatMotion";
 import { arrived, isArriving } from "../lib/sessionLaunch";
 
 import { apiErrorOf, backend } from "../api";
@@ -473,8 +473,8 @@ function SessionContent({
   const liveStore = useLiveTranscriptStore(sessionId);
   // A session just started from the middle of the panel fades its first output in.
   const [arriving] = useState(() => isArriving(sessionId));
-  // A chat's first message is already on screen, with the cursor in the composer.
-  const [handedOff] = useState(() => chat && isHandedOff(sessionId));
+  // A new chat hands its cursor over too, unless it has moved elsewhere since.
+  const [autoFocus] = useState(() => chat && takesFocus(sessionId));
   useEffect(() => {
     arrived(sessionId);
   }, [sessionId]);
@@ -723,10 +723,12 @@ function SessionContent({
     setFollowing(true);
   };
 
-  const slideFrame = useRef<number | undefined>(undefined);
+  /** The next step of the slide, in the window whose frames it uses. */
+  const slide = useRef<{ view: Window; frame: number } | undefined>(undefined);
   useEffect(
     () => () => {
-      if (slideFrame.current !== undefined) cancelAnimationFrame(slideFrame.current);
+      slide.current?.view.cancelAnimationFrame(slide.current.frame);
+      slide.current = undefined;
     },
     [],
   );
@@ -737,12 +739,13 @@ function SessionContent({
       followLatest();
       return;
     }
-    if (slideFrame.current !== undefined) cancelAnimationFrame(slideFrame.current);
+    slide.current?.view.cancelAnimationFrame(slide.current.frame);
+    const view = windowOf(element);
     const from = element.scrollTop;
     let at = from;
     let startedAt: number | undefined;
     const step = (now: number) => {
-      slideFrame.current = undefined;
+      slide.current = undefined;
       // Something else scrolled, such as the reader: leave them there.
       if (Math.abs(element.scrollTop - at) > 1) return;
       startedAt ??= now;
@@ -753,9 +756,9 @@ function SessionContent({
       // Keeps `onScroll` from taking this for the reader's own scrolling.
       lastTop.current = at;
       if (progress === 1) followLatest();
-      else slideFrame.current = requestAnimationFrame(step);
+      else slide.current = { view, frame: view.requestAnimationFrame(step) };
     };
-    slideFrame.current = requestAnimationFrame(step);
+    slide.current = { view, frame: view.requestAnimationFrame(step) };
   };
 
   const onScroll = () => {
@@ -1174,7 +1177,7 @@ function SessionContent({
           }
           interrupting={dispatch.isPending && dispatch.variables.type === "interrupt_session"}
           allowDefault={false}
-          autoFocus={handedOff}
+          autoFocus={autoFocus}
           hideOptions={hideOptions}
           hideHint={hideHint}
           modelDisabled={active}
@@ -1331,6 +1334,8 @@ const ConversationTurn = memo(function ConversationTurn({
   for (const record of records) {
     if (questionItems.has(record.itemId)) continue;
     const { item } = record;
+    // An agent can finish a message with nothing in it, which would look like it's still typing.
+    if (chat && item.type === "agent_message" && item.text.trim() === "") continue;
     if (item.type === "user_message") {
       if (prompts.length === 0) prompts.push(record);
       else (chat ? said : activity).push(record);

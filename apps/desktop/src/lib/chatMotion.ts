@@ -66,8 +66,11 @@ function partsOf(chat: HTMLElement) {
   };
 }
 
-/** Where a new chat's message and composer were as its session took over, by session. */
-const handOffs = new Map<SessionId, { message: number | undefined; footer: number | undefined }>();
+/** A new chat, and where its message and composer were as its session took over, by session. */
+const handOffs = new Map<
+  SessionId,
+  { chat: HTMLElement; message: number | undefined; footer: number | undefined }
+>();
 
 const screenTop = (element: Element | undefined) => element?.getBoundingClientRect().top;
 
@@ -75,13 +78,22 @@ const screenTop = (element: Element | undefined) => element?.getBoundingClientRe
 export function handOff(sessionId: SessionId, chat: HTMLElement) {
   const { content, footer } = partsOf(chat);
   handOffs.set(sessionId, {
+    chat,
     message: screenTop(content.find((element) => element.matches(".message"))),
     footer: screenTop(footer.at(-1)),
   });
 }
 
-/** Whether this session's view is about to take over from a new chat. */
-export const isHandedOff = (sessionId: SessionId) => handOffs.has(sessionId);
+/**
+ * Whether this session's view is about to take over from a new chat, and the cursor
+ * with it. That can be seconds after sending, so someone may be typing elsewhere by now.
+ */
+export function takesFocus(sessionId: SessionId): boolean {
+  const from = handOffs.get(sessionId);
+  if (from === undefined) return false;
+  const focused = document.activeElement;
+  return focused === null || focused === document.body || from.chat.contains(focused);
+}
 
 export function createChatMotion(chat: HTMLElement, sessionId?: SessionId): ChatMotion {
   let places = new Map<HTMLElement, { top: number; height: number }>();
