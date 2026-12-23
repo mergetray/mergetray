@@ -3155,4 +3155,82 @@ mod tests {
             vec![(stream_unposted, true), (stream_retry, false)]
         );
     }
+
+    #[test]
+    fn due_agent_reviews_defaults_missing_head_sha_to_empty_string() {
+        let (_dir, core) = open_memory_core();
+        let legacy_stream = StreamId::parse("00000000-0000-7000-8000-000000000011").unwrap();
+        let normal_stream = StreamId::parse("00000000-0000-7000-8000-000000000012").unwrap();
+        {
+            let conn = core.lock().unwrap();
+            for (idx, (sid, snap)) in [
+                (
+                    legacy_stream,
+                    r#"{"checks":{"state":"passing"},"mergeable":"mergeable"}"#.to_owned(),
+                ),
+                (
+                    normal_stream,
+                    heavy_open_pr_snapshot_json(2, "head-2", "passing", "mergeable", None),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let n = u32::try_from(idx + 1).unwrap();
+                let pid = format!("00000000-0000-7000-c000-{n:012}");
+                let env_id = format!("00000000-0000-7000-d000-{n:012}");
+                let sess_id = format!("00000000-0000-7000-b000-{n:012}");
+                let rev_id = format!("00000000-0000-7000-a000-{n:012}");
+                let _r = conn
+                    .execute(
+                        "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                         VALUES (?1, ?2, '', 'user', 'active', ?3, ?3)",
+                        params![sid, format!("S{n}"), i64::from(n)],
+                    )
+                    .unwrap();
+                let _r = conn
+                    .execute(
+                        "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                         VALUES (?1, ?2, 'acme', 'widgets', ?3, 'open', ?4, 1000, ?5)",
+                        params![pid, sid, n, snap, i64::from(n)],
+                    )
+                    .unwrap();
+                let _r = conn
+                    .execute(
+                        "INSERT INTO environments (id, stream_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                         VALUES (?1, ?2, 'standalone', ?3, '', '', '', 'active', 1)",
+                        params![env_id, sid, format!("/nonexistent/{n}")],
+                    )
+                    .unwrap();
+                let _r = conn
+                    .execute(
+                        "INSERT INTO sessions (id, stream_id, environment_id, title, brief, provider, provider_thread_id, state, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'Review', '', 'codex', ?4, 'idle', 1, 1)",
+                        params![sess_id, sid, env_id, format!("t-{n}")],
+                    )
+                    .unwrap();
+                let _r = conn
+                    .execute(
+                        "INSERT INTO code_reviews (id, stream_id, session_id, head, snapshot, status, created_at, finished_at, completion_reported, kind)
+                         VALUES (?1, ?2, ?3, 'head-2', 'tree-2', 'completed', 10, 20, 1, 'review')",
+                        params![rev_id, sid, sess_id],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let conn = core.lock().unwrap();
+        let due = super::super::agent_review::due_agent_reviews(&conn).unwrap();
+        let heads: Vec<(StreamId, String)> = due
+            .into_iter()
+            .map(|(sid, unposted)| (sid, unposted.unwrap().head_sha))
+            .collect();
+        assert_eq!(
+            heads,
+            vec![
+                (legacy_stream, String::new()),
+                (normal_stream, "head-2".to_owned()),
+            ]
+        );
+    }
 }

@@ -461,6 +461,7 @@ impl Core {
             .git()?
             .command(std::path::Path::new(&environment.path))
             .args([
+                "--no-replace-objects",
                 "rev-parse",
                 "--verify",
                 "--end-of-options",
@@ -568,7 +569,7 @@ pub(super) fn due_agent_reviews(conn: &Connection) -> Result<Vec<DueAgentReview>
     let mut statement = conn.prepare_cached(
         "SELECT pr.id,
                 pr.stream_id,
-                json_extract(pr.snapshot_json, '$.headSha'),
+                COALESCE(json_extract(pr.snapshot_json, '$.headSha'), ''),
                 r.id,
                 r.snapshot
          FROM pull_requests pr
