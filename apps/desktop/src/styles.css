@@ -9050,8 +9050,16 @@ button.overview-context:hover {
 }
 
 .doc-prop-key {
+  flex: none;
   color: var(--text-muted);
   font-size: 12px;
+}
+
+.doc-prop-parent {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
 }
 
 @layer utilities {
@@ -9074,6 +9082,18 @@ button.overview-context:hover {
   .doc-prop-empty button[aria-haspopup="menu"],
   .doc-prop-empty.doc-prop-button button {
     color: var(--text-muted) !important;
+  }
+
+  /* The parent: its title opens it, the pencil changes it. */
+  .doc-prop-link {
+    color: var(--link) !important;
+    font-size: 12.5px !important;
+  }
+
+  .doc-prop-parent button[aria-haspopup="menu"] {
+    width: 24px;
+    padding: 0 !important;
+    color: var(--text-muted);
   }
 }
 
