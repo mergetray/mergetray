@@ -774,23 +774,20 @@ pub(crate) async fn stream_previews(
 /// which are too slow for PTY output). Sends scrollback first, then live output.
 #[tauri::command]
 pub(crate) async fn attach_terminal(
-    core: State<'_, SharedCore>,
     router: State<'_, RemoteRouter>,
     terminal_id: TerminalId,
     channel: Channel<TerminalEvent>,
     device_id: Option<DeviceId>,
 ) -> Result<Option<u64>, ApiError> {
-    if !router.is_local(device_id) {
-        return Err(ApiError::from(CoreError::Invalid(
-            "Live terminal streaming over remote access is not supported yet.".to_owned(),
-        )));
-    }
     let sink: TerminalSink = Arc::new(move |event| {
         if let Err(error) = channel.send(event) {
             tracing::debug!(%error, "terminal viewer went away");
         }
     });
-    blocking(&core, move |core| core.attach_terminal(terminal_id, &sink)).await
+    remote_op(&router, move |router| {
+        router.attach_terminal(device_id, terminal_id, sink)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -865,24 +862,21 @@ pub(crate) async fn session_detail(
 /// items, change notices) over a channel. Returns a token for detaching.
 #[tauri::command]
 pub(crate) async fn attach_session(
-    core: State<'_, SharedCore>,
     router: State<'_, RemoteRouter>,
     session_id: SessionId,
     channel: Channel<SessionEvent>,
     device_id: Option<DeviceId>,
 ) -> Result<u64, ApiError> {
-    if !router.is_local(device_id) {
-        return Err(ApiError::from(CoreError::Invalid(
-            "Live session streaming over remote access is not supported yet.".to_owned(),
-        )));
-    }
     let sink: SessionSink = Arc::new(move |event| {
         channel.send(event).map_err(|error| {
             tracing::debug!(%error, "session viewer went away");
             ViewerGone
         })
     });
-    blocking(&core, move |core| core.attach_session(session_id, sink)).await
+    remote_op(&router, move |router| {
+        router.attach_session(device_id, session_id, sink)
+    })
+    .await
 }
 
 #[tauri::command]

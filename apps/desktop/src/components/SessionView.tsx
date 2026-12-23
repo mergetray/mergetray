@@ -209,9 +209,10 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
         case "snapshot":
           cancelFlush();
           pendingDeltas.clear();
-          store.update((current) => ({
-            ...current,
+          // Sent again after a lost connection, so what was running may have finished.
+          store.update(() => ({
             streaming: new Map(event.streaming.map((entry) => [entry.itemId, entry.text])),
+            running: new Map(),
           }));
           break;
         case "item_started":

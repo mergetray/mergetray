@@ -324,6 +324,7 @@ interface MockTerminal {
   session: TerminalSession;
   output: string;
   viewer: ((event: TerminalEvent) => void) | null;
+  viewerToken?: number;
   /** The onboarding action a setup terminal completes when Return is pressed. */
   setupTarget?: SetupTarget;
 }
@@ -8411,11 +8412,20 @@ export const mockBackend: Backend = {
         onEvent({ type: "exited", code: terminal.session.exitCode });
         return null;
       }
+      terminal.viewer?.({
+        type: "taken_over",
+        deviceId: deviceIdentity.id,
+        deviceName: deviceIdentity.name,
+      });
       terminal.viewer = onEvent;
-      return 1;
+      viewerTokens += 1;
+      terminal.viewerToken = viewerTokens;
+      return viewerTokens;
     }),
-  detachTerminal: async () => {
+  detachTerminal: async (terminalId, token) => {
     await Promise.resolve();
+    const terminal = terminals.find((t) => t.session.id === terminalId);
+    if (terminal?.viewerToken === token) terminal.viewer = null;
   },
   writeTerminal: async (terminalId, data) => {
     const terminal = terminals.find((t) => t.session.id === terminalId);
