@@ -185,9 +185,9 @@ fn merge_error(h: &Harness, stream: StreamId, leave_local_work: bool) -> String 
         .unwrap_err(),
     );
     assert_eq!(refused.kind, ApiErrorKind::Invalid);
-    let log = h.core.action_log(1).unwrap();
-    assert_eq!(log[0].kind, "merge_pull_request");
-    assert_eq!(log[0].status, ActionStatus::Failed);
+    let [logged] = h.core.action_log(1).unwrap().try_into().unwrap();
+    assert_eq!(logged.kind, "merge_pull_request");
+    assert_eq!(logged.status, ActionStatus::Failed);
     assert!(h.github.merges.lock().unwrap().is_empty());
     assert!(h.github.auto_merges.lock().unwrap().is_empty());
     refused.message

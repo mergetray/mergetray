@@ -835,11 +835,11 @@ impl Core {
         pushed: String,
     ) -> Result<(), CoreError> {
         let now = self.now();
-        let mut pushes = self
+        let mut by_stream = self
             .pushed_heads
             .lock()
             .map_err(|_poisoned| CoreError::LockPoisoned)?;
-        let mut superseded = match pushes.remove(&stream_id) {
+        let mut superseded = match by_stream.remove(&stream_id) {
             Some(earlier) if earlier.awaited(&reported, now) => {
                 let mut heads = earlier.superseded;
                 heads.push(earlier.pushed);
@@ -848,7 +848,7 @@ impl Core {
             _ => vec![reported],
         };
         superseded.retain(|head| *head != pushed);
-        let _previous = pushes.insert(
+        let _previous = by_stream.insert(
             stream_id,
             super::PushedHead {
                 superseded,
