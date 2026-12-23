@@ -17,7 +17,7 @@ import { publishUpdate } from "./publish-update.mjs";
 const ANALYTICS_SNIPPET = `<script type="module">
   if (location.hostname === "mergetray.com") {
     const { init } = await import("/plausible.js");
-    init({ domain: "mergetray.com", fileDownloads: true });
+    init({ domain: "mergetray.com", fileDownloads: true, outboundLinks: true });
   }
 </script>`;
 
