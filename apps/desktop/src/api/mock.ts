@@ -1840,27 +1840,21 @@ function mockSteps(
     },
   };
   const planning = isPlanning(streamId);
-  const plan: CallToAction = {
-    kind: "run_action",
-    name: "Plan",
-    action: {
-      type: "start_planning",
-      streamId,
-      provider: defaultAgent,
-      model: null,
-      effort: null,
-      prompt: "",
-      files: [],
-    },
-  };
-  // An Issue plans; a Delivery sub-stream builds it.
+  // As in the core: planning goes on in the composer, so there's no Plan
+  // button. An Issue builds in a Delivery sub-stream, or opens the one
+  // already under way.
+  const openDelivery = openDeliveryOf(streamId);
   const planningSteps = (unavailable: string | null = null): NextStep[] =>
     stream.kind === "issue"
-      ? [{ ...step(plan), primary: true }, step(newDeliveryStream(stream))]
-      : [
-          { ...step(build, unavailable), primary: true },
-          ...(planning ? [step(plan, unavailable)] : []),
-        ];
+      ? openDelivery !== null
+        ? [
+            {
+              ...step({ kind: "open_stream", name: "Open build", streamId: openDelivery }),
+              primary: true,
+            },
+          ]
+        : [{ ...step(startDelivery(stream, defaultAgent), unavailable), primary: true }]
+      : [{ ...step(build, unavailable), primary: true }];
   const dirty = hasUncommittedChanges(streamId);
   const commit = step({ kind: "commit" }, dirty ? null : "No uncommitted changes");
   const create = step({ kind: "prepare_pull_request" });
@@ -2319,7 +2313,15 @@ function mockReadiness(stream: Stream): Readiness {
     );
   }
   const latest = sessionsHere[0];
-  if (latest?.session.state === "idle" && latest.turns.length > 0 && hasUnread(latest))
+  // As in the core: while the stream is still planning, the turn planned, so
+  // Planning says what's next.
+  if (
+    stream.kind !== "issue" &&
+    !isPlanning(stream.id) &&
+    latest?.session.state === "idle" &&
+    latest.turns.length > 0 &&
+    hasUnread(latest)
+  )
     return workflowResult
       ? resultOf(workflowResult)
       : make("needs_you", `Review ${agentName(latest.session)}'s result`, {
@@ -2349,21 +2351,15 @@ function mockReadiness(stream: Stream): Readiness {
   if (!hasContext)
     return make("quiet", "Add context or start a session", { kind: "intent" }, "no_intent");
   if (isPlanning(stream.id))
-    return make(
-      "needs_you",
-      planningLabel(stream, sessionsHere.length),
-      { kind: "sessions" },
-      "planning",
-    );
+    return make("needs_you", planningLabel(stream), { kind: "sessions" }, "planning");
   if (sessionsHere.length === 0)
     return make("quiet", "Start a session", { kind: "sessions" }, "no_sessions");
   return make("quiet", "No next step yet", { kind: "nothing" });
 }
 
-/** Like the core: planning starts with context or a session. */
-function planningLabel(stream: Stream, sessions: number): string {
-  if (stream.intent.trim() === "" && sessions === 0) return "Start planning";
-  return stream.kind === "issue" ? "Continue planning" : "Continue planning or build it";
+/** Like the core: planning has started once there's a title, context or a session. */
+function planningLabel(stream: Stream): string {
+  return stream.kind === "issue" ? "Continue planning or build" : "Continue planning or build it";
 }
 
 function pullReference(streamId: string): string | null {
@@ -3092,21 +3088,28 @@ function emit(actionId: string | null, stream: Stream | null, payload: EventPayl
   events.unshift(event);
 }
 
-/** As in the core (`readiness::new_delivery_stream`). */
-function newDeliveryStream(issue: Stream): CallToAction {
+/** As in the core (`queries::open_deliveries`): an Issue's newest Delivery
+ *  sub-stream that isn't done. */
+function openDeliveryOf(issueId: string): string | null {
+  if (findStream(issueId).kind !== "issue") return null;
+  const open = streams.filter(
+    (child) =>
+      child.parentId === issueId && child.kind === "delivery" && child.attention !== "done",
+  );
+  return (
+    open.reduce<Stream | null>(
+      (newest, child) => (newest === null || child.createdAt > newest.createdAt ? child : newest),
+      null,
+    )?.id ?? null
+  );
+}
+
+/** As in the core (`readiness::start_delivery`). */
+function startDelivery(issue: Stream, provider: SessionProvider): CallToAction {
   return {
     kind: "run_action",
-    name: "New delivery stream",
-    action: {
-      type: "create_stream",
-      title: "",
-      intent: "",
-      repositoryId: issue.repositoryId,
-      parentId: issue.id,
-      source: null,
-      localCheckout: false,
-      kind: "delivery",
-    },
+    name: "Build it now",
+    action: { type: "start_delivery", streamId: issue.id, provider, model: null, effort: null },
   };
 }
 
@@ -3795,6 +3798,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           repositoryId: view.repository.id,
           parentId: null,
           source: null,
+          kind: "delivery",
           localCheckout: false,
         });
         if (created.type !== "stream_created") return created;
@@ -3960,7 +3964,10 @@ function execute(action: Action, notify = true): ActionOutcome {
         const stream = findStream(action.streamId);
         const fields: ("title" | "intent")[] = [];
         if (action.title !== null) {
-          const title = action.title.trim();
+          // As in the core: clearing the title leaves a placed stream untitled.
+          const placed = stream.repositoryId !== null || stream.parentId !== null;
+          const title =
+            action.title.trim() === "" && placed ? "Untitled stream" : action.title.trim();
           if (title === "") fail({ kind: "invalid", message: "A stream needs a title." });
           if (title !== stream.title) {
             stream.title = title;
@@ -5216,6 +5223,35 @@ function execute(action: Action, notify = true): ActionOutcome {
           effort: action.effort ?? null,
         });
         return settlePlanning(started);
+      }
+      case "start_delivery": {
+        // As in the core: a Delivery sub-stream takes the Issue's title (as
+        // "BUILD: …"), repository and plan, and builds there.
+        const issue = findStream(action.streamId);
+        if (issue.kind !== "issue")
+          fail({ kind: "invalid", message: "Only an Issue builds in a new Delivery sub-stream." });
+        const created = execute({
+          type: "create_stream",
+          title: Array.from(`BUILD: ${issue.title}`).slice(0, 200).join(""),
+          intent: issue.intent,
+          repositoryId: issue.repositoryId,
+          parentId: issue.id,
+          source: null,
+          localCheckout: false,
+          kind: "delivery",
+        });
+        if (created.type !== "stream_created")
+          fail({ kind: "invalid", message: "Unexpected create stream result." });
+        return execute({
+          type: "start_stream_work",
+          streamId: created.stream.id,
+          provider: action.provider,
+          rows: 0,
+          cols: 0,
+          model: action.model,
+          effort: action.effort,
+          ...(action.approvalLevel === undefined ? {} : { approvalLevel: action.approvalLevel }),
+        });
       }
       case "respond_to_issue_comment": {
         const stream = findStream(action.streamId);
@@ -8229,6 +8265,7 @@ export const mockBackend: Backend = {
             interruptActions,
             hasContext,
             stream.kind === "issue",
+            openDeliveryOf(stream.id),
           ),
         ),
         context: contextMock.state(stream.id),

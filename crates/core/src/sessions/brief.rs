@@ -84,6 +84,10 @@ pub(crate) fn build(
             out.push(KEEP_CONTEXT_CURRENT.to_owned());
         }
         BriefKind::Build => out.push(KEEP_CONTEXT_CURRENT.to_owned()),
+        // Plan's prompt says what to write; an Issue also hears how it hands off.
+        BriefKind::Planning if stream.kind == crate::domain::StreamKind::Issue => {
+            out.push(ISSUE_PLANS.to_owned());
+        }
         BriefKind::Planning | BriefKind::Task => {}
     }
     if !intent.is_empty() {

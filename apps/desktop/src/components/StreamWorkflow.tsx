@@ -280,6 +280,11 @@ export function StreamWorkflow(props: StreamWorkflowProps) {
     onAction: (action: Action) => {
       dispatch.mutate(action, {
         onSuccess: (outcome) => {
+          // Build in an Issue starts in a new delivery stream: open it.
+          if (action.type === "start_delivery" && outcome.type === "session_started") {
+            navigation.onSelectStream(outcome.stream.id);
+            return;
+          }
           if (outcome.type === "session_started") navigation.onSessionStarted(outcome.session.id);
           // New delivery stream: open it.
           if (outcome.type === "stream_created") navigation.onSelectStream(outcome.stream.id);
@@ -289,6 +294,7 @@ export function StreamWorkflow(props: StreamWorkflowProps) {
     onCreatePullRequest: navigation.onCreatePullRequest,
     onUpdatePullRequest: navigation.onUpdatePullRequest,
     onOpenSession: navigation.onSessionStarted,
+    onOpenStream: navigation.onSelectStream,
   };
   if (run !== null) return <AttachedWorkflow key={run.id} {...attached} run={run} />;
   // Runs are newest first. Keep a routine visible while it runs or if it

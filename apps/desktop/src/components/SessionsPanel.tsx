@@ -695,6 +695,9 @@ function NewSession({
         setLaunchKeepRepository(false);
       });
   };
+  // A title, context or a session: the stream is under way, as readiness sees it.
+  const titled = stream.title.trim() !== "" && stream.title !== "Untitled stream";
+  const kindChosen = titled || stream.intent.trim() !== "" || detail.sessions.length > 0;
   // The first message sits in the middle of the panel, under what it starts.
   return (
     <div className="session session-conversation" ref={windowRef}>
@@ -717,21 +720,32 @@ function NewSession({
               {detail.sessions.length === 0 ? "Start a session" : "New session"}
             </h2>
           )}
-          <RadioGroup
-            label="Type"
-            variant="cards"
-            className="session-start-kind"
-            value={stream.kind}
-            disabled={launching || dispatch.isPending || savingKind}
-            options={STREAM_KIND_OPTIONS.map((option) =>
-              option.value === "issue" && issueUnavailable !== null
-                ? { ...option, description: issueUnavailable, disabled: true }
-                : option,
-            )}
-            onChange={(kind) => {
-              setKind.mutate({ type: "set_stream_kind", streamId: stream.id, kind });
-            }}
-          />
+          {/* Choosing what the stream is comes first. Once it has context or a
+              session, the composer just plans or builds, and Type in the
+              context header changes it. */}
+          <div
+            className="session-start-kind-collapse"
+            data-collapsed={kindChosen ? "true" : "false"}
+            inert={kindChosen}
+          >
+            <div>
+              <RadioGroup
+                label="Type"
+                variant="cards"
+                className="session-start-kind"
+                value={stream.kind}
+                disabled={launching || dispatch.isPending || savingKind}
+                options={STREAM_KIND_OPTIONS.map((option) =>
+                  option.value === "issue" && issueUnavailable !== null
+                    ? { ...option, description: issueUnavailable, disabled: true }
+                    : option,
+                )}
+                onChange={(kind) => {
+                  setKind.mutate({ type: "set_stream_kind", streamId: stream.id, kind });
+                }}
+              />
+            </div>
+          </div>
           {setKind.isError && <ErrorNotice error={apiErrorOf(setKind.error)} />}
           {move.isError && (
             <div className="session-start-question-error">

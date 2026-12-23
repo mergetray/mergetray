@@ -247,6 +247,12 @@ export function StreamHeaderActions({
   const working = readiness.category === "working";
   const shimmer = working ? " next-move-shimmer" : "";
   const isLink = target.kind === "pull_request";
+  // A planned stream reads "Continue planning or [Build it]": the label leads
+  // into its build button. The sidebar keeps the full next action.
+  const planningChoice =
+    readiness.rule === "planning" &&
+    readiness.nextAction.startsWith("Continue planning or ") &&
+    actions.some((action) => !isAmbientHeaderAction(action));
 
   let label: ReactNode = readiness.nextAction;
   if (target.kind === "pull_request") {
@@ -280,8 +286,13 @@ export function StreamHeaderActions({
               onWorkflowStarted(outcome.run.workflowId, outcome.run.id);
               return;
             }
-            // New delivery stream: open it.
+            // New delivery stream: open it. Build in an Issue opens the
+            // delivery stream it started, where the build runs.
             if (outcome.type === "stream_created") {
+              onSelectStream(outcome.stream.id);
+              return;
+            }
+            if (operation.type === "start_delivery" && outcome.type === "session_started") {
               onSelectStream(outcome.stream.id);
               return;
             }
@@ -312,6 +323,9 @@ export function StreamHeaderActions({
         return;
       case "open_session":
         onSessionStarted(cta.sessionId);
+        return;
+      case "open_stream":
+        onSelectStream(cta.streamId);
         return;
       case "open_workflow_run":
       case "start_session":
@@ -392,7 +406,7 @@ export function StreamHeaderActions({
               className={`next-move-label${isLink ? "" : shimmer}`}
               title={readiness.nextAction}
             >
-              {label}
+              {planningChoice ? "Continue planning or" : label}
             </span>
             {about !== null && (
               <span className="next-move-about">

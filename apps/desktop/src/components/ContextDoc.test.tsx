@@ -497,3 +497,41 @@ it("clears an edit to another linked issue's doc only once that doc is showing",
     doc.close();
   }
 });
+
+it("saves the title as it gains or loses all its text, without leaving the field", async () => {
+  const base = await baseDetail();
+  const doc = mount(withDoc(base, { intent: "", revision: 1, proposals: [] }));
+  try {
+    const field = doc.host.querySelector<HTMLTextAreaElement>("textarea.doc-title");
+    if (field === null) throw new Error("No title field");
+    const type = async (value: string) => {
+      await act(async () => {
+        Reflect.set(HTMLTextAreaElement.prototype, "value", value, field);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+    const titles = () =>
+      dispatch.mock.calls.flatMap(([action]) =>
+        action.type === "edit_stream" ? [action.title] : [],
+      );
+    act(() => {
+      field.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    // Cleared while still in the field: the stream is untitled at once.
+    await type("");
+    expect(titles()).toEqual([""]);
+    // The first letter names it at once; the rest waits for leaving the field.
+    await type("H");
+    expect(titles()).toEqual(["", "H"]);
+    await type("Hello");
+    expect(titles()).toEqual(["", "H"]);
+    await act(async () => {
+      field.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(titles()).toEqual(["", "H", "Hello"]);
+  } finally {
+    doc.close();
+  }
+});

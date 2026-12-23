@@ -222,6 +222,83 @@ it("shows a spinner for a working session in the switcher, and a dot otherwise",
   }
 });
 
+it("collapses the Issue and Delivery cards once the stream has context", async () => {
+  // Under a parent, a stream may start untitled, as one in a repository does.
+  const parent = await mockBackend.dispatch({
+    type: "create_stream",
+    title: "Parent",
+    intent: "",
+    repositoryId: null,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+  });
+  if (parent.type !== "stream_created") throw new Error("Expected a stream");
+  const created = await mockBackend.dispatch({
+    type: "create_stream",
+    title: "",
+    intent: "",
+    repositoryId: null,
+    parentId: parent.stream.id,
+    source: null,
+    localCheckout: false,
+    kind: "issue",
+  });
+  if (created.type !== "stream_created") throw new Error("Expected a stream");
+  const streamId = created.stream.id;
+  rememberTab(streamId, "context");
+  const client = new QueryClient();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <StreamView
+          chrome={null}
+          streamId={streamId}
+          onSelectStream={() => undefined}
+          onLeaving={() => () => undefined}
+          onOpenWorkflow={() => undefined}
+          onOpenWorkflowRun={() => undefined}
+          onMaximizePreview={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  await settle();
+  const cards = () => host.querySelector(".session-start-kind-collapse");
+  // An empty stream: choosing what it is comes first.
+  expect(cards()?.getAttribute("data-collapsed")).toBe("false");
+  expect(cards()?.hasAttribute("inert")).toBe(false);
+
+  const edit = async (title: string | null, intent: string | null) => {
+    await act(async () => {
+      await mockBackend.dispatch({ type: "edit_stream", streamId, title, intent });
+      await client.invalidateQueries();
+    });
+    await settle();
+  };
+  // With context, the composer just plans; Type in the context header still changes it.
+  await edit(null, "Stream large files in chunks.");
+  expect(cards()?.getAttribute("data-collapsed")).toBe("true");
+  expect(cards()?.hasAttribute("inert")).toBe(true);
+  // Clearing it brings the choice back.
+  await edit(null, "");
+  expect(cards()?.getAttribute("data-collapsed")).toBe("false");
+  // A title is context too, and clearing it leaves the stream untitled again.
+  await edit("Importer", null);
+  expect(cards()?.getAttribute("data-collapsed")).toBe("true");
+  await edit("", null);
+  expect(cards()?.getAttribute("data-collapsed")).toBe("false");
+
+  act(() => {
+    root.unmount();
+  });
+  client.clear();
+  host.remove();
+});
+
 it("holds the first message until a new Type has saved", async () => {
   const created = await mockBackend.dispatch({
     type: "create_stream",

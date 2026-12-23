@@ -5,8 +5,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { Action } from "../bindings/Action";
+import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { Readiness } from "../bindings/Readiness";
 import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
+import { mockBackend } from "../api/mock";
 import { headerHasPrimaryAction, StreamHeaderActions } from "./StreamHeaderActions";
 
 const baseReadiness: Readiness = {
@@ -526,4 +528,143 @@ it("shows no pending Merge for another stream's pull request", () => {
   });
 
   expect(mergeButton()).toBeUndefined();
+});
+
+it("reads Needs you · Continue planning or [Build it now] for a planned Issue", async () => {
+  const flow = (label: string, action: Action, primary: boolean): StreamWorkflowAction => ({
+    id: `flow:planning:${label}`,
+    label,
+    source: { kind: "flow_step", nodeId: "planning" },
+    action: { kind: "run_action", name: label, action },
+    primary,
+    unavailable: null,
+    provider: "codex",
+  });
+  const actions = [
+    flow(
+      "Build it now",
+      { type: "start_delivery", streamId: "issue-1", provider: "codex", model: null, effort: null },
+      true,
+    ),
+  ];
+  const readiness: Readiness = {
+    ...baseReadiness,
+    rule: "planning",
+    nextAction: "Continue planning or build",
+    target: { kind: "sessions" },
+  };
+  const selected: string[] = [];
+  const startedHere: string[] = [];
+  // The browser mock runs Build like the core: a Delivery child of the Issue.
+  const created = await mockBackend.dispatch({
+    type: "create_stream",
+    title: "Importer",
+    intent: "Stream large files in chunks.",
+    repositoryId: null,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+    kind: "issue",
+  });
+  if (created.type !== "stream_created") throw new Error("Expected a stream");
+  const issueId = created.stream.id;
+  const mutate = vi.fn(
+    (action: Action, options?: { onSuccess?: (outcome: ActionOutcome) => void }) => {
+      if (action.type !== "start_delivery") return;
+      void mockBackend.dispatch({ ...action, streamId: issueId }).then((outcome) => {
+        options?.onSuccess?.(outcome);
+      });
+    },
+  );
+
+  act(() => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <StreamHeaderActions
+          streamId="issue-1"
+          readiness={readiness}
+          actions={actions}
+          dispatch={{ mutate, isPending: false, variables: undefined }}
+          onSelectStream={(id) => selected.push(id)}
+          onSessionStarted={(id) => startedHere.push(id)}
+          onWorkflowStarted={vi.fn()}
+          onCommit={vi.fn()}
+          onCreatePullRequest={vi.fn()}
+          onUpdatePullRequest={vi.fn()}
+          onMarkDone={vi.fn()}
+          onGo={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  expect(host.querySelector(".next-move-state")?.textContent).toBe("Needs you");
+  expect(host.querySelector(".next-move-label")?.textContent).toBe("Continue planning or");
+  const buttons = [...host.querySelectorAll("button")].filter(
+    (button) => !button.classList.contains("next-move-link"),
+  );
+  expect(buttons.map((button) => button.textContent.trim())).toEqual(["Build it now"]);
+  expect(buttons[0]?.className.includes("bg-[var(--primary)]")).toBe(true);
+
+  // Build it now starts the Delivery sub-stream and opens it.
+  act(() => {
+    buttons[0]?.click();
+  });
+  await vi.waitFor(() => {
+    expect(selected).toHaveLength(1);
+  });
+  expect(selected[0]).not.toBe(issueId);
+  expect(startedHere).toEqual([]);
+});
+
+it("reads Needs you · Continue planning or [Build it] for a planned Delivery stream", () => {
+  const build: StreamWorkflowAction = {
+    id: "flow:planning:build",
+    label: "Build it",
+    source: { kind: "flow_step", nodeId: "planning" },
+    action: {
+      kind: "run_action",
+      name: "Build it",
+      action: {
+        type: "start_stream_work",
+        streamId: "stream-1",
+        provider: "codex",
+        rows: 0,
+        cols: 0,
+        model: null,
+        effort: null,
+      },
+    },
+    primary: true,
+    unavailable: null,
+    provider: "codex",
+  };
+  act(() => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <StreamHeaderActions
+          streamId="stream-1"
+          readiness={{
+            ...baseReadiness,
+            rule: "planning",
+            nextAction: "Continue planning or build it",
+            target: { kind: "sessions" },
+          }}
+          actions={[build]}
+          dispatch={{ mutate: vi.fn(), isPending: false, variables: undefined }}
+          onSelectStream={vi.fn()}
+          onSessionStarted={vi.fn()}
+          onWorkflowStarted={vi.fn()}
+          onCommit={vi.fn()}
+          onCreatePullRequest={vi.fn()}
+          onUpdatePullRequest={vi.fn()}
+          onMarkDone={vi.fn()}
+          onGo={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  expect(host.querySelector(".next-move-label")?.textContent).toBe("Continue planning or");
+  const buttons = [...host.querySelectorAll("button")].map((button) => button.textContent.trim());
+  expect(buttons).toEqual(["Build it"]);
 });

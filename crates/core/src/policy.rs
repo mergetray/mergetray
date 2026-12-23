@@ -220,7 +220,8 @@ impl Action {
             | Action::DismissReviewThreads { stream_id, .. }
             | Action::ResolveReviewThreads { stream_id, .. }
             | Action::AddressPullRequestComments { stream_id, .. }
-            | Action::StartPlanning { stream_id, .. } => Policy {
+            | Action::StartPlanning { stream_id, .. }
+            | Action::StartDelivery { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 ..HUMAN
             },

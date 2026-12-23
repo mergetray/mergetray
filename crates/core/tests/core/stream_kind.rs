@@ -403,8 +403,9 @@ fn becoming_an_issue_returns_the_stream_to_planning() {
     assert_eq!(stage(&h, stream), Some(StreamWorkflowStage::Planning));
 }
 
+/// A title is context: an Issue offers Build it now, never Build it.
 #[test]
-fn an_issue_offers_plan_and_a_new_delivery_stream_instead_of_build_it() {
+fn a_titled_issue_offers_build_it_now_instead_of_build_it() {
     let h = harness();
     let (_fixture, stream) = issue_stream(&h, "issue-actions");
     let detail = h.detail(stream);
@@ -414,26 +415,51 @@ fn an_issue_offers_plan_and_a_new_delivery_stream_instead_of_build_it() {
         .iter()
         .map(|action| (action.label.as_str(), action.primary))
         .collect();
-    assert_eq!(labels, [("Plan", true), ("New delivery stream", false)]);
+    assert_eq!(labels, [("Build it now", true)]);
+    assert_eq!(
+        detail.summary.readiness.next_action,
+        "Continue planning or build"
+    );
     assert!(!detail.summary.readiness.actions.iter().any(
         |step| matches!(&step.action, CallToAction::RunAction { name, .. } if name == "Build it")
     ));
+}
 
-    let Some(CallToAction::RunAction { action, .. }) = detail
-        .attached_workflow
-        .actions
-        .iter()
-        .find(|action| action.label == "New delivery stream")
-        .map(|action| action.action.clone())
+/// Clearing a new stream's title and context takes it back to where it
+/// started: untitled, with nothing to do until there's context.
+#[test]
+fn clearing_everything_returns_a_new_stream_to_its_start() {
+    let h = harness();
+    let (_fixture, stream) = issue_stream(&h, "issue-cleared");
+    let ActionOutcome::StreamEdited { stream: edited } = h
+        .dispatch(Action::EditStream {
+            stream_id: stream,
+            title: Some("  ".to_owned()),
+            intent: None,
+        })
+        .unwrap()
     else {
-        panic!("New delivery stream runs an action");
+        panic!("expected StreamEdited");
     };
-    let ActionOutcome::StreamCreated { stream: child } = h.dispatch(*action).unwrap() else {
-        panic!("New delivery stream creates a stream");
-    };
-    assert_eq!(child.parent_id, Some(stream));
-    assert_eq!(child.kind, StreamKind::Delivery);
-    assert_eq!(child.repository_id, detail.summary.stream.repository_id);
+    assert_eq!(edited.title, mergetray_core::domain::UNTITLED_STREAM);
+    let detail = h.detail(stream);
+    assert_eq!(
+        detail.summary.readiness.rule,
+        mergetray_core::readiness::RuleId::NoIntent
+    );
+    assert!(detail.attached_workflow.actions.is_empty());
+
+    // A stream with no repository or parent still needs a title.
+    let loose = h.create("Loose", None, None);
+    let error = ApiError::from(
+        h.dispatch(Action::EditStream {
+            stream_id: loose,
+            title: Some(String::new()),
+            intent: None,
+        })
+        .unwrap_err(),
+    );
+    assert_eq!(error.message, "A stream needs a title.");
 }
 
 #[test]
@@ -481,6 +507,324 @@ fn a_chat_in_an_issue_is_told_to_plan_not_to_build() {
         "{}",
         chat.brief
     );
+}
+
+fn plan_session(h: &Harness, stream_id: StreamId) -> mergetray_core::sessions::Session {
+    let ActionOutcome::SessionStarted { session, .. } = h
+        .dispatch(Action::StartPlanning {
+            approval_level: None,
+            stream_id,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            prompt: "reply Planned".to_owned(),
+            files: Vec::new(),
+        })
+        .unwrap()
+    else {
+        panic!("Plan starts a session");
+    };
+    *session
+}
+
+/// Plan's own prompt says what to write; the brief adds that an Issue never
+/// builds and hands off to Delivery sub-streams. A Delivery's Plan doesn't.
+#[test]
+fn planning_an_issue_is_told_it_is_an_issue() {
+    let h = harness();
+    let (_fixture, issue) = issue_stream(&h, "issue-plan-brief");
+    let planning = plan_session(&h, issue);
+    assert!(
+        planning.brief.contains("This is an Issue stream"),
+        "{}",
+        planning.brief
+    );
+    assert!(
+        planning.brief.contains("create_child_stream"),
+        "{}",
+        planning.brief
+    );
+
+    let fixture = h.register_clone("delivery-plan-brief");
+    let delivery = h.create("Importer", Some(fixture.repository), None);
+    let _delivery = set_kind(&h, delivery, StreamKind::Delivery).unwrap();
+    let planning = plan_session(&h, delivery);
+    assert!(
+        !planning.brief.contains("This is an Issue stream"),
+        "{}",
+        planning.brief
+    );
+}
+
+fn planned_issue(h: &Harness, name: &str) -> (CloneFixture, StreamId) {
+    let fixture = h.register_clone(name);
+    let ActionOutcome::StreamCreated { stream } = h
+        .dispatch(Action::CreateStream {
+            title: "Importer".to_owned(),
+            intent: "Imports fail on large files. Stream them in chunks.".to_owned(),
+            repository_id: Some(fixture.repository),
+            parent_id: None,
+            source: None,
+            local_checkout: false,
+            kind: Some(StreamKind::Issue),
+        })
+        .unwrap()
+    else {
+        panic!("expected StreamCreated");
+    };
+    let ActionOutcome::SessionStarted { session, .. } = h
+        .dispatch(Action::StartPlanning {
+            approval_level: None,
+            stream_id: stream.id,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            prompt: "reply Planned".to_owned(),
+            files: Vec::new(),
+        })
+        .unwrap()
+    else {
+        panic!("Plan starts a session");
+    };
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    (fixture, stream.id)
+}
+
+/// After a planning turn, Build it now leads an Issue's bar: planning
+/// continues in its sessions.
+#[test]
+fn a_planned_issue_offers_build_and_continue_planning() {
+    let h = harness();
+    let (_fixture, issue) = planned_issue(&h, "issue-planned");
+    let detail = h.detail(issue);
+    assert_eq!(
+        detail.summary.readiness.category,
+        mergetray_core::readiness::ReadinessCategory::NeedsYou
+    );
+    assert_eq!(
+        detail.summary.readiness.next_action,
+        "Continue planning or build"
+    );
+    let labels: Vec<_> = detail
+        .attached_workflow
+        .actions
+        .iter()
+        .map(|action| (action.label.as_str(), action.primary))
+        .collect();
+    assert_eq!(labels, [("Build it now", true)]);
+    let readiness: Vec<_> = detail
+        .summary
+        .readiness
+        .actions
+        .iter()
+        .map(|step| match &step.action {
+            CallToAction::RunAction { name, .. } => (name.as_str(), step.primary),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(readiness, [("Build it now", true)]);
+}
+
+/// Build it now creates a Delivery sub-stream ("BUILD: " and the Issue's
+/// title) from the Issue's plan and starts building there. The Issue keeps
+/// planning.
+#[test]
+fn build_on_an_issue_starts_a_delivery_sub_stream_from_its_plan() {
+    let h = harness();
+    let (_fixture, issue) = planned_issue(&h, "issue-build");
+    let Some(CallToAction::RunAction { action, .. }) = h
+        .detail(issue)
+        .attached_workflow
+        .actions
+        .iter()
+        .find(|action| action.label == "Build it now")
+        .map(|action| action.action.clone())
+    else {
+        panic!("Build it now runs an action");
+    };
+    assert!(
+        matches!(action.as_ref(), Action::StartDelivery { stream_id, .. } if *stream_id == issue),
+        "{action:?}"
+    );
+    let ActionOutcome::SessionStarted {
+        stream: child,
+        session,
+        ..
+    } = h.dispatch(*action).unwrap()
+    else {
+        panic!("Build starts a session");
+    };
+    assert_eq!(child.parent_id, Some(issue));
+    assert_eq!(child.kind, StreamKind::Delivery);
+    assert_eq!(child.title, "BUILD: Importer");
+    assert_eq!(session.stream_id, child.id);
+    assert_eq!(
+        h.detail(child.id).summary.stream.intent,
+        "Imports fail on large files. Stream them in chunks."
+    );
+    assert_eq!(
+        h.detail(child.id).summary.stream.repository_id,
+        h.detail(issue).summary.stream.repository_id
+    );
+    assert_eq!(stage(&h, child.id), Some(StreamWorkflowStage::Implement));
+
+    // The Issue keeps planning, with only its planning session.
+    assert_eq!(stage(&h, issue), Some(StreamWorkflowStage::Planning));
+    assert_eq!(h.detail(issue).sessions.len(), 1);
+    let record = h.log("start_delivery").remove(0);
+    assert_eq!(record.status, ActionStatus::Succeeded);
+}
+
+#[test]
+fn build_in_a_delivery_sub_stream_is_refused_on_a_delivery_stream() {
+    let h = harness();
+    let fixture = h.register_clone("delivery-start-delivery");
+    let stream = h.create("Importer", Some(fixture.repository), None);
+    let error = ApiError::from(
+        h.dispatch(Action::StartDelivery {
+            stream_id: stream,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            approval_level: None,
+        })
+        .unwrap_err(),
+    );
+    assert_eq!(
+        error.message,
+        "Only an Issue builds in a new Delivery sub-stream."
+    );
+    assert!(h.detail(stream).descendants.is_empty());
+    assert!(h.detail(stream).sessions.is_empty());
+    assert_eq!(h.log("start_delivery")[0].status, ActionStatus::Failed);
+}
+
+/// A long Issue title still fits once it's prefixed with "BUILD: ".
+#[test]
+fn build_it_now_fits_a_long_issue_title() {
+    let h = harness();
+    let fixture = h.register_clone("issue-long-title");
+    let title = "x".repeat(200);
+    let ActionOutcome::StreamCreated { stream: issue } = h
+        .dispatch(Action::CreateStream {
+            title: title.clone(),
+            intent: "Plan".to_owned(),
+            repository_id: Some(fixture.repository),
+            parent_id: None,
+            source: None,
+            local_checkout: false,
+            kind: Some(StreamKind::Issue),
+        })
+        .unwrap()
+    else {
+        panic!("expected StreamCreated");
+    };
+    let ActionOutcome::SessionStarted { stream: child, .. } = h
+        .dispatch(Action::StartDelivery {
+            stream_id: issue.id,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            approval_level: None,
+        })
+        .unwrap()
+    else {
+        panic!("Build it now starts a session");
+    };
+    assert!(child.title.starts_with("BUILD: x"), "{}", child.title);
+    assert_eq!(child.title.chars().count(), 200);
+}
+
+/// While a Build it now sub-stream is open, the Issue offers to open it
+/// instead of starting another. Once it's done, Build it now comes back.
+#[test]
+fn an_issue_with_an_open_delivery_offers_to_open_it_not_another() {
+    let h = harness();
+    let (_fixture, issue) = planned_issue(&h, "issue-open-build");
+    let ActionOutcome::SessionStarted {
+        stream: child,
+        session,
+        ..
+    } = h
+        .dispatch(Action::StartDelivery {
+            stream_id: issue,
+            provider: SessionProvider::Codex,
+            model: None,
+            effort: None,
+            approval_level: None,
+        })
+        .unwrap()
+    else {
+        panic!("Build it now starts a session");
+    };
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+
+    let detail = h.detail(issue);
+    let open = |action: &CallToAction| matches!(action, CallToAction::OpenStream { stream_id, .. } if *stream_id == child.id);
+    let workflow: Vec<_> = detail
+        .attached_workflow
+        .actions
+        .iter()
+        .map(|action| (action.label.as_str(), action.primary, open(&action.action)))
+        .collect();
+    assert_eq!(workflow, [("Open build", true, true)]);
+    let readiness = &detail.summary.readiness;
+    assert_eq!(readiness.next_action, "Continue planning or build");
+    assert_eq!(readiness.actions.len(), 1);
+    assert!(
+        readiness
+            .actions
+            .iter()
+            .all(|step| step.primary && open(&step.action))
+    );
+
+    let _done = h
+        .dispatch(Action::SetAttention {
+            stream_id: child.id,
+            change: AttentionChange::Done,
+        })
+        .unwrap();
+    let labels: Vec<_> = h
+        .detail(issue)
+        .attached_workflow
+        .actions
+        .iter()
+        .map(|action| action.label.clone())
+        .collect();
+    assert_eq!(labels, ["Build it now"]);
+}
+
+/// A Delivery stream that has started planning reads "Continue planning or
+/// [Build it]": the composer is where planning goes on, so no Plan button.
+#[test]
+fn a_planned_delivery_offers_only_build_it() {
+    let h = harness();
+    let fixture = h.register_clone("delivery-planned");
+    let stream = h.create("Importer", Some(fixture.repository), None);
+    // A title is context: Build it, and planning goes on in the composer.
+    let labels = |h: &Harness| -> Vec<(String, bool)> {
+        h.detail(stream)
+            .attached_workflow
+            .actions
+            .iter()
+            .map(|action| (action.label.clone(), action.primary))
+            .collect()
+    };
+    assert_eq!(labels(&h), [("Build it".to_owned(), true)]);
+    let (session, _) = h.start_session(stream, "reply Planned").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(labels(&h), [("Build it".to_owned(), true)]);
+    let readiness = h.detail(stream).summary.readiness;
+    assert_eq!(readiness.next_action, "Continue planning or build it");
+    let shown: Vec<_> = readiness
+        .actions
+        .iter()
+        .map(|step| match &step.action {
+            CallToAction::RunAction { name, .. } => (name.clone(), step.primary),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(shown, [("Build it".to_owned(), true)]);
 }
 
 /// Workflow suggestions decides an ordinary session finished a build.
@@ -580,7 +924,7 @@ fn attaching_a_pull_request_makes_an_issue_stream_delivery() {
                 .attached_workflow
                 .actions
                 .iter()
-                .any(|action| action.label == "New delivery stream")
+                .any(|action| action.label == "Build it now")
         );
         if state == PullRequestState::Merged {
             assert_eq!(

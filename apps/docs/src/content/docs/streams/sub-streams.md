@@ -11,7 +11,7 @@ A sub-stream is a stream with a parent. It has its own context, sessions, and ne
 
 Suppose the parent is “Keep people signed in after an update.” Investigating the cause and reviewing the fix can happen in sessions on that stream. A separate piece such as “Check sign-in failures after release” makes a good child if it has its own owner, timing, or definition of done. Put the overall outcome in the parent and the specific question and evidence in the child.
 
-In an **Issue** stream, **New delivery stream** in its next action adds a child the same way. Issue streams plan; their Delivery children build.
+In an **Issue** stream, **Build it now** adds a Delivery child titled "BUILD: " plus the Issue's title, with its plan, and starts building it. Issue streams plan; their Delivery children build.
 
 A child created under **Sub-streams** starts with the parent’s repository and an empty intent. Add its instructions in its own Context tab. A new agent session gets a brief identifying its ancestors and direct children, so it can locate related work.
 

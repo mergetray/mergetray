@@ -78,6 +78,7 @@ const onAction = vi.fn<(action: Action) => void>();
 const onCreatePullRequest = vi.fn();
 const onUpdatePullRequest = vi.fn();
 const onOpenSession = vi.fn();
+const onOpenStream = vi.fn();
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -116,6 +117,7 @@ function show(shown: AttachedWorkflowView, merge: MergeStep | null = null) {
           onCreatePullRequest={onCreatePullRequest}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
+          onOpenStream={onOpenStream}
         />
       </QueryClientProvider>,
     );
@@ -283,6 +285,7 @@ it("uses the workflow name as the heading for a state-action-only workflow", () 
           onCreatePullRequest={onCreatePullRequest}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
+          onOpenStream={onOpenStream}
         />
       </QueryClientProvider>,
     );
@@ -342,6 +345,7 @@ it("demotes panel primary actions to outline when the header already owns the pr
           onCreatePullRequest={onCreatePullRequest}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
+          onOpenStream={onOpenStream}
         />
       </QueryClientProvider>,
     );

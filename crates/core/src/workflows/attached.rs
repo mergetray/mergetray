@@ -1331,9 +1331,8 @@ pub(crate) fn recover(conn: &mut Connection, now: Timestamp) -> Result<(), CoreE
         let label = run
             .active_node()?
             .map_or_else(|| run.definition.name.clone(), |node| node.label.clone());
-        let detail = format!(
-            "MergeTray stopped during “{label}”. Check what it did, then run it again or move on."
-        );
+        let detail =
+            format!("MergeTray stopped during “{label}”. Check what it did, then run it again.");
         run.complete(StreamStepStatus::Interrupted, Some(detail), now)?;
         settle(&transaction, &mut run, None, now)?;
     }

@@ -2000,6 +2000,7 @@ fn base_summaries(
             pull_requests: Vec::new(),
             awaiting_comments: Vec::new(),
             open_work: 0,
+            open_delivery: None,
             local_changes: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
@@ -2065,6 +2066,8 @@ struct ReadinessInputs {
     planning: HashSet<StreamId>,
     /// Filled in once the stream tree is known.
     progress: HashMap<StreamId, crate::lifecycle::TreeProgress>,
+    /// Each Issue's newest Delivery sub-stream that isn't done.
+    open_deliveries: HashMap<StreamId, StreamId>,
 }
 
 /// When work last started in each stream or anywhere under it: a session
@@ -2487,6 +2490,7 @@ impl ReadinessInputs {
             github_resolutions_pending,
             involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
+            open_deliveries: HashMap::new(),
             repositories,
             environments,
             sessions,
@@ -2564,6 +2568,7 @@ impl ReadinessInputs {
                 .progress
                 .get(&stream.id)
                 .map_or(0, |progress| progress.work.total - progress.work.done),
+            open_delivery: self.open_deliveries.get(&stream.id).copied(),
         }
     }
 
@@ -2583,7 +2588,40 @@ impl ReadinessInputs {
             })
             .collect();
         self.progress = crate::lifecycle::tree_progress(&nodes);
+        self.open_deliveries = open_deliveries(summaries);
     }
+}
+
+/// Each Issue's newest Delivery sub-stream that isn't done. Scopes are whole
+/// trees, so an Issue's children are always among `summaries`.
+fn open_deliveries(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
+    use crate::domain::StreamKind;
+    let issues: HashSet<StreamId> = summaries
+        .iter()
+        .filter(|summary| summary.stream.kind == StreamKind::Issue)
+        .map(|summary| summary.stream.id)
+        .collect();
+    let mut newest: HashMap<StreamId, &Stream> = HashMap::new();
+    for summary in summaries {
+        let child = &summary.stream;
+        let Some(parent) = child.parent_id else {
+            continue;
+        };
+        if child.kind != StreamKind::Delivery
+            || child.attention == Attention::Done
+            || !issues.contains(&parent)
+        {
+            continue;
+        }
+        let entry = newest.entry(parent).or_insert(child);
+        if (child.created_at, child.id) > (entry.created_at, entry.id) {
+            *entry = child;
+        }
+    }
+    newest
+        .into_iter()
+        .map(|(issue, child)| (issue, child.id))
+        .collect()
 }
 
 /// The streams under `root`, depth first in creation order, with their pull requests.

@@ -658,6 +658,55 @@ impl Core {
         Ok(outcome)
     }
 
+    /// Builds an Issue's plan in a new Delivery sub-stream, which takes the
+    /// Issue's title (as "BUILD: …"), repository and plan. The Issue keeps planning. If the
+    /// build can't start, the sub-stream stays for the person to start.
+    pub(crate) fn start_delivery(
+        &self,
+        id: ActionId,
+        actor: Actor,
+        issue_id: StreamId,
+        provider: SessionProvider,
+        selection: (
+            Option<&str>,
+            Option<&str>,
+            Option<crate::sessions::ApprovalLevel>,
+        ),
+    ) -> Result<ActionOutcome, CoreError> {
+        let issue = db::require_stream(&*self.lock()?, issue_id)?;
+        if issue.kind != crate::domain::StreamKind::Issue {
+            return Err(CoreError::invalid(
+                "Only an Issue builds in a new Delivery sub-stream.",
+            ));
+        }
+        // "BUILD: " marks what builds the Issue, cut to fit a title.
+        let title: String = format!("BUILD: {}", issue.title)
+            .chars()
+            .take(crate::service::MAX_TITLE_CHARS)
+            .collect();
+        let ActionOutcome::StreamCreated { stream } = self.create_stream(
+            id,
+            actor,
+            (&title, &issue.intent),
+            (issue.repository_id, Some(issue.id)),
+            (None, Some(crate::domain::StreamKind::Delivery)),
+            false,
+        )?
+        else {
+            return Err(CoreError::invalid("Unexpected create stream result."));
+        };
+        let (model, effort, approval_level) = selection;
+        self.start_stream_work(
+            id,
+            stream.id,
+            provider,
+            model,
+            effort,
+            approval_level,
+            matches!(actor, Actor::Human),
+        )
+    }
+
     /// The session already started, so a failure here can't fail the action.
     /// The stream stays in Planning, which the person can change themselves.
     pub(crate) fn end_planning_after_start(&self, id: ActionId, stream_id: StreamId) {

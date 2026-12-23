@@ -7,6 +7,7 @@ import type { AttachedWorkflowView } from "../bindings/AttachedWorkflowView";
 import type { NodeBody } from "../bindings/NodeBody";
 import type { ReadinessCategory } from "../bindings/ReadinessCategory";
 import type { SessionId } from "../bindings/SessionId";
+import type { StreamId } from "../bindings/StreamId";
 import type { StreamRun } from "../bindings/StreamRun";
 import type { StreamStepStatus } from "../bindings/StreamStepStatus";
 import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
@@ -68,6 +69,8 @@ interface PanelProps {
   onCreatePullRequest: () => void;
   onUpdatePullRequest: () => void;
   onOpenSession: (id: SessionId) => void;
+  /** Opens another stream, such as the delivery an Issue is building in. */
+  onOpenStream: (id: StreamId) => void;
 }
 
 function isActive(run: StreamRun): boolean {
@@ -200,6 +203,9 @@ function UnifiedStepActions(props: PanelProps & { run: StreamRun }) {
         return;
       case "open_session":
         props.onOpenSession(cta.sessionId);
+        return;
+      case "open_stream":
+        props.onOpenStream(cta.streamId);
         return;
       case "open_pull_request":
       case "open_issue_comment":

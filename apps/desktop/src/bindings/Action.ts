@@ -127,6 +127,18 @@ model: string | null,
 /**
  * A reasoning effort; None uses the provider's default.
  */
+effort: string | null, } | { "type": "start_delivery", approvalLevel?: ApprovalLevel, 
+/**
+ * The Issue.
+ */
+streamId: StreamId, provider: SessionProvider, 
+/**
+ * A model id; None uses the provider's configured default.
+ */
+model: string | null, 
+/**
+ * A reasoning effort; None uses the provider's default.
+ */
 effort: string | null, } | { "type": "start_issue_work", approvalLevel?: ApprovalLevel, model?: string | null, effort?: string | null, streamId: StreamId, provider: SessionProvider, rows: number, cols: number, } | { "type": "respond_to_issue_comment", streamId: StreamId, linkId: LinkId, commentId: string, provider?: SessionProvider | null, approvalLevel?: ApprovalLevel, } | { "type": "set_sources_read", streamId: StreamId, sources: Array<ReadSource>, read: boolean, } | { "type": "mark_session_reviewed", sessionId: SessionId, } | { "type": "end_session", sessionId: SessionId, } | { "type": "attach_pull_request", streamId: StreamId, number: number | null, } | { "type": "link_pull_request", streamId: StreamId, number: number, } | { "type": "prepare_pull_request", approvalLevel?: ApprovalLevel, provider?: SessionProvider | null, model?: string | null, effort?: string | null, streamId: StreamId, } | { "type": "create_pull_request", streamId: StreamId, title: string, body: string, draft: boolean, commitRemaining: boolean, } | { "type": "track_pull_request", repositoryId: RepositoryId, number: number, } | { "type": "refresh_pull_request", pullRequestId: PullRequestId, } | { "type": "re_review_pull_request", sessionId: SessionId, } | { "type": "comment_on_pull_request", streamId: StreamId, body: string, } | { "type": "request_review", streamId: StreamId, number: number, reviewers: Array<string>, } | { "type": "edit_pull_request", streamId: StreamId, number: number, title: string, body: string, fromTitle: string, fromBody: string, } | { "type": "mark_pull_request_ready", streamId: StreamId, } | { "type": "close_pull_request", streamId: StreamId, } | { "type": "reopen_pull_request", streamId: StreamId, } | { "type": "push_pull_request", streamId: StreamId, } | { "type": "update_pull_request", streamId: StreamId, title: string, body: string, } | { "type": "merge_pull_request", streamId: StreamId, method: MergeMethod | null, leaveLocalWork: boolean, whenReady: boolean, } | { "type": "dismiss_review_threads", streamId: StreamId, } | { "type": "post_agent_review", streamId: StreamId, } | { "type": "resolve_review_threads", streamId: StreamId, threadIds: Array<string>, } | { "type": "address_pull_request_comments", streamId: StreamId, threadIds: Array<string>, provider?: SessionProvider | null, } | { "type": "remove_worktree", repositoryId: RepositoryId, path: string, force: boolean, } | { "type": "prune_worktrees", repositoryId: RepositoryId, } | { "type": "clean_up_worktrees", force: boolean, } | { "type": "create_trigger", definition: TriggerDefinition, source: TriggerSourceInput, } | { "type": "edit_trigger", triggerId: TriggerId, definition: TriggerDefinition, } | { "type": "delete_trigger", triggerId: TriggerId, } | { "type": "receive_external_event", triggerId: TriggerId, sourceId: TriggerSourceId, 
 /**
  * Header names in lowercase.

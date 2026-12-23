@@ -175,6 +175,7 @@ const ACTION_LABELS: Record<string, string> = {
   start_local_review: "Started a local review",
   start_planning: "Started planning",
   start_stream_work: "Started stream work",
+  start_delivery: "Started a delivery stream",
   start_issue_work: "Started issue work",
   respond_to_issue_comment: "Started a session from an issue comment",
   suggest_session_follow_up: "Suggested a follow-up",

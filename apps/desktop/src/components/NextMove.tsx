@@ -81,6 +81,7 @@ const AGENT_OPERATIONS = new Set<Action["type"]>([
   "start_workflow_in_stream",
   "start_planning",
   "start_stream_work",
+  "start_delivery",
   "start_issue_work",
   "respond_to_issue_comment",
   "start_agent_task",
@@ -124,11 +125,13 @@ export function NextMove({
           operation.type === "start_agent_task" ||
           operation.type === "start_planning" ||
           operation.type === "start_stream_work" ||
+          operation.type === "start_delivery" ||
           operation.type === "respond_to_issue_comment";
         const launchProvider =
           operation.type === "start_agent_task" ||
           operation.type === "start_planning" ||
-          operation.type === "start_stream_work"
+          operation.type === "start_stream_work" ||
+          operation.type === "start_delivery"
             ? operation.provider
             : operation.type === "respond_to_issue_comment"
               ? (operation.provider ?? null)
@@ -177,7 +180,12 @@ export function NextMove({
                   else onGo({ ...readiness, target: { kind: "sessions" } });
                   return;
                 }
-                // New delivery stream: open it.
+                // New delivery stream: open it. Build in an Issue opens the
+                // delivery stream it started, where the build runs.
+                if (operation.type === "start_delivery" && outcome.type === "session_started") {
+                  onSelectStream(outcome.stream.id);
+                  return;
+                }
                 if (outcome.type === "stream_created") {
                   onSelectStream(outcome.stream.id);
                   return;
@@ -262,6 +270,15 @@ export function NextMove({
           title: `Answer on GitHub, on #${String(action.number)}`,
           external: true,
           run: () => void backend.openUrl(action.url),
+        };
+      case "open_stream":
+        return {
+          key: action.kind,
+          label: action.name,
+          external: false,
+          run: () => {
+            onSelectStream(action.streamId);
+          },
         };
       case "open_workflow_run":
       case "open_session":

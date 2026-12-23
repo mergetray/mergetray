@@ -1372,6 +1372,23 @@ impl Core {
                     matches!(actor, Actor::Human),
                 )
             }
+            Action::StartDelivery {
+                stream_id,
+                provider,
+                model,
+                effort,
+                approval_level,
+            } => {
+                let approval_level =
+                    self.resolve_agent_approval_level(actor, provider, approval_level)?;
+                self.start_delivery(
+                    id,
+                    actor,
+                    stream_id,
+                    provider,
+                    (model.as_deref(), effort.as_deref(), approval_level),
+                )
+            }
             Action::StartIssueWork {
                 stream_id,
                 provider,
@@ -2044,7 +2061,9 @@ impl Core {
         })
     }
 
-    /// Creates a stream in `repository_id`, the way a person would.
+    /// Creates a Delivery stream in `repository_id` for a task the core
+    /// starts itself, such as discovering preview servers. The task does
+    /// the work, so the stream doesn't plan.
     pub(crate) fn create_stream_for(
         &self,
         id: ActionId,
@@ -2057,12 +2076,12 @@ impl Core {
             actor,
             (title, ""),
             (Some(repository_id), None),
-            (None, None),
+            (None, Some(crate::domain::StreamKind::Delivery)),
             false,
         )
     }
 
-    fn create_stream(
+    pub(crate) fn create_stream(
         &self,
         id: ActionId,
         actor: Actor,
@@ -2264,10 +2283,20 @@ impl Core {
         title: Option<&str>,
         intent: Option<&str>,
     ) -> Result<ActionOutcome, CoreError> {
-        let title = title.map(validate_title).transpose()?;
         let intent = intent.map(|intent| intent.trim().to_owned());
         self.commit(id, |tx| {
             let mut stream = db::require_stream(tx, stream_id)?;
+            // Clearing the title leaves a stream untitled, as it started, when
+            // it has a repository or parent to place it; otherwise it needs one.
+            let title = match title {
+                Some(title)
+                    if title.trim().is_empty()
+                        && (stream.repository_id.is_some() || stream.parent_id.is_some()) =>
+                {
+                    Some(crate::domain::UNTITLED_STREAM.to_owned())
+                }
+                other => other.map(validate_title).transpose()?,
+            };
             let mut fields = Vec::new();
             if let Some(title) = title.filter(|title| *title != stream.title) {
                 stream.title = title;

@@ -858,6 +858,22 @@ pub enum Action {
         /// A reasoning effort; None uses the provider's default.
         effort: Option<String>,
     },
+    /// Build an Issue's plan: create a Delivery sub-stream titled "BUILD: "
+    /// and the Issue's title, with its repository and plan, and start
+    /// building there. The Issue
+    /// keeps planning.
+    StartDelivery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        /// The Issue.
+        stream_id: StreamId,
+        provider: SessionProvider,
+        /// A model id; None uses the provider's configured default.
+        model: Option<String>,
+        /// A reasoning effort; None uses the provider's default.
+        effort: Option<String>,
+    },
     /// Start work on the stream's origin issue, leaving the changes for review.
     StartIssueWork {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1417,6 +1433,7 @@ impl Action {
             | Self::StartPlanning { .. }
             | Self::StartBuilding { .. }
             | Self::StartStreamWork { .. }
+            | Self::StartDelivery { .. }
             | Self::StartIssueWork { .. }
             | Self::RespondToIssueComment { .. }
             | Self::SetSourcesRead { .. }

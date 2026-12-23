@@ -132,7 +132,7 @@ destructive and open-world hints describe tools to clients and grant no rights.
   `get_stream` and `list_streams` report `kind` beside the free-text
   `workType` label. An Issue stream never builds: `start_building` (and
   `StartStreamWork`/`StartIssueWork` from any actor) is refused with "Issue
-  streams plan; create a Delivery sub-stream to build", and a chat session's
+  streams plan; create a Delivery sub-stream to build", and a chat or Plan session's
   brief tells it to plan and use `create_child_stream` instead. A new stream
   is an Issue unless it comes from a linked GitHub issue or sits under an
   Issue; `create_stream`/`create_child_stream` create a Delivery stream unless

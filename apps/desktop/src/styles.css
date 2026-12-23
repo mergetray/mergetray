@@ -9386,6 +9386,33 @@ button.overview-context:hover {
   transition: opacity 0.22s ease-out;
 }
 
+/* The Issue/Delivery cards fold away once the stream has context. */
+.session-start-kind-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  width: 100%;
+  opacity: 1;
+  transition:
+    grid-template-rows 0.24s ease-out,
+    opacity 0.18s ease-out;
+}
+
+.session-start-kind-collapse > div {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.session-start-kind-collapse[data-collapsed="true"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-start-kind-collapse {
+    transition: none;
+  }
+}
+
 .session-start-launching .session-start-kind {
   opacity: 0;
   pointer-events: none;
