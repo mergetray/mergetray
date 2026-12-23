@@ -168,7 +168,6 @@ describe("OracleOverlay", () => {
     baseDetail = oracle;
     mockSettings = {
       ...(await mockBackend.settings()),
-      alphaFeatures: ["oracle"],
       oracle: {
         provider: "codex",
         model: null,
@@ -803,24 +802,14 @@ describe("OracleOverlay", () => {
       expect(out()).toEqual({ dingus: true, chat: false });
     });
 
-    it("comes back when the alpha is turned off and on, and ignores shortcuts while it's off", () => {
+    it("is there with no alpha features on or settings of his own", () => {
+      mockSettings = { ...mockSettings, alphaFeatures: [], oracle: null };
       renderOverlay();
+      expect(out()).toEqual({ dingus: true, chat: false });
       pressD();
-      const on = mockSettings;
-      mockSettings = { ...on, alphaFeatures: [] };
-      renderOverlay();
-      expect(pressD().defaultPrevented).toBe(false);
-      expect(pressShiftD().defaultPrevented).toBe(false);
       expect(fabEl()).toBeNull();
-      mockSettings = on;
-      renderOverlay();
-      expect(out()).toEqual({ dingus: true, chat: false });
-      act(() => {
-        root.unmount();
-      });
-      root = createRoot(host);
-      renderOverlay();
-      expect(out()).toEqual({ dingus: true, chat: false });
+      pressD();
+      expect(out()).toEqual({ dingus: true, chat: true });
     });
 
     it("poofs Dingus and his chat away together", async () => {

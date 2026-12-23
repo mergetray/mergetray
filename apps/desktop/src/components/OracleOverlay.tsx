@@ -196,7 +196,6 @@ function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
 export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }) {
   const settingsQuery = useSettings();
   const settings = settingsQuery.data;
-  const enabled = settings?.alphaFeatures.includes("oracle") === true;
 
   const [open, setOpen] = useState(false);
   // True while the open flyout poofs away; it stays mounted until the puff clears.
@@ -234,7 +233,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     fab: Point | null;
   } | null>(null);
 
-  const oracleQuery = useOracleStream(enabled);
+  const oracleQuery = useOracleStream();
   const ensureOracle = useDispatch(undefined, { quiet: true, optimistic: false });
   const ensuredRef = useRef(false);
   const suppressClickRef = useRef(false);
@@ -360,13 +359,6 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     poofIn(fab, { x: left + width / 2, y: top + height / 2 });
   }, [hidden]);
 
-  // Turning the alpha off forgets that he was hidden, so turning it on always shows him.
-  const alphaOff = settings !== undefined && !enabled;
-  if (alphaOff && hidden) setHidden(false);
-  useEffect(() => {
-    if (alphaOff) forgetStored(HIDDEN_KEY);
-  }, [alphaOff]);
-
   useEffect(() => {
     if (wasOpenRef.current && !open) {
       if (restoreFocusOnCloseRef.current) {
@@ -383,12 +375,11 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
       ensuredRef.current = false;
       return;
     }
-    if (!enabled) return;
     if (oracleQuery.isLoading || oracleQuery.data !== null) return;
     if (ensuredRef.current || ensureOracle.isPending) return;
     ensuredRef.current = true;
     ensureOracle.mutate({ type: "ensure_oracle_stream" });
-  }, [enabled, open, oracleQuery.isLoading, oracleQuery.data, ensureOracle]);
+  }, [open, oracleQuery.isLoading, oracleQuery.data, ensureOracle]);
 
   useEffect(() => {
     const onResize = () => {
@@ -405,7 +396,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
   // ⌘D hides Dingus or brings him back with his chat open; ⌘⇧D toggles just the chat; Esc closes it.
   // Command only: ⌃D is end-of-input in a terminal.
   useGlobalKeydown((event) => {
-    if (!enabled) return;
+    if (settings === undefined) return;
     if (
       event.metaKey &&
       !event.ctrlKey &&
@@ -432,7 +423,7 @@ export function OracleOverlay({ onOpenSettings }: { onOpenSettings: () => void }
     }
   });
 
-  if (settings === undefined || !enabled) return null;
+  if (settings === undefined) return null;
 
   const detail = oracleQuery.data ?? null;
   const fabStatus = oracleFabStatus(detail);

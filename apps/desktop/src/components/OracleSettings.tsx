@@ -35,7 +35,7 @@ export function defaultOracleConfig(settings: Settings): OracleConfig {
   };
 }
 
-/** Agent and upcoming voice configuration shown beneath the Oracle alpha toggle. */
+/** Agent and upcoming voice configuration for Dingus the Oracle. */
 export function OracleSettings({
   settings,
   disabled,
@@ -62,7 +62,7 @@ export function OracleSettings({
   };
 
   return (
-    <Box variant="sunken" className="mt-2 flex flex-col gap-3">
+    <Box variant="sunken" className="flex flex-col gap-3">
       <div className="flex flex-col gap-2">
         <Field label="Oracle agent">
           <Select
