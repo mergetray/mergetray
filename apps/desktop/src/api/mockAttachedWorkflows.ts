@@ -10,6 +10,7 @@ import type { AttachedWorkflowSummary } from "../bindings/AttachedWorkflowSummar
 import type { AttachedWorkflowView } from "../bindings/AttachedWorkflowView";
 import type { CallToAction } from "../bindings/CallToAction";
 import type { NodeBody } from "../bindings/NodeBody";
+import type { Readiness } from "../bindings/Readiness";
 import type { RepositoryWorkflowKind } from "../bindings/RepositoryWorkflowKind";
 import type { RuleId } from "../bindings/RuleId";
 import type { SessionProvider } from "../bindings/SessionProvider";
@@ -330,6 +331,60 @@ function matchesRepository(definition: WorkflowDefinition, repositoryId: string 
 
 function runCta(name: string, action: Action): CallToAction {
   return { kind: "run_action", name, action };
+}
+
+/** As in the core (`attached_view::lead_with_next_step`): when the stream
+ *  needs you, the button for the step its header names leads. The preview has
+ *  no Flow step or place to fall back to beyond readiness's own, Code, and
+ *  GitHub for checks that haven't started. */
+export function leadWithNextStep(
+  actions: StreamWorkflowAction[],
+  { category, rule, target, actions: offered }: Readiness,
+): StreamWorkflowAction[] {
+  if (category !== "needs_you" || rule === "pr_ready_to_merge") return actions;
+  const place: CallToAction =
+    rule === "pr_checks_not_started" && target.kind === "pull_request"
+      ? { kind: "open_pull_request", number: target.number, url: target.url }
+      : { kind: "open_place", name: "Open Code", place: "code" };
+  const step = offered.find((item) => item.primary)?.action ?? place;
+  const own = actions.find((item) => {
+    switch (item.source.kind) {
+      case "state_action":
+        return item.source.state === rule;
+      case "flow_step":
+        return (
+          rule === "planning" ||
+          (item.action.kind === step.kind && item.action.kind !== "run_action")
+        );
+      case "interrupt":
+      case "next_step":
+        return true;
+    }
+  });
+  const lead: StreamWorkflowAction = own ?? {
+    id: `next:${rule}`,
+    label:
+      step.kind === "run_action" || step.kind === "open_place" || step.kind === "open_stream"
+        ? step.name
+        : step.kind === "prepare_pull_request"
+          ? "Create PR"
+          : step.kind === "update_pull_request"
+            ? "Update PR"
+            : step.kind === "open_session"
+              ? "Open session"
+              : step.kind === "open_pull_request"
+                ? `Open #${String(step.number)} on GitHub`
+                : "Open",
+    source: { kind: "next_step", rule },
+    action: step,
+    primary: true,
+    unavailable: null,
+    provider: null,
+  };
+  return [lead, ...actions.filter((item) => item !== own)].map((item, index) => ({
+    ...item,
+    primary: index === 0,
+  }));
 }
 
 export function createAttachedWorkflowsMock(

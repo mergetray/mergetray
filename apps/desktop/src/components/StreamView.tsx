@@ -50,6 +50,7 @@ import type { Readiness } from "../bindings/Readiness";
 import type { RepositoryCommand } from "../bindings/RepositoryCommand";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
+import type { StreamPlace } from "../bindings/StreamPlace";
 import type { StreamLink } from "../bindings/StreamLink";
 import { absoluteDate, actionLabel, relativeTime } from "../lib/format";
 import type { ReadSource } from "../bindings/ReadSource";
@@ -637,6 +638,20 @@ function StreamViewContent({
         break;
     }
   };
+  const openPlace = (place: StreamPlace) => {
+    switch (place) {
+      case "code":
+        showCode();
+        break;
+      case "workflow":
+      case "activity":
+        setTab(place);
+        break;
+      case "worktree":
+        setWorktreeOpen(true);
+        break;
+    }
+  };
   // Archiving a stream archives its open sub-streams too, deepest first, so
   // no archived stream sits over open work. Their sidebar rows sweep off first;
   // the branch is archived, and left, once they're gone. Leaving first would
@@ -1060,6 +1075,7 @@ function StreamViewContent({
               counts={data.summary.descendantCounts}
               actions={data.attachedWorkflow.actions}
               visibleSessionId={visibleApprovalSessionId}
+              onOpenPlace={openPlace}
             />
           </div>
         </div>

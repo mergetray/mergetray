@@ -364,6 +364,11 @@ pub struct NextStep {
     pub unavailable: Option<String>,
     /// What taking it now would leave behind, to confirm first.
     pub caution: Option<String>,
+    /// It does what the rule asks for, rather than something else you could do
+    /// meanwhile. Only the core needs it, to choose the header's leading button.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) does_step: bool,
 }
 
 const fn step(action: CallToAction) -> NextStep {
@@ -372,6 +377,7 @@ const fn step(action: CallToAction) -> NextStep {
         primary: false,
         unavailable: None,
         caution: None,
+        does_step: false,
     }
 }
 
@@ -421,6 +427,39 @@ pub enum CallToAction {
     Commit,
     /// Commit what's here and push it to the stream's open pull request.
     UpdatePullRequest,
+    /// Go to where the step is done, when no button can do it.
+    OpenPlace { name: String, place: StreamPlace },
+}
+
+text_enum!(
+    /// A place in a stream that a button can open.
+    StreamPlace {
+        Code => "code",
+        Workflow => "workflow",
+        Activity => "activity",
+        /// The worktree's details, with ways to repair it.
+        Worktree => "worktree",
+    }
+);
+
+impl CallToAction {
+    /// What its button says in the stream header.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::RunAction { name, .. }
+            | Self::OpenStream { name, .. }
+            | Self::OpenPlace { name, .. } => name.clone(),
+            Self::PreparePullRequest => "Create PR".to_owned(),
+            Self::OpenPullRequest { number, .. } => format!("Open #{number} on GitHub"),
+            Self::OpenSession { .. } => "Open session".to_owned(),
+            Self::OpenWorkflowRun { .. } => "Review result".to_owned(),
+            Self::StartSession => "Start a session".to_owned(),
+            Self::OpenIssueComment { .. } => "Reply on GitHub".to_owned(),
+            Self::RequestReview { .. } => "Request review".to_owned(),
+            Self::Commit => "Commit".to_owned(),
+            Self::UpdatePullRequest => "Update PR".to_owned(),
+        }
+    }
 }
 
 /// The buttons for a next action about a pull request.
@@ -866,16 +905,19 @@ fn counted(actions: Vec<CallToAction>, count: u32) -> Vec<CallToAction> {
             | CallToAction::RequestReview { .. }
             | CallToAction::Commit
             | CallToAction::UpdatePullRequest
+            | CallToAction::OpenPlace { .. }
             | CallToAction::OpenStream { .. }) => other,
         })
         .collect()
 }
 
-/// The first step leads when `primary`; the rest are alternatives.
+/// The first step leads when `primary`, so it does what the rule asks for; the
+/// rest are alternatives.
 fn lead(steps: impl IntoIterator<Item = NextStep>, primary: bool) -> Vec<NextStep> {
     let mut steps: Vec<_> = steps.into_iter().collect();
     if let Some(first) = steps.first_mut() {
         first.primary = primary;
+        first.does_step |= primary;
     }
     steps
 }
@@ -968,6 +1010,17 @@ fn pull_request_steps(
                         .collect(),
                     local,
                 ),
+                // Never primary, but still the step.
+                RuleId::PrAgentReviewNeeded => (
+                    agents
+                        .into_iter()
+                        .map(|agent| NextStep {
+                            does_step: true,
+                            ..step(agent)
+                        })
+                        .collect(),
+                    local,
+                ),
                 _ => (agents.into_iter().map(step).collect::<Vec<_>>(), local),
             };
             let primary = !first.is_empty()
@@ -976,7 +1029,10 @@ fn pull_request_steps(
             let mut steps = lead(first, primary);
             steps.extend(review);
             steps.extend(local);
-            steps.push(step(CallToAction::RequestReview { number: pr.number }));
+            steps.push(NextStep {
+                does_step: rule == RuleId::PrReviewNotRequested,
+                ..step(CallToAction::RequestReview { number: pr.number })
+            });
             steps.push(merge);
             steps
         }
@@ -1121,13 +1177,10 @@ fn rule_steps(
             steps.push(step(CallToAction::PreparePullRequest));
             steps
         }
-        RuleId::PrReadyToCreate => vec![
-            NextStep {
-                primary: true,
-                ..step(CallToAction::PreparePullRequest)
-            },
-            commit_step(facts),
-        ],
+        RuleId::PrReadyToCreate => lead(
+            [step(CallToAction::PreparePullRequest), commit_step(facts)],
+            true,
+        ),
         _ => {
             if let Some(pr) = pr {
                 // Your pull request no agent has reviewed can get one beside
@@ -1150,12 +1203,148 @@ fn rule_steps(
             }
             // A pull request's next action already links to it in its label.
             let links = matches!(readiness.target, ReadinessTarget::PullRequest { .. });
+            // Every way to handle a comment or a workflow's result does the step.
+            let does_step = matches!(
+                readiness.target,
+                ReadinessTarget::IssueComment { .. } | ReadinessTarget::WorkflowRun { .. }
+            );
             let actions = calls_to_action(facts, rule, &readiness.target, catalog)
                 .into_iter()
                 .filter(|action| !(links && matches!(action, CallToAction::OpenPullRequest { .. })))
-                .map(step);
+                .map(|action| NextStep {
+                    does_step,
+                    ..step(action)
+                });
             lead(actions, readiness.category == ReadinessCategory::NeedsYou)
         }
+    }
+}
+
+/// The buttons for a step that needs you when the stream's workflow has no
+/// action for it: readiness's own, or else the place to do it. Never empty.
+pub(crate) fn step_buttons(
+    readiness: &Readiness,
+    unread: &[crate::reading::ReadSource],
+) -> Vec<NextStep> {
+    let own: Vec<_> = readiness
+        .actions
+        .iter()
+        .filter(|offered| offered.does_step)
+        .cloned()
+        .collect();
+    if own.is_empty() {
+        vec![step(where_to_do_it(readiness, unread))]
+    } else {
+        own
+    }
+}
+
+fn open_place(name: &str, place: StreamPlace) -> CallToAction {
+    CallToAction::OpenPlace {
+        name: name.to_owned(),
+        place,
+    }
+}
+
+/// Where a step is done when no button does it. Every rule is listed, with no
+/// catch-all, so a new one can't be added without deciding this.
+fn where_to_do_it(readiness: &Readiness, unread: &[crate::reading::ReadSource]) -> CallToAction {
+    let code = || open_place("Open Code", StreamPlace::Code);
+    let workflow = || open_place("Open Workflow", StreamPlace::Workflow);
+    match readiness.rule {
+        // Its threads, comments and changes are in Code.
+        RuleId::PrChangesRequested
+        | RuleId::PrReviewCommentsOpen
+        | RuleId::PrReviewSyncPending
+        | RuleId::PrPushNeeded
+        | RuleId::PrReadyToCreate
+        | RuleId::LocalReviewAvailable
+        | RuleId::LocalReReviewAvailable
+        | RuleId::LocalChangesUncommitted
+        | RuleId::LocalCommentsOpen => code(),
+        RuleId::WorktreeBroken => open_place("Open worktree", StreamPlace::Worktree),
+        RuleId::UnreadUpdates => unread_place(readiness, unread),
+        // GitHub has the conflict editor, check logs, queue and review form.
+        RuleId::PrConflicts
+        | RuleId::PrChecksFailing
+        | RuleId::PrDraft
+        | RuleId::PrChecksNotStarted
+        | RuleId::PrChecksPending
+        | RuleId::PrAwaitingReReview
+        | RuleId::PrAutoMerge
+        | RuleId::PrMergeQueued
+        | RuleId::PrMergeQueueRejected
+        | RuleId::PrReadyToMerge
+        | RuleId::PrAwaitingReview
+        | RuleId::PrReviewNotRequested
+        | RuleId::PrReviewRequestedFromYou
+        | RuleId::PrChangedSinceYourReview
+        | RuleId::PrWaitingForChanges
+        | RuleId::PrYouApproved
+        | RuleId::PrNotYours
+        | RuleId::PrMergeBlocked
+        | RuleId::PrBaseNotMerged
+        | RuleId::PrMerged
+        | RuleId::PrClosed
+        | RuleId::PrReviewAvailable
+        | RuleId::PrReReviewAvailable
+        | RuleId::PrBranchUpdateAvailable => {
+            if let ReadinessTarget::PullRequest { number, url, .. } = &readiness.target {
+                CallToAction::OpenPullRequest {
+                    number: *number,
+                    url: url.clone(),
+                }
+            } else {
+                workflow()
+            }
+        }
+        RuleId::ApprovalPending
+        | RuleId::SessionNeedsInput
+        | RuleId::SessionWorking
+        | RuleId::SessionFailed
+        | RuleId::AgentReviewFailed
+        | RuleId::SessionFinished
+        | RuleId::AgentReviewFinished
+        | RuleId::SessionReviewedChanges
+        | RuleId::SessionInterrupted => {
+            if let ReadinessTarget::Session { session_id, .. } = readiness.target {
+                CallToAction::OpenSession { session_id }
+            } else {
+                workflow()
+            }
+        }
+        RuleId::IssueCommentAwaitsYou => open_place("Open Activity", StreamPlace::Activity),
+        // Another workflow, or a different step of this one, can do these.
+        RuleId::PrAgentReviewNeeded
+        | RuleId::PrAgentReReviewNeeded
+        | RuleId::WorkflowStopped
+        // The rest never need you, or always offer their own step.
+        | RuleId::WorkflowWorking
+        | RuleId::WorkflowResult
+        | RuleId::AutomationFinding
+        | RuleId::AutomationUnresolved
+        | RuleId::Done
+        | RuleId::Snoozed
+        | RuleId::Planning
+        | RuleId::NoIntent
+        | RuleId::ReadyToBuild
+        | RuleId::NoSessions
+        | RuleId::Nothing => workflow(),
+    }
+}
+
+/// Where to read what the label asks you to: the newest unread output's
+/// session, or Activity for updates. `unread` lists outputs oldest first.
+fn unread_place(readiness: &Readiness, unread: &[crate::reading::ReadSource]) -> CallToAction {
+    let output = unread.iter().rev().find_map(|source| match source {
+        crate::reading::ReadSource::SessionOutput { session_id, .. } => Some(*session_id),
+        crate::reading::ReadSource::PullRequestUpdate { .. } => None,
+    });
+    match output {
+        Some(session_id) if readiness.next_action == READ_AGENT_OUTPUT => {
+            CallToAction::OpenSession { session_id }
+        }
+        _ => open_place("Open Activity", StreamPlace::Activity),
     }
 }
 
@@ -2232,6 +2421,8 @@ fn collect_pr_and_local_candidates(
     set_aside
 }
 
+const READ_AGENT_OUTPUT: &str = "Read agent output";
+
 /// While the stream waits on checks or reviewers, agent output is only shown
 /// as unread; an update to the pull request still asks you to look.
 fn unread_candidate(facts: &Facts<'_>, agent_working: bool, waiting: bool) -> Option<Candidate> {
@@ -2248,7 +2439,7 @@ fn unread_candidate(facts: &Facts<'_>, agent_working: bool, waiting: bool) -> Op
         .iter()
         .any(|s| matches!(s, ReadSource::PullRequestUpdate { .. }));
     let label = if has_output && !(waiting && has_update) {
-        "Read agent output"
+        READ_AGENT_OUTPUT
     } else {
         "Read pull request updates"
     };
@@ -3716,6 +3907,7 @@ mod tests {
                     | CallToAction::OpenSession { .. }
                     | CallToAction::OpenWorkflowRun { .. }
                     | CallToAction::StartSession
+                    | CallToAction::OpenPlace { .. }
                     | CallToAction::OpenIssueComment { .. }) => format!("{other:?}"),
                 };
                 format!(
@@ -4794,6 +4986,224 @@ mod tests {
         assert_eq!(r.category, ReadinessCategory::Quiet);
         assert_eq!(r.rule, RuleId::PrNotYours);
         assert_eq!(s.group, Some(InboxGroup::Idle));
+    }
+
+    /// The button each step that needs you falls back to when the stream's
+    /// workflow has no action for it: the step itself where MergeTray can do
+    /// it, otherwise the place to do it.
+    #[test]
+    fn a_step_without_a_workflow_action_still_has_a_button() {
+        let label = |f: &Facts<'_>, rule: RuleId| {
+            let readiness = evaluate(f);
+            assert_eq!(readiness.rule, rule, "{}", readiness.next_action);
+            assert_eq!(readiness.category, ReadinessCategory::NeedsYou, "{rule}");
+            let steps = step_buttons(&readiness, &f.unread_sources);
+            // Readiness's own recommendation is never swapped for a place.
+            if let Some(primary) = readiness.actions.iter().find(|step| step.primary) {
+                assert_eq!(steps.first(), Some(primary), "{rule}");
+            }
+            steps.first().map(|step| step.action.label()).unwrap()
+        };
+        let code = |review, dirty, unpushed| {
+            Some(Ok(LocalChangesFact {
+                has_commits: true,
+                dirty,
+                review,
+                unpushed,
+            }))
+        };
+
+        let mut f = facts();
+        f.local_changes = code(LocalReviewState::Missing, true, false);
+        assert_eq!(label(&f, RuleId::LocalReviewAvailable), "Open Code");
+        f.local_changes = code(LocalReviewState::Outdated, true, false);
+        assert_eq!(label(&f, RuleId::LocalReReviewAvailable), "Open Code");
+        f.local_changes = code(LocalReviewState::Current, true, false);
+        assert_eq!(label(&f, RuleId::PrReadyToCreate), "Create PR");
+        f.open_local_comments = 2;
+        assert_eq!(label(&f, RuleId::LocalCommentsOpen), "Open Code");
+
+        let mut f = facts();
+        f.planning = Planning::Open;
+        assert_eq!(label(&f, RuleId::Planning), "Build it");
+        f.planning = Planning::Issue;
+        assert_eq!(label(&f, RuleId::Planning), "Build it now");
+
+        for (state, rule) in [
+            (SessionState::WaitingForApproval, RuleId::ApprovalPending),
+            (SessionState::WaitingForInput, RuleId::SessionNeedsInput),
+            (SessionState::Failed, RuleId::SessionFailed),
+            (SessionState::Idle, RuleId::SessionFinished),
+        ] {
+            let mut f = facts();
+            f.sessions = vec![session(state, 0)];
+            assert_eq!(label(&f, rule), "Open session");
+        }
+
+        let mut f = facts();
+        f.attached_run = Some(RunActivity::Stopped("The build failed.".to_owned()));
+        assert_eq!(label(&f, RuleId::WorkflowStopped), "Open Workflow");
+
+        let mut f = facts();
+        // Oldest first, as `reading` lists them.
+        let (older, newer) = (SessionId::generate(), SessionId::generate());
+        f.unread_sources = [older, newer]
+            .map(|session_id| crate::reading::ReadSource::SessionOutput {
+                session_id,
+                turn_id: "turn".to_owned(),
+            })
+            .to_vec();
+        f.sessions = vec![SessionFact {
+            reviewed: true,
+            ..session(SessionState::Idle, 0)
+        }];
+        assert_eq!(label(&f, RuleId::UnreadUpdates), "Open session");
+        assert_eq!(
+            step_buttons(&evaluate(&f), &f.unread_sources)[0].action,
+            CallToAction::OpenSession { session_id: newer }
+        );
+        f.unread_sources = vec![crate::reading::ReadSource::PullRequestUpdate {
+            event_id: crate::ids::EventId::generate(),
+        }];
+        assert_eq!(label(&f, RuleId::UnreadUpdates), "Open Activity");
+
+        let reviewed = AgentReviewFact {
+            head_sha: "c1".to_owned(),
+            approved: false,
+        };
+        let mine = pr(7);
+        let mut f = facts();
+        f.pull_requests = vec![&mine];
+        f.agent_review = Some(reviewed.clone());
+        assert_eq!(label(&f, RuleId::PrReviewNotRequested), "Request review");
+        f.local_changes = code(LocalReviewState::Current, true, false);
+        assert_eq!(label(&f, RuleId::PrPushNeeded), "Update PR");
+        f.local_changes = None;
+        f.base_pull_request = Some((6, PullRequestState::Closed));
+        let mergeable = PullRequestSnapshot {
+            review_decision: None,
+            mergeable: Mergeability::Mergeable,
+            merge_state: "clean".to_owned(),
+            ..pr(7)
+        };
+        f.pull_requests = vec![&mergeable];
+        assert_eq!(label(&f, RuleId::PrBaseNotMerged), "Open #7 on GitHub");
+        f.base_pull_request = None;
+        assert_eq!(label(&f, RuleId::PrReadyToMerge), "Merge");
+        let pushed = PullRequestSnapshot {
+            head_sha: "c2".to_owned(),
+            ..pr(7)
+        };
+        f.pull_requests = vec![&pushed];
+        assert_eq!(label(&f, RuleId::PrAgentReReviewNeeded), "Open Workflow");
+    }
+
+    /// Whatever readiness recommends is the step's button, including your own
+    /// workflow for it, with the step's other answers after it.
+    #[test]
+    fn your_workflow_for_a_step_leads_its_other_answers() {
+        let labels = |f: &Facts<'_>, rule: RuleId| {
+            let mut catalog = crate::tasks::TaskCatalog {
+                definitions: Vec::new(),
+                mappings: Vec::new(),
+                parameters: Vec::new(),
+                built_ins: Vec::new(),
+                workflows: Vec::new(),
+            };
+            let shown = |catalog: &crate::tasks::TaskCatalog| {
+                let readiness = evaluate_with_tasks(f, catalog);
+                assert_eq!(readiness.rule, rule);
+                step_buttons(&readiness, &[])
+                    .iter()
+                    .map(|step| step.action.label())
+                    .collect::<Vec<_>>()
+            };
+            let without = shown(&catalog);
+            catalog.workflows = vec![button("Mine", rule)];
+            (without, shown(&catalog))
+        };
+
+        let mut f = facts();
+        f.awaiting_comments = vec![AwaitingComment {
+            link_id: crate::ids::LinkId::generate(),
+            comment_id: "c1".to_owned(),
+            number: 12,
+            author: "ana".to_owned(),
+            url: "https://github.com/o/r/issues/12#issuecomment-1".to_owned(),
+        }];
+        let (without, with) = labels(&f, RuleId::IssueCommentAwaitsYou);
+        assert_eq!(without, ["Reply on GitHub", "Start a session", "Mark done"]);
+        assert_eq!(
+            with,
+            ["Mine", "Reply on GitHub", "Start a session", "Mark done"]
+        );
+
+        let mut f = facts();
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Audit".to_owned(),
+            review: None,
+        }];
+        let (without, with) = labels(&f, RuleId::WorkflowResult);
+        assert_eq!(without, ["Review result", "Dismiss result"]);
+        assert_eq!(with, ["Mine", "Review result", "Dismiss result"]);
+    }
+
+    /// MergeTray can't start checks, so the step opens GitHub, not the blocked
+    /// Merge or Request review beside it.
+    #[test]
+    fn starting_checks_opens_the_pull_request_on_github() {
+        let mut blocked = PullRequestSnapshot {
+            review_decision: None,
+            mergeable: Mergeability::Mergeable,
+            merge_state: "blocked".to_owned(),
+            ..pr(7)
+        };
+        blocked.checks.state = ChecksState::None;
+        let mut f = facts();
+        f.pull_requests = vec![&blocked];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: blocked.head_sha.clone(),
+            approved: true,
+        });
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::PrChecksNotStarted);
+        let labels: Vec<_> = step_buttons(&readiness, &[])
+            .iter()
+            .map(|step| step.action.label())
+            .collect();
+        assert_eq!(labels, ["Open #7 on GitHub"]);
+    }
+
+    /// A step's own operation is offered, not whatever else the header lists:
+    /// asking for a review doesn't resolve conflicts.
+    #[test]
+    fn a_step_button_never_does_another_step() {
+        let conflicting = PullRequestSnapshot {
+            mergeable: Mergeability::Conflicting,
+            ..pr(7)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&conflicting];
+        let mut catalog = crate::tasks::TaskCatalog {
+            definitions: Vec::new(),
+            mappings: Vec::new(),
+            parameters: Vec::new(),
+            built_ins: Vec::new(),
+            workflows: vec![button("Agent review", RuleId::PrAgentReviewNeeded)],
+        };
+        let labels = |catalog: &crate::tasks::TaskCatalog| {
+            step_buttons(&evaluate_with_tasks(&f, catalog), &[])
+                .iter()
+                .map(|step| step.action.label())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&catalog), ["Open #7 on GitHub"]);
+        catalog
+            .workflows
+            .push(button("Fix conflicts", RuleId::PrConflicts));
+        assert_eq!(labels(&catalog), ["Fix conflicts"]);
     }
 
     #[test]

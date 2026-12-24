@@ -113,6 +113,7 @@ import {
 } from "./mockPulls";
 import {
   createAttachedWorkflowsMock,
+  leadWithNextStep,
   SEMI_AUTOMATIC_WORKFLOW,
   setMockStepMillis,
   setMockSwitchAtOnce,
@@ -141,8 +142,8 @@ const streams: Stream[] = [];
 const links: StreamLink[] = [];
 
 /** The website's picture leaves the workflow's buttons out of the stream header. */
-function demoView(view: AttachedWorkflowView): AttachedWorkflowView {
-  if (!WEBSITE_DEMO) return view;
+function demoView(view: AttachedWorkflowView, readiness: Readiness): AttachedWorkflowView {
+  if (!WEBSITE_DEMO) return { ...view, actions: leadWithNextStep(view.actions, readiness) };
   // The review scene ends on the workflow's next step (Create PR), shown once
   // the run gets there; it never shows Stop or Take over.
   if (DEMO_SCENE === "review" && view.now === "Open the pull request")
@@ -8294,6 +8295,7 @@ export const mockBackend: Backend = {
             stream.kind === "issue",
             openDeliveryOf(stream.id),
           ),
+          summary.readiness,
         ),
         context: contextMock.state(stream.id),
         contextThreads: threadsMock.threads(stream.id),

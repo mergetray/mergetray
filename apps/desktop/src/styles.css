@@ -5068,8 +5068,7 @@ button.action-summary:hover .action-chevron {
   --shimmer-highlight: color-mix(in srgb, var(--active) 15%, var(--text));
 }
 
-.next-move.next-working .next-move-shimmer.next-move-label,
-.next-move.next-working .next-move-shimmer.next-move-link-text {
+.next-move.next-working .next-move-shimmer.next-move-text {
   animation-delay: 0.2s;
 }
 
@@ -5106,21 +5105,14 @@ button.action-summary:hover .action-chevron {
 
 .next-move-link {
   display: inline-flex;
+  flex: none;
   align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  min-width: 0;
+  gap: 3px;
   padding: 0;
   border: 0;
   background: none;
-  color: inherit;
+  color: var(--text-muted);
   font: inherit;
-}
-
-.next-move-link-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
