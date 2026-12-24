@@ -59,6 +59,7 @@ also have ordinary tools.
 | PreviewSetup | The session registered for repository preview setup. |
 | ActiveReview | The session carries a `LocalReview` task. Listing and updating existing comments and listing review rounds remain session tools. |
 | WorkflowMemory | An ordinary session associated with a memory-enabled run or eligible follow-up. Saving requires a running task or active follow-up in the same session. |
+| WindowNavigation | Oracle sessions only (`McpPermissions.window_navigation`, never a setting). Covers `open_stream` and `open_view`, which show a place in the person's window through `Core::open_target`, the opener `mergetray://` links use. They validate the target (a missing stream, session or workflow, a session from another stream, or the Oracle's own stream is an error), never dispatch, and fail when no window is attached. |
 
 Read handlers enforce their own target boundaries. For example,
 [history](../crates/core/src/external_actions/history.rs) checks the transcript's
@@ -85,8 +86,8 @@ workflow run control targets outside the caller's stream tree (including
 `NewStream` runs started elsewhere once they own an out-of-tree stream), while
 direct review comment writes stay on the caller's own stream. Sessions belonging
 to the hidden singleton Oracle system stream (`StreamOrigin::Oracle`) receive
-full cross-stream reads, cross-stream orchestration, workflow runs, and workflow
-configuration scopes automatically without loosening global toggles for regular
+full cross-stream reads, cross-stream orchestration, workflow runs, workflow
+configuration, and window navigation scopes automatically without loosening global toggles for regular
 coding sessions; the Oracle stream itself cannot be targeted by other agents.
 
 Writes go through `Core::dispatch` as `Actor::Agent { session_id }`.

@@ -22,7 +22,7 @@ fn alerts() -> TriggerDefinition {
 }
 
 /// A harness whose window records what it was asked to open.
-fn windowed() -> (Harness, Arc<Mutex<Vec<OpenTarget>>>) {
+pub(super) fn windowed() -> (Harness, Arc<Mutex<Vec<OpenTarget>>>) {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let github = Arc::new(FakeGitHub::default());
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
@@ -160,7 +160,11 @@ fn open_command_opens_streams_and_settings_in_the_window() {
     assert_eq!(
         *opened.lock().unwrap(),
         vec![
-            OpenTarget::Stream { stream_id: stream },
+            OpenTarget::Stream {
+                stream_id: stream,
+                tab: None,
+                session_id: None,
+            },
             OpenTarget::Settings {
                 section: Some(SettingsSection::Triggers)
             },
@@ -175,6 +179,29 @@ fn open_command_opens_streams_and_settings_in_the_window() {
             .all(|record| record.kind == "create_stream")
     );
 }
+
+#[test]
+fn open_command_still_opens_the_oracle_stream() {
+    // Only the Oracle's open_stream tool refuses its own stream; links and
+    // `mergetray open` reach the window for any stream.
+    let (h, opened) = windowed();
+    let oracle = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        mergetray_core::actions::ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let socket = h.worktrees.path().join("links.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    assert!(command(&socket, &format!("open {oracle}")).is_ok());
+    assert!(command(&socket, &format!("open mergetray://stream/{oracle}")).is_ok());
+    let stream = OpenTarget::Stream {
+        stream_id: oracle,
+        tab: None,
+        session_id: None,
+    };
+    assert_eq!(*opened.lock().unwrap(), vec![stream.clone(), stream]);
+}
+
 #[test]
 fn control_socket_protects_live_sockets_and_non_sockets_and_reclaims_stale_ones() {
     use std::os::unix::fs::PermissionsExt as _;

@@ -38,6 +38,8 @@ In **Settings → Agents → Agent MCP access**, four independent toggles contro
 
 **Dingus the Oracle** is a workspace-wide agent that floats over the app. Press **⌘D** to hide him or bring him back. Use **Dock** beside him to keep his chat open at the left or right edge of the window. Choose his agent, model, and approval level in **Settings → General → Dingus the Oracle**. His sessions always have cross-stream reads, cross-stream orchestration, workflow runs, and workflow configuration, whatever these toggles say. Regular coding agents keep their own permissions.
 
+Dingus can also take the window where you ask. Say “open the checkout stream’s pull request” or “show me Settings → Agents”, and he opens a stream (at a tool such as **Pull Request**, **Design**, or **Sessions**, or at one of its sessions), the Overview and its lists, **Metrics**, **Automations**, a workflow, or a Settings pane. This only changes what the window shows. Regular coding agents can't move the window.
+
 ## Wait for updates and run workflows
 
 > Start our enabled “Release check” routine, wait for it to finish or reach a review gate, and summarize its findings here.

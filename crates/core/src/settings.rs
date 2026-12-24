@@ -552,6 +552,9 @@ pub(crate) struct McpPermissions {
     pub(crate) cross_stream_orchestration: bool,
     pub(crate) workflow_runs: bool,
     pub(crate) workflow_configuration: bool,
+    /// Showing places in the person's window (`open_stream`, `open_view`):
+    /// the Oracle only, never a setting.
+    pub(crate) window_navigation: bool,
 }
 
 pub(crate) fn mcp_permissions(conn: &rusqlite::Connection) -> Result<McpPermissions, CoreError> {
@@ -566,6 +569,7 @@ pub(crate) fn mcp_permissions(conn: &rusqlite::Connection) -> Result<McpPermissi
                 cross_stream_orchestration: row.get(1)?,
                 workflow_runs: row.get(2)?,
                 workflow_configuration: row.get(3)?,
+                window_navigation: false,
             })
         },
     )?)

@@ -32,7 +32,7 @@ use ts_rs::TS;
 use crate::Core;
 use crate::actions::ActionOutcome;
 use crate::error::CoreError;
-use crate::ids::{StreamId, TriggerId};
+use crate::ids::{SessionId, StreamId, TriggerId, WorkflowId};
 use crate::triggers::sources::SourceDefinition;
 use crate::triggers::{self, DeliveryStatus, MAX_BODY_BYTES};
 
@@ -88,7 +88,82 @@ impl SettingsSection {
     }
 }
 
-/// Where a link takes the window.
+/// A tool in a stream's window, as the Oracle names it in `open_stream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum StreamTab {
+    Context,
+    Sessions,
+    Design,
+    Code,
+    PullRequest,
+    Workflow,
+    Activity,
+}
+
+impl StreamTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Context => "Context",
+            Self::Sessions => "Sessions",
+            Self::Design => "Design",
+            Self::Code => "Code",
+            Self::PullRequest => "Pull Request",
+            Self::Workflow => "Workflow",
+            Self::Activity => "Activity",
+        }
+    }
+}
+
+/// A list on the Overview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum OverviewMode {
+    Inbox,
+    PullRequests,
+    Team,
+    Snoozed,
+    Done,
+}
+
+impl OverviewMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::PullRequests => "pull requests",
+            Self::Team => "team",
+            Self::Snoozed => "snoozed",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// A tab in Automations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum AutomationsTab {
+    Workflows,
+    Routines,
+    /// Shared nodes and triggers.
+    Triggers,
+}
+
+impl AutomationsTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Workflows => "workflows",
+            Self::Routines => "routines",
+            Self::Triggers => "triggers",
+        }
+    }
+}
+
+/// Where the window goes: for a link, a notification, the menu, or the
+/// Oracle's `open_stream` and `open_view`. Links name only streams and
+/// Settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "kind",
@@ -97,8 +172,71 @@ impl SettingsSection {
 )]
 #[ts(export)]
 pub enum OpenTarget {
-    Stream { stream_id: StreamId },
-    Settings { section: Option<SettingsSection> },
+    Stream {
+        stream_id: StreamId,
+        /// The tool to bring forward; the stream's last tool when absent.
+        #[serde(default)]
+        tab: Option<StreamTab>,
+        /// A session to show in Sessions.
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    Overview {
+        mode: Option<OverviewMode>,
+    },
+    Metrics,
+    Automations {
+        tab: Option<AutomationsTab>,
+    },
+    Workflow {
+        workflow_id: WorkflowId,
+    },
+    Settings {
+        section: Option<SettingsSection>,
+    },
+}
+
+impl OpenTarget {
+    /// A stream with nothing else chosen.
+    pub const fn stream(stream_id: StreamId) -> Self {
+        Self::Stream {
+            stream_id,
+            tab: None,
+            session_id: None,
+        }
+    }
+
+    /// What opening this showed, naming the stream or workflow when known.
+    fn describe(&self, name: Option<&str>) -> String {
+        match self {
+            Self::Stream { stream_id, tab, .. } => {
+                let name = name.map_or_else(|| stream_id.to_string(), ToOwned::to_owned);
+                match tab {
+                    Some(tab) => format!("Opened stream {name} ({}).", tab.label()),
+                    None => format!("Opened stream {name}."),
+                }
+            }
+            Self::Overview { mode: None } => "Opened Overview.".to_owned(),
+            Self::Overview { mode: Some(mode) } => format!("Opened Overview ({}).", mode.label()),
+            Self::Metrics => "Opened Metrics.".to_owned(),
+            Self::Automations { tab: None } => "Opened Automations.".to_owned(),
+            Self::Automations { tab: Some(tab) } => {
+                format!("Opened Automations ({}).", tab.label())
+            }
+            // Triggers moved to Automations; the old link still opens them there.
+            Self::Settings {
+                section: Some(SettingsSection::Triggers),
+            } => "Opened Automations (triggers).".to_owned(),
+            Self::Workflow { workflow_id } => format!(
+                "Opened workflow {}.",
+                name.map_or_else(|| workflow_id.to_string(), ToOwned::to_owned)
+            ),
+            Self::Settings { section: None } => "Opened Settings.".to_owned(),
+            Self::Settings {
+                section: Some(section),
+            } => format!("Opened Settings ({}).", section.as_str()),
+        }
+    }
 }
 
 /// A delivery to a trigger through its link source, with that source's
@@ -167,15 +305,7 @@ impl Followed {
 
     pub fn message(&self) -> String {
         match self {
-            Self::Opened(OpenTarget::Stream { stream_id }) => format!("Opened stream {stream_id}."),
-            Self::Opened(OpenTarget::Settings { section: None }) => "Opened Settings.".to_owned(),
-            // Triggers moved to Automations; the old link still opens them there.
-            Self::Opened(OpenTarget::Settings {
-                section: Some(SettingsSection::Triggers),
-            }) => "Opened Automations (triggers).".to_owned(),
-            Self::Opened(OpenTarget::Settings {
-                section: Some(section),
-            }) => format!("Opened Settings ({}).", section.as_str()),
+            Self::Opened(target) => target.describe(None),
             Self::Delivered {
                 trigger,
                 status,
@@ -274,7 +404,7 @@ pub fn parse(text: &str) -> Result<Link, CoreError> {
             };
             let stream_id = StreamId::parse(id)
                 .map_err(|_invalid| CoreError::invalid(format!("Not a stream ID: {id}")))?;
-            Ok(Link::Open(OpenTarget::Stream { stream_id }))
+            Ok(Link::Open(OpenTarget::stream(stream_id)))
         }
         "settings" => {
             no_query(&verb, &query)?;
@@ -455,13 +585,7 @@ impl Core {
     pub fn follow_link(&self, link: Link) -> Result<Followed, CoreError> {
         match link {
             Link::Open(target) => {
-                if let OpenTarget::Stream { stream_id } = &target {
-                    let _stream = crate::db::require_stream(&*self.lock()?, *stream_id)?;
-                }
-                let open = self.deps.on_open.as_ref().ok_or_else(|| {
-                    CoreError::invalid("MergeTray has no window to open this in.")
-                })?;
-                (open.0)(target.clone());
+                let _shown = self.open_target(&target)?;
                 Ok(Followed::Opened(target))
             }
             Link::Hook(call) => {
@@ -510,6 +634,57 @@ impl Core {
     }
 }
 
+impl Core {
+    /// Checks `target` and shows it in the window, returning what it
+    /// showed. Opening a view changes nothing, so it isn't an action. A
+    /// missing stream, session, or workflow and a window that can't open are
+    /// errors.
+    pub fn open_target(&self, target: &OpenTarget) -> Result<String, CoreError> {
+        let name = {
+            let conn = self.lock()?;
+            match target {
+                OpenTarget::Stream {
+                    stream_id,
+                    tab,
+                    session_id,
+                } => {
+                    let stream = crate::db::require_stream(&conn, *stream_id)?;
+                    if let Some(session_id) = session_id {
+                        let session = crate::sessions::store::require_session(&conn, *session_id)?;
+                        if session.stream_id != *stream_id {
+                            return Err(CoreError::invalid(format!(
+                                "Session {session_id} belongs to another stream."
+                            )));
+                        }
+                        if tab.is_some_and(|tab| tab != StreamTab::Sessions) {
+                            return Err(CoreError::invalid(
+                                "A session opens in Sessions. Leave out tab, or choose sessions.",
+                            ));
+                        }
+                    }
+                    Some(stream.title)
+                }
+                OpenTarget::Workflow { workflow_id } => Some(
+                    crate::workflows::store::require(&conn, *workflow_id)?
+                        .definition
+                        .name,
+                ),
+                OpenTarget::Overview { .. }
+                | OpenTarget::Metrics
+                | OpenTarget::Automations { .. }
+                | OpenTarget::Settings { .. } => None,
+            }
+        };
+        let open = self
+            .deps
+            .on_open
+            .as_ref()
+            .ok_or_else(|| CoreError::invalid("MergeTray has no window to open this in."))?;
+        (open.0)(target.clone());
+        Ok(target.describe(name.as_deref()))
+    }
+}
+
 /// Answers a link sent over the control socket.
 pub(crate) fn serve(core: &Core, link: &Value) -> Result<Value, String> {
     let link = Link::deserialize(link).map_err(|error| error.to_string())?;
@@ -532,7 +707,7 @@ fn command_link(args: &[String], stdin: &mut dyn Read) -> Result<Link, CoreError
                 parse(target)
             } else {
                 StreamId::parse(target.trim())
-                    .map(|stream_id| Link::Open(OpenTarget::Stream { stream_id }))
+                    .map(|stream_id| Link::Open(OpenTarget::stream(stream_id)))
                     .map_err(|_invalid| {
                         CoreError::invalid(format!(
                             "Not a stream ID or mergetray:// link: {target}"

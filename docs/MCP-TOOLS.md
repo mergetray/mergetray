@@ -535,3 +535,17 @@ React to a comment on a stream's context doc with one of 👍 👎 👀 ✅ 🎉
 **Session** · `(reopen?, streamId?, threadId)`
 
 Resolve a comment thread on a stream's context doc once its question is answered or its request is done; it folds away in the Context tab. Set reopen to open it again. Defaults to this session's stream; ordinary sessions can pass streamId within scope.
+
+## [Navigation](../crates/core/src/external_actions/navigation.json)
+
+### `open_stream`
+
+**WindowNavigation** · `(sessionId?, streamId, tab?)`
+
+Show a stream in the person's MergeTray window, optionally at one of its tools or at a session in Sessions. Use when the person asks to see or go to a stream. This only changes what the window shows; it changes no stream, session, or read marker. The Oracle's own stream can't be shown.
+
+### `open_view`
+
+**WindowNavigation** · `(destination, workflowId?)`
+
+Show a section of the person's MergeTray window: the Overview (inbox, pull requests, team, snoozed, done), Metrics, Automations (workflows, routines, triggers and shared nodes), a saved workflow, or a Settings pane. Use open_stream for a stream. This only changes what the window shows.
