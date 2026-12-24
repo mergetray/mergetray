@@ -25,4 +25,4 @@ Use the merge button for the method you want. Its menu lists other methods the r
 
 When GitHub adds your pull request to its merge queue, MergeTray shows it as waiting while GitHub handles the merge. Review feedback and failed checks still show up under **Needs you**. If GitHub removes it from the merge queue, the stream returns to **Needs you** and says why until you push a new commit or re-queue it.
 
-Merging uses the head commit on GitHub. If MergeTray warns about local edits or unpushed commits, update the pull request first to include them. If the head changed since your review, refresh and inspect the new changes before trying again.
+Merging uses the head commit on GitHub. If MergeTray warns about local edits or unpushed commits, update the pull request first to include them. Right after an update, merging waits until GitHub shows the new commit. If the head changed since your review, refresh and inspect the new changes before trying again.

@@ -758,10 +758,10 @@ impl Core {
         let action = Action::SavePreviewSetup { stream_id, setup };
         match self.dispatch(actor, action.clone()) {
             Err(CoreError::WorkflowApprovalRequired(_)) => {
-                let approval_id = self.request_workflow_change(session_id, &action)?;
+                let proposal = self.request_workflow_change(session_id, &action)?;
                 Ok(json!({
                     "status": "approval_required",
-                    "approvalId": approval_id,
+                    "approvalId": proposal.approval_id,
                     "saved": false,
                     "running": false,
                 }))

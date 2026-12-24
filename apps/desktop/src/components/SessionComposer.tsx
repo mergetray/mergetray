@@ -11,6 +11,7 @@ import {
 import { apiErrorOf, backend } from "../api";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { StreamId } from "../bindings/StreamId";
+import { AttachedFile } from "./AttachedFile";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
@@ -149,18 +150,14 @@ export function SessionComposer({
         {files.length > 0 && (
           <div className="session-files">
             {files.map((file) => (
-              <span className="session-file" key={file} title={file}>
-                {file.split("/").at(-1)}
-                <button
-                  type="button"
-                  aria-label={`Remove ${file}`}
-                  onClick={() => {
-                    setFiles((current) => current.filter((path) => path !== file));
-                  }}
-                >
-                  ×
-                </button>
-              </span>
+              <AttachedFile
+                key={file}
+                streamId={streamId}
+                path={file}
+                onRemove={() => {
+                  setFiles((current) => current.filter((path) => path !== file));
+                }}
+              />
             ))}
           </div>
         )}

@@ -381,15 +381,7 @@ fn on_run_event(handle: &tauri::AppHandle, event: &RunEvent) {
     }
 }
 
-fn main() {
-    let context = tauri::generate_context!();
-    if forwarder_command(&context.config().identifier) {
-        return;
-    }
-    init_process();
-
-    let app = app_builder().build(context);
-
+fn run(app: tauri::Result<tauri::App>) {
     let app = match app {
         Ok(app) => app,
         Err(error) => {
@@ -398,6 +390,16 @@ fn main() {
         }
     };
     app.run(|handle, event| on_run_event(handle, &event));
+}
+
+fn main() {
+    let context = tauri::generate_context!();
+    if forwarder_command(&context.config().identifier) {
+        return;
+    }
+    init_process();
+
+    run(app_builder().build(context));
 }
 
 /// The app's plugins, window and menu handlers, and commands.
@@ -462,6 +464,7 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::session_image,
             commands::pull_request_avatar,
             commands::comment_image,
+            commands::attached_image,
             commands::session_file_path,
             commands::reveal_path,
             commands::context_image,
@@ -494,6 +497,7 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             zoom::zoom_step,
         ])
 }
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

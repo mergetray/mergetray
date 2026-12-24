@@ -252,7 +252,7 @@ fn agents_cannot_drive_another_streams_simulator() {
 fn a_viewer_that_stops_on_its_own_says_so() {
     let h = harness();
     // Screenshots of a `DEAD…` device always fail.
-    let udid = format!("DEAD{}", &new_udid()[4..]);
+    let udid = format!("DEAD{}", new_udid().get(4..).unwrap());
     let (stream, server, _fixture) = running_simulator(&h, &udid);
     let feeds = Arc::new(Mutex::new(Vec::new()));
     let sink: mergetray_core::simulator::FrameSink = {

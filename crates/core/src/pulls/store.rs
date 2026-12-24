@@ -242,6 +242,56 @@ pub(crate) fn open(conn: &Connection) -> Result<Vec<PullRequest>, CoreError> {
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Open pull request fields needed to decide polling intervals, without
+/// deserializing full `snapshot_json` blobs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpenPullSchedule {
+    pub id: PullRequestId,
+    pub stream_id: StreamId,
+    pub checks_state: super::ChecksState,
+    pub mergeable: super::Mergeability,
+}
+
+pub(crate) fn open_schedule_info(conn: &Connection) -> Result<Vec<OpenPullSchedule>, CoreError> {
+    // Literal `'open'` lets SQLite use the `pull_requests_open` partial index.
+    let mut statement = conn.prepare_cached(
+        "SELECT id, stream_id,
+                json_extract(snapshot_json, '$.checks.state'),
+                json_extract(snapshot_json, '$.mergeable')
+         FROM pull_requests
+         WHERE state = 'open'
+         ORDER BY created_at, id",
+    )?;
+    Ok(statement
+        .query_map([], |row| {
+            Ok(OpenPullSchedule {
+                id: row.get(0)?,
+                stream_id: row.get(1)?,
+                checks_state: row.get(2)?,
+                mergeable: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Loads specific pull requests in creation order.
+pub(crate) fn by_ids(
+    conn: &Connection,
+    ids: &[PullRequestId],
+) -> Result<Vec<PullRequest>, CoreError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM pull_requests
+         WHERE id IN (SELECT value FROM json_each(?1))
+         ORDER BY created_at, id"
+    ))?;
+    Ok(statement
+        .query_map([serde_json::to_string(ids)?], from_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 fn remember_engagement(conn: &Connection, pull: &PullRequest) -> Result<(), CoreError> {
     if pull.snapshot.viewer_review.is_some() || pull.snapshot.viewer_mentioned {
         let _rows = conn.execute(

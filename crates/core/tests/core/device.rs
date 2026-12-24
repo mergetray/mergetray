@@ -146,6 +146,7 @@ fn create_stream_on(core: &Core, title: &str, parent_id: Option<StreamId>) -> St
                 parent_id,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()
@@ -328,6 +329,7 @@ fn action_log_records_optional_actor_device_id() {
             parent_id: None,
             source: None,
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .unwrap()
     {
@@ -349,6 +351,7 @@ fn action_log_records_optional_actor_device_id() {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()

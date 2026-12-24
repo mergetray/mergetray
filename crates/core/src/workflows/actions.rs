@@ -695,7 +695,6 @@ impl Core {
         }
         let mut definition = well_formed(definition)?;
         super::shared_nodes::check_links(tx, &mut definition)?;
-        crate::policy::require_workflow_edit_access(tx, actor, &workflow.definition, &definition)?;
         if definition == workflow.definition {
             return Ok(saved(workflow));
         }
@@ -712,12 +711,30 @@ impl Core {
                 runnable(tx, &definition).map_err(|error| {
                     CoreError::invalid(format!("Pause this workflow to save that. {error}"))
                 })?;
-                // After validation, so a person is only asked about a change that can apply.
-                super::person::require(tx, id, "make this change, or pause the workflow first")?;
             } else {
                 runnable(tx, &definition)?;
+            }
+            // After validation, so a person is only asked about a change that can apply.
+            crate::policy::require_workflow_edit_access(
+                tx,
+                id,
+                actor,
+                &workflow.definition,
+                &definition,
+            )?;
+            if definition.attached.is_none() {
+                super::person::require(tx, id, "make this change, or pause the workflow first")?;
+            } else {
                 super::person::require(tx, id, "edit this workflow")?;
             }
+        } else {
+            crate::policy::require_workflow_edit_access(
+                tx,
+                id,
+                actor,
+                &workflow.definition,
+                &definition,
+            )?;
         }
         if workflow.state == WorkflowState::Enabled
             && super::runs::source(&workflow)
@@ -775,7 +792,6 @@ impl Core {
                 "Review this version of the workflow, then turn it on.",
             ));
         }
-        crate::policy::require_workflow_enable_access(tx, actor, &workflow)?;
         if workflow.state == WorkflowState::Enabled {
             return Ok(saved(workflow));
         }
@@ -788,6 +804,7 @@ impl Core {
             workflow.started_at = None;
         }
         runnable(tx, &workflow.definition)?;
+        crate::policy::require_workflow_enable_access(tx, id, actor, &workflow)?;
         super::person::require(tx, id, "turn this workflow on")?;
         super::runs::reset(tx, &workflow, self.now())?;
         let _rows = tx.execute(

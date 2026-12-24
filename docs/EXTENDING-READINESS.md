@@ -8,7 +8,7 @@ Read [STATE-AND-EVENTS.md](STATE-AND-EVENTS.md) for ownership and transaction bo
 | --- | --- |
 | What changed? | `events::EventPayload`, written with the corresponding state update by an action or observation handler |
 | What needs attention now? | `queries::ReadinessInputs` assembles `readiness::Facts`; `readiness::candidates` produces one candidate list with suppressed items marked; `readiness::winner` picks the stream's recommendation and `status::project` derives inbox group and pending actions from the same list; `queries::apply_rollup` counts active descendants separately |
-| What does its button do? | Attached workflow Flow steps and matching `StateActionRule`s project into `AttachedWorkflowView.actions` (`workflows/attached_view.rs`); `StreamHeaderActions.tsx` shows the top 1–2 plus overflow and `AttachedWorkflow.tsx` shows the full list; ambient Git/GitHub controls live in `StreamGitMenu.tsx` and Code/PR tabs |
+| What does its button do? | Attached workflow Flow steps and matching `StateActionRule`s project into `AttachedWorkflowView.actions` (`workflows/attached_view.rs`); `lead_with_next_step` puts the button for the winning needs-you rule first; `StreamHeaderActions.tsx` shows the top 1–2 plus overflow and `AttachedWorkflow.tsx` shows the workflow's own; ambient Git/GitHub controls live in `StreamGitMenu.tsx` and Code/PR tabs |
 
 A recommendation has a category, stable rule ID, next-action label, target, and buttons. Several conditions can match at once. Preserve category urgency, rule precedence, attention overrides, and suppression of legacy PR needs-you recommendations while an agent works. Independent status retains those pending actions and associates handling only with a matching task. Starting/working execution takes group precedence over Needs you; do not duplicate this classification in the interface. Parent recommendations can target a descendant; do not retarget their actions to the parent.
 
@@ -33,7 +33,7 @@ Keep own status separate from descendant aggregation. Descendant counts count so
 
 1. Identify the authoritative current records. Extend `ReadinessInputs`, `Facts`, or `SessionFact` only for information the new rule needs. Queries may read observations and compute effective attention or environment health; they must not write state or call a model to decide readiness.
 2. Add a stable `RuleId` and a rule in `readiness.rs`, with a plain next-action label and typed target. Define its precedence against competing rules. Keep the existing evaluator as the source of truth; do not duplicate conditions in React or infer readiness from event names.
-3. For agent work, attach the rule to a stream workflow (`StateActionRule` or Flow step in an attached workflow, or a standalone workflow with `PersonStarted { rule }` and `TriggerStream` as its target). Put the agent step's instructions inline on the node (optionally linked to a shared node in `shared_nodes`) and choose its agent and session continuation; do not create new `task_definitions` entries. Seed shipped defaults through an append-only migration. Keep non-agent buttons in `calls_to_action` or its target-specific helper. Every state-changing button carries one dispatchable `Action`.
+3. For agent work, attach the rule to a stream workflow (`StateActionRule` or Flow step in an attached workflow, or a standalone workflow with `PersonStarted { rule }` and `TriggerStream` as its target). Put the agent step's instructions inline on the node (optionally linked to a shared node in `shared_nodes`) and choose its agent and session continuation; do not create new `task_definitions` entries. Seed shipped defaults through an append-only migration. Keep non-agent buttons in `calls_to_action` or its target-specific helper. A rule that needs the person always has a header button: when the workflow has no action for it, `readiness::step_buttons` uses readiness's own, and otherwise the place `where_to_do_it` names. That match lists every rule, so a new one doesn't compile until you choose its place; if readiness offers the step itself, build it in `rule_steps`: the primary step counts as doing it, and any other that does sets `does_step`. Add the rule to the button tests. Every state-changing button carries one dispatchable `Action`.
 4. Test the rule's meaningful boundaries and one competing condition that establishes precedence. Check working-session suppression, snoozed/done streams, and descendant targeting when applicable. Avoid duplicating every combination.
 
 ## Define what a click does
@@ -132,7 +132,8 @@ The first agent review waits for checks and is not primary; a re-review
 of pushed fixes is. Lifecycle steps outrank `session_finished`, and an open pull
 request's state replaces it, so a completed workflow's result never stands in for
 the next step. Agent buttons still come from workflows: the seeded attached
-workflows define `StateActionRule`s (such as `pr_agent_review_needed` and
+workflows define `StateActionRule`s (such as `pr_agent_review_needed`,
+`pr_agent_re_review_needed` and
 teammate PR review/re-review rules) and Flow review/fix loops, and standalone
 `PersonStarted` workflows can also attach to readiness rules including
 `local_re_review_available` and `pr_agent_re_review_needed`. Workflow admission
@@ -152,3 +153,15 @@ urgent is next. Either way, the stream stays in Needs you (`status::Underway`) u
 an agent is working. Streams that are only being planned come last there, and creating
 one doesn't send a notification unless an automation made it. `StartStreamWork` always builds, and ends Planning once its
 agent starts. `StartPlanning` helps with the plan and doesn't end Planning.
+An Issue stream never leaves Planning. Once its planning has started (a title, context
+or a session), a finished session doesn't take over with "Review the result": Planning
+stays next ("Continue planning or build"), offering only **Build it now**
+(`StartDelivery`, which creates a Delivery sub-stream titled "BUILD: " plus the Issue's title, from its
+repository and plan and starts building it) as the primary button, or **Open
+build** (`CallToAction::OpenStream`) while the newest Delivery sub-stream it
+started isn't done (`Facts::open_delivery`). Planning continues in the Issue's
+sessions. A Delivery stream works the same way: a finished turn leaves Planning
+next, and only **Build it** is offered. Planning has started once a stream has a
+title, context or a session; before that `RuleId::NoIntent` offers nothing and the
+session composer asks for the stream's type. There's no Plan button: the composer
+starts planning.

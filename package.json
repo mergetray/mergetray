@@ -16,7 +16,7 @@
     "dev:web": "pnpm --filter desktop dev",
     "build:app": "pnpm --filter desktop tauri build",
     "install:app": "./scripts/install-app.sh",
-    "bindings": "rm -rf apps/desktop/src/bindings && cargo test -p mergetray-core export_bindings --quiet",
+    "bindings": "rm -rf apps/desktop/src/bindings && cargo test -p mergetray-types -p mergetray-tools -p mergetray-core export_bindings --quiet",
     "licenses:generate": "node scripts/generate-third-party-licenses.mjs",
     "build:website": "node scripts/build-website.mjs",
     "dev:website": "pnpm --filter desktop exec vite --config vite.website.config.ts",

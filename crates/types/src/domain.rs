@@ -11,6 +11,7 @@ use crate::time::Timestamp;
 pub const UNTITLED_STREAM: &str = "Untitled stream";
 
 /// Declares a fieldless enum stored as text in SQLite and serialized as the same text.
+#[macro_export]
 macro_rules! text_enum {
     ($(#[$meta:meta])* $name:ident { $($(#[$variant_meta:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
         $(#[$meta])*
@@ -57,7 +58,62 @@ macro_rules! text_enum {
         }
     };
 }
-pub(crate) use text_enum;
+pub use crate::text_enum;
+
+text_enum!(
+    /// Who invoked an action.
+    ActorKind {
+        Human => "human",
+        Hook => "hook",
+        Sync => "sync",
+        /// MergeTray's automation runner, doing what an enabled automation says.
+        Automation => "automation",
+        /// A coding session asking MergeTray to act on its stream tree.
+        Agent => "agent",
+        /// A delivery to a trigger from outside, through a source that
+        /// presents a secret (HTTP, a link or command).
+        External => "external",
+        /// A source MergeTray polls (GitHub), delivering a new item to its
+        /// trigger.
+        Source => "source",
+    }
+);
+
+text_enum!(
+    /// The side of the diff a comment is on: removed lines are old, the rest new.
+    CommentSide {
+        Old => "old",
+        New => "new",
+    }
+);
+
+/// How GitHub merges a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MergeMethod {
+    /// A merge commit.
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    /// In GitHub's order, which is also the order to fall back in.
+    pub const ALL: [Self; 3] = [Self::Merge, Self::Squash, Self::Rebase];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.name() == name)
+    }
+}
 
 text_enum!(
     /// Whether a stream participates in readiness ordering.
@@ -96,7 +152,7 @@ text_enum!(
 );
 
 impl ParentRelation {
-    pub(crate) const fn work() -> Self {
+    const fn work() -> Self {
         Self::Work
     }
 }
@@ -109,7 +165,7 @@ pub struct StreamClosure {
     /// Unknown for streams closed before reasons were recorded.
     pub reason: Option<ClosureReason>,
     pub closed_at: Timestamp,
-    pub closed_by: Option<crate::actions::ActorKind>,
+    pub closed_by: Option<ActorKind>,
 }
 
 text_enum!(
@@ -122,6 +178,18 @@ text_enum!(
         Automation => "automation",
         /// Singleton hidden system stream backing the workspace-wide Oracle.
         Oracle => "oracle",
+    }
+);
+
+text_enum!(
+    /// What a stream is for. Delivery builds and ships a change; Issue
+    /// documents a problem or writes a plan, and its Delivery sub-streams
+    /// build it.
+    #[derive(Default)]
+    StreamKind {
+        Issue => "issue",
+        #[default]
+        Delivery => "delivery",
     }
 );
 
@@ -186,6 +254,18 @@ impl fmt::Display for RepoRef {
     }
 }
 
+/// Returned when an operation requires a GitHub remote on a local-only repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoGithubRemoteError;
+
+impl fmt::Display for NoGithubRemoteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("This local repository has no GitHub remote.")
+    }
+}
+
+impl std::error::Error for NoGithubRemoteError {}
+
 /// A registered repository: exactly one repository and its local clone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -204,7 +284,7 @@ pub struct Repository {
     pub excluded_files: Vec<String>,
     /// The merge method last picked for its pull requests.
     #[serde(default)]
-    pub merge_method: Option<crate::pulls::MergeMethod>,
+    pub merge_method: Option<MergeMethod>,
     /// Why the preview setup found no way to serve it as a web page; empty
     /// until then.
     #[serde(default)]
@@ -214,10 +294,8 @@ pub struct Repository {
 }
 
 impl Repository {
-    pub fn github_repo(&self) -> Result<&RepoRef, crate::error::CoreError> {
-        self.repo.as_ref().ok_or_else(|| {
-            crate::error::CoreError::invalid("This local repository has no GitHub remote.")
-        })
+    pub fn github_repo(&self) -> Result<&RepoRef, NoGithubRemoteError> {
+        self.repo.as_ref().ok_or(NoGithubRemoteError)
     }
 }
 
@@ -261,11 +339,15 @@ pub struct Stream {
     pub woken_at: Option<Timestamp>,
     /// The person's reminder to themselves, until they clear it.
     pub note: Option<StreamNote>,
-    /// What the person calls this kind of work, such as Epic or Issue. A
-    /// label only: every stream works the same whatever it's called.
+    /// The person's label for this work, such as Epic or Project. A label
+    /// only: unlike `kind`, it changes nothing about how the stream works.
     /// Missing from records logged earlier.
     #[serde(default)]
     pub work_type: Option<String>,
+    /// Delivery builds; Issue plans. Missing from records logged earlier,
+    /// which were all Delivery.
+    #[serde(default)]
+    pub kind: StreamKind,
     /// The device that created this stream. `None` for streams created before
     /// device identity was recorded, which belong to the local device.
     #[serde(default)]

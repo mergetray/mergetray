@@ -33,13 +33,17 @@ export const FADE_MS = 150;
  * drag scale. Measuring mid-poof would cut the view to a shrunken box and
  * leave it over the flyout once the animation ends. The marked elements are
  * `position: fixed` at the top level, so their offsets are viewport
- * coordinates. Elements with no box, like hidden ones, are skipped.
+ * coordinates, or are positioned directly inside one that is, like Dingus's
+ * controls. Elements with no box, like hidden ones, are skipped.
  */
 export function fadingEdges(document: Document): Edges[] {
   const edges: Edges[] = [];
   for (const element of document.querySelectorAll<HTMLElement>(`[${PREVIEW_FADE}]`)) {
-    const { offsetLeft: left, offsetTop: top, offsetWidth: width, offsetHeight: height } = element;
+    const { offsetWidth: width, offsetHeight: height } = element;
     if (width < 1 || height < 1) continue;
+    const outer = element.offsetParent?.closest<HTMLElement>(`[${PREVIEW_FADE}]`);
+    const left = element.offsetLeft + (outer?.offsetLeft ?? 0);
+    const top = element.offsetTop + (outer?.offsetTop ?? 0);
     edges.push({ left, top, right: left + width, bottom: top + height });
   }
   return edges;

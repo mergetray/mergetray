@@ -32,6 +32,7 @@ export function stream(
       closure: null,
       note: null,
       workType: null,
+      kind: "delivery",
       deviceId: "mock-device",
       createdAt: clock,
       updatedAt: clock,

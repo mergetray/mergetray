@@ -134,23 +134,21 @@ function useSimulatorFrame(streamId: StreamId, serverId: ServerId, udid: string)
       if (wanted) return;
       wanted = true;
       attaching = attaching.then(() =>
-        backend
-          .attachSimulator(streamId, serverId, onFeed)
-          .then(
-            async (got) => {
-              token = got;
-              setError(null);
-              // Hidden again while attaching: stop right away.
-              if (!wanted) await detach();
-            },
-            (failed: unknown) => {
-              wanted = false;
-              // No retry follows a failed attach, so the error replaces any
-              // "Trying again" banner.
-              setStopped(null);
-              setError(failed);
-            },
-          ),
+        backend.attachSimulator(streamId, serverId, onFeed).then(
+          async (got) => {
+            token = got;
+            setError(null);
+            // Hidden again while attaching: stop right away.
+            if (!wanted) await detach();
+          },
+          (failed: unknown) => {
+            wanted = false;
+            // No retry follows a failed attach, so the error replaces any
+            // "Trying again" banner.
+            setStopped(null);
+            setError(failed);
+          },
+        ),
       );
     };
     const detach = async () => {

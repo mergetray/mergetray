@@ -3,15 +3,18 @@ import { useDispatch, useRepositories, useStreamDeviceContext, useStreams } from
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
 import { canChangeRepository, repositoryLabel } from "../lib/repository";
+import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
+import { PencilIcon } from "./Icons";
 import { Menu, type MenuEntry } from "./Menu";
+import { StreamKindProp } from "./StreamKindProp";
 import { WorkType } from "./WorkType";
 
 /**
- * The stream's properties under its title: repository, type and parent.
- * Parent: open it, or make this a sub-stream
- * of another open stream, or a top-level one. A stream can't go under itself
- * or its own sub-streams.
+ * The stream's properties under its title: repository, type, label and parent.
+ * The parent's title opens it; the pencil beside it makes this a sub-stream of
+ * another open stream, or a top-level one. A stream can't go under itself or
+ * its own sub-streams.
  */
 export function StreamParent({
   detail,
@@ -47,12 +50,6 @@ export function StreamParent({
     ...(parent === null
       ? []
       : [
-          {
-            label: `Open ${parent.title}`,
-            onSelect: () => {
-              onSelectStream(parent.id);
-            },
-          },
           {
             label: "Move to the top level",
             onSelect: () => {
@@ -111,19 +108,44 @@ export function StreamParent({
           </span>
         </span>
       )}
+      <StreamKindProp detail={detail} dispatch={dispatch} />
       <WorkType key={stream.id} stream={stream} />
       <span className="doc-prop">
         <span className="doc-prop-key">Parent</span>
-        <span className={parent === null ? "doc-prop-value doc-prop-empty" : "doc-prop-value"}>
-          <Menu
-            variant="ghost"
-            size="compact"
-            disabled={dispatch.isPending || items.length === 0}
-            title={parent === null ? "Make this a sub-stream" : `Parent: ${parent.title}`}
-            label={parent === null ? "None" : parent.title}
-            items={items}
-          />
-        </span>
+        {parent === null ? (
+          <span className="doc-prop-value doc-prop-empty">
+            <Menu
+              variant="ghost"
+              size="compact"
+              disabled={dispatch.isPending || items.length === 0}
+              title="Make this a sub-stream"
+              label="None"
+              items={items}
+            />
+          </span>
+        ) : (
+          <span className="doc-prop-parent">
+            <Button
+              variant="link"
+              className="doc-prop-link"
+              title={`Open ${parent.title}`}
+              onClick={() => {
+                onSelectStream(parent.id);
+              }}
+            >
+              {parent.title}
+            </Button>
+            <Menu
+              variant="ghost"
+              size="compact"
+              disabled={dispatch.isPending}
+              title="Change parent"
+              label="Change parent"
+              icon={<PencilIcon />}
+              items={items}
+            />
+          </span>
+        )}
       </span>
       {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
     </div>

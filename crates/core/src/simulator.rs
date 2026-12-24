@@ -538,7 +538,11 @@ fn hold(input: &SimulatorInput) -> Duration {
         SimulatorInput::LongPress { millis, .. } => {
             Duration::from_millis(u64::from((*millis).min(MAX_LONG_PRESS_MS)))
         }
-        _ => Duration::ZERO,
+        SimulatorInput::Tap { .. }
+        | SimulatorInput::Swipe { .. }
+        | SimulatorInput::Type { .. }
+        | SimulatorInput::Key { .. }
+        | SimulatorInput::Button { .. } => Duration::ZERO,
     }
 }
 

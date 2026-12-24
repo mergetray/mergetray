@@ -16,14 +16,12 @@ pub mod context_comments;
 mod context_images;
 mod db;
 pub mod device;
-pub mod domain;
 pub mod environments;
 pub mod error;
 pub mod events;
 pub mod external_actions;
 pub mod fs_security;
 pub mod handoff;
-pub mod ids;
 mod lifecycle;
 pub mod links;
 pub mod local_socket;
@@ -56,9 +54,6 @@ pub mod status;
 pub mod stream_code;
 pub mod stream_workflow;
 pub mod terminals;
-#[cfg(any(test, feature = "test-fakes"))]
-pub mod test_support;
-pub mod time;
 pub mod tools;
 pub mod triggers;
 pub mod workflows;
@@ -66,6 +61,9 @@ mod workspace;
 pub mod worktrees;
 
 pub use db::legacy::{LegacyDataMigration, migrate_legacy_data_dir};
+#[cfg(any(test, feature = "test-fakes"))]
+pub use mergetray_tools::test_support;
+pub use mergetray_types::{domain, ids, time};
 pub use pulls::SyncReport;
 pub use request::{Request, RequestContext, Response};
 pub use service::{ChangeNotifier, Core, CoreDeps};

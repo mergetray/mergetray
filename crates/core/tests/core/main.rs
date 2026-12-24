@@ -34,6 +34,7 @@ mod mcp_stream_inspection;
 mod mcp_workflow_runs;
 mod merge_methods;
 mod metrics;
+mod next_step_buttons;
 mod notifications;
 mod observation;
 mod oracle;
@@ -62,6 +63,7 @@ mod snoozes;
 mod sources;
 mod start_building;
 mod stream_code;
+mod stream_kind;
 mod streams;
 mod suggestions;
 mod tasks;
@@ -1288,6 +1290,8 @@ impl Harness {
                 parent_id,
                 source: None,
                 local_checkout: false,
+                // Most tests build; `stream_kind` covers the default.
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             })
             .unwrap()
         {

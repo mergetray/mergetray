@@ -246,7 +246,7 @@ fn pi_runs_inside_mergetray_and_commands_run_without_a_question() {
     assert!(!kinds.contains(&"approval_requested"), "{kinds:?}");
     assert_eq!(
         h.detail(stream).summary.readiness.next_action,
-        "Review Pi's result"
+        "Continue planning or build it"
     );
 }
 
@@ -435,6 +435,32 @@ fn pi_follow_ups_reuse_the_process_and_resume_the_same_session() {
     };
     assert_eq!(model.provider, SessionProvider::Pi);
     assert_eq!(model.model, "fake/pi-model-1");
+}
+
+#[test]
+fn pi_sign_in_failures_say_how_to_sign_in_outside_mergetray() {
+    let h = harness();
+    let (_fixture, stream) = pi_stream(&h, "Signed out");
+
+    // Pi's own advice is to run /login, which only works in its terminal app.
+    let error = h.start_pi(stream, "signed_out").unwrap_err().to_string();
+    assert!(error.starts_with("Pi isn't signed in"), "{error}");
+    assert!(error.contains("run `pi` in a terminal"), "{error}");
+    assert!(error.contains("No API key found"), "{error}");
+    // Pi keeps the missing model it started with, so this session can't recover.
+    assert!(error.contains("start a new session"), "{error}");
+
+    // The session keeps the same guidance after the action's error is gone.
+    let session = h.start_pi(stream, "reply hi").unwrap();
+    let _idle = h.wait_for_pi_state(session.id, SessionState::Idle);
+    let error = h.follow_up(session.id, "expired").unwrap_err().to_string();
+    assert!(error.starts_with("Pi's sign-in was rejected"), "{error}");
+    assert!(error.contains("send your message again"), "{error}");
+    let failed = h.wait_for_pi_state(session.id, SessionState::Failed);
+    assert_eq!(
+        failed.summary.session.state_detail.as_deref(),
+        Some(error.as_str())
+    );
 }
 
 #[test]

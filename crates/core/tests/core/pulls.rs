@@ -1160,7 +1160,7 @@ fn a_new_stream_stays_in_planning_until_build_it() {
     assert_eq!(build_buttons(&h, stream), 1);
     assert_eq!(
         h.detail(stream).summary.readiness.next_action,
-        "Start planning"
+        "Continue planning or build it"
     );
 
     // Talking to agents is planning, however many sessions it takes.

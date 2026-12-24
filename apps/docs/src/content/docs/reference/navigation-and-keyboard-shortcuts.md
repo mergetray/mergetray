@@ -26,7 +26,8 @@ To reach a control without a mouse, press **⌘;** and type the label beside it.
 | Back / forward | ⌘[ / ⌘] |
 | Show or hide the sidebar | ⌘B |
 | Zoom in / out / actual size | ⌘+ or ⌘= / ⌘- / ⌘0 |
-| Toggle Dingus the Oracle (Alpha) | ⌘⇧O |
+| Show or hide Dingus the Oracle | ⌘D |
+| Open or close Dingus's chat | ⌘⇧D |
 | Search stream titles and intents | / |
 | Open the first stream search result | Return |
 | Find text in the open stream | ⌘F or ⌃F |
@@ -57,7 +58,7 @@ Use the tab shortcuts within an open stream. To resize the docked terminal, focu
 
 ## Rich text editing
 
-These shortcuts apply in block editors such as the Context doc. Control also works in place of Command. For example, **⌘B** makes text bold while editing and toggles the sidebar elsewhere.
+These shortcuts apply in block editors such as the Context doc. Control also works in place of Command. For example, **⌘B** makes text bold while editing and toggles the sidebar elsewhere, and **⌘D** duplicates a block while editing and shows or hides Dingus elsewhere.
 
 | Action | Keys |
 | --- | --- |

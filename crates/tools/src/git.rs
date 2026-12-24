@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::process::{CommandOutput, Invocation, ToolError};
-use crate::domain::RepoRef;
+use mergetray_types::domain::RepoRef;
 
 /// A `git` executable bound to the resolved `PATH`.
 #[derive(Debug, Clone)]
@@ -59,11 +59,11 @@ impl Git {
             .env("GIT_CONFIG_VALUE_1", "false")
     }
 
-    pub(crate) fn command(&self, cwd: &Path) -> Invocation {
+    pub fn command(&self, cwd: &Path) -> Invocation {
         self.base().cwd(cwd)
     }
 
-    pub(crate) fn literal_paths(&self, cwd: &Path) -> Invocation {
+    pub fn literal_paths(&self, cwd: &Path) -> Invocation {
         self.base()
             .arg("--literal-pathspecs")
             .arg("-C")
@@ -72,7 +72,7 @@ impl Git {
 
     /// Explicit human-initiated commits still run configured commit hooks while
     /// keeping `core.fsmonitor` disabled.
-    pub(crate) fn literal_paths_with_hooks(&self, cwd: &Path) -> Invocation {
+    pub fn literal_paths_with_hooks(&self, cwd: &Path) -> Invocation {
         self.invocation()
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
@@ -420,12 +420,7 @@ impl Git {
     }
 
     /// Update the checked-out branch from its configured upstream without merging.
-    pub(crate) fn push(
-        &self,
-        worktree: &Path,
-        branch: &str,
-        set_upstream: bool,
-    ) -> Result<(), ToolError> {
+    pub fn push(&self, worktree: &Path, branch: &str, set_upstream: bool) -> Result<(), ToolError> {
         let branch = check_branch_arg(branch)?;
         let refspec = format!("refs/heads/{branch}");
         let mut command = self.in_repo(worktree).args(["push", "--quiet"]);
@@ -543,7 +538,7 @@ impl Git {
     }
 
     /// Finds the common ancestor commit of two revisions.
-    pub(crate) fn merge_base(&self, repo: &Path, a: &str, b: &str) -> Result<String, ToolError> {
+    pub fn merge_base(&self, repo: &Path, a: &str, b: &str) -> Result<String, ToolError> {
         let a = check_ref_arg(a, "revision")?;
         let b = check_ref_arg(b, "revision")?;
         Ok(self
@@ -675,7 +670,7 @@ impl Git {
 
 /// Rejects revision or ref arguments that could be parsed as git options or
 /// contain control characters.
-pub(crate) fn check_ref_arg<'a>(arg: &'a str, what: &str) -> Result<&'a str, ToolError> {
+pub fn check_ref_arg<'a>(arg: &'a str, what: &str) -> Result<&'a str, ToolError> {
     if arg.is_empty() || arg.starts_with('-') || arg.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
     {
         return Err(ToolError::Output {
@@ -687,7 +682,7 @@ pub(crate) fn check_ref_arg<'a>(arg: &'a str, what: &str) -> Result<&'a str, Too
 }
 
 /// Rejects branch names that could inject git options, refspecs, or invalid ref syntax.
-pub(crate) fn check_branch_arg(branch: &str) -> Result<&str, ToolError> {
+pub fn check_branch_arg(branch: &str) -> Result<&str, ToolError> {
     let branch = check_ref_arg(branch, "branch")?;
     if branch.contains("..")
         || branch.contains("@{")

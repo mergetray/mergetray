@@ -371,3 +371,247 @@ fn resolving_one_finding_keeps_same_text_at_another_line_open() {
             .resolved
     );
 }
+
+fn reopen_with_git_counter(f: &mut Fixture) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let log = f.h.worktrees.path().join("git-invocations.log");
+    let bin_dir = f.h.worktrees.path().join("counting-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let wrapper = bin_dir.join("git");
+    let mut core_deps = deps(f.h.github.clone(), f.h.clock.clone(), f.h.worktrees.path());
+    let real_git = core_deps.tools.git_path().unwrap().to_path_buf();
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
+    let mut wrapped_tools = ToolPaths::from_path_env(&path_env, PathSource::Fallback, None);
+    wrapped_tools.isolate_git_config();
+    wrapped_tools.gh = None;
+    wrapped_tools.codex.clone_from(&core_deps.tools.codex);
+    wrapped_tools.claude.clone_from(&core_deps.tools.claude);
+    wrapped_tools.agy.clone_from(&core_deps.tools.agy);
+    wrapped_tools.pi.clone_from(&core_deps.tools.pi);
+    wrapped_tools.tailscale = None;
+    core_deps.tools = wrapped_tools;
+    tasks::release(&mut f.h);
+    f.h.core = Arc::new(Core::open(&f.database, core_deps).unwrap());
+    log
+}
+
+fn git_invocation_count(log: &Path) -> usize {
+    std::fs::read_to_string(log).map_or(0, |s| s.lines().count())
+}
+
+#[test]
+fn unpushed_local_review_does_not_recheck_git_tree_every_sync_tick() {
+    let mut f = fixture("agent-review-unpushed");
+    let log = reopen_with_git_counter(&mut f);
+    let path = PathBuf::from(f.h.environment(f.stream).path);
+
+    // Make a local unpushed commit that changes the tree, then record a
+    // completed local review of that unpushed tree.
+    std::fs::write(path.join("local-fix.txt"), "unpushed fix\n").unwrap();
+    git(&path, &["add", "local-fix.txt"]);
+    git(&path, &["commit", "-m", "Local unpushed fix"]);
+    let head2 = git_output(&path, &["rev-parse", "HEAD"]);
+    let _review = f.review(&head2, &[]);
+
+    // First sync_due checks the tree against head1, sees a mismatch, and waits quietly.
+    let first = f.h.core.sync_due();
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+    let first_git_calls = git_invocation_count(&log);
+    assert!(
+        first_git_calls >= 4,
+        "expected first unpushed check to invoke git (got {first_git_calls})"
+    );
+
+    // Subsequent 5-second sync_due ticks for the same (review, head1) must not spawn git again.
+    std::fs::write(&log, "").unwrap();
+    let second = f.h.core.sync_due();
+    let third = f.h.core.sync_due();
+    assert!(second.errors.is_empty(), "{second:?}");
+    assert!(third.errors.is_empty(), "{third:?}");
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+    let idle_git_calls = git_invocation_count(&log);
+    assert_eq!(
+        idle_git_calls, 0,
+        "repeated sync_due ticks for an unpushed review spawned git {idle_git_calls} times"
+    );
+
+    // Once the commit is pushed (GitHub head_sha updates to head2), the next sync posts it.
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha.clone_from(&head2));
+    let pull_request_id = f.h.detail(f.stream).pull_request.unwrap().id;
+    let _refreshed =
+        f.h.dispatch(Action::RefreshPullRequest { pull_request_id })
+            .unwrap();
+    let posted = f.h.core.sync_due();
+    assert!(posted.errors.is_empty(), "{posted:?}");
+    assert_eq!(f.h.github.reviews.lock().unwrap().len(), 1);
+    assert_eq!(f.posted(), [(true, head2)]);
+}
+
+#[test]
+fn new_local_review_on_same_head_is_checked_after_earlier_mismatch() {
+    let f = fixture("agent-review-new-review-same-head");
+    let head1 = f.head();
+    let path = PathBuf::from(f.h.environment(f.stream).path);
+
+    // First review was taken on a dirty/unpushed tree -> mismatches head1.
+    std::fs::write(path.join("unpushed.txt"), "draft\n").unwrap();
+    git(&path, &["add", "unpushed.txt"]);
+    let _mismatched = f.review(&head1, &[]);
+    let first = f.h.core.sync_due();
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+
+    // Revert the unpushed change and complete a fresh review of head1's actual tree.
+    git(&path, &["reset", "--hard", "HEAD"]);
+    f.h.clock.advance_millis(1_000);
+    let _matching = f.review(&head1, &[]);
+    let second = f.h.core.sync_due();
+    assert!(second.errors.is_empty(), "{second:?}");
+    assert_eq!(f.h.github.reviews.lock().unwrap().len(), 1);
+    assert_eq!(f.posted(), [(true, head1)]);
+}
+
+/// "Re-review #N with the agent" always has its button: the shipped workflows
+/// lead with Re-review once the head moves past the agent's review, and don't
+/// offer it while the review still covers the head.
+#[test]
+fn shipped_workflows_lead_with_re_review_only_once_the_head_moves() {
+    use mergetray_core::readiness::RuleId;
+    use mergetray_core::workflows::{StreamActionSource, StreamWorkflowAction};
+    for name in ["Manual", "Semi-automatic"] {
+        let f = fixture(&format!("re-review-button-{}", name.to_lowercase()));
+        let workflow_id =
+            f.h.core
+                .attached_workflows()
+                .unwrap()
+                .into_iter()
+                .find(|workflow| workflow.definition.name == name)
+                .unwrap()
+                .definition
+                .id;
+        let _attached =
+            f.h.dispatch(Action::AttachWorkflow {
+                stream_id: f.stream,
+                workflow_id,
+            })
+            .unwrap();
+        let _pass = f.h.core.run_workflows();
+        let re_review = || -> Option<StreamWorkflowAction> {
+            f.h.detail(f.stream)
+                .attached_workflow
+                .actions
+                .into_iter()
+                .find(|action| {
+                    matches!(
+                        action.source,
+                        StreamActionSource::StateAction {
+                            state: RuleId::PrAgentReReviewNeeded,
+                            ..
+                        }
+                    )
+                })
+        };
+        assert!(re_review().is_none(), "{name}: nothing reviewed yet");
+
+        let _review = f.review(&f.head(), &[]);
+        let _report = f.h.core.sync_pull_requests();
+        assert_eq!(f.posted().len(), 1, "{name}");
+        assert!(re_review().is_none(), "{name}: the review covers the head");
+
+        // Resolving conflicts pushes a merge commit the review hasn't seen.
+        f.h.github
+            .update_pull_request(f.number, |pr| pr.head_sha = "merge-commit".to_owned());
+        let _report = f.h.core.sync_pull_requests();
+        assert_eq!(
+            f.h.detail(f.stream).summary.readiness.rule,
+            RuleId::PrAgentReReviewNeeded,
+            "{name}"
+        );
+        let action = re_review().unwrap_or_else(|| panic!("{name} has no Re-review button"));
+        assert_eq!(
+            (action.label.as_str(), action.primary, action.unavailable),
+            ("Re-review", true, None),
+            "{name}"
+        );
+
+        // With failing checks too, the fix leads and Re-review stays beside it.
+        f.h.github.update_pull_request(f.number, |pr| {
+            pr.checks.state = ChecksState::Failing;
+        });
+        let _report = f.h.core.sync_pull_requests();
+        let action = re_review().unwrap_or_else(|| panic!("{name} dropped Re-review"));
+        assert!(!action.primary, "{name}");
+    }
+}
+
+#[test]
+fn an_automatic_re_review_waits_until_the_head_moves() {
+    use mergetray_core::readiness::RuleId;
+    use mergetray_core::workflows::NodeBody;
+    let f = fixture("re-review-automatic");
+    let mut definition =
+        f.h.core
+            .attached_workflows()
+            .unwrap()
+            .into_iter()
+            .find(|workflow| workflow.definition.name == "Manual")
+            .unwrap()
+            .definition;
+    for rule in &mut definition.attached.as_mut().unwrap().state_actions {
+        if rule.state == RuleId::PrAgentReReviewNeeded {
+            rule.automatic = true;
+            if let NodeBody::AgentTask { instructions, .. } = &mut rule.node.body {
+                "reply reviewed".clone_into(instructions);
+            }
+        }
+    }
+    let workflow_id = definition.id;
+    f.h.edit_current(definition);
+    let revision = f.h.core.workflow(workflow_id).unwrap().workflow.revision;
+    let _approved =
+        f.h.dispatch(Action::ApproveWorkflow {
+            workflow_id,
+            revision,
+        })
+        .unwrap();
+    let _review = f.review(&f.head(), &[]);
+    let _report = f.h.core.sync_pull_requests();
+    let _attached =
+        f.h.dispatch(Action::AttachWorkflow {
+            stream_id: f.stream,
+            workflow_id,
+        })
+        .unwrap();
+    let steps = || {
+        let run = f.h.detail(f.stream).attached_workflow.run.unwrap();
+        run.steps
+            .iter()
+            .filter(|step| step.node_id == "pr-agent-re-review")
+            .count()
+    };
+    for _ in 0..3 {
+        let _pass = f.h.core.run_workflows();
+    }
+    assert_eq!(steps(), 0, "the review covers the head");
+
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha = "pushed".to_owned());
+    let _report = f.h.core.sync_pull_requests();
+    wait_until("the automatic re-review starts", || {
+        let _pass = f.h.core.run_workflows();
+        steps() == 1
+    });
+}
