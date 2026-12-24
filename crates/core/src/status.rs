@@ -624,8 +624,7 @@ pub(crate) fn project(
         .iter()
         .filter(|pr| pr.state == PullRequestState::Open)
     {
-        facts.github_review_sync_rule(pr, &mut candidates);
-        pr_candidates(pr, facts.fixed_review_threads, &mut candidates);
+        pr_candidates(facts, pr, &mut candidates);
     }
     let pending_actions = candidates
         .into_iter()
@@ -694,60 +693,14 @@ pub(crate) fn project(
     status
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "These matches override defaults for selected readiness rules."
-)]
-fn pr_candidates(pr: &PullRequestSnapshot, fixed: u32, out: &mut Vec<Readiness>) {
+/// The same rules the header reads, with what the stream knows about its pull
+/// request (its agent reviews and local work), so the two always agree.
+fn pr_candidates(facts: &Facts<'_>, pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
     let mut candidates = Vec::new();
-    readiness::pull_request_rules_fixed_here(pr, fixed, &mut candidates);
-    let has_review = pr.approved_by_a_person()
-        || !pr.changes_requested_by.is_empty()
-        || pr.review_decision == Some(ReviewDecision::ChangesRequested);
-    candidates.retain(|c| match c.rule {
-        RuleId::PrReadyToMerge | RuleId::PrAutoMerge | RuleId::PrNotYours => false,
-        RuleId::PrReviewNotRequested => {
-            !pr.is_draft
-                && !has_review
-                && pr.checks.state != crate::pulls::ChecksState::Pending
-                && !readiness::can_merge(pr)
-        }
-        _ => true,
-    });
-    for candidate in &mut candidates {
-        if candidate.rule == RuleId::PrReviewNotRequested {
-            candidate.category = ReadinessCategory::NeedsYou;
-            candidate.next_action = format!("Request review on #{}", pr.number);
-        }
-    }
-    if pr.is_yours()
-        && readiness::can_merge(pr)
-        && (pr.auto_merge || !pr.review_requested_from_a_person())
-    {
-        candidates.push(readiness::result(
-            if pr.auto_merge {
-                ReadinessCategory::Waiting
-            } else {
-                ReadinessCategory::NeedsYou
-            },
-            if pr.auto_merge {
-                format!("Wait for auto-merge of #{}", pr.number)
-            } else {
-                format!("Merge #{}", pr.number)
-            },
-            if pr.auto_merge {
-                RuleId::PrAutoMerge
-            } else {
-                RuleId::PrReadyToMerge
-            },
-            ReadinessTarget::PullRequest {
-                number: pr.number,
-                url: pr.url.clone(),
-                can_merge: true,
-                merge_queue_enabled: pr.merge_queue_enabled,
-            },
-        ));
-    } else if !readiness::can_merge(pr) && candidates.is_empty() {
+    facts.pull_request_rules(pr, &mut candidates);
+    // Someone else's pull request asks nothing of you until it does.
+    candidates.retain(|c| c.rule != RuleId::PrNotYours);
+    if !readiness::can_merge(pr) && candidates.is_empty() {
         candidates.push(readiness::result(
             ReadinessCategory::Waiting,
             format!("Wait for merge eligibility on #{}", pr.number),

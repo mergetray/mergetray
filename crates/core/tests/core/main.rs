@@ -802,6 +802,7 @@ impl FakeGitHub {
                 is_draft: draft,
                 head_branch: head.to_owned(),
                 head_sha: format!("{head}-1"),
+                head_tree: None,
                 base_branch: base.to_owned(),
                 author: Some("tester".to_owned()),
                 viewer_is_author: true,

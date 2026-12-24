@@ -735,26 +735,46 @@ fn build_stream_actions(
     // 3. Matching State → Action rules in the workflow's saved list order.
     push_state_action_items(conn, &mut actions, run, summary, pull, busy_reason)?;
 
-    // Mark the first non-ambient action primary so the header and Workflow tab agree.
-    // Agent review is offered on any pull request no agent has reviewed, but
-    // leads only when it's the stream's next step (not while checks run, say).
+    lead_with_next_step(&mut actions, summary.readiness.rule);
+
+    Ok(actions)
+}
+
+/// Mark the step the stream's status names primary and put it first, so the
+/// header and Workflow tab lead with what the status asks for. A state action
+/// for exactly that state leads; otherwise the first step that isn't ambient
+/// or only offered. Agent reviews are offered on any pull request but lead
+/// only when they're the next step, and when Merge is next (from readiness),
+/// no workflow step leads.
+fn lead_with_next_step(actions: &mut [StreamWorkflowAction], rule: RuleId) {
+    if rule == RuleId::PrReadyToMerge {
+        return;
+    }
     let offered_only = |action: &StreamWorkflowAction| {
         matches!(
             action.source,
             StreamActionSource::StateAction {
-                state: RuleId::PrAgentReviewNeeded,
+                state: state @ (RuleId::PrAgentReviewNeeded | RuleId::PrAgentReReviewNeeded),
                 ..
-            }
-        ) && summary.readiness.rule != RuleId::PrAgentReviewNeeded
+            } if state != rule
+        )
     };
-    if let Some(first) = actions
-        .iter_mut()
-        .find(|action| !is_ambient_state_action(action) && !offered_only(action))
+    let named = actions.iter().position(|action| {
+        matches!(action.source, StreamActionSource::StateAction { state, .. } if state == rule)
+    });
+    let lead = named.or_else(|| {
+        actions
+            .iter()
+            .position(|action| !is_ambient_state_action(action) && !offered_only(action))
+    });
+    if let Some(index) = lead
+        && let Some(first) = actions.get_mut(..=index)
     {
-        first.primary = true;
+        first.rotate_right(1);
+        if let Some(primary) = first.first_mut() {
+            primary.primary = true;
+        }
     }
-
-    Ok(actions)
 }
 
 /// Calls to action for a specific rule from the stream's attached workflow
@@ -1175,5 +1195,84 @@ impl Core {
             )?;
             Ok(ActionOutcome::RepositoryWorkflowSet { repository })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flow(label: &str) -> StreamWorkflowAction {
+        StreamWorkflowAction {
+            id: format!("flow:{label}"),
+            label: label.to_owned(),
+            source: StreamActionSource::FlowStep {
+                node_id: label.to_owned(),
+            },
+            action: CallToAction::StartSession,
+            primary: false,
+            unavailable: None,
+            provider: None,
+        }
+    }
+
+    fn when(state: RuleId, label: &str) -> StreamWorkflowAction {
+        StreamWorkflowAction {
+            id: format!("state:{label}"),
+            label: label.to_owned(),
+            source: StreamActionSource::StateAction {
+                rule_id: label.to_owned(),
+                state,
+                state_label: String::new(),
+                automatic: false,
+            },
+            action: CallToAction::StartSession,
+            primary: false,
+            unavailable: None,
+            provider: None,
+        }
+    }
+
+    /// Labels in order, `*` marking the primary.
+    fn shown(rule: RuleId, mut actions: Vec<StreamWorkflowAction>) -> Vec<String> {
+        lead_with_next_step(&mut actions, rule);
+        actions
+            .iter()
+            .map(|a| format!("{}{}", if a.primary { "*" } else { "" }, a.label))
+            .collect()
+    }
+
+    /// The header's primary button is the step its status names, first.
+    #[test]
+    fn the_primary_action_is_the_next_step_and_comes_first() {
+        use RuleId as R;
+        let review = || when(R::PrAgentReviewNeeded, "Agent review");
+        let rereview = || when(R::PrAgentReReviewNeeded, "Re-review");
+        let update = || when(R::PrBranchUpdateAvailable, "Merge base branch");
+        // Agent review needed: Agent review leads, ahead of other steps.
+        assert_eq!(
+            shown(R::PrAgentReviewNeeded, vec![flow("Respond"), review()]),
+            ["*Agent review", "Respond"]
+        );
+        // Re-review needed: Re-review leads, not the first review.
+        assert_eq!(
+            shown(R::PrAgentReReviewNeeded, vec![review(), rereview()]),
+            ["*Re-review", "Agent review"]
+        );
+        // Checks running: an agent review is offered, but nothing is asked.
+        assert_eq!(
+            shown(R::PrChecksPending, vec![update(), review()]),
+            ["Merge base branch", "Agent review"]
+        );
+        // Ready to merge: Merge leads (from readiness), not a workflow step.
+        assert_eq!(
+            shown(R::PrReadyToMerge, vec![flow("Respond"), review()]),
+            ["Respond", "Agent review"]
+        );
+        // Otherwise the first step leads, as before.
+        assert_eq!(
+            shown(R::PrChecksFailing, vec![flow("Respond"), update()]),
+            ["*Respond", "Merge base branch"]
+        );
     }
 }

@@ -84,49 +84,61 @@ export function MergeButton({
         )}
       </span>
       {confirming !== null && caution !== null && (
-        <Modal
-          open
-          title="Merge without your local changes?"
-          onClose={() => {
+        <MergeCautionModal
+          caution={caution}
+          onCancel={() => {
             setConfirming(null);
           }}
-          footer={
-            <>
-              <Button
-                onClick={() => {
+          onMerge={() => {
+            onMerge({ ...confirming, leaveLocalWork: true });
+            setConfirming(null);
+          }}
+          {...(onUpdatePullRequest === undefined
+            ? {}
+            : {
+                onUpdatePullRequest: () => {
                   setConfirming(null);
-                }}
-              >
-                Cancel
-              </Button>
-              <Button
-                onClick={() => {
-                  onMerge({ ...confirming, leaveLocalWork: true });
-                  setConfirming(null);
-                }}
-              >
-                Merge without them
-              </Button>
-              {onUpdatePullRequest !== undefined && (
-                <Button
-                  variant="solid"
-                  className="button-primary"
-                  onClick={() => {
-                    setConfirming(null);
-                    onUpdatePullRequest();
-                  }}
-                >
-                  Update PR
-                </Button>
-              )}
-            </>
-          }
-        >
-          <p className="code-head-meta">
-            {caution} Merging now merges what's on GitHub; your changes stay only in this worktree.
-          </p>
-        </Modal>
+                  onUpdatePullRequest();
+                },
+              })}
+        />
       )}
     </>
+  );
+}
+
+/** Asks before merging what's on GitHub while local work isn't in the PR. */
+export function MergeCautionModal({
+  caution,
+  onCancel,
+  onMerge,
+  onUpdatePullRequest,
+}: {
+  caution: string;
+  onCancel: () => void;
+  onMerge: () => void;
+  onUpdatePullRequest?: () => void;
+}) {
+  return (
+    <Modal
+      open
+      title="Merge without your local changes?"
+      onClose={onCancel}
+      footer={
+        <>
+          <Button onClick={onCancel}>Cancel</Button>
+          <Button onClick={onMerge}>Merge without them</Button>
+          {onUpdatePullRequest !== undefined && (
+            <Button variant="solid" className="button-primary" onClick={onUpdatePullRequest}>
+              Update PR
+            </Button>
+          )}
+        </>
+      }
+    >
+      <p className="code-head-meta">
+        {caution} Merging now merges what's on GitHub; your changes stay only in this worktree.
+      </p>
+    </Modal>
   );
 }

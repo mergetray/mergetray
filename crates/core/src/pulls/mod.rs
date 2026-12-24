@@ -390,6 +390,11 @@ pub struct PullRequestSnapshot {
     /// The head commit. Empty in snapshots recorded before it was fetched.
     #[serde(default)]
     pub head_sha: String,
+    /// The head commit's tree, as GitHub reports it. A local review of the
+    /// same tree covers the pull request. None in older snapshots.
+    #[serde(default)]
+    #[ts(skip)]
+    pub head_tree: Option<String>,
     pub base_branch: String,
     pub author: Option<String>,
     /// Whether the signed-in GitHub user opened it.

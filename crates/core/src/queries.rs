@@ -1959,6 +1959,7 @@ fn base_summaries(
             rereview_threads: 0,
             github_resolution_pending: false,
             agent_review: None,
+            reviewed_tree: None,
         };
         summaries.push(StreamSummary {
             device_id: stream.device_id.unwrap_or(local_device.id),
@@ -2009,6 +2010,8 @@ struct ReadinessInputs {
     awaiting_comments: HashMap<StreamId, Vec<readiness::AwaitingComment>>,
     /// The agent's latest review posted to each stream's pull request.
     agent_reviews: HashMap<StreamId, readiness::AgentReviewFact>,
+    /// The tree each stream's latest finished local agent review covered.
+    reviewed_trees: HashMap<StreamId, String>,
     /// Streams whose Workflow is at Planning.
     planning: HashSet<StreamId>,
     /// Filled in once the stream tree is known.
@@ -2134,6 +2137,46 @@ fn agent_reviews_by_stream(
         let _previous = agent_reviews.insert(stream, review);
     }
     Ok(agent_reviews)
+}
+
+/// The tree each stream's latest local agent review covered, when that review
+/// finished. The same review the Code tab compares the worktree with: the
+/// newest one whose comments weren't cleared.
+fn reviewed_trees_by_stream(
+    conn: &Connection,
+    scope: Option<&[StreamId]>,
+) -> Result<HashMap<StreamId, String>, CoreError> {
+    let scope = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT stream_id, status, snapshot FROM (
+             SELECT stream_id, status, snapshot, ROW_NUMBER() OVER (
+                 PARTITION BY stream_id ORDER BY created_at DESC, rowid DESC
+             ) AS latest
+             FROM code_reviews
+             WHERE kind = 'review' AND comments_cleared_at IS NULL {filter}
+         ) WHERE latest = 1",
+    ))?;
+    let mut trees = HashMap::new();
+    for row in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            row.get::<_, crate::code_reviews::ReviewStatus>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })? {
+        let (stream, status, snapshot) = row?;
+        if status == crate::code_reviews::ReviewStatus::Completed
+            && let Some(tree) = snapshot
+        {
+            let _previous = trees.insert(stream, tree);
+        }
+    }
+    Ok(trees)
 }
 
 #[derive(Clone, Copy)]
@@ -2426,6 +2469,7 @@ impl ReadinessInputs {
             default_agent: crate::settings::default_agent(conn)?,
             local_changes: HashMap::new(),
             agent_reviews: agent_reviews_by_stream(conn, scope)?,
+            reviewed_trees: reviewed_trees_by_stream(conn, scope)?,
             open_local_comments,
             fixed_review_threads: crate::pulls::agent_review::fixed_here_by_stream(
                 conn,
@@ -2490,6 +2534,7 @@ impl ReadinessInputs {
                 .cloned()
                 .unwrap_or_default(),
             agent_review: self.agent_reviews.get(&stream.id).cloned(),
+            reviewed_tree: self.reviewed_trees.get(&stream.id).cloned(),
             open_local_comments: self
                 .open_local_comments
                 .get(&stream.id)
@@ -2791,6 +2836,52 @@ mod tests {
         assert_eq!(primary(1), Some(stream_id(2)));
         assert_eq!(primary(5), None);
         assert_eq!(primary(6), Some(stream_id(7)));
+    }
+
+    #[test]
+    fn reviewed_trees_are_the_latest_uncleared_review_only_once_it_completed() {
+        let conn = db::open(None).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 7)
+             INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+             SELECT printf('00000000-0000-7000-8000-%012d', i), 'Stream', '', 'user', 'active', i, i
+             FROM n;
+             WITH fixture(stream, kind, status, snapshot, created_at, cleared) AS (VALUES
+                 -- A newer review that didn't finish hides the older completed one.
+                 (1, 'review', 'completed', 'tree-1', 10, NULL),
+                 (1, 'review', 'running', 'tree-1-next', 20, NULL),
+                 (2, 'review', 'completed', 'tree-2', 10, NULL),
+                 (2, 'review', 'failed', 'tree-2-next', 20, NULL),
+                 (3, 'review', 'completed', 'tree-3', 10, NULL),
+                 (3, 'review', 'incomplete', 'tree-3-next', 20, NULL),
+                 -- Address turns and cleared reviews don't count.
+                 (4, 'review', 'completed', 'tree-4-old', 10, NULL),
+                 (4, 'review', 'completed', 'tree-4', 20, NULL),
+                 (4, 'address', 'completed', 'tree-4-address', 30, NULL),
+                 (4, 'review', 'completed', 'tree-4-cleared', 40, 41),
+                 -- Same time: the one recorded last wins.
+                 (5, 'review', 'completed', 'tree-5-first', 10, NULL),
+                 (5, 'review', 'completed', 'tree-5', 10, NULL),
+                 (6, 'review', 'completed', NULL, 10, NULL),
+                 (7, 'review', 'completed', 'tree-7', 10, NULL))
+             INSERT INTO code_reviews (id, stream_id, session_id, kind, status, snapshot,
+                                       created_at, comments_cleared_at)
+             SELECT printf('review-%d-%d-%s', stream, created_at, coalesce(snapshot, 'none')),
+                 printf('00000000-0000-7000-8000-%012d', stream), 'session', kind, status,
+                 snapshot, created_at, cleared
+             FROM fixture;",
+        )
+        .unwrap();
+
+        let all = reviewed_trees_by_stream(&conn, None).unwrap();
+        let expected: HashMap<StreamId, String> = [(4, "tree-4"), (5, "tree-5"), (7, "tree-7")]
+            .into_iter()
+            .map(|(i, tree)| (stream_id(i), tree.to_owned()))
+            .collect();
+        assert_eq!(all, expected);
+
+        let scoped = reviewed_trees_by_stream(&conn, Some(&[stream_id(1), stream_id(4)])).unwrap();
+        assert_eq!(scoped, HashMap::from([(stream_id(4), "tree-4".to_owned())]));
     }
 
     /// Trees of ten streams (a root, a child, a grandchild, and seven more

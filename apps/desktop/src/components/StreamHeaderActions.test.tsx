@@ -71,6 +71,11 @@ let queryClient: QueryClient;
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  for (const method of ["showPopover", "hidePopover"])
+    Object.defineProperty(HTMLElement.prototype, method, {
+      configurable: true,
+      value: () => undefined,
+    });
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
@@ -443,87 +448,226 @@ const checksPending = (): Readiness =>
     whenReady: true,
   });
 
-function mergeButton(): HTMLButtonElement | undefined {
-  return [...host.querySelectorAll("button")].find(
-    (button) => button.textContent.trim() === "Merge",
+/** The header's buttons in order, `*` marking a solid (primary) one. */
+function headerButtons(): string[] {
+  return [...host.querySelectorAll<HTMLButtonElement>("button")]
+    .filter((button) => button.closest(".next-move-status") === null)
+    .map(
+      (button) =>
+        `${button.getAttribute("data-variant") === "solid" ? "*" : ""}${button.textContent.trim()}`,
+    );
+}
+
+function openMore() {
+  const trigger = [...host.querySelectorAll("button")].find((button) =>
+    button.textContent.includes("More ("),
+  );
+  if (trigger === undefined) throw new Error("Expected a More menu");
+  act(() => {
+    trigger.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  });
+  act(() => {
+    trigger.click();
+  });
+}
+
+function moreItem(label: string): HTMLElement | undefined {
+  return [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].find(
+    (item) => item.textContent.trim().startsWith(label),
   );
 }
 
-it("shows a disabled Merge with a spinner while checks run on the new pull request", () => {
-  renderHeader(checksPending());
-
-  const button = mergeButton();
-  expect(button?.disabled).toBe(true);
-  expect(button?.getAttribute("aria-busy")).toBe("true");
-  expect(button?.title).toBe("Checks running on #42. Merge when ready is in the PR #42 menu.");
-});
-
-it("lets you merge from the header when GitHub could merge but another step comes first", () => {
+it("leads with Agent review when the PR needs one, with Merge under More", () => {
   const mutate = vi.fn<(action: Action) => void>();
   renderHeader(
-    pendingMergeReadiness("waiting", "pr_review_not_requested", "No review requested on #42", {}),
-    [],
+    pendingMergeReadiness("needs_you", "pr_agent_review_needed", "Get an agent review on #42", {
+      whenReady: false,
+    }),
+    [stateAction("agent-review", "Agent review", "PR agent review needed", true)],
     mutate,
   );
 
-  const button = mergeButton();
-  expect(button?.disabled).toBe(false);
-  expect(button?.getAttribute("aria-busy")).toBeNull();
-  expect(button?.getAttribute("data-variant")).toBe("outline");
-
+  expect(headerButtons()).toEqual(["*Agent review", "More (+1)"]);
+  openMore();
+  const merge = moreItem("Merge");
+  expect(merge?.getAttribute("aria-disabled")).not.toBe("true");
   act(() => {
-    button?.click();
+    merge?.click();
   });
   expect(mutate).toHaveBeenCalledWith(
-    expect.objectContaining({ type: "merge_pull_request", streamId: "stream-1", whenReady: false }),
+    expect.objectContaining({ type: "merge_pull_request", streamId: "stream-1" }),
   );
 });
 
-it("keeps the recommended agent action solid beside an available Merge", () => {
+it("leads with Re-review when the PR changed since the agent's review", () => {
   renderHeader(
-    pendingMergeReadiness("needs_you", "pr_agent_review_needed", "Get an agent review on #42", {}),
-    [stateAction("agent-review", "Run agent review", "PR agent review needed", true)],
+    pendingMergeReadiness(
+      "needs_you",
+      "pr_agent_re_review_needed",
+      "Re-review #42 with the agent",
+      {},
+    ),
+    [stateAction("re-review", "Re-review", "PR agent re-review needed", true)],
   );
 
-  expect(mergeButton()?.getAttribute("data-variant")).toBe("outline");
-  const review = [...host.querySelectorAll("button")].find(
-    (button) => button.textContent.trim() === "Run agent review",
-  );
-  expect(review?.getAttribute("data-variant")).toBe("solid");
+  expect(headerButtons()).toEqual(["*Re-review", "More (+1)"]);
 });
 
-it("shows Merge disabled without a spinner when the pull request needs you first", () => {
+it("asks nothing while checks run, keeping Merge when ready under More", () => {
+  renderHeader(checksPending());
+
+  expect(headerButtons()).toEqual(["More (+1)"]);
+  openMore();
+  expect(moreItem("Merge when ready")?.getAttribute("aria-disabled")).not.toBe("true");
+});
+
+it("leads with Merge when ready when it's time to merge, with Agent review under More", () => {
+  const ready = pendingMergeReadiness(
+    "needs_you",
+    "pr_ready_to_merge",
+    "#42 · agent approved, checks passing",
+    {},
+  );
+  renderHeader(
+    {
+      ...ready,
+      target: {
+        ...baseReadiness.target,
+        kind: "pull_request",
+        number: 42,
+        url: "https://github.com/acme/widgets/pull/42",
+        canMerge: true,
+        mergeQueueEnabled: true,
+      },
+      actions: ready.actions.map((step) => ({ ...step, primary: true })),
+    },
+    [stateAction("agent-review", "Agent review", "PR agent review needed")],
+  );
+
+  expect(headerButtons()).toEqual(["*Merge when ready", "More (+1)"]);
+  openMore();
+  expect(moreItem("Agent review")).toBeDefined();
+});
+
+it("keeps a Merge GitHub can't do yet under More, disabled with the reason", () => {
   renderHeader(
     pendingMergeReadiness("needs_you", "pr_checks_failing", "A check failed on #42", {
       unavailable: "Checks are failing",
     }),
+    [stateAction("fix-checks", "Fix failing checks", "Checks failing", true)],
   );
 
-  const button = mergeButton();
-  expect(button?.disabled).toBe(true);
-  expect(button?.getAttribute("aria-busy")).toBeNull();
-  expect(button?.title).toBe("Checks are failing");
+  expect(headerButtons()).toEqual(["*Fix failing checks", "More (+1)"]);
+  openMore();
+  const merge = moreItem("Merge");
+  expect(merge?.getAttribute("aria-disabled")).toBe("true");
+  expect(merge?.textContent).toContain("Checks are failing");
 });
 
-it("gives a pending Merge the same slot as a ready one", () => {
-  const actions = [
-    stateAction("fix-checks", "Fix failing checks", "Checks failing"),
-    stateAction("resolve-conflicts", "Resolve merge conflicts", "Merge conflicts"),
-    stateAction("merge-base", "Merge base branch", "Branch update available"),
-  ];
-  renderHeader(checksPending(), actions);
+const leftBehind = "#42 doesn't have your uncommitted changes.";
 
-  const buttons = [...host.querySelectorAll("button")].map((button) => button.textContent.trim());
-  expect(buttons).toContain("Fix failing checks");
-  expect(buttons).not.toContain("Resolve merge conflicts");
-  expect(buttons.some((label) => label.includes("More (+2)"))).toBe(true);
+function cautiousReview(
+  caution: string | null,
+  {
+    whenReady = false,
+    unavailable = null,
+  }: { whenReady?: boolean; unavailable?: string | null } = {},
+): Readiness {
+  const readiness = pendingMergeReadiness(
+    "needs_you",
+    "pr_agent_review_needed",
+    "Get an agent review on #42",
+    { whenReady, unavailable },
+  );
+  return {
+    ...readiness,
+    actions: readiness.actions.map((step) => ({ ...step, caution })),
+  };
+}
+
+const reviewAction = (): StreamWorkflowAction[] => [
+  stateAction("agent-review", "Agent review", "PR agent review needed", true),
+];
+
+function cautionDialogOpen(): boolean {
+  return document.body.textContent.includes("Merge without your local changes?");
+}
+
+function pressInDocument(label: string) {
+  const found = [...document.body.querySelectorAll("button")].find(
+    (button) => button.textContent.trim() === label,
+  );
+  if (found === undefined) throw new Error(`Expected a ${label} button`);
+  act(() => {
+    found.click();
+  });
+}
+
+it("confirms a Merge from More when local changes would be left behind", () => {
+  const mutate = vi.fn<(action: Action) => void>();
+  renderHeader(cautiousReview(leftBehind), reviewAction(), mutate);
+
+  openMore();
+  act(() => {
+    moreItem("Merge")?.click();
+  });
+  expect(mutate).not.toHaveBeenCalled();
+  expect(cautionDialogOpen()).toBe(true);
+
+  // A refresh while the dialog is open: Merge when ready now.
+  renderHeader(cautiousReview(leftBehind, { whenReady: true }), reviewAction(), mutate);
+  pressInDocument("Merge without them");
+  expect(mutate).toHaveBeenCalledExactlyOnceWith({
+    type: "merge_pull_request",
+    streamId: "stream-1",
+    method: null,
+    leaveLocalWork: true,
+    whenReady: true,
+  });
+  expect(cautionDialogOpen()).toBe(false);
 });
 
-it("shows no pending Merge for another stream's pull request", () => {
+it("doesn't reopen the caution dialog by itself after its caution went away", () => {
+  const mutate = vi.fn<(action: Action) => void>();
+  renderHeader(cautiousReview(leftBehind), reviewAction(), mutate);
+  openMore();
+  act(() => {
+    moreItem("Merge")?.click();
+  });
+  expect(cautionDialogOpen()).toBe(true);
+
+  // The local work was pushed, then new local work appeared.
+  renderHeader(cautiousReview(null), reviewAction(), mutate);
+  expect(cautionDialogOpen()).toBe(false);
+  renderHeader(cautiousReview(leftBehind), reviewAction(), mutate);
+  expect(cautionDialogOpen()).toBe(false);
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("closes the caution dialog when its Merge becomes unavailable", () => {
+  const mutate = vi.fn<(action: Action) => void>();
+  renderHeader(cautiousReview(leftBehind), reviewAction(), mutate);
+  openMore();
+  act(() => {
+    moreItem("Merge")?.click();
+  });
+  expect(cautionDialogOpen()).toBe(true);
+
+  // A refresh while the dialog is open: a check failed.
+  renderHeader(
+    cautiousReview(leftBehind, { unavailable: "Checks are failing" }),
+    reviewAction(),
+    mutate,
+  );
+  expect(cautionDialogOpen()).toBe(false);
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("shows no Merge for another stream's pull request", () => {
   renderHeader({
     ...checksPending(),
     fromStream: { id: "stream-2", title: "Child" },
   });
 
-  expect(mergeButton()).toBeUndefined();
+  expect(headerButtons()).toEqual([]);
 });

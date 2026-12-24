@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { backend } from "../api";
+import { useMergeMethods } from "../api/queries";
 import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { Readiness } from "../bindings/Readiness";
@@ -9,12 +10,13 @@ import type { ReadinessCounts } from "../bindings/ReadinessCounts";
 import type { SessionId } from "../bindings/SessionId";
 import type { StreamId } from "../bindings/StreamId";
 import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
+import { mergeButtonState } from "../lib/mergeButton";
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import type { BadgeTone } from "./Badge";
 import { Button } from "./Button";
 import { LinkIcon, PersonIcon, RobotIcon } from "./Icons";
-import { Menu } from "./Menu";
-import { MergeButton, type MergeAction } from "./MergeButton";
+import { Menu, type MenuEntry } from "./Menu";
+import { MergeButton, MergeCautionModal, type MergeAction } from "./MergeButton";
 import { RequestReviewDialog } from "./RequestReviewDialog";
 import { StatusDot, StatusSpinner } from "./StatusDot";
 
@@ -125,56 +127,31 @@ function findPrimaryMerge(
 }
 
 /**
- * The stream's own open pull request when Merge isn't the primary step. If
- * GitHub could merge it now (no blocker, not waiting on checks), Merge is an
- * enabled outline button beside the recommended step. Otherwise it shows
- * disabled until it can merge, and spins only while something is in progress
- * (checks running, or an agent or workflow working), not while it waits on
- * you or a reviewer.
+ * The stream's own open pull request when Merge isn't the next step. It goes
+ * under More, so the header has one obvious next action: enabled when GitHub
+ * could merge it (or merge it once checks pass), otherwise disabled with why.
  */
-function findSecondaryMerge(
+function findOtherMerge(
   readiness: Readiness,
   actions: readonly StreamWorkflowAction[],
-):
-  | { kind: "available"; action: MergeAction; caution: string | null; mergeQueue: boolean }
-  | { kind: "pending"; action: MergeAction; reason: string; working: boolean }
-  | null {
+): { action: MergeAction; unavailable: string | null; caution: string | null } | null {
   const hasInterrupt = actions.some((item) => item.source.kind === "interrupt");
   if (hasInterrupt || readiness.fromStream !== null) return null;
   for (const step of readiness.actions) {
     if (step.action.kind === "run_action" && step.action.action.type === "merge_pull_request") {
-      if (step.unavailable === null && !step.action.action.whenReady) {
-        return {
-          kind: "available",
-          action: step.action.action,
-          caution: step.caution,
-          mergeQueue:
-            readiness.target.kind === "pull_request" && readiness.target.mergeQueueEnabled,
-        };
-      }
-      const menu =
-        readiness.target.kind === "pull_request"
-          ? `the PR #${String(readiness.target.number)} menu`
-          : "the PR menu";
-      const reason = step.unavailable ?? `${readiness.nextAction}. Merge when ready is in ${menu}.`;
       return {
-        kind: "pending",
-        // It's disabled, so it reads Merge, not Merge when ready.
-        action: { ...step.action.action, whenReady: false },
-        reason,
-        working: readiness.rule === "pr_checks_pending" || readiness.category === "working",
+        action: step.action.action,
+        unavailable: step.unavailable,
+        caution: step.caution,
       };
     }
   }
   return null;
 }
 
-/** How many workflow actions show inline: one beside a Merge button, else two. */
+/** How many workflow actions show inline: none beside a leading Merge, else two. */
 function inlineActionLimit(readiness: Readiness, actions: readonly StreamWorkflowAction[]): number {
-  const merge =
-    findPrimaryMerge(readiness, actions) !== null ||
-    findSecondaryMerge(readiness, actions) !== null;
-  return merge ? 1 : 2;
+  return findPrimaryMerge(readiness, actions) === null ? 2 : 0;
 }
 
 function isDemotedVisibleSessionAction(
@@ -209,10 +186,10 @@ const MIN_DETAIL_PX = 56;
 
 /**
  * Single unified stream header action strip: status dot + compact summary,
- * followed by Merge (solid when the PR is ready to merge, outline when GitHub
- * could merge but another step comes first, disabled until then), the top
- * active actions from `detail.attachedWorkflow.actions`, and an overflow menu
- * for any additional or ambient choices.
+ * then one obvious next action: Merge when it's time to merge, otherwise the
+ * top active actions from `detail.attachedWorkflow.actions` (the primary one
+ * first). Everything else, including Merge when another step comes first,
+ * is in the More menu.
  */
 export function StreamHeaderActions({
   streamId,
@@ -231,6 +208,7 @@ export function StreamHeaderActions({
   onGo,
 }: StreamHeaderActionsProps) {
   const [reviewing, setReviewing] = useState<number | null>(null);
+  const [confirmingMerge, setConfirmingMerge] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const badgeRef = useRef<HTMLSpanElement>(null);
   const [hideDetail, setHideDetail] = useState(false);
@@ -316,13 +294,63 @@ export function StreamHeaderActions({
   };
 
   const primaryMerge = findPrimaryMerge(readiness, actions);
-  const secondaryMerge = primaryMerge === null ? findSecondaryMerge(readiness, actions) : null;
-  const secondaryMergeKind = secondaryMerge?.kind ?? null;
+  const otherMerge = primaryMerge === null ? findOtherMerge(readiness, actions) : null;
+  const mergeMethods = useMergeMethods(streamId, otherMerge !== null);
+  // Labeled and held like the Merge button: it waits for checks where
+  // GitHub can't merge when ready.
+  const otherMergeState =
+    otherMerge === null
+      ? null
+      : mergeButtonState(
+          otherMerge.action.whenReady,
+          mergeMethods.data,
+          readiness.target.kind === "pull_request" && readiness.target.mergeQueueEnabled,
+        );
+  const otherMergeUnavailable =
+    otherMerge?.unavailable ?? (otherMergeState?.waiting === true ? otherMergeState.hint : null);
   const prominent = actions.filter((item) => !isAmbientHeaderAction(item));
   const ambient = actions.filter(isAmbientHeaderAction);
-  const inlineLimit = primaryMerge === null && secondaryMerge === null ? 2 : 1;
+  const inlineLimit = inlineActionLimit(readiness, actions);
   const inline = prominent.slice(0, inlineLimit);
   const overflow = [...prominent.slice(inlineLimit), ...ambient];
+  // The caution dialog belongs to this Merge. If a refresh drops it, its
+  // caution, or makes it unavailable while the dialog is open, close the
+  // dialog for good, so it can't confirm a merge the menu shows as disabled
+  // or reopen by itself when a caution comes back later.
+  if (confirmingMerge && (otherMerge?.caution == null || otherMergeUnavailable !== null)) {
+    setConfirmingMerge(false);
+  }
+  const mergeAnyway = (action: MergeAction) => {
+    if (otherMerge?.caution == null) dispatch.mutate(action);
+    else setConfirmingMerge(true);
+  };
+  const overflowItems: MenuEntry[] = [
+    ...overflow.map((item) => {
+      const description =
+        item.unavailable ??
+        (item.source.kind === "state_action" ? item.source.stateLabel : undefined);
+      return {
+        label: item.label,
+        ...(description === undefined ? {} : { description }),
+        disabled: item.unavailable !== null,
+        onSelect: () => {
+          runAction(item);
+        },
+      };
+    }),
+    ...(otherMerge === null || otherMergeState === null
+      ? []
+      : [
+          {
+            label: otherMergeState.label,
+            ...(otherMergeUnavailable === null ? {} : { description: otherMergeUnavailable }),
+            disabled: otherMergeUnavailable !== null,
+            onSelect: () => {
+              mergeAnyway(otherMerge.action);
+            },
+          },
+        ]),
+  ];
 
   // Hide the separator + detail label cleanly when remaining space is too tight for readable text,
   // so the Needs you badge never clips and no orphan middot appears.
@@ -358,7 +386,7 @@ export function StreamHeaderActions({
     inline.length,
     overflow.length,
     primaryMerge,
-    secondaryMergeKind,
+    otherMerge,
   ]);
 
   return (
@@ -423,30 +451,6 @@ export function StreamHeaderActions({
         />
       )}
 
-      {secondaryMerge?.kind === "available" && (
-        <MergeButton
-          action={secondaryMerge.action}
-          mergeQueue={secondaryMerge.mergeQueue}
-          disabled={dispatch.isPending}
-          loading={dispatch.isPending && dispatch.variables?.type === "merge_pull_request"}
-          caution={secondaryMerge.caution}
-          onUpdatePullRequest={onUpdatePullRequest}
-          onMerge={(action) => {
-            dispatch.mutate(action);
-          }}
-        />
-      )}
-
-      {secondaryMerge?.kind === "pending" && (
-        <MergeButton
-          action={secondaryMerge.action}
-          disabled
-          title={secondaryMerge.reason}
-          loading={secondaryMerge.working}
-          onMerge={() => undefined}
-        />
-      )}
-
       {inline.map((item) => {
         const title = actionTitle(item);
         const icon =
@@ -477,25 +481,32 @@ export function StreamHeaderActions({
         );
       })}
 
-      {overflow.length > 0 && (
+      {overflowItems.length > 0 && (
         <Menu
-          label={`More (+${String(overflow.length)})`}
+          label={`More (+${String(overflowItems.length)})`}
           size="standard"
           variant="outline"
           disabled={dispatch.isPending}
-          items={overflow.map((item) => {
-            const description =
-              item.unavailable ??
-              (item.source.kind === "state_action" ? item.source.stateLabel : undefined);
-            return {
-              label: item.label,
-              ...(description === undefined ? {} : { description }),
-              disabled: item.unavailable !== null,
-              onSelect: () => {
-                runAction(item);
-              },
-            };
-          })}
+          items={overflowItems}
+        />
+      )}
+
+      {confirmingMerge && otherMerge?.caution != null && (
+        <MergeCautionModal
+          caution={otherMerge.caution}
+          onCancel={() => {
+            setConfirmingMerge(false);
+          }}
+          onMerge={() => {
+            // The current action, not one captured when the dialog opened:
+            // `whenReady` may have changed since.
+            dispatch.mutate({ ...otherMerge.action, leaveLocalWork: true });
+            setConfirmingMerge(false);
+          }}
+          onUpdatePullRequest={() => {
+            setConfirmingMerge(false);
+            onUpdatePullRequest();
+          }}
         />
       )}
 

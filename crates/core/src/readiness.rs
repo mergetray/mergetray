@@ -920,9 +920,7 @@ fn pull_request_steps(
                 ),
                 _ => (agents.into_iter().map(step).collect::<Vec<_>>(), local),
             };
-            let primary = !first.is_empty()
-                && readiness.category == ReadinessCategory::NeedsYou
-                && rule != RuleId::PrAgentReviewNeeded;
+            let primary = !first.is_empty() && readiness.category == ReadinessCategory::NeedsYou;
             let mut steps = lead(first, primary);
             steps.extend(review);
             steps.extend(local);
@@ -1199,6 +1197,10 @@ pub(crate) struct PullRequestWork<'a> {
     /// The latest local review against the worktree as it is now.
     pub local_review: Option<LocalReviewState>,
     pub agent_review: Option<&'a AgentReviewFact>,
+    /// The tree the stream's latest finished local agent review covered.
+    pub reviewed_tree: Option<&'a str>,
+    /// Local review comments still open here.
+    pub open_local_comments: u32,
     /// Open threads for agent findings closed here, which the re-review resolves.
     pub rereview_threads: u32,
 }
@@ -1258,11 +1260,14 @@ pub(crate) struct Facts<'a> {
     pub rereview_threads: u32,
     pub github_resolution_pending: bool,
     pub agent_review: Option<AgentReviewFact>,
+    /// The tree (including uncommitted files) the stream's latest finished
+    /// local agent review covered. Its findings are `open_local_comments`.
+    pub reviewed_tree: Option<String>,
 }
 
 impl Facts<'_> {
     /// Rules for one of the stream's open pull requests, with what it knows.
-    fn pull_request_rules(&self, pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
+    pub(crate) fn pull_request_rules(&self, pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
         self.github_review_sync_rule(pr, out);
         let work = Some(self.pull_request_work());
         pull_request_rules_with(pr, work, self.fixed_review_threads, out);
@@ -1298,6 +1303,8 @@ impl Facts<'_> {
             unpushed: code.is_some_and(|code| code.unpushed),
             local_review: code.map(|code| code.review),
             agent_review: self.agent_review.as_ref(),
+            reviewed_tree: self.reviewed_tree.as_deref(),
+            open_local_comments: self.open_local_comments,
             rereview_threads: self.rereview_threads,
         }
     }
@@ -1413,16 +1420,6 @@ pub(crate) fn pull_request_rules(pr: &PullRequestSnapshot, out: &mut Vec<Readine
     pull_request_rules_with(pr, None, 0, out);
 }
 
-/// Rules for one open pull request, given how many of its open threads are
-/// for agent comments already closed here.
-pub(crate) fn pull_request_rules_fixed_here(
-    pr: &PullRequestSnapshot,
-    fixed: u32,
-    out: &mut Vec<Readiness>,
-) {
-    pull_request_rules_with(pr, None, fixed, out);
-}
-
 /// Rules for one open pull request, with what the stream knows about it.
 fn pull_request_rules_with(
     pr: &PullRequestSnapshot,
@@ -1483,11 +1480,7 @@ fn your_pull_request_rules(
     let changes_requested = !pr.changes_requested_by.is_empty()
         || pr.review_decision == Some(ReviewDecision::ChangesRequested);
     let approved = !changes_requested && pr.approved_by_a_person();
-    let agent_review = work.and_then(|work| work.agent_review);
-    // An approval doesn't cover fixes made here since.
-    let agent_approved = !changes_requested
-        && !local_fixes(pr, work)
-        && agent_review.is_some_and(|review| review.approved && review.head_sha == pr.head_sha);
+    let agent_approved = !changes_requested && agent_approved(pr, work);
     let mut push = |category, action: String, rule: RuleId| {
         out.push(result(category, action, rule, target.clone()));
     };
@@ -1692,7 +1685,12 @@ fn your_pull_request_moves(
         ));
         return moves;
     }
-    if pr.is_draft || reviewed || open > 0 || !pr.review_requested_from.is_empty() {
+    if pr.is_draft
+        || reviewed
+        || open > 0
+        || !pr.review_requested_from.is_empty()
+        || reviewed_here(pr, Some(work))
+    {
         return moves;
     }
     match work.agent_review {
@@ -1708,6 +1706,26 @@ fn your_pull_request_moves(
         _ => {}
     }
     moves
+}
+
+/// The agent approved this head on GitHub, or a clean local review covered
+/// its exact tree. An approval doesn't cover fixes made here since.
+fn agent_approved(pr: &PullRequestSnapshot, work: Option<PullRequestWork<'_>>) -> bool {
+    !local_fixes(pr, work)
+        && (work
+            .and_then(|work| work.agent_review)
+            .is_some_and(|review| review.approved && review.head_sha == pr.head_sha)
+            || reviewed_here(pr, work))
+}
+
+/// A clean local agent review of the head's exact tree is the pull request's
+/// agent review: it was opened or pushed from the code the agent reviewed.
+fn reviewed_here(pr: &PullRequestSnapshot, work: Option<PullRequestWork<'_>>) -> bool {
+    work.is_some_and(|work| {
+        work.open_local_comments == 0
+            && work.reviewed_tree.is_some()
+            && work.reviewed_tree == pr.head_tree.as_deref()
+    })
 }
 
 /// GitHub's open threads still to address: those not for agent comments
@@ -2655,6 +2673,7 @@ mod tests {
             is_draft: false,
             head_branch: "b".to_owned(),
             head_sha: "c1".to_owned(),
+            head_tree: None,
             base_branch: "main".to_owned(),
             author: Some("me".to_owned()),
             viewer_is_author: true,
@@ -2725,6 +2744,7 @@ mod tests {
             rereview_threads: 0,
             github_resolution_pending: false,
             agent_review: None,
+            reviewed_tree: None,
         }
     }
 
@@ -3676,7 +3696,7 @@ mod tests {
             next(&f),
             (
                 R::PrAgentReviewNeeded,
-                labels(["Agent review", "Request review", "Merge"])
+                labels(["*Agent review", "Request review", "Merge"])
             )
         );
         // A merge queue on the base branch labels the merge action "Merge when ready"
@@ -3690,7 +3710,7 @@ mod tests {
             next(&f),
             (
                 R::PrAgentReviewNeeded,
-                labels(["Agent review", "Request review", "Merge when ready"])
+                labels(["*Agent review", "Request review", "Merge when ready"])
             )
         );
         let queued_readiness = evaluate(&f);
@@ -3713,7 +3733,7 @@ mod tests {
         f.pull_requests = vec![&required];
         assert_eq!(
             next(&f).1,
-            labels(["Agent review", "Request review", "Merge!"])
+            labels(["*Agent review", "Request review", "Merge!"])
         );
 
         // CI complete, the agent's review left comments.
@@ -3860,6 +3880,190 @@ mod tests {
         f.pull_requests = vec![&theirs];
         f.agent_review = None;
         assert!(!next(&f).1.contains(&"Agent review".to_owned()));
+    }
+
+    /// The header (readiness) and the sidebar (status) read one model: the
+    /// sidebar's group matches the header's category, its first step for you
+    /// is the header's next action, and the header's primary button is that
+    /// same step.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of pull request states and what each shows"
+    )]
+    fn header_and_sidebar_agree_on_your_pull_requests_next_step() {
+        use crate::status::{InboxGroup, Responsibility};
+        use RuleId as R;
+        struct Case<'a> {
+            name: &'a str,
+            pull: &'a PullRequestSnapshot,
+            agent_review: Option<AgentReviewFact>,
+            reviewed_tree: Option<&'a str>,
+            open_local_comments: u32,
+            rule: RuleId,
+            group: InboxGroup,
+            primary: Option<&'a str>,
+        }
+        let catalog = crate::tasks::TaskCatalog {
+            definitions: Vec::new(),
+            mappings: Vec::new(),
+            parameters: Vec::new(),
+            built_ins: Vec::new(),
+            workflows: vec![
+                button("Agent review", R::PrAgentReviewNeeded),
+                button("Re-review", R::PrAgentReReviewNeeded),
+            ],
+        };
+        // Green, clean, no GitHub reviews, on a base with a merge queue.
+        let ready = PullRequestSnapshot {
+            review_decision: None,
+            merge_queue_enabled: true,
+            head_tree: Some("tree-t".to_owned()),
+            ..pr(133)
+        };
+        let running = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                ..ready.checks.clone()
+            },
+            ..ready.clone()
+        };
+        let posted = |head: &str| {
+            Some(AgentReviewFact {
+                head_sha: head.to_owned(),
+                approved: true,
+            })
+        };
+        let cases = [
+            Case {
+                name: "agent review needed",
+                pull: &ready,
+                agent_review: None,
+                reviewed_tree: None,
+                open_local_comments: 0,
+                rule: R::PrAgentReviewNeeded,
+                group: InboxGroup::NeedsYou,
+                primary: Some("*Agent review"),
+            },
+            Case {
+                name: "re-review needed after a push",
+                pull: &ready,
+                agent_review: posted("c0"),
+                reviewed_tree: None,
+                open_local_comments: 0,
+                rule: R::PrAgentReReviewNeeded,
+                group: InboxGroup::NeedsYou,
+                primary: Some("*Re-review"),
+            },
+            Case {
+                name: "checks pending",
+                pull: &running,
+                agent_review: None,
+                reviewed_tree: None,
+                open_local_comments: 0,
+                rule: R::PrChecksPending,
+                group: InboxGroup::Waiting,
+                primary: None,
+            },
+            Case {
+                name: "agent approved this head",
+                pull: &ready,
+                agent_review: posted("c1"),
+                reviewed_tree: None,
+                open_local_comments: 0,
+                rule: R::PrReadyToMerge,
+                group: InboxGroup::NeedsYou,
+                primary: Some("*Merge when ready"),
+            },
+            // The PR was opened from the tree a clean local agent review
+            // covered: that review is the PR's agent review.
+            Case {
+                name: "clean local review of the PR's tree",
+                pull: &ready,
+                agent_review: None,
+                reviewed_tree: Some("tree-t"),
+                open_local_comments: 0,
+                rule: R::PrReadyToMerge,
+                group: InboxGroup::NeedsYou,
+                primary: Some("*Merge when ready"),
+            },
+            // Code changed after the local review: it doesn't cover the PR.
+            Case {
+                name: "local review of an earlier tree",
+                pull: &ready,
+                agent_review: None,
+                reviewed_tree: Some("tree-earlier"),
+                open_local_comments: 0,
+                rule: R::PrAgentReviewNeeded,
+                group: InboxGroup::NeedsYou,
+                primary: Some("*Agent review"),
+            },
+            // A local review with findings still open isn't clean: they
+            // come first.
+            Case {
+                name: "local review with open findings",
+                pull: &ready,
+                agent_review: None,
+                reviewed_tree: Some("tree-t"),
+                open_local_comments: 1,
+                rule: R::LocalCommentsOpen,
+                group: InboxGroup::NeedsYou,
+                primary: None,
+            },
+            // The local review covers the PR, but a later push moved past
+            // the head the agent reviewed on GitHub.
+            Case {
+                name: "clean local review of the PR's tree after a posted review",
+                pull: &ready,
+                agent_review: posted("c0"),
+                reviewed_tree: Some("tree-t"),
+                open_local_comments: 0,
+                rule: R::PrReadyToMerge,
+                group: InboxGroup::NeedsYou,
+                primary: Some("*Merge when ready"),
+            },
+        ];
+        for case in cases {
+            let f = Facts {
+                pull_requests: vec![case.pull],
+                agent_review: case.agent_review.clone(),
+                reviewed_tree: case.reviewed_tree.map(str::to_owned),
+                open_local_comments: case.open_local_comments,
+                ..facts()
+            };
+            let header = evaluate_with_tasks(&f, &catalog);
+            let sidebar = crate::status::project(&f, Some(&catalog));
+            let name = case.name;
+            assert_eq!(header.rule, case.rule, "{name}: header");
+            assert_eq!(sidebar.group, Some(case.group), "{name}: sidebar group");
+            let category = match case.group {
+                InboxGroup::NeedsYou => ReadinessCategory::NeedsYou,
+                InboxGroup::Working => ReadinessCategory::Working,
+                InboxGroup::Waiting => ReadinessCategory::Waiting,
+                InboxGroup::Idle => ReadinessCategory::Quiet,
+            };
+            assert_eq!(header.category, category, "{name}: header category");
+            let yours = sidebar
+                .pending_actions
+                .iter()
+                .find(|a| a.responsible == Responsibility::You && a.handled_by.is_none())
+                .map(|a| (a.rule, a.label.clone()));
+            let expected = (header.category == ReadinessCategory::NeedsYou)
+                .then(|| (header.rule, header.next_action.clone()));
+            assert_eq!(yours, expected, "{name}: sidebar's next step");
+            let buttons = shown(&header);
+            assert_eq!(
+                buttons
+                    .iter()
+                    .find(|label| label.starts_with('*'))
+                    .map(String::as_str),
+                case.primary,
+                "{name}: {buttons:?}"
+            );
+            if let Some(primary) = case.primary {
+                assert_eq!(buttons.first().map(String::as_str), Some(primary), "{name}");
+            }
+        }
     }
 
     /// A person you asked to review your pull request decides when it's
