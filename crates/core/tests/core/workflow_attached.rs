@@ -587,7 +587,7 @@ fn update_the_pull_request_can_leave_through_closed_without_archiving() {
     let workflow = with_update_closed_exit(&h, repo);
     let attention = |stream| h.detail(stream).summary.stream.attention;
     let attention_changes = |stream| {
-        super::pulls::event_kinds(&h, stream)
+        pulls::event_kinds(&h, stream)
             .iter()
             .filter(|kind| *kind == "attention_changed")
             .count()
@@ -603,7 +603,12 @@ fn update_the_pull_request_can_leave_through_closed_without_archiving() {
     // Closing follows the update step's Closed port to an end that doesn't
     // resolve the stream, so the run finishes and the stream stays active.
     set_pr(&h, &pull, PullRequestState::Closed);
-    until(&h, stream, "the update step's closed exit", closed_at("abandoned"));
+    until(
+        &h,
+        stream,
+        "the update step's closed exit",
+        closed_at("abandoned"),
+    );
     let ended = run(&h, stream);
     assert_eq!(attention(stream), Attention::Active);
     let changes = attention_changes(stream);
@@ -707,7 +712,13 @@ fn a_stream_archived_again_after_its_pull_request_reopened_stays_archived() {
     let no_pull_request_stage = approved(
         &h,
         repo,
-        line(vec![agent("my-build", "reply built", Stage::Build, true, false)]),
+        line(vec![agent(
+            "my-build",
+            "reply built",
+            Stage::Build,
+            true,
+            false,
+        )]),
     );
     let _default = h
         .dispatch(Action::SetRepositoryWorkflow {
