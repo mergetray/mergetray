@@ -15,12 +15,19 @@ An **Issue** stream stays in Planning: it never builds itself. Once it has a tit
 
 | Group | What it tells you |
 | --- | --- |
-| Needs you | There’s an action for you or something unread to look at. Open the stream to see which. |
+| Needs you | There’s a next step for you, such as an agent’s answer to review, a comment to answer, or a failing check. Open the stream to see which. |
 | Working | Work is running. You can check progress or move on to another stream. |
-| Waiting | The next step belongs elsewhere, such as running checks or a requested review. A bold title means an agent’s reply is unread. |
+| Waiting | The next step belongs elsewhere, such as running checks or a requested review. |
 | Idle | There’s no current action or running work driving the stream. You can still start another session. |
 
-A Done stream leaves the inbox, even when something in it is still unread. It comes back to **Needs you** only if something new happens after you mark it Done, or after a workflow archives it.
+A bold title means something in the stream is unread. Opening the stream marks it read, but reading never moves a stream out of **Needs you**. It leaves when you act or the reason goes away:
+
+- **An agent’s answer:** send a follow-up, create or update the pull request, choose **Mark reviewed**, or end the session.
+- **A comment on your pull request:** reply on GitHub, start a session after it, or choose **Dismiss**.
+- **Requested changes:** push a fix or reply to the reviewer.
+- **Checks, approvals, and questions:** the checks pass, or you approve or answer.
+
+Snoozing or marking a stream Done also takes it out. A Done stream stays out of the inbox, even when new output arrives; it stays bold until you read it.
 
 MergeTray derives readiness from facts such as session state, approvals, pull request reviews, and checks. For example, the same stream might be working while an agent investigates, need you when it asks for approval, and wait for a reviewer after the fix is submitted. **⌘J** returns to Overview when you reach the end of the queue.
 

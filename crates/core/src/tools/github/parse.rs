@@ -14,16 +14,16 @@ use mergetray_types::pulls::{
 
 /// Unified single-query pull request fetch (replaces `gh pr view` + separate
 /// review GraphQL query). Variables: `owner`, `name`, `number`.
-pub(super) const PULL_REQUEST_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number title body url state isDraft headRefName headRefOid baseRefName author{login avatarUrl(size:64)}reviewDecision mergeable mergeStateStatus mergedAt closedAt updatedAt autoMergeRequest{enabledAt}isInMergeQueue isMergeQueueEnabled additions deletions changedFiles files(first:100){nodes{path additions deletions}}latestReviews(first:100){nodes{author{__typename login avatarUrl(size:64)}state submittedAt commit{oid}}}reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{slug}...on EnterpriseTeam{slug}}}}headCommit:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{name status conclusion detailsUrl checkSuite{workflowRun{workflow{name}}}}...on StatusContext{context state targetUrl}}}}}}}reviewThreads(first:100){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}timelineItems(last:40,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,REVIEW_REQUESTED_EVENT,DEPLOYED_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ...on IssueComment{createdAt lastEditedAt body author{__typename login avatarUrl(size:64)}url}...on PullRequestReview{id submittedAt state body author{__typename login avatarUrl(size:64)}url}...on PullRequestCommit{commit{committedDate messageHeadline abbreviatedOid author{name user{login avatarUrl(size:64)}}}}...on MergedEvent{createdAt actor{login avatarUrl(size:64)}commit{abbreviatedOid}}...on DeployedEvent{createdAt actor{login avatarUrl(size:64)}deployment{environment latestStatus{environmentUrl}}}...on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login avatarUrl(size:64)}}...on ClosedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReopenedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReadyForReviewEvent{createdAt actor{login avatarUrl(size:64)}}...on ConvertToDraftEvent{createdAt actor{login avatarUrl(size:64)}}...on ReviewRequestedEvent{createdAt actor{login avatarUrl(size:64)}requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{name}...on EnterpriseTeam{name}}}}}commits(last:3){nodes{commit{oid deployments(last:10){nodes{environment state createdAt creator{login}latestStatus{state environmentUrl createdAt}}}}}}}}rateLimit{remaining limit}}";
+pub(super) const PULL_REQUEST_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number title body url state isDraft headRefName headRefOid baseRefName author{login avatarUrl(size:64)}reviewDecision mergeable mergeStateStatus mergedAt closedAt updatedAt autoMergeRequest{enabledAt}isInMergeQueue isMergeQueueEnabled additions deletions changedFiles files(first:100){nodes{path additions deletions}}latestReviews(first:100){nodes{author{__typename login avatarUrl(size:64)}state submittedAt commit{oid}}}reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{slug}...on EnterpriseTeam{slug}}}}headCommit:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{name status conclusion detailsUrl checkSuite{workflowRun{workflow{name}}}}...on StatusContext{context state targetUrl}}}}}}}reviewThreads(first:100){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt viewerDidAuthor diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}timelineItems(last:40,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,REVIEW_REQUESTED_EVENT,DEPLOYED_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ...on IssueComment{id createdAt lastEditedAt body author{__typename login avatarUrl(size:64)}url viewerDidAuthor}...on PullRequestReview{id submittedAt state body author{__typename login avatarUrl(size:64)}url viewerDidAuthor}...on PullRequestCommit{commit{committedDate messageHeadline abbreviatedOid author{name user{login avatarUrl(size:64)}}}}...on MergedEvent{createdAt actor{login avatarUrl(size:64)}commit{abbreviatedOid}}...on DeployedEvent{createdAt actor{login avatarUrl(size:64)}deployment{environment latestStatus{environmentUrl}}}...on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login avatarUrl(size:64)}}...on ClosedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReopenedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReadyForReviewEvent{createdAt actor{login avatarUrl(size:64)}}...on ConvertToDraftEvent{createdAt actor{login avatarUrl(size:64)}}...on ReviewRequestedEvent{createdAt actor{login avatarUrl(size:64)}requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{name}...on EnterpriseTeam{name}}}}}commits(last:3){nodes{commit{oid deployments(last:10){nodes{environment state createdAt creator{login}latestStatus{state environmentUrl createdAt}}}}}}}}rateLimit{remaining limit}}";
 
 /// Continuation query for pull requests with more than 100 review threads.
 /// Only fetches the next page of `reviewThreads` without re-fetching the PR body,
 /// files, timeline, deployments, or reviews. Variables: `owner`, `name`, `number`, `endCursor`.
-pub(super) const REVIEW_THREADS_PAGE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$endCursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
+pub(super) const REVIEW_THREADS_PAGE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$endCursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt viewerDidAuthor diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
 
 /// Continuation query for review threads with more than 100 comments.
 /// Variables: `id` (the thread's node id), `endCursor`.
-pub(super) const THREAD_COMMENTS_PAGE_QUERY: &str = "query($id:ID!,$endCursor:String!){node(id:$id){...on PullRequestReviewThread{comments(first:100,after:$endCursor){nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
+pub(super) const THREAD_COMMENTS_PAGE_QUERY: &str = "query($id:ID!,$endCursor:String!){node(id:$id){...on PullRequestReviewThread{comments(first:100,after:$endCursor){nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt viewerDidAuthor diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
 
 /// Check every page before delegating merging to GitHub: it only waits for
 /// required checks. Keep the head in the same response as the checks.
@@ -285,6 +285,7 @@ fn parse_thread_comments(
             url,
             created_at,
             updated_at,
+            viewer_did_author: comment.get("viewerDidAuthor").and_then(Value::as_bool),
         });
     }
     Ok(thread_comments)
@@ -671,6 +672,7 @@ fn timeline_item(value: &Value) -> Result<Option<PullRequestTimelineItem>, Strin
     let body = optional_text(value, "body").unwrap_or_default();
     let mut item = match kind {
         "IssueComment" => PullRequestTimelineItem {
+            id: optional_text(value, "id"),
             url: Some(required_text(value, "url")?),
             body,
             edited_at: optional_text(value, "lastEditedAt"),
@@ -738,6 +740,7 @@ fn timeline_item(value: &Value) -> Result<Option<PullRequestTimelineItem>, Strin
             .and_then(Value::as_str)
             == Some("Bot");
     }
+    item.viewer_did_author = value.get("viewerDidAuthor").and_then(Value::as_bool);
     Ok(Some(item))
 }
 
@@ -1483,6 +1486,50 @@ mod tests {
             ])
         );
         assert!(PULL_REQUEST_QUERY.contains("author{__typename login avatarUrl(size:64)}"));
+    }
+
+    #[test]
+    fn keeps_whether_you_wrote_each_comment_and_review() {
+        let mut value = sample();
+        value["timelineItems"]["nodes"] = json!([
+            {
+                "__typename": "IssueComment",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "lastEditedAt": null,
+                "body": "Looks odd",
+                "author": { "__typename": "User", "login": "ana" },
+                "url": "https://github.com/acme/widgets/pull/12#issuecomment-1",
+                "id": "IC_1",
+                "viewerDidAuthor": false
+            },
+            {
+                "__typename": "PullRequestReview",
+                "id": "PRR_1",
+                "submittedAt": "2026-01-01T01:00:00Z",
+                "state": "COMMENTED",
+                "body": "Answered",
+                "author": { "__typename": "User", "login": "alice" },
+                "url": "https://github.com/acme/widgets/pull/12#pullrequestreview-1",
+                "viewerDidAuthor": true
+            }
+        ]);
+        let parsed = snapshot(&value, &repo(), None).unwrap();
+        let marks: Vec<_> = parsed
+            .timeline
+            .iter()
+            .map(|item| (item.id.as_deref(), item.viewer_did_author))
+            .collect();
+        assert_eq!(
+            marks,
+            [(Some("IC_1"), Some(false)), (Some("PRR_1"), Some(true))]
+        );
+        for query in [
+            PULL_REQUEST_QUERY,
+            REVIEW_THREADS_PAGE_QUERY,
+            THREAD_COMMENTS_PAGE_QUERY,
+        ] {
+            assert!(query.contains("viewerDidAuthor"), "{query}");
+        }
     }
 
     #[test]

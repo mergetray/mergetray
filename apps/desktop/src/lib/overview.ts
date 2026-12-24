@@ -100,8 +100,6 @@ export function deliveryTone(phase: DeliveryPhase | null): BadgeTone {
 }
 
 interface NeedsYouStatus {
-  unreadSources: readonly unknown[];
-  unreadSessions: readonly unknown[];
   pendingActions: readonly {
     priority: number;
     handledBy: string | null;
@@ -110,16 +108,14 @@ interface NeedsYouStatus {
 }
 
 /**
- * Where a stream goes in Needs you: its most urgent action, then anything
- * unread, then streams only being planned. Matches the core's `inbox_order`.
+ * Where a stream goes in Needs you: its most urgent action, then streams only
+ * being planned. Unread never ranks a stream; it only makes it bold.
  */
 function needsYouRank(status: NeedsYouStatus): number {
   const priorities = status.pendingActions
     .filter((action) => action.responsible.kind === "you" && action.handledBy === null)
     .map((action) => action.priority);
-  if (priorities.length > 0) return Math.min(...priorities);
-  const unread = status.unreadSources.length > 0 || status.unreadSessions.length > 0;
-  return unread ? Number.MAX_SAFE_INTEGER - 1 : Number.MAX_SAFE_INTEGER;
+  return priorities.length > 0 ? Math.min(...priorities) : Number.MAX_SAFE_INTEGER;
 }
 
 export function overviewOrder(a: StreamSummary, b: StreamSummary): number {

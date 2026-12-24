@@ -105,7 +105,7 @@ text_enum!(
 pub struct PullRequestTimelineItem {
     #[serde(default)]
     pub kind: TimelineKind,
-    /// GitHub's node id, for reviews: their threads point back to it.
+    /// GitHub's node id, for comments and reviews (review threads point back to it).
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -136,6 +136,11 @@ pub struct PullRequestTimelineItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub merge_queue_removal_reason: Option<String>,
+    /// For a comment or review: whether the signed-in user wrote it. Unknown
+    /// in snapshots recorded before it was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub viewer_did_author: Option<bool>,
 }
 
 text_enum!(
@@ -178,6 +183,11 @@ pub struct ReviewThreadComment {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// Whether the signed-in user wrote it. Unknown in snapshots recorded
+    /// before it was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub viewer_did_author: Option<bool>,
 }
 
 /// A review thread on a pull request: an inline comment and its replies.

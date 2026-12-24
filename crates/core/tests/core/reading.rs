@@ -20,6 +20,18 @@ fn reading_captures_exact_outputs_without_reviewing_or_answering_other_work() {
     });
     let (other, _) = h.start_session(stream, "reply unrelated").unwrap();
     let _idle = h.wait_for_state(other.id, SessionState::Idle);
+    // The follow-up handled the first answer; reading handles nothing.
+    let reviewed = |h: &Harness, id| {
+        h.core
+            .session_detail(id)
+            .unwrap()
+            .summary
+            .session
+            .reviewed_turn_id
+    };
+    let before = (reviewed(&h, session.id), reviewed(&h, other.id));
+    assert!(before.0.is_some());
+    assert!(before.1.is_none());
     let action = Action::SetSourcesRead {
         stream_id: stream,
         sources: captured.clone(),
@@ -27,8 +39,7 @@ fn reading_captures_exact_outputs_without_reviewing_or_answering_other_work() {
     };
     let _read = h.dispatch(action.clone()).unwrap();
     assert_eq!(h.detail(stream).summary.unread_sources.len(), 2);
-    let saved = h.core.session_detail(session.id).unwrap().summary.session;
-    assert!(saved.reviewed_turn_id.is_none());
+    assert_eq!((reviewed(&h, session.id), reviewed(&h, other.id)), before);
     assert!(
         h.detail(stream)
             .actions
@@ -43,7 +54,8 @@ fn reading_captures_exact_outputs_without_reviewing_or_answering_other_work() {
         })
         .unwrap();
     let _stopped = h.wait_for_state(session.id, SessionState::Interrupted);
-    assert_eq!(h.detail(stream).summary.unread_sources.len(), 2);
+    // Following up handled the second answer, which counts as having read it.
+    assert_eq!(h.detail(stream).summary.unread_sources.len(), 1);
     let _ended = h
         .dispatch(Action::EndSession {
             session_id: other.id,
@@ -56,7 +68,7 @@ fn reading_captures_exact_outputs_without_reviewing_or_answering_other_work() {
         })
         .unwrap();
     tasks::reopen(&mut h, &database);
-    assert_eq!(h.detail(stream).summary.unread_sources.len(), 2);
+    assert_eq!(h.detail(stream).summary.unread_sources.len(), 1);
     assert!(
         h.detail(stream)
             .summary
@@ -71,7 +83,7 @@ fn reading_captures_exact_outputs_without_reviewing_or_answering_other_work() {
             read: false,
         })
         .unwrap();
-    assert_eq!(h.detail(stream).summary.unread_sources.len(), 3);
+    assert_eq!(h.detail(stream).summary.unread_sources.len(), 2);
     assert!(
         h.dispatch(Action::SetSourcesRead {
             stream_id: parent,
@@ -80,7 +92,7 @@ fn reading_captures_exact_outputs_without_reviewing_or_answering_other_work() {
         })
         .is_err()
     );
-    assert_eq!(h.detail(stream).summary.unread_sources.len(), 3);
+    assert_eq!(h.detail(stream).summary.unread_sources.len(), 2);
     assert_eq!(
         h.detail(parent).actions.first().unwrap().status,
         ActionStatus::Failed
@@ -150,9 +162,11 @@ fn pr_reading_ignores_polling_and_does_not_resolve_failing_checks() {
             pull_request_id: pr.id,
         })
         .unwrap();
+    // Unread news marks it bold without placing it.
+    assert!(!h.detail(stream).summary.unread_sources.is_empty());
     assert_eq!(
         h.detail(stream).summary.status.group,
-        Some(mergetray_core::status::InboxGroup::NeedsYou)
+        Some(mergetray_core::status::InboxGroup::Idle)
     );
     let _read = h
         .dispatch(Action::SetSourcesRead {
@@ -168,7 +182,7 @@ fn pr_reading_ignores_polling_and_does_not_resolve_failing_checks() {
 }
 
 #[test]
-fn archiving_settles_earlier_news_but_later_news_returns_to_the_inbox() {
+fn archived_streams_stay_archived_when_news_arrives() {
     let h = harness();
     let fixture = h.register_clone("reading-archived");
     let stream = h.create("PR", Some(fixture.repository), None);
@@ -193,8 +207,8 @@ fn archiving_settles_earlier_news_but_later_news_returns_to_the_inbox() {
         })
         .unwrap();
     let archived = h.detail(stream).summary;
-    // Reading is separate from closing: the update stays unread, but the
-    // archive settled it, so it no longer holds the stream in the inbox.
+    // Reading is separate from closing: the update stays unread (bold), but
+    // it doesn't hold the stream in the inbox.
     assert_eq!(archived.unread_sources.len(), 1);
     assert!(!archived.status.in_inbox);
 
@@ -209,27 +223,9 @@ fn archiving_settles_earlier_news_but_later_news_returns_to_the_inbox() {
         .unwrap();
     let news = h.detail(stream).summary;
     assert_eq!(news.unread_sources.len(), 2);
-    assert!(news.status.in_inbox);
+    assert!(!news.status.in_inbox);
     assert_eq!(
         news.status.group,
-        Some(mergetray_core::status::InboxGroup::NeedsYou)
+        Some(mergetray_core::status::InboxGroup::Idle)
     );
-
-    // Changing only why it closed doesn't settle the later news.
-    let closed_at = news.stream.closure.unwrap().closed_at;
-    h.clock.advance_millis(1_000);
-    let _cancelled = h
-        .dispatch(Action::SetAttention {
-            stream_id: stream,
-            change: AttentionChange::Cancelled,
-        })
-        .unwrap();
-    let recategorized = h.detail(stream).summary;
-    let closure = recategorized.stream.closure.unwrap();
-    assert_eq!(
-        closure.reason,
-        Some(mergetray_core::domain::ClosureReason::Cancelled)
-    );
-    assert_eq!(closure.closed_at, closed_at);
-    assert!(recategorized.status.in_inbox);
 }

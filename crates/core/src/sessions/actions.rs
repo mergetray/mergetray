@@ -912,7 +912,18 @@ impl Core {
         } else {
             None
         };
+        // Answering the latest result handles it. Read it before sending, so a
+        // quick reply to the follow-up isn't taken as handled too.
+        let answered = store::latest_finished_turn(&*self.lock()?, session_id)?;
         let outcome = self.send_follow_up_admitted(id, session_id, text, files, options);
+        if outcome.is_ok()
+            && let Some(turn_id) = answered
+            // The follow-up was sent; failing to record the review mustn't
+            // report it as failed. The answer then stays in Needs you.
+            && let Err(error) = self.review_answered_turn(id, session_id, turn_id)
+        {
+            tracing::warn!(%session_id, %error, "couldn't record review of the answered turn");
+        }
         if outcome.is_err()
             && let Some(previous) = previous_task
             && let Ok(conn) = self.lock()
@@ -924,6 +935,20 @@ impl Core {
             );
         }
         outcome
+    }
+
+    fn review_answered_turn(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        turn_id: String,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut session = store::require_session(&tx, session_id)?;
+        self.record_review(&tx, id, &mut session, turn_id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn send_follow_up_admitted(
@@ -1446,6 +1471,29 @@ impl Core {
                 session: Box::new(session),
             })
         })
+    }
+
+    /// Records that the stream's finished answers were handled, when creating
+    /// or updating its pull request acts on them. An agent's review of a pull
+    /// request still waits to be read. Runs inside the action's own commit.
+    pub(crate) fn review_stream_answers(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: ActionId,
+        stream_id: StreamId,
+    ) -> Result<(), CoreError> {
+        for mut session in store::sessions_for_stream(tx, stream_id, u32::MAX)? {
+            if session.state.is_active()
+                || session.ended_at.is_some()
+                || crate::readiness::reviewed_pull_request(session.task.as_ref()).is_some()
+            {
+                continue;
+            }
+            if let Some(turn_id) = store::latest_finished_turn(tx, session.id)? {
+                self.record_review(tx, id, &mut session, turn_id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Records that a person reviewed a session's turn, once.

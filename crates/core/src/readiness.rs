@@ -66,6 +66,9 @@ text_enum!(
         SessionNeedsInput => "session_needs_input",
         /// Someone commented on a linked issue and you haven't answered.
         IssueCommentAwaitsYou => "issue_comment_awaits_you",
+        /// Someone commented on the stream's open pull request and you
+        /// haven't answered or dismissed it.
+        PrCommentAwaitsYou => "pr_comment_awaits_you",
         /// The stream's worktree is missing or unrecognized.
         WorktreeBroken => "worktree_broken",
         /// Your pull request has merge conflicts.
@@ -163,7 +166,8 @@ text_enum!(
         PrReviewAvailable => "pr_review_available",
         PrReReviewAvailable => "pr_re_review_available",
         PrBranchUpdateAvailable => "pr_branch_update_available",
-        /// Unread agent output or pull request updates when no other action leads.
+        /// Retired: unread output no longer decides readiness. Kept so saved
+        /// workflows that name it still load.
         UnreadUpdates => "unread_updates",
     }
 );
@@ -178,7 +182,7 @@ impl RuleId {
             Self::ApprovalPending => 3,
             Self::SessionNeedsInput => 5,
             Self::WorktreeBroken => 6,
-            Self::IssueCommentAwaitsYou | Self::WorkflowStopped => 7,
+            Self::IssueCommentAwaitsYou | Self::PrCommentAwaitsYou | Self::WorkflowStopped => 7,
             Self::PrConflicts => 8,
             // The pull request page's next move, in priority order.
             Self::PrDraft | Self::PrReviewSyncPending => 9,
@@ -187,7 +191,7 @@ impl RuleId {
             Self::PrChangesRequested => 12,
             Self::PrChecksFailing => 13,
             Self::PrMergeQueueRejected => 14,
-            // A failed or unread agent review beats asking for another; agent
+            // A failed or unhandled agent review beats asking for another; agent
             // review ranks above Merge and Request review so automatic agent
             // review starts.
             Self::AgentReviewFailed | Self::AgentReviewFinished => 15,
@@ -206,8 +210,8 @@ impl RuleId {
             Self::SessionWorking => 28,
             Self::WorkflowWorking => 29,
             Self::SessionFailed => 30,
-            // The next lifecycle step outranks reading what an agent finished:
-            // its result stays unread until someone opens it.
+            // The next lifecycle step outranks reviewing what an agent finished:
+            // its result waits until someone handles it.
             Self::PrReadyToCreate
             | Self::LocalChangesUncommitted
             | Self::LocalReviewAvailable
@@ -314,6 +318,12 @@ pub enum ReadinessTarget {
         merge_queue_enabled: bool,
     },
     PullRequests,
+    /// A comment on the stream's pull request, with its page so you can answer it.
+    PullRequestComment {
+        number: u32,
+        comment_id: String,
+        url: String,
+    },
     /// A comment on a linked GitHub issue, with its page so you can answer it.
     IssueComment {
         link_id: crate::ids::LinkId,
@@ -658,6 +668,7 @@ pub(crate) fn calls_to_action(
                     url: url.clone(),
                 });
             }
+            actions.push(mark_reviewed(*session_id));
             actions
         }
         ReadinessTarget::Session {
@@ -678,6 +689,10 @@ pub(crate) fn calls_to_action(
             if rule == RuleId::SessionWorking {
                 // An agent's review is worth watching; other work speaks when it stops.
                 review_of.map(|_| open).into_iter().collect()
+            } else if rule == RuleId::SessionFinished {
+                // Seeing the answer doesn't handle it: a follow-up, a pull
+                // request, or marking it reviewed does.
+                vec![open, mark_reviewed(*session_id)]
             } else {
                 vec![open]
             }
@@ -689,6 +704,9 @@ pub(crate) fn calls_to_action(
         ReadinessTarget::Sessions if rule == RuleId::NoSessions => vec![StartSession],
         ReadinessTarget::IssueComment { .. } => {
             issue_comment_actions(stream_id, target, facts.default_agent)
+        }
+        ReadinessTarget::PullRequestComment { .. } => {
+            pull_request_comment_actions(stream_id, target)
         }
         ReadinessTarget::Sessions
         | ReadinessTarget::PullRequests
@@ -717,6 +735,11 @@ pub(crate) fn calls_to_action(
     actions
 }
 
+/// Records that a person handled the session's latest answer.
+fn mark_reviewed(session_id: SessionId) -> CallToAction {
+    run("Mark reviewed", Action::MarkSessionReviewed { session_id })
+}
+
 fn post_review_replies(facts: &Facts<'_>) -> CallToAction {
     let label = facts.waiting_to_post.label().unwrap_or_default();
     run(
@@ -733,6 +756,36 @@ fn post_review_replies(facts: &Facts<'_>) -> CallToAction {
             comment_ids: Vec::new(),
         },
     )
+}
+
+/// Answer a waiting pull request comment on GitHub, or dismiss it.
+fn pull_request_comment_actions(
+    stream_id: StreamId,
+    target: &ReadinessTarget,
+) -> Vec<CallToAction> {
+    let ReadinessTarget::PullRequestComment {
+        number,
+        comment_id,
+        url,
+    } = target
+    else {
+        return Vec::new();
+    };
+    vec![
+        CallToAction::OpenIssueComment {
+            number: *number,
+            url: url.clone(),
+        },
+        run(
+            "Dismiss",
+            Action::SetPullRequestCommentState {
+                stream_id,
+                number: *number,
+                comment_id: comment_id.clone(),
+                dismissed: true,
+            },
+        ),
+    ]
 }
 
 /// Answer a waiting issue comment on GitHub, start the work it asks for, or
@@ -1170,6 +1223,7 @@ fn rule_steps(
         | ReadinessTarget::PullRequest { .. }
         | ReadinessTarget::PullRequests
         | ReadinessTarget::IssueComment { .. }
+        | ReadinessTarget::PullRequestComment { .. }
         | ReadinessTarget::Worktree
         | ReadinessTarget::Intent
         | ReadinessTarget::Nothing => None,
@@ -1222,7 +1276,9 @@ fn rule_steps(
             // Every way to handle a comment or a workflow's result does the step.
             let does_step = matches!(
                 readiness.target,
-                ReadinessTarget::IssueComment { .. } | ReadinessTarget::WorkflowRun { .. }
+                ReadinessTarget::IssueComment { .. }
+                    | ReadinessTarget::PullRequestComment { .. }
+                    | ReadinessTarget::WorkflowRun { .. }
             );
             let actions = calls_to_action(facts, rule, &readiness.target, catalog)
                 .into_iter()
@@ -1238,10 +1294,7 @@ fn rule_steps(
 
 /// The buttons for a step that needs you when the stream's workflow has no
 /// action for it: readiness's own, or else the place to do it. Never empty.
-pub(crate) fn step_buttons(
-    readiness: &Readiness,
-    unread: &[crate::reading::ReadSource],
-) -> Vec<NextStep> {
+pub(crate) fn step_buttons(readiness: &Readiness) -> Vec<NextStep> {
     let own: Vec<_> = readiness
         .actions
         .iter()
@@ -1249,7 +1302,7 @@ pub(crate) fn step_buttons(
         .cloned()
         .collect();
     if own.is_empty() {
-        vec![step(where_to_do_it(readiness, unread))]
+        vec![step(where_to_do_it(readiness))]
     } else {
         own
     }
@@ -1264,7 +1317,7 @@ fn open_place(name: &str, place: StreamPlace) -> CallToAction {
 
 /// Where a step is done when no button does it. Every rule is listed, with no
 /// catch-all, so a new one can't be added without deciding this.
-fn where_to_do_it(readiness: &Readiness, unread: &[crate::reading::ReadSource]) -> CallToAction {
+fn where_to_do_it(readiness: &Readiness) -> CallToAction {
     let code = || open_place("Open Code", StreamPlace::Code);
     let workflow = || open_place("Open Workflow", StreamPlace::Workflow);
     match readiness.rule {
@@ -1279,7 +1332,6 @@ fn where_to_do_it(readiness: &Readiness, unread: &[crate::reading::ReadSource]) 
         | RuleId::LocalChangesUncommitted
         | RuleId::LocalCommentsOpen => code(),
         RuleId::WorktreeBroken => open_place("Open worktree", StreamPlace::Worktree),
-        RuleId::UnreadUpdates => unread_place(readiness, unread),
         // GitHub has the conflict editor, check logs, queue and review form.
         RuleId::PrConflicts
         | RuleId::PrChecksFailing
@@ -1329,7 +1381,9 @@ fn where_to_do_it(readiness: &Readiness, unread: &[crate::reading::ReadSource]) 
                 workflow()
             }
         }
-        RuleId::IssueCommentAwaitsYou => open_place("Open Activity", StreamPlace::Activity),
+        RuleId::IssueCommentAwaitsYou | RuleId::PrCommentAwaitsYou => {
+            open_place("Open Activity", StreamPlace::Activity)
+        }
         // Another workflow, or a different step of this one, can do these.
         RuleId::PrAgentReviewNeeded
         | RuleId::PrAgentReReviewNeeded
@@ -1345,22 +1399,8 @@ fn where_to_do_it(readiness: &Readiness, unread: &[crate::reading::ReadSource]) 
         | RuleId::NoIntent
         | RuleId::ReadyToBuild
         | RuleId::NoSessions
+        | RuleId::UnreadUpdates
         | RuleId::Nothing => workflow(),
-    }
-}
-
-/// Where to read what the label asks you to: the newest unread output's
-/// session, or Activity for updates. `unread` lists outputs oldest first.
-fn unread_place(readiness: &Readiness, unread: &[crate::reading::ReadSource]) -> CallToAction {
-    let output = unread.iter().rev().find_map(|source| match source {
-        crate::reading::ReadSource::SessionOutput { session_id, .. } => Some(*session_id),
-        crate::reading::ReadSource::PullRequestUpdate { .. } => None,
-    });
-    match output {
-        Some(session_id) if readiness.next_action == READ_AGENT_OUTPUT => {
-            CallToAction::OpenSession { session_id }
-        }
-        _ => open_place("Open Activity", StreamPlace::Activity),
     }
 }
 
@@ -1530,8 +1570,9 @@ pub(crate) struct Facts<'a> {
     pub agent_review: Option<AgentReviewFact>,
     /// The observed base PR for the primary pull request, if stacked.
     pub base_pull_request: Option<(u32, PullRequestState)>,
-    /// Unread session output or PR updates for this stream.
-    pub unread_sources: Vec<crate::reading::ReadSource>,
+    /// Comments on the stream's open pull requests still waiting for the
+    /// person, oldest first.
+    pub awaiting_pr_comments: Vec<AwaitingPrComment>,
 }
 
 /// A candidate produced by the unified readiness/status engine.
@@ -1672,6 +1713,147 @@ pub(crate) struct AwaitingComment {
     pub number: u32,
     pub author: String,
     pub url: String,
+}
+
+/// A comment someone else left on the stream's open pull request that the
+/// person hasn't answered or dismissed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AwaitingPrComment {
+    pub number: u32,
+    pub comment_id: String,
+    pub author: String,
+    pub url: String,
+}
+
+/// Something written on a pull request, for deciding what's been answered.
+struct Written<'a> {
+    at: i64,
+    id: Option<&'a str>,
+    author: Option<&'a str>,
+    url: Option<&'a str>,
+    /// `None` when the snapshot predates knowing who wrote it.
+    yours: Option<bool>,
+    bot: bool,
+    /// It asks for an answer: a timeline comment, a review that only
+    /// comments and says something, or a reply in a thread no other rule
+    /// covers.
+    asks: bool,
+}
+
+fn written(pr: &PullRequestSnapshot) -> Vec<Written<'_>> {
+    use crate::pulls::TimelineKind;
+    let mut out = Vec::new();
+    for item in &pr.timeline {
+        let asks = match item.kind {
+            TimelineKind::Comment => true,
+            TimelineKind::Review => {
+                item.review_state == Some(ReviewState::Commented) && !item.body.trim().is_empty()
+            }
+            TimelineKind::Commit
+            | TimelineKind::Merged
+            | TimelineKind::RemovedFromMergeQueue
+            | TimelineKind::Closed
+            | TimelineKind::Reopened
+            | TimelineKind::ReadyForReview
+            | TimelineKind::ConvertedToDraft
+            | TimelineKind::ReviewRequested
+            | TimelineKind::Deployed
+            | TimelineKind::Other => continue,
+        };
+        if let Some(at) = iso_millis(&item.occurred_at) {
+            out.push(Written {
+                at,
+                id: item.id.as_deref(),
+                author: item.actor.as_deref(),
+                url: item.url.as_deref(),
+                yours: item.viewer_did_author,
+                bot: item.actor_is_bot,
+                asks,
+            });
+        }
+    }
+    for thread in &pr.review_threads {
+        // Open threads on your pull request ask for their own answer.
+        let covered = pr.is_yours() && !thread.resolved;
+        for (index, comment) in thread.thread_comments.iter().enumerate() {
+            if let Some(at) = iso_millis(&comment.created_at) {
+                out.push(Written {
+                    at,
+                    id: Some(comment.id.as_str()),
+                    author: comment.author.as_deref(),
+                    url: comment.url.as_deref(),
+                    yours: comment.viewer_did_author,
+                    bot: comment.author_is_bot,
+                    asks: index > 0 && !covered,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Comments on an open pull request still waiting for the person: written by
+/// someone else (not an app) after the pull request was attached, with no
+/// later comment, review or reply of theirs, no session started after it, and
+/// not dismissed. On someone else's pull request, only what came after the
+/// person took part. Viewing never answers one.
+pub(crate) fn awaiting_pr_comments(
+    pr: &PullRequestSnapshot,
+    attached: crate::time::Timestamp,
+    dismissed: &[String],
+    work_started: Option<crate::time::Timestamp>,
+) -> Vec<AwaitingPrComment> {
+    if pr.state != PullRequestState::Open {
+        return Vec::new();
+    }
+    let all = written(pr);
+    let mut waiting: Vec<_> = all
+        .iter()
+        .filter(|item| {
+            item.asks
+                && item.yours == Some(false)
+                && !item.bot
+                && item.at > attached.as_millis()
+                && work_started.is_none_or(|started| started.as_millis() <= item.at)
+                && item.id.is_some_and(|id| !dismissed.iter().any(|d| d == id))
+                && !all
+                    .iter()
+                    .any(|other| other.yours == Some(true) && other.at > item.at)
+                && (pr.is_yours()
+                    || all
+                        .iter()
+                        .any(|other| other.yours == Some(true) && other.at < item.at))
+        })
+        .collect();
+    waiting.sort_by_key(|item| item.at);
+    waiting
+        .into_iter()
+        .filter_map(|item| {
+            Some(AwaitingPrComment {
+                number: pr.number,
+                comment_id: item.id?.to_owned(),
+                author: item.author.unwrap_or("ghost").to_owned(),
+                url: item.url.unwrap_or(&pr.url).to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// You commented, reviewed or replied after every outstanding change request:
+/// it's the reviewers' turn.
+fn replied_since_changes_requested(pr: &PullRequestSnapshot) -> bool {
+    let Some(requested) = pr
+        .changes_requested_at
+        .iter()
+        .map(|at| iso_millis(at))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().max())
+    else {
+        return false;
+    };
+    written(pr)
+        .iter()
+        .any(|item| item.yours == Some(true) && item.at > requested)
 }
 
 fn iso_millis(iso: &str) -> Option<i64> {
@@ -1879,8 +2061,10 @@ fn your_pull_request_rules(
         );
     }
     // Once fixes are pushed and review threads are resolved, it's the reviewers' turn.
-    let changes_pushed =
-        changes_requested && pr.pushed_since_changes_requested() && pr.unresolved_threads == 0;
+    // Replying to the request hands it back too.
+    let changes_pushed = changes_requested
+        && (pr.pushed_since_changes_requested() || replied_since_changes_requested(pr))
+        && pr.unresolved_threads == 0;
     let open_threads = open_threads(pr, fixed);
     if open_threads > 0 && !changes_requested && !local_fixes(pr, work) {
         let count = open_threads;
@@ -2338,8 +2522,9 @@ fn evaluate_rules(facts: &Facts<'_>) -> Readiness {
             pr.approved_by_a_person(), pr.auto_merge, pr.review_requested_from_viewer, pr.viewer_review, pr.changed_since_your_review(), pr.pushed_since_changes_requested()));
     }
     evidence.push(format!(
-        "Awaiting issue comments: {}.",
-        facts.awaiting_comments.len()
+        "Awaiting issue comments: {}. Awaiting pull request comments: {}.",
+        facts.awaiting_comments.len(),
+        facts.awaiting_pr_comments.len()
     ));
     if readiness.explanation.candidates.is_empty() {
         readiness
@@ -2427,6 +2612,23 @@ pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
         ));
     }
 
+    // Pull request comments wait while an agent works, too.
+    for comment in &facts.awaiting_pr_comments {
+        out.push(Candidate::with_suppression(
+            result(
+                ReadinessCategory::NeedsYou,
+                format!("Answer {} on #{}", comment.author, comment.number),
+                RuleId::PrCommentAwaitsYou,
+                ReadinessTarget::PullRequestComment {
+                    number: comment.number,
+                    comment_id: comment.comment_id.clone(),
+                    url: comment.url.clone(),
+                },
+            ),
+            agent_working,
+        ));
+    }
+
     // Pull request rules: NeedsYou items wait while an agent works.
     let set_aside = collect_pr_and_local_candidates(facts, agent_working, &mut out);
 
@@ -2451,14 +2653,6 @@ pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
             .into_iter()
             .map(|c| Candidate::with_suppression(c, agent_working)),
     );
-
-    // Unread session output or PR updates when no other NeedsYou item leads.
-    let waiting = out.iter().any(|candidate| {
-        !candidate.suppressed && candidate.readiness.category == ReadinessCategory::Waiting
-    });
-    if let Some(unread) = unread_candidate(facts, agent_working, waiting) {
-        out.push(unread);
-    }
 
     out
 }
@@ -2498,39 +2692,6 @@ fn collect_pr_and_local_candidates(
             .map(|c| Candidate::with_suppression(c, agent_working)),
     );
     set_aside
-}
-
-const READ_AGENT_OUTPUT: &str = "Read agent output";
-
-/// While the stream waits on checks or reviewers, agent output is only shown
-/// as unread; an update to the pull request still asks you to look.
-fn unread_candidate(facts: &Facts<'_>, agent_working: bool, waiting: bool) -> Option<Candidate> {
-    use crate::reading::ReadSource;
-    if facts.unread_sources.is_empty() {
-        return None;
-    }
-    let has_output = facts
-        .unread_sources
-        .iter()
-        .any(|s| matches!(s, ReadSource::SessionOutput { .. }));
-    let has_update = facts
-        .unread_sources
-        .iter()
-        .any(|s| matches!(s, ReadSource::PullRequestUpdate { .. }));
-    let label = if has_output && !(waiting && has_update) {
-        READ_AGENT_OUTPUT
-    } else {
-        "Read pull request updates"
-    };
-    Some(Candidate::with_suppression(
-        result(
-            ReadinessCategory::NeedsYou,
-            label.to_owned(),
-            RuleId::UnreadUpdates,
-            ReadinessTarget::Nothing,
-        ),
-        agent_working || (waiting && !has_update),
-    ))
 }
 
 /// Pick the winning readiness recommendation from the unified candidate list.
@@ -2837,18 +2998,16 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
     }
     match latest.state {
         SessionState::Failed => failed_session_rule(facts, latest, out),
-        // A finished turn is not proof the work is done: someone should look.
-        // Once a pull request is open, its state says what's next instead.
-        // While the stream is still planning, the turn planned: Planning
-        // says what's next.
+        // A finished turn is not proof the work is done, and seeing it
+        // doesn't handle it: it waits for a follow-up, a pull request, or
+        // being marked reviewed, with or without a pull request open. While
+        // the stream is still planning, the turn planned: Planning says
+        // what's next.
         SessionState::Idle
             if latest.has_result
                 && !latest.reviewed
-                && facts.planning == Planning::No
-                && !facts
-                    .pull_requests
-                    .iter()
-                    .any(|pr| pr.state == PullRequestState::Open) =>
+                && latest.reviews.is_none()
+                && facts.planning == Planning::No =>
         {
             out.push(result(
                 NeedsYou,
@@ -3281,7 +3440,7 @@ mod tests {
             waiting_to_post: WaitingToPost::default(),
             agent_review: None,
             base_pull_request: None,
-            unread_sources: Vec::new(),
+            awaiting_pr_comments: Vec::new(),
         }
     }
 
@@ -4173,12 +4332,15 @@ mod tests {
             (R::PrReadyToCreate, labels(["*Create PR", "Commit!"]))
         );
 
-        // PR created as a draft.
+        // PR created as a draft. Creating it handles the agent's answers.
         let draft = PullRequestSnapshot {
             is_draft: true,
             ..pr(9)
         };
         f.pull_requests = vec![&draft];
+        for session in &mut f.sessions {
+            session.reviewed = true;
+        }
         assert_eq!(
             next(&f),
             (R::PrDraft, labels(["*Ready for review", "Agent review"]))
@@ -5058,8 +5220,7 @@ mod tests {
     }
 
     #[test]
-    fn unread_agent_output_stays_in_waiting_until_nothing_else_is_awaited() {
-        use crate::reading::ReadSource;
+    fn an_unhandled_agent_answer_needs_you_even_with_a_pull_request_open() {
         use crate::status::InboxGroup;
 
         let pending = PullRequestSnapshot {
@@ -5069,58 +5230,262 @@ mod tests {
             },
             ..pr(40)
         };
-        let output = ReadSource::SessionOutput {
-            session_id: SessionId::generate(),
-            turn_id: "t1".to_owned(),
-        };
-        let update = ReadSource::PullRequestUpdate {
-            event_id: crate::ids::EventId::generate(),
-        };
         let mut f = facts();
         f.sessions = vec![session(SessionState::Idle, 0)];
         f.pull_requests = vec![&pending];
-        f.unread_sources = vec![output.clone()];
         let r = evaluate(&f);
-        let s = crate::status::project(&f, None);
-        assert_eq!(r.category, ReadinessCategory::Waiting);
-        assert_eq!(r.rule, RuleId::PrChecksPending);
-        assert_eq!(s.group, Some(InboxGroup::Waiting));
-        assert_eq!(s.unread_sources, vec![output.clone()]);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::SessionFinished);
+        assert_eq!(
+            crate::status::project(&f, None).group,
+            Some(InboxGroup::NeedsYou)
+        );
+        // Marking it reviewed is one of its buttons, beside opening it.
+        let session_id = f.sessions[0].id;
+        assert!(r.actions.iter().any(|step| matches!(
+            &step.action,
+            CallToAction::RunAction { action, .. }
+                if **action == Action::MarkSessionReviewed { session_id }
+        )));
 
-        // The same while a reviewer has it.
-        let in_review = PullRequestSnapshot {
-            review_requested_from: vec!["ana".to_owned()],
-            ..pr(41)
-        };
-        f.pull_requests = vec![&in_review];
-        assert_eq!(evaluate(&f).rule, RuleId::PrAwaitingReview);
-
-        // News on the pull request itself still asks for a look, and says so.
-        f.pull_requests = vec![&pending];
-        f.unread_sources = vec![output.clone(), update];
-        let r = evaluate(&f);
-        assert_eq!(r.rule, RuleId::UnreadUpdates);
-        assert_eq!(r.next_action, "Read pull request updates");
-
-        // Something for you to do outranks the wait.
+        // Something for you to do on the pull request still leads.
         let conflicting = PullRequestSnapshot {
             mergeable: Mergeability::Conflicting,
             ..pending.clone()
         };
         f.pull_requests = vec![&conflicting];
-        f.unread_sources = vec![output];
         assert_eq!(evaluate(&f).rule, RuleId::PrConflicts);
 
-        // With nothing awaited, unread output needs you.
-        f.pull_requests = Vec::new();
+        // Once handled, the stream waits on its checks again.
+        f.pull_requests = vec![&pending];
         f.sessions[0].reviewed = true;
         let r = evaluate(&f);
-        assert_eq!(r.rule, RuleId::UnreadUpdates);
-        assert_eq!(r.next_action, "Read agent output");
+        assert_eq!(r.rule, RuleId::PrChecksPending);
         assert_eq!(
             crate::status::project(&f, None).group,
-            Some(InboxGroup::NeedsYou)
+            Some(InboxGroup::Waiting)
         );
+    }
+
+    #[test]
+    fn a_done_stream_stays_out_of_needs_you() {
+        use crate::status::InboxGroup;
+        let mut f = facts();
+        f.attention = Attention::Done;
+        f.sessions = vec![session(SessionState::Idle, 0)];
+        let mut status = crate::status::project(&f, None);
+        status.set_read_sources(vec![crate::reading::ReadSource::SessionOutput {
+            session_id: f.sessions[0].id,
+            turn_id: "t1".to_owned(),
+        }]);
+        assert_eq!(status.group, Some(InboxGroup::Idle));
+        assert!(!status.in_inbox);
+        // Unread is still shown, for bold.
+        assert_eq!(status.unread_sources.len(), 1);
+    }
+
+    #[test]
+    fn unread_output_alone_never_needs_you() {
+        use crate::status::InboxGroup;
+        let mut f = facts();
+        f.sessions = vec![SessionFact {
+            reviewed: true,
+            ..session(SessionState::Idle, 0)
+        }];
+        let mut status = crate::status::project(&f, None);
+        status.set_read_sources(vec![crate::reading::ReadSource::SessionOutput {
+            session_id: f.sessions[0].id,
+            turn_id: "t1".to_owned(),
+        }]);
+        assert_ne!(evaluate(&f).category, ReadinessCategory::NeedsYou);
+        assert_eq!(status.group, Some(InboxGroup::Idle));
+        assert!(status.in_inbox);
+    }
+
+    fn comment(
+        id: &str,
+        at: &str,
+        author: &str,
+        viewer: Option<bool>,
+    ) -> crate::pulls::PullRequestTimelineItem {
+        crate::pulls::PullRequestTimelineItem {
+            kind: crate::pulls::TimelineKind::Comment,
+            id: Some(id.to_owned()),
+            occurred_at: at.to_owned(),
+            url: Some(format!("https://github.com/acme/widgets/pull/12#{id}")),
+            actor: Some(author.to_owned()),
+            body: "Why this way?".to_owned(),
+            viewer_did_author: viewer,
+            ..crate::pulls::PullRequestTimelineItem::default()
+        }
+    }
+
+    fn at(iso: &str) -> crate::time::Timestamp {
+        crate::time::Timestamp::from_millis(iso_millis(iso).unwrap())
+    }
+
+    #[test]
+    fn a_comment_on_your_pull_request_waits_until_you_answer_or_dismiss_it() {
+        let attached = at("2026-01-01T00:00:00Z");
+        let mut pull = pr(12);
+        pull.url = "https://github.com/acme/widgets/pull/12".to_owned();
+        pull.timeline = vec![
+            // Before the pull request was attached: not new to you.
+            comment("IC_0", "2025-12-31T00:00:00Z", "ana", Some(false)),
+            comment("IC_1", "2026-01-02T00:00:00Z", "ana", Some(false)),
+            // Yours, a bot's, and one recorded before authorship was known.
+            comment("IC_2", "2026-01-02T01:00:00Z", "me", Some(true)),
+            crate::pulls::PullRequestTimelineItem {
+                actor_is_bot: true,
+                ..comment("IC_3", "2026-01-03T00:00:00Z", "coderabbitai", Some(false))
+            },
+            comment("IC_4", "2026-01-03T00:00:00Z", "bo", None),
+            // A review that only comments, with something to say.
+            crate::pulls::PullRequestTimelineItem {
+                kind: crate::pulls::TimelineKind::Review,
+                is_review: true,
+                review_state: Some(ReviewState::Commented),
+                ..comment("PRR_1", "2026-01-04T00:00:00Z", "cy", Some(false))
+            },
+            crate::pulls::PullRequestTimelineItem {
+                kind: crate::pulls::TimelineKind::Review,
+                is_review: true,
+                review_state: Some(ReviewState::Commented),
+                body: String::new(),
+                ..comment("PRR_2", "2026-01-04T00:00:00Z", "cy", Some(false))
+            },
+        ];
+        let waiting = |pull: &PullRequestSnapshot, dismissed: &[String], started| {
+            awaiting_pr_comments(pull, attached, dismissed, started)
+                .into_iter()
+                .map(|c| c.comment_id)
+                .collect::<Vec<_>>()
+        };
+        // IC_1 was answered by your later comment.
+        assert_eq!(waiting(&pull, &[], None), ["PRR_1"]);
+        assert_eq!(
+            waiting(&pull, &["PRR_1".to_owned()], None),
+            Vec::<String>::new()
+        );
+        // Starting work after it answers it too.
+        assert!(waiting(&pull, &[], Some(at("2026-01-05T00:00:00Z"))).is_empty());
+
+        // A reply in a resolved thread counts; the thread's first comment is
+        // a review comment, which has its own rule.
+        let thread_comment =
+            |id: &str, at: &str, author: &str, viewer| crate::pulls::ReviewThreadComment {
+                id: id.to_owned(),
+                author: Some(author.to_owned()),
+                author_is_bot: false,
+                body: "Hm".to_owned(),
+                url: None,
+                created_at: at.to_owned(),
+                updated_at: None,
+                viewer_did_author: Some(viewer),
+            };
+        pull.timeline
+            .retain(|item| item.id.as_deref() != Some("PRR_1"));
+        pull.review_threads = vec![crate::pulls::ReviewThread {
+            id: Some("T_1".to_owned()),
+            resolved: true,
+            outdated: false,
+            path: None,
+            line: None,
+            side: None,
+            author: Some("ana".to_owned()),
+            body: "Hm".to_owned(),
+            url: None,
+            created_at: "2026-01-02T00:00:00Z".to_owned(),
+            comments: 2,
+            thread_comments: vec![
+                thread_comment("C_1", "2026-01-02T00:00:00Z", "ana", false),
+                thread_comment("C_2", "2026-01-06T00:00:00Z", "ana", false),
+            ],
+            comments_complete: true,
+            review_id: None,
+            diff_hunk: String::new(),
+        }];
+        let found = awaiting_pr_comments(&pull, attached, &[], None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].comment_id, "C_2");
+        assert_eq!(found[0].author, "ana");
+        assert_eq!(found[0].url, pull.url);
+
+        // On someone else's pull request, only replies after you took part.
+        let mut theirs = pr(13);
+        theirs.viewer_is_author = false;
+        theirs.timeline = vec![
+            comment("IC_1", "2026-01-02T00:00:00Z", "ana", Some(false)),
+            comment("IC_2", "2026-01-03T00:00:00Z", "me", Some(true)),
+            comment("IC_3", "2026-01-04T00:00:00Z", "ana", Some(false)),
+        ];
+        assert_eq!(waiting(&theirs, &[], None), ["IC_3"]);
+
+        // Closed pull requests ask nothing.
+        theirs.state = PullRequestState::Merged;
+        assert!(waiting(&theirs, &[], None).is_empty());
+    }
+
+    #[test]
+    fn a_waiting_pull_request_comment_needs_you_with_reply_and_dismiss() {
+        let mut f = facts();
+        f.awaiting_pr_comments = vec![AwaitingPrComment {
+            number: 12,
+            comment_id: "IC_1".to_owned(),
+            author: "ana".to_owned(),
+            url: "https://github.com/acme/widgets/pull/12#IC_1".to_owned(),
+        }];
+        let r = evaluate(&f);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrCommentAwaitsYou);
+        assert_eq!(r.next_action, "Answer ana on #12");
+        let labels: Vec<_> = r.actions.iter().map(|step| step.action.label()).collect();
+        assert_eq!(labels, ["Reply on GitHub", "Dismiss"]);
+        let stream_id = f.stream_id;
+        assert!(r.actions.iter().any(|step| matches!(
+            &step.action,
+            CallToAction::RunAction { action, .. } if **action == Action::SetPullRequestCommentState {
+                stream_id,
+                number: 12,
+                comment_id: "IC_1".to_owned(),
+                dismissed: true,
+            }
+        )));
+        assert_eq!(
+            crate::status::project(&f, None).pending_actions[0].rule,
+            RuleId::PrCommentAwaitsYou
+        );
+        // It waits while an agent works.
+        f.sessions = vec![session(SessionState::Working, 0)];
+        assert_eq!(evaluate(&f).rule, RuleId::SessionWorking);
+    }
+
+    #[test]
+    fn replying_after_a_change_request_hands_it_back_to_the_reviewer() {
+        let mut pull = pr(12);
+        pull.review_decision = Some(ReviewDecision::ChangesRequested);
+        pull.changes_requested_by = vec!["ana".to_owned()];
+        pull.changes_requested_on = vec!["c1".to_owned()];
+        pull.changes_requested_at = vec!["2026-01-02T00:00:00Z".to_owned()];
+        let mut f = facts();
+        f.pull_requests = vec![&pull];
+        assert_eq!(evaluate(&f).rule, RuleId::PrChangesRequested);
+
+        let mut earlier = pull.clone();
+        earlier.timeline = vec![comment("IC_1", "2026-01-01T00:00:00Z", "me", Some(true))];
+        f.pull_requests = vec![&earlier];
+        assert_eq!(
+            evaluate(&f).rule,
+            RuleId::PrChangesRequested,
+            "an earlier reply"
+        );
+
+        let mut answered = pull.clone();
+        answered.timeline = vec![comment("IC_2", "2026-01-03T00:00:00Z", "me", Some(true))];
+        f.pull_requests = vec![&answered];
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::PrAwaitingReReview);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
     }
 
     #[test]
@@ -5182,7 +5547,7 @@ mod tests {
             let readiness = evaluate(f);
             assert_eq!(readiness.rule, rule, "{}", readiness.next_action);
             assert_eq!(readiness.category, ReadinessCategory::NeedsYou, "{rule}");
-            let steps = step_buttons(&readiness, &f.unread_sources);
+            let steps = step_buttons(&readiness);
             // Readiness's own recommendation is never swapped for a place.
             if let Some(primary) = readiness.actions.iter().find(|step| step.primary) {
                 assert_eq!(steps.first(), Some(primary), "{rule}");
@@ -5230,29 +5595,6 @@ mod tests {
         f.attached_run = Some(RunActivity::Stopped("The build failed.".to_owned()));
         assert_eq!(label(&f, RuleId::WorkflowStopped), "Open Workflow");
 
-        let mut f = facts();
-        // Oldest first, as `reading` lists them.
-        let (older, newer) = (SessionId::generate(), SessionId::generate());
-        f.unread_sources = [older, newer]
-            .map(|session_id| crate::reading::ReadSource::SessionOutput {
-                session_id,
-                turn_id: "turn".to_owned(),
-            })
-            .to_vec();
-        f.sessions = vec![SessionFact {
-            reviewed: true,
-            ..session(SessionState::Idle, 0)
-        }];
-        assert_eq!(label(&f, RuleId::UnreadUpdates), "Open session");
-        assert_eq!(
-            step_buttons(&evaluate(&f), &f.unread_sources)[0].action,
-            CallToAction::OpenSession { session_id: newer }
-        );
-        f.unread_sources = vec![crate::reading::ReadSource::PullRequestUpdate {
-            event_id: crate::ids::EventId::generate(),
-        }];
-        assert_eq!(label(&f, RuleId::UnreadUpdates), "Open Activity");
-
         let reviewed = AgentReviewFact {
             head_sha: "c1".to_owned(),
             approved: false,
@@ -5299,7 +5641,7 @@ mod tests {
             let shown = |catalog: &crate::tasks::TaskCatalog| {
                 let readiness = evaluate_with_tasks(f, catalog);
                 assert_eq!(readiness.rule, rule);
-                step_buttons(&readiness, &[])
+                step_buttons(&readiness)
                     .iter()
                     .map(|step| step.action.label())
                     .collect::<Vec<_>>()
@@ -5355,7 +5697,7 @@ mod tests {
         });
         let readiness = evaluate(&f);
         assert_eq!(readiness.rule, RuleId::PrChecksNotStarted);
-        let labels: Vec<_> = step_buttons(&readiness, &[])
+        let labels: Vec<_> = step_buttons(&readiness)
             .iter()
             .map(|step| step.action.label())
             .collect();
@@ -5380,7 +5722,7 @@ mod tests {
             workflows: vec![button("Agent review", RuleId::PrAgentReviewNeeded)],
         };
         let labels = |catalog: &crate::tasks::TaskCatalog| {
-            step_buttons(&evaluate_with_tasks(&f, catalog), &[])
+            step_buttons(&evaluate_with_tasks(&f, catalog))
                 .iter()
                 .map(|step| step.action.label())
                 .collect::<Vec<_>>()
