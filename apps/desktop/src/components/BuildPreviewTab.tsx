@@ -36,6 +36,7 @@ import { Spinner } from "./Spinner";
 import { TextInput } from "./TextInput";
 import { ExplodedModule } from "./ExplodedModule";
 import { PendingApprovals } from "./SessionView";
+import { SimulatorPreview } from "./SimulatorPreview";
 
 interface BuildPreviewTabProps {
   detail: StreamDetail;
@@ -74,7 +75,8 @@ export function BuildPreviewTab({
     state?.state === "running" ||
     state?.state === "cleanup_required";
   const terminalId = state?.terminalId ?? null;
-  const detectedUrl = state?.state === "running" ? state.url : "";
+  const target = state?.state === "running" ? state.target : null;
+  const detectedUrl = target?.kind === "url" ? target.url : "";
   const configuredUrl = selected?.server.url ?? "";
   const error = dispatch.isError ? <ErrorNotice error={apiErrorOf(dispatch.error)} /> : null;
   const command = selected?.server.command ?? "";
@@ -248,7 +250,7 @@ export function BuildPreviewTab({
           title={`Starting ${selected?.server.name ?? "the server"}`}
           hint={showOutput}
         >
-          Waiting for the dev server to print its address.
+          Waiting for the server to print its address or simulator.
         </PreviewEmptyContent>
       </PreviewStage>
     );
@@ -364,6 +366,19 @@ export function BuildPreviewTab({
           <PreviewEmpty action={<Spinner label="Loading the preview" />} />
         </div>
       </div>
+    );
+  if (selected && target?.kind === "simulator")
+    return (
+      <SimulatorPreview
+        key={`${selected.server.id} ${target.udid}`}
+        streamId={streamId}
+        serverId={selected.server.id}
+        udid={target.udid}
+        toolbar={toolbar}
+        switcher={switcher}
+        controls={controls}
+        notice={notice}
+      />
     );
   return (
     <PreviewBrowser

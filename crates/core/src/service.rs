@@ -190,6 +190,8 @@ pub struct Core {
     pub(crate) closing_past: Mutex<HashMap<StreamId, SessionId>>,
     /// Which terminal serves each stream's preview.
     pub(crate) previews: crate::previews::Previews,
+    /// Who watches which simulator, and the devices looked up this run.
+    pub(crate) simulators: crate::simulator::Simulators,
     /// Environments a session is starting in right now (see `claim_environment`).
     pub(crate) starting: Mutex<HashSet<EnvironmentId>>,
     /// The signed-in GitHub user, once known.
@@ -439,6 +441,7 @@ impl Core {
             deferred_retirements: Mutex::new(HashMap::new()),
             closing_past: Mutex::new(HashMap::new()),
             previews: crate::previews::Previews::default(),
+            simulators: crate::simulator::Simulators::default(),
             starting: Mutex::new(HashSet::new()),
             viewer: Mutex::new(None),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
@@ -482,6 +485,7 @@ impl Core {
 
     fn stop_processes(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.simulators.stop_all();
         self.sessions.workflow_observations.cancel();
         self.deps.github.cancel_pending();
         if let Some(updater) = &self.deps.updater {
@@ -1133,6 +1137,11 @@ impl Core {
                 server_id,
                 teardown_command,
             } => self.stop_preview(id, stream_id, server_id, teardown_command.as_deref()),
+            Action::SimulatorInput {
+                stream_id,
+                server_id,
+                input,
+            } => self.simulator_input(id, stream_id, server_id, &input),
             Action::SetUpPreview {
                 stream_id,
                 provider,
@@ -3122,7 +3131,7 @@ impl Persister {
                     scrollback: &exit.scrollback,
                 },
             )?;
-            let _discovered = crate::previews::observe_url(&tx, exit.id, &exit.scrollback, now)?;
+            let _discovered = crate::previews::observe_target(&tx, exit.id, &exit.scrollback, now)?;
             // A close through the action interface already recorded its own event.
             if recorded && exit.reason == TerminalEndReason::Exited {
                 let repository_id =
@@ -3157,7 +3166,7 @@ impl Persister {
         let mut discovered = false;
         for (id, scrollback) in dirty {
             db::save_terminal_scrollback(&tx, id, &scrollback)?;
-            discovered |= crate::previews::observe_url(&tx, id, &scrollback, self.clock.now())?;
+            discovered |= crate::previews::observe_target(&tx, id, &scrollback, self.clock.now())?;
         }
         tx.commit()?;
         drop(conn);

@@ -26,7 +26,11 @@ const preview = (id: string, state: ServerState): ServerPreview => ({
   state,
 });
 const stopped: ServerState = { state: "stopped", terminalId: null };
-const running: ServerState = { state: "running", terminalId: "t", url: "http://localhost:1/" };
+const running: ServerState = {
+  state: "running",
+  terminalId: "t",
+  target: { kind: "url", url: "http://localhost:1/" },
+};
 
 describe("selectedServer", () => {
   it("keeps the remembered server while it's listed", () => {

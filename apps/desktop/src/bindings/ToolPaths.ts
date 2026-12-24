@@ -8,4 +8,12 @@ export type ToolPaths = { git: string | null, gh: string | null, codex: string |
 /**
  * Why the login shell could not be used, when `path_source` is `fallback`.
  */
-pathNote: string | null, agy: string | null, tailscale: string | null, };
+pathNote: string | null, agy: string | null, tailscale: string | null, 
+/**
+ * Runs Xcode's tools, chiefly `simctl` for iOS Simulator previews.
+ */
+xcrun: string | null, 
+/**
+ * `AXe`, which taps, swipes, and types in a simulator for Design.
+ */
+axe: string | null, };

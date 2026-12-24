@@ -61,6 +61,12 @@ An agent can inspect past review rounds, pinned snapshots, and local review thre
 
 An agent can follow up on existing threads outside a review. Local replies stay in MergeTray. In a later [review round](/docs/agents/agent-reviews-and-findings/), the reviewer can compare snapshots and revisit earlier findings.
 
+## Check an iOS app's screens
+
+> Open the settings screen in the app and check that the new toggle is there and turns on. Fix it if it doesn't.
+
+When the stream's [iOS app is running in Design](/docs/code/build-previews/#preview-an-ios-app), an agent can take a screenshot of the simulator and tap, swipe, and type on it, as you do. It can only use its own stream's simulator. Tapping needs AXe installed.
+
 ## Set up repeat checks
 
 > Draft a routine for the app repository. Every Monday at 9 am Pacific, check recent changes to sign-in and summarize any gaps in test coverage. Leave it off so I can review it.

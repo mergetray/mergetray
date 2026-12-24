@@ -17,7 +17,7 @@ use mergetray_core::context::ContextVersion;
 use mergetray_core::device::DeviceIdentity;
 use mergetray_core::error::{ApiError, CoreError};
 use mergetray_core::ids::{
-    DeviceId, RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId,
+    DeviceId, RepositoryId, ServerId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId,
 };
 use mergetray_core::metrics::{Metrics, MetricsQuery};
 use mergetray_core::previews::StreamPreviews;
@@ -35,6 +35,7 @@ use mergetray_core::sessions::{
 };
 use mergetray_core::settings::Settings;
 use mergetray_core::setup::{AgentTools, SetupStatus};
+use mergetray_core::simulator::{FrameSink, SimulatorDevice, SimulatorFeed};
 use mergetray_core::stream_code::{CodeScope, StreamCode};
 use mergetray_core::terminals::{TerminalEvent, TerminalSink};
 use mergetray_core::triggers::{TriggerDelivery, TriggerSummary};
@@ -768,6 +769,67 @@ pub(crate) async fn stream_previews(
         |response| expect_response!(response, Response::StreamPreviews(previews) => previews),
     )
     .await
+}
+
+/// Refuses a simulator command for a remote host: its simulators aren't here.
+fn local_simulator(router: &RemoteRouter, device_id: Option<DeviceId>) -> Result<(), ApiError> {
+    if router.is_local(device_id) {
+        Ok(())
+    } else {
+        Err(ApiError::from(CoreError::Invalid(
+            "Simulator previews over remote access are not supported yet.".to_owned(),
+        )))
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn simulator_device(
+    core: State<'_, SharedCore>,
+    router: State<'_, RemoteRouter>,
+    stream_id: StreamId,
+    server_id: ServerId,
+    device_id: Option<DeviceId>,
+) -> Result<SimulatorDevice, ApiError> {
+    local_simulator(&router, device_id)?;
+    blocking(&core, move |core| {
+        core.simulator_device(stream_id, server_id)
+    })
+    .await
+}
+
+/// Streams a simulator's screen to the interface over a channel while Design
+/// shows it. Returns a token for detaching.
+#[tauri::command]
+pub(crate) async fn attach_simulator(
+    core: State<'_, SharedCore>,
+    router: State<'_, RemoteRouter>,
+    stream_id: StreamId,
+    server_id: ServerId,
+    channel: Channel<SimulatorFeed>,
+    device_id: Option<DeviceId>,
+) -> Result<u64, ApiError> {
+    local_simulator(&router, device_id)?;
+    let sink: FrameSink = Arc::new(move |feed| {
+        channel.send(feed).map_err(|error| {
+            tracing::debug!(%error, "simulator viewer went away");
+            ViewerGone
+        })
+    });
+    blocking(&core, move |core| {
+        core.attach_simulator(stream_id, server_id, sink)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn detach_simulator(
+    core: State<'_, SharedCore>,
+    router: State<'_, RemoteRouter>,
+    token: u64,
+    device_id: Option<DeviceId>,
+) -> Result<(), ApiError> {
+    local_simulator(&router, device_id)?;
+    blocking(&core, move |core| core.detach_simulator(token)).await
 }
 
 /// Streams a terminal's output to the interface over a channel (not events,

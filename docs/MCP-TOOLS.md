@@ -8,7 +8,19 @@ Generated from the runtime catalog. See [MCP](MCP.md) for scopes, authorization 
 
 **PreviewSetup** · `(command?, servers?, teardownCommand?, unavailableReason?)`
 
-Preview setup sessions only. Propose the repository's servers (every independently runnable web page, such as a web app and its docs) for explicit human approval without running them (a response with status approval_required means nothing is saved yet). Give servers, or command for a single server, or unavailableReason if it can't be served as a web page.
+Preview setup sessions only. Propose the repository's servers (every independently runnable web page, such as a web app and its docs, or an iOS app run in a simulator) for explicit human approval without running them (a response with status approval_required means nothing is saved yet). Give servers, or command for a single server, or unavailableReason if it can't be served as a web page or run in a simulator.
+
+### `simulator_screenshot`
+
+**Session** · read-only · `(serverId?)`
+
+Screenshot the iOS Simulator one of this stream's servers runs in (a server that printed MERGETRAY_PREVIEW_SIMULATOR=<udid>), to check native UI. Returns the screen as a JPEG and the screen's size in points, the units simulator_input uses.
+
+### `simulator_input`
+
+**Session** · `(input, serverId?)`
+
+Tap, swipe, long-press, type, press a key, or press a hardware button in this stream's iOS Simulator, through AXe, as a person does in Design. Positions are in points from the screen's top left (see simulator_screenshot). Needs AXe installed (brew install cameroncooke/axe/axe).
 
 ### `resolve_stream`
 

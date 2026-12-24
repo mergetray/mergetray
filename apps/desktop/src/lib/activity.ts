@@ -292,6 +292,8 @@ export function eventLabel(payload: EventPayload): string {
       return "Preview stopped and resources cleaned up";
     case "preview_url_discovered":
       return `Preview address: ${payload.url}`;
+    case "preview_simulator_discovered":
+      return `Preview simulator: ${payload.udid}`;
     case "preview_teardown_updated":
       return "Preview teardown command corrected";
     case "preview_cleanup_failed":

@@ -388,7 +388,21 @@ fn main() {
     }
     init_process();
 
-    let app = tauri::Builder::default()
+    let app = app_builder().build(context);
+
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(%error, "MergeTray could not start");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| on_run_event(handle, &event));
+}
+
+/// The app's plugins, window and menu handlers, and commands.
+fn app_builder() -> tauri::Builder<tauri::Wry> {
+    tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // Registers `mergetray://` (CFBundleURLTypes, from tauri.conf.json).
@@ -439,6 +453,9 @@ fn main() {
             commands::stream_previews,
             commands::attach_terminal,
             commands::detach_terminal,
+            commands::simulator_device,
+            commands::attach_simulator,
+            commands::detach_simulator,
             commands::write_terminal,
             commands::resize_terminal,
             commands::session_detail,
@@ -476,16 +493,6 @@ fn main() {
             zoom::interface_zoom,
             zoom::zoom_step,
         ])
-        .build(context);
-
-    let app = match app {
-        Ok(app) => app,
-        Err(error) => {
-            tracing::error!(%error, "MergeTray could not start");
-            std::process::exit(1);
-        }
-    };
-    app.run(|handle, event| on_run_event(handle, &event));
 }
 #[cfg(test)]
 mod tests {

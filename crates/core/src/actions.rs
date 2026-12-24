@@ -645,6 +645,13 @@ pub enum Action {
         #[serde(default)]
         teardown_command: Option<String>,
     },
+    /// Tap, swipe, type, or press a button in the simulator a stream's server
+    /// runs in.
+    SimulatorInput {
+        stream_id: StreamId,
+        server_id: crate::ids::ServerId,
+        input: crate::simulator::SimulatorInput,
+    },
     /// Write style changes made on the previewed page into a rule of the
     /// stream's CSS. `written` is what the last such edit of it returned.
     EditPageStyles {
@@ -1302,7 +1309,20 @@ impl Action {
                 "token": token.as_ref().filter(|token| !token.trim().is_empty()).map(|_| "[redacted]"),
             })
             .to_string(),
-            Self::SaveTaskDefinition { .. }
+            // Typed text can be a password, so the log keeps only its length.
+            Self::SimulatorInput {
+                stream_id,
+                server_id,
+                input: crate::simulator::SimulatorInput::Type { text },
+            } => serde_json::json!({
+                "type": "simulator_input",
+                "streamId": stream_id,
+                "serverId": server_id,
+                "input": {"kind": "type", "text": format!("[{} characters]", text.chars().count())},
+            })
+            .to_string(),
+            Self::SimulatorInput { .. }
+            | Self::SaveTaskDefinition { .. }
             | Self::DeleteTaskDefinition { .. }
             | Self::SetTaskMapping { .. }
             | Self::CheckForUpdates
@@ -1605,6 +1625,9 @@ pub enum ActionOutcome {
         stream_id: StreamId,
         edit: crate::page_styles::StyleEdit,
     },
+    SimulatorInputSent {
+        stream_id: StreamId,
+    },
     StagingChanged {
         stream_id: StreamId,
     },
@@ -1802,6 +1825,7 @@ impl ActionOutcome {
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
             | Self::PageStylesEdited { .. }
+            | Self::SimulatorInputSent { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::WorktreesCleanedUp { .. }
@@ -1877,6 +1901,7 @@ impl ActionOutcome {
             | Self::ContextCommentsChanged { .. }
             | Self::ChangesCommitted { .. }
             | Self::PageStylesEdited { .. }
+            | Self::SimulatorInputSent { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::SourceLinked { .. }

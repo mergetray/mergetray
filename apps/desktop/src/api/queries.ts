@@ -35,6 +35,8 @@ import type { PullRequestId } from "../bindings/PullRequestId";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { ReviewCommentId } from "../bindings/ReviewCommentId";
+import type { ServerId } from "../bindings/ServerId";
+import type { SimulatorInput } from "../bindings/SimulatorInput";
 import type { SessionDetail } from "../bindings/SessionDetail";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionProvider } from "../bindings/SessionProvider";
@@ -496,6 +498,8 @@ export const queryKeys = {
   environment: (id: StreamId, deviceId?: DeviceId) =>
     withDeviceKey(["environment", id] as const, deviceId),
   preview: (id: StreamId, deviceId?: DeviceId) => withDeviceKey(["preview", id] as const, deviceId),
+  simulatorDevice: (id: StreamId, serverId: ServerId, udid: string) =>
+    ["simulator-device", id, serverId, udid] as const,
   session: (id: SessionId, deviceId?: DeviceId) =>
     withDeviceKey(["session", id] as const, deviceId),
   models: (provider: SessionProvider, deviceId?: DeviceId) =>
@@ -902,6 +906,32 @@ export function useStreamPreviews(streamId: StreamId) {
       query.state.data?.servers.some((preview) => preview.state.state === "starting")
         ? PREVIEW_STARTING_MS
         : false,
+  });
+}
+
+/**
+ * The simulator a stream's server runs in. Asked again when the window comes
+ * back, so installing AXe in a terminal turns tapping on.
+ */
+export function useSimulatorDevice(streamId: StreamId, serverId: ServerId, udid: string) {
+  return useQuery({
+    queryKey: queryKeys.simulatorDevice(streamId, serverId, udid),
+    queryFn: () => backend.simulatorDevice(streamId, serverId),
+    refetchOnWindowFocus: "always",
+  });
+}
+
+/**
+ * Taps and types in a stream's simulator. Each is an action like any other,
+ * but changes nothing views show, so it refreshes none of them and shows no
+ * progress; its caller shows failures. Inputs to one server go one at a
+ * time, in order, so Return can't land before the text typed ahead of it.
+ */
+export function useSimulatorInput(streamId: StreamId, serverId: ServerId) {
+  return useMutation({
+    scope: { id: `simulator-input:${streamId}:${serverId}` },
+    mutationFn: (input: SimulatorInput) =>
+      backend.dispatch({ type: "simulator_input", streamId, serverId, input }),
   });
 }
 

@@ -146,6 +146,10 @@ pub struct ToolPaths {
     pub path_note: Option<String>,
     pub agy: Option<PathBuf>,
     pub tailscale: Option<PathBuf>,
+    /// Runs Xcode's tools, chiefly `simctl` for iOS Simulator previews.
+    pub xcrun: Option<PathBuf>,
+    /// `AXe`, which taps, swipes, and types in a simulator for Design.
+    pub axe: Option<PathBuf>,
 }
 
 impl ToolPaths {
@@ -187,6 +191,8 @@ impl ToolPaths {
             pi: find_executable(&path_env, "pi"),
             agy: find_executable(&path_env, "agy"),
             tailscale: find_executable(&path_env, "tailscale"),
+            xcrun: find_executable(&path_env, "xcrun"),
+            axe: find_executable(&path_env, "axe"),
             path_env,
             path_source,
             path_note,
@@ -332,6 +338,21 @@ impl ToolPaths {
 
     pub fn pi(&self) -> Result<PathBuf, ToolError> {
         locate(self.pi.as_deref(), "pi", &self.path_env)
+    }
+
+    pub fn xcrun(&self) -> Result<PathBuf, ToolError> {
+        locate(self.xcrun.as_deref(), "xcrun", &self.path_env)
+    }
+
+    /// `AXe`, found again on `PATH` if it was installed after startup. Design
+    /// asks often, so unlike `locate` this never starts a login shell.
+    pub fn axe(&self) -> Result<PathBuf, ToolError> {
+        self.axe
+            .as_deref()
+            .filter(|path| is_executable(path))
+            .map(Path::to_path_buf)
+            .or_else(|| find_executable(&self.path_env, "axe"))
+            .ok_or(ToolError::Missing { tool: "axe" })
     }
 
     pub fn tailscale(&self) -> Result<super::tailscale::Tailscale<'_>, ToolError> {

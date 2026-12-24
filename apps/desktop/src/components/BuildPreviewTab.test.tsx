@@ -28,7 +28,7 @@ const previews = (
 let preview: StreamPreviews | undefined = previews({
   state: "running",
   terminalId: "preview",
-  url: `${origin}/`,
+  target: { kind: "url", url: `${origin}/` },
 });
 let setupSession: SessionDetail | undefined;
 vi.mock("../api/queries", () => ({
@@ -44,7 +44,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   mutate.mockClear();
-  preview = previews({ state: "running", terminalId: "preview", url: `${origin}/` });
+  preview = previews({
+    state: "running",
+    terminalId: "preview",
+    target: { kind: "url", url: `${origin}/` },
+  });
   setupSession = undefined;
 });
 
