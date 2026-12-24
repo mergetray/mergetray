@@ -100,11 +100,15 @@ export function LiveGraph({ streams, onSelectStream, highlightId, onHoverStream 
   const sectionRef = useRef<HTMLElement>(null);
   useEffect(() => {
     if (mode !== "full") return;
+    const section = sectionRef.current;
     const before = document.activeElement;
     const returnTo = before instanceof HTMLElement && before !== document.body ? before : null;
-    sectionRef.current?.querySelector<HTMLElement>(".live-graph-toggle")?.focus();
+    section?.querySelector<HTMLElement>(".live-graph-toggle")?.focus();
     return () => {
-      const toggle = sectionRef.current?.querySelector<HTMLElement>(".live-graph-toggle");
+      const toggle =
+        section?.isConnected === true
+          ? section.querySelector<HTMLElement>(".live-graph-toggle")
+          : null;
       (returnTo?.isConnected === true ? returnTo : toggle)?.focus();
     };
   }, [mode]);

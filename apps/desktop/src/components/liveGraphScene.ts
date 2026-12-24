@@ -481,9 +481,7 @@ export class LiveScene {
     if (this.onTrack !== null) {
       const body = this.hover === null ? undefined : this.bodies.get(this.hover);
       this.onTrack(
-        body === undefined || body.leaving !== null
-          ? null
-          : { x: body.x.x, y: body.y.x, r: this.radiusOf(body.node) },
+        body?.leaving !== null ? null : { x: body.x.x, y: body.y.x, r: this.radiusOf(body.node) },
       );
     }
   }
