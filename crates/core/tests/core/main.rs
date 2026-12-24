@@ -34,6 +34,7 @@ mod mcp_stream_inspection;
 mod mcp_workflow_runs;
 mod merge_methods;
 mod metrics;
+mod needs_you;
 mod next_step_buttons;
 mod notifications;
 mod observation;
@@ -478,6 +479,7 @@ impl GitHub for FakeGitHub {
                         url: None,
                         created_at: "2026-09-24T00:00:00Z".to_owned(),
                         updated_at: None,
+                        viewer_did_author: None,
                     }],
                     review_id: None,
                     diff_hunk: String::new(),
@@ -550,6 +552,7 @@ impl GitHub for FakeGitHub {
                             url: thread.url.clone(),
                             created_at: "2026-09-25T00:00:00Z".to_owned(),
                             updated_at: None,
+                            viewer_did_author: None,
                         });
                     if std::mem::take(&mut *self.review_reply_response_lost.lock().unwrap()) {
                         return Err(SourceError::Parse {

@@ -1107,6 +1107,12 @@ impl Core {
                 comment_id,
                 change,
             } => self.set_comment_state(id, stream_id, link_id, &comment_id, change),
+            Action::SetPullRequestCommentState {
+                stream_id,
+                number,
+                comment_id,
+                dismissed,
+            } => self.set_pull_request_comment_state(id, stream_id, number, &comment_id, dismissed),
             Action::EnsureEnvironment { stream_id } => {
                 self.ensure_environment_action(id, stream_id)
             }
@@ -3250,6 +3256,65 @@ impl Core {
             }
             db::save_comment_state(tx, &state, now)?;
             Ok(ActionOutcome::CommentStateSet { stream, state })
+        })
+    }
+
+    /// Dismisses a comment on the stream's pull request that waits for an
+    /// answer, or brings it back. Only comments GitHub reported can be marked.
+    fn set_pull_request_comment_state(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        number: u32,
+        comment_id: &str,
+        dismissed: bool,
+    ) -> Result<ActionOutcome, CoreError> {
+        let now = self.now();
+        self.commit(id, |tx| {
+            let stream = db::require_stream(tx, stream_id)?;
+            let pull = pull_store::for_streams(tx, &[stream_id])?
+                .into_iter()
+                .find(|pull| pull.snapshot.number == number)
+                .ok_or_else(|| CoreError::not_found("Pull request", &number))?;
+            let snapshot = &pull.snapshot;
+            let known = snapshot
+                .timeline
+                .iter()
+                .any(|item| item.id.as_deref() == Some(comment_id))
+                || snapshot
+                    .review_threads
+                    .iter()
+                    .flat_map(|thread| &thread.thread_comments)
+                    .any(|comment| comment.id == comment_id);
+            if !known {
+                return Err(CoreError::not_found("Comment", &comment_id));
+            }
+            let _rows = tx.execute(
+                "INSERT INTO pull_request_comment_states (stream_id, number, comment_id, dismissed_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (stream_id, number, comment_id)
+                 DO UPDATE SET dismissed_at = excluded.dismissed_at, updated_at = excluded.updated_at",
+                rusqlite::params![stream_id, number, comment_id, dismissed.then_some(now), now],
+            )?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream_id),
+                    stream.repository_id,
+                    EventPayload::PullRequestCommentStateChanged {
+                        number,
+                        comment_id: comment_id.to_owned(),
+                        dismissed,
+                    },
+                ),
+            )?;
+            Ok(ActionOutcome::PullRequestCommentStateSet {
+                stream,
+                number,
+                comment_id: comment_id.to_owned(),
+                dismissed,
+            })
         })
     }
 

@@ -7,4 +7,9 @@ export type ReviewThreadComment = { id: string, author: string | null, authorIsB
 /**
  * When it was written, as reported (ISO 8601).
  */
-createdAt: string, updatedAt: string | null, };
+createdAt: string, updatedAt: string | null, 
+/**
+ * Whether the signed-in user wrote it. Unknown in snapshots recorded
+ * before it was fetched.
+ */
+viewerDidAuthor?: boolean, };

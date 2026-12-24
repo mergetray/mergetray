@@ -544,11 +544,12 @@ fn sync_marks_pull_request_streams_done_and_wakes_them_only_when_needed() {
     let report = h.core.sync_pull_requests();
     assert_eq!(report.attention_changed, 0, "{report:?}");
     assert_eq!(h.attention_of(stream), Attention::Active);
+    // The merge is news (bold), not something you must do.
     assert_eq!(
         h.readiness_of(stream),
         (
-            ReadinessCategory::NeedsYou,
-            "Read pull request updates".to_owned()
+            ReadinessCategory::Quiet,
+            "#1 merged into main: archive the stream".to_owned()
         )
     );
 

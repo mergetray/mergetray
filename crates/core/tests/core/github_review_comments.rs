@@ -109,6 +109,7 @@ fn imported_thread(id: &str) -> ReviewThread {
             url: None,
             created_at: "2026-09-01T10:00:00Z".to_owned(),
             updated_at: None,
+            viewer_did_author: None,
         }],
     )
 }
@@ -539,6 +540,7 @@ fn github_pr_threads_sync_into_code_comments_with_replies_and_anchoring() {
                     url: Some("https://github.com/acme/widgets/pull/1#discussion_r1".to_owned()),
                     created_at: "2026-09-01T10:00:00Z".to_owned(),
                     updated_at: None,
+                    viewer_did_author: None,
                 },
                 ReviewThreadComment {
                     id: "PRRC_2".to_owned(),
@@ -548,6 +550,7 @@ fn github_pr_threads_sync_into_code_comments_with_replies_and_anchoring() {
                     url: Some("https://github.com/acme/widgets/pull/1#discussion_r2".to_owned()),
                     created_at: "2026-09-01T10:05:00Z".to_owned(),
                     updated_at: None,
+                    viewer_did_author: None,
                 },
             ],
         )];
@@ -651,6 +654,7 @@ fn local_pending_replies_and_resolutions_survive_sync_and_publish_to_github() {
                 url: Some("https://github.com/acme/widgets/pull/1#discussion_r1".to_owned()),
                 created_at: "2026-09-01T10:00:00Z".to_owned(),
                 updated_at: None,
+                viewer_did_author: None,
             }],
         )];
     });
@@ -928,6 +932,10 @@ fn local_edits_and_deletes_can_finish_while_github_sync_is_fetching() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sync scenario checks remote changes and agent markers together"
+)]
 fn remote_changes_and_mergetray_agent_markers_deduplicate_cleanly() {
     let h = harness();
     let (stream, pr_id, number, _path, _fixture) =
@@ -982,6 +990,7 @@ fn remote_changes_and_mergetray_agent_markers_deduplicate_cleanly() {
                     url: Some("https://github.com/acme/widgets/pull/1#discussion_r9".to_owned()),
                     created_at: "2026-09-01T10:00:00Z".to_owned(),
                     updated_at: None,
+                    viewer_did_author: None,
                 },
                 ReviewThreadComment {
                     id: "PRRC_posted_2".to_owned(),
@@ -991,6 +1000,7 @@ fn remote_changes_and_mergetray_agent_markers_deduplicate_cleanly() {
                     url: Some("https://github.com/acme/widgets/pull/1#discussion_r10".to_owned()),
                     created_at: "2026-09-01T10:05:00Z".to_owned(),
                     updated_at: None,
+                    viewer_did_author: None,
                 },
             ],
         )];
@@ -1061,6 +1071,7 @@ fn addressing_github_comments_tracks_agent_updates_as_local_pending() {
                 url: Some("https://github.com/acme/widgets/pull/1#discussion_r20".to_owned()),
                 created_at: "2026-09-01T10:00:00Z".to_owned(),
                 updated_at: None,
+                viewer_did_author: None,
             }],
         )];
     });
@@ -1152,6 +1163,7 @@ fn teammate_pr_github_comments_do_not_trigger_local_comments_open() {
                 url: None,
                 created_at: "2026-09-01T10:00:00Z".to_owned(),
                 updated_at: None,
+                viewer_did_author: None,
             }],
         )];
     });

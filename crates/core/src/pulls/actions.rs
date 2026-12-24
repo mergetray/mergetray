@@ -471,7 +471,8 @@ impl Core {
                     committed.files,
                 )?;
             }
-            Ok(())
+            // Opening the pull request acts on the agent's answers.
+            self.review_stream_answers(tx, id, stream_id)
         })
     }
 
@@ -935,6 +936,8 @@ impl Core {
                     committed.files,
                 )?;
             }
+            // Pushing to the pull request acts on the agent's answers.
+            self.review_stream_answers(tx, id, stream_id)?;
             crate::workflows::attached::leave_update_step(tx, id, stream_id, self.now())
         })?;
         let (posted, replies_error) =

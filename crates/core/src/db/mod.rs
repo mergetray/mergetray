@@ -55,7 +55,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0024_stream_kind.sql"),
     include_str!("migrations/0025_pull_request_agent_re_review_action.sql"),
     include_str!("migrations/0026_promote_oracle.sql"),
-    include_str!("migrations/0027_preview_simulator.sql"),
+    include_str!("migrations/0027_pull_request_comment_states.sql"),
+    include_str!("migrations/0028_reviewed_read_answers.sql"),
+    include_str!("migrations/0029_preview_simulator.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -604,6 +606,7 @@ pub(crate) fn purge_archived_streams(
         "workflow_conditions",
         "stream_previews",
         "review_comments",
+        "pull_request_comment_states",
     ] {
         let _deleted = conn.execute(
             &format!("DELETE FROM {table} WHERE stream_id IN (SELECT value FROM json_each(?1))"),
@@ -2099,6 +2102,111 @@ mod tests {
                 .unwrap();
             assert_eq!(features, after, "migrating {before}");
         }
+    }
+
+    #[test]
+    fn migration_0028_marks_read_answers_reviewed() {
+        /// A turn: its id, whether it gave a final answer, and whether that was read.
+        type Turn = (&'static str, bool, bool);
+        let mut conn = connection_at_version(27);
+        // (session, ended, reviewed cursor, turns)
+        let sessions: [(&str, bool, Option<&str>, &[Turn]); 5] = [
+            (
+                "read",
+                false,
+                None,
+                &[("t1", true, true), ("t2", true, true)],
+            ),
+            (
+                "unread",
+                false,
+                None,
+                &[("t1", true, true), ("t2", true, false)],
+            ),
+            (
+                "cursor",
+                false,
+                Some("t1"),
+                &[("t1", true, false), ("t2", true, true)],
+            ),
+            ("ended", true, None, &[("t1", true, true)]),
+            (
+                "working",
+                false,
+                None,
+                &[("t1", true, true), ("t2", false, false)],
+            ),
+        ];
+        for (session, ended, cursor, turns) in sessions {
+            let _stream = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                    [session],
+                )
+                .unwrap();
+            let _environment = conn
+                .execute(
+                    "INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                     VALUES (?1, ?1, NULL, 'standalone', ?1, '', '', '', 'active', 0)",
+                    [session],
+                )
+                .unwrap();
+            let _session = conn
+                .execute(
+                    "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                         title, brief, state, created_at, updated_at, reviewed_turn_id, ended_at)
+                     VALUES (?1, ?1, ?1, 'codex', ?1, '', '', 'idle', 0, 0, ?2, ?3)",
+                    params![session, cursor, ended.then_some(1_i64)],
+                )
+                .unwrap();
+            for (at, (turn, answer, read)) in (1_i64..).zip(turns.iter()) {
+                // The last turn of "working" is still running.
+                let status = if session == "working" && !answer {
+                    "in_progress"
+                } else {
+                    "completed"
+                };
+                let _turn = conn
+                    .execute(
+                        "INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?4)",
+                        params![session, turn, status, at],
+                    )
+                    .unwrap();
+                let item = serde_json::json!({ "type": "agent_message", "finalAnswer": answer });
+                let _item = conn
+                    .execute(
+                        "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                         VALUES (?1, ?2, ?2, ?3, ?4, ?3)",
+                        params![session, turn, at, item.to_string()],
+                    )
+                    .unwrap();
+                if *read {
+                    let _mark = conn
+                        .execute(
+                            "INSERT INTO read_marks (stream_id, source)
+                             VALUES (?1, json_object('type', 'session_output', 'sessionId', ?1, 'turnId', ?2))",
+                            params![session, turn],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        migrate(&mut conn).unwrap();
+        let reviewed = |session: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT reviewed_turn_id FROM sessions WHERE id = ?1",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(reviewed("read").as_deref(), Some("t2"));
+        assert_eq!(reviewed("unread"), None, "unread answers still need review");
+        assert_eq!(reviewed("cursor").as_deref(), Some("t2"));
+        assert_eq!(reviewed("ended"), None);
+        assert_eq!(reviewed("working").as_deref(), Some("t1"));
     }
 
     #[test]

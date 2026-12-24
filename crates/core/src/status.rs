@@ -1,5 +1,6 @@
 //! Independent status facts alongside legacy readiness. Own signals never inherit
-//! a descendant's winner. Reading output and resolving an action are separate.
+//! a descendant's winner. Reading output and resolving an action are separate:
+//! unread only marks a stream bold, and never places it.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -351,19 +352,16 @@ pub struct StreamStatus {
     /// Still being planned: it's in Planning until someone builds it or a
     /// pull request is attached. Otherwise it's delivery work.
     pub planning: bool,
-    /// Personal, unsnoozed work that is open, or done with unread results
-    /// from after it closed.
+    /// Personal, unsnoozed work that is open.
     pub in_inbox: bool,
-    /// When the latest unread source happened. Closing settles what came
-    /// before, though it stays unread.
-    #[serde(skip)]
-    #[ts(skip)]
-    pub(crate) latest_unread_at: Option<Timestamp>,
     /// Deferral, apart from lifecycle and from every other signal.
     pub snooze: SnoozeStatus,
     pub execution: Vec<SessionActivity>,
+    /// What hasn't been seen yet, for drawing the stream bold. Never decides
+    /// where it's placed or whether it needs you.
     pub unread_sources: Vec<ReadSource>,
-    /// Compatibility session IDs derived from exact unread outputs.
+    /// Compatibility session IDs derived from exact unread outputs; like
+    /// `unread_sources`, only for bold.
     pub unread_sessions: Vec<SessionId>,
     pub pending_actions: Vec<PendingAction>,
     /// None for a conversation with no observed implementation work or PR.
@@ -379,16 +377,7 @@ impl StreamStatus {
     pub(crate) fn in_inbox(&self) -> bool {
         self.involvement == Involvement::Yours
             && self.snooze.effective.is_none()
-            && (self.lifecycle.state == LifecycleState::Open || self.unread_since_closing())
-    }
-
-    /// An unknown closing time settles nothing.
-    fn unread_since_closing(&self) -> bool {
-        !self.unread_sources.is_empty()
-            && self
-                .lifecycle
-                .changed_at
-                .is_none_or(|closed| self.latest_unread_at.is_some_and(|at| at > closed))
+            && self.lifecycle.state == LifecycleState::Open
     }
 
     pub(crate) fn action_priority(&self) -> u16 {
@@ -401,12 +390,11 @@ impl StreamStatus {
     }
 
     pub(crate) fn only_planning(&self) -> bool {
-        self.underway == Underway::Planning
-            && self.action_priority() == u16::MAX
-            && self.unread_sources.is_empty()
-            && self.unread_sessions.is_empty()
+        self.underway == Underway::Planning && self.action_priority() == u16::MAX
     }
 
+    /// Unread only marks the stream bold; regrouping picks up the snooze and
+    /// lifecycle set alongside it.
     pub(crate) fn set_read_sources(&mut self, sources: Vec<ReadSource>) {
         self.unread_sessions.clear();
         for source in &sources {
@@ -447,13 +435,7 @@ impl StreamStatus {
         self.group = if self.involvement == Involvement::Team {
             None
         } else if self.lifecycle.state == LifecycleState::Done {
-            Some(
-                if !self.unread_sources.is_empty() || !self.unread_sessions.is_empty() {
-                    InboxGroup::NeedsYou
-                } else {
-                    InboxGroup::Idle
-                },
-            )
+            Some(InboxGroup::Idle)
         } else {
             Some(match self.winner_category {
                 Some(ReadinessCategory::NeedsYou) => InboxGroup::NeedsYou,
@@ -554,10 +536,7 @@ pub(crate) fn project(
             matches!(
                 candidate.readiness.category,
                 ReadinessCategory::NeedsYou | ReadinessCategory::Waiting
-            ) && !matches!(
-                candidate.readiness.rule,
-                RuleId::Planning | RuleId::UnreadUpdates | RuleId::SessionFinished
-            )
+            ) && candidate.readiness.rule != RuleId::Planning
         })
         .map(|candidate| pending(facts, candidate.readiness, catalog))
         .collect();
@@ -588,7 +567,6 @@ pub(crate) fn project(
             Underway::Nothing
         },
         in_inbox: false,
-        latest_unread_at: None,
         execution: facts
             .sessions
             .iter()
@@ -601,7 +579,7 @@ pub(crate) fn project(
             })
             .collect(),
         snooze: SnoozeStatus::default(),
-        unread_sources: facts.unread_sources.clone(),
+        unread_sources: Vec::new(),
         unread_sessions: facts
             .sessions
             .iter()

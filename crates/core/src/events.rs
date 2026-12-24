@@ -365,7 +365,14 @@ pub enum EventPayload {
         session_id: SessionId,
         message: String,
     },
-    /// A person looked at the session's latest result.
+    /// A person dismissed a comment on the pull request without answering
+    /// it, or brought it back.
+    PullRequestCommentStateChanged {
+        number: u32,
+        comment_id: String,
+        dismissed: bool,
+    },
+    /// A person handled the session's latest result.
     SessionReviewed {
         session_id: SessionId,
         turn_id: String,
@@ -538,6 +545,7 @@ impl EventPayload {
             Self::SessionRefillScheduled { .. } => "session_refill_scheduled",
             Self::SessionFailed { .. } => "session_failed",
             Self::SourcesReadChanged { .. } => "sources_read_changed",
+            Self::PullRequestCommentStateChanged { .. } => "pull_request_comment_state_changed",
             Self::SessionReviewed { .. } => "session_reviewed",
             Self::SessionEnded { .. } => "session_ended",
             Self::SessionReopened { .. } => "session_reopened",

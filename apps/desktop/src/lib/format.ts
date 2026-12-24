@@ -153,6 +153,7 @@ const ACTION_LABELS: Record<string, string> = {
   unlink_source: "Unlinked an issue",
   refresh_source: "Refreshed an issue",
   set_comment_state: "Updated a comment",
+  set_pull_request_comment_state: "Dismissed a pull request comment",
   ensure_environment: "Prepared worktree",
   pull_latest: "Pulled latest changes",
   use_local_checkout: "Switched to local checkout",
