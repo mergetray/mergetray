@@ -2047,9 +2047,10 @@ impl Core {
                 pull_request.snapshot.filtered_additions = None;
                 pull_request.snapshot.filtered_deletions = None;
                 if !repository.excluded_files.is_empty() {
-                    pull_request
-                        .snapshot
-                        .apply_file_exclusions(&repository.excluded_files)?;
+                    crate::pulls::apply_file_exclusions(
+                        &mut pull_request.snapshot,
+                        &repository.excluded_files,
+                    )?;
                 }
                 crate::pulls::store::save_stored_snapshot(tx, &pull_request)?;
             }

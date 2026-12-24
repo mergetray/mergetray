@@ -41,13 +41,7 @@ impl Drop for SyncingReplies<'_> {
     }
 }
 
-text_enum!(
-    /// The side of the diff a comment is on: removed lines are old, the rest new.
-    CommentSide {
-        Old => "old",
-        New => "new",
-    }
-);
+pub use mergetray_types::domain::CommentSide;
 
 text_enum!(
     /// How much an agent review's finding matters. A person's comments have none.

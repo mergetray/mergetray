@@ -79,6 +79,14 @@ text_enum!(
     }
 );
 
+text_enum!(
+    /// The side of the diff a comment is on: removed lines are old, the rest new.
+    CommentSide {
+        Old => "old",
+        New => "new",
+    }
+);
+
 /// How GitHub merges a pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
