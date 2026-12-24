@@ -235,7 +235,7 @@ impl Core {
             .is_some_and(|pull| pull.snapshot.viewer_mentioned);
         snapshot.viewer_mentioned |= mentioned || previously_mentioned;
         if !repository.excluded_files.is_empty() {
-            snapshot.apply_file_exclusions(&repository.excluded_files)?;
+            super::apply_file_exclusions(&mut snapshot, &repository.excluded_files)?;
         }
         Ok(snapshot)
     }
