@@ -6,6 +6,7 @@ interface Played {
   element: Element;
   frames: Keyframe[];
   progress: number;
+  finish: () => void;
 }
 let played: Played[];
 let tops: Map<Element, number>;
@@ -64,11 +65,21 @@ beforeEach(() => {
   Object.defineProperty(Element.prototype, "animate", {
     configurable: true,
     value(this: Element, frames: Keyframe[]) {
-      const animation: Played = { element: this, frames, progress: 0 };
+      let settle: { resolve: () => void; reject: (reason: unknown) => void } | undefined;
+      const finished = new Promise<void>((resolve, reject) => {
+        settle = { resolve, reject };
+      });
+      const animation: Played = {
+        element: this,
+        frames,
+        progress: 0,
+        finish: () => settle?.resolve(),
+      };
       played.push(animation);
       return {
         playState: "running",
-        cancel: () => undefined,
+        finished,
+        cancel: () => settle?.reject(new DOMException("Cancelled", "AbortError")),
         effect: { getComputedTiming: () => ({ progress: animation.progress }) },
       };
     },
@@ -100,6 +111,35 @@ it("glides earlier bubbles up as a new one pops in with them", () => {
     [bubble, "translateY(60px)"],
   ]);
   expect(pops()).toEqual([bubble]);
+});
+
+it("holds where a bubble starts until its animation has run", async () => {
+  const old = add(turn, 300);
+  const motion = createChatMotion(chat);
+  tops.set(old, 240);
+  const bubble = add(turn, 320, "message chat-reply");
+  motion.update();
+  // Safari can paint the new layout before an animation starts, so the start is held inline.
+  expect(old.style.transform).toBe("translateY(60px)");
+  expect(bubble.style.opacity).toBe("0");
+  for (const animation of played) animation.finish();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(old.style.transform).toBe("");
+  expect(bubble.style.opacity).toBe("");
+  expect(bubble.style.scale).toBe("");
+});
+
+it("keeps holding a bubble's new start when its earlier glide is cut short", async () => {
+  const old = add(turn, 300);
+  const motion = createChatMotion(chat);
+  tops.set(old, 240);
+  motion.update();
+  tops.set(old, 220);
+  motion.update();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(old.style.transform).toBe("translateY(80px)");
 });
 
 it("carries on from where a bubble is when it has to move again", () => {

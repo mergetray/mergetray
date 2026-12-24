@@ -952,14 +952,33 @@ export function useStreamCode(streamId: StreamId, scope: CodeScope) {
   });
 }
 
+/**
+ * A session's items are only ever added. One the cache has but a fetch lacks was
+ * heard live after the fetch read the transcript, so it stays: dropping it would
+ * take a reply off the screen until the next refresh.
+ */
+function withItemsHeardMeanwhile(
+  detail: SessionDetail,
+  cached: SessionDetail | undefined,
+): SessionDetail {
+  if (cached === undefined) return detail;
+  const read = new Set(detail.items.map((record) => record.itemId));
+  const heard = cached.items.filter((record) => !read.has(record.itemId));
+  return heard.length === 0 ? detail : { ...detail, items: [...detail.items, ...heard] };
+}
+
 function sessionDetailQuery(client: QueryClient, sessionId: SessionId, deviceId?: DeviceId) {
   return {
     queryKey: queryKeys.session(sessionId, deviceId),
     queryFn: async () => {
-      const detail =
+      const read =
         deviceId === undefined
           ? await backend.sessionDetail(sessionId)
           : await backend.sessionDetail(sessionId, deviceId);
+      const detail = withItemsHeardMeanwhile(
+        read,
+        client.getQueryData<SessionDetail>(queryKeys.session(sessionId, deviceId)),
+      );
       recordSessionDetail(client, detail, deviceId);
       return detail;
     },

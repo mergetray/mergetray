@@ -32,6 +32,7 @@ import {
   usePullRequests,
   useSnoozeWakeups,
   useStateChangeSubscription,
+  useSessionDetail,
   useStreamDetail,
   useStreams,
   useWovenRepositories,
@@ -41,6 +42,7 @@ import { actionFeedback } from "./actionFeedback";
 
 const dispatch = vi.hoisted(() => vi.fn<Backend["dispatch"]>());
 const streamDetail = vi.hoisted(() => vi.fn<Backend["streamDetail"]>());
+const sessionDetail = vi.hoisted(() => vi.fn<Backend["sessionDetail"]>());
 const listModels = vi.hoisted(() => vi.fn<Backend["listModels"]>());
 const listStreams = vi.hoisted(() => vi.fn<Backend["listStreams"]>());
 const listPullRequests = vi.hoisted(() => vi.fn<Backend["listPullRequests"]>());
@@ -60,6 +62,10 @@ vi.mock("./index", async () => {
       ...mockBackend,
       dispatch,
       streamDetail,
+      sessionDetail: (...args: Parameters<Backend["sessionDetail"]>) =>
+        sessionDetail.getMockImplementation()
+          ? sessionDetail(...args)
+          : mockBackend.sessionDetail(...args),
       listModels,
       listStreams: (...args: Parameters<Backend["listStreams"]>) =>
         listStreams.getMockImplementation()
@@ -113,6 +119,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   dispatch.mockReset();
   streamDetail.mockReset();
+  sessionDetail.mockReset();
   listModels.mockReset();
   listStreams.mockReset();
   listPullRequests.mockReset();
@@ -1255,5 +1262,56 @@ it("routes stream detail, in-stream queries, and actions to the owning remote de
     "dev-studio",
   );
   expect(dispatch).toHaveBeenNthCalledWith(6, { type: "set_settings", settings });
+  client.clear();
+});
+
+it("keeps a message heard while a session's detail was being fetched", async () => {
+  const { mockBackend } = await import("./mock");
+  const sessionId = (
+    await Promise.all(
+      (await mockBackend.listStreams()).map((each) => mockBackend.streamDetail(each.stream.id)),
+    )
+  ).flatMap((each) => each.sessions)[0]?.session.id;
+  if (sessionId === undefined) throw new Error("Expected a session");
+  const before = await mockBackend.sessionDetail(sessionId);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function Probe() {
+    useSessionDetail(sessionId ?? "");
+    return null;
+  }
+  sessionDetail.mockResolvedValueOnce(before);
+  mount(client, Probe);
+  await act(() => delay(0));
+  const key = queryKeys.session(sessionId);
+  expect(client.getQueryData(key)).toEqual(before);
+
+  // A refresh reads the transcript, then the reply is recorded and heard before the read returns.
+  let finish: (detail: typeof before) => void = () => undefined;
+  sessionDetail.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const refreshed = client.refetchQueries({ queryKey: key, exact: true });
+  await act(() => delay(0));
+  const reply = {
+    itemId: "heard-reply",
+    turnId: before.turns.at(-1)?.turnId ?? "turn",
+    item: { type: "agent_message" as const, text: "Heard live.", finalAnswer: true },
+    completedAt: Date.now(),
+  };
+  client.setQueryData<typeof before>(key, (old) =>
+    old ? { ...old, items: [...old.items, reply] } : old,
+  );
+  await act(async () => {
+    finish(before);
+    await refreshed;
+  });
+
+  expect(client.getQueryData<typeof before>(key)?.items.map((record) => record.itemId)).toEqual([
+    ...before.items.map((record) => record.itemId),
+    "heard-reply",
+  ]);
   client.clear();
 });
