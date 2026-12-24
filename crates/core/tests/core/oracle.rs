@@ -567,6 +567,8 @@ fn oracle_turns_usage_and_approvals_are_excluded_from_metrics() {
     assert_eq!(metrics.flow.approvals, 0);
     assert_eq!(metrics.flow.median_approval, None);
     assert!(metrics.models.is_empty());
+    assert_eq!(metrics.hands_off.score, None);
+    assert!(metrics.suggestions.is_empty());
 }
 
 #[test]

@@ -1270,6 +1270,10 @@ pub enum Action {
     ArchiveSharedNode {
         node_id: crate::ids::SharedNodeId,
     },
+    /// Stop suggesting an automation, for good. A person only.
+    DismissSuggestion {
+        suggestion_id: String,
+    },
 }
 
 /// A source input as the action log records it: the secret redacted.
@@ -1512,7 +1516,8 @@ impl Action {
             | Self::StopStreamRun { .. }
             | Self::AdvanceStreamRun { .. }
             | Self::SaveSharedNode { .. }
-            | Self::ArchiveSharedNode { .. } => serde_json::to_string(self)?,
+            | Self::ArchiveSharedNode { .. }
+            | Self::DismissSuggestion { .. } => serde_json::to_string(self)?,
         })
     }
 
@@ -1800,6 +1805,9 @@ pub enum ActionOutcome {
     SharedNodeArchived {
         node: Box<crate::workflows::SharedNode>,
     },
+    SuggestionDismissed {
+        suggestion_id: String,
+    },
     TaskDefinitionDeleted {
         definition_id: crate::ids::TaskDefinitionId,
     },
@@ -1891,6 +1899,7 @@ impl ActionOutcome {
             | Self::StreamRunUpdated { .. }
             | Self::SharedNodeSaved { .. }
             | Self::SharedNodeArchived { .. }
+            | Self::SuggestionDismissed { .. }
             | Self::TaskDefinitionDeleted { .. }
             | Self::WorkflowSaved { .. }
             | Self::ExternalEventReceived { .. } => (None, None),
@@ -1990,6 +1999,7 @@ impl ActionOutcome {
             | Self::StreamRunUpdated { .. }
             | Self::SharedNodeSaved { .. }
             | Self::SharedNodeArchived { .. }
+            | Self::SuggestionDismissed { .. }
             | Self::TaskDefinitionDeleted { .. }
             | Self::WorkflowSaved { .. }
             | Self::ExternalEventReceived { .. } => serde_json::to_string(self),

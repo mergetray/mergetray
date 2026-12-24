@@ -183,6 +183,7 @@ const LOCAL_ONLY_ACTION_TYPES = new Set<Action["type"]>([
   "approve_workflow",
   "save_shared_node",
   "archive_shared_node",
+  "dismiss_suggestion",
 ]);
 
 /** Actions belonging strictly to this machine (Oracle, settings, workflows, triggers, worktrees, remote config). */

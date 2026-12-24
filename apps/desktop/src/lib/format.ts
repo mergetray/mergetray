@@ -245,6 +245,7 @@ const ACTION_LABELS: Record<string, string> = {
   delete_workflow_memory: "Deleted workflow memory",
   save_shared_node: "Saved a shared node",
   archive_shared_node: "Archived a shared node",
+  dismiss_suggestion: "Dismissed a suggestion",
   create_automation: "Created an automation",
   edit_automation: "Edited an automation",
   duplicate_automation: "Duplicated an automation",

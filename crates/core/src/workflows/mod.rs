@@ -12,6 +12,7 @@
 pub(crate) mod actions;
 pub mod attached;
 mod attached_view;
+pub(crate) mod automation;
 pub(crate) mod exchange;
 pub(crate) use attached_view::actions_for_rule as attached_actions_for_rule;
 pub(crate) use attached_view::view as attached_view;

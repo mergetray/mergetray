@@ -693,7 +693,14 @@ export function App() {
       />
     );
   } else if (view.kind === "metrics") {
-    main = <MetricsView chrome={mainChrome} />;
+    main = (
+      <MetricsView
+        chrome={mainChrome}
+        onOpenApprovals={() => {
+          navigate({ kind: "settings", tab: "agents" });
+        }}
+      />
+    );
   } else if (view.kind === "automations") {
     main = (
       <AutomateHome

@@ -14,6 +14,7 @@
 mod agent_review;
 mod antigravity;
 mod automation_configuration;
+mod automation_score;
 mod commits;
 mod completion;
 mod context;

@@ -9,6 +9,7 @@ import type { MetricsBucket } from "../bindings/MetricsBucket";
 import type { ModelUsage } from "../bindings/ModelUsage";
 import {
   bucketLabel,
+  bucketWord,
   countChange,
   durationChange,
   formatCount,
@@ -21,10 +22,12 @@ import {
 } from "../lib/metrics";
 import { readStored, writeStored } from "../lib/storage";
 import { ErrorNotice } from "./ErrorNotice";
+import { Score, Suggestions } from "./HandsOff";
 import { SegmentedControl } from "./SegmentedControl";
 import { useScrolledHead } from "./useScrolledHead";
 
 const RANGES = [
+  { days: 1, label: "Today" },
   { days: 7, label: "7 days" },
   { days: 30, label: "30 days" },
   { days: 90, label: "90 days" },
@@ -38,8 +41,14 @@ function loadDays(): number {
   return RANGES.some((range) => range.days === stored) ? stored : 30;
 }
 
-/** How work moved over a period and what the agents used. */
-export function MetricsView({ chrome = null }: { chrome?: ReactNode }) {
+/** What could run by itself, how work moved over a period, and what the agents used. */
+export function MetricsView({
+  chrome = null,
+  onOpenApprovals,
+}: {
+  chrome?: ReactNode;
+  onOpenApprovals: () => void;
+}) {
   const [days, setDays] = useState(loadDays);
   const metrics = useMetrics(days);
   const head = useScrolledHead();
@@ -66,6 +75,8 @@ export function MetricsView({ chrome = null }: { chrome?: ReactNode }) {
       {metrics.error !== null && <ErrorNotice error={apiErrorOf(metrics.error)} />}
       {metrics.data && (
         <>
+          <Suggestions suggestions={metrics.data.suggestions} onOpenApprovals={onOpenApprovals} />
+          <Score handsOff={metrics.data.handsOff} />
           <Headline metrics={metrics.data} />
           <div className="metrics-columns">
             <InsightList
@@ -84,14 +95,13 @@ export function MetricsView({ chrome = null }: { chrome?: ReactNode }) {
           <section className="metrics-card">
             <h2>Time with an agent running</h2>
             <p className="text-[var(--text-muted)]">
-              {metrics.data.bucketDays === 1 ? "By day." : "By week."} At least one turn running,
-              including waits. Today counts only elapsed time. Hover or focus a bar for its
-              percentage.
+              {bucketWord(metrics.data.bucketHours)} At least one turn running, including waits.
+              Today counts only elapsed time. Hover or focus a bar for its percentage.
             </p>
             <BarChart
               series={[AGENT_ACTIVITY]}
               buckets={metrics.data.series}
-              bucketDays={metrics.data.bucketDays}
+              bucketHours={metrics.data.bucketHours}
               maximum={100}
               height={192}
               summary={percent(metrics.data.agentRunningTime, metrics.data.elapsedTime)}
@@ -257,13 +267,12 @@ function Output({ metrics }: { metrics: Metrics }) {
     <section className="metrics-card">
       <h2>Output</h2>
       <p className="text-[var(--text-muted)]">
-        {metrics.bucketDays === 1 ? "By day." : "By week."} Hover or focus a pair of bars for its
-        numbers.
+        {bucketWord(metrics.bucketHours)} Hover or focus a pair of bars for its numbers.
       </p>
       <BarChart
         series={OUTPUT_SERIES}
         buckets={metrics.series}
-        bucketDays={metrics.bucketDays}
+        bucketHours={metrics.bucketHours}
         height={192}
       />
     </section>
@@ -304,14 +313,14 @@ function ChartPlot({
 function BarChart({
   series,
   buckets,
-  bucketDays,
+  bucketHours,
   maximum,
   height,
   summary,
 }: {
   series: Series[];
   buckets: MetricsBucket[];
-  bucketDays: number;
+  bucketHours: number;
   maximum?: number;
   height: number;
   summary?: string;
@@ -348,13 +357,13 @@ function BarChart({
           {!shown && summary === undefined && <li>in total</li>}
         </ul>
         {shown && (
-          <span className="metrics-chart-readout">{bucketLabel(shown.start, bucketDays)}</span>
+          <span className="metrics-chart-readout">{bucketLabel(shown.start, bucketHours)}</span>
         )}
       </figcaption>
       <ChartPlot
         ticks={ticks}
         height={height}
-        axis={<ChartAxis buckets={buckets} bucketDays={bucketDays} />}
+        axis={<ChartAxis buckets={buckets} bucketHours={bucketHours} />}
       >
         <div
           className="metrics-bars"
@@ -372,7 +381,7 @@ function BarChart({
                 hovered === index ? "metrics-bar-slot metrics-bar-slot-hovered" : "metrics-bar-slot"
               }
               tabIndex={0}
-              aria-label={`${bucketLabel(bucket.start, bucketDays)}: ${series.map((entry) => `${entry.title} ${entry.format(entry.value(bucket))}`).join(", ")}`}
+              aria-label={`${bucketLabel(bucket.start, bucketHours)}: ${series.map((entry) => `${entry.title} ${entry.format(entry.value(bucket))}`).join(", ")}`}
               onFocus={() => {
                 setHovered(index);
               }}
@@ -402,14 +411,14 @@ function BarChart({
 }
 
 /** The first and last bucket labels under a chart. */
-function ChartAxis({ buckets, bucketDays }: { buckets: MetricsBucket[]; bucketDays: number }) {
+function ChartAxis({ buckets, bucketHours }: { buckets: MetricsBucket[]; bucketHours: number }) {
   const first = buckets[0];
   const last = buckets[buckets.length - 1];
   if (!first || !last) return null;
   return (
     <div className="metrics-axis">
-      <span>{bucketLabel(first.start, 1)}</span>
-      <span>{bucketLabel(last.start, bucketDays)}</span>
+      <span>{bucketLabel(first.start, Math.min(bucketHours, 24))}</span>
+      <span>{bucketLabel(last.start, bucketHours)}</span>
     </div>
   );
 }
@@ -573,10 +582,10 @@ function ShareBar({
   );
 }
 
-/** Tokens per day or week, stacked by model. */
+/** Tokens per hour, day, or week, stacked by model. */
 function ModelTokensOverTime({ metrics, series }: { metrics: Metrics; series: ModelSeries[] }) {
   const [hovered, setHovered] = useState<number | null>(null);
-  const { bucketDays } = metrics;
+  const { bucketHours } = metrics;
   const stacks = metrics.series.map((bucket) => totalsBySeries(series, bucket.models, totalTokens));
   const totals = stacks.map((stack) => stack.reduce((sum, value) => sum + value, 0));
   const max = Math.max(1, ...totals);
@@ -594,7 +603,7 @@ function ModelTokensOverTime({ metrics, series }: { metrics: Metrics; series: Mo
         <span className="metrics-chart-readout">
           {shownBucket && shownStack ? (
             <>
-              <strong>{bucketLabel(shownBucket.start, bucketDays)}</strong>
+              <strong>{bucketLabel(shownBucket.start, bucketHours)}</strong>
               {series.map(
                 (entry, index) =>
                   (shownStack[index] ?? 0) > 0 && (
@@ -612,7 +621,7 @@ function ModelTokensOverTime({ metrics, series }: { metrics: Metrics; series: Mo
       </figcaption>
       <ChartPlot
         ticks={ticks}
-        axis={<ChartAxis buckets={metrics.series} bucketDays={bucketDays} />}
+        axis={<ChartAxis buckets={metrics.series} bucketHours={bucketHours} />}
       >
         <div
           className="metrics-bars"

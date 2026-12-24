@@ -32,8 +32,13 @@ use crate::sessions::{SessionProvider, SessionState};
 use crate::stream_workflow::{WorkflowSessionActivity, WorkflowStage};
 
 /// The shipped Manual workflow, which repositories start with for own streams.
-fn manual() -> WorkflowId {
+pub(super) fn manual() -> WorkflowId {
     WorkflowId::from_uuid(Uuid::from_u128(0x7002_8000_0000_0000_0001))
+}
+
+/// The shipped Semi-automatic workflow.
+pub(super) fn semi_automatic() -> WorkflowId {
+    WorkflowId::from_uuid(Uuid::from_u128(0x7002_8000_0000_0000_0002))
 }
 
 /// The shipped Teammate PR workflow, which repositories start with for teammate PRs.
@@ -42,9 +47,7 @@ fn teammate_pr() -> WorkflowId {
 }
 
 fn is_shipped(id: WorkflowId) -> bool {
-    id == manual()
-        || id == WorkflowId::from_uuid(Uuid::from_u128(0x7002_8000_0000_0000_0002))
-        || id == teammate_pr()
+    id == manual() || id == semi_automatic() || id == teammate_pr()
 }
 
 /// Where an active stream action came from, so the Workflow tab and stream
@@ -238,7 +241,7 @@ fn approved(conn: &Connection) -> Result<Vec<WorkflowDefinition>, CoreError> {
 }
 
 /// Those that work in this repository.
-fn approved_choices(
+pub(super) fn approved_choices(
     conn: &Connection,
     repository_id: Option<RepositoryId>,
 ) -> Result<Vec<WorkflowDefinition>, CoreError> {
