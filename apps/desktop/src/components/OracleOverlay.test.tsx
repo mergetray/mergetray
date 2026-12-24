@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, useState } from "react";
+import { act, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,8 @@ import { TextArea } from "./TextArea";
 const mutate =
   vi.fn<(action: Action, options?: { onSuccess?: (outcome: unknown) => void }) => void>();
 const mutateAsync = vi.fn<(action: Action) => Promise<unknown>>();
+/** The app-wide notice for a failed action. */
+const globalNotice = vi.fn<(error: unknown) => void>();
 const loadSession = vi.fn(() => Promise.resolve());
 let mockDetail: StreamDetail | null = null;
 let mockSettings: Settings;
@@ -36,7 +38,29 @@ vi.mock("../api", () => ({
 vi.mock("../api/queries", () => ({
   useSettings: () => ({ data: mockSettings, isLoading: false, isError: false, error: null }),
   useOracleStream: () => ({ data: mockDetail, isLoading: false, isError: false, error: null }),
-  useDispatch: () => ({ mutate, mutateAsync, isPending: false, isError: false, error: null }),
+  useDispatch: (_onError?: unknown, dispatch?: { errorNotice?: "inline" | "global" }) => {
+    const [failure, setFailure] = useState<unknown>(null);
+    const mounted = useRef(true);
+    useEffect(() => {
+      mounted.current = true;
+      return () => {
+        mounted.current = false;
+      };
+    }, []);
+    return {
+      mutate,
+      mutateAsync: (action: Action) =>
+        mutateAsync(action).catch((error: unknown) => {
+          // The shared notice outlives the component; its own error doesn't.
+          if (dispatch?.errorNotice === "global") globalNotice(error);
+          if (mounted.current) setFailure(error);
+          throw error;
+        }),
+      isPending: false,
+      isError: failure !== null,
+      error: failure,
+    };
+  },
   useLoadSession: () => loadSession,
 }));
 
@@ -199,6 +223,7 @@ describe("OracleOverlay", () => {
       });
     }
     mutate.mockReset();
+    globalNotice.mockReset();
     mutateAsync.mockReset();
     // Still on its way, until a test settles it.
     mutateAsync.mockReturnValue(new Promise(() => undefined));
@@ -347,6 +372,22 @@ describe("OracleOverlay", () => {
     act(() => {
       element?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
+  }
+
+  /** Runs something that settles a promise, and lets what follows from it finish. */
+  async function settle(run: () => void) {
+    await act(async () => {
+      run();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  function pickConversation(title: string) {
+    click(host.querySelector('button[aria-label="Oracle conversation"]'));
+    const option = Array.from(document.querySelectorAll('[role="option"]')).find(
+      (node) => node.textContent === title,
+    );
+    click(option ?? null);
   }
 
   function setInputValue(element: HTMLTextAreaElement, value: string) {
@@ -861,13 +902,7 @@ describe("OracleOverlay", () => {
     expect(firstView?.getAttribute("data-session")).toBe("sess-a");
     expect(firstView?.getAttribute("data-mounted-for")).toBe("sess-a");
 
-    // Open Select menu and pick Conversation B.
-    const trigger = host.querySelector('button[aria-label="Oracle conversation"]');
-    click(trigger);
-    const optionB = Array.from(document.querySelectorAll('[role="option"]')).find(
-      (node) => node.textContent === "Conversation B",
-    );
-    click(optionB ?? null);
+    pickConversation("Conversation B");
 
     const secondView = host.querySelector('[data-testid="session-view"]');
     expect(secondView?.getAttribute("data-session")).toBe("sess-b");
@@ -995,6 +1030,7 @@ describe("OracleOverlay", () => {
     click(host.querySelector('button[aria-label="Close Oracle"]'));
     expect(flyoutEl()).toBeNull();
     await start.fail();
+    expect(globalNotice).toHaveBeenCalledExactlyOnceWith(new Error("No worktree"));
     click(host.querySelector("button.oracle-fab"));
     expect(askInput()?.value).toBe("What changed today?");
     expect(attached()).toBe("/tmp/spec.md");
@@ -1077,6 +1113,8 @@ describe("OracleOverlay", () => {
     await start.fail();
     expect(bubble()).toBeNull();
     expect(input()?.value).toBe("What changed today?");
+    expect(globalNotice).toHaveBeenCalledExactlyOnceWith(new Error("No worktree"));
+    expect(flyoutEl()?.textContent).not.toContain("No worktree");
 
     click(host.querySelector('[data-testid="send-chat"]'));
     const session = makeSession("sess-new", "New");
@@ -1093,13 +1131,43 @@ describe("OracleOverlay", () => {
     );
     await start.succeed(session);
     expect(bubble()).not.toBeNull();
-    await act(async () => {
+    await settle(() => {
       loaded();
-      await Promise.resolve();
     });
     expect(host.querySelector('[data-testid="session-view"]')?.getAttribute("data-session")).toBe(
       "sess-new",
     );
+  });
+
+  it("gives the message back when only a file is attached before it fails to start", async () => {
+    mockDetail = makeDetail(baseDetail, [], "", 1);
+    const start = holdStart();
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+    sendFirst("What changed today?");
+    click(host.querySelector('[data-testid="attach-file"]'));
+    await start.fail();
+    expect(askInput()?.value).toBe("What changed today?");
+    // Both had the same file.
+    expect(attached()).toBe("/tmp/spec.md");
+    clearDraft();
+  });
+
+  it("gives the message and files back when it fails to start with Memory open", async () => {
+    mockDetail = makeDetail(baseDetail, [], "", 1);
+    const start = holdStart();
+    renderOverlay();
+    click(host.querySelector("button.oracle-fab"));
+    sendFirst("What changed today?");
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    expect(askInput()).toBeNull();
+    await start.fail();
+    expect(globalNotice).toHaveBeenCalledExactlyOnceWith(new Error("No worktree"));
+    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    expect(host.querySelector(".message-user")).toBeNull();
+    expect(askInput()?.value).toBe("What changed today?");
+    expect(attached()).toBe("/tmp/spec.md");
+    clearDraft();
   });
 
   describe("with no Oracle settings and no default agent", () => {

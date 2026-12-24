@@ -1269,6 +1269,7 @@ function OracleFlyout({
                 approvalLevel: config.approvalLevel ?? defaultApproval[config.provider],
               }}
               sent={sent}
+              startedId={selection.kind === "session" && sent !== undefined ? selection.id : null}
               // A restored dock leaves focus alone until someone asks for a new chat.
               autoFocus={!restored || selection.kind !== "latest"}
               onSend={(message) => {
@@ -1326,6 +1327,7 @@ function OracleNewConversation({
   provider,
   choice,
   sent,
+  startedId,
   autoFocus,
   onSend,
 }: {
@@ -1334,26 +1336,30 @@ function OracleNewConversation({
   choice: SessionChoice;
   /** The first message, shown while its session starts just as it will be there. */
   sent: string | undefined;
+  /** The session it started, whose view is about to take over. */
+  startedId: SessionId | null;
   autoFocus: boolean;
   /** Shows the message as sent. Call what it returns with the session, or null if none started. */
   onSend: (message: string) => (sessionId: SessionId | null) => void;
 }) {
-  const start = useDispatch();
+  // Closing Dingus or opening Memory unmounts this view, so a failure shows in the app's notice.
+  const start = useDispatch(undefined, { errorNotice: "global" });
   const [draftState, updateDraft] = useSessionDraft(ORACLE_NEW_CHAT_DRAFT_KEY);
   const text = draftState.draft;
   const files = draftState.files;
   const loadSession = useLoadSession();
   const chatRef = useRef<HTMLDivElement>(null);
   const motion = useRef<ChatMotion | null>(null);
-  const startedId = useRef<SessionId | null>(null);
+  useLayoutEffect(() => {
+    if (chatRef.current !== null) motion.current = createChatMotion(chatRef.current);
+  }, []);
   useLayoutEffect(() => {
     const chat = chatRef.current;
-    if (chat === null) return;
-    motion.current = createChatMotion(chat);
+    if (chat === null || startedId === null) return;
     return () => {
-      if (startedId.current !== null) handOff(startedId.current, chat);
+      handOff(startedId, chat);
     };
-  }, []);
+  }, [startedId]);
   useLayoutEffect(() => {
     motion.current?.update();
   }, [sent]);
@@ -1393,7 +1399,6 @@ function OracleNewConversation({
         const { id } = outcome.session;
         // Let the first message land before its session's view takes over.
         await Promise.all([loadSession(id), landed]);
-        startedId.current = id;
         if (chatRef.current !== null) handOff(id, chatRef.current);
         settle(id);
       },
@@ -1432,7 +1437,6 @@ function OracleNewConversation({
           </div>
         )}
         <div key="footer" className="session-footer">
-          {start.isError && <ErrorNotice error={apiErrorOf(start.error)} />}
           <SessionComposer
             streamId={detail.summary.stream.id}
             provider={provider}

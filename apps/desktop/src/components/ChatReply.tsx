@@ -75,24 +75,36 @@ function useTypeOn(text: string, complete: boolean) {
   const instant = reducedMotion();
   // Keep count, so the reply stays whole if motion is turned back on.
   if (instant && shown !== length) setShown(length);
+  // One loop types until it catches up. Text can arrive on every frame, so more of
+  // it only moves the target: restarting the loop each time would never type.
+  const target = useRef(length);
+  const frame = useRef<number | undefined>(undefined);
   useEffect(() => {
+    target.current = length;
     if (instant) {
+      if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+      frame.current = undefined;
       typing.current = { shown: length, speed: 0 };
       return;
     }
-    if (typing.current.shown >= length) return;
+    if (frame.current !== undefined || typing.current.shown >= length) return;
     let last: number | undefined;
     const step = (now: number) => {
-      typing.current = advance(typing.current, length, now - (last ?? now));
+      typing.current = advance(typing.current, target.current, now - (last ?? now));
       last = now;
       setShown(Math.floor(typing.current.shown));
-      if (typing.current.shown < length) frame = requestAnimationFrame(step);
+      frame.current =
+        typing.current.shown < target.current ? requestAnimationFrame(step) : undefined;
     };
-    let frame = requestAnimationFrame(step);
-    return () => {
-      cancelAnimationFrame(frame);
-    };
+    frame.current = requestAnimationFrame(step);
   }, [length, instant]);
+  useEffect(
+    () => () => {
+      if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+      frame.current = undefined;
+    },
+    [],
+  );
   const at = instant ? length : Math.min(shown, length);
   return {
     text: instant ? text : revealed(text, at, complete),
