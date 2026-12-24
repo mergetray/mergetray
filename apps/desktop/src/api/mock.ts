@@ -8897,6 +8897,82 @@ export function selectToolMenuItem(id: string): void {
 }
 
 seed();
+playLiveWorkspace();
+
+/**
+ * The browser preview's workspace keeps moving, slowly, so Happening now has
+ * something to show: a session asks for input and resumes, a second session
+ * splits off and ends, and a pull request's checks run, pass, run and fail.
+ * Off in tests, in the website's demo, with `?empty`, and with `?still`.
+ */
+function playLiveWorkspace() {
+  const params = new URLSearchParams(window.location.search);
+  if (WEBSITE_DEMO || import.meta.env.MODE === "test" || params.has("still") || params.has("empty"))
+    return;
+  const byTitle = (title: string) => streams.find((stream) => stream.title === title)?.id;
+  const search = byTitle("Search by instructor");
+  if (search !== undefined)
+    execute({
+      type: "start_session",
+      executionPolicy: { kind: "ordinary" },
+      streamId: search,
+      provider: "codex",
+      prompt: "hang Write tests for the instructor picker",
+      files: [],
+      model: null,
+      effort: null,
+    });
+  const sessionsOf = (id: string | undefined) =>
+    mockSessions.filter((m) => m.session.streamId === id);
+  const pull = mockPulls.find((pr) => pr.snapshot.state === "open");
+  const lanes = ["build", "lint", "test", "e2e"];
+  const checks = (done: number, last: "passing" | "failing") =>
+    checksOf(
+      Object.fromEntries(
+        lanes.map((lane, i) => [
+          lane,
+          i < done ? "passing" : i === lanes.length - 1 && done >= lanes.length ? last : "pending",
+        ]),
+      ),
+    );
+  const setState = (m: MockSession | undefined, state: Session["state"]) => {
+    if (m) m.session.state = state;
+  };
+  const steps: (() => void)[] = [
+    () => {
+      setState(sessionsOf(byTitle("Compare lesson packages"))[0], "waiting_for_input");
+    },
+    () => {
+      if (pull) pull.snapshot.checks = checks(1, "passing");
+    },
+    () => {
+      setState(sessionsOf(search)[1], "idle");
+    },
+    () => {
+      if (pull) pull.snapshot.checks = checks(4, "passing");
+    },
+    () => {
+      setState(sessionsOf(byTitle("Compare lesson packages"))[0], "working");
+    },
+    () => {
+      setState(sessionsOf(search)[1], "working");
+      if (pull) pull.snapshot.checks = checks(2, "failing");
+    },
+    () => {
+      if (pull) pull.snapshot.checks = checks(4, "failing");
+    },
+    () => {
+      if (pull) pull.snapshot.checks = checks(0, "passing");
+    },
+  ];
+  let next = 0;
+  setInterval(() => {
+    steps[next % steps.length]?.();
+    next += 1;
+    if (pull) pull.fetchedAt = Date.now();
+    for (const listener of listeners) listener();
+  }, 4500);
+}
 
 // The website's color-blind switch: the page tells each embedded app which
 // color vision to use, and the app follows it like its own setting.
