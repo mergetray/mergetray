@@ -57,7 +57,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0026_promote_oracle.sql"),
     include_str!("migrations/0027_pull_request_comment_states.sql"),
     include_str!("migrations/0028_reviewed_read_answers.sql"),
-    include_str!("migrations/0029_dismissed_suggestions.sql"),
+    include_str!("migrations/0029_preview_simulator.sql"),
+    include_str!("migrations/0030_dismissed_suggestions.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a

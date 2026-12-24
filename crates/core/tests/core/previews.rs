@@ -560,7 +560,11 @@ fn named_server(port: u16) -> String {
 fn wait_for_url(h: &Harness, stream: StreamId, server: ServerId) -> String {
     let mut url = String::new();
     wait_until("the server to print its address", || {
-        if let ServerState::Running { url: printed, .. } = h.server_state(stream, server) {
+        if let ServerState::Running {
+            target: mergetray_core::previews::PreviewTarget::Url { url: printed },
+            ..
+        } = h.server_state(stream, server)
+        {
             url = printed;
             true
         } else {

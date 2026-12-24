@@ -427,6 +427,12 @@ impl Action {
                 sync: true,
                 ..HUMAN
             },
+            // An agent drives only its own stream's simulator, to check native UI.
+            Action::SimulatorInput { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::ReviewStream(*stream_id),
+                ..HUMAN
+            },
             Action::StopPreview { stream_id, .. } | Action::SavePreviewSetup { stream_id, .. } => {
                 Policy {
                     stream_id: Some(*stream_id),

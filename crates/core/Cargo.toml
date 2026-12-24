@@ -37,6 +37,14 @@ required-features = ["test-fakes"]
 name = "fake-agy"
 required-features = ["test-fakes"]
 
+[[bin]]
+name = "fake-axe"
+required-features = ["test-fakes"]
+
+[[bin]]
+name = "fake-xcrun"
+required-features = ["test-fakes"]
+
 [[test]]
 name = "headless"
 required-features = ["headless", "test-fakes"]

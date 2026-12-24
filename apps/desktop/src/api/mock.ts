@@ -9,6 +9,14 @@ import type { ServerId } from "../bindings/ServerId";
 import type { ServerSpec } from "../bindings/ServerSpec";
 import type { ServerState } from "../bindings/ServerState";
 import type { StreamPreviews } from "../bindings/StreamPreviews";
+import {
+  attachMockSimulator,
+  detachMockSimulator,
+  isMockSimulatorServer,
+  mockSimulatorDevice,
+  mockSimulatorInput,
+  mockSimulatorUdid,
+} from "./mockSimulator";
 import { mockPreviewBridge } from "./mockPreviewBridge";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { CodeReview } from "../bindings/CodeReview";
@@ -363,7 +371,13 @@ function mockServerState(streamId: StreamId, server: RepositoryServer): ServerSt
   const key = previewKey(streamId, server.id);
   const running = runningPreview(streamId, server.id);
   if (running)
-    return { state: "running", terminalId: running.session.id, url: mockPreviewUrl(server.name) };
+    return {
+      state: "running",
+      terminalId: running.session.id,
+      target: isMockSimulatorServer(server.command)
+        ? { kind: "simulator", udid: mockSimulatorUdid(key) }
+        : { kind: "url", url: mockPreviewUrl(server.name) },
+    };
   if (previewOwnership.has(key))
     return {
       state: "cleanup_required",
@@ -4850,6 +4864,13 @@ function execute(action: Action, notify = true): ActionOutcome {
                   url: "",
                 },
                 { name: "Docs", command: "pnpm dev:docs", teardownCommand: "", url: "" },
+                {
+                  name: "iOS app",
+                  command:
+                    'xcodebuild -scheme App -destination id="$UDID" -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData/MergeTray-$MERGETRAY_STREAM_ID" build && xcrun simctl launch "$UDID" com.example.app && echo "MERGETRAY_PREVIEW_SIMULATOR=$UDID"',
+                  teardownCommand: 'xcrun simctl delete "MergeTray $MERGETRAY_STREAM_ID"',
+                  url: "",
+                },
               ],
             },
           });
@@ -4885,6 +4906,18 @@ function execute(action: Action, notify = true): ActionOutcome {
       }
       case "edit_page_styles":
         return fail({ kind: "invalid", message: "The browser preview can't write files." });
+      case "simulator_input": {
+        const stream = findStream(action.streamId);
+        const server = serversOf(stream.repositoryId).find((entry) => entry.id === action.serverId);
+        if (
+          !server ||
+          !runningPreview(stream.id, server.id) ||
+          !isMockSimulatorServer(server.command)
+        )
+          fail({ kind: "invalid", message: "This server isn't running in a simulator." });
+        mockSimulatorInput(mockSimulatorUdid(previewKey(stream.id, server.id)), action.input);
+        return { type: "simulator_input_sent", streamId: stream.id };
+      }
       case "stop_preview": {
         const stream = findStream(action.streamId);
         for (const server of serversOf(stream.repositoryId)) {
@@ -8462,6 +8495,18 @@ export const mockBackend: Backend = {
       };
     }),
   streamPreviews: (streamId) => delay(() => mockPreviews(streamId)),
+  simulatorDevice: (streamId, serverId) =>
+    delay(() => {
+      if (!runningPreview(streamId, serverId))
+        fail({ kind: "invalid", message: "This server isn't running in a simulator." });
+      return mockSimulatorDevice(mockSimulatorUdid(previewKey(streamId, serverId)), true);
+    }),
+  attachSimulator: (streamId, serverId, onFeed) =>
+    delay(() => attachMockSimulator(mockSimulatorUdid(previewKey(streamId, serverId)), onFeed)),
+  detachSimulator: async (token) => {
+    detachMockSimulator(token);
+    await Promise.resolve();
+  },
   inspectEnvironment: (streamId) =>
     delay(() => {
       const environment = environments.get(streamId);
@@ -8805,6 +8850,8 @@ export const mockBackend: Backend = {
         pi: "/Users/demo/.nvm/versions/node/v24.22.1/bin/pi",
         agy: "/Users/demo/.local/bin/agy",
         tailscale: "/usr/local/bin/tailscale",
+        xcrun: "/usr/bin/xcrun",
+        axe: null,
         pathEnv: "/opt/homebrew/bin:/usr/bin:/bin",
         pathSource: "fallback" as const,
         pathNote: "Browser preview: no real tools are used.",

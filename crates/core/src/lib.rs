@@ -48,6 +48,7 @@ pub mod sessions;
 pub mod settings;
 pub mod setup;
 pub mod signals;
+pub mod simulator;
 mod snooze;
 pub mod sources;
 pub mod status;

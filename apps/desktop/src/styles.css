@@ -4487,6 +4487,137 @@ button.action-summary:hover .action-chevron {
   background: var(--surface);
 }
 
+/* An iOS Simulator in its device frame, scaled to fit the stage. Sizes inside
+   are in the device's points; the frame scales them all at once. */
+.simulator-stage {
+  align-items: center;
+  justify-content: center;
+}
+
+.simulator-name {
+  flex: none;
+  padding-inline: 4px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.simulator-banner {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.simulator-device {
+  position: relative;
+  flex: none;
+  margin: auto;
+}
+
+.simulator-device-inner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+
+.simulator-bezel {
+  position: absolute;
+  user-select: none;
+  pointer-events: none;
+}
+
+.simulator-bezel-plain {
+  background: #1d1d1f;
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.12),
+    0 0 0 1px rgb(0 0 0 / 0.5);
+}
+
+.simulator-screen {
+  position: absolute;
+  overflow: hidden;
+  background: black;
+  touch-action: none;
+  outline: none;
+}
+
+.simulator-screen[data-input="on"] {
+  cursor: pointer;
+}
+
+.simulator-screen:focus-visible {
+  box-shadow: inset 0 0 0 3px var(--focus);
+}
+
+.simulator-screen > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  pointer-events: none;
+}
+
+.simulator-waiting {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  color: white;
+}
+
+/* Where a tap landed, while the next frame is on its way. */
+.simulator-ripple {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.45);
+  pointer-events: none;
+  animation: simulator-ripple 450ms ease-out forwards;
+}
+
+@keyframes simulator-ripple {
+  from {
+    transform: scale(0.4);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.2);
+    opacity: 0;
+  }
+}
+
+.simulator-hardware {
+  position: absolute;
+  padding: 0;
+  border: 0;
+  background: none;
+  transition:
+    left 160ms ease,
+    top 160ms ease;
+}
+
+.simulator-hardware:enabled {
+  cursor: pointer;
+}
+
+.simulator-hardware > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .simulator-ripple {
+    animation: none;
+    opacity: 0;
+  }
+
+  .simulator-hardware {
+    transition: none;
+  }
+}
+
 .sessions-head {
   container: sessions-head / inline-size;
   display: flex;
