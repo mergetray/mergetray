@@ -73,6 +73,8 @@ function useTypeOn(text: string, complete: boolean) {
   // Text that was there first must not fade in again as more is typed after it.
   const [fresh] = useState(length === 0);
   const instant = reducedMotion();
+  // Keep count, so the reply stays whole if motion is turned back on.
+  if (instant && shown !== length) setShown(length);
   // One loop types until it catches up. Text can arrive on every frame, so more of
   // it only moves the target: restarting the loop each time would never type.
   const target = useRef(length);
@@ -80,6 +82,8 @@ function useTypeOn(text: string, complete: boolean) {
   useEffect(() => {
     target.current = length;
     if (instant) {
+      if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+      frame.current = undefined;
       typing.current = { shown: length, speed: 0 };
       return;
     }

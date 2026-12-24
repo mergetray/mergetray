@@ -6,6 +6,7 @@ import {
   MIN_DOCK_WIDTH,
   loadDock,
   maxDockWidth,
+  maxSidebarWidth,
   saveDockOpen,
   saveDockSide,
   saveDockWidth,
@@ -40,5 +41,19 @@ describe("oracleDock", () => {
     expect(maxDockWidth(1280, 264)).toBe(616);
     expect(maxDockWidth(2400, 264)).toBe(720);
     expect(maxDockWidth(960, 560)).toBe(MIN_DOCK_WIDTH);
+  });
+
+  it("narrows the sidebar before the view gets too narrow to use", () => {
+    for (const windowWidth of [960, 1100, 1280, 1600]) {
+      for (const sidebar of [0, 208, 264, 400, 560]) {
+        const dock = maxDockWidth(windowWidth, sidebar);
+        const shown = Math.min(sidebar, maxSidebarWidth(windowWidth, dock));
+        expect(windowWidth - dock - shown).toBeGreaterThanOrEqual(320);
+      }
+    }
+    // With room to spare, the sidebar keeps its width.
+    expect(maxSidebarWidth(1600, 400)).toBe(560);
+    // Zoomed far in, it stops at its own minimum.
+    expect(maxSidebarWidth(700, 360)).toBe(208);
   });
 });

@@ -85,6 +85,8 @@ text_enum!(
         /// No agent has reviewed your pull request's head: never, or not
         /// since the last push.
         PrAgentReviewNeeded => "pr_agent_review_needed",
+        /// No checks have started on your pull request and merging is blocked.
+        PrChecksNotStarted => "pr_checks_not_started",
         /// Checks are running on your pull request.
         PrChecksPending => "pr_checks_pending",
         /// You pushed fixes; reviewers haven't looked again yet.
@@ -190,7 +192,7 @@ impl RuleId {
             // review starts.
             Self::AgentReviewFailed | Self::AgentReviewFinished => 15,
             Self::PrAgentReviewNeeded | Self::PrAgentReReviewNeeded => 16,
-            Self::PrChecksPending => 17,
+            Self::PrChecksNotStarted | Self::PrChecksPending => 17,
             Self::PrAwaitingReReview => 18,
             Self::PrAutoMerge | Self::PrMergeQueued => 19,
             Self::PrReadyToMerge => 20,
@@ -838,6 +840,8 @@ fn merge_blocker(pr: &PullRequestSnapshot) -> Option<String> {
         "Changes were requested"
     } else if pr.review_decision == Some(ReviewDecision::ReviewRequired) {
         "It needs an approving review"
+    } else if checks_not_started(pr) {
+        "Checks haven't run yet"
     } else {
         "GitHub can't merge it yet"
     };
@@ -1544,6 +1548,22 @@ pub(crate) fn can_merge_when_ready(pr: &PullRequestSnapshot) -> bool {
         && pr.checks.state == ChecksState::Pending
 }
 
+/// Merging is blocked on GitHub even though mergeability is known, no review
+/// threads or reviews are blocking, and no checks have reported yet.
+fn checks_not_started(pr: &PullRequestSnapshot) -> bool {
+    pr.state == PullRequestState::Open
+        && !pr.is_draft
+        && !pr.in_merge_queue
+        && pr.mergeable == Mergeability::Mergeable
+        && pr.checks.state == ChecksState::None
+        && pr.merge_state == "blocked"
+        && pr.unresolved_threads == 0
+        && !matches!(
+            pr.review_decision,
+            Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+        )
+}
+
 /// Your own pull request: fix what blocks it, then merge it.
 /// `fixed`: open threads for agent comments already closed here.
 fn your_pull_request_rules(
@@ -1672,6 +1692,16 @@ fn your_pr_review_and_merge_rules(
             target.clone(),
         ));
     }
+    let needs_checks_started =
+        !flags.changes_requested && !flags.base_blocks && checks_not_started(pr);
+    if needs_checks_started {
+        out.push(result(
+            NeedsYou,
+            format!("Start checks on #{n}"),
+            RuleId::PrChecksNotStarted,
+            target.clone(),
+        ));
+    }
     if flags.changes_pushed {
         out.push(result(
             Waiting,
@@ -1722,6 +1752,7 @@ fn your_pr_review_and_merge_rules(
         && !flags.approved
         && !flags.changes_requested
         && pr.checks.state != ChecksState::Pending
+        && !needs_checks_started
         && !can_merge(pr)
     {
         out.push(result(
@@ -4763,5 +4794,216 @@ mod tests {
         assert_eq!(r.category, ReadinessCategory::Quiet);
         assert_eq!(r.rule, RuleId::PrNotYours);
         assert_eq!(s.group, Some(InboxGroup::Idle));
+    }
+
+    #[test]
+    fn checks_not_started_needs_you_instead_of_waiting_for_merge_eligibility() {
+        use crate::status::{InboxGroup, Responsibility};
+
+        let no_checks = ChecksSummary {
+            state: ChecksState::None,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+            failing: Vec::new(),
+            runs: Vec::new(),
+        };
+        let blocked_without_checks = PullRequestSnapshot {
+            approved_by: vec!["ana".to_owned()],
+            review_decision: Some(ReviewDecision::Approved),
+            mergeable: Mergeability::Mergeable,
+            merge_state: "blocked".to_owned(),
+            checks: no_checks.clone(),
+            ..pr(44)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&blocked_without_checks];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrChecksNotStarted);
+        assert_eq!(r.next_action, "Start checks on #44");
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+        assert!(s.pending_actions.iter().any(|action| {
+            action.rule == RuleId::PrChecksNotStarted && action.responsible == Responsibility::You
+        }));
+        assert_eq!(
+            r.actions
+                .last()
+                .and_then(|step| step.unavailable.as_deref()),
+            Some("Checks haven't run yet")
+        );
+
+        // Repos without required reviews shouldn't also suggest requesting review.
+        let no_review_required = PullRequestSnapshot {
+            approved_by: Vec::new(),
+            review_decision: None,
+            ..blocked_without_checks.clone()
+        };
+        f.pull_requests = vec![&no_review_required];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: no_review_required.head_sha.clone(),
+            approved: true,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.rule, RuleId::PrChecksNotStarted);
+        assert!(
+            s.pending_actions
+                .iter()
+                .all(|action| action.rule != RuleId::PrReviewNotRequested)
+        );
+
+        // Unreviewed PR with no required review still prioritizes agent review over starting checks.
+        f.agent_review = None;
+        assert_eq!(evaluate(&f).rule, RuleId::PrAgentReviewNeeded);
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: no_review_required.head_sha.clone(),
+            approved: true,
+        });
+
+        // Once checks begin running, the stream returns to Waiting on checks.
+        let checks_running = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                pending: 1,
+                ..no_checks.clone()
+            },
+            ..blocked_without_checks.clone()
+        };
+        f.pull_requests = vec![&checks_running];
+        let r = evaluate(&f);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrChecksPending);
+
+        // Working session suppresses it in the header while keeping it in pending_actions.
+        f.pull_requests = vec![&blocked_without_checks];
+        f.sessions = vec![session(SessionState::Working, 0)];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.rule, RuleId::SessionWorking);
+        assert!(
+            s.pending_actions
+                .iter()
+                .any(|action| action.rule == RuleId::PrChecksNotStarted)
+        );
+        f.sessions.clear();
+
+        // Snoozed and Done override it.
+        f.attention = Attention::Snoozed;
+        assert_eq!(evaluate(&f).rule, RuleId::Snoozed);
+        f.attention = Attention::Done;
+        assert_eq!(evaluate(&f).rule, RuleId::Done);
+    }
+
+    #[test]
+    fn checks_not_started_respects_boundaries() {
+        let no_checks = ChecksSummary {
+            state: ChecksState::None,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+            failing: Vec::new(),
+            runs: Vec::new(),
+        };
+        let base_pr = PullRequestSnapshot {
+            approved_by: vec!["ana".to_owned()],
+            review_decision: Some(ReviewDecision::Approved),
+            mergeable: Mergeability::Mergeable,
+            merge_state: "blocked".to_owned(),
+            checks: no_checks.clone(),
+            ..pr(45)
+        };
+
+        // GitHub still computing mergeability stays Waiting (PrMergeBlocked).
+        let unknown_mergeable = PullRequestSnapshot {
+            mergeable: Mergeability::Unknown,
+            ..base_pr.clone()
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&unknown_mergeable];
+        assert_eq!(evaluate(&f).rule, RuleId::PrMergeBlocked);
+
+        let unknown_state = PullRequestSnapshot {
+            merge_state: "unknown".to_owned(),
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&unknown_state];
+        assert_eq!(evaluate(&f).rule, RuleId::PrMergeBlocked);
+
+        // Behind base stays Waiting (PrMergeBlocked).
+        let behind = PullRequestSnapshot {
+            merge_state: "behind".to_owned(),
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&behind];
+        assert_eq!(evaluate(&f).rule, RuleId::PrMergeBlocked);
+
+        // Passing checks with blocked merge_state stays Waiting (PrMergeBlocked).
+        let passing_blocked = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Passing,
+                passed: 1,
+                ..no_checks.clone()
+            },
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&passing_blocked];
+        assert_eq!(evaluate(&f).rule, RuleId::PrMergeBlocked);
+
+        // Review required without CI stays PrReviewNotRequested (not checks not started).
+        let review_required = PullRequestSnapshot {
+            approved_by: Vec::new(),
+            review_decision: Some(ReviewDecision::ReviewRequired),
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&review_required];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: review_required.head_sha.clone(),
+            approved: true,
+        });
+        assert_eq!(evaluate(&f).rule, RuleId::PrReviewNotRequested);
+
+        // Clean PR with no checks is ready to merge.
+        let clean_no_checks = PullRequestSnapshot {
+            merge_state: "clean".to_owned(),
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&clean_no_checks];
+        assert_eq!(evaluate(&f).rule, RuleId::PrReadyToMerge);
+
+        // Stacked PR whose base PR hasn't merged yet waits on the base PR.
+        f.pull_requests = vec![&base_pr];
+        f.base_pull_request = Some((10, PullRequestState::Open));
+        assert_eq!(evaluate(&f).rule, RuleId::PrBaseNotMerged);
+        f.base_pull_request = None;
+
+        // Conflicts outrank unstarted checks.
+        let conflicting = PullRequestSnapshot {
+            mergeable: Mergeability::Conflicting,
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&conflicting];
+        assert_eq!(evaluate(&f).rule, RuleId::PrConflicts);
+
+        // Open review threads can themselves cause merge_state == "blocked"
+        // (conversation resolution required), so don't report unstarted checks.
+        let open_thread = PullRequestSnapshot {
+            unresolved_threads: 1,
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&open_thread];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.rule, RuleId::PrReviewCommentsOpen);
+        assert!(
+            s.pending_actions
+                .iter()
+                .all(|action| action.rule != RuleId::PrChecksNotStarted)
+        );
+        assert_ne!(
+            merge_blocker(&open_thread).as_deref(),
+            Some("Checks haven't run yet")
+        );
     }
 }

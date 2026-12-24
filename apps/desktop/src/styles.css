@@ -9123,8 +9123,16 @@ button.overview-context:hover {
 }
 
 .doc-prop-key {
+  flex: none;
   color: var(--text-muted);
   font-size: 12px;
+}
+
+.doc-prop-parent {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
 }
 
 @layer utilities {
@@ -9147,6 +9155,18 @@ button.overview-context:hover {
   .doc-prop-empty button[aria-haspopup="menu"],
   .doc-prop-empty.doc-prop-button button {
     color: var(--text-muted) !important;
+  }
+
+  /* The parent: its title opens it, the pencil changes it. */
+  .doc-prop-link {
+    color: var(--link) !important;
+    font-size: 12.5px !important;
+  }
+
+  .doc-prop-parent button[aria-haspopup="menu"] {
+    width: 24px;
+    padding: 0 !important;
+    color: var(--text-muted);
   }
 }
 
@@ -16007,6 +16027,12 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-session-host .session-pending ~ .composer textarea {
   max-height: calc(var(--oracle-height) * 0.15);
+}
+
+/* Attached files scroll once they'd crowd out the draft or push the composer off the chat. */
+.oracle-flyout .session-files {
+  max-height: max(28px, calc(var(--oracle-height) * 0.16));
+  overflow-y: auto;
 }
 
 /* Under Dingus near the top of the window, a new chat has no room for the menu above it. */

@@ -2,6 +2,7 @@
  * Dingus docked at the window's left or right edge, outside the sidebar and the streams. A
  * convenience only: it lives in browser storage and falls back to floating.
  */
+import { MAX_SIDEBAR_WIDTH, clampSidebarWidth } from "./sidebarWidth";
 import { forgetStored, readStored, writeStored } from "./storage";
 
 const SIDE_KEY = "mergetray.oracleDock";
@@ -16,6 +17,8 @@ export const MIN_DOCK_WIDTH = 360;
 const MAX_DOCK_WIDTH = 720;
 /** What the dock leaves for the app, besides the sidebar. */
 const MIN_MAIN_WIDTH = 400;
+/** What the sidebar leaves for the view, when even the narrowest dock is a squeeze. */
+const LEAST_MAIN_WIDTH = 320;
 
 /** The widest the dock can be in this window, never below its minimum. */
 export function maxDockWidth(windowWidth: number, sidebarWidth: number): number {
@@ -23,6 +26,11 @@ export function maxDockWidth(windowWidth: number, sidebarWidth: number): number 
     MIN_DOCK_WIDTH,
     Math.min(MAX_DOCK_WIDTH, windowWidth - sidebarWidth - MIN_MAIN_WIDTH),
   );
+}
+
+/** The widest the sidebar can be beside an open dock: it narrows before the view gets unusable. */
+export function maxSidebarWidth(windowWidth: number, dockWidth: number): number {
+  return Math.min(MAX_SIDEBAR_WIDTH, clampSidebarWidth(windowWidth - dockWidth - LEAST_MAIN_WIDTH));
 }
 
 export function loadDock(): { side: DockSide | null; width: number; open: boolean } {

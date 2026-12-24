@@ -24,16 +24,22 @@ vi.mock("../api", () => ({
     detachSession: vi.fn(),
   },
 }));
-vi.mock("../api/queries", async (original) => ({
-  ...(await original<typeof import("../api/queries")>()),
-  useSessionDetail: () => ({
+/** Read the session from the query cache, as the app does, rather than from `detail`. */
+let fromCache = false;
+vi.mock("../api/queries", async (original) => {
+  const queries = await original<typeof import("../api/queries")>();
+  const fixture = () => ({
     data: { ...detail },
     isSuccess: true,
     isPending: false,
     isError: false,
-  }),
-  useDispatch: () => ({ mutate, mutateAsync, isPending: false }),
-}));
+  });
+  return {
+    ...queries,
+    useSessionDetail: (id: string) => (fromCache ? queries.useSessionDetail(id) : fixture()),
+    useDispatch: () => ({ mutate, mutateAsync, isPending: false }),
+  };
+});
 const composerRender = vi.fn(() => null);
 let composer: ComponentProps<typeof SessionComposer>;
 vi.mock("./SessionComposer", () => ({
@@ -177,6 +183,7 @@ afterEach(async () => {
   mutateAsync.mockReset();
   composerRender.mockClear();
   onSessionEvent = undefined;
+  fromCache = false;
   localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -305,6 +312,29 @@ it("slides down to the latest message, even as more arrives, then follows", asyn
     resize(scroller);
   });
   expect(top).toBe(1200);
+});
+
+it("slides to the latest message where the page scrolls smoothly", async () => {
+  const play = stubFrames();
+  await update(() => {
+    scroll(100);
+  });
+  // `scroll-behavior: smooth`: a plain write only starts moving, and an instant one lands.
+  const jump = (value: number) => {
+    top = Math.max(0, Math.min(value, height - 400));
+  };
+  vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(() => undefined);
+  vi.spyOn(HTMLElement.prototype, "scrollTo").mockImplementation((to: unknown) => {
+    if (typeof to !== "object" || to === null || !("behavior" in to && "top" in to)) return;
+    if (to.behavior === "instant") jump(Number(to.top));
+  });
+  await clickLatest();
+  await play(1000);
+  await play(1150);
+  expect(top).toBeGreaterThan(100);
+  await play(5000);
+  expect(top).toBe(600);
+  expect(host.querySelector(".jump-latest")).toBeNull();
 });
 
 it("stops sliding to the latest message when the reader scrolls", async () => {
@@ -953,24 +983,29 @@ it("hides the typing dots while a chat waits on the person", async () => {
   expect(host.querySelector(".chat-dots")).toBeNull();
 });
 
-it("records a finished message before dropping its live text", async () => {
+it("keeps a finished message on screen as its record replaces its live text", async () => {
   startTurn();
   await update(() => {
     root.unmount();
   });
-  const client = new QueryClient();
-  const key = queryKeys.session("session");
-  client.setQueryData(key, detail);
+  fromCache = true;
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  client.setQueryData(queryKeys.session("session"), { ...detail });
   const play = stubFrames();
   await mountSession(undefined, client);
   await update(() => onSessionEvent?.({ type: "agent_delta", itemId: "message", delta: "Hello" }));
   await play(16);
+  const shown = () =>
+    [...host.querySelectorAll(".message")].filter((node) => node.textContent.includes("Hello"));
+  expect(shown()).toHaveLength(1);
+  expect(host.querySelector(".message-streaming")).not.toBeNull();
   act(() => {
     onSessionEvent?.({ type: "item_completed", record: reply("Hello") });
   });
-  expect(client.getQueryData<SessionDetail>(key)?.items).toHaveLength(2);
-  expect(host.querySelector(".message-streaming")).not.toBeNull();
+  // The live text stays until the view has the record.
+  expect(shown()).toHaveLength(1);
   await update(() => undefined);
   expect(host.querySelector(".message-streaming")).toBeNull();
+  expect(shown()).toHaveLength(1);
   client.clear();
 });

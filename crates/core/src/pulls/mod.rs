@@ -25,6 +25,7 @@ use crate::error::CoreError;
 use crate::ids::{PullRequestId, StreamId};
 use crate::time::Timestamp;
 
+pub use crate::domain::MergeMethod;
 pub use actions::SyncReport;
 pub(crate) use actions::SyncSchedule;
 pub(crate) use draft::{
@@ -242,34 +243,6 @@ pub struct ReviewThread {
     /// The last three lines of the diff it's on, ending at its line.
     #[serde(default)]
     pub diff_hunk: String,
-}
-
-/// How GitHub merges a pull request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum MergeMethod {
-    /// A merge commit.
-    Merge,
-    Squash,
-    Rebase,
-}
-
-impl MergeMethod {
-    /// In GitHub's order, which is also the order to fall back in.
-    pub const ALL: [Self; 3] = [Self::Merge, Self::Squash, Self::Rebase];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Merge => "merge",
-            Self::Squash => "squash",
-            Self::Rebase => "rebase",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|method| method.name() == name)
-    }
 }
 
 /// The merge methods a repository allows, and the one Merge uses unless you

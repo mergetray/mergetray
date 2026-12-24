@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use self::process::PiProcess;
+use self::process::{PiError, PiProcess};
 use crate::error::CoreError;
 use crate::sessions::{ApprovalDecision, Session};
 
@@ -87,6 +87,28 @@ pub(crate) fn arguments(
         args.push(effort.clone());
     }
     args
+}
+
+/// What to do when Pi refuses a prompt over sign-in. Pi's own advice is to run
+/// `/login`, which only works in its terminal app.
+pub(crate) fn prompt_error(error: PiError) -> PiError {
+    let PiError::Refused(message) = &error else {
+        return error;
+    };
+    if !message.contains("/login") {
+        return error;
+    }
+    if message.starts_with("Authentication failed for") {
+        return PiError::Refused(format!(
+            "Pi's sign-in was rejected. On the computer running this stream, run `pi` in a \
+             terminal and use /login there, then send your message again. ({message})"
+        ));
+    }
+    // Without a sign-in Pi starts with no model, and keeps none for the session.
+    PiError::Refused(format!(
+        "Pi isn't signed in to a model provider. On the computer running this stream, run `pi` in \
+         a terminal and use /login there, then start a new session. ({message})"
+    ))
 }
 
 /// The extension's settings.
