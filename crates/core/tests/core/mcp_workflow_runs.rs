@@ -706,7 +706,7 @@ fn attached_stream_workflow_start_stop_and_retry_under_default_settings() {
         let _pass = h.core.run_workflows();
         let runs = h.core.stream_runs(child2).unwrap();
         let current = &runs[0];
-        current.state == StreamRunState::Running
+        current.state() == StreamRunState::Running
             && current.steps.last().and_then(|s| s.session_id).is_some()
     });
     let build_session = h.core.stream_runs(child2).unwrap()[0]
@@ -755,7 +755,7 @@ fn attached_stream_workflow_start_stop_and_retry_under_default_settings() {
         let _pass = h.core.run_workflows();
         let runs = h.core.stream_runs(child2).unwrap();
         let current = &runs[0];
-        current.state == StreamRunState::Running && current.steps.len() >= 2
+        current.state() == StreamRunState::Running && current.steps.len() >= 2
     });
     // While the retried build step is running, requesting another attached workflow queues a switch explicitly.
     let queued_switch = body(&tool(
@@ -1386,7 +1386,7 @@ fn workflow_run_security_boundaries_cover_saved_tasks_default_agent_launch_time_
         .unwrap();
     wait_until("codex build step running", || {
         let _pass = h.core.run_workflows();
-        h.core.stream_runs(child).unwrap()[0].state == StreamRunState::Running
+        h.core.stream_runs(child).unwrap()[0].state() == StreamRunState::Running
     });
     let _human_stopped = h
         .dispatch(Action::StopStreamRun {
@@ -2084,7 +2084,7 @@ fn build_it_handoff_and_followup_enforce_actor_launch_access_and_caller_retry_hi
         .unwrap();
     wait_until("switch_child build running", || {
         let _p = h.core.run_workflows();
-        h.core.stream_runs(switch_child).unwrap()[0].state == StreamRunState::Running
+        h.core.stream_runs(switch_child).unwrap()[0].state() == StreamRunState::Running
     });
     let cur = h.core.workflow(att_id).unwrap().workflow;
     let mut rev2_def = cur.definition;
@@ -2129,7 +2129,7 @@ fn build_it_handoff_and_followup_enforce_actor_launch_access_and_caller_retry_hi
         .unwrap();
     wait_until("outside build running", || {
         let _p = h.core.run_workflows();
-        h.core.stream_runs(outside).unwrap()[0].state == StreamRunState::Running
+        h.core.stream_runs(outside).unwrap()[0].state() == StreamRunState::Running
     });
     let _stop_out = h
         .dispatch(Action::StopStreamRun { run_id: out_run.id })
@@ -2205,11 +2205,8 @@ fn build_it_handoff_and_followup_enforce_actor_launch_access_and_caller_retry_hi
                 .unwrap()
                 .first()
                 .is_some_and(|sr| {
-                    sr.state == StreamRunState::NeedsYou
-                        && sr
-                            .detail
-                            .as_deref()
-                            .is_some_and(|d| d.contains("Full access"))
+                    sr.state() == StreamRunState::NeedsYou
+                        && sr.detail().is_some_and(|d| d.contains("Full access"))
                 })
         },
     );

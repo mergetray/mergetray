@@ -10,7 +10,10 @@ import {
 } from "../lib/tree";
 import { useMutation } from "@tanstack/react-query";
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import { repositoryName } from "../lib/repository";
+import { repositoryName, repositoryWeaveKey } from "../lib/repository";
+import { offlineDeviceName, remoteDeviceIdOf, streamDeviceLabel } from "../lib/devices";
+import type { DeviceId } from "../bindings/DeviceId";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { StreamId } from "../bindings/StreamId";
@@ -62,6 +65,12 @@ interface HomeProps {
   state: OverviewState;
   onStateChange: (state: OverviewState) => void;
   repositories: RepositoryView[];
+  /** Local-only repositories for the Welcome onboarding screen; defaults to `repositories`. */
+  localRepositories?: RepositoryView[];
+  /** This machine's device ID, for labelling non-local streams. */
+  localDeviceId?: DeviceId;
+  /** Live remote connection states, for dimmed offline rows. */
+  remoteConnections?: readonly RemoteHostConnectionStatus[];
   streams: StreamSummary[];
   streamsLoading?: boolean;
   onSelectStream: (id: StreamId) => void;
@@ -107,6 +116,9 @@ export function Home({
   state,
   onStateChange,
   repositories,
+  localRepositories,
+  localDeviceId,
+  remoteConnections = [],
   streams,
   streamsLoading = false,
   onSelectStream,
@@ -149,9 +161,29 @@ export function Home({
     ),
   );
   if (liveRetained.length !== retained.length) setRetained(liveRetained);
-  const scoped = streams.filter(
-    (s) => repository === "all" || s.stream.repositoryId === repository,
+  const repoKeyById = useMemo(
+    () =>
+      new Map(
+        repositories.map((view) => [view.repository.id, repositoryWeaveKey(view.repository)]),
+      ),
+    [repositories],
   );
+  const repositoryOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const view of repositories) {
+      const key = repositoryWeaveKey(view.repository);
+      if (!seen.has(key)) seen.set(key, repositoryName(view.repository));
+    }
+    return [...seen.entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([value, label]) => ({ value, label }));
+  }, [repositories]);
+  const scoped = streams.filter((s) => {
+    if (repository === "all") return true;
+    const id = s.stream.repositoryId;
+    if (id === null) return false;
+    return id === repository || repoKeyById.get(id) === repository;
+  });
   const query = search.trim().toLowerCase();
   const commonMatching = scoped.filter((s) => {
     const pr = s.status.pullRequest;
@@ -267,7 +299,7 @@ export function Home({
           </div>
         )}
         <Welcome
-          repositories={repositories}
+          repositories={localRepositories ?? repositories}
           onRegisterRepository={onRegisterRepository}
           onNewStream={onNewStream}
           creatingStream={creatingStream}
@@ -376,13 +408,7 @@ export function Home({
               label="Repository scope"
               value={repository}
               onChange={set("repository")}
-              options={[
-                { value: "all", label: "All repositories" },
-                ...repositories.map((r) => ({
-                  value: r.repository.id,
-                  label: repositoryName(r.repository),
-                })),
-              ]}
+              options={[{ value: "all", label: "All repositories" }, ...repositoryOptions]}
             />
             <TextInput
               type="search"
@@ -540,7 +566,13 @@ export function Home({
         <EmptyState title="No matching streams with pull requests." />
       )}
       {mode === "team" ? (
-        <OverviewPulls streams={team} teamOnly onSelectStream={onSelectStream} />
+        <OverviewPulls
+          streams={team}
+          teamOnly
+          localDeviceId={localDeviceId}
+          remoteConnections={remoteConnections}
+          onSelectStream={onSelectStream}
+        />
       ) : (
         groups.map((group) => (
           <div className="overview-card" key={group.value}>
@@ -553,6 +585,8 @@ export function Home({
                   rows={group.rows}
                   streams={streams}
                   repositories={repositories}
+                  localDeviceId={localDeviceId}
+                  remoteConnections={remoteConnections}
                   onSelectStream={onSelectStream}
                   onOpenSource={onOpenSource}
                   onRead={(summary) => {
@@ -643,12 +677,16 @@ function OverviewTable({
   rows,
   streams,
   repositories,
+  localDeviceId,
+  remoteConnections,
   onSelectStream,
   onOpenSource,
   onRead,
 }: Pick<HomeProps, "streams" | "repositories" | "onSelectStream" | "onOpenSource"> & {
   mode: Mode;
   rows: StreamSummary[];
+  localDeviceId: DeviceId | undefined;
+  remoteConnections: readonly RemoteHostConnectionStatus[];
   onRead: (summary: StreamSummary) => void;
 }) {
   const dispatch = useDispatch();
@@ -664,9 +702,16 @@ function OverviewTable({
     mutationFn: async (summary: StreamSummary) => {
       const unread = summary.status.unreadSources;
       if (unread.length > 0 && summary.status.group === "needs_you") onRead(summary);
+      const remoteDeviceId = remoteDeviceIdOf(summary.deviceId, localDeviceId);
       const latest =
         unread.length === 0
-          ? latestReadSource((await backend.streamDetail(summary.stream.id)).readSources)
+          ? latestReadSource(
+              (
+                await (remoteDeviceId === undefined
+                  ? backend.streamDetail(summary.stream.id)
+                  : backend.streamDetail(summary.stream.id, remoteDeviceId))
+              ).readSources,
+            )
           : undefined;
       const sources = unread.length > 0 ? unread : latest ? [latest] : [];
       if (sources.length === 0)
@@ -703,17 +748,23 @@ function OverviewTable({
           <tbody>
             {rows.map((summary) => {
               const { stream, status } = summary;
-              const unread = status.unreadSources.length > 0;
+              const deviceLabel = streamDeviceLabel(summary, localDeviceId, remoteConnections);
+              const offlineDevice = offlineDeviceName(summary, localDeviceId, remoteConnections);
+              const offline = offlineDevice !== null;
+              const offlineLabel = offline ? `${offlineDevice} is offline` : null;
+              const unread = !offline && status.unreadSources.length > 0;
               const snooze = status.snooze.effective;
               const parent =
                 stream.parentId === null ? undefined : streamsById.get(stream.parentId);
               const place = `${parent ? `${parent.stream.title} › ` : ""}${repositoryOf(repositories, stream.repositoryId)}`;
-              const next = nextMoveOf(summary);
+              const next = offline ? null : nextMoveOf(summary);
               const wakes = mode === "snoozed" ? wakesText(status.snooze, stream.id) : "";
-              const working = status.execution
-                .filter((s) => s.state === "working" || s.state === "starting")
-                .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
-                .join(", ");
+              const working = offline
+                ? ""
+                : status.execution
+                    .filter((s) => s.state === "working" || s.state === "starting")
+                    .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
+                    .join(", ");
               const timestamp =
                 mode === "done"
                   ? status.lifecycle.changedAt
@@ -721,11 +772,19 @@ function OverviewTable({
                     ? (snooze?.snoozedAt ?? null)
                     : summary.lastActivityAt;
               return (
-                <tr key={stream.id} className={unread ? "overview-unread" : "overview-read"}>
+                <tr
+                  key={stream.id}
+                  className={[
+                    unread ? "overview-unread" : "overview-read",
+                    offline && "overview-offline",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                >
                   <td>
                     <div className="overview-title">
                       <span className="overview-marker">
-                        {mode === "inbox" && status.group === "needs_you" ? (
+                        {!offline && mode === "inbox" && status.group === "needs_you" ? (
                           <StatusDot tone="warning" pulse={isAwaitingInput(status)} />
                         ) : (
                           unread && <span className="overview-unread-dot" aria-hidden="true" />
@@ -746,6 +805,14 @@ function OverviewTable({
                       >
                         <span className="overview-line">{stream.title}</span>
                       </button>
+                      {deviceLabel !== null && (
+                        <Chip
+                          className="overview-device"
+                          title={offlineLabel ?? `On ${deviceLabel}`}
+                        >
+                          {deviceLabel}
+                        </Chip>
+                      )}
                       {stream.note !== null && <NoteIcon />}
                       {status.lifecycle.state === "done" && <Badge>Archived</Badge>}
                       {mode === "pr" && status.lifecycle.state === "open" && snooze !== null && (
@@ -757,7 +824,14 @@ function OverviewTable({
                     </div>
                   </td>
                   <td>
-                    {mode === "snoozed" ? (
+                    {offlineLabel !== null ? (
+                      <div
+                        className="overview-context overview-line overview-next-content overview-offline-note"
+                        title={offlineLabel}
+                      >
+                        {offlineLabel}
+                      </div>
+                    ) : mode === "snoozed" ? (
                       <div className="overview-line overview-next-content" title={wakes}>
                         {wakes}
                       </div>

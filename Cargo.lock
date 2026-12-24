@@ -2399,9 +2399,10 @@ dependencies = [
  "jsonschema",
  "libproc",
  "mergetray-core",
+ "mergetray-tools",
+ "mergetray-types",
  "nix 0.32.0",
  "portable-pty",
- "rlimit",
  "rusqlite",
  "rustix",
  "serde",
@@ -2421,7 +2422,6 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
- "wait-timeout",
 ]
 
 [[package]]
@@ -2446,6 +2446,36 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "mergetray-tools"
+version = "0.1.0"
+dependencies = [
+ "libproc",
+ "mergetray-tools",
+ "mergetray-types",
+ "rlimit",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "ts-rs",
+ "wait-timeout",
+]
+
+[[package]]
+name = "mergetray-types"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "ts-rs",
+ "uuid",
 ]
 
 [[package]]

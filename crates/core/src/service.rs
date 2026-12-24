@@ -173,7 +173,7 @@ pub struct Core {
     pub(crate) device_id: DeviceId,
     pub(crate) action_gate: RwLock<()>,
     pub(crate) updates: Mutex<crate::updates::UpdateStatus>,
-    pub(crate) update_check: Mutex<Option<Timestamp>>,
+    pub(crate) update_check: Mutex<Option<(Timestamp, crate::settings::UpdateChannel)>>,
     pub(crate) deps: CoreDeps,
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) codex: CodexServer,
@@ -198,6 +198,8 @@ pub struct Core {
     pub(crate) sync_schedule: Mutex<crate::pulls::SyncSchedule>,
     /// Serializes outbound review comment syncs, including inline and batch requests.
     pub(crate) review_comment_sync: Mutex<()>,
+    /// One style write at a time for each stream; the next one waits its turn.
+    pub(crate) style_writes: Mutex<HashMap<StreamId, Arc<Mutex<()>>>>,
     pub(crate) syncing_replies:
         Mutex<HashMap<crate::ids::ReviewReplyId, crate::ids::ReviewCommentId>>,
     /// Which pull request observation is newest, so overlapping refreshes
@@ -205,10 +207,15 @@ pub struct Core {
     pub(crate) pull_observations: crate::pulls::ObservationOrder,
     /// Cached per-stream local git probe results for fast `stream_detail` refreshes.
     pub(crate) local_git: Mutex<HashMap<StreamId, crate::stream_code::CachedGitObservation>>,
+    /// What this run last pushed to each stream's pull request, until GitHub
+    /// reports it.
+    pub(crate) pushed_heads: Mutex<HashMap<StreamId, crate::pulls::PushedHead>>,
     /// GitHub avatars fetched this run, for the pull request page.
     pub(crate) avatars: Mutex<crate::pulls::AvatarCache>,
     /// Images in pull request comments fetched this run.
     pub(crate) comment_images: Mutex<crate::pulls::CommentImageCache>,
+    /// What Claude Code's model aliases last meant, for when it can't say.
+    pub(crate) claude_models: crate::sessions::claude::KnownModels,
     stopping: AtomicBool,
     terminal_events: Sender<TerminalMessage>,
     terminal_persister: Mutex<Option<thread::JoinHandle<()>>>,
@@ -275,6 +282,39 @@ fn compose_change_notifier(
         }
         hub.notify_state_changed();
     }))
+}
+
+/// Ends what a previous run left going when it quit or crashed.
+fn settle_previous_run(conn: &mut Connection, now: Timestamp) -> Result<(), CoreError> {
+    let interrupted = db::fail_interrupted_actions(conn, now)?;
+    if interrupted > 0 {
+        tracing::warn!(
+            interrupted,
+            "marked actions from a previous run as interrupted"
+        );
+    }
+    let orphaned_sessions =
+        session_store::interrupt_active_sessions(conn, now, APP_QUIT_WHILE_WORKING)?;
+    if orphaned_sessions > 0 {
+        tracing::warn!(
+            orphaned_sessions,
+            "marked sessions from a previous run as interrupted"
+        );
+    }
+    let held_messages = session_store::hold_interrupted_sends(conn)?;
+    if held_messages > 0 {
+        tracing::warn!(
+            held_messages,
+            "held queued messages a previous run was sending"
+        );
+    }
+    crate::workflows::runs::recover(conn, now)?;
+    crate::workflows::attached::recover(conn, now)?;
+    let orphaned = db::end_orphaned_terminals(conn, now)?;
+    if orphaned > 0 {
+        tracing::warn!(orphaned, "marked terminals from a previous run as ended");
+    }
+    Ok(())
 }
 
 fn prepare_private_folders(deps: &CoreDeps, owned: bool) {
@@ -347,27 +387,7 @@ impl Core {
         deps.tools.enable_git_discovery(deps.shell.clone());
         let now = deps.clock.now();
         let device_id = crate::device::require_identity(&conn)?.id;
-        let interrupted = db::fail_interrupted_actions(&conn, now)?;
-        if interrupted > 0 {
-            tracing::warn!(
-                interrupted,
-                "marked actions from a previous run as interrupted"
-            );
-        }
-        let orphaned_sessions =
-            session_store::interrupt_active_sessions(&conn, now, APP_QUIT_WHILE_WORKING)?;
-        if orphaned_sessions > 0 {
-            tracing::warn!(
-                orphaned_sessions,
-                "marked sessions from a previous run as interrupted"
-            );
-        }
-        crate::workflows::runs::recover(&mut conn, now)?;
-        crate::workflows::attached::recover(&mut conn, now)?;
-        let orphaned = db::end_orphaned_terminals(&conn, now)?;
-        if orphaned > 0 {
-            tracing::warn!(orphaned, "marked terminals from a previous run as ended");
-        }
+        settle_previous_run(&mut conn, now)?;
 
         prepare_private_folders(&deps, owner.is_some());
         crate::worktrees::empty_trash_on_start(&deps.worktrees_root);
@@ -426,11 +446,14 @@ impl Core {
             viewer: Mutex::new(None),
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
             review_comment_sync: Mutex::new(()),
+            style_writes: Mutex::default(),
             syncing_replies: Mutex::default(),
             pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),
+            pushed_heads: Mutex::default(),
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             comment_images: Mutex::new(crate::pulls::CommentImageCache::default()),
+            claude_models: crate::sessions::claude::KnownModels::default(),
             runner_signal,
             sync_signal,
             event_signal,
@@ -477,6 +500,7 @@ impl Core {
             "The host is shutting down.",
         );
         self.remote_hub.notify_config_changed();
+        self.remote_hub.notify_remote_hosts_changed();
         // Agent processes belong to the app too. Record why sessions stopped
         // before the process goes, so the closing connection isn't a "failure".
         self.sessions.quitting.store(true, Ordering::SeqCst);
@@ -595,6 +619,11 @@ impl Core {
                 );
             }
             self.remote_hub.notify_config_changed();
+        } else if matches!(
+            outcome,
+            ActionOutcome::RemoteHostSaved { .. } | ActionOutcome::RemoteHostRemoved { .. }
+        ) {
+            self.remote_hub.notify_remote_hosts_changed();
         }
     }
 
@@ -781,20 +810,17 @@ impl Core {
                 repository_id,
                 launch_command,
                 checks_command,
-                preview_command,
-                preview_teardown_command,
-                preview_url,
-            } => self.set_repository_commands(
-                id,
+            } => {
+                self.set_repository_commands(id, repository_id, [&launch_command, &checks_command])
+            }
+            Action::SetRepositoryServers {
                 repository_id,
-                [
-                    &launch_command,
-                    &checks_command,
-                    &preview_command,
-                    &preview_teardown_command,
-                    &preview_url,
-                ],
-            ),
+                servers,
+            } => self.set_repository_servers(id, repository_id, &servers),
+            Action::RediscoverPreviewServers {
+                repository_id,
+                provider,
+            } => self.rediscover_preview_servers(id, actor, repository_id, provider),
             Action::SetRepositoryAgentConfigTrust {
                 repository_id,
                 trusted,
@@ -810,6 +836,7 @@ impl Core {
                 parent_id,
                 source,
                 local_checkout,
+                kind,
             } => {
                 if let Actor::Agent { session_id } = actor {
                     self.count_child_creation(session_id)?;
@@ -819,7 +846,7 @@ impl Core {
                     actor,
                     (&title, &intent),
                     (repository_id, parent_id),
-                    source,
+                    (source, kind),
                     local_checkout,
                 )
             }
@@ -890,6 +917,7 @@ impl Core {
                 stream_id,
                 work_type,
             } => self.set_work_type(id, stream_id, &work_type),
+            Action::SetStreamKind { stream_id, kind } => self.set_stream_kind(id, stream_id, kind),
             Action::CommitChanges {
                 stream_id,
                 paths,
@@ -970,6 +998,12 @@ impl Core {
                 paths,
                 complete,
             } => self.report_review_coverage(id, session_id, &paths, complete),
+            Action::EditPageStyles {
+                stream_id,
+                rule,
+                changes,
+                written,
+            } => self.edit_page_styles(id, stream_id, &rule, &changes, written.as_ref()),
             Action::StageFiles { stream_id, paths } => {
                 self.stage_files(id, stream_id, &paths, true)
             }
@@ -1054,7 +1088,9 @@ impl Core {
                 resolved,
             } => self.resolve_context_thread(id, actor, stream_id, thread_id, resolved),
             Action::DiscardStream { stream_id } => self.discard_stream(id, stream_id),
-            Action::LinkSource { stream_id, source } => self.link_source(id, stream_id, source),
+            Action::LinkSource { stream_id, source } => {
+                self.link_source(id, actor, stream_id, source)
+            }
             Action::UnlinkSource { stream_id, link_id } => {
                 self.unlink_source(id, stream_id, link_id)
             }
@@ -1092,10 +1128,17 @@ impl Core {
                 cols,
             } => self.run_repository_command(id, stream_id, command, rows, cols),
             Action::CloseTerminal { terminal_id } => self.close_terminal(id, terminal_id),
+            Action::StartPreview {
+                stream_id,
+                server_id,
+                rows,
+                cols,
+            } => self.start_preview(id, stream_id, server_id, (rows, cols)),
             Action::StopPreview {
                 stream_id,
+                server_id,
                 teardown_command,
-            } => self.stop_preview(id, stream_id, teardown_command.as_deref()),
+            } => self.stop_preview(id, stream_id, server_id, teardown_command.as_deref()),
             Action::SetUpPreview {
                 stream_id,
                 provider,
@@ -1231,7 +1274,10 @@ impl Core {
                 session_id,
                 message_id,
             } => self.cancel_queued_message(id, session_id, &message_id),
-            Action::SendQueuedMessage { session_id } => self.send_queued_message(id, session_id),
+            Action::SendQueuedMessage {
+                session_id,
+                message_id,
+            } => self.send_queued_message(id, session_id, message_id.as_deref()),
             Action::InterruptSession { session_id } => self.interrupt_session(id, session_id),
             Action::ResolveApproval {
                 approval_id,
@@ -1297,13 +1343,14 @@ impl Core {
                 provider,
                 model,
                 effort,
+                prompt,
+                files,
             } => self.start_planning(
                 id,
                 stream_id,
                 provider,
-                model.as_deref(),
-                effort.as_deref(),
-                approval_level,
+                (model.as_deref(), effort.as_deref(), approval_level),
+                (&prompt, &files),
             ),
             Action::StartStreamWork {
                 stream_id,
@@ -1327,6 +1374,23 @@ impl Core {
                     effort.as_deref(),
                     approval_level,
                     matches!(actor, Actor::Human),
+                )
+            }
+            Action::StartDelivery {
+                stream_id,
+                provider,
+                model,
+                effort,
+                approval_level,
+            } => {
+                let approval_level =
+                    self.resolve_agent_approval_level(actor, provider, approval_level)?;
+                self.start_delivery(
+                    id,
+                    actor,
+                    stream_id,
+                    provider,
+                    (model.as_deref(), effort.as_deref(), approval_level),
                 )
             }
             Action::StartIssueWork {
@@ -1367,6 +1431,20 @@ impl Core {
             Action::PruneWorktrees { repository_id } => self.prune_worktrees(id, repository_id),
             Action::CleanUpWorktrees { force } => self.clean_up_worktrees(id, actor, force),
             Action::EndSession { session_id } => self.end_session(id, session_id),
+            Action::PreparePullRequest {
+                stream_id,
+                provider,
+                model,
+                effort,
+                approval_level,
+            } => self.prepare_pull_request(
+                id,
+                stream_id,
+                provider,
+                model.as_deref(),
+                effort.as_deref(),
+                approval_level,
+            ),
             Action::CreatePullRequest {
                 stream_id,
                 title,
@@ -1571,7 +1649,8 @@ impl Core {
                 stream_id,
                 title,
                 body,
-            } => self.update_pull_request(id, stream_id, &title, &body),
+                reply_comment_ids,
+            } => self.update_pull_request(id, stream_id, &title, &body, &reply_comment_ids),
             Action::CreateAttachedWorkflow => self.create_attached_workflow(id),
             Action::CopyWorkflow { workflow_id } => self.copy_workflow(id, workflow_id),
             Action::ImportWorkflow { yaml } => self.import_workflow(id, &yaml),
@@ -1718,9 +1797,6 @@ impl Core {
             checks_command: String::new(),
             excluded_files: Vec::new(),
             merge_method: None,
-            preview_command: String::new(),
-            preview_teardown_command: String::new(),
-            preview_url: String::new(),
             preview_unavailable: String::new(),
             agent_config_trusted: None,
         };
@@ -1757,6 +1833,57 @@ impl Core {
         })
     }
 
+    /// Why a repository can't be removed right now, if anything; otherwise its
+    /// archived streams. Checked before any worktree is deleted and again in
+    /// the removal's transaction.
+    fn repository_removal_check(
+        &self,
+        conn: &Connection,
+        repository_id: RepositoryId,
+    ) -> Result<Vec<StreamId>, CoreError> {
+        let open_streams = db::open_streams_in_repository(conn, repository_id)?;
+        let (routines, workflows) = crate::workflows::store::using_repository(conn, repository_id)?;
+        if !open_streams.is_empty() || !routines.is_empty() || !workflows.is_empty() {
+            return Err(CoreError::invalid(repository_removal_blocker_message(
+                open_streams.len(),
+                &routines,
+                &workflows,
+            )));
+        }
+        if let Some(unfinished) =
+            crate::workflows::store::unfinished_run_for_repository(conn, repository_id)?
+        {
+            let message = match unfinished {
+                crate::workflows::store::UnfinishedRepositoryRun::Executing => {
+                    "A routine run is still in progress for this repository. Wait for it to finish before removing the repository."
+                }
+                crate::workflows::store::UnfinishedRepositoryRun::QueuedOrWaiting => {
+                    "A routine run is still queued or waiting for this repository. Cancel it or let it finish before removing the repository."
+                }
+            };
+            return Err(CoreError::invalid(message));
+        }
+        let archived_stream_ids = db::archived_stream_ids_in_repository(conn, repository_id)?;
+        if db::has_working_session_in_streams(conn, &archived_stream_ids)? {
+            return Err(CoreError::invalid(
+                "An agent session is still running on an archived stream in this repository. Wait for it to finish or stop it before removing the repository.",
+            ));
+        }
+        let has_running_terminal = db::has_open_terminal_in_streams(conn, &archived_stream_ids)?
+            || archived_stream_ids.iter().try_fold(
+                false,
+                |found, &stream_id| -> Result<bool, CoreError> {
+                    Ok(found || !self.terminals.running_for_stream(stream_id)?.is_empty())
+                },
+            )?;
+        if has_running_terminal {
+            return Err(CoreError::invalid(
+                "A terminal is still running on an archived stream in this repository. Close it before removing the repository.",
+            ));
+        }
+        Ok(archived_stream_ids)
+    }
+
     fn remove_repository(
         &self,
         id: ActionId,
@@ -1764,51 +1891,22 @@ impl Core {
         remove_archived_streams: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let _removing = self.begin_removing_repository(repository_id)?;
+        let repository = {
+            let conn = self.lock()?;
+            let repository = db::require_repository(&conn, repository_id)?;
+            let _archived = self.repository_removal_check(&conn, repository_id)?;
+            repository
+        };
+        // Worktrees only move to the trash here; they're deleted once the
+        // removal commits, and put back if it doesn't (say, a stream was
+        // reopened meanwhile and the check below now refuses).
+        let staged = self.stage_repository_worktrees(&repository)?;
+        let worktrees_removed = staged.count();
         let mut archived_stream_ids = Vec::new();
         let mut archived_session_ids = Vec::new();
-        let outcome = self.commit(id, |tx| {
+        let committed = self.commit(id, |tx| {
             let repository = db::require_repository(tx, repository_id)?;
-            let open_streams = db::open_streams_in_repository(tx, repository_id)?;
-            let (routines, workflows) =
-                crate::workflows::store::using_repository(tx, repository_id)?;
-            if !open_streams.is_empty() || !routines.is_empty() || !workflows.is_empty() {
-                return Err(CoreError::invalid(repository_removal_blocker_message(
-                    open_streams.len(),
-                    &routines,
-                    &workflows,
-                )));
-            }
-            if let Some(unfinished) =
-                crate::workflows::store::unfinished_run_for_repository(tx, repository_id)?
-            {
-                let message = match unfinished {
-                    crate::workflows::store::UnfinishedRepositoryRun::Executing => {
-                        "A routine run is still in progress for this repository. Wait for it to finish before removing the repository."
-                    }
-                    crate::workflows::store::UnfinishedRepositoryRun::QueuedOrWaiting => {
-                        "A routine run is still queued or waiting for this repository. Cancel it or let it finish before removing the repository."
-                    }
-                };
-                return Err(CoreError::invalid(message));
-            }
-            archived_stream_ids = db::archived_stream_ids_in_repository(tx, repository_id)?;
-            if db::has_working_session_in_streams(tx, &archived_stream_ids)? {
-                return Err(CoreError::invalid(
-                    "An agent session is still running on an archived stream in this repository. Wait for it to finish or stop it before removing the repository.",
-                ));
-            }
-            let has_running_terminal = db::has_open_terminal_in_streams(tx, &archived_stream_ids)?
-                || archived_stream_ids.iter().try_fold(
-                    false,
-                    |found, &stream_id| -> Result<bool, CoreError> {
-                        Ok(found || !self.terminals.running_for_stream(stream_id)?.is_empty())
-                    },
-                )?;
-            if has_running_terminal {
-                return Err(CoreError::invalid(
-                    "A terminal is still running on an archived stream in this repository. Close it before removing the repository.",
-                ));
-            }
+            archived_stream_ids = self.repository_removal_check(tx, repository_id)?;
             archived_session_ids = db::session_ids_for_streams(tx, &archived_stream_ids)?;
             let now = self.now();
             let archived_streams_removed = if remove_archived_streams {
@@ -1833,14 +1931,26 @@ impl Core {
                         repo: repository.repo.clone(),
                         clone_path: repository.clone_path.clone(),
                         archived_streams_removed,
+                        worktrees_removed,
                     },
                 ),
             )?;
             Ok(ActionOutcome::RepositoryRemoved {
                 repository,
                 archived_streams_removed,
+                worktrees_removed,
             })
-        })?;
+        });
+        let outcome = match committed {
+            Ok(outcome) => {
+                self.finish_repository_worktrees(staged);
+                outcome
+            }
+            Err(error) => {
+                staged.restore();
+                return Err(error);
+            }
+        };
         for session_id in archived_session_ids {
             self.sessions.remove_headless(session_id);
             self.revoke_control_session(session_id);
@@ -1855,38 +1965,16 @@ impl Core {
         &self,
         id: ActionId,
         repository_id: RepositoryId,
-        [
-            launch_command,
-            checks_command,
-            preview_command,
-            preview_teardown_command,
-            preview_url,
-        ]: [&str; 5],
+        [launch_command, checks_command]: [&str; 2],
     ) -> Result<ActionOutcome, CoreError> {
         self.commit(id, |tx| {
             let mut repository = db::require_repository(tx, repository_id)?;
-            let preview_url = preview_url.trim();
-            if !preview_url.is_empty() && crate::previews::web_url(preview_url).is_none() {
-                return Err(CoreError::invalid(
-                    "Preview URL must be an http:// or https:// address.",
-                ));
-            }
-            preview_url.clone_into(&mut repository.preview_url);
             launch_command
                 .trim()
                 .clone_into(&mut repository.launch_command);
             checks_command
                 .trim()
                 .clone_into(&mut repository.checks_command);
-            preview_command
-                .trim()
-                .clone_into(&mut repository.preview_command);
-            if !repository.preview_command.is_empty() {
-                repository.preview_unavailable.clear();
-            }
-            preview_teardown_command
-                .trim()
-                .clone_into(&mut repository.preview_teardown_command);
             db::update_repository_commands(tx, &repository)?;
             db::insert_event(
                 tx,
@@ -1959,9 +2047,10 @@ impl Core {
                 pull_request.snapshot.filtered_additions = None;
                 pull_request.snapshot.filtered_deletions = None;
                 if !repository.excluded_files.is_empty() {
-                    pull_request
-                        .snapshot
-                        .apply_file_exclusions(&repository.excluded_files)?;
+                    crate::pulls::apply_file_exclusions(
+                        &mut pull_request.snapshot,
+                        &repository.excluded_files,
+                    )?;
                 }
                 crate::pulls::store::save_stored_snapshot(tx, &pull_request)?;
             }
@@ -1978,13 +2067,33 @@ impl Core {
         })
     }
 
-    fn create_stream(
+    /// Creates a Delivery stream in `repository_id` for a task the core
+    /// starts itself, such as discovering preview servers. The task does
+    /// the work, so the stream doesn't plan.
+    pub(crate) fn create_stream_for(
+        &self,
+        id: ActionId,
+        actor: Actor,
+        title: &str,
+        repository_id: RepositoryId,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.create_stream(
+            id,
+            actor,
+            (title, ""),
+            (Some(repository_id), None),
+            (None, Some(crate::domain::StreamKind::Delivery)),
+            false,
+        )
+    }
+
+    pub(crate) fn create_stream(
         &self,
         id: ActionId,
         actor: Actor,
         (title, intent): (&str, &str),
         (repository_id, parent_id): (Option<RepositoryId>, Option<StreamId>),
-        source: Option<SourceInput>,
+        (source, kind): (Option<SourceInput>, Option<crate::domain::StreamKind>),
         local_checkout: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let explicit_title = if title.trim().is_empty() {
@@ -2021,7 +2130,7 @@ impl Core {
                 } else if let Ok(title) = crate::naming::clean_title(&intent) {
                     needs_name = true;
                     title
-                } else if repository_id.is_some() {
+                } else if repository_id.is_some() || parent_id.is_some() {
                     crate::domain::UNTITLED_STREAM.to_owned()
                 } else {
                     validate_title("")?
@@ -2054,6 +2163,7 @@ impl Core {
             woken_at: None,
             note: None,
             work_type: None,
+            kind: kind.map_or_else(|| self.default_stream_kind(source.is_some(), parent_id), Ok)?,
             device_id: Some(self.device_id),
             created_at: now,
             updated_at: now,
@@ -2097,6 +2207,28 @@ impl Core {
         Ok(outcome)
     }
 
+    /// New streams are Issues: they plan first. A linked GitHub issue is
+    /// already written, and a sub-stream of an Issue delivers it, so those
+    /// are Delivery.
+    fn default_stream_kind(
+        &self,
+        from_issue: bool,
+        parent_id: Option<StreamId>,
+    ) -> Result<crate::domain::StreamKind, CoreError> {
+        let under_issue = match parent_id {
+            Some(parent_id) => {
+                db::require_stream(&*self.lock()?, parent_id)?.kind
+                    == crate::domain::StreamKind::Issue
+            }
+            None => false,
+        };
+        Ok(if from_issue || under_issue {
+            crate::domain::StreamKind::Delivery
+        } else {
+            crate::domain::StreamKind::Issue
+        })
+    }
+
     fn ensure_oracle_stream(&self, id: ActionId, actor: Actor) -> Result<ActionOutcome, CoreError> {
         self.commit(id, |tx| {
             if let Some(stream) = db::load_oracle_stream(tx)? {
@@ -2122,6 +2254,7 @@ impl Core {
                 woken_at: None,
                 note: None,
                 work_type: None,
+                kind: crate::domain::StreamKind::Delivery,
                 device_id: Some(self.device_id),
                 created_at: now,
                 updated_at: now,
@@ -2156,10 +2289,20 @@ impl Core {
         title: Option<&str>,
         intent: Option<&str>,
     ) -> Result<ActionOutcome, CoreError> {
-        let title = title.map(validate_title).transpose()?;
         let intent = intent.map(|intent| intent.trim().to_owned());
         self.commit(id, |tx| {
             let mut stream = db::require_stream(tx, stream_id)?;
+            // Clearing the title leaves a stream untitled, as it started, when
+            // it has a repository or parent to place it; otherwise it needs one.
+            let title = match title {
+                Some(title)
+                    if title.trim().is_empty()
+                        && (stream.repository_id.is_some() || stream.parent_id.is_some()) =>
+                {
+                    Some(crate::domain::UNTITLED_STREAM.to_owned())
+                }
+                other => other.map(validate_title).transpose()?,
+            };
             let mut fields = Vec::new();
             if let Some(title) = title.filter(|title| *title != stream.title) {
                 stream.title = title;
@@ -2299,24 +2442,84 @@ impl Core {
                     repository_id: from,
                 });
             }
-            stream.repository_id = repository_id;
-            stream.updated_at = self.now();
-            db::update_stream(tx, &stream)?;
-            self.follow_repository_default(tx, id, &stream)?;
-            db::insert_event(
-                tx,
-                &self.event(
-                    id,
-                    Some(stream.id),
-                    repository_id,
-                    EventPayload::StreamMoved {
-                        from,
-                        to: repository_id,
-                    },
-                ),
-            )?;
+            self.change_repository(tx, id, &mut stream, repository_id)?;
             Ok(ActionOutcome::StreamMoved { stream })
         })
+    }
+
+    /// Puts a stream that nothing ties to its repository in another one.
+    fn change_repository(
+        &self,
+        tx: &Transaction<'_>,
+        id: ActionId,
+        stream: &mut Stream,
+        repository_id: Option<RepositoryId>,
+    ) -> Result<(), CoreError> {
+        let from = stream.repository_id;
+        stream.repository_id = repository_id;
+        stream.updated_at = self.now();
+        db::update_stream(tx, stream)?;
+        self.follow_repository_default(tx, id, stream)?;
+        db::insert_event(
+            tx,
+            &self.event(
+                id,
+                Some(stream.id),
+                repository_id,
+                EventPayload::StreamMoved {
+                    from,
+                    to: repository_id,
+                },
+            ),
+        )
+    }
+
+    /// Moves a stream to the repository of the first issue a person links to
+    /// it, so its work starts where the issue is. The stream stays put once
+    /// anything has started in it, when the issue's repository isn't
+    /// registered, or when its workflow can't make the move.
+    fn follow_first_issue(
+        &self,
+        tx: &Transaction<'_>,
+        id: ActionId,
+        stream: &mut Stream,
+        source: &LinkedSource,
+    ) -> Result<(), CoreError> {
+        let LinkedSource::GithubIssue { issue, .. } = source else {
+            return Ok(());
+        };
+        let current = stream
+            .repository_id
+            .map(|repository_id| db::require_repository(tx, repository_id))
+            .transpose()?
+            .and_then(|repository| repository.repo);
+        // Two clones can share a GitHub repository; keep the one it's in.
+        if current.is_some_and(|repo| repo.key() == issue.repo.key()) {
+            return Ok(());
+        }
+        let Some(repository) = db::find_repository_by_repo(tx, &issue.repo)? else {
+            return Ok(());
+        };
+        let started = self.is_preparing(stream.id)?
+            || db::environment_for_stream(tx, stream.id)?.is_some()
+            || pull_store::for_stream(tx, stream.id)?.is_some()
+            || !session_store::sessions_for_stream(tx, stream.id, 1)?.is_empty();
+        if started || !db::links_for_stream(tx, stream.id)?.is_empty() {
+            return Ok(());
+        }
+        let mut moved = stream.clone();
+        tx.execute_batch("SAVEPOINT follow_first_issue")?;
+        match self.change_repository(tx, id, &mut moved, Some(repository.id)) {
+            Ok(()) => *stream = moved,
+            // The workflow can't move, which shouldn't stop the issue linking.
+            Err(CoreError::Invalid(reason)) => {
+                tracing::info!(%reason, "stream kept its repository when an issue was linked");
+                tx.execute_batch("ROLLBACK TO follow_first_issue")?;
+            }
+            Err(error) => return Err(error),
+        }
+        tx.execute_batch("RELEASE follow_first_issue")?;
+        Ok(())
     }
 
     fn set_parent(
@@ -2393,7 +2596,7 @@ impl Core {
 
     /// Deletes a stream nobody has put anything in. Its events and read marks
     /// go with it; the action log keeps what was done.
-    fn discard_stream(
+    pub(crate) fn discard_stream(
         &self,
         id: ActionId,
         stream_id: StreamId,
@@ -2461,12 +2664,12 @@ impl Core {
         let work_type = work_type.trim();
         if work_type.contains(['\n', '\r']) {
             return Err(CoreError::invalid(
-                "A type is one line, such as Epic or Issue.",
+                "A label is one line, such as Epic or Project.",
             ));
         }
         if work_type.chars().count() > MAX_WORK_TYPE_CHARS {
             return Err(CoreError::invalid(format!(
-                "A type is at most {MAX_WORK_TYPE_CHARS} characters."
+                "A label is at most {MAX_WORK_TYPE_CHARS} characters."
             )));
         }
         let to = (!work_type.is_empty()).then(|| work_type.to_owned());
@@ -2489,6 +2692,177 @@ impl Core {
             )?;
             Ok(ActionOutcome::WorkTypeSet { stream })
         })
+    }
+
+    fn set_stream_kind(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        kind: crate::domain::StreamKind,
+    ) -> Result<ActionOutcome, CoreError> {
+        use crate::domain::StreamKind;
+        // Counted outside the transaction: they run git.
+        let (commits, uncommitted) = if kind == StreamKind::Issue {
+            (
+                self.commits_ahead_of_base(stream_id)?,
+                self.inspect_environment(stream_id)?
+                    .and_then(|inspection| inspection.changed_paths)
+                    .unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+        self.commit(id, |tx| {
+            let mut stream = db::require_stream(tx, stream_id)?;
+            if stream.kind == kind {
+                return Ok(ActionOutcome::StreamKindSet { stream });
+            }
+            if kind == StreamKind::Issue {
+                // Work that ships, or is being built, belongs to a Delivery stream.
+                let refusal = if pull_store::for_stream(tx, stream_id)?.is_some() {
+                    Some("has a pull request".to_owned())
+                } else if commits > 0 {
+                    Some(if commits == 1 {
+                        "has 1 commit ahead of its base".to_owned()
+                    } else {
+                        format!("has {commits} commits ahead of its base")
+                    })
+                } else if uncommitted > 0 {
+                    Some("has uncommitted changes".to_owned())
+                } else if Self::building_now(tx, stream_id)? {
+                    Some("is building right now".to_owned())
+                } else {
+                    None
+                };
+                if let Some(why) = refusal {
+                    return Err(CoreError::Conflict {
+                        message: format!(
+                            "This stream {why}, so it stays a Delivery stream. Create an Issue stream to plan instead."
+                        ),
+                        stream_id: Some(stream_id),
+                        repository_id: stream.repository_id,
+                    });
+                }
+            }
+            let from = std::mem::replace(&mut stream.kind, kind);
+            stream.updated_at = self.now();
+            db::update_stream(tx, &stream)?;
+            if kind == StreamKind::Issue {
+                // An Issue plans: it goes back to Planning if it had left.
+                let _moved = crate::workflows::attached::return_to_planning(
+                    tx,
+                    stream_id,
+                    Some(id),
+                    stream.updated_at,
+                )?;
+                if crate::stream_workflow::stored_decision(tx, stream_id)?
+                    .is_none_or(|stage| stage != crate::stream_workflow::StreamWorkflowStage::Planning)
+                {
+                    self.record_workflow_decision(
+                        tx,
+                        id,
+                        &stream,
+                        crate::stream_workflow::StreamWorkflowStage::Planning,
+                    )?;
+                }
+            }
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream.id),
+                    stream.repository_id,
+                    EventPayload::StreamKindChanged { from, to: kind },
+                ),
+            )?;
+            Ok(ActionOutcome::StreamKindSet { stream })
+        })
+    }
+
+    /// Turns an Issue stream that took on work to ship, such as a linked issue
+    /// or a pull request, into a Delivery stream. Changes nothing on one that
+    /// already is.
+    pub(crate) fn make_delivery(
+        &self,
+        tx: &Connection,
+        id: ActionId,
+        stream: &mut Stream,
+    ) -> Result<(), CoreError> {
+        let to = crate::domain::StreamKind::Delivery;
+        let from = std::mem::replace(&mut stream.kind, to);
+        if from == to {
+            return Ok(());
+        }
+        stream.updated_at = self.now();
+        db::update_stream(tx, stream)?;
+        db::insert_event(
+            tx,
+            &self.event(
+                id,
+                Some(stream.id),
+                stream.repository_id,
+                EventPayload::StreamKindChanged { from, to },
+            ),
+        )
+    }
+
+    /// Whether a workflow step is starting or running, or a session other than
+    /// Plan's is working in the stream's environment. Either may be building.
+    fn building_now(tx: &Connection, stream_id: StreamId) -> Result<bool, CoreError> {
+        use crate::workflows::attached::{self, StreamRunState};
+        if attached::active(tx, stream_id)?.is_some_and(|run| {
+            matches!(run.state(), StreamRunState::Ready | StreamRunState::Running)
+        }) {
+            return Ok(true);
+        }
+        let Some(environment) = db::environment_for_stream(tx, stream_id)? else {
+            return Ok(false);
+        };
+        let mut except = None;
+        while let Some(session) =
+            crate::sessions::store::active_session_in_environment(tx, environment.id, except)?
+        {
+            if !attached::is_planning_session(tx, stream_id, session.id)? {
+                return Ok(true);
+            }
+            // At most one Plan session per run; look past it once.
+            if except.is_some() {
+                break;
+            }
+            except = Some(session.id);
+        }
+        Ok(false)
+    }
+
+    /// Commits on the stream's branch since its worktree was made, counted
+    /// from the clone so a retired worktree still counts. Zero without one.
+    fn commits_ahead_of_base(&self, stream_id: StreamId) -> Result<u32, CoreError> {
+        let (environment, repository) = {
+            let conn = self.lock()?;
+            let Some(environment) = db::environment_for_stream(&conn, stream_id)? else {
+                return Ok(0);
+            };
+            let repository = environment
+                .repository_id
+                .map(|repository_id| db::load_repository(&conn, repository_id))
+                .transpose()?
+                .flatten();
+            (environment, repository)
+        };
+        let Some(repository) =
+            repository.filter(|_| environment.kind != crate::domain::EnvironmentKind::Standalone)
+        else {
+            return Ok(0);
+        };
+        let git = self.git()?;
+        let clone = Path::new(&repository.clone_path);
+        if !clone.exists() || !git.branch_exists(clone, &environment.branch)? {
+            return Ok(0);
+        }
+        let base_commit = crate::tools::git::check_ref_arg(&environment.base_commit, "commit")?;
+        let branch_name = crate::tools::git::check_branch_arg(&environment.branch)?;
+        let range = format!("{base_commit}..refs/heads/{branch_name}");
+        Ok(git.count_commits(clone, &["--end-of-options", &range, "--"])?)
     }
 
     fn set_attention(
@@ -2515,7 +2889,7 @@ impl Core {
         // Hold the same per-stream claim as preview start/stop until closing
         // commits, so another start cannot slip in after cleanup.
         let _preview_claim = (attention == Attention::Done)
-            .then(|| self.claim_preview_operation(stream_id))
+            .then(|| self.claim_preview_operation(stream_id, None))
             .transpose()?;
         if attention == Attention::Done {
             {
@@ -2525,7 +2899,7 @@ impl Core {
                     self.check_for_closing(&tx, actor, stream_id)?;
                 }
             }
-            self.tear_down_preview(id, stream_id)?;
+            self.tear_down_preview(id, stream_id, None)?;
         }
         let outcome = self.commit(id, |tx| {
             let mut stream = db::require_stream(tx, stream_id)?;
@@ -2557,9 +2931,16 @@ impl Core {
                 if attention == Attention::Snoozed {
                     stream.woken_at = stream.woken_at.map(|woken| woken.min(now.plus_millis(-1)));
                 }
+                // A reason-only change keeps when the stream closed: what
+                // closing settled, and what came after it, stay as they were.
+                let closed_at = stream
+                    .closure
+                    .as_ref()
+                    .filter(|_| closure_changed)
+                    .map_or(now, |closure| closure.closed_at);
                 stream.closure = (attention == Attention::Done).then(|| StreamClosure {
                     reason,
-                    closed_at: now,
+                    closed_at,
                     closed_by: Some(actor.kind()),
                 });
                 stream.updated_at = now;
@@ -2579,8 +2960,12 @@ impl Core {
                     ),
                 )?;
             }
+            if from != Attention::Done && attention == Attention::Done {
+                crate::workflows::attached::end_for_closed_stream(tx, Some(id), stream.id, now)?;
+            }
             if from == Attention::Done && attention != Attention::Done {
                 self.reopen_work_ancestors(tx, id, &stream)?;
+                crate::workflows::attached::resume_after_reopen(tx, Some(id), &stream, now)?;
             }
             Ok(ActionOutcome::AttentionSet { stream })
         })?;
@@ -2693,6 +3078,7 @@ impl Core {
     fn link_source(
         &self,
         id: ActionId,
+        actor: Actor,
         stream_id: StreamId,
         input: SourceInput,
     ) -> Result<ActionOutcome, CoreError> {
@@ -2708,6 +3094,12 @@ impl Core {
             }
             stream.updated_at = self.now();
             db::update_stream(tx, &stream)?;
+            // Agents and automations choose a repository with their own move.
+            if actor == Actor::Human {
+                self.follow_first_issue(tx, id, &mut stream, &source)?;
+            }
+            // A linked issue is already written; the stream delivers it.
+            self.make_delivery(tx, id, &mut stream)?;
             let link = self.insert_link(tx, id, &stream, source, LinkRole::Related)?;
             Ok(ActionOutcome::SourceLinked {
                 stream,

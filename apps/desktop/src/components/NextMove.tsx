@@ -15,6 +15,7 @@ import type { BadgeTone } from "./Badge";
 import { Button } from "./Button";
 import { CheckIcon, LinkIcon, PersonIcon, RobotIcon } from "./Icons";
 import { MergeButton } from "./MergeButton";
+import { OpenOnGitHub } from "./OpenOnGitHub";
 import { RequestReviewDialog } from "./RequestReviewDialog";
 import { StatusDot } from "./StatusDot";
 
@@ -77,10 +78,11 @@ interface Step {
 }
 
 /** Operations an agent carries out, marked with the robot. */
-const AGENT_OPERATIONS = new Set<Action["type"]>([
+export const AGENT_OPERATIONS = new Set<Action["type"]>([
   "start_workflow_in_stream",
   "start_planning",
   "start_stream_work",
+  "start_delivery",
   "start_issue_work",
   "respond_to_issue_comment",
   "start_agent_task",
@@ -124,11 +126,13 @@ export function NextMove({
           operation.type === "start_agent_task" ||
           operation.type === "start_planning" ||
           operation.type === "start_stream_work" ||
+          operation.type === "start_delivery" ||
           operation.type === "respond_to_issue_comment";
         const launchProvider =
           operation.type === "start_agent_task" ||
           operation.type === "start_planning" ||
-          operation.type === "start_stream_work"
+          operation.type === "start_stream_work" ||
+          operation.type === "start_delivery"
             ? operation.provider
             : operation.type === "respond_to_issue_comment"
               ? (operation.provider ?? null)
@@ -175,6 +179,16 @@ export function NextMove({
                   // A run in a sub-stream shows with that stream's sessions.
                   if (about === null) onWorkflowStarted(outcome.run.workflowId, outcome.run.id);
                   else onGo({ ...readiness, target: { kind: "sessions" } });
+                  return;
+                }
+                // New delivery stream: open it. Build in an Issue opens the
+                // delivery stream it started, where the build runs.
+                if (operation.type === "start_delivery" && outcome.type === "session_started") {
+                  onSelectStream(outcome.stream.id);
+                  return;
+                }
+                if (outcome.type === "stream_created") {
+                  onSelectStream(outcome.stream.id);
                   return;
                 }
                 if (outcome.type !== "session_started" && outcome.type !== "session_updated")
@@ -258,6 +272,24 @@ export function NextMove({
           external: true,
           run: () => void backend.openUrl(action.url),
         };
+      case "open_stream":
+        return {
+          key: action.kind,
+          label: action.name,
+          external: false,
+          run: () => {
+            onSelectStream(action.streamId);
+          },
+        };
+      case "open_place":
+        return {
+          key: action.kind,
+          label: action.name,
+          external: false,
+          run: () => {
+            onGo(readiness);
+          },
+        };
       case "open_workflow_run":
       case "open_session":
       case "start_session":
@@ -284,22 +316,6 @@ export function NextMove({
     caution,
   }));
 
-  let label: ReactNode = readiness.nextAction;
-  if (target.kind === "pull_request") {
-    // In the reading path: the PR this asks about opens on GitHub.
-    label = (
-      <button
-        type="button"
-        className="next-move-link"
-        title="Open on GitHub"
-        onClick={() => void backend.openUrl(target.url)}
-      >
-        <span className="next-move-link-text">{readiness.nextAction}</span>
-        <LinkIcon />
-      </button>
-    );
-  }
-
   return (
     <div
       className={`next-move next-${readiness.category} rule-${readiness.rule}`}
@@ -314,8 +330,11 @@ export function NextMove({
             ·
           </span>
           <span className="next-move-label" title={readiness.nextAction}>
-            {label}
+            <span className="next-move-text">{readiness.nextAction}</span>
           </span>
+          {target.kind === "pull_request" && (
+            <OpenOnGitHub number={target.number} url={target.url} />
+          )}
           {about !== null && (
             <span className="next-move-about">
               in{" "}

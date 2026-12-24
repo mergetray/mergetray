@@ -79,7 +79,14 @@ export function optimisticSummary(
           ...current.status,
           lifecycle,
           snooze,
-          inInbox: previewInInbox({ ...current.status, lifecycle, snooze }),
+          // Closing settles what's unread so far; only later news returns it.
+          inInbox: previewInInbox({
+            ...current.status,
+            lifecycle,
+            snooze,
+            unreadSources:
+              current.status.lifecycle.state === "open" ? [] : current.status.unreadSources,
+          }),
         },
         stream: {
           ...current.stream,
@@ -120,6 +127,11 @@ export function optimisticSummary(
           }
         : current;
     }
+    if (action.type === "set_stream_kind") {
+      return action.streamId === current.stream.id
+        ? { ...current, stream: { ...current.stream, kind: action.kind } }
+        : current;
+    }
     if (action.type === "set_parent") {
       return action.streamIds.includes(current.stream.id)
         ? { ...current, stream: { ...current.stream, parentId: action.parentId } }
@@ -152,6 +164,7 @@ export const pendingActions = {
         "set_attention",
         "edit_stream",
         "set_note",
+        "set_stream_kind",
         "set_parent",
         "set_comment_state",
         "set_settings",

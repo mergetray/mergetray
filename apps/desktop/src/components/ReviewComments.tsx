@@ -386,7 +386,7 @@ function Message({
           {severity && (
             <span className={`ct-sev ct-sev-${severity}`}>{COMMENT_SEVERITY[severity]}</span>
           )}
-          {pendingSync && <span className="ct-gh-pending">Pending sync</span>}
+          {pendingSync && <span className="ct-gh-pending">Not posted to GitHub</span>}
           {githubUrl !== null && (
             <button
               type="button"
@@ -755,7 +755,7 @@ export function CommentThread({ comment }: { comment: CodeComment }) {
                 <span className={comment.status === "resolved" ? "ct-status ct-ok" : "ct-status"}>
                   {outcome}
                 </span>
-                {pendingSync && <span className="ct-gh-pending">Pending GitHub sync</span>}
+                {pendingSync && <span className="ct-gh-pending">Not posted to GitHub</span>}
                 <span style={{ flex: 1 }} />
                 {syncLabel !== null && streamId !== null && (
                   <Button

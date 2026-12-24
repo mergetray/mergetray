@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { backend } from "../api";
+import { mockBackend } from "../api/mock";
 import { useDispatch } from "../api/queries";
 import type { Action } from "../bindings/Action";
 import type { Readiness } from "../bindings/Readiness";
@@ -70,6 +71,8 @@ it("dispatches core agent actions verbatim in NextMove without overriding provid
     provider: "claude_code",
     model: null,
     effort: null,
+    prompt: "",
+    files: [],
   };
   const workflow: Action = {
     type: "start_workflow_in_stream",
@@ -276,4 +279,91 @@ it("opens the sub-stream's sessions when a step starts a workflow run there", as
     fromStream: { id: "stream-2" },
     target: { kind: "sessions" },
   });
+});
+
+it("offers a planned Issue Build it now, and opens the delivery stream", async () => {
+  const build: Action = {
+    type: "start_delivery",
+    streamId: "issue-1",
+    provider: "claude_code",
+    model: null,
+    effort: null,
+  };
+  // The browser mock runs Build like the core: a Delivery child of the Issue.
+  const created = await mockBackend.dispatch({
+    type: "create_stream",
+    title: "Importer",
+    intent: "Stream large files in chunks.",
+    repositoryId: null,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+    kind: "issue",
+  });
+  if (created.type !== "stream_created") throw new Error("Expected a stream");
+  const issueId = created.stream.id;
+  vi.spyOn(backend, "dispatch").mockImplementation((action) =>
+    mockBackend.dispatch(
+      action.type === "start_delivery" ? { ...action, streamId: issueId } : action,
+    ),
+  );
+  const selected: string[] = [];
+  const startedHere: string[] = [];
+  const readiness: Readiness = {
+    category: "needs_you",
+    nextAction: "Continue planning or build",
+    rule: "planning",
+    target: { kind: "sessions" },
+    fromStream: null,
+    explanation: { facts: [], candidates: [], rollup: [] },
+    actions: [
+      {
+        action: { kind: "run_action", name: "Build it now", action: build },
+        primary: true,
+        unavailable: null,
+        caution: null,
+      },
+    ],
+  };
+
+  function Harness() {
+    const dispatch = useDispatch();
+    return (
+      <NextMove
+        readiness={readiness}
+        dispatch={dispatch}
+        streamId="issue-1"
+        onGo={() => undefined}
+        onStart={() => undefined}
+        onSelectStream={(id) => selected.push(id)}
+        onSessionStarted={(id) => startedHere.push(id)}
+        onWorkflowStarted={() => undefined}
+        onCommit={() => undefined}
+        onCreatePullRequest={() => undefined}
+        onUpdatePullRequest={() => undefined}
+        onMarkDone={() => undefined}
+      />
+    );
+  }
+  act(() => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+  });
+
+  expect(host.querySelector(".next-move-state")?.textContent).toBe("Needs you");
+  expect(host.querySelector(".next-move-label")?.textContent).toBe("Continue planning or build");
+  const buttons = [...host.querySelectorAll("button")];
+  expect(buttons.map((button) => button.textContent.trim())).toEqual(["Build it now"]);
+  expect(buttons[0]?.className.includes("bg-[var(--primary)]")).toBe(true);
+
+  // Build it now opens the new delivery stream, where the build runs.
+  await press("Build it now");
+  await vi.waitFor(() => {
+    expect(selected).toHaveLength(1);
+  });
+  expect(selected[0]).not.toBe(issueId);
+  expect(startedHere).toEqual([]);
 });

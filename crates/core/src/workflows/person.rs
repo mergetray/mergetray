@@ -16,7 +16,16 @@ use crate::sessions::store::{self as sessions, NewApproval, StoredApproval};
 use crate::sessions::{ApprovalDecision, ApprovalKind, ApprovalStatus};
 use crate::triggers::{self, sources};
 
-use super::{WorkflowState, store};
+use super::{
+    NodeBody, SharedNode, SharedNodeSettings, SharedNodeUse, WorkflowDefinition, WorkflowNode,
+    WorkflowState, store,
+};
+
+pub(crate) struct WorkflowChangeProposal {
+    pub(crate) approval_id: ApprovalId,
+    pub(crate) reason: String,
+    pub(crate) summary: Option<String>,
+}
 
 /// Refuses an action an agent session took; a person's action is allowed.
 pub(crate) fn require(conn: &Connection, id: ActionId, to: &'static str) -> Result<(), CoreError> {
@@ -55,7 +64,7 @@ impl Core {
         &self,
         session_id: SessionId,
         action: &Action,
-    ) -> Result<ApprovalId, CoreError> {
+    ) -> Result<WorkflowChangeProposal, CoreError> {
         let (turn_id, change) = {
             let conn = self.lock()?;
             let session = sessions::require_session(&conn, session_id)?;
@@ -70,12 +79,13 @@ impl Core {
             "reason": change.reason,
             "configuration": change.preview,
         });
-        if let Some(command) = change.command
+        if let Some(command) = &change.command
             && let Value::Object(object) = &mut request
         {
-            let _previous = object.insert("command".to_owned(), Value::String(command));
+            let _previous = object.insert("command".to_owned(), Value::String(command.clone()));
         }
-        self.sessions
+        let approval_id = self
+            .sessions
             .admit_approval(&NewApproval {
                 id: ApprovalId::generate(),
                 session_id,
@@ -88,7 +98,12 @@ impl Core {
             })?
             .ok_or_else(|| {
                 CoreError::invalid("This turn ended before approval could be requested.")
-            })
+            })?;
+        Ok(WorkflowChangeProposal {
+            approval_id,
+            reason: change.reason,
+            summary: change.command,
+        })
     }
 
     pub(crate) fn resolve_workflow_change(
@@ -123,8 +138,8 @@ impl Core {
                         ));
                     }
                 }
-                let claim = self.claim_preview_operation(*stream_id)?;
-                self.tear_down_preview(id, *stream_id)?;
+                let claim = self.claim_preview_operation(*stream_id, None)?;
+                self.tear_down_preview(id, *stream_id, None)?;
                 Some(claim)
             } else {
                 None
@@ -191,29 +206,8 @@ impl Change {
     )]
     fn describe(conn: &Connection, action: &Action) -> Result<Self, CoreError> {
         match action {
-            Action::EnableWorkflow { workflow_id } => {
-                let workflow = store::require(conn, *workflow_id)?;
-                let verb = if workflow.state == WorkflowState::Paused {
-                    "Resume"
-                } else {
-                    "Turn on"
-                };
-                Ok(Self {
-                    reason: format!("{verb} {}?", workflow.definition.name),
-                    command: None,
-                    before: json!(workflow),
-                    preview: json!(workflow.definition),
-                })
-            }
-            Action::EditWorkflow { definition, .. } => {
-                let workflow = store::require(conn, definition.id)?;
-                Ok(Self {
-                    reason: format!("Edit {}?", workflow.definition.name),
-                    command: None,
-                    before: json!(workflow),
-                    preview: changes(&json!(workflow.definition), &json!(definition)),
-                })
-            }
+            Action::EnableWorkflow { workflow_id } => Self::enable_workflow(conn, *workflow_id),
+            Action::EditWorkflow { definition, .. } => Self::edit_workflow(conn, definition),
             Action::ArchiveWorkflow { workflow_id } => {
                 let workflow = store::require(conn, *workflow_id)?;
                 Ok(Self {
@@ -285,22 +279,87 @@ impl Change {
         }
     }
 
+    fn enable_workflow(
+        conn: &Connection,
+        workflow_id: crate::ids::WorkflowId,
+    ) -> Result<Self, CoreError> {
+        let workflow = store::require(conn, workflow_id)?;
+        let uses_full_access = workflow.definition.uses_full_access(conn)?;
+        let verb = if workflow.state == WorkflowState::Paused {
+            "Resume"
+        } else {
+            "Turn on"
+        };
+        let reason = if uses_full_access {
+            format!("{verb} {} (uses Full access)?", workflow.definition.name)
+        } else {
+            format!("{verb} {}?", workflow.definition.name)
+        };
+        Ok(Self {
+            reason,
+            command: uses_full_access.then(|| "- Uses Full access".to_owned()),
+            before: json!({"workflow": workflow, "usesFullAccess": uses_full_access}),
+            preview: json!(workflow.definition),
+        })
+    }
+
+    fn edit_workflow(
+        conn: &Connection,
+        definition: &WorkflowDefinition,
+    ) -> Result<Self, CoreError> {
+        let workflow = store::require(conn, definition.id)?;
+        let uses_full_access =
+            workflow.definition.uses_full_access(conn)? || definition.uses_full_access(conn)?;
+        let reason = if uses_full_access {
+            format!("Edit {} (uses Full access)?", workflow.definition.name)
+        } else {
+            format!("Edit {}?", workflow.definition.name)
+        };
+        Ok(Self {
+            reason,
+            command: summarize_workflow_edit(&workflow.definition, definition, uses_full_access),
+            before: json!({"workflow": workflow, "usesFullAccess": uses_full_access}),
+            preview: changes(&json!(workflow.definition), &json!(definition)),
+        })
+    }
+
     fn shared_node(
         conn: &Connection,
         node_id: crate::ids::SharedNodeId,
-        settings: &super::SharedNodeSettings,
+        settings: &SharedNodeSettings,
     ) -> Result<Self, CoreError> {
         let node = super::shared_nodes::load(conn, node_id)?
             .ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
         let workflows = store::all(conn)?;
         let affected = super::shared_nodes::uses_of(&workflows, node_id);
+        let proposed = SharedNode {
+            revision: node.revision.saturating_add(1),
+            settings: settings.clone(),
+            ..node.clone()
+        };
+        let uses_full_access =
+            super::shared_nodes::affects_full_access(conn, &workflows, node_id, &proposed)?;
+        let reason = if uses_full_access {
+            format!(
+                "Edit shared node {} (uses Full access)?",
+                node.settings.name
+            )
+        } else {
+            format!("Edit shared node {}?", node.settings.name)
+        };
         Ok(Self {
-            reason: format!("Edit shared node {}?", node.settings.name),
-            command: None,
-            before: json!({"node": node, "workflows": affected}),
+            reason,
+            command: summarize_shared_node_edit(
+                &node.settings,
+                settings,
+                &affected,
+                uses_full_access,
+            ),
+            before: json!({"node": node, "workflows": affected, "usesFullAccess": uses_full_access}),
             preview: json!({
                 "change": changes(&json!(node.settings), &json!(settings)),
                 "affectedWorkflows": affected,
+                "usesFullAccess": uses_full_access,
             }),
         })
     }
@@ -315,40 +374,58 @@ impl Change {
             .repository_id
             .ok_or_else(|| CoreError::invalid("This stream has no repository."))?;
         let repository = db::require_repository(conn, repository_id)?;
+        let current = crate::previews::repository_servers(conn, repository.id)?;
+        let listed = |servers: &[(String, String, String)]| -> Value {
+            servers
+                .iter()
+                .map(|(name, command, teardown)| {
+                    json!({"name": name, "command": command, "teardownCommand": teardown})
+                })
+                .collect()
+        };
+        let before_servers: Vec<_> = current
+            .iter()
+            .map(|server| {
+                (
+                    server.name.clone(),
+                    server.command.clone(),
+                    server.teardown_command.clone(),
+                )
+            })
+            .collect();
         let before = json!({
             "repositoryId": repository.id,
-            "previewCommand": repository.preview_command,
-            "previewTeardownCommand": repository.preview_teardown_command,
+            "servers": listed(&before_servers),
             "previewUnavailable": repository.preview_unavailable,
         });
-        let (reason, command, preview) = match setup {
+        let proposed: Vec<(String, String, String)> = match setup {
             crate::previews::PreviewSetup::Command {
                 command,
                 teardown_command,
             } => {
-                let command = command.trim();
-                let teardown = teardown_command.trim();
-                let (reason, shown) = if teardown.is_empty() {
-                    (
-                        format!("Save preview command for {repository}?"),
-                        command.to_owned(),
-                    )
-                } else {
-                    (
-                        format!("Save preview and teardown commands for {repository}?"),
-                        format!("Start:\n{command}\n\nTeardown:\n{teardown}"),
-                    )
+                let name = match current.as_slice() {
+                    [only] => only.name.clone(),
+                    _ => "Preview".to_owned(),
                 };
-                (
-                    reason,
-                    Some(shown),
-                    json!({
-                        "repository": repository.to_string(),
-                        "previewCommand": command,
-                        "previewTeardownCommand": teardown,
-                    }),
-                )
+                vec![(
+                    name,
+                    command.trim().to_owned(),
+                    teardown_command.trim().to_owned(),
+                )]
             }
+            crate::previews::PreviewSetup::Servers { servers } => servers
+                .iter()
+                .map(|server| {
+                    (
+                        server.name.trim().to_owned(),
+                        server.command.trim().to_owned(),
+                        server.teardown_command.trim().to_owned(),
+                    )
+                })
+                .collect(),
+            crate::previews::PreviewSetup::Unavailable { .. } => Vec::new(),
+        };
+        let (reason, command, preview) = match setup {
             crate::previews::PreviewSetup::Unavailable { reason } => (
                 format!("Mark preview unavailable for {repository}?"),
                 None,
@@ -357,6 +434,33 @@ impl Change {
                     "unavailableReason": reason.trim(),
                 }),
             ),
+            crate::previews::PreviewSetup::Command { .. }
+            | crate::previews::PreviewSetup::Servers { .. } => {
+                let shown = proposed
+                    .iter()
+                    .map(|(name, command, teardown)| {
+                        if teardown.is_empty() {
+                            format!("{name}:\n{command}")
+                        } else {
+                            format!("{name}:\n{command}\n\nTeardown:\n{teardown}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let reason = match proposed.as_slice() {
+                    [_] => format!("Save the preview server for {repository}?"),
+                    _ => format!("Save {} preview servers for {repository}?", proposed.len()),
+                };
+                (
+                    reason,
+                    Some(shown),
+                    json!({
+                        "repository": repository.to_string(),
+                        "servers": listed(&proposed),
+                        "previousServers": listed(&before_servers),
+                    }),
+                )
+            }
         };
         Ok(Self {
             reason,
@@ -423,4 +527,272 @@ pub(super) fn changes(before: &Value, after: &Value) -> Value {
         }
     }
     Value::Object(changed)
+}
+
+fn summarize_workflow_edit(
+    before: &WorkflowDefinition,
+    after: &WorkflowDefinition,
+    uses_full_access: bool,
+) -> Option<String> {
+    let mut lines = Vec::new();
+    if before.name != after.name {
+        lines.push(format!(
+            "- Rename \"{}\" to \"{}\"",
+            before.name, after.name
+        ));
+    }
+    if before.repository_ids != after.repository_ids {
+        lines.push("- Update repositories".to_owned());
+    }
+    if before.target != after.target {
+        lines.push("- Update target".to_owned());
+    }
+    if before.failure_policy != after.failure_policy
+        || before.memory_enabled != after.memory_enabled
+        || before.requires_review != after.requires_review
+        || before.overall_duration_minutes != after.overall_duration_minutes
+    {
+        lines.push("- Update workflow settings".to_owned());
+    }
+    summarize_flow_nodes(&mut lines, before, after);
+    summarize_state_actions(&mut lines, before, after);
+    if before.edges != after.edges {
+        lines.push("- Update flow connections".to_owned());
+    }
+    if before.attached.as_ref().map(|a| &a.start) != after.attached.as_ref().map(|a| &a.start) {
+        lines.push("- Update start step".to_owned());
+    }
+    if before.attached.as_ref().map(|a| &a.loops) != after.attached.as_ref().map(|a| &a.loops) {
+        lines.push("- Update loop limits".to_owned());
+    }
+    if uses_full_access {
+        lines.push("- Uses Full access".to_owned());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn summarize_flow_nodes(
+    lines: &mut Vec<String>,
+    before: &WorkflowDefinition,
+    after: &WorkflowDefinition,
+) {
+    let before_attached = |id: &str| before.attached.as_ref().and_then(|a| a.nodes.get(id));
+    let after_attached = |id: &str| after.attached.as_ref().and_then(|a| a.nodes.get(id));
+    for node in &after.nodes {
+        let Some(prev) = before.nodes.iter().find(|n| n.id == node.id) else {
+            let auto = after_attached(&node.id).is_some_and(|meta| meta.automatic);
+            let suffix = if auto { " (automatic)" } else { "" };
+            lines.push(format!("- Add step \"{}\"{suffix}", node.label));
+            continue;
+        };
+        let prev_meta = before_attached(&node.id);
+        let next_meta = after_attached(&node.id);
+        if prev != node || prev_meta != next_meta {
+            let mut details = describe_node_changes(prev, node);
+            if prev_meta.map(|m| m.automatic) != next_meta.map(|m| m.automatic) {
+                let state = if next_meta.is_some_and(|m| m.automatic) {
+                    "automatic on"
+                } else {
+                    "automatic off"
+                };
+                details.push(state);
+            } else if prev_meta != next_meta {
+                details.push("schedule");
+            }
+            if details.is_empty() {
+                lines.push(format!("- Update step \"{}\"", node.label));
+            } else {
+                lines.push(format!(
+                    "- Update step \"{}\": {}",
+                    node.label,
+                    details.join(", ")
+                ));
+            }
+        }
+    }
+    for prev in &before.nodes {
+        if !after.nodes.iter().any(|n| n.id == prev.id) {
+            lines.push(format!("- Remove step \"{}\"", prev.label));
+        }
+    }
+}
+
+fn summarize_state_actions(
+    lines: &mut Vec<String>,
+    before: &WorkflowDefinition,
+    after: &WorkflowDefinition,
+) {
+    let before_rules = before
+        .attached
+        .as_ref()
+        .map_or(&[][..], |a| a.state_actions.as_slice());
+    let after_rules = after
+        .attached
+        .as_ref()
+        .map_or(&[][..], |a| a.state_actions.as_slice());
+    for rule in after_rules {
+        let Some(prev) = before_rules.iter().find(|r| r.id == rule.id) else {
+            let suffix = if rule.automatic { " (automatic)" } else { "" };
+            lines.push(format!(
+                "- Add state action \"{}\"{suffix}",
+                rule.node.label
+            ));
+            continue;
+        };
+        if prev == rule {
+            continue;
+        }
+        let mut details = describe_node_changes(&prev.node, &rule.node);
+        if prev.automatic != rule.automatic {
+            details.push(if rule.automatic {
+                "automatic on"
+            } else {
+                "automatic off"
+            });
+        }
+        if prev.state != rule.state || prev.then_node != rule.then_node {
+            details.push("trigger/next step");
+        }
+        if prev.time_limit_minutes != rule.time_limit_minutes {
+            details.push("time limit");
+        }
+        if details.is_empty() {
+            lines.push(format!("- Update state action \"{}\"", rule.node.label));
+        } else {
+            lines.push(format!(
+                "- Update state action \"{}\": {}",
+                rule.node.label,
+                details.join(", ")
+            ));
+        }
+    }
+    for prev in before_rules {
+        if !after_rules.iter().any(|r| r.id == prev.id) {
+            lines.push(format!("- Remove state action \"{}\"", prev.node.label));
+        }
+    }
+}
+
+fn describe_node_changes(before: &WorkflowNode, after: &WorkflowNode) -> Vec<&'static str> {
+    let mut parts = Vec::new();
+    if before.label != after.label {
+        parts.push("label");
+    }
+    if before.shared != after.shared {
+        parts.push("shared node");
+    }
+    if before.max_iterations != after.max_iterations {
+        parts.push("max iterations");
+    }
+    match (&before.body, &after.body) {
+        (
+            NodeBody::AgentTask {
+                instructions: b_ins,
+                provider: b_prov,
+                model: b_model,
+                effort: b_effort,
+                approval_level: b_app,
+                execution_policy: b_pol,
+                continue_session: b_cont,
+                session_from: b_from,
+                result_schema: b_schema,
+                outputs: b_out,
+                ..
+            },
+            NodeBody::AgentTask {
+                instructions: a_ins,
+                provider: a_prov,
+                model: a_model,
+                effort: a_effort,
+                approval_level: a_app,
+                execution_policy: a_pol,
+                continue_session: a_cont,
+                session_from: a_from,
+                result_schema: a_schema,
+                outputs: a_out,
+                ..
+            },
+        ) => {
+            if b_ins != a_ins {
+                parts.push("instructions");
+            }
+            if b_prov != a_prov {
+                parts.push("agent");
+            }
+            if b_model != a_model {
+                parts.push("model");
+            }
+            if b_effort != a_effort {
+                parts.push("effort");
+            }
+            if b_app != a_app {
+                parts.push("approval level");
+            }
+            if b_pol != a_pol {
+                parts.push("execution policy");
+            }
+            if b_cont != a_cont || b_from != a_from {
+                parts.push("session reuse");
+            }
+            if b_schema != a_schema || b_out != a_out {
+                parts.push("outputs");
+            }
+        }
+        (b, a) if b != a => parts.push("settings"),
+        _ => {}
+    }
+    parts
+}
+
+fn summarize_shared_node_edit(
+    before: &SharedNodeSettings,
+    after: &SharedNodeSettings,
+    affected: &[SharedNodeUse],
+    uses_full_access: bool,
+) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut fields = Vec::new();
+    if before.name != after.name {
+        fields.push("name");
+    }
+    if before.instructions != after.instructions {
+        fields.push("instructions");
+    }
+    if before.provider != after.provider {
+        fields.push("agent");
+    }
+    if before.model != after.model {
+        fields.push("model");
+    }
+    if before.effort != after.effort {
+        fields.push("effort");
+    }
+    if before.approval_level != after.approval_level {
+        fields.push("approval level");
+    }
+    if before.execution_policy != after.execution_policy {
+        fields.push("execution policy");
+    }
+    if before.result_schema != after.result_schema || before.outputs != after.outputs {
+        fields.push("outputs");
+    }
+    if fields.is_empty() && before != after {
+        fields.push("settings");
+    }
+    if !fields.is_empty() {
+        lines.push(format!("- Update {}", fields.join(", ")));
+    }
+    if !affected.is_empty() {
+        let mut names: Vec<&str> = Vec::new();
+        for usage in affected {
+            if !names.contains(&usage.workflow_name.as_str()) {
+                names.push(usage.workflow_name.as_str());
+            }
+        }
+        lines.push(format!("- Affects: {}", names.join(", ")));
+    }
+    if uses_full_access {
+        lines.push("- Uses Full access".to_owned());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }

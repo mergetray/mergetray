@@ -13,6 +13,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,15 +23,18 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
 use crate::Core;
+use crate::device::DeviceIdentity;
 use crate::error::{ApiError, CoreError};
-use crate::ids::DeviceId;
+use crate::ids::{DeviceId, SessionId, TerminalId};
 use crate::local_socket::ConnectionLimiter;
 use crate::remote::hub::ConnectionControl;
 use crate::remote::protocol::{
     ClientMessage, DisconnectCode, HelloAuth, HelloErrorCode, PROTOCOL_VERSION, ServerMessage,
 };
 use crate::remote_access::RemoteHostStatus;
-use crate::request::RequestContext;
+use crate::request::{Request, RequestContext, Response};
+use crate::sessions::{SessionSink, ViewerGone};
+use crate::terminals::TerminalSink;
 use crate::tools::process::ToolError;
 
 /// Maximum simultaneous remote WebSocket connections (handshake or authenticated).
@@ -41,6 +45,20 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 8;
 
 /// Maximum inbound frames drained before yielding back to outbound/disconnect handling.
 const MAX_INBOUND_FRAMES_PER_TURN: usize = 32;
+
+/// Maximum outbound frames drained before yielding back to inbound handling, so
+/// noisy PTY output cannot starve Ctrl-C writes, detaches, or requests.
+const MAX_OUTBOUND_FRAMES_PER_TURN: usize = 64;
+
+/// Maximum live session and terminal channels attached on one connection.
+const MAX_ATTACHED_CHANNELS: usize = 64;
+
+/// Maximum attaches still running on one connection. Detaching frees a channel
+/// at once, but not the worker attaching it.
+const MAX_ATTACH_WORKERS: usize = 64;
+
+/// Writes and resizes waiting on one terminal.
+const MAX_TERMINAL_INPUT_QUEUE: usize = 256;
 
 /// Total deadline for the HTTP upgrade + initial `ClientMessage::Hello` exchange.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +72,10 @@ const MAX_HANDSHAKE_RAW_BYTES: usize = 128 * 1024;
 
 /// Maximum WebSocket frame/message and write buffer sizes for authenticated peers.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest reply sent to a peer. The rest of the write buffer is left for
+/// frames written just before it, which can still be waiting there.
+const MAX_REPLY_BYTES: usize = MAX_MESSAGE_BYTES - 256 * 1024;
 
 /// Idle interval before sending a WebSocket keepalive ping.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -144,28 +166,50 @@ pub fn bind_tailscale_listener(core: &Core, port: u16) -> Result<TcpListener, St
 /// Tracks unauthenticated sockets currently in HTTP upgrade or `Hello` exchange
 /// so [`RemoteHost::stop_with`] can interrupt them without waiting for timeouts.
 #[derive(Debug, Default)]
+struct PendingHandshakesState {
+    closed: bool,
+    sockets: HashMap<u64, TcpStream>,
+}
+
+#[derive(Debug, Default)]
 struct PendingHandshakes {
-    sockets: Mutex<HashMap<u64, TcpStream>>,
+    state: Mutex<PendingHandshakesState>,
 }
 
 impl PendingHandshakes {
-    fn register(&self, conn_id: u64, stream: TcpStream) {
-        if let Ok(mut sockets) = self.sockets.lock() {
-            let _previous = sockets.insert(conn_id, stream);
+    /// Registers an unauthenticated socket so [`Self::interrupt_all`] can
+    /// unblock its handshake reads. Returns `false` if interruption has
+    /// already started.
+    fn register(&self, conn_id: u64, stream: TcpStream) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.closed {
+            return false;
         }
+        let _previous = state.sockets.insert(conn_id, stream);
+        true
     }
 
-    fn unregister(&self, conn_id: u64) {
-        if let Ok(mut sockets) = self.sockets.lock() {
-            let _removed = sockets.remove(&conn_id);
-        }
+    /// Removes `conn_id` from the interruptible handshake set. Returns `true`
+    /// only if the socket was removed before [`Self::interrupt_all`] could
+    /// take ownership of it and shut down its read half.
+    fn unregister(&self, conn_id: u64) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let removed = state.sockets.remove(&conn_id).is_some();
+        !state.closed && removed
     }
 
     fn interrupt_all(&self) {
-        let sockets: Vec<TcpStream> = self
-            .sockets
-            .lock()
-            .map_or_default(|mut map| map.drain().map(|(_, stream)| stream).collect());
+        let sockets: Vec<TcpStream> = match self.state.lock() {
+            Ok(mut state) => {
+                state.closed = true;
+                state.sockets.drain().map(|(_, stream)| stream).collect()
+            }
+            Err(_) => Vec::new(),
+        };
         for stream in sockets {
             let _shutdown = stream.shutdown(Shutdown::Read);
         }
@@ -175,11 +219,32 @@ impl PendingHandshakes {
 struct HandshakeSocketGuard {
     pending: Arc<PendingHandshakes>,
     conn_id: u64,
+    armed: bool,
+}
+
+impl HandshakeSocketGuard {
+    fn register(pending: &Arc<PendingHandshakes>, conn_id: u64, stream: TcpStream) -> Option<Self> {
+        pending.register(conn_id, stream).then(|| Self {
+            pending: Arc::clone(pending),
+            conn_id,
+            armed: true,
+        })
+    }
+
+    /// Transitions the connection out of the interruptible handshake set.
+    /// Returns `true` iff the socket was removed before `interrupt_all` could
+    /// shut down its read half.
+    fn disarm(mut self) -> bool {
+        self.armed = false;
+        self.pending.unregister(self.conn_id)
+    }
 }
 
 impl Drop for HandshakeSocketGuard {
     fn drop(&mut self) {
-        self.pending.unregister(self.conn_id);
+        if self.armed {
+            let _unregistered = self.pending.unregister(self.conn_id);
+        }
     }
 }
 
@@ -210,7 +275,7 @@ impl HandshakeDeadlineStream {
         }
     }
 
-    fn prepare_close_write(&mut self, timeout: Duration) {
+    fn prepare_blocking_write(&mut self, timeout: Duration) {
         self.deadline = None;
         self.remaining_read_bytes = None;
         let _blocking = self.stream.set_nonblocking(false);
@@ -411,8 +476,8 @@ impl RemoteHost {
     pub fn stop_with(&mut self, code: DisconnectCode, reason: &str) {
         self.stopping.store(true, Ordering::Release);
         wake_tx_notify(&self.stop_wake);
-        self.pending_handshakes.interrupt_all();
         self.core.remote_hub.disconnect_all(code, reason);
+        self.pending_handshakes.interrupt_all();
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
@@ -632,7 +697,7 @@ fn reconcile_once(
 }
 
 struct AuthenticatedPeer {
-    device_id: DeviceId,
+    device: DeviceIdentity,
     control: Arc<ConnectionControl>,
     wake_rx: UnixStream,
 }
@@ -652,10 +717,10 @@ fn serve_connection(
     let Ok(cancel_handle) = stream.try_clone() else {
         return;
     };
-    pending_handshakes.register(conn_id, cancel_handle);
-    let handshake_guard = HandshakeSocketGuard {
-        pending: Arc::clone(pending_handshakes),
-        conn_id,
+    let Some(handshake_guard) =
+        HandshakeSocketGuard::register(pending_handshakes, conn_id, cancel_handle)
+    else {
+        return;
     };
     if is_host_stopping(core, stopping) {
         return;
@@ -685,10 +750,9 @@ fn serve_connection(
         }
     };
 
-    let Some(authed) = perform_handshake(core, stopping, conn_id, &mut ws) else {
+    let Some(authed) = perform_handshake(core, stopping, conn_id, handshake_guard, &mut ws) else {
         return;
     };
-    drop(handshake_guard);
 
     run_authenticated_connection(core, conn_id, ws, authed);
 }
@@ -705,7 +769,7 @@ fn send_hello_error_and_close(
     } else {
         CLOSE_FLUSH_TIMEOUT
     };
-    ws.get_mut().prepare_close_write(timeout);
+    ws.get_mut().prepare_blocking_write(timeout);
     let frame = ServerMessage::HelloError {
         code: error_code,
         message: message.into(),
@@ -815,33 +879,41 @@ fn read_and_validate_hello(
 fn authenticate_hello(
     core: &Core,
     hello: ValidatedHello,
-) -> Result<(DeviceId, Option<String>, String), (HelloErrorCode, String)> {
-    let (issued_token, token_hash) = match hello.auth {
+) -> Result<(DeviceIdentity, Option<String>, String), (HelloErrorCode, String)> {
+    let (device_name, issued_token, token_hash) = match hello.auth {
         HelloAuth::Pair { code } => core
             .redeem_pairing_code(&code, hello.device_id, &hello.device_name)
             .map(|grant| {
                 let hash = crate::remote_access::hash_device_token(&grant.token);
-                (Some(grant.token), hash)
+                (grant.device.name, Some(grant.token), hash)
             })
             .map_err(|error| (HelloErrorCode::PairingFailed, error.to_string()))?,
         HelloAuth::Token { token } => core
             .authenticate_remote_device(hello.device_id, &token, Some(&hello.device_name))
-            .map(|_paired| {
+            .map(|paired| {
                 let hash = crate::remote_access::hash_device_token(&token);
-                (None, hash)
+                (paired.name, None, hash)
             })
             .map_err(|error| (HelloErrorCode::AuthFailed, error.to_string()))?,
     };
-    Ok((hello.device_id, issued_token, token_hash))
+    Ok((
+        DeviceIdentity {
+            id: hello.device_id,
+            name: device_name,
+        },
+        issued_token,
+        token_hash,
+    ))
 }
 
 fn perform_handshake(
     core: &Core,
     stopping: &AtomicBool,
     conn_id: u64,
+    handshake_guard: HandshakeSocketGuard,
     ws: &mut WebSocket<HandshakeDeadlineStream>,
 ) -> Option<AuthenticatedPeer> {
-    match try_perform_handshake(core, stopping, conn_id, ws) {
+    match try_perform_handshake(core, stopping, conn_id, handshake_guard, ws) {
         Ok(peer) => Some(peer),
         Err(Some((error_code, message))) => {
             send_hello_error_and_close(ws, core, stopping, error_code, message);
@@ -855,6 +927,7 @@ fn try_perform_handshake(
     core: &Core,
     stopping: &AtomicBool,
     conn_id: u64,
+    handshake_guard: HandshakeSocketGuard,
     ws: &mut WebSocket<HandshakeDeadlineStream>,
 ) -> Result<AuthenticatedPeer, Option<(HelloErrorCode, String)>> {
     let hello = read_and_validate_hello(core, ws).map_err(|(error_code, message)| {
@@ -865,13 +938,19 @@ fn try_perform_handshake(
         };
         Some((error_code, message))
     })?;
-    if is_host_stopping(core, stopping) {
+    // Leave the interruptible pending-handshake set as soon as the blocking
+    // handshake read completes so a concurrent host stop cannot call
+    // `Shutdown::Read` on a socket that is about to send `HelloOk` and enter
+    // `run_authenticated_connection`.
+    let handshake_uninterrupted = handshake_guard.disarm();
+    if !handshake_uninterrupted || is_host_stopping(core, stopping) {
         return Err(Some((
             HelloErrorCode::ProtocolError,
             "The host is shutting down.".to_owned(),
         )));
     }
-    let (device_id, issued_token, token_hash) = authenticate_hello(core, hello).map_err(Some)?;
+    let (device, issued_token, token_hash) = authenticate_hello(core, hello).map_err(Some)?;
+    let device_id = device.id;
     let host_identity = core
         .device_identity()
         .map_err(|error| Some((HelloErrorCode::ProtocolError, error.to_string())))?;
@@ -922,13 +1001,20 @@ fn try_perform_handshake(
         core.remote_hub.unregister_connection(conn_id);
         return Err(None);
     };
+    // Commit to writing `HelloOk` with a bounded blocking timeout without
+    // aborting on `stopping`: if a host stop races between `write` and `flush`
+    // inside `ws.send`, aborting here would drop the socket after the client
+    // already received `HelloOk`, skipping `ServerMessage::Disconnected`. Any
+    // concurrent stop queues `Disconnected` via `remote_hub`, which
+    // `run_authenticated_connection` drains first.
+    ws.get_mut().prepare_blocking_write(CLOSE_FLUSH_TIMEOUT);
     if ws.send(Message::text(text)).is_err() {
         core.remote_hub.unregister_connection(conn_id);
         return Err(None);
     }
 
     Ok(AuthenticatedPeer {
-        device_id,
+        device,
         control,
         wake_rx,
     })
@@ -944,10 +1030,154 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ChannelTarget {
+    Session(SessionId),
+    Terminal(TerminalId),
+}
+
+/// A session or terminal streamed to this connection.
+#[derive(Debug, Clone, Copy)]
+struct Channel {
+    /// Tells this channel from an earlier one that had the same id.
+    reservation: u64,
+    target: ChannelTarget,
+    /// The core's attachment token, once attached.
+    token: Option<u64>,
+    /// The terminal ended or was taken over before the attach finished.
+    ended: bool,
+}
+
+impl Channel {
+    fn detach(self, core: &Core) {
+        let Some(token) = self.token else { return };
+        let detached = match self.target {
+            ChannelTarget::Session(id) => core.detach_session(id, token),
+            ChannelTarget::Terminal(id) => core.detach_terminal(id, token),
+        };
+        if let Err(error) = detached {
+            tracing::debug!(%error, "could not detach a remote channel");
+        }
+    }
+}
+
+/// The channels of one connection, by the id its client chose.
+#[derive(Debug, Default)]
+struct ConnectionChannels {
+    closed: bool,
+    last_reservation: u64,
+    /// Attach workers still running, including those of detached channels.
+    attaching: usize,
+    entries: HashMap<u64, Channel>,
+}
+
+impl ConnectionChannels {
+    /// The channel with this id, if it's still the one that was reserved.
+    fn reserved(&mut self, id: u64, reservation: u64) -> Option<&mut Channel> {
+        self.entries
+            .get_mut(&id)
+            .filter(|channel| channel.reservation == reservation)
+    }
+}
+
+/// One running attach worker, counted until dropped.
+struct AttachSlot(Arc<Mutex<ConnectionChannels>>);
+
+impl Drop for AttachSlot {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.attaching = state.attaching.saturating_sub(1);
+        }
+    }
+}
+
+/// One channel, as its attach worker and its sink see it. Both can outlive the
+/// channel, whose id the client may use again.
+#[derive(Clone)]
+struct ChannelHandle {
+    id: u64,
+    reservation: u64,
+    control: Arc<ConnectionControl>,
+    channels: Arc<Mutex<ConnectionChannels>>,
+}
+
+impl ChannelHandle {
+    fn is_open(&self) -> bool {
+        self.channels
+            .lock()
+            .is_ok_and(|mut state| state.reserved(self.id, self.reservation).is_some())
+    }
+
+    /// Records that a terminal sends nothing after this. Returns whether the
+    /// channel was still open.
+    fn end(&self) -> bool {
+        let Ok(mut state) = self.channels.lock() else {
+            return false;
+        };
+        let Some(channel) = state.reserved(self.id, self.reservation) else {
+            return false;
+        };
+        if channel.token.is_some() {
+            let _ended = state.entries.remove(&self.id);
+            return true;
+        }
+        !std::mem::replace(&mut channel.ended, true)
+    }
+
+    /// Keeps the core's `token` for a finished attach. Returns whether the
+    /// channel is live; if not, the token is detached.
+    fn finish_attach(&self, core: &Core, target: ChannelTarget, token: u64) -> bool {
+        if let Ok(mut state) = self.channels.lock()
+            && let Some(channel) = state.reserved(self.id, self.reservation)
+            && !channel.ended
+        {
+            channel.token = Some(token);
+            return true;
+        }
+        self.remove();
+        let unwanted = Channel {
+            reservation: self.reservation,
+            target,
+            token: Some(token),
+            ended: true,
+        };
+        unwanted.detach(core);
+        false
+    }
+
+    fn remove(&self) {
+        if let Ok(mut state) = self.channels.lock()
+            && state.reserved(self.id, self.reservation).is_some()
+        {
+            let _removed = state.entries.remove(&self.id);
+        }
+    }
+
+    fn fail(&self, error: ApiError) {
+        self.remove();
+        self.control
+            .push_message(ServerMessage::Error { id: self.id, error });
+    }
+}
+
+enum TerminalInput {
+    Write(String),
+    Resize { rows: u16, cols: u16 },
+}
+
+/// The worker typing into one terminal, as the connection sees it.
+#[derive(Clone)]
+struct TerminalInputWorker {
+    tx: SyncSender<(u64, TerminalInput)>,
+    /// Inputs accepted but not yet typed.
+    unfinished: Arc<AtomicUsize>,
+}
+
 struct ConnectionCleanup {
     core: Arc<Core>,
     conn_id: u64,
     control: Arc<ConnectionControl>,
+    channels: Arc<Mutex<ConnectionChannels>>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -956,6 +1186,13 @@ impl Drop for ConnectionCleanup {
         self.control
             .disconnect(DisconnectCode::HostShuttingDown, "Connection closed.");
         self.core.remote_hub.unregister_connection(self.conn_id);
+        let open: Vec<Channel> = self.channels.lock().map_or_default(|mut state| {
+            state.closed = true;
+            state.entries.drain().map(|(_, channel)| channel).collect()
+        });
+        for channel in open {
+            channel.detach(&self.core);
+        }
         for worker in self.workers.drain(..) {
             if worker.join().is_err() {
                 tracing::error!("remote request worker panicked");
@@ -968,7 +1205,7 @@ impl Drop for ConnectionCleanup {
 }
 
 fn flush_and_close_blocking(ws: &mut WebSocket<HandshakeDeadlineStream>) {
-    ws.get_mut().prepare_close_write(CLOSE_FLUSH_TIMEOUT);
+    ws.get_mut().prepare_blocking_write(CLOSE_FLUSH_TIMEOUT);
     let _close = ws.close(None);
     let _flush = ws.flush();
 }
@@ -978,15 +1215,44 @@ enum OutboundStep {
     CloseConnection,
 }
 
+/// Encodes `message` for the wire. A reply too large to send becomes an error
+/// for its request, since writing it would close the whole connection.
+fn encode_outbound(message: &ServerMessage) -> serde_json::Result<String> {
+    let text = serde_json::to_string(message)?;
+    if let ServerMessage::Response { id, .. } = message
+        && text.len() > MAX_REPLY_BYTES
+    {
+        return serde_json::to_string(&ServerMessage::Error {
+            id: *id,
+            error: CoreError::invalid("This is too large to send to another computer.").into(),
+        });
+    }
+    Ok(text)
+}
+
 fn drain_outbound(
     ws: &mut WebSocket<HandshakeDeadlineStream>,
     control: &ConnectionControl,
     need_write_flush: &mut bool,
 ) -> OutboundStep {
+    // While the socket is full, leave messages queued, where they coalesce.
+    if *need_write_flush && !control.is_disconnected() {
+        match ws.flush() {
+            Ok(()) => *need_write_flush = false,
+            Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                return OutboundStep::Continue;
+            }
+            Err(_) => return OutboundStep::CloseConnection,
+        }
+    }
+
     let mut closing_after_flush = false;
-    while let Some(message) = control.pop_next() {
+    for _ in 0..MAX_OUTBOUND_FRAMES_PER_TURN {
+        let Some(message) = control.pop_next() else {
+            break;
+        };
         let is_disconnect = matches!(message, ServerMessage::Disconnected { .. });
-        let Ok(text) = serde_json::to_string(&message) else {
+        let Ok(text) = encode_outbound(&message) else {
             return OutboundStep::CloseConnection;
         };
         match ws.write(Message::text(text)) {
@@ -1028,82 +1294,384 @@ fn drain_outbound(
     OutboundStep::Continue
 }
 
-fn handle_client_text(
-    core: &Arc<Core>,
+enum BeforePoll {
+    Wait,
+    GoAgain,
+    CloseConnection,
+}
+
+/// Flushes what's written, and says whether the connection has more to do
+/// before it waits. With the socket full, only its becoming writable makes
+/// progress.
+fn before_poll(
+    ws: &mut WebSocket<HandshakeDeadlineStream>,
+    control: &ConnectionControl,
+    need_write_flush: &mut bool,
+) -> BeforePoll {
+    if control.is_disconnected() {
+        return BeforePoll::GoAgain;
+    }
+    if *need_write_flush {
+        match ws.flush() {
+            Ok(()) => *need_write_flush = false,
+            Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                return BeforePoll::Wait;
+            }
+            Err(_) => return BeforePoll::CloseConnection,
+        }
+    }
+    // Their wake-ups may already be spent, so nothing else would send these.
+    if control.has_pending() {
+        BeforePoll::GoAgain
+    } else {
+        BeforePoll::Wait
+    }
+}
+
+struct ConnectionContext<'a> {
+    core: &'a Arc<Core>,
     conn_id: u64,
-    device_id: DeviceId,
+    authed: &'a AuthenticatedPeer,
+    in_flight: &'a Arc<AtomicUsize>,
+    channels: &'a Arc<Mutex<ConnectionChannels>>,
+    terminal_inputs: &'a mut HashMap<TerminalId, TerminalInputWorker>,
+    workers: &'a mut Vec<JoinHandle<()>>,
+}
+
+fn reserve_channel(
     control: &Arc<ConnectionControl>,
-    in_flight: &Arc<AtomicUsize>,
-    workers: &mut Vec<JoinHandle<()>>,
-    text: &str,
-) {
-    match serde_json::from_str::<ClientMessage>(text) {
-        Ok(ClientMessage::Request { id, request }) => {
-            if control.is_disconnected() {
-                return;
+    channels: &Arc<Mutex<ConnectionChannels>>,
+    id: u64,
+    target: ChannelTarget,
+) -> Result<(ChannelHandle, AttachSlot), ApiError> {
+    let mut state = channels
+        .lock()
+        .map_err(|_poisoned| ApiError::from(CoreError::LockPoisoned))?;
+    if state.closed {
+        return Err(CoreError::invalid("Connection is closing.").into());
+    }
+    if state.entries.contains_key(&id) {
+        return Err(CoreError::invalid("That channel is already attached.").into());
+    }
+    if state.entries.len() >= MAX_ATTACHED_CHANNELS || state.attaching >= MAX_ATTACH_WORKERS {
+        return Err(CoreError::invalid("Too many live views on this connection.").into());
+    }
+    state.attaching += 1;
+    state.last_reservation += 1;
+    let reservation = state.last_reservation;
+    let _previous = state.entries.insert(
+        id,
+        Channel {
+            reservation,
+            target,
+            token: None,
+            ended: false,
+        },
+    );
+    let channel = ChannelHandle {
+        id,
+        reservation,
+        control: Arc::clone(control),
+        channels: Arc::clone(channels),
+    };
+    Ok((channel, AttachSlot(Arc::clone(channels))))
+}
+
+/// Attaches channel `id` to `target` on a worker, since attaching a session
+/// can ask its agent for history.
+fn attach_channel(ctx: &mut ConnectionContext<'_>, id: u64, target: ChannelTarget, resume: bool) {
+    if ctx.authed.control.is_disconnected() {
+        return;
+    }
+    let (channel, slot) = match reserve_channel(&ctx.authed.control, ctx.channels, id, target) {
+        Ok(reserved) => reserved,
+        Err(error) => {
+            ctx.authed
+                .control
+                .push_message(ServerMessage::Error { id, error });
+            return;
+        }
+    };
+    let worker_channel = channel.clone();
+    let core = Arc::clone(ctx.core);
+    let device = ctx.authed.device.clone();
+    let spawned = thread::Builder::new()
+        .name(format!("remote-attach-{}-{id}", ctx.conn_id))
+        .spawn(move || {
+            let attached = match target {
+                ChannelTarget::Session(session_id) => {
+                    attach_session_channel(&core, &worker_channel, session_id)
+                }
+                ChannelTarget::Terminal(terminal_id) => {
+                    attach_terminal_channel(&core, &worker_channel, terminal_id, device, resume)
+                }
+            };
+            // Freed before the reply, so a client that waits for it can attach again.
+            drop(slot);
+            match attached {
+                Ok(reply) => worker_channel.control.push_message(reply),
+                Err(error) => worker_channel.fail(error.into()),
             }
-            let acquired = in_flight
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                    (current < MAX_IN_FLIGHT_REQUESTS).then_some(current + 1)
-                })
-                .is_ok();
-            if !acquired {
-                control.push_message(ServerMessage::Error {
-                    id,
-                    error: ApiError::from(CoreError::Invalid(
-                        "Too many concurrent requests on this connection.".to_owned(),
-                    )),
-                });
-                return;
-            }
-            let worker_core = Arc::clone(core);
-            let worker_control = Arc::clone(control);
-            let worker_counter = Arc::clone(in_flight);
-            let request = *request;
-            match thread::Builder::new()
-                .name(format!("remote-req-{conn_id}-{id}"))
-                .spawn(move || {
-                    let _guard = InFlightGuard {
-                        counter: worker_counter,
-                    };
-                    if worker_control.is_disconnected() {
-                        return;
+        });
+    match spawned {
+        Ok(handle) => ctx.workers.push(handle),
+        Err(error) => channel.fail(ApiError::internal(format!(
+            "Could not start a live view: {error}"
+        ))),
+    }
+}
+
+fn attach_session_channel(
+    core: &Core,
+    channel: &ChannelHandle,
+    session_id: SessionId,
+) -> Result<ServerMessage, CoreError> {
+    let viewer = channel.clone();
+    let sink: SessionSink = Arc::new(move |event| {
+        if viewer.is_open() && viewer.control.push_session_event(viewer.id, event) {
+            Ok(())
+        } else {
+            Err(ViewerGone)
+        }
+    });
+    let token = core.attach_session(session_id, sink)?;
+    let _live = channel.finish_attach(core, ChannelTarget::Session(session_id), token);
+    Ok(ServerMessage::SessionAttached { id: channel.id })
+}
+
+fn attach_terminal_channel(
+    core: &Core,
+    channel: &ChannelHandle,
+    terminal_id: TerminalId,
+    device: DeviceIdentity,
+    resume: bool,
+) -> Result<ServerMessage, CoreError> {
+    let viewer = channel.clone();
+    let sink: TerminalSink = Arc::new(move |event| {
+        let open = if event.ends_view() {
+            viewer.end()
+        } else {
+            viewer.is_open()
+        };
+        if open {
+            viewer.control.push_terminal_event(viewer.id, event);
+        }
+    });
+    let wanted = || channel.is_open();
+    let attached = if let Some(token) =
+        core.attach_terminal_as(terminal_id, device, resume, &sink, &wanted)?
+    {
+        channel.finish_attach(core, ChannelTarget::Terminal(terminal_id), token)
+    } else {
+        channel.remove();
+        false
+    };
+    Ok(ServerMessage::TerminalAttached {
+        id: channel.id,
+        attached,
+    })
+}
+
+fn detach_channel(ctx: &ConnectionContext<'_>, channel_id: u64) {
+    let removed = ctx
+        .channels
+        .lock()
+        .ok()
+        .and_then(|mut state| state.entries.remove(&channel_id));
+    if let Some(channel) = removed {
+        channel.detach(ctx.core);
+    }
+}
+
+/// Starts the worker that types into one terminal, in order. Nothing joins it:
+/// a program that isn't reading blocks its input, and that must hold up neither
+/// other terminals nor closing the connection.
+fn start_terminal_input(
+    ctx: &ConnectionContext<'_>,
+    terminal_id: TerminalId,
+) -> io::Result<TerminalInputWorker> {
+    let (tx, rx) = mpsc::sync_channel::<(u64, TerminalInput)>(MAX_TERMINAL_INPUT_QUEUE);
+    let core = Arc::clone(ctx.core);
+    let control = Arc::clone(&ctx.authed.control);
+    let unfinished = Arc::new(AtomicUsize::new(0));
+    let worker_unfinished = Arc::clone(&unfinished);
+    let _worker = thread::Builder::new()
+        .name(format!("remote-input-{}-{terminal_id}", ctx.conn_id))
+        .spawn(move || {
+            for (id, input) in rx {
+                if control.is_disconnected() {
+                    break;
+                }
+                let done = match input {
+                    TerminalInput::Write(data) => core.write_terminal(terminal_id, data.as_bytes()),
+                    TerminalInput::Resize { rows, cols } => {
+                        core.resize_terminal(terminal_id, rows, cols)
                     }
-                    let reply = match worker_core.handle_with_context(
-                        request,
-                        RequestContext {
-                            actor_device_id: Some(device_id),
-                            focus_slot: Some(conn_id),
-                        },
-                    ) {
-                        Ok(response) => ServerMessage::Response {
-                            id,
-                            response: Box::new(response),
-                        },
-                        Err(error) => ServerMessage::Error {
-                            id,
-                            error: ApiError::from(error),
-                        },
-                    };
-                    worker_control.push_message(reply);
-                }) {
-                Ok(handle) => workers.push(handle),
-                Err(error) => {
-                    let _previous = in_flight.fetch_sub(1, Ordering::AcqRel);
-                    control.push_message(ServerMessage::Error {
+                };
+                let _previous = worker_unfinished.fetch_sub(1, Ordering::AcqRel);
+                control.push_message(match done {
+                    Ok(()) => ServerMessage::Response {
                         id,
-                        error: ApiError::internal(format!(
-                            "Could not schedule remote request: {error}"
-                        )),
-                    });
+                        response: Box::new(Response::Unit),
+                    },
+                    Err(error) => ServerMessage::Error {
+                        id,
+                        error: error.into(),
+                    },
+                });
+            }
+        })?;
+    Ok(TerminalInputWorker { tx, unfinished })
+}
+
+fn queue_terminal_input(
+    ctx: &mut ConnectionContext<'_>,
+    id: u64,
+    terminal_id: TerminalId,
+    input: TerminalInput,
+) {
+    let error = match terminal_input(ctx, terminal_id) {
+        Ok(worker) => {
+            let _previous = worker.unfinished.fetch_add(1, Ordering::AcqRel);
+            let Err(refused) = worker.tx.try_send((id, input)) else {
+                return;
+            };
+            let _previous = worker.unfinished.fetch_sub(1, Ordering::AcqRel);
+            match refused {
+                TrySendError::Full(_) => {
+                    CoreError::invalid("The terminal isn't reading its input.").into()
+                }
+                TrySendError::Disconnected(_) => {
+                    ApiError::internal("Terminal input stopped.".to_owned())
                 }
             }
         }
+        Err(error) => ApiError::internal(format!("Could not start terminal input: {error}")),
+    };
+    ctx.authed
+        .control
+        .push_message(ServerMessage::Error { id, error });
+}
+
+fn terminal_input(
+    ctx: &mut ConnectionContext<'_>,
+    terminal_id: TerminalId,
+) -> io::Result<TerminalInputWorker> {
+    if let Some(worker) = ctx.terminal_inputs.get(&terminal_id) {
+        return Ok(worker.clone());
+    }
+    if let Ok(state) = ctx.channels.lock() {
+        forget_idle_inputs(ctx.terminal_inputs, &state);
+    }
+    let worker = start_terminal_input(ctx, terminal_id)?;
+    let _previous = ctx.terminal_inputs.insert(terminal_id, worker.clone());
+    Ok(worker)
+}
+
+/// Stops the input workers of terminals no longer in view. One with input left
+/// is kept, or a second worker could type later input ahead of it.
+fn forget_idle_inputs(
+    inputs: &mut HashMap<TerminalId, TerminalInputWorker>,
+    channels: &ConnectionChannels,
+) {
+    inputs.retain(|id, worker| {
+        worker.unfinished.load(Ordering::Acquire) > 0
+            || channels.entries.values().any(
+                |channel| matches!(channel.target, ChannelTarget::Terminal(open) if open == *id),
+            )
+    });
+}
+
+fn handle_request(ctx: &mut ConnectionContext<'_>, id: u64, request: Request) {
+    if ctx.authed.control.is_disconnected() {
+        return;
+    }
+    let acquired = ctx
+        .in_flight
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < MAX_IN_FLIGHT_REQUESTS).then_some(current + 1)
+        })
+        .is_ok();
+    if !acquired {
+        ctx.authed.control.push_message(ServerMessage::Error {
+            id,
+            error: ApiError::from(CoreError::Invalid(
+                "Too many concurrent requests on this connection.".to_owned(),
+            )),
+        });
+        return;
+    }
+    let worker_core = Arc::clone(ctx.core);
+    let worker_control = Arc::clone(&ctx.authed.control);
+    let worker_counter = Arc::clone(ctx.in_flight);
+    let device_id = ctx.authed.device.id;
+    let conn_id = ctx.conn_id;
+    match thread::Builder::new()
+        .name(format!("remote-req-{conn_id}-{id}"))
+        .spawn(move || {
+            let _guard = InFlightGuard {
+                counter: worker_counter,
+            };
+            if worker_control.is_disconnected() {
+                return;
+            }
+            let reply = match worker_core.handle_with_context(
+                request,
+                RequestContext {
+                    actor_device_id: Some(device_id),
+                    focus_slot: Some(conn_id),
+                },
+            ) {
+                Ok(response) => ServerMessage::Response {
+                    id,
+                    response: Box::new(response),
+                },
+                Err(error) => ServerMessage::Error {
+                    id,
+                    error: ApiError::from(error),
+                },
+            };
+            worker_control.push_message(reply);
+        }) {
+        Ok(handle) => ctx.workers.push(handle),
+        Err(error) => {
+            let _previous = ctx.in_flight.fetch_sub(1, Ordering::AcqRel);
+            ctx.authed.control.push_message(ServerMessage::Error {
+                id,
+                error: ApiError::internal(format!("Could not schedule remote request: {error}")),
+            });
+        }
+    }
+}
+
+fn handle_client_text(ctx: &mut ConnectionContext<'_>, text: &str) {
+    match serde_json::from_str::<ClientMessage>(text) {
+        Ok(ClientMessage::Request { id, request }) => handle_request(ctx, id, *request),
+        Ok(ClientMessage::AttachSession { id, session_id }) => {
+            attach_channel(ctx, id, ChannelTarget::Session(session_id), false);
+        }
+        Ok(ClientMessage::AttachTerminal {
+            id,
+            terminal_id,
+            resume,
+        }) => attach_channel(ctx, id, ChannelTarget::Terminal(terminal_id), resume),
+        Ok(ClientMessage::Detach { channel_id }) => detach_channel(ctx, channel_id),
+        Ok(ClientMessage::WriteTerminal {
+            id,
+            terminal_id,
+            data,
+        }) => queue_terminal_input(ctx, id, terminal_id, TerminalInput::Write(data)),
+        Ok(ClientMessage::ResizeTerminal {
+            id,
+            terminal_id,
+            rows,
+            cols,
+        }) => queue_terminal_input(ctx, id, terminal_id, TerminalInput::Resize { rows, cols }),
         Ok(ClientMessage::Ping { seq }) => {
-            control.push_message(ServerMessage::Pong { seq });
+            ctx.authed.control.push_message(ServerMessage::Pong { seq });
         }
         Ok(ClientMessage::Hello { .. }) => {
-            control.disconnect(
+            ctx.authed.control.disconnect(
                 DisconnectCode::ProtocolError,
                 "Unexpected duplicate hello handshake.",
             );
@@ -1113,12 +1681,12 @@ fn handle_client_text(
                 .ok()
                 .and_then(|value| value.get("id").and_then(serde_json::Value::as_u64));
             if let Some(id) = request_id {
-                control.push_message(ServerMessage::Error {
+                ctx.authed.control.push_message(ServerMessage::Error {
                     id,
                     error: ApiError::from(CoreError::Invalid(parse_error.to_string())),
                 });
             } else {
-                control.disconnect(
+                ctx.authed.control.disconnect(
                     DisconnectCode::ProtocolError,
                     format!("Invalid protocol message: {parse_error}"),
                 );
@@ -1134,32 +1702,20 @@ enum InboundStep {
 }
 
 fn drain_inbound(
-    core: &Arc<Core>,
-    conn_id: u64,
     ws: &mut WebSocket<HandshakeDeadlineStream>,
-    authed: &AuthenticatedPeer,
-    in_flight: &Arc<AtomicUsize>,
-    workers: &mut Vec<JoinHandle<()>>,
+    ctx: &mut ConnectionContext<'_>,
     need_write_flush: &mut bool,
 ) -> InboundStep {
     for _ in 0..MAX_INBOUND_FRAMES_PER_TURN {
-        if authed.control.is_disconnected() {
+        if ctx.authed.control.is_disconnected() {
             return InboundStep::Yield;
         }
         match ws.read() {
             Ok(Message::Text(text)) => {
-                if authed.control.is_disconnected() {
+                if ctx.authed.control.is_disconnected() {
                     return InboundStep::Yield;
                 }
-                handle_client_text(
-                    core,
-                    conn_id,
-                    authed.device_id,
-                    &authed.control,
-                    in_flight,
-                    workers,
-                    text.as_str(),
-                );
+                handle_client_text(ctx, text.as_str());
             }
             Ok(Message::Ping(_)) => {
                 *need_write_flush = true;
@@ -1170,7 +1726,7 @@ fn drain_inbound(
                 return InboundStep::CloseConnection;
             }
             Ok(Message::Binary(_) | Message::Frame(_)) => {
-                authed.control.disconnect(
+                ctx.authed.control.disconnect(
                     DisconnectCode::ProtocolError,
                     "Binary WebSocket frames are not supported.",
                 );
@@ -1183,7 +1739,11 @@ fn drain_inbound(
                 return InboundStep::CloseConnection;
             }
             Err(error) => {
-                tracing::debug!(conn_id, %error, "remote WebSocket connection ended");
+                tracing::debug!(
+                    conn_id = ctx.conn_id,
+                    %error,
+                    "remote WebSocket connection ended"
+                );
                 return InboundStep::CloseConnection;
             }
         }
@@ -1197,10 +1757,12 @@ fn run_authenticated_connection(
     mut ws: WebSocket<HandshakeDeadlineStream>,
     mut authed: AuthenticatedPeer,
 ) {
+    let channels = Arc::new(Mutex::new(ConnectionChannels::default()));
     let mut cleanup = ConnectionCleanup {
         core: Arc::clone(core),
         conn_id,
         control: Arc::clone(&authed.control),
+        channels: Arc::clone(&channels),
         workers: Vec::new(),
     };
     if ws.get_mut().finish_handshake().is_err() {
@@ -1208,6 +1770,7 @@ fn run_authenticated_connection(
     }
 
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut terminal_inputs = HashMap::new();
     let mut need_write_flush = false;
     let keepalive_timeout = Timespec {
         tv_sec: i64::try_from(KEEPALIVE_INTERVAL.as_secs()).unwrap_or(30),
@@ -1224,30 +1787,28 @@ fn run_authenticated_connection(
             break;
         }
 
-        match drain_inbound(
-            core,
-            conn_id,
-            &mut ws,
-            &authed,
-            &in_flight,
-            &mut cleanup.workers,
-            &mut need_write_flush,
-        ) {
+        let inbound_step = {
+            let mut ctx = ConnectionContext {
+                core,
+                conn_id,
+                authed: &authed,
+                in_flight: &in_flight,
+                channels: &channels,
+                terminal_inputs: &mut terminal_inputs,
+                workers: &mut cleanup.workers,
+            };
+            drain_inbound(&mut ws, &mut ctx, &mut need_write_flush)
+        };
+        match inbound_step {
             InboundStep::CloseConnection => break,
             InboundStep::Yield => continue,
             InboundStep::Drained => {}
         }
 
-        if authed.control.has_pending() || authed.control.is_disconnected() {
-            continue;
-        }
-
-        if need_write_flush {
-            match ws.flush() {
-                Ok(()) => need_write_flush = false,
-                Err(WsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
+        match before_poll(&mut ws, &authed.control, &mut need_write_flush) {
+            BeforePoll::Wait => {}
+            BeforePoll::GoAgain => continue,
+            BeforePoll::CloseConnection => break,
         }
 
         let tcp_flags = if need_write_flush {
@@ -1372,5 +1933,237 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "empty continuation flood was not bounded promptly: {elapsed:?}"
         );
+    }
+
+    fn test_control() -> (Arc<ConnectionControl>, UnixStream) {
+        let (wake_tx, wake_rx) = nonblocking_wake_pair().unwrap();
+        let control = ConnectionControl::new(DeviceId::generate(), "hash".to_owned(), wake_tx);
+        (Arc::new(control), wake_rx)
+    }
+
+    fn test_core(dir: &std::path::Path) -> Core {
+        let tools = crate::tools::env::ToolPaths::from_path_env(
+            "/usr/bin:/bin",
+            crate::tools::env::PathSource::Fallback,
+            None,
+        );
+        let mut deps = crate::CoreDeps::system(tools, dir.to_path_buf());
+        deps.default_device_name = Some("Laptop".to_owned());
+        Core::open_in_memory(deps).unwrap()
+    }
+
+    #[test]
+    fn messages_left_when_the_socket_drains_are_sent_before_waiting() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect(addr).unwrap();
+            tungstenite::client(format!("ws://{addr}/"), stream)
+                .unwrap()
+                .0
+        });
+        let (server_stream, _) = listener.accept().unwrap();
+        let bounded = HandshakeDeadlineStream::new(
+            server_stream,
+            Instant::now() + Duration::from_secs(10),
+            MAX_HANDSHAKE_RAW_BYTES,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut ws = tungstenite::accept_with_config(bounded, Some(ws_config())).unwrap();
+        let _client = client.join().unwrap();
+
+        // The socket was full, so this stayed queued. It has room again now.
+        let (control, _wake_rx) = test_control();
+        control.push_message(ServerMessage::SessionAttached { id: 1 });
+        let mut need_write_flush = true;
+
+        assert!(matches!(
+            before_poll(&mut ws, &control, &mut need_write_flush),
+            BeforePoll::GoAgain
+        ));
+        assert!(!need_write_flush);
+    }
+
+    #[test]
+    fn a_detached_channel_cannot_touch_the_one_that_reuses_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(dir.path());
+        let (control, _wake_rx) = test_control();
+        let channels = Arc::new(Mutex::new(ConnectionChannels::default()));
+        let target = ChannelTarget::Terminal(TerminalId::generate());
+        let reserve = || reserve_channel(&control, &channels, 1, target).unwrap().0;
+
+        let old = reserve();
+        old.remove();
+        let new = reserve();
+
+        assert!(!old.is_open());
+        assert!(!old.end());
+        assert!(!old.finish_attach(&core, target, 1));
+        old.remove();
+
+        assert!(new.is_open());
+        assert!(new.finish_attach(&core, target, 2));
+        assert!(!old.end());
+        assert!(new.end());
+        assert!(!new.is_open());
+    }
+
+    #[test]
+    fn detaching_does_not_free_the_worker_still_attaching() {
+        let (control, _wake_rx) = test_control();
+        let channels = Arc::new(Mutex::new(ConnectionChannels::default()));
+        let target = ChannelTarget::Session(SessionId::generate());
+        let mut slots = Vec::new();
+        for id in 0..u64::try_from(MAX_ATTACH_WORKERS).unwrap() {
+            let (channel, slot) = reserve_channel(&control, &channels, id, target).unwrap();
+            channel.remove();
+            slots.push(slot);
+        }
+        assert!(reserve_channel(&control, &channels, 1_000, target).is_err());
+
+        // One finishing makes room for another.
+        drop(slots.pop());
+        assert!(reserve_channel(&control, &channels, 1_000, target).is_ok());
+    }
+
+    #[test]
+    fn a_terminal_out_of_view_keeps_its_input_worker_until_it_has_typed_everything() {
+        let worker = |unfinished| TerminalInputWorker {
+            tx: mpsc::sync_channel(1).0,
+            unfinished: Arc::new(AtomicUsize::new(unfinished)),
+        };
+        let (busy, idle) = (TerminalId::generate(), TerminalId::generate());
+        let mut inputs = HashMap::from([(busy, worker(1)), (idle, worker(0))]);
+
+        forget_idle_inputs(&mut inputs, &ConnectionChannels::default());
+        assert!(inputs.contains_key(&busy));
+        assert!(!inputs.contains_key(&idle));
+
+        inputs[&busy].unfinished.store(0, Ordering::Release);
+        forget_idle_inputs(&mut inputs, &ConnectionChannels::default());
+        assert!(inputs.is_empty());
+    }
+
+    fn read_server_message(ws: &mut WebSocket<TcpStream>) -> ServerMessage {
+        let frame = ws.read().unwrap();
+        let Message::Text(text) = frame else {
+            panic!("expected server text frame, got {frame:?}");
+        };
+        serde_json::from_str(text.as_str()).unwrap()
+    }
+
+    #[test]
+    fn pending_handshake_interrupt_after_hello_ok_does_not_drop_disconnected_frame() {
+        use crate::CoreDeps;
+        use crate::actions::{Action, ActionOutcome, Actor};
+        use crate::tools::env::{PathSource, ToolPaths};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(
+            Core::open_in_memory(CoreDeps::system(
+                ToolPaths::from_path_env("", PathSource::Fallback, None),
+                dir.path().to_path_buf(),
+            ))
+            .unwrap(),
+        );
+        let _enabled = core
+            .dispatch(
+                Actor::Human,
+                Action::SetRemoteAccessConfig {
+                    enabled: true,
+                    port: None,
+                },
+            )
+            .unwrap();
+        let client_id = DeviceId::generate();
+        let ActionOutcome::PairingCodeCreated { code, .. } = core
+            .dispatch(Actor::Human, Action::CreatePairingCode)
+            .unwrap()
+        else {
+            panic!("expected PairingCodeCreated");
+        };
+        let token = core
+            .redeem_pairing_code(&code, client_id, "Laptop")
+            .unwrap()
+            .token;
+        let app_version = core.app_version().to_owned();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (mut ws, _resp) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+            let hello = serde_json::to_string(&ClientMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                app_version,
+                device_id: client_id,
+                device_name: "Laptop".to_owned(),
+                auth: HelloAuth::Token { token },
+            })
+            .unwrap();
+            ws.send(Message::text(hello)).unwrap();
+            let first = read_server_message(&mut ws);
+            assert!(
+                matches!(first, ServerMessage::HelloOk { .. }),
+                "expected HelloOk, got {first:?}"
+            );
+            let second = read_server_message(&mut ws);
+            assert!(
+                matches!(
+                    second,
+                    ServerMessage::Disconnected {
+                        code: DisconnectCode::HostShuttingDown,
+                        ..
+                    }
+                ),
+                "expected HostShuttingDown Disconnected frame, got {second:?}"
+            );
+        });
+
+        let (server_stream, _) = listener.accept().unwrap();
+        let pending = Arc::new(PendingHandshakes::default());
+        let conn_id = 42;
+        let handshake_guard =
+            HandshakeSocketGuard::register(&pending, conn_id, server_stream.try_clone().unwrap())
+                .unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let bounded = HandshakeDeadlineStream::new(
+            server_stream,
+            Instant::now() + HANDSHAKE_TIMEOUT,
+            MAX_HANDSHAKE_RAW_BYTES,
+            Arc::clone(&stopping),
+        );
+        let mut ws = tungstenite::accept_with_config(bounded, Some(ws_config())).unwrap();
+
+        let authed = perform_handshake(&core, &stopping, conn_id, handshake_guard, &mut ws)
+            .expect("handshake should succeed");
+
+        // Simulate `stop_with` setting `stopping = true` and interrupting pending
+        // handshakes right after `HelloOk` was sent, before `disconnect_all` runs.
+        stopping.store(true, Ordering::Release);
+        assert!(
+            ws.get_mut().flush().is_ok(),
+            "HelloOk write/flush path must not abort once stopping flips"
+        );
+        pending.interrupt_all();
+
+        let conn_core = Arc::clone(&core);
+        let conn_thread = thread::spawn(move || {
+            run_authenticated_connection(&conn_core, conn_id, ws, authed);
+        });
+        thread::sleep(Duration::from_millis(25));
+        core.remote_hub.disconnect_all(
+            DisconnectCode::HostShuttingDown,
+            "The host is shutting down.",
+        );
+
+        conn_thread.join().unwrap();
+        client.join().unwrap();
+        core.shutdown();
     }
 }

@@ -120,13 +120,25 @@ destructive and open-world hints describe tools to clients and grant no rights.
   control observation sessions, resolve approvals or answer questions, or
   request Full access explicitly.
 - Stream metadata and organization (`rename_stream`, `set_stream_note`,
-  `set_stream_work_type`, `set_stream_involvement`, `attach_issue`,
+  `set_stream_work_type`, `set_stream_kind`, `set_stream_involvement`, `attach_issue`,
   `unlink_issue`, `move_stream`, `set_stream_parent`, `set_stream_attention`,
   `mark_stream_read`, `discard_stream`) route through core actions with the same
   subtree-by-default scoping. Reparenting to top-level requires
   `allow_cross_stream_orchestration_mcp`, a session cannot discard its own
   stream, and `Action::EditStream { intent: Some(_) }` remains human-only so
-  context edits stay on `edit_context`.
+  context edits stay on `edit_context`. `set_stream_kind` refuses Delivery →
+  Issue once the stream has commits ahead of its base, uncommitted changes
+  or a pull request, or while a workflow step or non-Plan session is working;
+  `get_stream` and `list_streams` report `kind` beside the free-text
+  `workType` label. An Issue stream never builds: `start_building` (and
+  `StartStreamWork`/`StartIssueWork` from any actor) is refused with "Issue
+  streams plan; create a Delivery sub-stream to build", and a chat or Plan session's
+  brief tells it to plan and use `create_child_stream` instead. A new stream
+  is an Issue unless it comes from a linked GitHub issue or sits under an
+  Issue; `create_stream`/`create_child_stream` create a Delivery stream unless
+  given `kind: "issue"`, so `start_session` can build it later, and refuse
+  `startWork` with `kind: "issue"`. Linking an issue (`attach_issue`) or
+  attaching a pull request turns an Issue stream into a Delivery.
 - Workflow runs via MCP require `allow_workflow_runs_mcp`. Agents can start
   only enabled/approved routines and stream workflows, cannot start, retry, or
   cancel workflows that use Full access, and cannot answer human review gates
@@ -149,14 +161,19 @@ change is pending. A person resolves the individual request in MergeTray.
 Provider permission to invoke a tool cannot approve the proposed change.
 
 - [Workflow changes](../crates/core/src/workflows/person.rs) require approval
-  to enable or resume a workflow, edit an enabled workflow, archive a stream
-  workflow, or change what starts an enabled workflow. That last case covers
+  to enable or resume a workflow, edit an enabled workflow, edit any workflow
+  that uses Full access (before or after the change), edit a shared node used
+  by an enabled or Full-access workflow, archive a stream workflow, or change
+  what starts an enabled workflow. That last case covers
   editing its trigger and adding, editing or resuming a trigger source.
-  Saving preview setup (including an unavailable reason)
-  uses the same path. The handler turns `WorkflowApprovalRequired` into a
-  proposal during an active turn. Acceptance checks the saved prior state
+  Saving preview setup (a list of named servers, a single command, or an
+  unavailable reason) uses the same path; the card shows the servers before
+  and after. The handler turns `WorkflowApprovalRequired` into a
+  proposal during an active turn, including a plain-language summary of what
+  changes and whether Full access applies. Acceptance checks the saved prior
+  state (including whether Full access applied when the request was created)
   and applies the action as a human. If stale, decline and request a fresh
-  proposal. Saving setup does not launch the preview.
+  proposal. Saving setup does not start any server.
 - [Context images](../crates/core/src/context_images.rs) inside the session's
   own worktree can copy directly (including into another stream in scope via
   `streamId`, preserving per-stream image storage). For an outside image, after
@@ -164,10 +181,8 @@ Provider permission to invoke a tool cannot approve the proposed change.
   when targeting another stream) to collect the Markdown link. Insert it with
   `edit_context`.
 - Some operations are refused outright. Agents cannot change workflow kind,
-  edit a workflow whose current or proposed definition uses Full access,
-  or enable one with Full access. The edit restriction also applies to every
-  workflow affected by a shared node edit. Create HTTP and link source secrets in
-  the app. MCP reads omit stored secrets.
+  or start, retry, or cancel a workflow that uses Full access. Create HTTP and
+  link source secrets in the app. MCP reads omit stored secrets.
 
 ## Add or change a tool
 
@@ -190,13 +205,12 @@ Provider permission to invoke a tool cannot approve the proposed change.
 4. Regenerate the catalog and review its diff. The normal unit test
    `catalog_is_current` checks the rendered output without writing files.
 
-From the repository root, run the generator and focused checks, then the
-full gate before committing.
+From the repository root, run the generator and focused checks before
+committing. CI runs the full gate (`./scripts/check.sh`) on the pull request.
 
 ```sh
 cargo test -p mergetray-core --lib regenerate_mcp_catalog -- --ignored
 cargo test -p mergetray-core --lib external_actions
 cargo test -p mergetray-core --test core -- external_actions:: automation_configuration:: session_mcp setting_up_the_preview \
   workflow_memory_uses_the_session_bridge workflow_review_preserves_findings
-./scripts/check.sh
 ```

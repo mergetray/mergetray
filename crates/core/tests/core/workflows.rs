@@ -1558,6 +1558,22 @@ fn shipped_own_stream_workflows_offer_an_agent_review_on_the_pull_request() {
             rule.node.body, review.body,
             "{name} runs its own review step"
         );
+        let again = attached
+            .state_actions
+            .iter()
+            .find(|rule| rule.state == RuleId::PrAgentReReviewNeeded)
+            .unwrap_or_else(|| panic!("{name} has no Re-review rule"));
+        assert_eq!(
+            (
+                again.id.as_str(),
+                again.node.label.as_str(),
+                again.automatic,
+                again.then_node.as_deref()
+            ),
+            ("pr-agent-re-review", "Re-review", false, None),
+            "{name}"
+        );
+        assert_eq!(again.node.body, review.body, "{name}");
         assert!(
             mergetray_core::workflows::validate(&workflow.definition).is_empty(),
             "{name}: {:?}",

@@ -34,6 +34,7 @@ pub(crate) mod person;
 pub(crate) mod runs;
 pub(crate) mod shared_nodes;
 pub(crate) mod store;
+mod stream_run;
 pub(crate) mod template;
 mod validate;
 

@@ -138,6 +138,14 @@ pub(crate) fn latest_finished_turn(
         .optional()?)
 }
 
+pub(crate) fn turn_count(conn: &Connection, session_id: SessionId) -> Result<i64, CoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM session_turns WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Records the model and effort a session runs with. `None` leaves a value as is.
 pub(crate) fn save_session_model(
     conn: &Connection,
@@ -201,7 +209,6 @@ pub(crate) fn save_session_state(conn: &Connection, session: &Session) -> Result
     crate::code_reviews::settle(conn, session)?;
     crate::workflows::attached::settle_for_session(
         conn,
-        session.stream_id,
         session.id,
         session.state,
         session.state_detail.as_deref(),
@@ -842,7 +849,7 @@ pub(crate) fn queued_messages(
     session_id: SessionId,
 ) -> Result<Vec<super::QueuedMessage>, CoreError> {
     let mut statement = conn.prepare(
-        "SELECT id, text, files_json, created_at
+        "SELECT id, text, files_json, created_at, send_error
          FROM session_queued_messages
          WHERE session_id = ?1
          ORDER BY created_at, id",
@@ -853,32 +860,43 @@ pub(crate) fn queued_messages(
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, Timestamp>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
     let mut messages = Vec::new();
     for row in rows {
-        let (id, text, files_json, created_at) = row?;
+        let (id, text, files_json, created_at, send_error) = row?;
         let files: Vec<String> = serde_json::from_str(&files_json)?;
         messages.push(super::QueuedMessage {
             id,
             text,
             files,
+            send_error,
             created_at,
         });
     }
     Ok(messages)
 }
 
+/// Removes a waiting message. One being sent stays, so a crash can still report it.
 pub(crate) fn cancel_queued_message(
     conn: &Connection,
     session_id: SessionId,
     message_id: &str,
 ) -> Result<bool, CoreError> {
     let deleted = conn.execute(
-        "DELETE FROM session_queued_messages WHERE id = ?1 AND session_id = ?2",
+        "DELETE FROM session_queued_messages WHERE id = ?1 AND session_id = ?2 AND sending = 0",
         params![message_id, session_id],
     )?;
     Ok(deleted > 0)
+}
+
+pub(crate) fn remove_sent_message(conn: &Connection, message_id: &str) -> Result<(), CoreError> {
+    let _removed = conn.execute(
+        "DELETE FROM session_queued_messages WHERE id = ?1",
+        params![message_id],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn next_queued_message(
@@ -887,7 +905,7 @@ pub(crate) fn next_queued_message(
 ) -> Result<Option<super::QueuedMessage>, CoreError> {
     let next = conn
         .query_row(
-            "SELECT id, text, files_json, created_at
+            "SELECT id, text, files_json, created_at, send_error
              FROM session_queued_messages
              WHERE session_id = ?1
              ORDER BY created_at, id
@@ -899,11 +917,12 @@ pub(crate) fn next_queued_message(
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Timestamp>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, text, files_json, created_at)) = next else {
+    let Some((id, text, files_json, created_at, send_error)) = next else {
         return Ok(None);
     };
     let files: Vec<String> = serde_json::from_str(&files_json)?;
@@ -911,18 +930,54 @@ pub(crate) fn next_queued_message(
         id,
         text,
         files,
+        send_error,
         created_at,
     }))
 }
 
+/// Marks a message as on its way to the agent, so a crash can't send it twice.
+pub(crate) fn claim_queued_message(conn: &Connection, message_id: &str) -> Result<(), CoreError> {
+    let _claimed = conn.execute(
+        "UPDATE session_queued_messages SET sending = 1, send_error = NULL WHERE id = ?1",
+        params![message_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn hold_queued_message(
+    conn: &Connection,
+    message_id: &str,
+    error: &str,
+) -> Result<(), CoreError> {
+    let _held = conn.execute(
+        "UPDATE session_queued_messages SET sending = 0, send_error = ?2 WHERE id = ?1",
+        params![message_id, error],
+    )?;
+    Ok(())
+}
+
+/// Holds messages a previous run was sending: the agent may already have them.
+pub(crate) fn hold_interrupted_sends(conn: &Connection) -> Result<usize, CoreError> {
+    Ok(conn.execute(
+        "UPDATE session_queued_messages SET sending = 0, send_error = ?1 WHERE sending = 1",
+        params![
+            "MergeTray quit while sending this message, so the agent may already have it. Check the transcript before sending it again."
+        ],
+    )?)
+}
+
+/// Idle sessions whose next queued message can be sent. One being sent, or held
+/// after a failed send, also holds those behind it, to keep their order.
 pub(crate) fn sessions_with_queued_messages(
     conn: &Connection,
 ) -> Result<Vec<SessionId>, CoreError> {
     let mut statement = conn.prepare(
-        "SELECT DISTINCT m.session_id
+        "SELECT m.session_id
          FROM session_queued_messages m
          JOIN sessions s ON s.id = m.session_id
-         WHERE s.state = 'idle' AND s.ended_at IS NULL",
+         WHERE s.state = 'idle' AND s.ended_at IS NULL
+         GROUP BY m.session_id
+         HAVING COUNT(m.send_error) = 0 AND MAX(m.sending) = 0",
     )?;
     let rows = statement
         .query_map([], |row| row.get::<_, SessionId>(0))?

@@ -1,4 +1,5 @@
 use super::*;
+use mergetray_core::settings::{Settings, UpdateChannel};
 use mergetray_core::updates::{AppUpdater, UpdateInfo, UpdatePhase};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -24,13 +25,19 @@ impl AppUpdater for FakeUpdater {
     fn current_version(&self) -> String {
         "0.1.0".to_owned()
     }
-    fn check(&self) -> Result<Option<UpdateInfo>, CoreError> {
+    fn check(&self, channel: UpdateChannel) -> Result<Option<UpdateInfo>, CoreError> {
         let _previous = self.checks.fetch_add(1, Ordering::SeqCst);
         while self.check_blocked.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(10));
         }
         if self.check_fail.load(Ordering::SeqCst) {
             return Err(CoreError::Invalid("Feed unavailable".to_owned()));
+        }
+        if channel == UpdateChannel::Preview {
+            return Ok(Some(UpdateInfo {
+                version: "0.2.1-preview.4".to_owned(),
+                notes: None,
+            }));
         }
         Ok(Some(UpdateInfo {
             version: if self.newer.load(Ordering::SeqCst) {
@@ -136,6 +143,70 @@ fn background_update_checks_are_scheduled_without_human_action_logs() {
     assert_eq!(log[0].status, ActionStatus::Succeeded);
 }
 
+fn choose_channel(h: &Harness, update_channel: UpdateChannel) {
+    let settings = h.core.settings().unwrap();
+    let _saved = h
+        .dispatch(Action::SetSettings {
+            settings: Settings {
+                update_channel,
+                ..settings
+            },
+        })
+        .unwrap();
+}
+
+#[test]
+fn changing_the_channel_drops_the_old_update_and_checks_the_new_feed() {
+    let (h, updater) = with_updater();
+    assert_eq!(
+        h.core.settings().unwrap().update_channel,
+        UpdateChannel::Stable
+    );
+    h.core.poll_app_updates().unwrap();
+    let status = h.core.update_status().unwrap();
+    assert_eq!(status.update.unwrap().version, "0.2.0");
+
+    choose_channel(&h, UpdateChannel::Preview);
+    let status = h.core.update_status().unwrap();
+    assert_eq!(status.update, None);
+    assert_eq!(status.phase, UpdatePhase::Idle);
+    let refused = h
+        .dispatch(Action::UpdateAndRestart {
+            version: "0.2.0".to_owned(),
+        })
+        .unwrap_err();
+    assert!(refused.to_string().contains("Check for updates"));
+
+    // Due at once, not 30 minutes after the other channel's check.
+    h.core.poll_app_updates().unwrap();
+    assert_eq!(updater.checks.load(Ordering::SeqCst), 2);
+    let status = h.core.update_status().unwrap();
+    assert_eq!(status.update.unwrap().version, "0.2.1-preview.4");
+
+    // Saving other settings keeps what the check found.
+    choose_channel(&h, UpdateChannel::Preview);
+    assert!(h.core.update_status().unwrap().update.is_some());
+}
+
+#[test]
+fn a_check_that_outlives_its_channel_is_discarded() {
+    let (h, updater) = with_updater();
+    updater.check_blocked.store(true, Ordering::SeqCst);
+    let core = h.core.clone();
+    let check = std::thread::spawn(move || core.poll_app_updates());
+    wait_until("feed check", || updater.checks.load(Ordering::SeqCst) == 1);
+    choose_channel(&h, UpdateChannel::Preview);
+    updater.check_blocked.store(false, Ordering::SeqCst);
+    check.join().unwrap().unwrap();
+    let status = h.core.update_status().unwrap();
+    assert_eq!(status.update, None);
+    assert_eq!(status.phase, UpdatePhase::Idle);
+
+    h.core.poll_app_updates().unwrap();
+    let status = h.core.update_status().unwrap();
+    assert_eq!(status.update.unwrap().version, "0.2.1-preview.4");
+}
+
 #[test]
 fn replacement_interrupts_terminals_and_active_agents() {
     let (h, updater) = with_updater();
@@ -226,7 +297,8 @@ fn failed_download_blocks_new_actions_then_restores_admission_and_can_retry() {
             repository_id: None,
             parent_id: None,
             source: None,
-            local_checkout: false
+            local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .is_err()
     );

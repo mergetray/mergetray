@@ -23,24 +23,7 @@ use crate::triggers::sources::{TriggerSource, TriggerSourceInput};
 use crate::triggers::{DeliveryStatus, Trigger, TriggerDefinition};
 use crate::workflows::{Workflow, WorkflowDefinition};
 
-text_enum!(
-    /// Who invoked an action.
-    ActorKind {
-        Human => "human",
-        Hook => "hook",
-        Sync => "sync",
-        /// MergeTray's automation runner, doing what an enabled automation says.
-        Automation => "automation",
-        /// A coding session asking MergeTray to act on its stream tree.
-        Agent => "agent",
-        /// A delivery to a trigger from outside, through a source that
-        /// presents a secret (HTTP, a link or command).
-        External => "external",
-        /// A source MergeTray polls (GitHub), delivering a new item to its
-        /// trigger.
-        Source => "source",
-    }
-);
+pub use crate::domain::ActorKind;
 
 /// The caller's provenance. Coding sessions must carry their existing
 /// MergeTray identity when requesting an action.
@@ -271,8 +254,9 @@ pub enum Action {
     RegisterRepository {
         path: String,
     },
-    /// Remove a registered repository from MergeTray. Leaves its local clone on
-    /// disk. Refused while the repository has open streams or unarchived
+    /// Remove a registered repository from MergeTray. Deletes its worktrees in
+    /// MergeTray's folder, uncommitted changes included; leaves its local clone
+    /// and branches on disk. Refused while the repository has open streams or unarchived
     /// routines or workflows. Keeps archived streams by default unless
     /// `remove_archived_streams` is set.
     RemoveRepository {
@@ -284,13 +268,20 @@ pub enum Action {
         repository_id: RepositoryId,
         launch_command: String,
         checks_command: String,
-        /// Actions logged before previews existed had none.
-        #[serde(default)]
-        preview_command: String,
-        #[serde(default)]
-        preview_teardown_command: String,
-        #[serde(default)]
-        preview_url: String,
+    },
+    /// Replace the repository's servers: the commands that serve its web
+    /// pages in Design. Servers keep their ids by id, then by name.
+    SetRepositoryServers {
+        repository_id: RepositoryId,
+        servers: Vec<crate::previews::ServerSpec>,
+    },
+    /// Start an agent session, in a new stream, that works out the
+    /// repository's servers again and saves them after approval.
+    RediscoverPreviewServers {
+        repository_id: RepositoryId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
     },
     SetRepositoryAgentConfigTrust {
         repository_id: RepositoryId,
@@ -309,6 +300,11 @@ pub enum Action {
         source: Option<SourceInput>,
         /// Work in the repository's local checkout instead of a worktree of its own.
         local_checkout: bool,
+        /// Omitted, a stream is an Issue, unless it comes from a linked
+        /// GitHub issue or sits under an Issue: those are Delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        kind: Option<crate::domain::StreamKind>,
     },
     /// Idempotently create or return the hidden singleton Oracle system stream.
     EnsureOracleStream,
@@ -546,8 +542,18 @@ pub enum Action {
         stream_id: StreamId,
         work_type: String,
     },
+    /// Make the stream an Issue, which plans, or a Delivery, which builds.
+    /// Delivery → Issue is refused once the stream has commits ahead of its
+    /// base, uncommitted changes or a pull request, or while it's building:
+    /// that work ships from a Delivery stream.
+    SetStreamKind {
+        stream_id: StreamId,
+        kind: crate::domain::StreamKind,
+    },
     /// Link another external source to an existing stream, such as a second
-    /// issue that will be solved in the same pull request.
+    /// issue that will be solved in the same pull request. The first issue a
+    /// person links moves a stream that hasn't started work to the issue's
+    /// repository, when it's registered.
     LinkSource {
         stream_id: StreamId,
         source: SourceInput,
@@ -618,12 +624,31 @@ pub enum Action {
     CloseTerminal {
         terminal_id: TerminalId,
     },
-    /// Stop this stream's preview and tear down resources it owns.
+    /// Start one of the repository's servers in the stream.
+    StartPreview {
+        stream_id: StreamId,
+        server_id: crate::ids::ServerId,
+        rows: u16,
+        cols: u16,
+    },
+    /// Stop a server in this stream and tear down resources it owns. Without
+    /// a server (as logged before servers), every one the stream runs.
     StopPreview {
         stream_id: StreamId,
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
         /// A person's correction to this preview's saved cleanup command.
         #[serde(default)]
         teardown_command: Option<String>,
+    },
+    /// Write style changes made on the previewed page into a rule of the
+    /// stream's CSS. `written` is what the last such edit of it returned.
+    EditPageStyles {
+        stream_id: StreamId,
+        rule: crate::page_styles::StyleRule,
+        changes: Vec<crate::page_styles::StyleChange>,
+        #[serde(default)]
+        written: Option<crate::page_styles::WrittenStyles>,
     },
     /// Start an agent session that works out how to serve the stream's
     /// repository as a web page for the Design tab, and saves it.
@@ -734,9 +759,12 @@ pub enum Action {
         session_id: SessionId,
         message_id: String,
     },
-    /// Send the next queued message once the session is idle. Runner only.
+    /// Send a queued message once the session isn't busy. The runner sends the
+    /// next one (no `message_id`) and tries it once; after a failed send, a
+    /// person names the held message to send it again.
     SendQueuedMessage {
         session_id: SessionId,
+        message_id: Option<String>,
     },
     InterruptSession {
         session_id: SessionId,
@@ -785,6 +813,13 @@ pub enum Action {
         provider: SessionProvider,
         model: Option<String>,
         effort: Option<String>,
+        /// The person's own message, from the new-session composer. Empty
+        /// plans from the stream's intent alone.
+        #[serde(default)]
+        prompt: String,
+        /// Existing local files to include with the person's message.
+        #[serde(default)]
+        files: Vec<String>,
     },
     /// An agent in the stream says it's about to change code: ends Planning
     /// and moves an attached workflow from Planning to Build. Agents only.
@@ -801,6 +836,21 @@ pub enum Action {
         provider: SessionProvider,
         rows: u16,
         cols: u16,
+        /// A model id; None uses the provider's configured default.
+        model: Option<String>,
+        /// A reasoning effort; None uses the provider's default.
+        effort: Option<String>,
+    },
+    /// Build an Issue's plan: create a Delivery sub-stream titled "BUILD: "
+    /// and the Issue's title, with its repository and plan, and start
+    /// building there. The Issue keeps planning.
+    StartDelivery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        /// The Issue.
+        stream_id: StreamId,
+        provider: SessionProvider,
         /// A model id; None uses the provider's configured default.
         model: Option<String>,
         /// A reasoning effort; None uses the provider's default.
@@ -858,6 +908,24 @@ pub enum Action {
     LinkPullRequest {
         stream_id: StreamId,
         number: u32,
+    },
+    /// Prepare the stream's branch to open a pull request: run an agent in the
+    /// worktree to follow repository instructions, run checks, and draft the
+    /// pull request title and description.
+    PreparePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        effort: Option<String>,
+        stream_id: StreamId,
     },
     /// Push the stream's branch, create a pull request, and attach it. With
     /// `commit_remaining`, uncommitted files are committed first, with the
@@ -925,11 +993,15 @@ pub enum Action {
     },
     /// Bring the stream's open pull request up to date with its worktree:
     /// commit every uncommitted file with this message, then push. With
-    /// nothing uncommitted, it only pushes.
+    /// nothing uncommitted, it only pushes. Once the push succeeds, it posts
+    /// what's pending on the GitHub threads the person saw listed
+    /// (`reply_comment_ids`); a failure there doesn't undo the push.
     UpdatePullRequest {
         stream_id: StreamId,
         title: String,
         body: String,
+        #[serde(default)]
+        reply_comment_ids: Vec<crate::ids::ReviewCommentId>,
     },
     /// Merge the stream's pull request on GitHub. Without a method, it uses
     /// the repository's preferred one; a method given becomes the preference.
@@ -1268,6 +1340,8 @@ impl Action {
             | Self::RegisterRepository { .. }
             | Self::RemoveRepository { .. }
             | Self::SetRepositoryCommands { .. }
+            | Self::SetRepositoryServers { .. }
+            | Self::RediscoverPreviewServers { .. }
             | Self::SetRepositoryAgentConfigTrust { .. }
             | Self::SetRepositoryExcludedFiles { .. }
             | Self::CreateStream { .. }
@@ -1306,6 +1380,7 @@ impl Action {
             | Self::DiscardStream { .. }
             | Self::SetNote { .. }
             | Self::SetWorkType { .. }
+            | Self::SetStreamKind { .. }
             | Self::LinkSource { .. }
             | Self::UnlinkSource { .. }
             | Self::RefreshSource { .. }
@@ -1319,7 +1394,9 @@ impl Action {
             | Self::OpenTerminal { .. }
             | Self::RunRepositoryCommand { .. }
             | Self::CloseTerminal { .. }
+            | Self::StartPreview { .. }
             | Self::StopPreview { .. }
+            | Self::EditPageStyles { .. }
             | Self::SetUpPreview { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
@@ -1342,6 +1419,7 @@ impl Action {
             | Self::StartPlanning { .. }
             | Self::StartBuilding { .. }
             | Self::StartStreamWork { .. }
+            | Self::StartDelivery { .. }
             | Self::StartIssueWork { .. }
             | Self::RespondToIssueComment { .. }
             | Self::SetSourcesRead { .. }
@@ -1349,6 +1427,7 @@ impl Action {
             | Self::EndSession { .. }
             | Self::AttachPullRequest { .. }
             | Self::LinkPullRequest { .. }
+            | Self::PreparePullRequest { .. }
             | Self::CreatePullRequest { .. }
             | Self::TrackPullRequest { .. }
             | Self::RefreshPullRequest { .. }
@@ -1470,6 +1549,8 @@ pub enum ActionOutcome {
     RepositoryRemoved {
         repository: Repository,
         archived_streams_removed: u32,
+        /// Worktree folders deleted from MergeTray's folder.
+        worktrees_removed: u32,
     },
     RepositoryCommandsSaved {
         repository: Repository,
@@ -1524,6 +1605,9 @@ pub enum ActionOutcome {
     WorkTypeSet {
         stream: Stream,
     },
+    StreamKindSet {
+        stream: Stream,
+    },
     /// The context doc's text or its waiting proposals changed.
     ContextChanged {
         stream: Stream,
@@ -1543,6 +1627,10 @@ pub enum ActionOutcome {
     ChangesCommitted {
         stream: Stream,
         sha: String,
+    },
+    PageStylesEdited {
+        stream_id: StreamId,
+        edit: crate::page_styles::StyleEdit,
     },
     StagingChanged {
         stream_id: StreamId,
@@ -1625,6 +1713,13 @@ pub enum ActionOutcome {
         /// What changed since the previous snapshot; empty when newly attached.
         changes: Vec<PullRequestChange>,
     },
+    /// Its commits are pushed. `replies_error` says why the review replies
+    /// that go with them weren't all posted.
+    PullRequestUpdated {
+        stream: Stream,
+        pull_request: Box<PullRequest>,
+        replies_error: Option<Box<crate::error::ApiError>>,
+    },
     WorktreeRemoved {
         repository: Repository,
         path: String,
@@ -1700,6 +1795,7 @@ impl ActionOutcome {
             | Self::ChangesCommitted { stream, .. }
             | Self::NoteSet { stream }
             | Self::WorkTypeSet { stream }
+            | Self::StreamKindSet { stream }
             | Self::ContextChanged { stream, .. }
             | Self::AgentContextEdited { stream, .. }
             | Self::ContextCommentsChanged { stream, .. }
@@ -1716,7 +1812,8 @@ impl ActionOutcome {
             | Self::SessionStarted { stream, .. }
             | Self::SessionUpdated { stream, .. }
             | Self::SessionMessageQueued { stream, .. }
-            | Self::PullRequestRecorded { stream, .. } => (Some(stream), None),
+            | Self::PullRequestRecorded { stream, .. }
+            | Self::PullRequestUpdated { stream, .. } => (Some(stream), None),
             Self::ParentSet { streams } => (streams.first(), None),
             Self::RepositoryRegistered { repository }
             | Self::RepositoryRemoved { repository, .. }
@@ -1740,6 +1837,7 @@ impl ActionOutcome {
             | Self::RemoteHostRemoved { .. }
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
+            | Self::PageStylesEdited { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::WorktreesCleanedUp { .. }
@@ -1810,10 +1908,12 @@ impl ActionOutcome {
             | Self::AttentionSet { .. }
             | Self::NoteSet { .. }
             | Self::WorkTypeSet { .. }
+            | Self::StreamKindSet { .. }
             | Self::ContextChanged { .. }
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }
             | Self::ChangesCommitted { .. }
+            | Self::PageStylesEdited { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
             | Self::SourceLinked { .. }
@@ -1833,6 +1933,7 @@ impl ActionOutcome {
             | Self::SessionMessageQueued { .. }
             | Self::SessionSuggestion { .. }
             | Self::PullRequestRecorded { .. }
+            | Self::PullRequestUpdated { .. }
             | Self::WorktreeRemoved { .. }
             | Self::WorktreesPruned { .. }
             | Self::WorktreesCleanedUp { .. }

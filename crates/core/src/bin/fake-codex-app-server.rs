@@ -11,6 +11,7 @@
 //! - `fail`: the turn fails
 //! - `reject_turn`: rejects turn/start without starting a turn
 //! - `unauthorized`: the turn fails because the sign-in was rejected
+//! - `signed_out`: the turn fails because nobody has signed in
 //! - `crash`: the process exits
 //! - `crash_with_child`: the process exits while its child holds stdout open
 //!
@@ -254,6 +255,22 @@ impl Server {
         );
     }
 
+    /// Fails the turn as the real Codex does with a rejected or missing sign-in.
+    fn refuse_sign_in(&mut self, thread: &str, turn: &str, verb: &str) {
+        let error = if verb == "signed_out" {
+            (
+                "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses",
+                json!({ "httpConnectionFailed": { "httpStatusCode": 401 } }),
+            )
+        } else {
+            (
+                "unexpected status 401 Unauthorized: Incorrect API key provided",
+                json!("unauthorized"),
+            )
+        };
+        self.finish_with(thread, turn, "failed", Some(error));
+    }
+
     fn inventory(&mut self, id: &Value, params: &Value, thread: &str) {
         let override_catalog =
             std::fs::read_to_string(state_dir().join(format!("{thread}.catalog.json")))
@@ -426,6 +443,10 @@ impl Server {
                     self.send(&json!({ "id": id, "error": { "code": -32602, "message": "model rejected" } }));
                     return;
                 }
+                // Codex dies with the turn in hand, before answering.
+                if texts.last().is_some_and(|text| text == "crash_unanswered") {
+                    std::process::exit(3);
+                }
                 let content: Vec<Value> = texts
                     .iter()
                     .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
@@ -525,6 +546,46 @@ impl Server {
         }
     }
 
+    fn ordinary_or_prepare_pr_turn(
+        &mut self,
+        thread: &str,
+        turn: &str,
+        text: &str,
+        params: &Value,
+    ) {
+        let Some(schema) = params.get("outputSchema") else {
+            self.run_turn(thread, turn, text);
+            return;
+        };
+        if schema
+            .pointer("/properties/title/type")
+            .and_then(Value::as_str)
+            == Some("string")
+            && schema
+                .pointer("/properties/body/type")
+                .and_then(Value::as_str)
+                == Some("string")
+        {
+            if text.contains("Draft a pull request for this branch") {
+                let draft = json!({
+                    "title": "Prepared pull request",
+                    "body": "## Summary\nPrepared with repository guidance.\n\n## Testing\n- Ran repository checks."
+                });
+                self.answer(thread, turn, &draft.to_string());
+                self.finish(thread, turn, "completed", None);
+            } else {
+                self.run_turn(thread, turn, text);
+            }
+        } else {
+            self.finish(
+                thread,
+                turn,
+                "failed",
+                Some("Unexpected outputSchema on an ordinary turn"),
+            );
+        }
+    }
+
     fn contract_turn(&mut self, thread: &str, turn: &str, text: &str, params: &Value) {
         if let Ok(input) = serde_json::from_str::<Value>(text)
             && input.get("workflow").is_some()
@@ -572,16 +633,7 @@ impl Server {
             }
         }
         let Some(script) = text.strip_prefix("contract ") else {
-            if params.get("outputSchema").is_some() {
-                self.finish(
-                    thread,
-                    turn,
-                    "failed",
-                    Some("Unexpected outputSchema on an ordinary turn"),
-                );
-            } else {
-                self.run_turn(thread, turn, text);
-            }
+            self.ordinary_or_prepare_pr_turn(thread, turn, text, params);
             return;
         };
         let Some(Ok(script)) = serde_json::Deserializer::from_str(script)
@@ -706,15 +758,7 @@ impl Server {
                 );
             }
             "fail" => self.finish(thread, turn, "failed", Some("model exploded")),
-            "unauthorized" => self.finish_with(
-                thread,
-                turn,
-                "failed",
-                Some((
-                    "unexpected status 401 Unauthorized: Incorrect API key provided",
-                    json!("unauthorized"),
-                )),
-            ),
+            "unauthorized" | "signed_out" => self.refuse_sign_in(thread, turn, verb),
             "crash" => std::process::exit(3),
             "crash_with_child" => crash_with_child(),
             _ => {

@@ -72,6 +72,7 @@ fn setup(root: &Path) -> (Core, StreamId) {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()
@@ -452,6 +453,7 @@ fn start_semi_automatic(root: &Path) -> (Runtime, StreamId) {
         parent_id: None,
         source: None,
         local_checkout: false,
+        kind: Some(mergetray_core::domain::StreamKind::Delivery),
     }) {
         ActionOutcome::StreamCreated { stream } => stream.id,
         other => unreachable_outcome(&other),
@@ -519,11 +521,11 @@ fn run_until_it_needs_a_person(core: &Core, stream: StreamId) -> StreamRun {
     loop {
         let detail = core.stream_detail(stream).unwrap();
         let run = detail.attached_workflow.run.unwrap();
-        if run.state == StreamRunState::NeedsYou {
+        if run.state() == StreamRunState::NeedsYou {
             return run;
         }
         if run.cursor.as_deref() == Some("review")
-            && run.state == StreamRunState::Running
+            && run.state() == StreamRunState::Running
             && !commented
         {
             ask_for_a_comment(core, stream);
@@ -564,7 +566,7 @@ fn semi_automatic_builds_reviews_fixes_and_waits_for_a_person() {
         run.cursor.as_deref(),
         Some("open-pr"),
         "{:?}\n{steps:#?}",
-        run.detail
+        run.detail()
     );
     assert!(steps.iter().any(|(node, ..)| *node == "fix"), "{steps:#?}");
     let mut agents = HashSet::new();

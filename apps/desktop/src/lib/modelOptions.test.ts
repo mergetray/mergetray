@@ -79,9 +79,9 @@ it("names a current model by the alias that stands for it", () => {
       { provider: "claude_code", models: ["haiku"] },
     ]),
   ).toEqual([{ value: "haiku", label: "Haiku 5.5" }]);
-  // A model no alias means today keeps its id.
+  // A model no alias means today is a choice of its own, with a readable name.
   expect(modelOptions(aliases, [], "claude_code", "claude-opus-5-1", false)).toEqual([
-    { value: "claude-opus-5-1", label: "claude-opus-5-1" },
+    { value: "claude-opus-5-1", label: "Opus 5.1" },
     { value: "opus", label: "Opus 5.5" },
     { value: "haiku", label: "Haiku 5.5" },
   ]);
@@ -111,7 +111,7 @@ it("names a current model by the alias that stands for it", () => {
   expect(modelLabel(aliases, "claude-opus-5-5")).toBe("Opus 5.5");
   expect(modelLabel(aliases, "claude-opus-5-5[1m]")).toBe("Opus 5.5 (1M)");
   expect(modelLabel(aliases, "haiku")).toBe("Haiku 5.5");
-  expect(modelLabel(aliases, "claude-opus-5-1")).toBeUndefined();
+  expect(modelLabel(aliases, "claude-opus-5-1")).toBe("Opus 5.1");
   expect(modelLabel(models, "gpt-6")).toBe("GPT-6");
 });
 
@@ -124,4 +124,15 @@ it("formats reasoning effort names in plain sentence case", () => {
   expect(effortLabel("xhigh")).toBe("Extra high");
   expect(effortLabel("max")).toBe("Max");
   expect(effortLabel("turbo")).toBe("Turbo");
+});
+
+it("names Claude models missing from the list, and leaves other ids alone", () => {
+  expect(modelLabel([], "claude-opus-5-6")).toBe("Opus 5.6");
+  expect(modelLabel([], "claude-opus-5-6[1m]")).toBe("Opus 5.6 (1M)");
+  expect(modelLabel([], "claude-sonnet-5")).toBe("Sonnet 5");
+  expect(modelLabel([], "claude-haiku-4-5-20251001")).toBe("Haiku 4.5");
+  expect(modelLabel([], "claude-opus-4-6-thinking")).toBeUndefined();
+  expect(modelLabel([], "anthropic/claude-opus-5-6")).toBeUndefined();
+  expect(modelLabel([], "gpt-6")).toBeUndefined();
+  expect(modelLabel([], null)).toBeUndefined();
 });

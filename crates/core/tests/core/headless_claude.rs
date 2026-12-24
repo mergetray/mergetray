@@ -205,8 +205,8 @@ fn claude_runs_inside_mergetray_and_records_its_turn() {
     }
     assert_eq!(
         h.detail(stream).summary.readiness.next_action,
-        "Review Claude Code's result",
-        "a finished turn asks for review like any session"
+        "Continue planning or build it",
+        "a finished turn in a stream still planning leaves Planning next"
     );
 }
 

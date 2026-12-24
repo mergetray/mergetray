@@ -85,6 +85,8 @@ text_enum!(
         /// No agent has reviewed your pull request's head: never, or not
         /// since the last push.
         PrAgentReviewNeeded => "pr_agent_review_needed",
+        /// No checks have started on your pull request and merging is blocked.
+        PrChecksNotStarted => "pr_checks_not_started",
         /// Checks are running on your pull request.
         PrChecksPending => "pr_checks_pending",
         /// You pushed fixes; reviewers haven't looked again yet.
@@ -161,6 +163,8 @@ text_enum!(
         PrReviewAvailable => "pr_review_available",
         PrReReviewAvailable => "pr_re_review_available",
         PrBranchUpdateAvailable => "pr_branch_update_available",
+        /// Unread agent output or pull request updates when no other action leads.
+        UnreadUpdates => "unread_updates",
     }
 );
 
@@ -183,24 +187,27 @@ impl RuleId {
             Self::PrChangesRequested => 12,
             Self::PrChecksFailing => 13,
             Self::PrMergeQueueRejected => 14,
-            Self::PrChecksPending => 15,
-            Self::PrAwaitingReReview => 16,
-            Self::PrAutoMerge | Self::PrMergeQueued => 17,
-            Self::PrReadyToMerge => 18,
-            Self::PrAwaitingReview => 19,
-            Self::AgentReviewFailed => 20,
-            Self::PrReviewNotRequested => 21,
-            Self::PrReviewRequestedFromYou => 22,
-            Self::PrChangedSinceYourReview => 23,
-            Self::PrWaitingForChanges => 24,
-            Self::PrYouApproved => 25,
-            Self::PrNotYours => 26,
-            Self::SessionWorking => 27,
-            Self::AgentReviewFinished | Self::WorkflowWorking => 28,
-            Self::SessionFailed => 29,
+            // A failed or unread agent review beats asking for another; agent
+            // review ranks above Merge and Request review so automatic agent
+            // review starts.
+            Self::AgentReviewFailed | Self::AgentReviewFinished => 15,
+            Self::PrAgentReviewNeeded | Self::PrAgentReReviewNeeded => 16,
+            Self::PrChecksNotStarted | Self::PrChecksPending => 17,
+            Self::PrAwaitingReReview => 18,
+            Self::PrAutoMerge | Self::PrMergeQueued => 19,
+            Self::PrReadyToMerge => 20,
+            Self::PrAwaitingReview => 21,
+            Self::PrReviewNotRequested => 22,
+            Self::PrReviewRequestedFromYou => 23,
+            Self::PrChangedSinceYourReview => 24,
+            Self::PrWaitingForChanges => 25,
+            Self::PrYouApproved => 26,
+            Self::PrNotYours => 27,
+            Self::SessionWorking => 28,
+            Self::WorkflowWorking => 29,
+            Self::SessionFailed => 30,
             // The next lifecycle step outranks reading what an agent finished:
             // its result stays unread until someone opens it.
-            Self::PrAgentReviewNeeded | Self::PrAgentReReviewNeeded => 30,
             Self::PrReadyToCreate
             | Self::LocalChangesUncommitted
             | Self::LocalReviewAvailable
@@ -209,15 +216,16 @@ impl RuleId {
             Self::SessionFinished => 32,
             Self::SessionInterrupted | Self::Planning | Self::ReadyToBuild => 33,
             Self::AutomationUnresolved => 34,
-            Self::PrMerged => 35,
-            Self::PrClosed => 36,
-            Self::NoIntent => 37,
-            Self::NoSessions => 38,
-            Self::Nothing => 39,
-            Self::PrMergeBlocked => 40,
-            Self::PrBaseNotMerged => 41,
+            Self::UnreadUpdates => 35,
+            Self::PrMerged => 36,
+            Self::PrClosed => 37,
+            Self::NoIntent => 38,
+            Self::NoSessions => 39,
+            Self::Nothing => 40,
+            Self::PrMergeBlocked => 41,
+            Self::PrBaseNotMerged => 42,
             Self::PrReviewAvailable | Self::PrReReviewAvailable | Self::PrBranchUpdateAvailable => {
-                42
+                43
             }
         }
     }
@@ -356,6 +364,11 @@ pub struct NextStep {
     pub unavailable: Option<String>,
     /// What taking it now would leave behind, to confirm first.
     pub caution: Option<String>,
+    /// It does what the rule asks for, rather than something else you could do
+    /// meanwhile. Only the core needs it, to choose the header's leading button.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) does_step: bool,
 }
 
 const fn step(action: CallToAction) -> NextStep {
@@ -364,6 +377,7 @@ const fn step(action: CallToAction) -> NextStep {
         primary: false,
         unavailable: None,
         caution: None,
+        does_step: false,
     }
 }
 
@@ -397,6 +411,8 @@ pub enum CallToAction {
     OpenPullRequest { number: u32, url: String },
     /// Open the session.
     OpenSession { session_id: SessionId },
+    /// Open another stream, such as the delivery an Issue is building in.
+    OpenStream { name: String, stream_id: StreamId },
     OpenWorkflowRun {
         workflow_id: crate::ids::WorkflowId,
         run_id: crate::ids::WorkflowRunId,
@@ -411,6 +427,39 @@ pub enum CallToAction {
     Commit,
     /// Commit what's here and push it to the stream's open pull request.
     UpdatePullRequest,
+    /// Go to where the step is done, when no button can do it.
+    OpenPlace { name: String, place: StreamPlace },
+}
+
+text_enum!(
+    /// A place in a stream that a button can open.
+    StreamPlace {
+        Code => "code",
+        Workflow => "workflow",
+        Activity => "activity",
+        /// The worktree's details, with ways to repair it.
+        Worktree => "worktree",
+    }
+);
+
+impl CallToAction {
+    /// What its button says in the stream header.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::RunAction { name, .. }
+            | Self::OpenStream { name, .. }
+            | Self::OpenPlace { name, .. } => name.clone(),
+            Self::PreparePullRequest => "Create PR".to_owned(),
+            Self::OpenPullRequest { number, .. } => format!("Open #{number} on GitHub"),
+            Self::OpenSession { .. } => "Open session".to_owned(),
+            Self::OpenWorkflowRun { .. } => "Review result".to_owned(),
+            Self::StartSession => "Start a session".to_owned(),
+            Self::OpenIssueComment { .. } => "Reply on GitHub".to_owned(),
+            Self::RequestReview { .. } => "Request review".to_owned(),
+            Self::Commit => "Commit".to_owned(),
+            Self::UpdatePullRequest => "Update PR".to_owned(),
+        }
+    }
 }
 
 /// The buttons for a next action about a pull request.
@@ -589,7 +638,7 @@ pub(crate) fn calls_to_action(
     let stream_id = facts.stream_id;
     let actions = match target {
         ReadinessTarget::PullRequest { .. } if rule == RuleId::PrReviewSyncPending => {
-            vec![sync_review_comments(stream_id)]
+            vec![post_review_replies(facts)]
         }
         ReadinessTarget::PullRequests if rule == RuleId::PrReadyToCreate => {
             vec![CallToAction::PreparePullRequest]
@@ -668,11 +717,19 @@ pub(crate) fn calls_to_action(
     actions
 }
 
-fn sync_review_comments(stream_id: StreamId) -> CallToAction {
+fn post_review_replies(facts: &Facts<'_>) -> CallToAction {
+    let label = facts.waiting_to_post.label().unwrap_or_default();
     run(
-        "Sync to GitHub",
+        &format!(
+            "{label}{}",
+            if facts.waiting_to_post.replies > 0 {
+                " to GitHub"
+            } else {
+                " on GitHub"
+            }
+        ),
         Action::SyncReviewCommentsToGithub {
-            stream_id,
+            stream_id: facts.stream_id,
             comment_ids: Vec::new(),
         },
     )
@@ -757,24 +814,49 @@ fn build_step(facts: &Facts<'_>) -> NextStep {
     }
 }
 
-/// Build it and, while planning, having an agent write the plan instead.
-/// Build it stays the main button, before and after a plan.
+/// Build it. Planning itself goes on in the session composer, so there's no
+/// button for it. An Issue never builds itself: a Delivery sub-stream does.
 fn planning_steps(facts: &Facts<'_>) -> Vec<NextStep> {
-    let build = build_step(facts);
-    let plan = (facts.planning == Planning::Open).then(|| NextStep {
-        unavailable: build.unavailable.clone(),
-        ..step(run(
-            "Plan",
-            Action::StartPlanning {
-                approval_level: None,
-                stream_id: facts.stream_id,
-                provider: facts.default_agent,
-                model: None,
-                effort: None,
-            },
-        ))
-    });
-    lead([build].into_iter().chain(plan), true)
+    if facts.planning == Planning::Issue {
+        return issue_steps(facts);
+    }
+    lead([build_step(facts)], true)
+}
+
+/// Build it now builds the plan in a new Delivery sub-stream, or Open build
+/// opens the one already under way rather than starting another.
+fn issue_steps(facts: &Facts<'_>) -> Vec<NextStep> {
+    if let Some(stream_id) = facts.open_delivery {
+        return lead([step(open_build(stream_id))], true);
+    }
+    let build = NextStep {
+        unavailable: (facts.intent.is_empty() && !facts.has_title)
+            .then(|| "Add context first".to_owned()),
+        ..step(start_delivery(facts.stream_id, facts.default_agent))
+    };
+    lead([build], true)
+}
+
+/// Opens the Delivery sub-stream an Issue is building in.
+pub(crate) fn open_build(stream_id: StreamId) -> CallToAction {
+    CallToAction::OpenStream {
+        name: "Open build".to_owned(),
+        stream_id,
+    }
+}
+
+/// Builds an Issue's plan in a new Delivery sub-stream.
+pub(crate) fn start_delivery(issue: StreamId, provider: SessionProvider) -> CallToAction {
+    run(
+        "Build it now",
+        Action::StartDelivery {
+            approval_level: None,
+            stream_id: issue,
+            provider,
+            model: None,
+            effort: None,
+        },
+    )
 }
 
 /// Commit, offered while there is something to commit.
@@ -805,6 +887,8 @@ fn merge_blocker(pr: &PullRequestSnapshot) -> Option<String> {
         "Changes were requested"
     } else if pr.review_decision == Some(ReviewDecision::ReviewRequired) {
         "It needs an approving review"
+    } else if checks_not_started(pr) {
+        "Checks haven't run yet"
     } else {
         "GitHub can't merge it yet"
     };
@@ -828,18 +912,65 @@ fn counted(actions: Vec<CallToAction>, count: u32) -> Vec<CallToAction> {
             | CallToAction::OpenIssueComment { .. }
             | CallToAction::RequestReview { .. }
             | CallToAction::Commit
-            | CallToAction::UpdatePullRequest) => other,
+            | CallToAction::UpdatePullRequest
+            | CallToAction::OpenPlace { .. }
+            | CallToAction::OpenStream { .. }) => other,
         })
         .collect()
 }
 
-/// The first step leads when `primary`; the rest are alternatives.
+/// The first step leads when `primary`, so it does what the rule asks for; the
+/// rest are alternatives.
 fn lead(steps: impl IntoIterator<Item = NextStep>, primary: bool) -> Vec<NextStep> {
     let mut steps: Vec<_> = steps.into_iter().collect();
     if let Some(first) = steps.first_mut() {
         first.primary = primary;
+        first.does_step |= primary;
     }
     steps
+}
+
+/// The Merge button, with what stops it or what it would leave behind.
+fn merge_step(facts: &Facts<'_>, pr: &PullRequestSnapshot, left_behind: Option<&str>) -> NextStep {
+    // While checks run, Merge asks GitHub to merge once they pass.
+    let base_blocker = facts
+        .base_pull_request
+        .filter(|(_, state)| *state != PullRequestState::Merged)
+        .map(|(number, state)| {
+            if state == PullRequestState::Closed {
+                format!("Base PR #{number} closed without merge")
+            } else {
+                format!("Wait for #{number} to merge")
+            }
+        });
+    let waiting_for_github = facts.waiting_for_github();
+    let when_ready = base_blocker.is_none() && !waiting_for_github && can_merge_when_ready(pr);
+    let unavailable = if waiting_for_github {
+        Some("GitHub doesn't show your push yet".to_owned())
+    } else if let Some(reason) = base_blocker {
+        Some(reason)
+    } else if when_ready {
+        pr.auto_merge.then(|| "Auto-merge is on".to_owned())
+    } else {
+        merge_blocker(pr)
+    };
+    NextStep {
+        unavailable,
+        caution: left_behind.map(|left| format!("#{} doesn't have your {left}.", pr.number)),
+        ..step(run(
+            if when_ready || pr.merge_queue_enabled {
+                "Merge when ready"
+            } else {
+                "Merge"
+            },
+            Action::MergePullRequest {
+                stream_id: facts.stream_id,
+                method: None,
+                leave_local_work: false,
+                when_ready,
+            },
+        ))
+    }
 }
 
 /// Your open pull request's steps: what the rule asks for, then asking people
@@ -863,33 +994,10 @@ fn pull_request_steps(
         .and_then(|code| code.as_ref().ok())
         .copied()
         .and_then(local_work_left_behind);
-    // While checks run, Merge asks GitHub to merge once they pass.
-    let when_ready = can_merge_when_ready(pr);
-    let unavailable = if when_ready {
-        pr.auto_merge.then(|| "Auto-merge is on".to_owned())
-    } else {
-        merge_blocker(pr)
-    };
-    let merge = NextStep {
-        unavailable,
-        caution: left_behind.map(|left| format!("#{} doesn't have your {left}.", pr.number)),
-        ..step(run(
-            if when_ready || pr.merge_queue_enabled {
-                "Merge when ready"
-            } else {
-                "Merge"
-            },
-            Action::MergePullRequest {
-                stream_id,
-                method: None,
-                leave_local_work: false,
-                when_ready,
-            },
-        ))
-    };
+    let merge = merge_step(facts, pr, left_behind);
     let review = review.into_iter().map(step);
     match readiness.rule {
-        RuleId::PrReviewSyncPending => lead([step(sync_review_comments(stream_id))], true),
+        RuleId::PrReviewSyncPending => lead([step(post_review_replies(facts))], true),
         RuleId::PrDraft => {
             let mut steps = lead(
                 [step(run(
@@ -918,13 +1026,27 @@ fn pull_request_steps(
                         .collect(),
                     local,
                 ),
+                // The step, and primary when the stream needs you.
+                RuleId::PrAgentReviewNeeded => (
+                    agents
+                        .into_iter()
+                        .map(|agent| NextStep {
+                            does_step: true,
+                            ..step(agent)
+                        })
+                        .collect(),
+                    local,
+                ),
                 _ => (agents.into_iter().map(step).collect::<Vec<_>>(), local),
             };
             let primary = !first.is_empty() && readiness.category == ReadinessCategory::NeedsYou;
             let mut steps = lead(first, primary);
             steps.extend(review);
             steps.extend(local);
-            steps.push(step(CallToAction::RequestReview { number: pr.number }));
+            steps.push(NextStep {
+                does_step: rule == RuleId::PrReviewNotRequested,
+                ..step(CallToAction::RequestReview { number: pr.number })
+            });
             steps.push(merge);
             steps
         }
@@ -952,7 +1074,7 @@ fn next_steps(
             | RuleId::Snoozed
             | RuleId::WorktreeBroken
     );
-    if facts.planning != Planning::No
+    if facts.planning == Planning::Open
         && !offered
         && readiness.from_stream.is_none()
         && !facts
@@ -1069,13 +1191,10 @@ fn rule_steps(
             steps.push(step(CallToAction::PreparePullRequest));
             steps
         }
-        RuleId::PrReadyToCreate => vec![
-            NextStep {
-                primary: true,
-                ..step(CallToAction::PreparePullRequest)
-            },
-            commit_step(facts),
-        ],
+        RuleId::PrReadyToCreate => lead(
+            [step(CallToAction::PreparePullRequest), commit_step(facts)],
+            true,
+        ),
         _ => {
             if let Some(pr) = pr {
                 // Your pull request no agent has reviewed can get one beside
@@ -1098,12 +1217,148 @@ fn rule_steps(
             }
             // A pull request's next action already links to it in its label.
             let links = matches!(readiness.target, ReadinessTarget::PullRequest { .. });
+            // Every way to handle a comment or a workflow's result does the step.
+            let does_step = matches!(
+                readiness.target,
+                ReadinessTarget::IssueComment { .. } | ReadinessTarget::WorkflowRun { .. }
+            );
             let actions = calls_to_action(facts, rule, &readiness.target, catalog)
                 .into_iter()
                 .filter(|action| !(links && matches!(action, CallToAction::OpenPullRequest { .. })))
-                .map(step);
+                .map(|action| NextStep {
+                    does_step,
+                    ..step(action)
+                });
             lead(actions, readiness.category == ReadinessCategory::NeedsYou)
         }
+    }
+}
+
+/// The buttons for a step that needs you when the stream's workflow has no
+/// action for it: readiness's own, or else the place to do it. Never empty.
+pub(crate) fn step_buttons(
+    readiness: &Readiness,
+    unread: &[crate::reading::ReadSource],
+) -> Vec<NextStep> {
+    let own: Vec<_> = readiness
+        .actions
+        .iter()
+        .filter(|offered| offered.does_step)
+        .cloned()
+        .collect();
+    if own.is_empty() {
+        vec![step(where_to_do_it(readiness, unread))]
+    } else {
+        own
+    }
+}
+
+fn open_place(name: &str, place: StreamPlace) -> CallToAction {
+    CallToAction::OpenPlace {
+        name: name.to_owned(),
+        place,
+    }
+}
+
+/// Where a step is done when no button does it. Every rule is listed, with no
+/// catch-all, so a new one can't be added without deciding this.
+fn where_to_do_it(readiness: &Readiness, unread: &[crate::reading::ReadSource]) -> CallToAction {
+    let code = || open_place("Open Code", StreamPlace::Code);
+    let workflow = || open_place("Open Workflow", StreamPlace::Workflow);
+    match readiness.rule {
+        // Its threads, comments and changes are in Code.
+        RuleId::PrChangesRequested
+        | RuleId::PrReviewCommentsOpen
+        | RuleId::PrReviewSyncPending
+        | RuleId::PrPushNeeded
+        | RuleId::PrReadyToCreate
+        | RuleId::LocalReviewAvailable
+        | RuleId::LocalReReviewAvailable
+        | RuleId::LocalChangesUncommitted
+        | RuleId::LocalCommentsOpen => code(),
+        RuleId::WorktreeBroken => open_place("Open worktree", StreamPlace::Worktree),
+        RuleId::UnreadUpdates => unread_place(readiness, unread),
+        // GitHub has the conflict editor, check logs, queue and review form.
+        RuleId::PrConflicts
+        | RuleId::PrChecksFailing
+        | RuleId::PrDraft
+        | RuleId::PrChecksNotStarted
+        | RuleId::PrChecksPending
+        | RuleId::PrAwaitingReReview
+        | RuleId::PrAutoMerge
+        | RuleId::PrMergeQueued
+        | RuleId::PrMergeQueueRejected
+        | RuleId::PrReadyToMerge
+        | RuleId::PrAwaitingReview
+        | RuleId::PrReviewNotRequested
+        | RuleId::PrReviewRequestedFromYou
+        | RuleId::PrChangedSinceYourReview
+        | RuleId::PrWaitingForChanges
+        | RuleId::PrYouApproved
+        | RuleId::PrNotYours
+        | RuleId::PrMergeBlocked
+        | RuleId::PrBaseNotMerged
+        | RuleId::PrMerged
+        | RuleId::PrClosed
+        | RuleId::PrReviewAvailable
+        | RuleId::PrReReviewAvailable
+        | RuleId::PrBranchUpdateAvailable => {
+            if let ReadinessTarget::PullRequest { number, url, .. } = &readiness.target {
+                CallToAction::OpenPullRequest {
+                    number: *number,
+                    url: url.clone(),
+                }
+            } else {
+                workflow()
+            }
+        }
+        RuleId::ApprovalPending
+        | RuleId::SessionNeedsInput
+        | RuleId::SessionWorking
+        | RuleId::SessionFailed
+        | RuleId::AgentReviewFailed
+        | RuleId::SessionFinished
+        | RuleId::AgentReviewFinished
+        | RuleId::SessionReviewedChanges
+        | RuleId::SessionInterrupted => {
+            if let ReadinessTarget::Session { session_id, .. } = readiness.target {
+                CallToAction::OpenSession { session_id }
+            } else {
+                workflow()
+            }
+        }
+        RuleId::IssueCommentAwaitsYou => open_place("Open Activity", StreamPlace::Activity),
+        // Another workflow, or a different step of this one, can do these.
+        RuleId::PrAgentReviewNeeded
+        | RuleId::PrAgentReReviewNeeded
+        | RuleId::WorkflowStopped
+        // The rest never need you, or always offer their own step.
+        | RuleId::WorkflowWorking
+        | RuleId::WorkflowResult
+        | RuleId::AutomationFinding
+        | RuleId::AutomationUnresolved
+        | RuleId::Done
+        | RuleId::Snoozed
+        | RuleId::Planning
+        | RuleId::NoIntent
+        | RuleId::ReadyToBuild
+        | RuleId::NoSessions
+        | RuleId::Nothing => workflow(),
+    }
+}
+
+/// Where to read what the label asks you to: the newest unread output's
+/// session, or Activity for updates. `unread` lists outputs oldest first.
+fn unread_place(readiness: &Readiness, unread: &[crate::reading::ReadSource]) -> CallToAction {
+    let output = unread.iter().rev().find_map(|source| match source {
+        crate::reading::ReadSource::SessionOutput { session_id, .. } => Some(*session_id),
+        crate::reading::ReadSource::PullRequestUpdate { .. } => None,
+    });
+    match output {
+        Some(session_id) if readiness.next_action == READ_AGENT_OUTPUT => {
+            CallToAction::OpenSession { session_id }
+        }
+        _ => open_place("Open Activity", StreamPlace::Activity),
     }
 }
 
@@ -1158,6 +1413,7 @@ pub(crate) fn reviewed_pull_request(task: Option<&AgentTask>) -> Option<u32> {
         } => Some(*number),
         AgentTask::AddressComments { .. }
         | AgentTask::LocalReview { .. }
+        | AgentTask::PreparePullRequest { .. }
         | AgentTask::AutomationTask { .. }
         | AgentTask::Definition { .. }
         | AgentTask::MergeBaseBranch { .. }
@@ -1170,12 +1426,19 @@ pub(crate) fn reviewed_pull_request(task: Option<&AgentTask>) -> Option<u32> {
 
 /// Fresh code facts for the stream currently being viewed. Lists do not run Git.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent facts about the worktree and its pull request."
+)]
 pub(crate) struct LocalChangesFact {
     pub has_commits: bool,
     pub dirty: bool,
     pub review: LocalReviewState,
     /// With an open pull request: the worktree's head isn't the one pushed.
     pub unpushed: bool,
+    /// GitHub still reports the pull request as it was before the last push,
+    /// so its checks, approvals and merge state are about an older commit.
+    pub waiting_for_github: bool,
 }
 
 /// The agent's latest review posted to the stream's pull request.
@@ -1194,6 +1457,8 @@ pub(crate) struct PullRequestWork<'a> {
     pub dirty: bool,
     /// Commits the pull request doesn't have.
     pub unpushed: bool,
+    /// GitHub's snapshot is from before the last push.
+    pub waiting_for_github: bool,
     /// The latest local review against the worktree as it is now.
     pub local_review: Option<LocalReviewState>,
     pub agent_review: Option<&'a AgentReviewFact>,
@@ -1221,6 +1486,8 @@ pub(crate) enum LocalReviewState {
 pub(crate) enum Planning {
     No,
     Open,
+    /// An Issue stream, which always plans and never builds.
+    Issue,
 }
 
 /// Everything the rules look at for one stream.
@@ -1251,6 +1518,8 @@ pub(crate) struct Facts<'a> {
     pub awaiting_comments: Vec<AwaitingComment>,
     /// Required sub-streams still open; closing waits for them.
     pub open_work: u32,
+    /// An Issue's newest Delivery sub-stream that isn't done yet.
+    pub open_delivery: Option<StreamId>,
     pub open_local_comments: u32,
     /// Open threads on the stream's pull request for agent comments closed
     /// here: posting the re-review of the fixes resolves them.
@@ -1258,19 +1527,109 @@ pub(crate) struct Facts<'a> {
     /// The ones for agent findings, which posting the re-review resolves.
     /// GitHub threads closed here are resolved by syncing instead.
     pub rereview_threads: u32,
-    pub github_resolution_pending: bool,
+    /// What's written here for GitHub's review threads and not posted.
+    pub waiting_to_post: WaitingToPost,
     pub agent_review: Option<AgentReviewFact>,
     /// The tree (including uncommitted files) the stream's latest finished
     /// local agent review covered. Its findings are `open_local_comments`.
     pub reviewed_tree: Option<String>,
+    /// The observed base PR for the primary pull request, if stacked.
+    pub base_pull_request: Option<(u32, PullRequestState)>,
+    /// Unread session output or PR updates for this stream.
+    pub unread_sources: Vec<crate::reading::ReadSource>,
+}
+
+/// A candidate produced by the unified readiness/status engine.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    pub readiness: Readiness,
+    pub suppressed: bool,
+    pub priority: u8,
+}
+
+impl Candidate {
+    const fn active(readiness: Readiness) -> Self {
+        let priority = readiness.rule.priority();
+        Self {
+            readiness,
+            suppressed: false,
+            priority,
+        }
+    }
+
+    const fn with_suppression(readiness: Readiness, suppressed: bool) -> Self {
+        let priority = readiness.rule.priority();
+        Self {
+            readiness,
+            suppressed,
+            priority,
+        }
+    }
+}
+
+/// Replies and resolutions made here that GitHub's review threads don't have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WaitingToPost {
+    pub replies: u32,
+    /// Threads closed here and still open there. A won't-fix counts once it
+    /// has a reason.
+    pub resolutions: u32,
+}
+
+impl WaitingToPost {
+    /// What posting does; replies' threads are resolved along with them.
+    fn label(self) -> Option<String> {
+        if self.replies > 0 {
+            Some(format!("Post {}", plural(self.replies, "reply", "replies")))
+        } else if self.resolutions > 0 {
+            Some(format!(
+                "Resolve {}",
+                plural(self.resolutions, "thread", "threads")
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 impl Facts<'_> {
     /// Rules for one of the stream's open pull requests, with what it knows.
     pub(crate) fn pull_request_rules(&self, pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
-        self.github_review_sync_rule(pr, out);
-        let work = Some(self.pull_request_work());
-        pull_request_rules_with(pr, work, self.fixed_review_threads, out);
+        let work = self.pull_request_work();
+        let has_local_work = work.dirty || work.unpushed;
+        if pr.is_yours() && work.waiting_for_github && !has_local_work {
+            self.github_review_sync_rule(pr, out);
+            out.push(result(
+                ReadinessCategory::Waiting,
+                format!("Wait for GitHub to show your push to #{}", pr.number),
+                RuleId::PrMergeBlocked,
+                ReadinessTarget::PullRequest {
+                    number: pr.number,
+                    url: pr.url.clone(),
+                    can_merge: false,
+                    merge_queue_enabled: pr.merge_queue_enabled,
+                },
+            ));
+            return;
+        }
+        let base = self
+            .pull_requests
+            .first()
+            .is_some_and(|first| first.number == pr.number)
+            .then_some(self.base_pull_request)
+            .flatten();
+        // GitHub hears that comments are fixed once it has the fixes, and
+        // Update PR posts the replies with them.
+        if !(pr.is_yours() && has_local_work) {
+            self.github_review_sync_rule(pr, out);
+        }
+        pull_request_rules_with(pr, Some(work), self.fixed_review_threads, base, out);
+    }
+
+    /// Whether GitHub's snapshot of the pull request is from before the last
+    /// push here.
+    pub(crate) fn waiting_for_github(&self) -> bool {
+        self.pull_request_work().waiting_for_github
     }
 
     pub(crate) fn github_review_sync_rule(
@@ -1278,10 +1637,10 @@ impl Facts<'_> {
         pr: &PullRequestSnapshot,
         out: &mut Vec<Readiness>,
     ) {
-        if self.github_resolution_pending {
+        if let Some(label) = self.waiting_to_post.label() {
             out.push(result(
                 ReadinessCategory::NeedsYou,
-                format!("Sync review comments on #{} to GitHub", pr.number),
+                format!("{label} on #{}", pr.number),
                 RuleId::PrReviewSyncPending,
                 ReadinessTarget::PullRequest {
                     number: pr.number,
@@ -1301,6 +1660,7 @@ impl Facts<'_> {
         PullRequestWork {
             dirty: code.is_some_and(|code| code.dirty),
             unpushed: code.is_some_and(|code| code.unpushed),
+            waiting_for_github: code.is_some_and(|code| code.waiting_for_github),
             local_review: code.map(|code| code.review),
             agent_review: self.agent_review.as_ref(),
             reviewed_tree: self.reviewed_tree.as_deref(),
@@ -1417,7 +1777,7 @@ pub(crate) fn result(
 
 /// Rules for one open pull request, most urgent first.
 pub(crate) fn pull_request_rules(pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
-    pull_request_rules_with(pr, None, 0, out);
+    pull_request_rules_with(pr, None, 0, None, out);
 }
 
 /// Rules for one open pull request, with what the stream knows about it.
@@ -1425,10 +1785,11 @@ fn pull_request_rules_with(
     pr: &PullRequestSnapshot,
     work: Option<PullRequestWork<'_>>,
     fixed: u32,
+    base: Option<(u32, PullRequestState)>,
     out: &mut Vec<Readiness>,
 ) {
     if pr.is_yours() {
-        your_pull_request_rules(pr, work, fixed, out);
+        your_pull_request_rules(pr, work, fixed, base, out);
     } else {
         their_pull_request_rules(pr, out);
     }
@@ -1461,26 +1822,47 @@ pub(crate) fn can_merge_when_ready(pr: &PullRequestSnapshot) -> bool {
         && pr.checks.state == ChecksState::Pending
 }
 
+/// Merging is blocked on GitHub even though mergeability is known, no review
+/// threads or reviews are blocking, and no checks have reported yet.
+fn checks_not_started(pr: &PullRequestSnapshot) -> bool {
+    pr.state == PullRequestState::Open
+        && !pr.is_draft
+        && !pr.in_merge_queue
+        && pr.mergeable == Mergeability::Mergeable
+        && pr.checks.state == ChecksState::None
+        && pr.merge_state == "blocked"
+        && pr.unresolved_threads == 0
+        && !matches!(
+            pr.review_decision,
+            Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+        )
+}
+
 /// Your own pull request: fix what blocks it, then merge it.
 /// `fixed`: open threads for agent comments already closed here.
 fn your_pull_request_rules(
     pr: &PullRequestSnapshot,
     work: Option<PullRequestWork<'_>>,
     fixed: u32,
+    base: Option<(u32, PullRequestState)>,
     out: &mut Vec<Readiness>,
 ) {
     use ReadinessCategory::{NeedsYou, Waiting};
     let n = pr.number;
+    let base_blocks = base.is_some_and(|(_, state)| state != PullRequestState::Merged);
+    let waiting_for_github = work.is_some_and(|work| work.waiting_for_github);
+    let mergeable_now = can_merge(pr) && !base_blocks && !waiting_for_github;
     let target = ReadinessTarget::PullRequest {
         number: n,
         url: pr.url.clone(),
-        can_merge: can_merge(pr),
+        can_merge: mergeable_now,
         merge_queue_enabled: pr.merge_queue_enabled,
     };
     let changes_requested = !pr.changes_requested_by.is_empty()
         || pr.review_decision == Some(ReviewDecision::ChangesRequested);
     let approved = !changes_requested && pr.approved_by_a_person();
     let agent_approved = !changes_requested && agent_approved(pr, work);
+    let start_len = out.len();
     let mut push = |category, action: String, rule: RuleId| {
         out.push(result(category, action, rule, target.clone()));
     };
@@ -1532,41 +1914,132 @@ fn your_pull_request_rules(
         );
         return;
     }
+    your_pr_review_and_merge_rules(
+        pr,
+        target,
+        base,
+        PrReviewFlags {
+            base_blocks,
+            mergeable_now,
+            approved,
+            agent_approved,
+            changes_requested,
+            changes_pushed,
+        },
+        start_len,
+        out,
+    );
+}
+
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Precomputed PR state flags passed from your_pull_request_rules."
+)]
+struct PrReviewFlags {
+    base_blocks: bool,
+    mergeable_now: bool,
+    approved: bool,
+    agent_approved: bool,
+    changes_requested: bool,
+    changes_pushed: bool,
+}
+
+fn your_pr_review_and_merge_rules(
+    pr: &PullRequestSnapshot,
+    target: ReadinessTarget,
+    base: Option<(u32, PullRequestState)>,
+    flags: PrReviewFlags,
+    start_len: usize,
+    out: &mut Vec<Readiness>,
+) {
+    use ReadinessCategory::{NeedsYou, Waiting};
+    let n = pr.number;
     if pr.checks.state == ChecksState::Pending {
-        push(
+        out.push(result(
             Waiting,
             format!("Checks running on #{n}"),
             RuleId::PrChecksPending,
-        );
+            target.clone(),
+        ));
     }
-    if changes_pushed {
-        push(
+    let needs_checks_started =
+        !flags.changes_requested && !flags.base_blocks && checks_not_started(pr);
+    if needs_checks_started {
+        out.push(result(
+            NeedsYou,
+            format!("Start checks on #{n}"),
+            RuleId::PrChecksNotStarted,
+            target.clone(),
+        ));
+    }
+    if flags.changes_pushed {
+        out.push(result(
             Waiting,
             format!(
                 "Wait for {} to re-review #{n}",
                 reviewers(&pr.changes_requested_by, &pr.bot_reviewers)
             ),
             RuleId::PrAwaitingReReview,
-        );
+            target.clone(),
+        ));
     }
-    if let Some((category, label, rule)) = ready_to_merge(pr, approved, agent_approved) {
-        push(category, label, rule);
+    if let Some((base_number, base_state)) =
+        base.filter(|(_, state)| *state != PullRequestState::Merged)
+    {
+        let closed = base_state == PullRequestState::Closed;
+        out.push(result(
+            if closed { NeedsYou } else { Waiting },
+            if closed {
+                format!("Resolve base PR #{base_number} closed without merge")
+            } else {
+                format!("Wait for #{base_number} to merge")
+            },
+            RuleId::PrBaseNotMerged,
+            target.clone(),
+        ));
     }
-    if pr.review_requested_from.is_empty() {
-        push(
-            Waiting,
-            format!("No review requested on #{n}"),
-            RuleId::PrReviewNotRequested,
-        );
-    } else {
-        push(
+    if !flags.changes_pushed
+        && let Some((category, label, rule)) = ready_to_merge(
+            pr,
+            flags.mergeable_now,
+            flags.approved,
+            flags.agent_approved,
+        )
+    {
+        out.push(result(category, label, rule, target.clone()));
+    }
+    if !pr.review_requested_from.is_empty() {
+        out.push(result(
             Waiting,
             format!(
                 "Wait for {} to review #{n}",
                 reviewers(&pr.review_requested_from, &pr.review_requested_from_bots)
             ),
             RuleId::PrAwaitingReview,
-        );
+            target.clone(),
+        ));
+    } else if !pr.is_draft
+        && !flags.approved
+        && !flags.changes_requested
+        && pr.checks.state != ChecksState::Pending
+        && !needs_checks_started
+        && !can_merge(pr)
+    {
+        out.push(result(
+            NeedsYou,
+            format!("Request review on #{n}"),
+            RuleId::PrReviewNotRequested,
+            target.clone(),
+        ));
+    }
+    if !flags.mergeable_now && !flags.base_blocks && out.len() == start_len {
+        out.push(result(
+            Waiting,
+            format!("Wait for merge eligibility on #{n}"),
+            RuleId::PrMergeBlocked,
+            target,
+        ));
     }
 }
 
@@ -1590,18 +2063,16 @@ fn merge_queue_rejection_label(pr: &PullRequestSnapshot) -> Option<String> {
     )
 }
 
-/// Approved by a person, or by the agent at this head, with checks passing:
-/// merge it, or wait for auto-merge.
+/// Eligible to merge on GitHub, with no pending reviewers: merge it, or wait
+/// for auto-merge.
 fn ready_to_merge(
     pr: &PullRequestSnapshot,
+    mergeable_now: bool,
     approved: bool,
     agent_approved: bool,
 ) -> Option<(ReadinessCategory, String, RuleId)> {
     let n = pr.number;
-    if !(approved || agent_approved)
-        || !matches!(pr.checks.state, ChecksState::Passing | ChecksState::None)
-        || (pr.review_requested_from_a_person() && !pr.auto_merge)
-    {
+    if !mergeable_now || (!pr.review_requested_from.is_empty() && !pr.auto_merge) {
         return None;
     }
     Some(if pr.auto_merge {
@@ -1616,10 +2087,16 @@ fn ready_to_merge(
             format!("#{n} · approved, checks passing"),
             RuleId::PrReadyToMerge,
         )
-    } else {
+    } else if agent_approved {
         (
             ReadinessCategory::NeedsYou,
             format!("#{n} · agent approved, checks passing"),
+            RuleId::PrReadyToMerge,
+        )
+    } else {
+        (
+            ReadinessCategory::NeedsYou,
+            format!("Merge #{n}"),
             RuleId::PrReadyToMerge,
         )
     })
@@ -1910,56 +2387,115 @@ fn agent_is_working(facts: &Facts<'_>) -> bool {
             .any(|s| matches!(s.state, SessionState::Working | SessionState::Starting))
 }
 
-fn evaluate_candidates(facts: &Facts<'_>) -> Readiness {
-    let results = workflow_results(facts);
-    if let Some((_, result)) = facts
-        .workflow_results
-        .iter()
-        .zip(&results)
-        .find(|(run, _)| run.review.is_some())
-    {
-        return result.clone();
-    }
+/// Generate the unified candidate list for a stream. Both `readiness` (header)
+/// and `status` (inbox, pending actions, notifications) derive from this list.
+pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
     match facts.attention {
         Attention::Done => {
-            return result(
+            return vec![Candidate::active(result(
                 ReadinessCategory::Done,
                 "Archived".to_owned(),
                 RuleId::Done,
                 ReadinessTarget::Nothing,
-            );
+            ))];
         }
         Attention::Snoozed => {
-            return result(
+            return vec![Candidate::active(result(
                 ReadinessCategory::Quiet,
                 "Snoozed".to_owned(),
                 RuleId::Snoozed,
                 ReadinessTarget::Nothing,
-            );
+            ))];
         }
         Attention::Active => {}
     }
-    let mut candidates = Vec::new();
-    input_rules(facts, &mut candidates);
-    // Someone is waiting on the person in a linked issue's conversation:
-    // before any code exists, this is the work.
-    if let Some(comment) = facts.awaiting_comments.first() {
-        candidates.push(result(
-            ReadinessCategory::NeedsYou,
-            "Reply or start a session".to_owned(),
-            RuleId::IssueCommentAwaitsYou,
-            ReadinessTarget::IssueComment {
-                link_id: comment.link_id,
-                comment_id: comment.comment_id.clone(),
-                number: comment.number,
-                url: comment.url.clone(),
-            },
+
+    let agent_working = agent_is_working(facts);
+    let mut out = Vec::new();
+
+    // Workflow questions interrupt working; finished workflow results wait until
+    // work stops and rank below other actionable NeedsYou items.
+    let results = workflow_results(facts);
+    for (fact, res) in facts.workflow_results.iter().zip(results) {
+        if fact.review.is_some() {
+            out.push(Candidate {
+                readiness: res,
+                suppressed: false,
+                priority: 0,
+            });
+        } else {
+            out.push(Candidate {
+                readiness: res,
+                suppressed: agent_working,
+                priority: 34,
+            });
+        }
+    }
+
+    // Approvals, agent questions, and broken worktrees interrupt working.
+    let mut inputs = Vec::new();
+    input_rules(facts, &mut inputs);
+    out.extend(inputs.into_iter().map(Candidate::active));
+
+    // Issue comments wait while an agent works.
+    for comment in &facts.awaiting_comments {
+        out.push(Candidate::with_suppression(
+            result(
+                ReadinessCategory::NeedsYou,
+                "Reply or start a session".to_owned(),
+                RuleId::IssueCommentAwaitsYou,
+                ReadinessTarget::IssueComment {
+                    link_id: comment.link_id,
+                    comment_id: comment.comment_id.clone(),
+                    number: comment.number,
+                    url: comment.url.clone(),
+                },
+            ),
+            agent_working,
         ));
     }
-    // While an agent works in the stream, what its pull requests ask of you
-    // waits: you've handed the work off. It's back if still true when the
-    // agent stops. Approvals and questions (above) still come first.
-    let agent_working = agent_is_working(facts);
+
+    // Pull request rules: NeedsYou items wait while an agent works.
+    let set_aside = collect_pr_and_local_candidates(facts, agent_working, &mut out);
+
+    // Sessions and attached workflow activity.
+    let mut session_and_run = Vec::new();
+    session_rules(facts, set_aside, &mut session_and_run);
+    attached_run_rule(facts, &mut session_and_run);
+    for candidate in session_and_run {
+        let suppressed = agent_working
+            && !matches!(
+                candidate.rule,
+                RuleId::SessionWorking | RuleId::WorkflowWorking
+            );
+        out.push(Candidate::with_suppression(candidate, suppressed));
+    }
+
+    // Wrap-up, planning, and quiet fallbacks wait while an agent works.
+    let mut quiet = Vec::new();
+    quiet_rules(facts, &mut quiet);
+    out.extend(
+        quiet
+            .into_iter()
+            .map(|c| Candidate::with_suppression(c, agent_working)),
+    );
+
+    // Unread session output or PR updates when no other NeedsYou item leads.
+    let waiting = out.iter().any(|candidate| {
+        !candidate.suppressed && candidate.readiness.category == ReadinessCategory::Waiting
+    });
+    if let Some(unread) = unread_candidate(facts, agent_working, waiting) {
+        out.push(unread);
+    }
+
+    out
+}
+
+fn collect_pr_and_local_candidates(
+    facts: &Facts<'_>,
+    agent_working: bool,
+    out: &mut Vec<Candidate>,
+) -> Option<(u32, String)> {
     let mut pr_candidates = Vec::new();
     for pr in facts
         .pull_requests
@@ -1969,32 +2505,64 @@ fn evaluate_candidates(facts: &Facts<'_>) -> Readiness {
         facts.pull_request_rules(pr, &mut pr_candidates);
     }
     pr_candidates.sort_by_key(|candidate| (candidate.category.rank(), candidate.rule.priority()));
-    let suppressed: Vec<_> = pr_candidates
-        .iter()
-        .filter(|candidate| agent_working && candidate.category == ReadinessCategory::NeedsYou)
-        .map(|candidate| candidate.candidate(true))
-        .collect();
     let mut set_aside = None;
-    if agent_working {
-        pr_candidates.retain(|candidate| {
-            let waits = candidate.category == ReadinessCategory::NeedsYou;
-            if waits
-                && set_aside.is_none()
-                && let ReadinessTarget::PullRequest { number, .. } = candidate.target
-            {
-                set_aside = Some((number, candidate.next_action.clone()));
-            }
-            !waits
-        });
+    for candidate in pr_candidates {
+        let suppressed = agent_working && candidate.category == ReadinessCategory::NeedsYou;
+        if suppressed
+            && set_aside.is_none()
+            && let ReadinessTarget::PullRequest { number, .. } = candidate.target
+        {
+            set_aside = Some((number, candidate.next_action.clone()));
+        }
+        out.push(Candidate::with_suppression(candidate, suppressed));
     }
-    if !agent_working {
-        local_comment_rules(facts, &mut candidates);
-        local_change_rules(facts, &mut candidates);
+
+    let mut local = Vec::new();
+    local_comment_rules(facts, &mut local);
+    local_change_rules(facts, &mut local);
+    out.extend(
+        local
+            .into_iter()
+            .map(|c| Candidate::with_suppression(c, agent_working)),
+    );
+    set_aside
+}
+
+const READ_AGENT_OUTPUT: &str = "Read agent output";
+
+/// While the stream waits on checks or reviewers, agent output is only shown
+/// as unread; an update to the pull request still asks you to look.
+fn unread_candidate(facts: &Facts<'_>, agent_working: bool, waiting: bool) -> Option<Candidate> {
+    use crate::reading::ReadSource;
+    if facts.unread_sources.is_empty() {
+        return None;
     }
-    candidates.extend(pr_candidates);
-    session_rules(facts, set_aside, &mut candidates);
-    attached_run_rule(facts, &mut candidates);
-    quiet_rules(facts, &mut candidates);
+    let has_output = facts
+        .unread_sources
+        .iter()
+        .any(|s| matches!(s, ReadSource::SessionOutput { .. }));
+    let has_update = facts
+        .unread_sources
+        .iter()
+        .any(|s| matches!(s, ReadSource::PullRequestUpdate { .. }));
+    let label = if has_output && !(waiting && has_update) {
+        READ_AGENT_OUTPUT
+    } else {
+        "Read pull request updates"
+    };
+    Some(Candidate::with_suppression(
+        result(
+            ReadinessCategory::NeedsYou,
+            label.to_owned(),
+            RuleId::UnreadUpdates,
+            ReadinessTarget::Nothing,
+        ),
+        agent_working || (waiting && !has_update),
+    ))
+}
+
+/// Pick the winning readiness recommendation from the unified candidate list.
+pub(crate) fn winner(all: &[Candidate]) -> Readiness {
     let nothing = || {
         result(
             ReadinessCategory::Quiet,
@@ -2003,18 +2571,18 @@ fn evaluate_candidates(facts: &Facts<'_>) -> Readiness {
             ReadinessTarget::Nothing,
         )
     };
-    let mut winner = most_urgent(candidates).unwrap_or_else(nothing);
-    // Completed output stays in pending actions, but must not hide the next
-    // lifecycle operation. Keep it as the fallback when no work is actionable.
-    if matches!(
-        winner.rule,
-        RuleId::NoIntent | RuleId::NoSessions | RuleId::Nothing | RuleId::SessionFinished
-    ) && let Some(result) = results.into_iter().next()
-    {
-        winner = result;
-    }
-    winner.explanation.candidates.extend(suppressed);
+    let mut active: Vec<&Candidate> = all.iter().filter(|c| !c.suppressed).collect();
+    active.sort_by_key(|c| (c.readiness.category.rank(), c.priority));
+    let mut winner = active.first().map_or_else(nothing, |c| c.readiness.clone());
+    winner.explanation.candidates = all
+        .iter()
+        .map(|c| c.readiness.candidate(c.suppressed))
+        .collect();
     winner
+}
+
+fn evaluate_candidates(facts: &Facts<'_>) -> Readiness {
+    winner(&candidates(facts))
 }
 
 fn attached_run_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
@@ -2068,12 +2636,17 @@ pub(crate) fn local_comment_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 }
 
 /// Recommend preparation from current Git and the latest review, never an older success.
+/// Work the latest session left interrupted isn't ready for review yet.
 pub(crate) fn local_change_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     if facts
         .pull_requests
         .iter()
         .any(|pull| pull.state != PullRequestState::Closed)
         || facts.sessions.iter().any(|s| s.state.is_active())
+        || facts
+            .sessions
+            .first()
+            .is_some_and(|latest| latest.state == SessionState::Interrupted)
         || facts.environment != Some(EnvironmentHealth::Ready)
     {
         return;
@@ -2136,11 +2709,10 @@ fn session_target(id: SessionId) -> ReadinessTarget {
 /// Things only a person can supply: approvals, answers, a working folder.
 pub(crate) fn input_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     use ReadinessCategory::NeedsYou;
-    for waiting in facts
-        .sessions
-        .iter()
-        .filter(|s| s.pending_approvals > 0 && s.state != SessionState::WaitingForInput)
-    {
+    for waiting in facts.sessions.iter().filter(|s| {
+        (s.pending_approvals > 0 || s.state == SessionState::WaitingForApproval)
+            && s.state != SessionState::WaitingForInput
+    }) {
         out.push(result(
             NeedsYou,
             format!("Approve {}'s request", waiting.provider.name()),
@@ -2230,12 +2802,10 @@ fn failed_session_rule(facts: &Facts<'_>, latest: &SessionFact, out: &mut Vec<Re
 /// What agent sessions are doing, and what their outcomes ask of you.
 fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec<Readiness>) {
     use ReadinessCategory::{NeedsYou, Quiet, Working};
-    let working = facts.sessions.iter().find(|s| {
-        matches!(
-            s.state,
-            SessionState::Working | SessionState::Starting | SessionState::WaitingForApproval
-        )
-    });
+    let working = facts
+        .sessions
+        .iter()
+        .find(|s| matches!(s.state, SessionState::Working | SessionState::Starting));
     if let Some(working) = working {
         let agent = working.provider.name();
         let (next_action, target) = if let Some(n) = working.reviews {
@@ -2297,9 +2867,12 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
         SessionState::Failed => failed_session_rule(facts, latest, out),
         // A finished turn is not proof the work is done: someone should look.
         // Once a pull request is open, its state says what's next instead.
+        // While the stream is still planning, the turn planned: Planning
+        // says what's next.
         SessionState::Idle
             if latest.has_result
                 && !latest.reviewed
+                && facts.planning == Planning::No
                 && !facts
                     .pull_requests
                     .iter()
@@ -2340,7 +2913,7 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
 /// A brand-new untitled stream with nothing typed yet stays quiet until
 /// given a title, context, or a session.
 pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
-    facts.planning == Planning::Open
+    facts.planning != Planning::No
         && !facts.sessions.iter().any(|s| s.state.is_active())
         && (facts.has_title || !facts.intent.trim().is_empty() || !facts.sessions.is_empty())
 }
@@ -2348,15 +2921,13 @@ pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
 /// Planning always has a next step.
 fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     if is_planning(facts) {
-        // Nothing written in the context doc and no session yet: planning
-        // hasn't started.
-        let started = !facts.intent.trim().is_empty() || !facts.sessions.is_empty();
+        // A title, context or a session: planning has started.
         out.push(result(
             ReadinessCategory::NeedsYou,
-            if started {
-                "Continue planning or build it"
+            if facts.planning == Planning::Issue {
+                "Continue planning or build"
             } else {
-                "Start planning"
+                "Continue planning or build it"
             }
             .to_owned(),
             RuleId::Planning,
@@ -2366,7 +2937,7 @@ fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 }
 
 fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
-    use ReadinessCategory::{NeedsYou, Quiet};
+    use ReadinessCategory::Quiet;
     let any_open = facts
         .pull_requests
         .iter()
@@ -2380,7 +2951,7 @@ fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
             .find(|pr| pr.state == PullRequestState::Merged)
     {
         out.push(result(
-            NeedsYou,
+            Quiet,
             format!(
                 "#{} merged into {}: archive the stream",
                 merged.number, merged.base_branch
@@ -2420,15 +2991,7 @@ fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
             ReadinessTarget::Intent,
         ));
     }
-    // Doesn't replace what a session's outcome already suggests.
-    if !out.iter().any(|candidate| {
-        matches!(
-            candidate.rule,
-            RuleId::SessionReviewedChanges | RuleId::SessionInterrupted
-        )
-    }) {
-        planning_rule(facts, out);
-    }
+    planning_rule(facts, out);
     if facts.sessions.is_empty() {
         out.push(result(
             Quiet,
@@ -2440,6 +3003,7 @@ fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 }
 
 /// Category, then explicit rule priority, then source order.
+#[cfg(test)]
 pub(crate) fn most_urgent(candidates: impl IntoIterator<Item = Readiness>) -> Option<Readiness> {
     let mut candidates: Vec<_> = candidates.into_iter().collect();
     candidates.sort_by_key(|candidate| (candidate.category.rank(), candidate.rule.priority()));
@@ -2739,12 +3303,15 @@ mod tests {
             pull_requests: Vec::new(),
             awaiting_comments: Vec::new(),
             open_work: 0,
+            open_delivery: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
             rereview_threads: 0,
-            github_resolution_pending: false,
+            waiting_to_post: WaitingToPost::default(),
             agent_review: None,
             reviewed_tree: None,
+            base_pull_request: None,
+            unread_sources: Vec::new(),
         }
     }
 
@@ -3439,7 +4006,8 @@ mod tests {
             .iter()
             .map(|step| {
                 let label = match &step.action {
-                    CallToAction::RunAction { name, .. } => name.clone(),
+                    CallToAction::RunAction { name, .. }
+                    | CallToAction::OpenStream { name, .. } => name.clone(),
                     CallToAction::PreparePullRequest => "Create PR".to_owned(),
                     CallToAction::Commit => "Commit".to_owned(),
                     CallToAction::UpdatePullRequest => "Update PR".to_owned(),
@@ -3448,6 +4016,7 @@ mod tests {
                     | CallToAction::OpenSession { .. }
                     | CallToAction::OpenWorkflowRun { .. }
                     | CallToAction::StartSession
+                    | CallToAction::OpenPlace { .. }
                     | CallToAction::OpenIssueComment { .. }) => format!("{other:?}"),
                 };
                 format!(
@@ -3496,6 +4065,7 @@ mod tests {
                 dirty,
                 review,
                 unpushed: false,
+                waiting_for_github: false,
             }))
         };
         let finished = || SessionFact {
@@ -3524,17 +4094,19 @@ mod tests {
         // While planning, an agent can help with the plan instead. Build it
         // always builds.
         f.planning = Planning::Open;
-        assert_eq!(next(&f), (R::Planning, labels(["*Build it", "Plan"])));
+        // With context, planning has started: it goes on in the composer, so
+        // Build it stands alone.
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it"])));
         // Once there's context or a session, it's planned enough to build.
         assert_eq!(evaluate(&f).next_action, "Continue planning or build it");
         // An untitled stream with blank intent and no sessions stays Quiet instead of NeedsYou with disabled buttons.
         f.intent = "";
         assert_eq!(next(&f), (R::NoIntent, labels([])));
         assert_eq!(evaluate(&f).category, ReadinessCategory::Quiet);
-        // Naming the stream starts planning.
+        // Naming the stream is context too: planning has started.
         f.has_title = true;
-        assert_eq!(next(&f), (R::Planning, labels(["*Build it", "Plan"])));
-        assert_eq!(evaluate(&f).next_action, "Start planning");
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it"])));
+        assert_eq!(evaluate(&f).next_action, "Continue planning or build it");
         assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
         f.has_title = false;
         f.sessions = vec![SessionFact {
@@ -3542,6 +4114,9 @@ mod tests {
             ..session(SessionState::Idle, 0)
         }];
         assert_eq!(evaluate(&f).next_action, "Continue planning or build it");
+        // Planning has started: the composer is where it goes on, so Build it
+        // stands alone (waiting for context, here).
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it!"])));
         f.sessions = Vec::new();
         f.intent = "   ";
         assert_eq!(evaluate(&f).category, ReadinessCategory::Quiet);
@@ -3552,6 +4127,11 @@ mod tests {
         // Agent working: unchanged.
         f.sessions = vec![session(SessionState::Working, 0)];
         assert_eq!(next(&f).0, R::SessionWorking);
+
+        // Build interrupted partway: its changes aren't ready for review.
+        f.sessions = vec![session(SessionState::Interrupted, 0)];
+        f.local_changes = code(true, LocalReviewState::Missing);
+        assert_eq!(next(&f).0, R::SessionInterrupted);
 
         // Initial build complete.
         f.sessions = vec![finished()];
@@ -3615,6 +4195,7 @@ mod tests {
             dirty: false,
             review: LocalReviewState::Current,
             unpushed: false,
+            waiting_for_github: false,
         }));
         f.local_changes = committed;
         assert_eq!(
@@ -3643,6 +4224,7 @@ mod tests {
             },
             ..pr(9)
         };
+        f.workflow_results.clear();
         f.pull_requests = vec![&running];
         assert_eq!(
             next(&f),
@@ -4147,14 +4729,14 @@ mod tests {
         f.pull_requests = vec![&team_asked];
         assert_eq!(evaluate(&f).rule, RuleId::PrAwaitingReview);
 
-        // Only an agent was asked: the agent's approval still readies it.
+        // A pending bot review keeps the PR waiting (Merge stays offered).
         let agent_asked = PullRequestSnapshot {
             review_requested_from: vec!["Copilot".to_owned()],
             review_requested_from_bots: vec!["Copilot".to_owned()],
             ..asked.clone()
         };
         f.pull_requests = vec![&agent_asked];
-        assert_eq!(evaluate(&f).rule, RuleId::PrReadyToMerge);
+        assert_eq!(evaluate(&f).rule, RuleId::PrAwaitingReview);
 
         // ana approved, so nobody is still asked: merge it.
         let approved = PullRequestSnapshot {
@@ -4181,10 +4763,18 @@ mod tests {
         };
         f.pull_requests = vec![&pr];
         f.fixed_review_threads = 1;
-        f.github_resolution_pending = true;
+        f.waiting_to_post = WaitingToPost {
+            replies: 0,
+            resolutions: 1,
+        };
         let readiness = evaluate(&f);
         assert_eq!(readiness.rule, RuleId::PrReviewSyncPending);
-        assert_eq!(shown(&readiness), labels(["*Sync to GitHub"]));
+        assert_eq!(readiness.next_action, "Resolve 1 thread on #7");
+        assert_eq!(shown(&readiness), labels(["*Resolve 1 thread on GitHub"]));
+        f.waiting_to_post.replies = 3;
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.next_action, "Post 3 replies on #7");
+        assert_eq!(shown(&readiness), labels(["*Post 3 replies to GitHub"]));
         assert!(
             crate::status::project(&f, None)
                 .pending_actions
@@ -4192,6 +4782,101 @@ mod tests {
                 .any(|action| action.rule == RuleId::PrReviewSyncPending
                     && !action.actions.is_empty())
         );
+    }
+
+    /// GitHub shouldn't hear a comment is fixed before it has the fix, and
+    /// Update PR posts the replies itself.
+    #[test]
+    fn posting_replies_isnt_a_step_while_there_are_fixes_to_push() {
+        let mut f = facts();
+        let pr = PullRequestSnapshot {
+            viewer_is_author: true,
+            unresolved_threads: 1,
+            ..pr(7)
+        };
+        f.pull_requests = vec![&pr];
+        f.fixed_review_threads = 1;
+        f.waiting_to_post.resolutions = 1;
+        let code = |unpushed| {
+            Some(Ok(LocalChangesFact {
+                has_commits: true,
+                dirty: false,
+                review: LocalReviewState::Current,
+                unpushed,
+                waiting_for_github: false,
+            }))
+        };
+        f.local_changes = code(true);
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::PrPushNeeded);
+        assert_eq!(readiness.next_action, "Push the fixes for 1 comment to #7");
+
+        f.local_changes = code(false);
+        assert_eq!(evaluate(&f).rule, RuleId::PrReviewSyncPending);
+    }
+
+    /// Until GitHub reports the pushed commit, its checks, approvals and
+    /// merge state are about the one before it.
+    #[test]
+    fn a_push_github_doesnt_show_yet_offers_nothing_about_the_old_commit() {
+        let approved = PullRequestSnapshot {
+            approved_by: vec!["ana".to_owned()],
+            review_decision: Some(ReviewDecision::Approved),
+            ..pr(7)
+        };
+        let failing = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Failing,
+                ..pr(7).checks
+            },
+            ..approved.clone()
+        };
+        let running = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                ..pr(7).checks
+            },
+            ..approved.clone()
+        };
+        let code = |unpushed| {
+            Some(Ok(LocalChangesFact {
+                has_commits: true,
+                dirty: false,
+                review: LocalReviewState::Current,
+                unpushed,
+                waiting_for_github: true,
+            }))
+        };
+        let mut f = facts();
+        for pull in [&approved, &failing, &running] {
+            f.pull_requests = vec![pull];
+            f.local_changes = code(false);
+            let readiness = evaluate(&f);
+            assert_eq!(
+                (readiness.rule, readiness.category, &*readiness.next_action),
+                (
+                    RuleId::PrMergeBlocked,
+                    ReadinessCategory::Waiting,
+                    "Wait for GitHub to show your push to #7"
+                )
+            );
+            assert_eq!(shown(&readiness), labels(["Request review", "Merge!"]));
+        }
+
+        // More work since the push is still something to push.
+        f.pull_requests = vec![&approved];
+        f.local_changes = code(true);
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::PrPushNeeded);
+        assert_eq!(
+            shown(&readiness),
+            labels(["*Update PR", "Request review", "Merge!?"])
+        );
+
+        // Replies don't depend on the head, so they can go now.
+        f.local_changes = code(false);
+        f.waiting_to_post.replies = 1;
+        assert_eq!(evaluate(&f).rule, RuleId::PrReviewSyncPending);
     }
 
     /// GitHub's threads stay open until the re-review of the fixes is
@@ -4224,6 +4909,7 @@ mod tests {
                 dirty,
                 review,
                 unpushed,
+                waiting_for_github: false,
             }))
         };
         let commented = PullRequestSnapshot {
@@ -4280,5 +4966,854 @@ mod tests {
         let readiness = evaluate_with_tasks(&f, &catalog);
         assert_ne!(readiness.rule, R::PrAgentReReviewNeeded);
         assert!(!readiness.next_action.contains("to resolve"));
+    }
+
+    /// An Issue plans and never builds itself: Build it now starts a Delivery
+    /// sub-stream that does the building.
+    #[test]
+    fn an_issue_offers_build_it_now_once_it_has_context_but_never_build_it() {
+        use RuleId as R;
+        let next = |f: &Facts<'_>| {
+            let readiness = evaluate(f);
+            (readiness.rule, shown(&readiness))
+        };
+        // Nothing written yet: the composer's cards are the only choice.
+        let mut f = Facts {
+            planning: Planning::Issue,
+            has_title: false,
+            intent: "",
+            ..facts()
+        };
+        assert_eq!(next(&f), (R::NoIntent, labels([])));
+
+        // A title is context: Build it now leads.
+        f.has_title = true;
+        assert_eq!(evaluate(&f).next_action, "Continue planning or build");
+        assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+
+        // Once planning has started, Build it now leads: it builds the plan
+        // in a new Delivery sub-stream. Planning continues in the Issue's
+        // sessions, so there's no button for it.
+        f.intent = "Imports fail on large files";
+        assert_eq!(evaluate(&f).next_action, "Continue planning or build");
+        assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+        let readiness = evaluate(&f);
+        let Some(CallToAction::RunAction { action, .. }) =
+            readiness.actions.first().map(|step| &step.action)
+        else {
+            panic!("Build it now runs an action");
+        };
+        assert!(
+            matches!(action.as_ref(), Action::StartDelivery { stream_id, .. } if *stream_id == f.stream_id),
+            "{action:?}"
+        );
+
+        // A session counts as planning started too.
+        f.intent = "";
+        f.sessions = vec![session(SessionState::Idle, 0)];
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+
+        // While a delivery it started is open, the Issue opens that one
+        // instead of starting another.
+        let child = StreamId::generate();
+        f.open_delivery = Some(child);
+        assert_eq!(next(&f), (R::Planning, labels(["*Open build"])));
+        assert!(matches!(
+            evaluate(&f).actions.first().map(|step| &step.action),
+            Some(CallToAction::OpenStream { stream_id, .. }) if *stream_id == child
+        ));
+        f.open_delivery = None;
+
+        // Changed files don't bring Build it back: Build it now still leads.
+        f.sessions = vec![SessionFact {
+            changed_files: true,
+            ..session(SessionState::Idle, 0)
+        }];
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+        assert!(!evaluate(&f).actions.iter().any(|step| matches!(
+            &step.action,
+            CallToAction::RunAction { action, .. }
+                if matches!(action.as_ref(), Action::StartStreamWork { .. })
+        )));
+    }
+
+    #[test]
+    fn unified_engine_while_working_cases_1_to_6() {
+        use crate::status::InboxGroup;
+        use crate::workflows::attached::RunActivity;
+
+        // Case 1: Issue comment awaits a reply while an agent works -> Working
+        let mut f = facts();
+        f.sessions = vec![session(SessionState::Working, 0)];
+        f.awaiting_comments = vec![AwaitingComment {
+            link_id: crate::ids::LinkId::generate(),
+            comment_id: "c1".to_owned(),
+            number: 12,
+            author: "ana".to_owned(),
+            url: "https://github.com/o/r/issues/12#issuecomment-1".to_owned(),
+        }];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Working);
+        assert_eq!(s.group, Some(InboxGroup::Working));
+        // Still in pending_actions for automatic workflow rules
+        assert!(
+            s.pending_actions
+                .iter()
+                .any(|a| a.rule == RuleId::IssueCommentAwaitsYou)
+        );
+
+        // Case 2: Unread agent PR review while another agent works -> Working
+        let mut f = facts();
+        let mut reviewed = session(SessionState::Idle, 0);
+        reviewed.has_result = true;
+        reviewed.reviewed = false;
+        reviewed.reviews = Some(12);
+        f.sessions = vec![session(SessionState::Working, 0), reviewed];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Working);
+        assert_eq!(s.group, Some(InboxGroup::Working));
+
+        // Case 4: Workflow asks a question while an agent works -> NeedsYou
+        let mut f = facts();
+        f.sessions = vec![session(SessionState::Working, 0)];
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Check".to_owned(),
+            review: Some(("Continue?".to_owned(), Vec::new(), 0)),
+        }];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::WorkflowResult);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 5: Between workflow steps (RunActivity::Busy) with failed last session,
+        // merged PR, or planning still open -> Working
+        let merged = PullRequestSnapshot {
+            state: PullRequestState::Merged,
+            ..pr(15)
+        };
+        let mut f = facts();
+        f.attached_run = Some(RunActivity::Busy("Build".to_owned()));
+        f.sessions = vec![session(SessionState::Failed, 0)];
+        f.pull_requests = vec![&merged];
+        f.planning = Planning::Open;
+        f.has_title = true;
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Working);
+        assert_eq!(s.group, Some(InboxGroup::Working));
+
+        // Case 6: Session is WaitingForApproval with 0 pending_approvals -> NeedsYou
+        let mut f = facts();
+        let waiting = session(SessionState::WaitingForApproval, 0);
+        f.sessions = vec![waiting];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::ApprovalPending);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+    }
+
+    #[test]
+    fn unified_engine_sessions_results_and_planning_cases_8_9_11() {
+        use crate::status::InboxGroup;
+
+        // Case 8: Last session failed (no workflow stop reason) -> NeedsYou in both
+        let mut f = facts();
+        let open_pr = PullRequestSnapshot {
+            review_requested_from: vec!["ana".to_owned()],
+            ..pr(20)
+        };
+        f.pull_requests = vec![&open_pr];
+        f.sessions = vec![session(SessionState::Failed, 0)];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::SessionFailed);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 9: Finished workflow result while PR is waiting on others -> NeedsYou
+        let mut f = facts();
+        f.pull_requests = vec![&open_pr];
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Audit".to_owned(),
+            review: None,
+        }];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::WorkflowResult);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 11: Still planning, last session was interrupted -> NeedsYou in both
+        let mut f = facts();
+        f.planning = Planning::Open;
+        f.has_title = true;
+        f.sessions = vec![session(SessionState::Interrupted, 0)];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::Planning);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+    }
+
+    #[test]
+    fn unified_engine_pull_request_cases_13_to_18() {
+        use crate::status::InboxGroup;
+
+        // Case 13: Approved with checks passing, but GitHub won't merge yet (behind/blocked) -> Waiting
+        let behind = PullRequestSnapshot {
+            approved_by: vec!["ana".to_owned()],
+            review_decision: Some(ReviewDecision::Approved),
+            merge_state: "behind".to_owned(),
+            ..pr(30)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&behind];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrMergeBlocked);
+        assert_eq!(s.group, Some(InboxGroup::Waiting));
+
+        // Case 14: No agent has reviewed it -> NeedsYou: Get an agent review (beats Merge)
+        let clean = PullRequestSnapshot {
+            review_decision: None,
+            merge_state: "clean".to_owned(),
+            ..pr(31)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&clean];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrAgentReviewNeeded);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 15: Pushed since agent's review while checks run -> NeedsYou: Re-review
+        let pending = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                ..pr(32).checks
+            },
+            head_sha: "c2".to_owned(),
+            ..pr(32)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&pending];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: "c1".to_owned(),
+            approved: false,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrAgentReReviewNeeded);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 16: Agent reviewed without approving, nothing open, no one asked -> NeedsYou (Merge or Request review)
+        let mut f = facts();
+        f.pull_requests = vec![&clean];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: clean.head_sha.clone(),
+            approved: false,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrReadyToMerge);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 17: Agent approved, but GitHub requires a person's approval and no one is asked -> Request review
+        let needs_person = PullRequestSnapshot {
+            review_decision: Some(ReviewDecision::ReviewRequired),
+            merge_state: "blocked".to_owned(),
+            ..pr(33)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&needs_person];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: needs_person.head_sha.clone(),
+            approved: true,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrReviewNotRequested);
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+
+        // Case 18: GitHub allows merging, but a bot's review is pending -> Waiting
+        let bot_pending = PullRequestSnapshot {
+            review_decision: None,
+            merge_state: "clean".to_owned(),
+            review_requested_from: vec!["coderabbit".to_owned()],
+            review_requested_from_bots: vec!["coderabbit".to_owned()],
+            ..pr(34)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&bot_pending];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: bot_pending.head_sha.clone(),
+            approved: true,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrAwaitingReview);
+        assert_eq!(s.group, Some(InboxGroup::Waiting));
+    }
+
+    #[test]
+    fn unread_agent_output_stays_in_waiting_until_nothing_else_is_awaited() {
+        use crate::reading::ReadSource;
+        use crate::status::InboxGroup;
+
+        let pending = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                ..pr(40).checks
+            },
+            ..pr(40)
+        };
+        let output = ReadSource::SessionOutput {
+            session_id: SessionId::generate(),
+            turn_id: "t1".to_owned(),
+        };
+        let update = ReadSource::PullRequestUpdate {
+            event_id: crate::ids::EventId::generate(),
+        };
+        let mut f = facts();
+        f.sessions = vec![session(SessionState::Idle, 0)];
+        f.pull_requests = vec![&pending];
+        f.unread_sources = vec![output.clone()];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrChecksPending);
+        assert_eq!(s.group, Some(InboxGroup::Waiting));
+        assert_eq!(s.unread_sources, vec![output.clone()]);
+
+        // The same while a reviewer has it.
+        let in_review = PullRequestSnapshot {
+            review_requested_from: vec!["ana".to_owned()],
+            ..pr(41)
+        };
+        f.pull_requests = vec![&in_review];
+        assert_eq!(evaluate(&f).rule, RuleId::PrAwaitingReview);
+
+        // News on the pull request itself still asks for a look, and says so.
+        f.pull_requests = vec![&pending];
+        f.unread_sources = vec![output.clone(), update];
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::UnreadUpdates);
+        assert_eq!(r.next_action, "Read pull request updates");
+
+        // Something for you to do outranks the wait.
+        let conflicting = PullRequestSnapshot {
+            mergeable: Mergeability::Conflicting,
+            ..pending.clone()
+        };
+        f.pull_requests = vec![&conflicting];
+        f.unread_sources = vec![output];
+        assert_eq!(evaluate(&f).rule, RuleId::PrConflicts);
+
+        // With nothing awaited, unread output needs you.
+        f.pull_requests = Vec::new();
+        f.sessions[0].reviewed = true;
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::UnreadUpdates);
+        assert_eq!(r.next_action, "Read agent output");
+        assert_eq!(
+            crate::status::project(&f, None).group,
+            Some(InboxGroup::NeedsYou)
+        );
+    }
+
+    #[test]
+    fn unified_engine_other_cases_19_20_22() {
+        use crate::status::InboxGroup;
+
+        // Case 19: PR merged and read -> Quiet / Idle
+        let merged = PullRequestSnapshot {
+            state: PullRequestState::Merged,
+            ..pr(35)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&merged];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Quiet);
+        assert_eq!(r.rule, RuleId::PrMerged);
+        assert_eq!(s.group, Some(InboxGroup::Idle));
+
+        // Case 20: Snoozed or archived wins over workflow question
+        let mut f = facts();
+        f.attention = Attention::Snoozed;
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Check".to_owned(),
+            review: Some(("Continue?".to_owned(), Vec::new(), 0)),
+        }];
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::Snoozed);
+        f.attention = Attention::Done;
+        let r = evaluate(&f);
+        assert_eq!(r.rule, RuleId::Done);
+
+        // Case 22: Teammate's PR you only commented on, GitHub blocking it -> Quiet / Idle
+        let teammate = PullRequestSnapshot {
+            viewer_is_author: false,
+            author: Some("ana".to_owned()),
+            viewer_review: Some(ReviewState::Commented),
+            merge_state: "blocked".to_owned(),
+            review_decision: Some(ReviewDecision::ReviewRequired),
+            ..pr(36)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&teammate];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::Quiet);
+        assert_eq!(r.rule, RuleId::PrNotYours);
+        assert_eq!(s.group, Some(InboxGroup::Idle));
+    }
+
+    /// The button each step that needs you falls back to when the stream's
+    /// workflow has no action for it: the step itself where MergeTray can do
+    /// it, otherwise the place to do it.
+    #[test]
+    fn a_step_without_a_workflow_action_still_has_a_button() {
+        let label = |f: &Facts<'_>, rule: RuleId| {
+            let readiness = evaluate(f);
+            assert_eq!(readiness.rule, rule, "{}", readiness.next_action);
+            assert_eq!(readiness.category, ReadinessCategory::NeedsYou, "{rule}");
+            let steps = step_buttons(&readiness, &f.unread_sources);
+            // Readiness's own recommendation is never swapped for a place.
+            if let Some(primary) = readiness.actions.iter().find(|step| step.primary) {
+                assert_eq!(steps.first(), Some(primary), "{rule}");
+            }
+            steps.first().map(|step| step.action.label()).unwrap()
+        };
+        let code = |review, dirty, unpushed| {
+            Some(Ok(LocalChangesFact {
+                has_commits: true,
+                dirty,
+                review,
+                unpushed,
+                waiting_for_github: false,
+            }))
+        };
+
+        let mut f = facts();
+        f.local_changes = code(LocalReviewState::Missing, true, false);
+        assert_eq!(label(&f, RuleId::LocalReviewAvailable), "Open Code");
+        f.local_changes = code(LocalReviewState::Outdated, true, false);
+        assert_eq!(label(&f, RuleId::LocalReReviewAvailable), "Open Code");
+        f.local_changes = code(LocalReviewState::Current, true, false);
+        assert_eq!(label(&f, RuleId::PrReadyToCreate), "Create PR");
+        f.open_local_comments = 2;
+        assert_eq!(label(&f, RuleId::LocalCommentsOpen), "Open Code");
+
+        let mut f = facts();
+        f.planning = Planning::Open;
+        assert_eq!(label(&f, RuleId::Planning), "Build it");
+        f.planning = Planning::Issue;
+        assert_eq!(label(&f, RuleId::Planning), "Build it now");
+
+        for (state, rule) in [
+            (SessionState::WaitingForApproval, RuleId::ApprovalPending),
+            (SessionState::WaitingForInput, RuleId::SessionNeedsInput),
+            (SessionState::Failed, RuleId::SessionFailed),
+            (SessionState::Idle, RuleId::SessionFinished),
+        ] {
+            let mut f = facts();
+            f.sessions = vec![session(state, 0)];
+            assert_eq!(label(&f, rule), "Open session");
+        }
+
+        let mut f = facts();
+        f.attached_run = Some(RunActivity::Stopped("The build failed.".to_owned()));
+        assert_eq!(label(&f, RuleId::WorkflowStopped), "Open Workflow");
+
+        let mut f = facts();
+        // Oldest first, as `reading` lists them.
+        let (older, newer) = (SessionId::generate(), SessionId::generate());
+        f.unread_sources = [older, newer]
+            .map(|session_id| crate::reading::ReadSource::SessionOutput {
+                session_id,
+                turn_id: "turn".to_owned(),
+            })
+            .to_vec();
+        f.sessions = vec![SessionFact {
+            reviewed: true,
+            ..session(SessionState::Idle, 0)
+        }];
+        assert_eq!(label(&f, RuleId::UnreadUpdates), "Open session");
+        assert_eq!(
+            step_buttons(&evaluate(&f), &f.unread_sources)[0].action,
+            CallToAction::OpenSession { session_id: newer }
+        );
+        f.unread_sources = vec![crate::reading::ReadSource::PullRequestUpdate {
+            event_id: crate::ids::EventId::generate(),
+        }];
+        assert_eq!(label(&f, RuleId::UnreadUpdates), "Open Activity");
+
+        let reviewed = AgentReviewFact {
+            head_sha: "c1".to_owned(),
+            approved: false,
+        };
+        let mine = pr(7);
+        let mut f = facts();
+        f.pull_requests = vec![&mine];
+        f.agent_review = Some(reviewed.clone());
+        assert_eq!(label(&f, RuleId::PrReviewNotRequested), "Request review");
+        f.local_changes = code(LocalReviewState::Current, true, false);
+        assert_eq!(label(&f, RuleId::PrPushNeeded), "Update PR");
+        f.local_changes = None;
+        f.base_pull_request = Some((6, PullRequestState::Closed));
+        let mergeable = PullRequestSnapshot {
+            review_decision: None,
+            mergeable: Mergeability::Mergeable,
+            merge_state: "clean".to_owned(),
+            ..pr(7)
+        };
+        f.pull_requests = vec![&mergeable];
+        assert_eq!(label(&f, RuleId::PrBaseNotMerged), "Open #7 on GitHub");
+        f.base_pull_request = None;
+        assert_eq!(label(&f, RuleId::PrReadyToMerge), "Merge");
+        let pushed = PullRequestSnapshot {
+            head_sha: "c2".to_owned(),
+            ..pr(7)
+        };
+        f.pull_requests = vec![&pushed];
+        assert_eq!(label(&f, RuleId::PrAgentReReviewNeeded), "Open Workflow");
+    }
+
+    /// Whatever readiness recommends is the step's button, including your own
+    /// workflow for it, with the step's other answers after it.
+    #[test]
+    fn your_workflow_for_a_step_leads_its_other_answers() {
+        let labels = |f: &Facts<'_>, rule: RuleId| {
+            let mut catalog = crate::tasks::TaskCatalog {
+                definitions: Vec::new(),
+                mappings: Vec::new(),
+                parameters: Vec::new(),
+                built_ins: Vec::new(),
+                workflows: Vec::new(),
+            };
+            let shown = |catalog: &crate::tasks::TaskCatalog| {
+                let readiness = evaluate_with_tasks(f, catalog);
+                assert_eq!(readiness.rule, rule);
+                step_buttons(&readiness, &[])
+                    .iter()
+                    .map(|step| step.action.label())
+                    .collect::<Vec<_>>()
+            };
+            let without = shown(&catalog);
+            catalog.workflows = vec![button("Mine", rule)];
+            (without, shown(&catalog))
+        };
+
+        let mut f = facts();
+        f.awaiting_comments = vec![AwaitingComment {
+            link_id: crate::ids::LinkId::generate(),
+            comment_id: "c1".to_owned(),
+            number: 12,
+            author: "ana".to_owned(),
+            url: "https://github.com/o/r/issues/12#issuecomment-1".to_owned(),
+        }];
+        let (without, with) = labels(&f, RuleId::IssueCommentAwaitsYou);
+        assert_eq!(without, ["Reply on GitHub", "Start a session", "Mark done"]);
+        assert_eq!(
+            with,
+            ["Mine", "Reply on GitHub", "Start a session", "Mark done"]
+        );
+
+        let mut f = facts();
+        f.workflow_results = vec![WorkflowResultFact {
+            workflow_id: crate::ids::WorkflowId::generate(),
+            run_id: crate::ids::WorkflowRunId::generate(),
+            name: "Audit".to_owned(),
+            review: None,
+        }];
+        let (without, with) = labels(&f, RuleId::WorkflowResult);
+        assert_eq!(without, ["Review result", "Dismiss result"]);
+        assert_eq!(with, ["Mine", "Review result", "Dismiss result"]);
+    }
+
+    /// MergeTray can't start checks, so the step opens GitHub, not the blocked
+    /// Merge or Request review beside it.
+    #[test]
+    fn starting_checks_opens_the_pull_request_on_github() {
+        let mut blocked = PullRequestSnapshot {
+            review_decision: None,
+            mergeable: Mergeability::Mergeable,
+            merge_state: "blocked".to_owned(),
+            ..pr(7)
+        };
+        blocked.checks.state = ChecksState::None;
+        let mut f = facts();
+        f.pull_requests = vec![&blocked];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: blocked.head_sha.clone(),
+            approved: true,
+        });
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::PrChecksNotStarted);
+        let labels: Vec<_> = step_buttons(&readiness, &[])
+            .iter()
+            .map(|step| step.action.label())
+            .collect();
+        assert_eq!(labels, ["Open #7 on GitHub"]);
+    }
+
+    /// A step's own operation is offered, not whatever else the header lists:
+    /// asking for a review doesn't resolve conflicts.
+    #[test]
+    fn a_step_button_never_does_another_step() {
+        let conflicting = PullRequestSnapshot {
+            mergeable: Mergeability::Conflicting,
+            ..pr(7)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&conflicting];
+        let mut catalog = crate::tasks::TaskCatalog {
+            definitions: Vec::new(),
+            mappings: Vec::new(),
+            parameters: Vec::new(),
+            built_ins: Vec::new(),
+            workflows: vec![button("Agent review", RuleId::PrAgentReviewNeeded)],
+        };
+        let labels = |catalog: &crate::tasks::TaskCatalog| {
+            step_buttons(&evaluate_with_tasks(&f, catalog), &[])
+                .iter()
+                .map(|step| step.action.label())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&catalog), ["Open #7 on GitHub"]);
+        catalog
+            .workflows
+            .push(button("Fix conflicts", RuleId::PrConflicts));
+        assert_eq!(labels(&catalog), ["Fix conflicts"]);
+    }
+
+    #[test]
+    fn checks_not_started_needs_you_instead_of_waiting_for_merge_eligibility() {
+        use crate::status::{InboxGroup, Responsibility};
+
+        let no_checks = ChecksSummary {
+            state: ChecksState::None,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+            failing: Vec::new(),
+            runs: Vec::new(),
+        };
+        let blocked_without_checks = PullRequestSnapshot {
+            approved_by: vec!["ana".to_owned()],
+            review_decision: Some(ReviewDecision::Approved),
+            mergeable: Mergeability::Mergeable,
+            merge_state: "blocked".to_owned(),
+            checks: no_checks.clone(),
+            ..pr(44)
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&blocked_without_checks];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.category, ReadinessCategory::NeedsYou);
+        assert_eq!(r.rule, RuleId::PrChecksNotStarted);
+        assert_eq!(r.next_action, "Start checks on #44");
+        assert_eq!(s.group, Some(InboxGroup::NeedsYou));
+        assert!(s.pending_actions.iter().any(|action| {
+            action.rule == RuleId::PrChecksNotStarted && action.responsible == Responsibility::You
+        }));
+        assert_eq!(
+            r.actions
+                .last()
+                .and_then(|step| step.unavailable.as_deref()),
+            Some("Checks haven't run yet")
+        );
+
+        // Repos without required reviews shouldn't also suggest requesting review.
+        let no_review_required = PullRequestSnapshot {
+            approved_by: Vec::new(),
+            review_decision: None,
+            ..blocked_without_checks.clone()
+        };
+        f.pull_requests = vec![&no_review_required];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: no_review_required.head_sha.clone(),
+            approved: true,
+        });
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.rule, RuleId::PrChecksNotStarted);
+        assert!(
+            s.pending_actions
+                .iter()
+                .all(|action| action.rule != RuleId::PrReviewNotRequested)
+        );
+
+        // Unreviewed PR with no required review still prioritizes agent review over starting checks.
+        f.agent_review = None;
+        assert_eq!(evaluate(&f).rule, RuleId::PrAgentReviewNeeded);
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: no_review_required.head_sha.clone(),
+            approved: true,
+        });
+
+        // Once checks begin running, the stream returns to Waiting on checks.
+        let checks_running = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Pending,
+                pending: 1,
+                ..no_checks.clone()
+            },
+            ..blocked_without_checks.clone()
+        };
+        f.pull_requests = vec![&checks_running];
+        let r = evaluate(&f);
+        assert_eq!(r.category, ReadinessCategory::Waiting);
+        assert_eq!(r.rule, RuleId::PrChecksPending);
+
+        // Working session suppresses it in the header while keeping it in pending_actions.
+        f.pull_requests = vec![&blocked_without_checks];
+        f.sessions = vec![session(SessionState::Working, 0)];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.rule, RuleId::SessionWorking);
+        assert!(
+            s.pending_actions
+                .iter()
+                .any(|action| action.rule == RuleId::PrChecksNotStarted)
+        );
+        f.sessions.clear();
+
+        // Snoozed and Done override it.
+        f.attention = Attention::Snoozed;
+        assert_eq!(evaluate(&f).rule, RuleId::Snoozed);
+        f.attention = Attention::Done;
+        assert_eq!(evaluate(&f).rule, RuleId::Done);
+    }
+
+    #[test]
+    fn checks_not_started_respects_boundaries() {
+        let no_checks = ChecksSummary {
+            state: ChecksState::None,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+            failing: Vec::new(),
+            runs: Vec::new(),
+        };
+        let base_pr = PullRequestSnapshot {
+            approved_by: vec!["ana".to_owned()],
+            review_decision: Some(ReviewDecision::Approved),
+            mergeable: Mergeability::Mergeable,
+            merge_state: "blocked".to_owned(),
+            checks: no_checks.clone(),
+            ..pr(45)
+        };
+
+        // GitHub still computing mergeability stays Waiting (PrMergeBlocked).
+        let unknown_mergeable = PullRequestSnapshot {
+            mergeable: Mergeability::Unknown,
+            ..base_pr.clone()
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&unknown_mergeable];
+        assert_eq!(evaluate(&f).rule, RuleId::PrMergeBlocked);
+
+        let unknown_state = PullRequestSnapshot {
+            merge_state: "unknown".to_owned(),
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&unknown_state];
+        assert_eq!(evaluate(&f).rule, RuleId::PrMergeBlocked);
+
+        // Behind base stays Waiting (PrMergeBlocked).
+        let behind = PullRequestSnapshot {
+            merge_state: "behind".to_owned(),
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&behind];
+        assert_eq!(evaluate(&f).rule, RuleId::PrMergeBlocked);
+
+        // Passing checks with blocked merge_state stays Waiting (PrMergeBlocked).
+        let passing_blocked = PullRequestSnapshot {
+            checks: ChecksSummary {
+                state: ChecksState::Passing,
+                passed: 1,
+                ..no_checks.clone()
+            },
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&passing_blocked];
+        assert_eq!(evaluate(&f).rule, RuleId::PrMergeBlocked);
+
+        // Review required without CI stays PrReviewNotRequested (not checks not started).
+        let review_required = PullRequestSnapshot {
+            approved_by: Vec::new(),
+            review_decision: Some(ReviewDecision::ReviewRequired),
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&review_required];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: review_required.head_sha.clone(),
+            approved: true,
+        });
+        assert_eq!(evaluate(&f).rule, RuleId::PrReviewNotRequested);
+
+        // Clean PR with no checks is ready to merge.
+        let clean_no_checks = PullRequestSnapshot {
+            merge_state: "clean".to_owned(),
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&clean_no_checks];
+        assert_eq!(evaluate(&f).rule, RuleId::PrReadyToMerge);
+
+        // Stacked PR whose base PR hasn't merged yet waits on the base PR.
+        f.pull_requests = vec![&base_pr];
+        f.base_pull_request = Some((10, PullRequestState::Open));
+        assert_eq!(evaluate(&f).rule, RuleId::PrBaseNotMerged);
+        f.base_pull_request = None;
+
+        // Conflicts outrank unstarted checks.
+        let conflicting = PullRequestSnapshot {
+            mergeable: Mergeability::Conflicting,
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&conflicting];
+        assert_eq!(evaluate(&f).rule, RuleId::PrConflicts);
+
+        // Open review threads can themselves cause merge_state == "blocked"
+        // (conversation resolution required), so don't report unstarted checks.
+        let open_thread = PullRequestSnapshot {
+            unresolved_threads: 1,
+            ..base_pr.clone()
+        };
+        f.pull_requests = vec![&open_thread];
+        let r = evaluate(&f);
+        let s = crate::status::project(&f, None);
+        assert_eq!(r.rule, RuleId::PrReviewCommentsOpen);
+        assert!(
+            s.pending_actions
+                .iter()
+                .all(|action| action.rule != RuleId::PrChecksNotStarted)
+        );
+        assert_ne!(
+            merge_blocker(&open_thread).as_deref(),
+            Some("Checks haven't run yet")
+        );
     }
 }

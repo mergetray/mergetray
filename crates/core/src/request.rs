@@ -15,7 +15,7 @@ use crate::device::DeviceIdentity;
 use crate::error::CoreError;
 use crate::ids::{DeviceId, RepositoryId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId};
 use crate::metrics::{Metrics, MetricsQuery};
-use crate::previews::StreamPreview;
+use crate::previews::StreamPreviews;
 use crate::pulls::{MergeMethods, PullRequest, PullRequestDraft};
 use crate::queries::{
     Diagnostics, EnvironmentInspection, RepositoryInspection, RepositoryView, RunningTerminal,
@@ -130,7 +130,7 @@ pub enum Request {
     InspectEnvironment {
         stream_id: StreamId,
     },
-    StreamPreview {
+    StreamPreviews {
         stream_id: StreamId,
     },
     DetachTerminal {
@@ -155,6 +155,9 @@ pub enum Request {
     },
     CommentImage {
         url: String,
+    },
+    AttachedImage {
+        path: String,
     },
     SessionFilePath {
         session_id: SessionId,
@@ -229,10 +232,11 @@ pub enum Response {
     RepositoryInspection(Box<RepositoryInspection>),
     SourceResolution(Box<SourceResolution>),
     EnvironmentInspection(Box<EnvironmentProbe>),
-    StreamPreview(StreamPreview),
+    StreamPreviews(StreamPreviews),
     SessionImage(String),
     PullRequestAvatar(String),
     CommentImage(String),
+    AttachedImage(String),
     SessionFilePath(String),
     ContextImage(String),
     SessionDetail(Box<SessionDetail>),
@@ -283,10 +287,11 @@ impl Response {
             Self::RepositoryInspection(value) => serde_json::to_value(value),
             Self::SourceResolution(value) => serde_json::to_value(value),
             Self::EnvironmentInspection(probe) => serde_json::to_value(&probe.inspection),
-            Self::StreamPreview(value) => serde_json::to_value(value),
+            Self::StreamPreviews(value) => serde_json::to_value(value),
             Self::SessionImage(value)
             | Self::PullRequestAvatar(value)
             | Self::CommentImage(value)
+            | Self::AttachedImage(value)
             | Self::SessionFilePath(value)
             | Self::ContextImage(value) => serde_json::to_value(value),
             Self::SessionDetail(value) => serde_json::to_value(value),
@@ -402,8 +407,8 @@ impl Core {
                     git_changed,
                 }))
             }
-            Request::StreamPreview { stream_id } => {
-                Response::StreamPreview(self.stream_preview(stream_id)?)
+            Request::StreamPreviews { stream_id } => {
+                Response::StreamPreviews(self.stream_previews(stream_id)?)
             }
             Request::DetachTerminal { terminal_id, token } => {
                 self.detach_terminal(terminal_id, token)?;
@@ -428,6 +433,7 @@ impl Core {
                 Response::PullRequestAvatar(self.pull_request_avatar(&url)?)
             }
             Request::CommentImage { url } => Response::CommentImage(self.comment_image(&url)?),
+            Request::AttachedImage { path } => Response::AttachedImage(self.attached_image(&path)?),
             Request::SessionFilePath { session_id, path } => {
                 Response::SessionFilePath(self.session_file_path(session_id, &path)?)
             }

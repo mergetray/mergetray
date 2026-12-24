@@ -1,5 +1,6 @@
 //! SQLite persistence: connection setup, migrations, and row mapping.
 
+mod backup;
 pub(crate) mod legacy;
 
 use std::fs::{File, TryLockError};
@@ -25,7 +26,8 @@ use crate::ids::{
 };
 use crate::time::Timestamp;
 
-/// Ordered migrations. Never edit one that has shipped; append a new one.
+/// Ordered migrations. Never edit one that is on main, released or not: preview
+/// builds have already run it on real data. Append a new one.
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_agent_access_on_by_default.sql"),
@@ -43,6 +45,16 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0014_device_identity.sql"),
     include_str!("migrations/0015_remote_access.sql"),
     include_str!("migrations/0016_telemetry_install_id.sql"),
+    include_str!("migrations/0017_semi_automatic_fix_sessions.sql"),
+    include_str!("migrations/0018_prepare_pr_step.sql"),
+    include_str!("migrations/0019_repository_servers.sql"),
+    include_str!("migrations/0020_pull_request_summaries.sql"),
+    include_str!("migrations/0021_update_channel.sql"),
+    include_str!("migrations/0022_prepare_pr_only_drafts.sql"),
+    include_str!("migrations/0023_queued_message_send_state.sql"),
+    include_str!("migrations/0024_stream_kind.sql"),
+    include_str!("migrations/0025_pull_request_agent_re_review_action.sql"),
+    include_str!("migrations/0026_promote_oracle.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -88,6 +100,7 @@ pub(crate) fn open_for_core(
 ) -> Result<Connection, CoreError> {
     let conn = match path {
         Some(path) => {
+            backup::before_migration(path)?;
             prepare_sqlite_file(path)?;
             let mut conn = Connection::open(path)?;
             conn.pragma_update(None, "foreign_keys", true)?;
@@ -236,7 +249,7 @@ pub(crate) fn parse_json<T: DeserializeOwned>(index: usize, text: &str) -> rusql
 
 // ---- repositories ----------------------------------------------------------------
 
-pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_command, preview_unavailable, preview_teardown_command, preview_url, agent_config_trusted";
+pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_unavailable, agent_config_trusted";
 
 pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
     Ok(Repository {
@@ -258,11 +271,8 @@ pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository>
             .get::<_, Option<String>>(9)?
             .as_deref()
             .and_then(crate::pulls::MergeMethod::from_name),
-        preview_command: row.get(10)?,
-        preview_unavailable: row.get(11)?,
-        preview_teardown_command: row.get(12)?,
-        preview_url: row.get(13)?,
-        agent_config_trusted: row.get(14)?,
+        preview_unavailable: row.get(10)?,
+        agent_config_trusted: row.get(11)?,
     })
 }
 
@@ -290,15 +300,12 @@ pub(crate) fn update_repository_commands(
     repository: &Repository,
 ) -> Result<(), CoreError> {
     let _rows = conn.execute(
-        "UPDATE repositories SET launch_command = ?2, checks_command = ?3, preview_command = ?4, preview_unavailable = ?5, preview_teardown_command = ?6, preview_url = ?7 WHERE id = ?1",
+        "UPDATE repositories SET launch_command = ?2, checks_command = ?3, preview_unavailable = ?4 WHERE id = ?1",
         params![
             repository.id,
             repository.launch_command,
             repository.checks_command,
-            repository.preview_command,
             repository.preview_unavailable,
-            repository.preview_teardown_command,
-            repository.preview_url
         ],
     )?;
     Ok(())
@@ -789,7 +796,7 @@ pub(crate) fn delete_repository(
 
 // ---- streams -----------------------------------------------------------------
 
-pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id";
+pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id, kind";
 
 pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
     let attention: Attention = row.get(6)?;
@@ -828,14 +835,15 @@ pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
         woken_at: row.get(18)?,
         work_type: row.get(19)?,
         device_id: row.get(20)?,
+        kind: row.get(21)?,
     })
 }
 
 pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), CoreError> {
     let _rows = conn.execute(
         "INSERT INTO streams (id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at,
-             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             stream.id,
             stream.repository_id,
@@ -855,7 +863,8 @@ pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.snooze_scope,
             stream.woken_at,
             stream.work_type,
-            stream.device_id
+            stream.device_id,
+            stream.kind
         ],
     )?;
     Ok(())
@@ -866,7 +875,7 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
         "UPDATE streams SET title = ?2, intent = ?3, attention = ?4, snoozed_until = ?5, updated_at = ?6,
              snoozed_at = ?7, note = ?8, noted_at = ?9, repository_id = ?10, parent_id = ?11,
              parent_relation = ?12, closure_reason = ?13, closed_at = ?14, closed_by = ?15,
-             snooze_scope = ?16, woken_at = ?17, work_type = ?18
+             snooze_scope = ?16, woken_at = ?17, work_type = ?18, kind = ?19
          WHERE id = ?1",
         params![
             stream.id,
@@ -886,7 +895,8 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.closure.as_ref().and_then(|c| c.closed_by),
             stream.snooze_scope,
             stream.woken_at,
-            stream.work_type
+            stream.work_type,
+            stream.kind
         ],
     )?;
     Ok(())
@@ -1611,6 +1621,117 @@ mod tests {
         assert_eq!(scratch, 0);
     }
 
+    /// A database file as an older build left it, at schema `version`.
+    fn database_at(path: &Path, version: i64) {
+        let mut conn = Connection::open(path).unwrap();
+        let _mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+            .unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        for (number, sql) in (1_i64..=version).zip(MIGRATIONS.iter()) {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", number).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+
+    fn version_of(path: &Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    fn backup_names(directory: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_database_is_backed_up_before_it_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        let backups = dir.path().join("backups/mergetray");
+
+        // A new database has nothing to back up, and nor does a current one.
+        drop(open(Some(&path)).unwrap());
+        drop(open(Some(&path)).unwrap());
+        assert!(!backups.exists());
+        std::fs::remove_file(&path).unwrap();
+
+        database_at(&path, 18);
+        // Left in the write-ahead log, as after a crash.
+        let writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute_batch("UPDATE settings SET snooze_morning_hour = 11")
+            .unwrap();
+        let crashed = dir.path().join("crashed.sqlite");
+        for suffix in ["", "-wal"] {
+            let mut from = path.as_os_str().to_os_string();
+            from.push(suffix);
+            let mut to = crashed.as_os_str().to_os_string();
+            to.push(suffix);
+            let _bytes = std::fs::copy(from, to).unwrap();
+        }
+        drop(open(Some(&crashed)).unwrap());
+
+        let backup = dir.path().join("backups/crashed/schema-18.sqlite");
+        assert_eq!(version_of(&crashed), latest_schema_version().unwrap());
+        assert_eq!(version_of(&backup), 18);
+        let hour: i64 = Connection::open(&backup)
+            .unwrap()
+            .query_row("SELECT snooze_morning_hour FROM settings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(hour, 11);
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&backup).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn the_last_two_schema_backups_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        let backups = dir.path().join("backups/mergetray");
+        for version in [16, 17, 18, 18] {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.as_os_str().to_os_string();
+                file.push(suffix);
+                let _missing = std::fs::remove_file(file);
+            }
+            database_at(&path, version);
+            drop(open(Some(&path)).unwrap());
+        }
+        assert_eq!(
+            backup_names(&backups),
+            ["schema-17.sqlite", "schema-18.sqlite"]
+        );
+    }
+
+    #[test]
+    fn a_failed_backup_leaves_the_database_unmigrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        database_at(&path, 18);
+        std::fs::write(dir.path().join("backups"), "in the way").unwrap();
+
+        let error = open(Some(&path)).unwrap_err();
+
+        assert!(error.to_string().contains("back up"), "{error}");
+        assert_eq!(version_of(&path), 18);
+    }
+
     #[test]
     fn migration_0009_backfills_granular_mcp_permissions_from_existing_setting() {
         for legacy_value in [0_i64, 1_i64] {
@@ -1711,19 +1832,19 @@ mod tests {
     }
 
     #[test]
-    fn migration_0013_makes_semi_automatic_archive_merged_streams() {
+    fn semi_automatic_upgrades_saved_approved_and_active_definitions() {
         const MANUAL: &str = "00000000-0000-7002-8000-000000000001";
         const SEMI: &str = "00000000-0000-7002-8000-000000000002";
         const SAVED: &str = "SELECT definition_json FROM workflows WHERE id = ?1";
         const APPROVED: &str =
             "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
         const RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
-        let mut conn = connection_at_version(12);
+        let conn = connection_at_version(12);
         let semi = json_row(&conn, SAVED, SEMI);
         let manual = json_row(&conn, SAVED, MANUAL);
         assert_eq!(merged_resolves(&semi), Some(false));
         assert_eq!(merged_resolves(&manual), Some(false));
-        // A person renamed the shipped step, so it isn't the shipped one.
+        // An edited workflow keeps its session choices.
         let mut renamed = semi.clone();
         for node in renamed["nodes"].as_array_mut().unwrap() {
             if node["id"] == "merged" {
@@ -1741,13 +1862,13 @@ mod tests {
                 "active-semi",
                 SEMI,
                 true,
-                serde_json::json!({ "definition": semi }),
+                serde_json::json!({ "revision": 1, "definition": semi }),
             ),
             (
                 "ended-semi",
                 SEMI,
                 false,
-                serde_json::json!({ "definition": semi }),
+                serde_json::json!({ "revision": 1, "definition": semi }),
             ),
             (
                 "manual",
@@ -1759,7 +1880,7 @@ mod tests {
                 "renamed",
                 SEMI,
                 true,
-                serde_json::json!({ "definition": renamed }),
+                serde_json::json!({ "revision": 2, "definition": renamed }),
             ),
             ("switching", MANUAL, true, switching.clone()),
             ("ended-switching", MANUAL, false, switching),
@@ -1768,16 +1889,18 @@ mod tests {
             insert_stream_run(&conn, stream, workflow, *active, json);
         }
 
-        migrate(&mut conn).unwrap();
+        // Through 0017; 0018 then inserts a Prepare PR step.
+        for migration in MIGRATIONS.get(12..17).unwrap() {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 17_i64).unwrap();
 
-        assert_eq!(merged_resolves(&json_row(&conn, SAVED, SEMI)), Some(true));
+        let saved = json_row(&conn, SAVED, SEMI);
+        assert_eq!(merged_resolves(&saved), Some(true));
+        assert_eq!(saved, json_row(&conn, APPROVED, SEMI));
         assert_eq!(
             merged_resolves(&json_row(&conn, SAVED, MANUAL)),
             Some(false)
-        );
-        assert_eq!(
-            merged_resolves(&json_row(&conn, APPROVED, SEMI)),
-            Some(true)
         );
         assert_eq!(
             merged_resolves(&json_row(&conn, APPROVED, MANUAL)),
@@ -1794,17 +1917,17 @@ mod tests {
         }
         let switched = json_row(&conn, RUN, "switching");
         assert_eq!(merged_resolves(&switched["definition"]), Some(false));
-        assert_eq!(
-            merged_resolves(&switched["switchTo"]["definition"]),
-            Some(true)
-        );
+        assert_eq!(switched["switchTo"]["definition"], saved);
         // Nothing else in a rewritten run changes.
         let mut expected = runs[0].3.clone();
         for node in expected["definition"]["nodes"].as_array_mut().unwrap() {
             if node["id"] == "merged" {
                 node["body"]["resolveStream"] = true.into();
+            } else if node["id"] == "fix" || node["id"] == "pr-fix" {
+                node["body"]["sessionFrom"] = "build".into();
             }
         }
+        assert_eq!(saved, expected["definition"]);
         assert_eq!(json_row(&conn, RUN, "active-semi"), expected);
     }
 
@@ -1902,5 +2025,481 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    fn heavy_pr_snapshot_json(number: u32, state: &str) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": format!("PR #{number}"),
+            "body": "x".repeat(4096),
+            "url": format!("https://github.com/acme/widgets/pull/{number}"),
+            "state": state,
+            "isDraft": false,
+            "headBranch": format!("branch-{number}"),
+            "headSha": format!("sha-{number}"),
+            "baseBranch": "main",
+            "author": "alice",
+            "viewerIsAuthor": true,
+            "reviewRequestedFromViewer": false,
+            "approvedBy": ["bob"],
+            "changesRequestedBy": [],
+            "reviewRequestedFrom": [],
+            "reviewThreads": [{"id": "t1", "resolved": false, "outdated": false, "body": "note", "createdAt": "", "comments": 1}],
+            "checks": {"state": "passing", "passed": 1, "failed": 0, "pending": 0, "failing": [], "runs": []},
+            "mergeable": "mergeable",
+            "mergeState": "clean",
+            "autoMerge": false,
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 1,
+            "files": [{"path": "src/lib.rs", "additions": 10, "deletions": 2}],
+            "updatedAt": "2026-05-01T00:00:00Z",
+            "timeline": [{"kind": "comment", "text": "hi", "occurredAt": "", "body": "long comment"}],
+            "deployments": [{"environment": "preview", "state": "active", "url": null, "sha": "sha", "creator": null, "updatedAt": ""}],
+            "avatars": {"alice": "https://example.com/a.png"}
+        })
+        .to_string()
+    }
+
+    const PREPARE_SEMI: &str = "00000000-0000-7002-8000-000000000002";
+    const PREPARE_SAVED: &str = "SELECT definition_json FROM workflows WHERE id = ?1";
+    const PREPARE_APPROVED: &str =
+        "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
+    const PREPARE_RUN: &str = "SELECT run_json FROM stream_runs WHERE id = ?1";
+
+    fn prepare_step(definition: &serde_json::Value) -> serde_json::Value {
+        definition["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "prepare-pr")
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn migration_0026_drops_only_the_oracle_alpha_feature() {
+        for (before, after) in [
+            (
+                r#"["expand_build_preview","oracle","split_attention_by_phase"]"#,
+                r#"["expand_build_preview","split_attention_by_phase"]"#,
+            ),
+            // The column is NOT NULL, so dropping the last feature must leave an empty list.
+            (r#"["oracle"]"#, "[]"),
+            ("[]", "[]"),
+        ] {
+            let mut conn = connection_at_version(25);
+            let _changed = conn
+                .execute("UPDATE settings SET alpha_features = ?1", [before])
+                .unwrap();
+            migrate(&mut conn).unwrap();
+            let features: String = conn
+                .query_row("SELECT alpha_features FROM settings", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(features, after, "migrating {before}");
+        }
+    }
+
+    #[test]
+    fn migration_0022_makes_prepare_pr_only_draft() {
+        const SEMI: &str = PREPARE_SEMI;
+        const NODE: &str = "00000000-0000-7003-8000-000000000012";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
+        const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
+        const RUN: &str = PREPARE_RUN;
+        let conn = connection_at_version(21);
+        let semi = json_row(&conn, SAVED, SEMI);
+        let old = prepare_step(&semi)["body"]["instructions"].clone();
+        assert!(old.as_str().unwrap().contains("run any required checks"));
+        let run = serde_json::json!({ "revision": 1, "definition": semi });
+        insert_stream_run(&conn, "active", SEMI, true, &run);
+        insert_stream_run(&conn, "ended", SEMI, false, &run);
+        let switching = serde_json::json!({
+            "definition": semi,
+            "switchTo": { "revision": 1, "definition": semi },
+        });
+        insert_stream_run(&conn, "switching", SEMI, true, &switching);
+
+        // Only 0022; later migrations change the definitions too.
+        conn.execute_batch(MIGRATIONS.get(21).unwrap()).unwrap();
+
+        let revision: u32 = conn
+            .query_row(
+                "SELECT revision FROM shared_nodes WHERE id = ?1",
+                [NODE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, 2);
+        let new = crate::pulls::PREPARE_PULL_REQUEST_INSTRUCTIONS;
+        assert_eq!(json_row(&conn, SHARED, NODE)["instructions"], new);
+        let saved = json_row(&conn, SAVED, SEMI);
+        for step in [
+            prepare_step(&saved),
+            prepare_step(&json_row(&conn, APPROVED, SEMI)),
+            prepare_step(&json_row(&conn, RUN, "active")["definition"]),
+            prepare_step(&json_row(&conn, RUN, "switching")["definition"]),
+            prepare_step(&json_row(&conn, RUN, "switching")["switchTo"]["definition"]),
+        ] {
+            assert_eq!(step["body"]["instructions"], new);
+            assert_eq!(step["shared"]["revision"], 2);
+        }
+        // Nothing else in the definition changes.
+        let mut expected = semi.clone();
+        for node in expected["nodes"].as_array_mut().unwrap() {
+            if node["id"] == "prepare-pr" {
+                node["body"]["instructions"] = new.into();
+                node["shared"]["revision"] = 2.into();
+            }
+        }
+        assert_eq!(saved, expected);
+        assert_eq!(json_row(&conn, RUN, "ended"), run);
+    }
+
+    #[test]
+    fn migration_0022_syncs_other_workflows_linking_prepare_pr() {
+        const CUSTOM: &str = "custom-workflow";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
+        const RUN: &str = PREPARE_RUN;
+        let mut conn = connection_at_version(21);
+        let semi = json_row(&conn, SAVED, PREPARE_SEMI);
+        let old = prepare_step(&semi)["body"]["instructions"].clone();
+        // A user workflow linking the node from a second step and a State ->
+        // Action entry, so the sync isn't tied to the shipped workflow.
+        let mut custom = semi.clone();
+        custom["id"] = CUSTOM.into();
+        let mut second = prepare_step(&semi);
+        second["id"] = "prepare-again".into();
+        custom["nodes"].as_array_mut().unwrap().push(second);
+        custom["attached"]["stateActions"] = serde_json::json!([
+            { "state": "other", "node": { "id": "unlinked", "body": { "instructions": old } } },
+            { "state": "ready", "node": prepare_step(&semi) },
+        ]);
+        let _rows = conn
+            .execute(
+                "INSERT INTO workflows (id, definition_json, revision, state, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'enabled', 0, 0)",
+                params![CUSTOM, custom.to_string()],
+            )
+            .unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO workflow_approvals (workflow_id, revision, definition_json, approved_at)
+                 VALUES (?1, 1, ?2, 0)",
+                params![CUSTOM, custom.to_string()],
+            )
+            .unwrap();
+        let custom_run = serde_json::json!({
+            "definition": custom,
+            "switchTo": { "revision": 1, "definition": custom },
+        });
+        insert_stream_run(&conn, "custom", CUSTOM, true, &custom_run);
+
+        migrate(&mut conn).unwrap();
+
+        let new = crate::pulls::PREPARE_PULL_REQUEST_INSTRUCTIONS;
+        let custom_run = json_row(&conn, RUN, "custom");
+        for definition in [
+            json_row(&conn, SAVED, CUSTOM),
+            json_row(&conn, APPROVED, CUSTOM),
+            custom_run["definition"].clone(),
+            custom_run["switchTo"]["definition"].clone(),
+        ] {
+            let nodes = definition["nodes"].as_array().unwrap();
+            let actions = definition["attached"]["stateActions"].as_array().unwrap();
+            let linked = nodes
+                .iter()
+                .filter(|node| node["id"] == "prepare-pr" || node["id"] == "prepare-again");
+            for step in linked.chain([&actions[1]["node"]]) {
+                assert_eq!(step["body"]["instructions"], new);
+                assert_eq!(step["shared"]["revision"], 2);
+            }
+            // Order is kept, and unlinked entries keep their text.
+            assert_eq!(nodes.last().unwrap()["id"], "prepare-again");
+            assert_eq!(actions[0]["state"], "other");
+            assert_eq!(actions[0]["node"]["body"]["instructions"], old);
+        }
+    }
+
+    #[test]
+    fn migration_0022_keeps_an_edited_prepare_pr_node() {
+        const SEMI: &str = "00000000-0000-7002-8000-000000000002";
+        const NODE: &str = "00000000-0000-7003-8000-000000000012";
+        let conn = connection_at_version(21);
+        let semi = "SELECT definition_json FROM workflows WHERE id = ?1";
+        let approved = "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
+        let before = [json_row(&conn, semi, SEMI), json_row(&conn, approved, SEMI)];
+        let _rows = conn
+            .execute(
+                "UPDATE shared_nodes
+                 SET settings_json = json_set(settings_json, '$.instructions', 'Mine.'),
+                     revision = 3
+                 WHERE id = ?1",
+                [NODE],
+            )
+            .unwrap();
+
+        // Only 0022; later migrations change the definitions too.
+        conn.execute_batch(MIGRATIONS.get(21).unwrap()).unwrap();
+
+        let (revision, settings): (u32, String) = conn
+            .query_row(
+                "SELECT revision, settings_json FROM shared_nodes WHERE id = ?1",
+                [NODE],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(revision, 3);
+        let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(settings["instructions"], "Mine.");
+        // Linked steps keep the old text at revision 1 too.
+        let after = [json_row(&conn, semi, SEMI), json_row(&conn, approved, SEMI)];
+        for definition in &after {
+            let step = definition["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == "prepare-pr")
+                .unwrap();
+            let instructions = step["body"]["instructions"].as_str().unwrap();
+            assert!(instructions.contains("run any required checks"));
+            assert_eq!(step["shared"]["revision"], 1);
+        }
+        assert_eq!(after, before);
+    }
+
+    const RE_REVIEW: &str = "00000000-0000-7003-8000-000000000013";
+
+    /// The definition with Re-review added after its other state actions.
+    fn with_re_review(definition: &serde_json::Value) -> serde_json::Value {
+        let mut upgraded = definition.clone();
+        let actions = upgraded["attached"]["stateActions"].as_array_mut().unwrap();
+        let mut rule = actions
+            .iter()
+            .find(|rule| rule["id"] == "pr-agent-review")
+            .unwrap()
+            .clone();
+        rule["id"] = "pr-agent-re-review".into();
+        rule["state"] = "pr_agent_re_review_needed".into();
+        rule["automatic"] = false.into();
+        rule["node"]["id"] = "pr-agent-re-review".into();
+        rule["node"]["label"] = "Re-review".into();
+        if rule["node"]["shared"].is_object() {
+            rule["node"]["shared"]["nodeId"] = RE_REVIEW.into();
+            rule["node"]["shared"]["revision"] = 1.into();
+        }
+        actions.push(rule);
+        upgraded
+    }
+
+    #[test]
+    fn migration_0025_adds_re_review_to_shipped_own_stream_workflows() {
+        const MANUAL: &str = "00000000-0000-7002-8000-000000000001";
+        const SEMI: &str = PREPARE_SEMI;
+        const TEAMMATE: &str = "00000000-0000-7002-8000-000000000003";
+        const AGENT_REVIEW: &str = "00000000-0000-7003-8000-000000000006";
+        const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
+        const RUN: &str = PREPARE_RUN;
+        let mut conn = connection_at_version(24);
+        let semi = json_row(&conn, SAVED, SEMI);
+        let manual = json_row(&conn, SAVED, MANUAL);
+        let teammate = json_row(&conn, SAVED, TEAMMATE);
+        // An edited copy: its Agent review runs on its own with other instructions.
+        let mut edited = semi.clone();
+        // One with a workflow-only Agent review.
+        let mut unlinked = semi.clone();
+        for rule in unlinked["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-agent-review" {
+                let _shared = rule["node"].as_object_mut().unwrap().remove("shared");
+            }
+        }
+        // A copy whose Agent review was removed, and one that handles re-reviews.
+        let mut removed = semi.clone();
+        let mut handled = semi.clone();
+        for rule in edited["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-agent-review" {
+                rule["automatic"] = true.into();
+                rule["node"]["body"]["instructions"] = "Mine.".into();
+            }
+        }
+        removed["attached"]["stateActions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule["id"] != "pr-agent-review");
+        for rule in handled["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-merge-base" {
+                rule["state"] = "pr_agent_re_review_needed".into();
+            }
+        }
+        let run = |definition: &serde_json::Value| serde_json::json!({ "revision": 1, "definition": definition });
+        let switching = serde_json::json!({
+            "revision": 1,
+            "definition": manual,
+            "switchTo": { "revision": 1, "definition": semi },
+        });
+        for (id, workflow, active, json) in [
+            ("active", SEMI, true, run(&semi)),
+            ("ended", SEMI, false, run(&semi)),
+            ("edited", SEMI, true, run(&edited)),
+            ("unlinked", SEMI, true, run(&unlinked)),
+            ("removed", SEMI, true, run(&removed)),
+            ("handled", SEMI, true, run(&handled)),
+            ("teammate", TEAMMATE, true, run(&teammate)),
+            ("switching", MANUAL, true, switching),
+        ] {
+            insert_stream_run(&conn, id, workflow, active, &json);
+        }
+
+        migrate(&mut conn).unwrap();
+
+        for (id, before) in [(SEMI, &semi), (MANUAL, &manual)] {
+            assert_eq!(json_row(&conn, SAVED, id), with_re_review(before));
+            assert_eq!(json_row(&conn, APPROVED, id), with_re_review(before));
+        }
+        assert_eq!(json_row(&conn, SAVED, TEAMMATE), teammate);
+        assert_eq!(json_row(&conn, RUN, "active"), run(&with_re_review(&semi)));
+        assert_eq!(
+            json_row(&conn, RUN, "edited"),
+            run(&with_re_review(&edited))
+        );
+        assert_eq!(
+            json_row(&conn, RUN, "unlinked"),
+            run(&with_re_review(&unlinked))
+        );
+        let mut shared = json_row(&conn, SHARED, AGENT_REVIEW);
+        shared["name"] = "Re-review".into();
+        assert_eq!(json_row(&conn, SHARED, RE_REVIEW), shared);
+        assert_eq!(
+            json_row(&conn, RUN, "switching"),
+            serde_json::json!({
+                "revision": 1,
+                "definition": with_re_review(&manual),
+                "switchTo": { "revision": 1, "definition": with_re_review(&semi) },
+            })
+        );
+        for (id, before) in [
+            ("ended", &semi),
+            ("removed", &removed),
+            ("handled", &handled),
+            ("teammate", &teammate),
+        ] {
+            assert_eq!(json_row(&conn, RUN, id), run(before), "{id}");
+        }
+    }
+
+    #[test]
+    fn migration_0020_backfills_and_tracks_pull_request_summaries() {
+        let mut conn = connection_at_version(19);
+        for stream in [
+            "stream-open",
+            "stream-merged",
+            "stream-closed",
+            "stream-moved",
+        ] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                    [stream],
+                )
+                .unwrap();
+        }
+        for (id, stream, number, state) in [
+            ("pr-open", "stream-open", 1, "open"),
+            ("pr-merged", "stream-merged", 2, "merged"),
+            ("pr-closed", "stream-closed", 3, "closed"),
+        ] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                     VALUES (?1, ?2, 'acme', 'widgets', ?3, ?4, ?5, 100, ?3)",
+                    params![id, stream, number, state, heavy_pr_snapshot_json(number, state)],
+                )
+                .unwrap();
+        }
+
+        migrate(&mut conn).unwrap();
+
+        let summary_ids = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT pull_request_id FROM pull_request_summaries ORDER BY created_at")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        // Backfill includes merged & closed PRs and omits open PRs.
+        assert_eq!(summary_ids(&conn), vec!["pr-merged", "pr-closed"]);
+
+        // Heavy fields are stripped while summary fields remain intact.
+        let merged_summary: serde_json::Value = json_row(
+            &conn,
+            "SELECT summary_json FROM pull_request_summaries WHERE pull_request_id = ?1",
+            "pr-merged",
+        );
+        assert_eq!(merged_summary["number"], 2);
+        assert_eq!(merged_summary["headBranch"], "branch-2");
+        assert_eq!(merged_summary["approvedBy"], serde_json::json!(["bob"]));
+        for heavy in [
+            "body",
+            "reviewThreads",
+            "timeline",
+            "files",
+            "deployments",
+            "avatars",
+        ] {
+            assert!(
+                merged_summary.get(heavy).is_none(),
+                "summary_json should omit {heavy}"
+            );
+        }
+
+        // Transitioning open -> merged populates pull_request_summaries.
+        let _rows = conn
+            .execute(
+                "UPDATE pull_requests SET state = 'merged', snapshot_json = ?2, fetched_at = 200 WHERE id = 'pr-open'",
+                params!["pr-open", heavy_pr_snapshot_json(1, "merged")],
+            )
+            .unwrap();
+        assert_eq!(
+            summary_ids(&conn),
+            vec!["pr-open", "pr-merged", "pr-closed"]
+        );
+
+        // Moving stream_id updates pull_request_summaries.
+        let _rows = conn
+            .execute(
+                "UPDATE pull_requests SET stream_id = 'stream-moved' WHERE id = 'pr-merged'",
+                [],
+            )
+            .unwrap();
+        let moved_stream: String = conn
+            .query_row(
+                "SELECT stream_id FROM pull_request_summaries WHERE pull_request_id = 'pr-merged'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved_stream, "stream-moved");
+
+        // Reopening a closed PR removes it from pull_request_summaries.
+        let _rows = conn
+            .execute(
+                "UPDATE pull_requests SET state = 'open', snapshot_json = ?1 WHERE id = 'pr-closed'",
+                params![heavy_pr_snapshot_json(3, "open")],
+            )
+            .unwrap();
+        assert_eq!(summary_ids(&conn), vec!["pr-open", "pr-merged"]);
+
+        // Deleting a PR removes its summary row even when foreign_keys = OFF.
+        let _rows = conn
+            .execute("DELETE FROM pull_requests WHERE id = 'pr-open'", [])
+            .unwrap();
+        assert_eq!(summary_ids(&conn), vec!["pr-merged"]);
     }
 }

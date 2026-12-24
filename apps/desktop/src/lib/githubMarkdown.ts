@@ -256,7 +256,9 @@ function clean(text: string, scheme: ColorScheme): string {
               (_match, href: string, label: string) => {
                 // Linked images don't render, so a linked image is labeled by its alt text.
                 const content = clean(imagesAsText(label), scheme);
-                return content.trim() === "" ? "" : `[${content}](${href})`;
+                // Brackets in the text would end the link's text early.
+                const text = content.replace(/(?<!\\)[[\]]/g, "\\$&");
+                return content.trim() === "" ? "" : `[${text}](${href})`;
               },
             )
         : inlineHtml(part, scheme),

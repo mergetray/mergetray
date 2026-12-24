@@ -1,4 +1,5 @@
 import { useGlobalKeydown } from "./lib/useGlobalKeydown";
+import { listenForZoomKeys } from "./lib/zoom";
 import { isContentEditableTarget } from "./lib/keyboardTargets";
 import { ActionFeedback } from "./components/ActionFeedback";
 import { AppUpdates } from "./components/AppUpdates";
@@ -17,17 +18,23 @@ import {
   useSyncExternalStore,
 } from "react";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { apiErrorOf, backend } from "./api";
 import {
+  resolveStreamDevice,
   useAppUpdateStatus,
+  useDeviceIdentity,
   useDiagnostics,
   useDispatch,
+  useInterfaceZoom,
+  useRemoteConnections,
   useWorkflows,
   useSettings,
   useRepositories,
   useSnoozeWakeups,
   useStateChangeSubscription,
   useStreams,
+  useWovenRepositories,
 } from "./api/queries";
 import { optimisticStreams } from "./api/optimistic";
 import type { Action } from "./bindings/Action";
@@ -53,6 +60,8 @@ import { SidebarResizer } from "./components/SidebarResizer";
 import { StreamView } from "./components/StreamView";
 import { VimiumMode } from "./components/VimiumMode";
 import {
+  MAX_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
   loadSidebarOpen,
   loadSidebarWidth,
   saveSidebarOpen,
@@ -193,10 +202,16 @@ function flipSidebar(open: boolean): boolean {
 
 export function App() {
   useStateChangeSubscription();
+  const queryClient = useQueryClient();
   const repositories = useRepositories();
+  const wovenRepositories = useWovenRepositories();
   const streams = useStreams();
+  const deviceIdentity = useDeviceIdentity();
+  const remoteConnections = useRemoteConnections();
   const workflows = useWorkflows();
   const settings = useSettings();
+  const localDeviceId = deviceIdentity.data?.id;
+  const allRepositories = wovenRepositories.data ?? repositories.data ?? [];
   useDefaultAgentSync();
   useSnoozeWakeups(streams.data);
 
@@ -228,15 +243,33 @@ export function App() {
   const [modal, setModal] = useState<Modal>(null);
   const [grouping, setGrouping] = useState<Grouping>(loadGrouping);
 
+  // The window buttons don't scale with the app's zoom, so the room kept for
+  // them (`--app-zoom` in styles.css) has to scale the other way.
+  const zoom = useInterfaceZoom();
+  useEffect(() => {
+    document.documentElement.style.setProperty("--app-zoom", String(zoom));
+  }, [zoom]);
+  // ⌘+ is Zoom In too; the View menu can only catch ⌘=.
+  useEffect(
+    () =>
+      listenForZoomKeys(window, (step) => {
+        void backend.zoom(step);
+      }),
+    [],
+  );
+
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [sidebarOpen, setSidebarOpen] = useState(loadSidebarOpen);
+  // Dingus's dock can leave less room for it. The saved width comes back with the room.
+  const [sidebarLimit, setSidebarLimit] = useState(MAX_SIDEBAR_WIDTH);
+  const shownSidebarWidth = Math.min(sidebarWidth, sidebarLimit);
   useEffect(() => {
-    document.documentElement.style.setProperty("--sidebar-width", `${String(sidebarWidth)}px`);
-  }, [sidebarWidth]);
+    document.documentElement.style.setProperty("--sidebar-width", `${String(shownSidebarWidth)}px`);
+  }, [shownSidebarWidth]);
   const toggleSidebar = () => {
     setSidebarOpen(flipSidebar);
   };
-  // Build and Preview hides the sidebar without saving that, and leaving it
+  // Design hides the sidebar without saving that, and leaving it
   // puts back whatever was showing when it opened.
   const sidebarBeforePreview = useRef<boolean | null>(null);
   const maximizePreview = (maximized: boolean) => {
@@ -320,11 +353,10 @@ export function App() {
   const [attentionError, setAttentionError] = useState<unknown>(null);
   const orderOf = (summaries: readonly StreamSummary[]) => {
     const options = { includeInactive: false };
-    const repositoryViews = repositories.data ?? [];
     return sidebarOrder(
       grouping === "attention"
         ? buildAttentionGroups(summaries, isNew)
-        : buildForest(summaries, repositoryViews, options),
+        : buildForest(summaries, allRepositories, options),
     );
   };
   /** Leave immediately; failed attention changes return here unless the user navigated elsewhere. */
@@ -366,7 +398,11 @@ export function App() {
   // what was showing. If it can't be made, the New stream dialog shows why.
   const openNewStream = (defaults?: Partial<NewStreamDefaults>) => {
     const parentId = defaults?.parentId ?? null;
-    const repositoryId = defaults?.repositoryId ?? defaultRepositoryId;
+    const parentSummary =
+      parentId === null ? undefined : streams.data?.find((s) => s.stream.id === parentId);
+    const repositoryId =
+      defaults?.repositoryId ??
+      (parentSummary !== undefined ? parentSummary.stream.repositoryId : defaultRepositoryId);
     if (createStream.isPending) return;
     createStream.mutate(
       {
@@ -513,8 +549,12 @@ export function App() {
     const cancelled = () => pending.get(left) !== attempt;
     window.setTimeout(() => {
       if (cancelled()) return;
-      void backend
-        .streamDetail(left)
+      const leftDeviceId = resolveStreamDevice(queryClient, left);
+      void (
+        leftDeviceId === undefined
+          ? backend.streamDetail(left)
+          : backend.streamDetail(left, leftDeviceId)
+      )
         .then(async (detail) => {
           if (cancelled()) return;
           if (!isUntouched(detail)) {
@@ -542,7 +582,7 @@ export function App() {
           if (pending.get(left) === attempt) pending.delete(left);
         });
     }, 250);
-  }, [shownStream, discardStream]);
+  }, [shownStream, discardStream, queryClient]);
 
   // The sidebar's Settings item returns to the tab you last had open.
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
@@ -719,7 +759,10 @@ export function App() {
         state={overview}
         onStateChange={setOverview}
         onOpenSource={openInboxStream}
-        repositories={repositories.data ?? []}
+        repositories={allRepositories}
+        localRepositories={repositories.data ?? []}
+        {...(localDeviceId === undefined ? {} : { localDeviceId })}
+        remoteConnections={remoteConnections.data ?? []}
         streams={streams.data ?? []}
         streamsLoading={streams.isPending}
         onSelectStream={(id) => {
@@ -761,11 +804,18 @@ export function App() {
           {chrome}
         </div>
       )}
+      {
+        // With the sidebar hidden, the window buttons get a bar of their own across
+        // the top. It stays mounted, collapsed, so showing and hiding it can animate.
+        backend.kind !== "mock" && <div className="app-titlebar" data-tauri-drag-region />
+      }
       <div className="sidebar-slot" inert={!sidebarOpen}>
         <Sidebar
           creatingStream={createStream.isPending}
-          repositories={repositories.data ?? []}
+          repositories={allRepositories}
           streams={streams.data ?? []}
+          {...(localDeviceId === undefined ? {} : { localDeviceId })}
+          remoteConnections={remoteConnections.data ?? []}
           attentionGroups={attentionGroups}
           onOrder={onSidebarOrder}
           grouping={grouping}
@@ -813,7 +863,8 @@ export function App() {
           }
           resizer={
             <SidebarResizer
-              width={sidebarWidth}
+              width={shownSidebarWidth}
+              limits={{ min: MIN_SIDEBAR_WIDTH, max: sidebarLimit }}
               onWidth={(width, done) => {
                 setSidebarWidth(width);
                 if (done) saveSidebarWidth(width);
@@ -850,6 +901,8 @@ export function App() {
 
       <ActionFeedback streams={streams.data ?? []} />
       <OracleOverlay
+        sidebarWidth={sidebarOpen ? sidebarWidth : 0}
+        onSidebarLimit={setSidebarLimit}
         onOpenSettings={() => {
           navigate({ kind: "settings", tab: "general" });
         }}

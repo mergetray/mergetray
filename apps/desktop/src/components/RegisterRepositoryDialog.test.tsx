@@ -48,9 +48,6 @@ it("inspects initialPath immediately on mount and labels non-GitHub remotes accu
     checksCommand: "",
     excludedFiles: [],
     mergeMethod: null,
-    previewCommand: "",
-    previewUrl: "",
-    previewTeardownCommand: "",
     previewUnavailable: "",
     agentConfigTrusted: null,
   };

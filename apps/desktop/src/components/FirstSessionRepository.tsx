@@ -8,7 +8,7 @@ import {
   type RefObject,
 } from "react";
 
-import { useRepositories, type useDispatch } from "../api/queries";
+import { useRepositories, useStreamDeviceContext, type useDispatch } from "../api/queries";
 import type { Repository } from "../bindings/Repository";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { StreamDetail } from "../bindings/StreamDetail";
@@ -25,7 +25,7 @@ import { useTopLayerPopover } from "./useTopLayerPopover";
 
 /**
  * The first session's heading, which names the repository the work starts in:
- * "What should we build in widgets?" The name opens a searchable list, so the
+ * "What should we build in widgets?", or plan for an Issue. The name opens a searchable list, so the
  * repository is chosen before the prompt rather than noticed after. Choosing
  * another also brings that repository's default workflow. Shown until the
  * stream has a session, worktree, or pull request; held still while the first
@@ -41,10 +41,12 @@ export function FirstSessionRepository({
   dispatch: ReturnType<typeof useDispatch>;
   launching?: boolean;
 }) {
-  const repositories = useRepositories();
+  const deviceId = useStreamDeviceContext();
+  const repositories = useRepositories(deviceId);
   const [adding, setAdding] = useState(false);
   if (!canChangeRepository(detail) && !launching) return null;
   const { stream } = detail.summary;
+  const verb = stream.kind === "issue" ? "plan" : "build";
   const all = (repositories.data ?? []).map(({ repository }) => repository);
   // While a move runs, name where it's going.
   const requested = repositoryMoveOf(dispatch).requested;
@@ -70,18 +72,26 @@ export function FirstSessionRepository({
       repositories={all}
       disabled={launching || dispatch.isPending}
       onPick={move}
-      onAdd={() => {
-        setAdding(true);
-      }}
+      onAdd={
+        deviceId === undefined
+          ? () => {
+              setAdding(true);
+            }
+          : null
+      }
     />
   );
   return (
     <>
       <h2 className="session-start-title session-start-question">
         {shown === null ? (
-          <>What should we build {chooser}?</>
+          <>
+            What should we {verb} {chooser}?
+          </>
         ) : (
-          <>What should we build in {chooser}?</>
+          <>
+            What should we {verb} in {chooser}?
+          </>
         )}
       </h2>
       {adding && (
@@ -116,7 +126,7 @@ interface ChooserProps {
   repositories: readonly Repository[];
   disabled: boolean;
   onPick: (repositoryId: RepositoryId | null) => void;
-  onAdd: () => void;
+  onAdd: (() => void) | null;
 }
 
 /** The repository's name in the heading, and the list it opens. */
@@ -279,31 +289,35 @@ function ChooserList({
           })
         )}
       </div>
-      <div className="repository-chooser-actions">
-        <button
-          type="button"
-          className="repository-chooser-action"
-          onClick={() => {
-            close();
-            onAdd();
-          }}
-        >
-          <PlusIcon className="repository-chooser-icon" />
-          Add repository…
-        </button>
-        {currentId !== null && (
-          <button
-            type="button"
-            className="repository-chooser-action"
-            onClick={() => {
-              pick(null);
-            }}
-          >
-            <CloseIcon className="repository-chooser-icon" />
-            Don’t use a repository
-          </button>
-        )}
-      </div>
+      {(onAdd !== null || currentId !== null) && (
+        <div className="repository-chooser-actions">
+          {onAdd !== null && (
+            <button
+              type="button"
+              className="repository-chooser-action"
+              onClick={() => {
+                close();
+                onAdd();
+              }}
+            >
+              <PlusIcon className="repository-chooser-icon" />
+              Add repository…
+            </button>
+          )}
+          {currentId !== null && (
+            <button
+              type="button"
+              className="repository-chooser-action"
+              onClick={() => {
+                pick(null);
+              }}
+            >
+              <CloseIcon className="repository-chooser-icon" />
+              Don’t use a repository
+            </button>
+          )}
+        </div>
+      )}
     </>
   );
 }

@@ -52,6 +52,8 @@ pub struct RepositoryView {
     /// Whether Codex's own user config (`config.toml`) already marks this
     /// repository path as trusted.
     pub codex_config_trusted: bool,
+    /// The commands that serve its web pages in Design, in order.
+    pub servers: Vec<crate::previews::RepositoryServer>,
 }
 
 /// A stream with the derived facts every list needs.
@@ -122,6 +124,8 @@ pub struct StreamDetail {
     /// Oldest first.
     /// A stream has at most one pull request; more work means sub-streams.
     pub pull_request: Option<PullRequest>,
+    /// Latest Prepare PR agent session and its drafted title/description, if any.
+    pub pull_request_preparation: Option<crate::pulls::PullRequestPreparation>,
     /// The attached PR needs you, independently of sessions and descendant readiness.
     pub pull_request_needs_you: bool,
     /// The pull request's open threads for agent comments already closed
@@ -160,6 +164,10 @@ pub struct SessionSummary {
     pub pending_approvals: u32,
     /// A person marked the latest finished turn as reviewed.
     pub reviewed: bool,
+    /// Plan's session: it writes the plan, so its work isn't a build. Missing
+    /// from a device running an earlier version.
+    #[serde(default)]
+    pub planning: bool,
 }
 
 /// Everything the session view shows.
@@ -329,10 +337,22 @@ const RECENT_SESSIONS: u32 = 20;
 
 impl Core {
     pub fn list_repositories(&self) -> Result<Vec<RepositoryView>, CoreError> {
-        let repositories = db::all_repositories(&*self.lock()?)?;
+        let (repositories, mut servers) = {
+            let conn = self.lock()?;
+            (
+                db::all_repositories(&conn)?,
+                crate::previews::all_repository_servers(&conn)?,
+            )
+        };
         Ok(repositories
             .into_iter()
-            .map(|repository| repository_view(repository, self.deps.codex_home.as_deref()))
+            .map(|repository| {
+                let servers = servers.remove(&repository.id).unwrap_or_default();
+                RepositoryView {
+                    servers,
+                    ..repository_view(repository, self.deps.codex_home.as_deref())
+                }
+            })
             .collect())
     }
 
@@ -491,6 +511,7 @@ impl Core {
                         dirty: probed.dirty,
                         review,
                         unpushed,
+                        waiting_for_github: self.waiting_for_github(id, &inputs)?,
                     };
                     let readiness = (!active_session).then_some(Ok(facts));
                     (
@@ -578,7 +599,13 @@ impl Core {
             .map(|repository_id| db::load_repository(&conn, repository_id))
             .transpose()?
             .flatten()
-            .map(|repository| repository_view(repository, self.deps.codex_home.as_deref()));
+            .map(|repository| -> Result<_, CoreError> {
+                Ok(RepositoryView {
+                    servers: crate::previews::repository_servers(&conn, repository.id)?,
+                    ..repository_view(repository, self.deps.codex_home.as_deref())
+                })
+            })
+            .transpose()?;
 
         let links = db::links_for_stream(&conn, id)?;
         let actions = stream_actions(&conn, id)?;
@@ -632,6 +659,9 @@ impl Core {
             comment_states: db::comment_states_for_stream(&conn, id)?,
             context: crate::context::state(&conn, id)?,
             context_threads: crate::context_comments::threads(&conn, id)?,
+            pull_request_preparation: crate::pulls::pull_request_preparation(
+                &conn, &sessions, &links,
+            )?,
             links,
             actions,
             events,
@@ -1360,7 +1390,7 @@ pub(crate) fn supplemental_rule_holds(
 }
 
 /// The rule is the stream's own next step, or one of its pending actions.
-fn readiness_holds(summary: &StreamSummary, rule: readiness::RuleId) -> bool {
+pub(crate) fn readiness_holds(summary: &StreamSummary, rule: readiness::RuleId) -> bool {
     summary
         .status
         .pending_actions
@@ -1429,14 +1459,18 @@ impl StreamRuleContext {
     /// Whether an automatic State → Action rule may fire. Agent review on your
     /// pull request is offered whenever no agent has reviewed it, but starts on
     /// its own only when it's the stream's next step: not on a draft, while
-    /// checks run, or with threads open.
+    /// checks run, or with threads open. A re-review likewise waits until the
+    /// pull request has moved past the agent's review.
     pub(crate) fn automatic_rule_holds(
         &self,
         conn: &Connection,
         rule: readiness::RuleId,
     ) -> Result<bool, CoreError> {
         let holds = supplemental_rule_holds(conn, &self.summary, self.pull.as_ref(), rule)?;
-        if rule == readiness::RuleId::PrAgentReviewNeeded {
+        if matches!(
+            rule,
+            readiness::RuleId::PrAgentReviewNeeded | readiness::RuleId::PrAgentReReviewNeeded
+        ) {
             Ok(readiness_holds(&self.summary, rule) && holds)
         } else {
             Ok(holds)
@@ -1465,6 +1499,11 @@ fn summarize_session(conn: &Connection, session: Session) -> Result<SessionSumma
     let latest_turn = session_store::latest_finished_turn(conn, session.id)?;
     Ok(SessionSummary {
         reviewed: latest_turn.is_some() && latest_turn == session.reviewed_turn_id,
+        planning: crate::workflows::attached::is_planning_session(
+            conn,
+            session.stream_id,
+            session.id,
+        )?,
         pending_approvals: session_store::pending_approval_count(conn, session.id)?,
         session,
         last_message: outline.last_message,
@@ -1489,6 +1528,11 @@ fn summarize_session_from_loaded(
         .count();
     Ok(SessionSummary {
         reviewed: latest_turn.is_some() && latest_turn == session.reviewed_turn_id,
+        planning: crate::workflows::attached::is_planning_session(
+            conn,
+            session.stream_id,
+            session.id,
+        )?,
         pending_approvals: u32::try_from(pending_approvals).unwrap_or(u32::MAX),
         session,
         last_message: outline.last_message,
@@ -1512,6 +1556,7 @@ fn repository_view(repository: Repository, codex_home: Option<&Path>) -> Reposit
         repository,
         health,
         codex_config_trusted,
+        servers: Vec::new(),
     }
 }
 
@@ -1675,7 +1720,22 @@ fn populate_summary(
             pull.repo.owner, pull.repo.name, pull.snapshot.number
         ));
     }
-    let facts = inputs.facts(summary);
+    let mut facts = inputs.facts(summary);
+    let stored_base;
+    let base = if let Some(pull) = primary_pull {
+        if let Some(by_head) = pulls_by_head {
+            by_head
+                .get(&(&pull.repo, pull.snapshot.base_branch.as_str()))
+                .and_then(|pulls| pulls.iter().rev().copied().find(|base| base.id != pull.id))
+        } else {
+            stored_base = pull_store::stack_base(conn, pull)?;
+            stored_base.as_ref()
+        }
+    } else {
+        None
+    };
+    facts.base_pull_request = base.map(|b| (b.snapshot.number, b.snapshot.state));
+    facts.unread_sources.clone_from(&summary.unread_sources);
     let mut status = crate::status::project(&facts, Some(catalog));
     status.lifecycle = crate::status::LifecycleStatus::of(&summary.stream);
     status.recently_finished = status
@@ -1690,16 +1750,13 @@ fn populate_summary(
         );
     }
     if let Some(pull) = primary_pull {
-        let stored_base;
-        let base = if let Some(by_head) = pulls_by_head {
-            by_head
-                .get(&(&pull.repo, pull.snapshot.base_branch.as_str()))
-                .and_then(|pulls| pulls.iter().rev().copied().find(|base| base.id != pull.id))
-        } else {
-            stored_base = pull_store::stack_base(conn, pull)?;
-            stored_base.as_ref()
-        };
-        crate::status::attach_pull_request(&mut status, pull, base, facts.fixed_review_threads);
+        crate::status::attach_pull_request(
+            &mut status,
+            pull,
+            base,
+            facts.fixed_review_threads,
+            facts.waiting_for_github(),
+        );
     }
     for action in &mut status.pending_actions {
         if let Some(occurrence) = occurrences.get(&(summary.stream.id, action.rule)) {
@@ -1730,6 +1787,7 @@ fn populate_summary(
         }
     }
     status.snooze = std::mem::take(&mut summary.status.snooze);
+    status.latest_unread_at = summary.status.latest_unread_at;
     status.set_read_sources(summary.unread_sources.clone());
     summary.status = status;
     summary.readiness = readiness;
@@ -1900,7 +1958,7 @@ fn base_summaries(
 ) -> Result<Vec<StreamSummary>, CoreError> {
     let local_device = crate::device::require_identity(conn)?;
     let origin_references = origin_references(conn, scope)?;
-    let mut unread_sources = crate::reading::sources_by_stream(conn, scope, true)?;
+    let mut unread_sources = crate::reading::timed_sources_by_stream(conn, scope, true)?;
     let scope = scope.map(serde_json::to_string).transpose()?;
     // Start the approval count at the partial pending index instead of probing it for every session.
     let mut statement = conn.prepare_cached(&format!(
@@ -1953,20 +2011,26 @@ fn base_summaries(
             pull_requests: Vec::new(),
             awaiting_comments: Vec::new(),
             open_work: 0,
+            open_delivery: None,
             local_changes: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
             rereview_threads: 0,
-            github_resolution_pending: false,
+            waiting_to_post: readiness::WaitingToPost::default(),
             agent_review: None,
             reviewed_tree: None,
+            base_pull_request: None,
+            unread_sources: Vec::new(),
         };
+        let unread = unread_sources.remove(&stream.id).unwrap_or_default();
+        let latest_unread_at = unread.iter().filter_map(|timed| timed.at).max();
         summaries.push(StreamSummary {
             device_id: stream.device_id.unwrap_or(local_device.id),
             device_name: local_device.name.clone(),
-            unread_sources: unread_sources.remove(&stream.id).unwrap_or_default(),
+            unread_sources: unread.into_iter().map(|timed| timed.source).collect(),
             status: crate::status::StreamStatus {
                 snooze: snooze.cloned().unwrap_or_default(),
+                latest_unread_at,
                 ..crate::status::project(&facts, None)
             },
             comment_wakes_at,
@@ -1991,6 +2055,48 @@ fn base_summaries(
     Ok(summaries)
 }
 
+/// Replies and resolutions each stream has for GitHub's review threads.
+fn waiting_to_post_by_stream(
+    conn: &Connection,
+    scope_json: Option<&str>,
+) -> Result<HashMap<StreamId, readiness::WaitingToPost>, CoreError> {
+    let pending_filter = if scope_json.is_some() {
+        "AND c.stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut waiting_to_post: HashMap<StreamId, readiness::WaitingToPost> = HashMap::new();
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT c.stream_id, COUNT(*) FROM review_comments c
+         WHERE c.github_resolved = 0 AND c.status != 'open' AND c.github_defer_resolution = 0
+           {pending_filter}
+           AND ({})
+         GROUP BY c.stream_id",
+        crate::review_comments::HAS_REQUIRED_EXPLANATION
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(scope_json), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })? {
+        let (stream, count) = row?;
+        waiting_to_post.entry(stream).or_default().resolutions = count;
+    }
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT c.stream_id, COUNT(*) FROM review_comment_replies r
+         JOIN review_comments c ON c.id = r.comment_id
+         WHERE c.github_thread_id IS NOT NULL
+           AND r.github_comment_id IS NULL AND NOT r.local_only
+           {pending_filter}
+         GROUP BY c.stream_id"
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(scope_json), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })? {
+        let (stream, count) = row?;
+        waiting_to_post.entry(stream).or_default().replies = count;
+    }
+    Ok(waiting_to_post)
+}
+
 /// Stored readiness inputs, loaded once per summary pass. `facts` adds effective
 /// attention from each summary and checks its environment's current paths.
 struct ReadinessInputs {
@@ -1999,7 +2105,7 @@ struct ReadinessInputs {
     open_local_comments: HashMap<StreamId, u32>,
     /// Open threads on each stream's pull request for comments closed here.
     fixed_review_threads: HashMap<StreamId, crate::pulls::agent_review::FixedHere>,
-    github_resolutions_pending: HashSet<StreamId>,
+    waiting_to_post: HashMap<StreamId, readiness::WaitingToPost>,
     involvement_facts: HashMap<StreamId, crate::status::InvolvementFacts>,
     repositories: HashMap<RepositoryId, Repository>,
     environments: HashMap<StreamId, Environment>,
@@ -2016,6 +2122,8 @@ struct ReadinessInputs {
     planning: HashSet<StreamId>,
     /// Filled in once the stream tree is known.
     progress: HashMap<StreamId, crate::lifecycle::TreeProgress>,
+    /// Each Issue's newest Delivery sub-stream that isn't done.
+    open_deliveries: HashMap<StreamId, StreamId>,
 }
 
 /// When work last started in each stream or anywhere under it: a session
@@ -2423,7 +2531,7 @@ impl ReadinessInputs {
         let pulls = if let Some(ids) = scope {
             pull_store::for_streams(conn, ids)?
         } else {
-            pull_store::all(conn)?
+            pull_store::all_for_summaries(conn)?
         };
         for pull_request in pulls {
             pull_requests
@@ -2450,21 +2558,7 @@ impl ReadinessInputs {
             let (stream, count) = row?;
             let _previous = open_local_comments.insert(stream, count);
         }
-        let pending_filter = if scope_json.is_some() {
-            "AND c.stream_id IN (SELECT value FROM json_each(?1))"
-        } else {
-            ""
-        };
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT DISTINCT c.stream_id FROM review_comments c
-             WHERE c.github_resolved = 0 AND c.status != 'open' AND c.github_defer_resolution = 0
-               {pending_filter}
-               AND ({})",
-            crate::review_comments::HAS_REQUIRED_EXPLANATION
-        ))?;
-        let github_resolutions_pending = statement
-            .query_map(rusqlite::params_from_iter(&scope_json), |row| row.get(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
+        let waiting_to_post = waiting_to_post_by_stream(conn, scope_json.as_deref())?;
         Ok(Self {
             default_agent: crate::settings::default_agent(conn)?,
             local_changes: HashMap::new(),
@@ -2476,9 +2570,10 @@ impl ReadinessInputs {
                 &pull_requests,
                 scope,
             )?,
-            github_resolutions_pending,
+            waiting_to_post,
             involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
+            open_deliveries: HashMap::new(),
             repositories,
             environments,
             sessions,
@@ -2514,7 +2609,9 @@ impl ReadinessInputs {
             has_repository: repository.is_some(),
             has_title: !stream.title.trim().is_empty()
                 && stream.title != crate::domain::UNTITLED_STREAM,
-            planning: if self.planning.contains(&stream.id)
+            planning: if stream.kind == crate::domain::StreamKind::Issue {
+                readiness::Planning::Issue
+            } else if self.planning.contains(&stream.id)
                 && self.pull_requests.get(&stream.id).is_none_or(Vec::is_empty)
             {
                 readiness::Planning::Open
@@ -2548,11 +2645,18 @@ impl ReadinessInputs {
                 .fixed_review_threads
                 .get(&stream.id)
                 .map_or(0, |fixed| fixed.by_rereview),
-            github_resolution_pending: self.github_resolutions_pending.contains(&stream.id),
+            waiting_to_post: self
+                .waiting_to_post
+                .get(&stream.id)
+                .copied()
+                .unwrap_or_default(),
+            base_pull_request: None,
+            unread_sources: Vec::new(),
             open_work: self
                 .progress
                 .get(&stream.id)
                 .map_or(0, |progress| progress.work.total - progress.work.done),
+            open_delivery: self.open_deliveries.get(&stream.id).copied(),
         }
     }
 
@@ -2572,7 +2676,40 @@ impl ReadinessInputs {
             })
             .collect();
         self.progress = crate::lifecycle::tree_progress(&nodes);
+        self.open_deliveries = open_deliveries(summaries);
     }
+}
+
+/// Each Issue's newest Delivery sub-stream that isn't done. Scopes are whole
+/// trees, so an Issue's children are always among `summaries`.
+fn open_deliveries(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
+    use crate::domain::StreamKind;
+    let issues: HashSet<StreamId> = summaries
+        .iter()
+        .filter(|summary| summary.stream.kind == StreamKind::Issue)
+        .map(|summary| summary.stream.id)
+        .collect();
+    let mut newest: HashMap<StreamId, &Stream> = HashMap::new();
+    for summary in summaries {
+        let child = &summary.stream;
+        let Some(parent) = child.parent_id else {
+            continue;
+        };
+        if child.kind != StreamKind::Delivery
+            || child.attention == Attention::Done
+            || !issues.contains(&parent)
+        {
+            continue;
+        }
+        let entry = newest.entry(parent).or_insert(child);
+        if (child.created_at, child.id) > (entry.created_at, entry.id) {
+            *entry = child;
+        }
+    }
+    newest
+        .into_iter()
+        .map(|(issue, child)| (issue, child.id))
+        .collect()
 }
 
 /// The streams under `root`, depth first in creation order, with their pull requests.
@@ -2994,6 +3131,7 @@ mod tests {
 
     #[test]
     fn stream_detail_summarizes_only_the_target_tree() {
+        use readiness::RuleId;
         let mut conn = many_streams();
         conn.execute_batch(
             r#"INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
@@ -3061,7 +3199,7 @@ mod tests {
         assert_eq!(ids, (21..=30).map(stream_id).collect::<Vec<_>>());
         for summary in &tree {
             if summary.stream.id == stream_id(23) {
-                assert_eq!(summary.readiness.rule, readiness::RuleId::PrReadyToMerge);
+                assert_eq!(summary.readiness.rule, RuleId::PrReviewNotRequested);
                 assert_eq!(
                     summary
                         .status
@@ -3073,10 +3211,7 @@ mod tests {
                 );
             } else if [stream_id(21), stream_id(22)].contains(&summary.stream.id) {
                 // Work in stream 23 answers its ancestors' comments even without its own issue link.
-                assert_ne!(
-                    summary.readiness.rule,
-                    readiness::RuleId::IssueCommentAwaitsYou
-                );
+                assert_ne!(summary.readiness.rule, RuleId::IssueCommentAwaitsYou);
             } else {
                 assert!(matches!(
                     &summary.readiness.target,
@@ -3852,5 +3987,205 @@ mod tests {
             steps < 10,
             "pr_condition_candidates took {steps}k VM steps with 1,498 historical merged PRs"
         );
+    }
+
+    fn heavy_review_thread(number: u32, is_open: bool) -> crate::pulls::ReviewThread {
+        crate::pulls::ReviewThread {
+            id: Some(format!("thread-{number}")),
+            resolved: !is_open,
+            outdated: false,
+            path: Some("src/lib.rs".to_owned()),
+            line: Some(10),
+            side: Some(crate::review_comments::CommentSide::New),
+            author: Some("bob".to_owned()),
+            body: "Note <!-- mergetray-review-comment:c-1 -->".to_owned(),
+            url: None,
+            created_at: "2026-05-01T00:00:00Z".to_owned(),
+            comments: 1,
+            thread_comments: vec![],
+            comments_complete: true,
+            review_id: None,
+            diff_hunk: "@@ -1,3 +1,3 @@\n-old\n+new".to_owned(),
+        }
+    }
+
+    fn heavy_pull_request_snapshot_json(
+        number: u32,
+        state: crate::pulls::PullRequestState,
+        head: &str,
+        base: &str,
+    ) -> String {
+        use crate::pulls::{
+            CheckRun, ChecksState, ChecksSummary, Deployment, DeploymentState, Mergeability,
+            PullRequestFile, PullRequestSnapshot, PullRequestState, PullRequestTimelineItem,
+            ReviewDecision, ReviewState, TimelineKind,
+        };
+        let is_open = state == PullRequestState::Open;
+        serde_json::to_string(&PullRequestSnapshot {
+            number,
+            title: format!("PR #{number}"),
+            body: "Description paragraph.\n".repeat(120),
+            url: format!("https://github.com/acme/widgets/pull/{number}"),
+            state,
+            is_draft: false,
+            head_branch: head.to_owned(),
+            head_sha: format!("sha-{number}"),
+            head_tree: None,
+            base_branch: base.to_owned(),
+            author: Some("alice".to_owned()),
+            viewer_is_author: number != 2,
+            viewer_mentioned: number == 2,
+            review_requested_from_viewer: false,
+            viewer_review: (number == 2).then_some(ReviewState::ChangesRequested),
+            viewer_reviewed_commit: (number == 2).then(|| "older-sha".to_owned()),
+            review_decision: Some(ReviewDecision::Approved),
+            approved_by: vec!["bob".to_owned(), "review-bot".to_owned()],
+            commented_by: vec![],
+            changes_requested_on: vec![],
+            changes_requested_at: vec![],
+            changes_requested_by: vec![],
+            review_requested_from: vec![],
+            review_requested_from_bots: vec![],
+            bot_reviewers: vec!["review-bot".to_owned()],
+            unresolved_threads: u32::from(is_open),
+            review_threads: vec![heavy_review_thread(number, is_open)],
+            review_threads_complete: true,
+            checks: ChecksSummary {
+                state: ChecksState::Passing,
+                passed: 2,
+                failed: 0,
+                pending: 0,
+                failing: vec![],
+                runs: vec![CheckRun {
+                    name: "ci".to_owned(),
+                    state: ChecksState::Passing,
+                    url: Some("https://example.com/ci".to_owned()),
+                }],
+            },
+            mergeable: Mergeability::Mergeable,
+            merge_state: "clean".to_owned(),
+            auto_merge: false,
+            in_merge_queue: false,
+            merge_queue_enabled: number == 3,
+            additions: 42,
+            deletions: 7,
+            changed_files: 1,
+            files: vec![PullRequestFile {
+                path: "src/lib.rs".to_owned(),
+                additions: 42,
+                deletions: 7,
+            }],
+            filtered_additions: Some(42),
+            filtered_deletions: Some(7),
+            updated_at: "2026-05-01T00:00:00Z".to_owned(),
+            merged_at: (state == PullRequestState::Merged).then(|| "2026-05-01T01:00:00Z".into()),
+            closed_at: (state == PullRequestState::Closed).then(|| "2026-05-01T01:00:00Z".into()),
+            timeline: vec![PullRequestTimelineItem {
+                kind: TimelineKind::RemovedFromMergeQueue,
+                id: Some(format!("mq-{number}")),
+                text: "Dequeued".to_owned(),
+                occurred_at: "2026-05-01T00:00:00Z".to_owned(),
+                actor: Some("github-merge-queue".to_owned()),
+                actor_is_bot: true,
+                body: "queue failure".to_owned(),
+                merge_queue_removal_reason: Some("checks_failed".to_owned()),
+                ..PullRequestTimelineItem::default()
+            }],
+            deployments: vec![Deployment {
+                environment: "preview".to_owned(),
+                state: DeploymentState::Active,
+                url: None,
+                sha: "sha".to_owned(),
+                creator: None,
+                updated_at: String::new(),
+            }],
+            avatars: std::collections::BTreeMap::from([(
+                "alice".to_owned(),
+                "https://example.com/a.png".to_owned(),
+            )]),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn all_summaries_matches_tree_summaries_with_heavy_closed_pull_requests() {
+        let conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let now = Timestamp::from_millis(50_000);
+
+        // 1: merged base PR, 2: closed teammate PR, 3: open PR stacked on closed #2,
+        // 4: open PR stacked on merged #1.
+        let fixtures = [
+            (
+                1_u32,
+                crate::pulls::PullRequestState::Merged,
+                "done",
+                "branch-1",
+                "main",
+            ),
+            (
+                2,
+                crate::pulls::PullRequestState::Closed,
+                "active",
+                "branch-2",
+                "main",
+            ),
+            (
+                3,
+                crate::pulls::PullRequestState::Open,
+                "active",
+                "branch-3",
+                "branch-2",
+            ),
+            (
+                4,
+                crate::pulls::PullRequestState::Open,
+                "active",
+                "branch-4",
+                "branch-1",
+            ),
+        ];
+        for (i, state, attention, head, base) in fixtures {
+            let sid = stream_id(i);
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?2, 'ship it', 'pull_request_sync', ?3, ?4, ?4)",
+                    params![sid, format!("Stream {i}"), attention, i64::from(i) * 100],
+                )
+                .unwrap();
+            let _rows = conn
+                .execute(
+                    "INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+                     VALUES (?1, ?2, 'acme', 'widgets', ?3, ?4, ?5, 1000, ?6)",
+                    params![
+                        format!("00000000-0000-7000-c000-{i:012}"),
+                        sid,
+                        i,
+                        state,
+                        heavy_pull_request_snapshot_json(i, state, head, base),
+                        i64::from(i) * 100
+                    ],
+                )
+                .unwrap();
+        }
+
+        let all = all_summaries(&conn, now).unwrap();
+        assert_eq!(all.len(), fixtures.len());
+        for (i, _, _, _, _) in fixtures {
+            let sid = stream_id(i);
+            let from_all = all.iter().find(|s| s.stream.id == sid).unwrap();
+            // `tree_summaries` reads full `pull_requests.snapshot_json` via `for_streams`.
+            let from_tree = tree_summaries(&conn, now, sid)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.stream.id == sid)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(from_all).unwrap(),
+                serde_json::to_value(from_tree).unwrap(),
+                "all_summaries diverged from full-snapshot tree_summaries for stream {i}"
+            );
+        }
     }
 }

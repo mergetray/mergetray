@@ -47,6 +47,13 @@ pub(crate) fn turn_error(turn: &Value) -> Option<String> {
              send the message again, and run `codex login` if it keeps happening. ({message})"
         ));
     }
+    // Signed out, Codex sends the request anyway and reports the missing header.
+    if message.contains("Missing bearer or basic authentication") {
+        return Some(format!(
+            "Codex isn't signed in. Run `codex login` in a terminal on the computer running this \
+             stream, then send your message again. ({message})"
+        ));
+    }
     Some(message.to_owned())
 }
 

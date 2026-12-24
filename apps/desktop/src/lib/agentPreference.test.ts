@@ -41,6 +41,7 @@ const baseSettings: Settings = {
   allowAutomaticFullAccess: false,
   alphaFeatures: [],
   launchTelemetry: "enabled",
+  updateChannel: "stable",
   hiddenModels: [],
   modelSelections: [],
   approvalLevels: [],

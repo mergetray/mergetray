@@ -62,6 +62,12 @@ impl CoreError {
     }
 }
 
+impl From<crate::domain::NoGithubRemoteError> for CoreError {
+    fn from(error: crate::domain::NoGithubRemoteError) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
 /// Broad category of an [`ApiError`], for the interface to choose a presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -76,7 +82,7 @@ pub enum ApiErrorKind {
 }
 
 /// An error as the interface receives it.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ApiError {

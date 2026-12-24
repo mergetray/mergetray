@@ -181,7 +181,7 @@ fn until(h: &Harness, stream: StreamId, what: &str, check: impl Fn(&StreamRun) -
 fn working(h: &Harness, stream: StreamId, node: &str) -> mergetray_core::ids::SessionId {
     until(h, stream, &format!("{node} to be running"), |run| {
         run.cursor.as_deref() == Some(node)
-            && run.state == State::Running
+            && run.state() == State::Running
             && run.steps.last().unwrap().session_id.is_some()
     });
     let session = run(h, stream).steps.last().unwrap().session_id.unwrap();
@@ -239,7 +239,7 @@ fn a_run_follows_the_tracked_stage_and_shares_its_saved_decisions() {
     // Attaching records Planning as the tracked decision. It doesn't keep its own.
     attach(&h, stream, workflow).unwrap();
     assert_eq!(tracked(&h, stream), Some(Tracked::Planning));
-    assert_eq!(run(&h, stream).state, State::NeedsYou);
+    assert_eq!(run(&h, stream).state(), State::NeedsYou);
 
     // Code changes don't end Planning. Only a person's Build it does.
     let path = h.environment(stream).path;
@@ -271,7 +271,7 @@ fn a_run_follows_the_tracked_stage_and_shares_its_saved_decisions() {
     pass(&h);
     let moved = run(&h, stream);
     assert_eq!(
-        (moved.cursor.as_deref(), moved.state),
+        (moved.cursor.as_deref(), moved.state()),
         (Some("respond"), State::NeedsYou)
     );
     assert!(moved.steps.iter().all(|step| step.session_id.is_none()));
@@ -305,7 +305,7 @@ fn a_person_can_start_a_different_step_from_the_workflow_graph() {
     choose(&h, &before, movement("review", None)).unwrap();
     let moved = run(&h, stream);
     assert_eq!(
-        (moved.cursor.as_deref(), moved.state),
+        (moved.cursor.as_deref(), moved.state()),
         (Some("review"), State::NeedsYou)
     );
     assert_eq!(
@@ -319,15 +319,44 @@ fn a_person_can_start_a_different_step_from_the_workflow_graph() {
     choose(&h, &moved, movement("build", Some(StepAgent::default()))).unwrap();
     let ready = run(&h, stream);
     assert_eq!(
-        (ready.cursor.as_deref(), ready.state),
+        (ready.cursor.as_deref(), ready.state()),
         (Some("build"), State::Ready)
     );
-    assert!(ready.person_started);
+    assert!(ready.person_started());
     pass(&h);
     let started = run(&h, stream);
-    assert_eq!(started.state, State::Running, "{:?}", started.detail);
+    assert_eq!(started.state(), State::Running, "{:?}", started.detail());
     let _session = working(&h, stream, "build");
     assert!(!run(&h, stream).steps.last().unwrap().automatic);
+}
+
+/// The header asks to reopen the pull request, so its one primary button opens
+/// it, not a workflow step that's refused while it's closed.
+fn leads_with_the_closed_pull_request(
+    h: &Harness,
+    stream: StreamId,
+    pull: &mergetray_core::pulls::PullRequest,
+) {
+    let detail = h.detail(stream);
+    assert_eq!(detail.summary.readiness.rule, RuleId::WorkflowStopped);
+    let actions = detail.attached_workflow.actions;
+    let primary: Vec<_> = actions
+        .iter()
+        .filter(|action| action.primary)
+        .map(|action| action.action.clone())
+        .collect();
+    assert_eq!(
+        primary,
+        [mergetray_core::readiness::CallToAction::OpenPullRequest {
+            number: pull.snapshot.number,
+            url: pull.snapshot.url.clone(),
+        }],
+        "{actions:#?}"
+    );
+    assert!(
+        actions.first().is_some_and(|action| action.primary),
+        "{actions:#?}"
+    );
 }
 
 #[test]
@@ -356,9 +385,10 @@ fn a_close_outside_mergetray_stops_the_step_and_asks() {
         pass(&h);
     }
     let asking = run(&h, stream);
-    assert_eq!(asking.state, State::NeedsYou);
-    assert!(asking.detail.as_ref().unwrap().contains("closed"));
+    assert_eq!(asking.state(), State::NeedsYou);
+    assert!(asking.detail().unwrap().contains("closed"));
     assert_eq!(asking.steps.len(), 2, "Planning and one build step");
+    leads_with_the_closed_pull_request(&h, stream, &pull);
 
     // Continuing can't restart work on a closed PR.
     assert!(choose(&h, &asking, start()).is_err());
@@ -373,18 +403,24 @@ fn a_close_outside_mergetray_stops_the_step_and_asks() {
     set_pr(&h, &pull, PullRequestState::Closed);
     pass(&h);
     let asking = run(&h, stream);
-    assert_eq!(asking.state, State::NeedsYou);
-    assert!(asking.detail.as_ref().unwrap().contains("closed"));
-    assert_eq!(
-        h.detail(stream).summary.readiness.rule,
-        RuleId::WorkflowStopped
-    );
+    assert_eq!(asking.state(), State::NeedsYou);
+    assert!(asking.detail().unwrap().contains("closed"));
+    leads_with_the_closed_pull_request(&h, stream, &pull);
+
+    // Stopping it while it asks doesn't make it ask again.
+    let _stopped = h
+        .dispatch(Action::StopStreamRun { run_id: asking.id })
+        .unwrap();
+    pass(&h);
+    let stopped = run(&h, stream);
+    assert!(stopped.detail().unwrap().contains("Stopped"));
+    assert_eq!(stopped.visit, asking.visit);
     set_pr(&h, &pull, PullRequestState::Open);
     pass(&h);
     let reopened = run(&h, stream);
     assert_eq!(reopened.cursor.as_deref(), Some("respond"));
-    assert_eq!(reopened.state, State::NeedsYou);
-    assert_eq!(reopened.detail, None);
+    assert_eq!(reopened.state(), State::NeedsYou);
+    assert_eq!(reopened.detail(), None);
     assert_ne!(
         h.detail(stream).summary.readiness.rule,
         RuleId::WorkflowStopped
@@ -413,7 +449,7 @@ fn a_restart_never_repeats_an_agent_step_on_its_own() {
         pass(&h);
     }
     let interrupted = run(&h, stream);
-    assert_eq!(interrupted.state, State::NeedsYou);
+    assert_eq!(interrupted.state(), State::NeedsYou);
     assert_eq!(interrupted.steps.last().unwrap().status, Step::Interrupted);
     assert_eq!(visits(&interrupted, "build"), 1);
 
@@ -423,6 +459,92 @@ fn a_restart_never_repeats_an_agent_step_on_its_own() {
     assert_eq!(run(&h, stream).id, interrupted.id);
     assert!(choose(&h, &interrupted, start()).is_err());
     assert_eq!(visits(&run(&h, stream), "build"), 2);
+}
+
+/// A step MergeTray stopped offers to run it again, never to skip past it:
+/// a person who's done with the work archives the stream.
+#[test]
+fn a_stopped_step_offers_only_to_run_it_again() {
+    let mut h = harness();
+    let database = h.worktrees.path().join("attached-no-move-on.sqlite");
+    tasks::reopen(&mut h, &database);
+    let fixture = h.register_clone("attached-no-move-on");
+    let repo = fixture.repository;
+    let stream = h.create("Restart mid-build", Some(repo), None);
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![
+            agent("build", "hang", Stage::Build, true, true),
+            agent("respond", "reply fixed", Stage::PullRequest, true, false),
+        ]),
+    );
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let session = working(&h, stream, "build");
+
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    let interrupted = run(&h, stream);
+    assert_eq!(interrupted.steps.last().unwrap().status, Step::Interrupted);
+    let detail = interrupted.detail().unwrap();
+    assert!(detail.ends_with("then run it again."), "{detail}");
+
+    let actions = h.detail(stream).attached_workflow.actions;
+    let labels: Vec<_> = actions.iter().map(|action| action.label.as_str()).collect();
+    assert!(
+        labels.iter().any(|label| label.ends_with(" again")),
+        "{labels:?}"
+    );
+    assert!(!labels.contains(&"Move on"), "{labels:?}");
+    assert!(
+        !actions.iter().any(|action| action.id.ends_with(":skip")),
+        "{labels:?}"
+    );
+
+    // The agent left changes behind. The stopped step still speaks for the
+    // stream, not "Review changes before creating a pull request", even
+    // after another restart.
+    let (environment, _) = h.ensure(stream).unwrap();
+    std::fs::write(
+        Path::new(&environment.path).join("partial.txt"),
+        "half done",
+    )
+    .unwrap();
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+
+    // Continuing the stopped step's session hands it to the person. When
+    // that session is stopped too, its work isn't ready for review: the
+    // interrupted session is next, not "Review changes before creating a
+    // pull request".
+    let _sent = h.follow_up(session, "hang").unwrap();
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    let readiness = h.detail(stream).summary.readiness;
+    assert_eq!(readiness.rule, RuleId::SessionInterrupted, "{readiness:#?}");
+    assert!(
+        !readiness
+            .explanation
+            .candidates
+            .iter()
+            .any(|candidate| candidate.rule == RuleId::LocalReviewAvailable),
+        "{readiness:#?}"
+    );
 }
 
 #[test]
@@ -478,12 +600,12 @@ fn switching_during_a_step_lets_it_finish_and_starts_at_the_stage_it_reached() {
     }
     let switched = run(&h, stream);
     assert_eq!(
-        (switched.cursor.as_deref(), switched.state),
+        (switched.cursor.as_deref(), switched.state()),
         (Some("my-review"), State::NeedsYou)
     );
     let runs = h.core.stream_runs(stream).unwrap();
     assert_eq!(runs.len(), 2);
-    assert_eq!((runs[1].id, runs[1].state), (old, State::Replaced));
+    assert_eq!((runs[1].id, runs[1].state()), (old, State::Replaced));
     assert_eq!(visits(&runs[1], "build"), 1);
     assert_eq!(visits(&runs[1], "review"), 0);
 }
@@ -521,8 +643,8 @@ fn streams_share_a_workflow_at_once_and_fail_separately() {
         pass(&h);
     }
     let waiting = run(&h, third);
-    assert_eq!(waiting.state, State::Ready);
-    assert!(waiting.detail.unwrap().contains("2 automatic"));
+    assert_eq!(waiting.state(), State::Ready);
+    assert!(waiting.detail().unwrap().contains("2 automatic"));
     let by_hand = approved(
         &h,
         repo,
@@ -541,16 +663,16 @@ fn streams_share_a_workflow_at_once_and_fail_separately() {
         })
         .unwrap();
     until(&h, first, "the first stream to ask", |run| {
-        run.state == State::NeedsYou
+        run.state() == State::NeedsYou
     });
     let _third_session = working(&h, third, "build");
-    assert_eq!(run(&h, second).state, State::Running);
+    assert_eq!(run(&h, second).state(), State::Running);
     assert_eq!(visits(&run(&h, first), "build"), 1);
     for stream in [second, third] {
         let run_id = run(&h, stream).id;
         let _stopped = h.dispatch(Action::StopStreamRun { run_id }).unwrap();
         until(&h, stream, "the step to stop", |run| {
-            run.state == State::NeedsYou
+            run.state() == State::NeedsYou
         });
     }
 
@@ -560,7 +682,7 @@ fn streams_share_a_workflow_at_once_and_fail_separately() {
         attach(&h, stream, failing).unwrap();
         build(&h, stream);
         until(&h, stream, "the failure", |run| {
-            run.state == State::NeedsYou && visits(run, "build") == 1
+            run.state() == State::NeedsYou && visits(run, "build") == 1
         });
     }
     assert_eq!(
@@ -590,7 +712,7 @@ fn stopping_holds_the_run_until_a_person_continues() {
         pass(&h);
     }
     let stopped = run(&h, stream);
-    assert_eq!(stopped.state, State::NeedsYou);
+    assert_eq!(stopped.state(), State::NeedsYou);
     assert_eq!(visits(&stopped, "build"), 1);
     choose(&h, &stopped, start()).unwrap();
     let again = working(&h, stream, "build");
@@ -600,7 +722,7 @@ fn stopping_holds_the_run_until_a_person_continues() {
     let _idle = h.wait_for_state(again, SessionState::Interrupted);
     let waiting = run(&h, stream);
     assert_eq!(
-        (waiting.cursor.as_deref(), waiting.state),
+        (waiting.cursor.as_deref(), waiting.state()),
         (Some("build"), State::NeedsYou)
     );
     let refused = choose(&h, &stopped, start()).unwrap_err();
@@ -666,6 +788,7 @@ fn automatic_steps_cannot_reach_past_their_worktree() {
             parent_id: Some(stream),
             source: None,
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         },
         Action::StartStreamWork {
             approval_level: None,
@@ -876,7 +999,7 @@ fn automatic_steps_use_the_selected_provider_and_never_queue_approvals() {
         let stream = h.create(title, Some(repo), None);
         attach(&h, stream, wf).unwrap();
         build(&h, stream);
-        until(&h, stream, title, |run| run.state == State::Finished);
+        until(&h, stream, title, |run| run.state() == State::Finished);
         let session_id = run(&h, stream)
             .steps
             .iter()
@@ -982,7 +1105,7 @@ fn automatic_antigravity_steps_use_auto_mode_and_decline_permissions() {
         let stream = h.create(script, Some(repo), None);
         attach(&h, stream, wf).unwrap();
         build(&h, stream);
-        until(&h, stream, script, |run| run.state == State::Finished);
+        until(&h, stream, script, |run| run.state() == State::Finished);
         let session_id = run(&h, stream)
             .steps
             .iter()
@@ -1075,11 +1198,11 @@ fn antigravity_approval_levels_apply_to_automatic_and_manual_attached_steps() {
         build(&h, stream);
         if !automatic {
             until(&h, stream, "wait at manual step", |run| {
-                run.cursor.as_deref() == Some("build") && run.state == State::NeedsYou
+                run.cursor.as_deref() == Some("build") && run.state() == State::NeedsYou
             });
             choose(&h, &run(&h, stream), start()).unwrap();
         }
-        until(&h, stream, script, |run| run.state == State::Finished);
+        until(&h, stream, script, |run| run.state() == State::Finished);
         let session_id = run(&h, stream)
             .steps
             .iter()
@@ -1290,6 +1413,8 @@ fn step_session_from_reuses_planning_and_earlier_step_sessions() {
             model: None,
             effort: None,
             approval_level: None,
+            prompt: String::new(),
+            files: Vec::new(),
         })
         .unwrap()
     else {
@@ -1322,7 +1447,7 @@ fn step_session_from_reuses_planning_and_earlier_step_sessions() {
     };
     assert_eq!(build_session.id, planning_session.id);
     until(&h, stream, "build to reach review", |run| {
-        run.cursor.as_deref() == Some("review") && run.state == State::NeedsYou
+        run.cursor.as_deref() == Some("review") && run.state() == State::NeedsYou
     });
     let after_build = run(&h, stream);
     assert_eq!(
@@ -1337,7 +1462,7 @@ fn step_session_from_reuses_planning_and_earlier_step_sessions() {
     // Review starts a fresh session C.
     choose(&h, &after_build, start()).unwrap();
     until(&h, stream, "review to reach fix", |run| {
-        run.cursor.as_deref() == Some("fix") && run.state == State::NeedsYou
+        run.cursor.as_deref() == Some("fix") && run.state() == State::NeedsYou
     });
     let after_review = run(&h, stream);
     let review_session = after_review
@@ -1351,7 +1476,7 @@ fn step_session_from_reuses_planning_and_earlier_step_sessions() {
     // Fix continues Build's session (A), not Review's session (C).
     choose(&h, &after_review, start()).unwrap();
     until(&h, stream, "fix to finish", |run| {
-        run.state == State::Finished
+        run.state() == State::Finished
     });
     let finished = run(&h, stream);
     let fix_session = finished
@@ -1403,7 +1528,7 @@ fn step_session_from_falls_back_when_missing_or_incompatible() {
         panic!("expected SessionStarted");
     };
     until(&h, stream, "fix to finish", |run| {
-        run.state == State::Finished
+        run.state() == State::Finished
     });
     let finished = run(&h, stream);
     // Automatic Fix runs with WorktreeOnly, so it cannot reuse Ordinary build_session
@@ -1453,8 +1578,8 @@ fn manual_session_code_change_moves_planning_to_build_and_reuses_build_session()
 
     let at_build = run(&h, stream);
     assert_eq!(at_build.cursor.as_deref(), Some("build"));
-    assert_eq!(at_build.state, State::NeedsYou);
-    assert_eq!(at_build.detail, None);
+    assert_eq!(at_build.state(), State::NeedsYou);
+    assert_eq!(at_build.detail(), None);
     let build_step = at_build
         .steps
         .iter()
@@ -1468,6 +1593,19 @@ fn manual_session_code_change_moves_planning_to_build_and_reuses_build_session()
         h.detail(stream).stream_workflow.current,
         Some(Tracked::Planning)
     );
+
+    // Stopping replaces the choice with a reason. Working in the session again brings it back.
+    let _stopped = h
+        .dispatch(Action::StopStreamRun {
+            run_id: at_build.id,
+        })
+        .unwrap();
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+    let _edited = h.follow_up(session.id, "edit feature.txt").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
 
     // Readiness exposes Ready for review so the person can advance without hunting in Workflow.
     let ready_action = h
@@ -1492,14 +1630,14 @@ fn manual_session_code_change_moves_planning_to_build_and_reuses_build_session()
         &h,
         stream,
         "automatic review to finish and reach fix",
-        |run| run.cursor.as_deref() == Some("fix") && run.state == State::NeedsYou,
+        |run| run.cursor.as_deref() == Some("fix") && run.state() == State::NeedsYou,
     );
 
     // Fix is configured with Same session as Build and reuses the manual session.
     let at_fix = run(&h, stream);
     choose(&h, &at_fix, start()).unwrap();
     until(&h, stream, "fix to finish", |run| {
-        run.state == State::Finished
+        run.state() == State::Finished
     });
     let finished = run(&h, stream);
     let fix_step = finished
@@ -1706,11 +1844,11 @@ fn resuming_or_starting_a_session_clears_a_stopped_step_error() {
     attach(&h, stream, review_workflow).unwrap();
     build(&h, stream);
     until(&h, stream, "the incomplete review to stop the run", |run| {
-        run.cursor.as_deref() == Some("review") && run.state == State::NeedsYou
+        run.cursor.as_deref() == Some("review") && run.state() == State::NeedsYou
     });
     let stopped = run(&h, stream);
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some("The agent finished without reporting review completion.")
     );
     assert_eq!(
@@ -1722,7 +1860,7 @@ fn resuming_or_starting_a_session_clears_a_stopped_step_error() {
     let _resumed = h.follow_up(review_session, "reply finished").unwrap();
     let _idle = h.wait_for_state(review_session, SessionState::Idle);
     let after_follow_up = run(&h, stream);
-    assert_eq!(after_follow_up.detail, None);
+    assert_eq!(after_follow_up.detail(), None);
     assert_eq!(after_follow_up.visit, stopped.visit);
     assert_eq!(
         after_follow_up.steps.last().unwrap().detail.as_deref(),
@@ -1743,10 +1881,10 @@ fn resuming_or_starting_a_session_clears_a_stopped_step_error() {
     attach(&h, retry_stream, failing_workflow).unwrap();
     build(&h, retry_stream);
     until(&h, retry_stream, "the build step to fail", |run| {
-        run.cursor.as_deref() == Some("build") && run.state == State::NeedsYou
+        run.cursor.as_deref() == Some("build") && run.state() == State::NeedsYou
     });
     let failed = run(&h, retry_stream);
-    assert!(failed.detail.is_some());
+    assert!(failed.detail().is_some());
     assert_eq!(
         h.detail(retry_stream).summary.readiness.rule,
         RuleId::WorkflowStopped
@@ -1761,7 +1899,7 @@ fn resuming_or_starting_a_session_clears_a_stopped_step_error() {
         })
         .unwrap();
     let _idle = h.wait_for_state(failed_session, SessionState::Idle);
-    assert_eq!(run(&h, retry_stream).detail, None);
+    assert_eq!(run(&h, retry_stream).detail(), None);
     assert_ne!(
         h.detail(retry_stream).summary.readiness.rule,
         RuleId::WorkflowStopped
@@ -1772,19 +1910,58 @@ fn resuming_or_starting_a_session_clears_a_stopped_step_error() {
     attach(&h, manual_stream, failing_workflow).unwrap();
     build(&h, manual_stream);
     until(&h, manual_stream, "the build step to fail", |run| {
-        run.cursor.as_deref() == Some("build") && run.state == State::NeedsYou
+        run.cursor.as_deref() == Some("build") && run.state() == State::NeedsYou
     });
-    assert!(run(&h, manual_stream).detail.is_some());
+    assert!(run(&h, manual_stream).detail().is_some());
     assert_eq!(
         h.detail(manual_stream).summary.readiness.rule,
         RuleId::WorkflowStopped
     );
     let (manual_session, _) = h.start_session(manual_stream, "reply manual fix").unwrap();
     let _idle = h.wait_for_state(manual_session.id, SessionState::Idle);
-    assert_eq!(run(&h, manual_stream).detail, None);
+    assert_eq!(run(&h, manual_stream).detail(), None);
     assert_ne!(
         h.detail(manual_stream).summary.readiness.rule,
         RuleId::WorkflowStopped
+    );
+}
+
+#[test]
+fn prepare_pr_step_fails_when_structured_result_is_invalid() {
+    let h = harness();
+    let fixture = h.register_clone("attached-prepare-pr-invalid");
+    let repo = fixture.repository;
+    let mut prepare_node = task_node("prepare-pr", "reply not valid json".to_owned());
+    if let NodeBody::AgentTask {
+        purpose, provider, ..
+    } = &mut prepare_node.body
+    {
+        *purpose = Some(mergetray_core::prompts::AgentTaskKind::PreparePullRequest);
+        *provider = Some(mergetray_core::sessions::SessionProvider::Pi);
+    }
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![
+            placed(prepare_node, Stage::Review, true, true),
+            agent("after-prepare", "reply ok", Stage::Review, false, false),
+        ]),
+    );
+    let stream = h.create("Invalid prepare PR", Some(repo), None);
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    pass(&h);
+    until(&h, stream, "prepare-pr to fail on invalid JSON", |run| {
+        run.cursor.as_deref() == Some("prepare-pr") && run.state() == State::NeedsYou
+    });
+    let current = run(&h, stream);
+    assert_eq!(current.steps.last().unwrap().status, Step::Failed);
+    assert!(
+        current
+            .detail()
+            .is_some_and(|detail| detail.contains("Final answer is not JSON")),
+        "expected structured result error detail, got {:?}",
+        current.detail()
     );
 }
 
@@ -1793,3 +1970,264 @@ mod loops;
 
 #[path = "workflow_state_actions.rs"]
 mod state_actions;
+
+fn set_attention(h: &Harness, stream_id: StreamId, change: AttentionChange) {
+    let _outcome = h
+        .dispatch(Action::SetAttention { stream_id, change })
+        .unwrap();
+}
+
+#[test]
+fn closing_a_stream_ends_its_run_and_reopening_picks_up_where_it_was() {
+    let h = harness();
+    let fixture = h.register_clone("attached-closing");
+    let repo = fixture.repository;
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![
+            agent("build", "reply built", Stage::Build, true, false),
+            agent("respond", "reply fixed", Stage::PullRequest, true, false),
+        ]),
+    );
+    for change in [AttentionChange::Done, AttentionChange::Cancelled] {
+        let stream = h.create("Close mid-flow", Some(repo), None);
+        attach(&h, stream, workflow).unwrap();
+        build(&h, stream);
+        let waiting = run(&h, stream);
+        assert_eq!(
+            (waiting.cursor.as_deref(), waiting.state()),
+            (Some("build"), State::NeedsYou)
+        );
+
+        let history = h.core.stream_runs(stream).unwrap().len();
+        set_attention(&h, stream, change);
+        for _ in 0..2 {
+            pass(&h);
+        }
+        let ended = run(&h, stream);
+        assert_eq!(ended.id, waiting.id);
+        assert_eq!(ended.state(), State::Finished);
+        assert!(ended.finished_at().is_some());
+        assert_eq!(ended.detail(), Some("The stream was closed."));
+        assert!(h.detail(stream).summary.status.pending_actions.is_empty());
+
+        // Reopening attaches the same workflow again, at the step it was on.
+        set_attention(&h, stream, AttentionChange::Active);
+        let runs = h.core.stream_runs(stream).unwrap();
+        assert_eq!(runs.len(), history + 1, "the ended run stays as history");
+        let resumed = &runs[0];
+        assert_ne!(resumed.id, waiting.id);
+        assert_eq!(resumed.workflow_id, workflow);
+        assert_eq!(
+            (resumed.cursor.as_deref(), resumed.state()),
+            (Some("build"), State::NeedsYou)
+        );
+        assert_eq!(runs[1].id, waiting.id);
+        assert_eq!(runs[1].state(), State::Finished);
+    }
+}
+
+#[test]
+fn starting_up_ends_runs_left_on_closed_streams() {
+    let mut h = harness();
+    let database = h.worktrees.path().join("attached-stale.sqlite");
+    tasks::reopen(&mut h, &database);
+    let fixture = h.register_clone("attached-stale");
+    let repo = fixture.repository;
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![agent(
+            "build",
+            "reply built",
+            Stage::Build,
+            true,
+            false,
+        )]),
+    );
+    let stale = h.create("Closed before the fix", Some(repo), None);
+    let open = h.create("Still open", Some(repo), None);
+    for stream in [stale, open] {
+        attach(&h, stream, workflow).unwrap();
+        build(&h, stream);
+    }
+
+    // Closed by an older version, which left the run waiting.
+    tasks::release(&mut h);
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    let _rows = conn
+        .execute(
+            "UPDATE streams SET attention = 'done' WHERE id = ?1",
+            [stale.to_string()],
+        )
+        .unwrap();
+    drop(conn);
+    tasks::reopen(&mut h, &database);
+
+    let ended = run(&h, stale);
+    assert_eq!(ended.state(), State::Finished);
+    assert_eq!(ended.detail(), Some("The stream was closed."));
+    assert_eq!(run(&h, open).state(), State::NeedsYou);
+}
+
+#[test]
+fn a_workflow_that_closes_its_own_stream_keeps_its_steps() {
+    let h = harness();
+    let fixture = h.register_clone("attached-self-closing");
+    let repo = fixture.repository;
+    let _outcome = h
+        .dispatch(Action::SetRepositoryAgentConfigTrust {
+            repository_id: repo,
+            trusted: true,
+        })
+        .unwrap();
+    let mark_done = || {
+        let body = NodeBody::DirectAction {
+            action: mergetray_core::workflows::DirectActionKind::MarkStreamDone,
+        };
+        placed(plain("close", body), Stage::Build, true, true)
+    };
+    let closed = |h: &Harness, stream| h.detail(stream).summary.stream.attention == Attention::Done;
+    let step = |run: &StreamRun, node: &str| {
+        run.steps
+            .iter()
+            .rev()
+            .find(|step| step.node_id == node)
+            .map(|step| step.status)
+    };
+
+    // Mark done, then the steps after it still run, and the run ends normally.
+    let wf = approved(&h, repo, line(vec![mark_done()]));
+    let stream = h.create("Marks itself done", Some(repo), None);
+    attach(&h, stream, wf).unwrap();
+    build(&h, stream);
+    until(&h, stream, "mark done to finish", |run| {
+        run.state() == State::Finished
+    });
+    let finished = run(&h, stream);
+    assert!(closed(&h, stream));
+    assert_eq!(finished.detail(), None);
+    assert_eq!(step(&finished, "close"), Some(Step::Succeeded));
+    assert_eq!(step(&finished, "end"), Some(Step::Succeeded));
+    // A finished workflow isn't attached again when the stream reopens.
+    set_attention(&h, stream, AttentionChange::Active);
+    assert_eq!(run(&h, stream).id, finished.id);
+
+    // An end step that resolves the stream records itself as succeeded.
+    let mut end = done();
+    end.node.body = NodeBody::End {
+        outcome: EndOutcome::Succeeded,
+        resolve_stream: true,
+        handoff: None,
+    };
+    let (mut steps, edges) = line(vec![agent(
+        "build",
+        "reply built",
+        Stage::Build,
+        true,
+        true,
+    )]);
+    let _plain_end = steps.pop();
+    steps.push(end);
+    let wf = approved(&h, repo, (steps, edges));
+    let stream = h.create("Resolves at its end", Some(repo), None);
+    attach(&h, stream, wf).unwrap();
+    build(&h, stream);
+    until(&h, stream, "the end step to finish", |run| {
+        run.state() == State::Finished
+    });
+    let finished = run(&h, stream);
+    assert!(closed(&h, stream));
+    assert_eq!(finished.detail(), None);
+    assert_eq!(step(&finished, "end"), Some(Step::Succeeded));
+    set_attention(&h, stream, AttentionChange::Active);
+    assert_eq!(run(&h, stream).id, finished.id);
+
+    // A step after Mark done that waits for a person ends the run instead:
+    // nothing waits on a closed stream. Reopening picks it up there.
+    let wf = approved(
+        &h,
+        repo,
+        line(vec![
+            mark_done(),
+            agent("respond", "reply fixed", Stage::PullRequest, true, false),
+        ]),
+    );
+    let stream = h.create("Marks done, then asks", Some(repo), None);
+    attach(&h, stream, wf).unwrap();
+    build(&h, stream);
+    until(&h, stream, "mark done to finish", |run| {
+        run.state() == State::Finished
+    });
+    let ended = run(&h, stream);
+    assert!(closed(&h, stream));
+    assert_eq!(ended.detail(), Some("The stream was closed."));
+    assert_eq!(step(&ended, "close"), Some(Step::Succeeded));
+    assert_eq!(ended.cursor.as_deref(), Some("respond"));
+    set_attention(&h, stream, AttentionChange::Active);
+    let resumed = run(&h, stream);
+    assert_ne!(resumed.id, ended.id);
+    assert_eq!(
+        (resumed.cursor.as_deref(), resumed.state()),
+        (Some("respond"), State::NeedsYou)
+    );
+}
+
+#[test]
+fn an_automatic_step_that_would_wait_after_mark_done_ends_the_run() {
+    let h = harness();
+    let fixture = h.register_clone("attached-self-closing-waits");
+    let repo = fixture.repository;
+    let _outcome = h
+        .dispatch(Action::SetRepositoryAgentConfigTrust {
+            repository_id: repo,
+            trusted: true,
+        })
+        .unwrap();
+    let mut settings = h.core.settings().unwrap();
+    settings.automatic_step_limit = 1;
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+
+    // Another stream takes the only automatic slot.
+    let busy_wf = approved(
+        &h,
+        repo,
+        line(vec![agent("build", "hang", Stage::Build, true, true)]),
+    );
+    let busy = h.create("Takes the slot", Some(repo), None);
+    attach(&h, busy, busy_wf).unwrap();
+    build(&h, busy);
+    let _session = working(&h, busy, "build");
+
+    let mark_done = placed(
+        plain(
+            "close",
+            NodeBody::DirectAction {
+                action: mergetray_core::workflows::DirectActionKind::MarkStreamDone,
+            },
+        ),
+        Stage::Build,
+        true,
+        true,
+    );
+    let wf = approved(
+        &h,
+        repo,
+        line(vec![
+            mark_done,
+            agent("respond", "reply fixed", Stage::PullRequest, true, true),
+        ]),
+    );
+    let stream = h.create("Marks done, then waits for a slot", Some(repo), None);
+    attach(&h, stream, wf).unwrap();
+    build(&h, stream);
+    until(&h, stream, "the waiting step to end the run", |run| {
+        run.state() == State::Finished
+    });
+    let ended = run(&h, stream);
+    assert_eq!(h.detail(stream).summary.stream.attention, Attention::Done);
+    assert_eq!(ended.detail(), Some("The stream was closed."));
+    assert_eq!(ended.cursor.as_deref(), Some("respond"));
+    assert!(ended.steps.iter().all(|step| step.node_id != "respond"));
+}

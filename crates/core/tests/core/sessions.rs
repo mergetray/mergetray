@@ -177,6 +177,7 @@ fn a_session_starts_in_the_worktree_with_the_streams_brief() {
             parent_id: Some(parent),
             source: Some(SourceInput::GithubIssue { issue: issue(12) }),
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .unwrap()
     {
@@ -717,6 +718,14 @@ fn failures_are_reported_and_codex_restarts_after_a_crash() {
     );
     assert!(detail.contains("401 Unauthorized"), "{detail}");
 
+    // Never signed in: Codex only says a header is missing.
+    let (signed_out, _) = h.start_session(stream, "signed_out").unwrap();
+    let signed_out = h.wait_for_state(signed_out.id, SessionState::Failed);
+    let detail = signed_out.summary.session.state_detail.unwrap();
+    assert!(detail.starts_with("Codex isn't signed in."), "{detail}");
+    assert!(detail.contains("`codex login`"), "{detail}");
+    assert!(detail.contains("Missing bearer"), "{detail}");
+
     let (crashing, _) = h.start_session(stream, "crash_with_child").unwrap();
     let crashed = h.wait_for_state(crashing.id, SessionState::Failed);
     let detail = crashed.summary.session.state_detail.unwrap();
@@ -1101,6 +1110,33 @@ fn session_screenshots_are_read_from_the_working_folder() {
 }
 
 #[test]
+fn attached_images_are_read_before_a_session_starts() {
+    let h = harness();
+    let folder = tempfile::tempdir().unwrap();
+    let image = folder.path().join("shot.PNG");
+    std::fs::write(&image, b"png").unwrap();
+    assert_eq!(
+        h.core.attached_image(image.to_str().unwrap()).unwrap(),
+        "data:image/png;base64,cG5n"
+    );
+
+    let text = folder.path().join("notes.txt");
+    std::fs::write(&text, b"private").unwrap();
+    let link = folder.path().join("link.png");
+    std::os::unix::fs::symlink(&text, &link).unwrap();
+    let missing = folder.path().join("missing.png");
+    for refused in [&text, &link, &missing] {
+        assert!(
+            h.core.attached_image(refused.to_str().unwrap()).is_err(),
+            "{} should be refused",
+            refused.display()
+        );
+    }
+    let relative = h.core.attached_image("shot.png").unwrap_err().to_string();
+    assert!(relative.contains("must be an absolute path"), "{relative}");
+}
+
+#[test]
 fn session_images_reject_agent_authored_outside_links_and_symlinks() {
     let h = harness();
     let fixture = h.register_clone("widgets");
@@ -1278,9 +1314,10 @@ fn queued_messages_run_after_codex_turn_completes_and_pause_after_interrupt() {
     assert!(
         h.dispatch(Action::SendQueuedMessage {
             session_id: session.id,
+            message_id: None,
         })
         .is_err(),
-        "only the automation runner can drain queued messages"
+        "a busy session can't take its queued message yet"
     );
 
     let _approved = h
@@ -1334,6 +1371,244 @@ fn queued_messages_run_after_codex_turn_completes_and_pause_after_interrupt() {
         })
         .unwrap();
     assert!(h.session(session.id).queued_messages.is_empty());
+}
+
+#[test]
+fn an_undeliverable_queued_message_is_held_until_the_person_sends_it_again() {
+    let h = harness();
+    let fixture = h.register_clone("held-queue");
+    let stream = h.create("Held queue", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "run echo one").unwrap();
+    let waiting = h.wait_for_state(session.id, SessionState::WaitingForApproval);
+    for text in ["reply held", "reply behind"] {
+        let _queued = h
+            .dispatch(Action::QueueSessionMessage {
+                session_id: session.id,
+                text: text.to_owned(),
+                files: Vec::new(),
+            })
+            .unwrap();
+    }
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: waiting.approvals[0].id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let worktree = h.detail(stream).environment.unwrap().environment.path;
+    std::fs::remove_dir_all(worktree).unwrap();
+
+    for _pass in 0..3 {
+        let _pass = h.core.run_workflows();
+    }
+    let attempts = h.log("send_queued_message");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, ActionStatus::Failed);
+    let held = h.session(session.id).queued_messages;
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0].text, "reply held");
+    let reason = held[0].send_error.as_deref().unwrap();
+    assert!(reason.contains("working folder is missing"), "{reason}");
+    assert_eq!(held[1].send_error, None);
+
+    let send = |actor, message_id| {
+        h.core.dispatch(
+            actor,
+            Action::SendQueuedMessage {
+                session_id: session.id,
+                message_id,
+            },
+        )
+    };
+    let send_again = || send(Actor::Human, Some(held[0].id.clone()));
+    // Naming a message that isn't held can't jump the queue.
+    let error = send(Actor::Human, Some(held[1].id.clone()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("isn't held"), "{error}");
+    // A runner pass that chose this session before the message was held.
+    let error = send(Actor::Automation, None).unwrap_err().to_string();
+    assert!(error.contains("until a person sends it again"), "{error}");
+    assert_eq!(h.session(session.id).queued_messages, held);
+    assert!(send_again().is_err());
+    assert!(
+        h.session(session.id).queued_messages[0]
+            .send_error
+            .is_some()
+    );
+
+    let _recreated = h
+        .dispatch(Action::RecreateEnvironment { stream_id: stream })
+        .unwrap();
+    let _sent = send_again().unwrap();
+    wait_until("the held message to complete", || {
+        let detail = h.session(session.id);
+        detail.summary.session.state == SessionState::Idle && detail.turns.len() == 2
+    });
+    // Asking for a message that's gone doesn't send the one behind it.
+    assert!(send_again().is_err());
+    assert_eq!(h.session(session.id).queued_messages.len(), 1);
+    // With the held message gone, the one behind it runs by itself.
+    let _pass = h.core.run_workflows();
+    wait_until("the message behind it to complete", || {
+        let detail = h.session(session.id);
+        detail.summary.session.state == SessionState::Idle
+            && detail.turns.len() == 3
+            && detail.queued_messages.is_empty()
+    });
+}
+
+/// An idle session with one queued message, in a database on disk that a test
+/// can break or reopen.
+fn queued_on_disk(dir: &Path) -> (Harness, CloneFixture, SessionId) {
+    let run = Harness {
+        core: open_on_disk(dir).into(),
+        github: Arc::new(FakeGitHub::default()),
+        clock: Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+        dirs: Vec::new(),
+        worktrees: tempfile::tempdir().unwrap(),
+    };
+    let fixture = run.register_clone("disk-queue");
+    let stream = run.create("Disk queue", Some(fixture.repository), None);
+    let (session, _) = run.start_session(stream, "run echo one").unwrap();
+    let waiting = run.wait_for_state(session.id, SessionState::WaitingForApproval);
+    let _queued = run
+        .dispatch(Action::QueueSessionMessage {
+            session_id: session.id,
+            text: "reply once".to_owned(),
+            files: Vec::new(),
+        })
+        .unwrap();
+    let _approved = run
+        .dispatch(Action::ResolveApproval {
+            approval_id: waiting.approvals.first().unwrap().id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let _idle = run.wait_for_state(session.id, SessionState::Idle);
+    (run, fixture, session.id)
+}
+
+fn open_on_disk(dir: &Path) -> Core {
+    Core::open(
+        &dir.join("db.sqlite"),
+        deps(
+            Arc::new(FakeGitHub::default()),
+            Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000))),
+            &dir.join("worktrees"),
+        ),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_queued_message_caught_mid_send_by_a_crash_is_not_sent_again_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut run, _fixture, session_id) = queued_on_disk(dir.path());
+    tasks::release(&mut run);
+    // What a crash between claiming the message and hearing back leaves behind.
+    let _claimed = rusqlite::Connection::open(dir.path().join("db.sqlite"))
+        .unwrap()
+        .execute("UPDATE session_queued_messages SET sending = 1", [])
+        .unwrap();
+    run.core = open_on_disk(dir.path()).into();
+
+    let _pass = run.core.run_workflows();
+    assert!(run.log("send_queued_message").is_empty());
+    let held = run.session(session_id).queued_messages;
+    assert_eq!(held.len(), 1);
+    let reason = held[0].send_error.as_deref().unwrap();
+    assert!(reason.contains("may already have"), "{reason}");
+}
+
+#[test]
+fn a_queued_message_lost_with_the_codex_connection_may_have_been_delivered() {
+    let h = harness();
+    let fixture = h.register_clone("lost-queue");
+    let stream = h.create("Lost queue", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "run echo one").unwrap();
+    let waiting = h.wait_for_state(session.id, SessionState::WaitingForApproval);
+    let _queued = h
+        .dispatch(Action::QueueSessionMessage {
+            session_id: session.id,
+            text: "crash_unanswered".to_owned(),
+            files: Vec::new(),
+        })
+        .unwrap();
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: waiting.approvals[0].id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+
+    let _pass = h.core.run_workflows();
+    let held = h.session(session.id).queued_messages;
+    let reason = held[0].send_error.as_deref().unwrap();
+    assert!(reason.contains("may already have"), "{reason}");
+}
+
+#[test]
+fn a_queued_message_cannot_be_removed_while_it_is_being_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (run, _fixture, session_id) = queued_on_disk(dir.path());
+    let _claimed = rusqlite::Connection::open(dir.path().join("db.sqlite"))
+        .unwrap()
+        .execute("UPDATE session_queued_messages SET sending = 1", [])
+        .unwrap();
+    let queued = run.session(session_id).queued_messages;
+
+    let error = run
+        .dispatch(Action::CancelQueuedMessage {
+            session_id,
+            message_id: queued[0].id.clone(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("being sent"), "{error}");
+    assert_eq!(run.session(session_id).queued_messages, queued);
+}
+
+#[test]
+fn a_queued_message_the_agent_accepted_is_never_reported_as_simply_unsent() {
+    for (fault, reported) in [
+        // Recording the send fails after the agent took the message.
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON actions
+             WHEN NEW.kind = 'send_queued_message' AND NEW.status = 'succeeded'
+             BEGIN SELECT RAISE(ABORT, 'disk fault'); END",
+            ActionStatus::Failed,
+        ),
+        // Only removing it from the queue fails.
+        (
+            "CREATE TRIGGER fault BEFORE DELETE ON session_queued_messages
+             BEGIN SELECT RAISE(ABORT, 'disk fault'); END",
+            ActionStatus::Succeeded,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _fixture, session_id) = queued_on_disk(dir.path());
+        rusqlite::Connection::open(dir.path().join("db.sqlite"))
+            .unwrap()
+            .execute_batch(fault)
+            .unwrap();
+
+        let _pass = run.core.run_workflows();
+        wait_until("the accepted message to complete", || {
+            let detail = run.session(session_id);
+            detail.summary.session.state == SessionState::Idle && detail.turns.len() == 2
+        });
+        let _pass = run.core.run_workflows();
+        let attempts = run.log("send_queued_message");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, reported);
+        let held = run.session(session_id).queued_messages;
+        let reason = held[0].send_error.as_deref().unwrap();
+        assert!(reason.contains("may already have"), "{reason}");
+        assert!(reason.contains("disk fault"), "{reason}");
+    }
 }
 
 #[test]

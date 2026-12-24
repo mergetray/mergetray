@@ -1,4 +1,4 @@
-//! The Build & Preview tab's page: a native web view laid over the interface.
+//! The Design tab's page: a native web view laid over the interface.
 //!
 //! An iframe can't show a site that forbids framing (`X-Frame-Options`,
 //! `frame-ancestors`), and many real apps send those even in development.
@@ -9,13 +9,16 @@
 //! it goes and hides it while anything (a menu, a dialog) would cover it.
 //! It gets no IPC: the app's capabilities cover only its own pages.
 
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
 use mergetray_core::error::{ApiError, ApiErrorKind};
 use serde::Deserialize;
 use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse, WebviewBuilder};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl, Window};
 
 /// The one preview view; only one stream's tab shows at a time.
-const LABEL: &str = "preview";
+pub(crate) const LABEL: &str = "preview";
 const MAIN_WINDOW: &str = "main";
 
 /// Dedicated persistent `WKWebsiteDataStore` identifiers so previewed local
@@ -30,6 +33,7 @@ const DEBUG_DATA_STORE_ID: [u8; 16] = [
 
 /// Where the view goes: which window (`main`, or an undocked panel's), and
 /// where in it, in CSS pixels from the top-left corner of the window's page.
+/// [`place`] converts them to points at the app's zoom level.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Bounds {
@@ -60,7 +64,8 @@ pub(crate) async fn preview_view_open(
         let window = app
             .get_window(MAIN_WINDOW)
             .ok_or_else(|| ApiError::internal("The main window isn't open."))?;
-        let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url));
+        let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
+            .initialization_script_for_all_frames(crate::preview_canvas::helper()?);
         // Keep preview storage isolated from the main app's default webview data store.
         // `profile_identifier` requires macOS 14+ (WKWebsiteDataStore.dataStoreForIdentifier);
         // fall back to an ephemeral non-persistent store rather than wry's default-store fallback.
@@ -138,6 +143,62 @@ pub(crate) async fn preview_view_go(app: AppHandle, go: Go) -> Result<(), ApiErr
     view.eval(script).map_err(|error| failed(&error))
 }
 
+/// A colour from the interface's theme.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub(crate) struct Rgb {
+    red: u8,
+    green: u8,
+    blue: u8,
+}
+
+/// Fades a layer of `color` in over the page, or, with `None`, fades it out.
+/// The interface veils the page before hiding it under Dingus or a dialog,
+/// and lifts the veil once it shows the page again, so the page fades rather
+/// than blinking out. It's the page's own layer because a native view can't
+/// be faded from the interface.
+#[tauri::command]
+pub(crate) async fn preview_view_veil(app: AppHandle, color: Option<Rgb>) -> Result<(), ApiError> {
+    match app.get_webview(LABEL) {
+        Some(view) => view
+            .eval(veil_script(color))
+            .map_err(|error| failed(&error)),
+        None => Ok(()),
+    }
+}
+
+const VEIL: &str = r#"(() => {
+  const color = COLOR;
+  const id = "__mergetray_veil";
+  let veil = document.getElementById(id);
+  if (color === null) {
+    if (veil === null) return;
+    veil.style.opacity = "0";
+    setTimeout(() => {
+      if (veil.style.opacity === "0") veil.remove();
+    }, 200);
+    return;
+  }
+  if (veil === null) {
+    veil = document.createElement("div");
+    veil.id = id;
+    veil.setAttribute("aria-hidden", "true");
+    veil.style.cssText =
+      "position:fixed;inset:0;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity 150ms ease";
+    document.documentElement.appendChild(veil);
+    veil.getBoundingClientRect();
+  }
+  veil.style.background = color;
+  veil.style.opacity = "1";
+})()"#;
+
+fn veil_script(color: Option<Rgb>) -> String {
+    let color = color.map_or_else(
+        || "null".to_owned(),
+        |Rgb { red, green, blue }| format!("\"rgb({red}, {green}, {blue})\""),
+    );
+    VEIL.replace("COLOR", &color)
+}
+
 /// The page's address, including in-page routes (`pushState`). `None` when
 /// no view is open.
 #[tauri::command]
@@ -150,18 +211,63 @@ pub(crate) async fn preview_view_url(app: AppHandle) -> Result<Option<String>, A
     }
 }
 
+/// How long closing waits for the canvas's style writes to reach the file.
+const SAVE_WAIT: Duration = Duration::from_secs(2);
+
 /// Closes the view, ending its page. The next open starts a new one.
+/// The canvas first writes the style changes it was pausing on, since closing
+/// the view ends them.
 #[tauri::command]
 pub(crate) async fn preview_view_close(app: AppHandle) -> Result<(), ApiError> {
-    match app.get_webview(LABEL) {
-        Some(view) => view.close().map_err(|error| failed(&error)),
-        None => Ok(()),
+    let Some(view) = app.get_webview(LABEL) else {
+        return Ok(());
+    };
+    view.hide().map_err(|error| failed(&error))?;
+    let saving = view.clone();
+    let _waited = tauri::async_runtime::spawn_blocking(move || saved(&saving)).await;
+    view.close().map_err(|error| failed(&error))
+}
+
+/// Asks the canvas to write what's waiting until it says nothing is, or
+/// `SAVE_WAIT` passes. A page that isn't the canvas has nothing to write.
+fn saved(view: &Webview) {
+    let deadline = Instant::now() + SAVE_WAIT;
+    while Instant::now() < deadline {
+        let (tell, answer) = mpsc::channel();
+        let asked = view.eval_with_callback("window.mergetraySave?.() === true", move |said| {
+            let _sent = tell.send(said == "true");
+        });
+        if let Err(error) = asked {
+            tracing::warn!(%error, "could not ask the canvas to write its changes");
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match answer.recv_timeout(left) {
+            Ok(true) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(false) => return,
+            Err(_) => break,
+        }
+    }
+    tracing::warn!("closed the canvas before its style changes were written");
+}
+
+/// `bounds` in points: the page measures in CSS pixels, which the app's zoom
+/// scales, while the view is placed in the window's points.
+fn in_points(bounds: &Bounds, zoom: f64) -> Bounds {
+    Bounds {
+        window: bounds.window.clone(),
+        x: bounds.x * zoom,
+        y: bounds.y * zoom,
+        width: bounds.width * zoom,
+        height: bounds.height * zoom,
+        viewport_height: bounds.viewport_height * zoom,
     }
 }
 
 fn place(app: &AppHandle, view: &Webview, bounds: Option<&Bounds>) -> Result<(), ApiError> {
     match bounds {
         Some(bounds) => {
+            let bounds = &in_points(bounds, crate::zoom::current(app));
             if view.window().label() != bounds.window {
                 let window = app.get_window(&bounds.window).ok_or_else(|| {
                     ApiError::internal(format!("The window {} isn't open.", bounds.window))
@@ -297,10 +403,47 @@ mod tests {
     use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse};
 
     use super::{
-        DEBUG_DATA_STORE_ID, PreviewDataStore, RELEASE_DATA_STORE_ID, data_store_for_os,
-        draws_under_title_bar, new_window_decision, parse_macos_major_version, permission_decision,
-        space_above, web_address,
+        Bounds, DEBUG_DATA_STORE_ID, PreviewDataStore, RELEASE_DATA_STORE_ID, Rgb,
+        data_store_for_os, draws_under_title_bar, in_points, new_window_decision,
+        parse_macos_major_version, permission_decision, space_above, veil_script, web_address,
     };
+
+    #[test]
+    fn the_veil_fades_in_over_the_page_in_the_given_colour() {
+        let script = veil_script(Some(Rgb {
+            red: 20,
+            green: 20,
+            blue: 22,
+        }));
+        assert!(script.contains("const color = \"rgb(20, 20, 22)\";"));
+        assert!(script.contains("opacity 150ms"));
+    }
+
+    #[test]
+    fn lifting_the_veil_fades_it_out() {
+        assert!(veil_script(None).contains("const color = null;"));
+    }
+
+    #[test]
+    fn bounds_measured_in_a_zoomed_page_become_points() {
+        let bounds = Bounds {
+            window: "panel-2".to_owned(),
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+            viewport_height: 600.0,
+        };
+        let zoomed = in_points(&bounds, 1.5);
+        assert_eq!(zoomed.window, "panel-2");
+        assert!((zoomed.x - 15.0).abs() < f64::EPSILON);
+        assert!((zoomed.y - 30.0).abs() < f64::EPSILON);
+        assert!((zoomed.width - 450.0).abs() < f64::EPSILON);
+        assert!((zoomed.height - 300.0).abs() < f64::EPSILON);
+        assert!((zoomed.viewport_height - 900.0).abs() < f64::EPSILON);
+        let actual = in_points(&bounds, 1.0);
+        assert!((actual.width - 300.0).abs() < f64::EPSILON);
+    }
 
     #[test]
     fn only_the_main_window_draws_under_its_title_bar() {

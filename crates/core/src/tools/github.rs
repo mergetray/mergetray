@@ -1,21 +1,29 @@
 //! GitHub access through the `gh` CLI, which reuses the user's existing auth.
 
+pub mod parse;
+mod reference;
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{Debug, Write as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mergetray_types::domain::{
+    IssueComment, IssueRef, IssueSnapshot, MergeMethod, Reaction, RepoRef,
+};
+use mergetray_types::pulls::{
+    FoundPullRequest, ListedPullRequest, MergeSettings, OwnedPullRequestText, PullRequestProbe,
+    PullRequestSnapshot, PullRequestState, Viewer,
+};
+use mergetray_types::setup::{ToolAuthStatus, ToolSetupStatus};
+use mergetray_types::time::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use super::process::{Invocation, ToolError};
-use crate::domain::{IssueComment, IssueRef, IssueSnapshot, Reaction, RepoRef};
-use crate::pulls::{
-    FoundPullRequest, ListedPullRequest, MergeMethod, MergeSettings, OwnedPullRequestText,
-    PullRequestProbe, PullRequestSnapshot, PullRequestState, Viewer,
-};
-use crate::time::Timestamp;
+pub use reference::parse_reference;
+
+use super::process::{Cancellation, Invocation, ToolError};
 
 /// Why an external source could not be resolved.
 #[derive(Debug, thiserror::Error)]
@@ -384,10 +392,10 @@ pub trait GitHub: Send + Sync + Debug {
         })
     }
     /// Availability and sign-in state of the GitHub CLI backing this adapter.
-    fn cli_status(&self) -> crate::setup::ToolSetupStatus {
-        crate::setup::ToolSetupStatus {
+    fn cli_status(&self) -> ToolSetupStatus {
+        ToolSetupStatus {
             path: Some("/fake/gh".to_owned()),
-            auth: Some(crate::setup::ToolAuthStatus::SignedIn),
+            auth: Some(ToolAuthStatus::SignedIn),
         }
     }
 }
@@ -536,7 +544,7 @@ pub struct GhCli {
     /// When set, re-discovers `gh` through `path_env` and this login shell if
     /// the startup binary was missing or moved.
     discover_shell: Option<PathBuf>,
-    cancellation: crate::tools::process::Cancellation,
+    cancellation: Cancellation,
     api_cache: Arc<Mutex<ApiGetCache>>,
     rate_limit_cache: Arc<Mutex<Option<CachedRateLimit>>>,
 }
@@ -559,10 +567,7 @@ impl GhCli {
             let invocation = self
                 .invocation()?
                 .args(["api", "graphql", "-f"])
-                .arg(format!(
-                    "query={}",
-                    crate::pulls::parse::THREAD_COMMENTS_PAGE_QUERY
-                ))
+                .arg(format!("query={}", parse::THREAD_COMMENTS_PAGE_QUERY))
                 .args(["-f", &format!("id={thread_id}")])
                 .args(["-f", &format!("endCursor={cursor}")]);
             let response = self.graphql_json(&invocation, reference)?;
@@ -572,7 +577,7 @@ impl GhCli {
                 .ok_or_else(|| SourceError::Parse {
                     detail: format!("missing review thread {thread_id} in {reference}"),
                 })?;
-            next = crate::pulls::parse::append_thread_comments(snapshot, thread_id, node)
+            next = parse::append_thread_comments(snapshot, thread_id, node)
                 .map_err(|detail| SourceError::Parse { detail })?;
         }
         Ok(())
@@ -583,7 +588,7 @@ impl GhCli {
             exe: Arc::new(Mutex::new(exe)),
             path_env: Arc::new(Mutex::new(path_env)),
             discover_shell: None,
-            cancellation: crate::tools::process::Cancellation::default(),
+            cancellation: Cancellation::default(),
             api_cache: Arc::new(Mutex::new(ApiGetCache::default())),
             rate_limit_cache: Arc::new(Mutex::new(None)),
         }
@@ -596,7 +601,7 @@ impl GhCli {
             exe: Arc::new(Mutex::new(exe)),
             path_env: Arc::new(Mutex::new(path_env)),
             discover_shell: Some(shell),
-            cancellation: crate::tools::process::Cancellation::default(),
+            cancellation: Cancellation::default(),
             api_cache: Arc::new(Mutex::new(ApiGetCache::default())),
             rate_limit_cache: Arc::new(Mutex::new(None)),
         }
@@ -784,7 +789,7 @@ impl GhCli {
         }
         let query = format!(
             "query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{aliases}}}rateLimit{{remaining limit}}}}{}",
-            crate::pulls::parse::PULL_REQUEST_PROBE_FRAGMENT
+            parse::PULL_REQUEST_PROBE_FRAGMENT
         );
         let invocation = self
             .invocation()?
@@ -809,8 +814,8 @@ impl GhCli {
                 }
                 continue;
             }
-            let probe = crate::pulls::parse::probe(pr_value, viewer)
-                .map_err(|detail| SourceError::Parse { detail })?;
+            let probe =
+                parse::probe(pr_value, viewer).map_err(|detail| SourceError::Parse { detail })?;
             let _previous = results.insert(number, probe);
         }
         Ok(results)
@@ -1058,16 +1063,16 @@ impl GitHub for GhCli {
         self.cancellation.cancel();
     }
 
-    fn cli_status(&self) -> crate::setup::ToolSetupStatus {
+    fn cli_status(&self) -> ToolSetupStatus {
         let (exe, path_env) = self.resolve_exe();
         let Some(exe) = exe else {
-            return crate::setup::ToolSetupStatus {
+            return ToolSetupStatus {
                 path: None,
                 auth: None,
             };
         };
         let auth = check_gh_auth(&exe, &path_env, &self.cancellation);
-        crate::setup::ToolSetupStatus {
+        ToolSetupStatus {
             path: Some(exe.display().to_string()),
             auth: Some(auth),
         }
@@ -1240,7 +1245,7 @@ impl GitHub for GhCli {
                     .ok_or_else(|| SourceError::Parse {
                         detail: format!("missing sub-issue url in response for {reference}"),
                     })?;
-                children.push(crate::sources::parse_reference(url, None)?);
+                children.push(parse_reference(url, None)?);
             }
         }
         Ok(children)
@@ -1313,10 +1318,8 @@ impl GitHub for GhCli {
                 if collected.len() >= limit {
                     break;
                 }
-                collected.push(
-                    crate::pulls::parse::listing(node)
-                        .map_err(|detail| SourceError::Parse { detail })?,
-                );
+                collected
+                    .push(parse::listing(node).map_err(|detail| SourceError::Parse { detail })?);
             }
             let has_next_page = pull_requests
                 .pointer("/pageInfo/hasNextPage")
@@ -1509,12 +1512,12 @@ impl GitHub for GhCli {
         let invocation = self
             .invocation()?
             .args(["api", "graphql", "--paginate", "--slurp", "-f"])
-            .arg(format!("query={}", crate::pulls::parse::AUTO_MERGE_QUERY))
+            .arg(format!("query={}", parse::AUTO_MERGE_QUERY))
             .args(["-f", &format!("owner={}", repo.owner)])
             .args(["-f", &format!("name={}", repo.name)])
             .args(["-F", &format!("number={number}")]);
         let pages = self.graphql_pages(&invocation, &reference)?;
-        let id = crate::pulls::parse::auto_merge_id(&pages, head_sha)
+        let id = parse::auto_merge_id(&pages, head_sha)
             .map_err(|detail| SourceError::Parse { detail })?;
         // `gh pr merge --auto` merges immediately when GitHub considers a PR
         // mergeable, even with optional checks pending. Only enable auto-merge.
@@ -1851,17 +1854,17 @@ impl GitHub for GhCli {
         let invocation = self
             .invocation()?
             .args(["api", "graphql", "-f"])
-            .arg(format!("query={}", crate::pulls::parse::PULL_REQUEST_QUERY))
+            .arg(format!("query={}", parse::PULL_REQUEST_QUERY))
             .args(["-f", &format!("owner={}", repo.owner)])
             .args(["-f", &format!("name={}", repo.name)])
             .args(["-F", &format!("number={number}")]);
         let response = self.graphql_json(&invocation, &reference)?;
         let pull_request = graphql_pull_request(&response, &reference)?;
-        let mut snapshot = crate::pulls::parse::snapshot(pull_request, repo, viewer)
+        let mut snapshot = parse::snapshot(pull_request, repo, viewer)
             .map_err(|detail| SourceError::Parse { detail })?;
-        let mut next_cursor = crate::pulls::parse::review_threads_next_cursor(pull_request)
+        let mut next_cursor = parse::review_threads_next_cursor(pull_request)
             .map_err(|detail| SourceError::Parse { detail })?;
-        let mut comment_cursors = crate::pulls::parse::thread_comment_cursors(pull_request)
+        let mut comment_cursors = parse::thread_comment_cursors(pull_request)
             .map_err(|detail| SourceError::Parse { detail })?;
 
         for _ in 1..MAX_REVIEW_THREAD_PAGES {
@@ -1871,22 +1874,19 @@ impl GitHub for GhCli {
             let invocation = self
                 .invocation()?
                 .args(["api", "graphql", "-f"])
-                .arg(format!(
-                    "query={}",
-                    crate::pulls::parse::REVIEW_THREADS_PAGE_QUERY
-                ))
+                .arg(format!("query={}", parse::REVIEW_THREADS_PAGE_QUERY))
                 .args(["-f", &format!("owner={}", repo.owner)])
                 .args(["-f", &format!("name={}", repo.name)])
                 .args(["-F", &format!("number={number}")])
                 .args(["-f", &format!("endCursor={cursor}")]);
             let response = self.graphql_json(&invocation, &reference)?;
             let pull_request = graphql_pull_request(&response, &reference)?;
-            crate::pulls::parse::append_review_threads(&mut snapshot, pull_request)
+            parse::append_review_threads(&mut snapshot, pull_request)
                 .map_err(|detail| SourceError::Parse { detail })?;
-            next_cursor = crate::pulls::parse::review_threads_next_cursor(pull_request)
+            next_cursor = parse::review_threads_next_cursor(pull_request)
                 .map_err(|detail| SourceError::Parse { detail })?;
             comment_cursors.extend(
-                crate::pulls::parse::thread_comment_cursors(pull_request)
+                parse::thread_comment_cursors(pull_request)
                     .map_err(|detail| SourceError::Parse { detail })?,
             );
         }
@@ -2107,8 +2107,8 @@ fn classify_failure(reference: &str, source: ToolError) -> SourceError {
 fn check_gh_auth(
     exe: &std::path::Path,
     path_env: &str,
-    cancellation: &crate::tools::process::Cancellation,
-) -> crate::setup::ToolAuthStatus {
+    cancellation: &Cancellation,
+) -> ToolAuthStatus {
     let run = |args: &[&str]| {
         Invocation::new(exe, path_env)
             .args(args.iter().copied())
@@ -2117,20 +2117,20 @@ fn check_gh_auth(
             .output()
     };
     let Ok(mut output) = run(&["auth", "status", "--active", "--no-refresh"]) else {
-        return crate::setup::ToolAuthStatus::Unknown;
+        return ToolAuthStatus::Unknown;
     };
     if !output.success && output.stderr.to_ascii_lowercase().contains("unknown flag") {
         let Ok(fallback) = run(&["auth", "status"]) else {
-            return crate::setup::ToolAuthStatus::Unknown;
+            return ToolAuthStatus::Unknown;
         };
         output = fallback;
     }
     classify_gh_auth(output.success, &output.stdout, &output.stderr)
 }
 
-fn classify_gh_auth(success: bool, stdout: &str, stderr: &str) -> crate::setup::ToolAuthStatus {
+fn classify_gh_auth(success: bool, stdout: &str, stderr: &str) -> ToolAuthStatus {
     if success {
-        return crate::setup::ToolAuthStatus::SignedIn;
+        return ToolAuthStatus::SignedIn;
     }
     let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
     if combined.contains("not logged")
@@ -2139,15 +2139,15 @@ fn classify_gh_auth(success: bool, stdout: &str, stderr: &str) -> crate::setup::
         || combined.contains("token in") && combined.contains("invalid")
         || combined.contains("authentication")
     {
-        crate::setup::ToolAuthStatus::SignedOut
+        ToolAuthStatus::SignedOut
     } else {
-        crate::setup::ToolAuthStatus::Unknown
+        ToolAuthStatus::Unknown
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::write_executable;
 
     use serde_json::json;
 
@@ -2158,11 +2158,10 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             "#!/bin/sh\ncat > \"$0.body\"\nprintf 'Comment refused' >&2\nexit 7\n",
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").unwrap();
         let body = "🦀".repeat(65_000) + "\nReview: `value` $HOME\n";
@@ -2182,7 +2181,7 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.calls"
@@ -2211,7 +2210,6 @@ case "$mode:$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let cloned = gh.clone();
         let path = "repos/acme/widgets/releases?per_page=30";
@@ -2239,7 +2237,7 @@ esac
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 mode=$(cat "$0.mode")
@@ -2272,7 +2270,6 @@ case "$mode" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let path = "repos/acme/widgets/releases?per_page=30";
 
@@ -2317,7 +2314,7 @@ esac
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 case "$*" in
@@ -2327,7 +2324,6 @@ case "$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         let page = |head: &str, checks| {
@@ -2518,7 +2514,7 @@ esac
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let program = dir.join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "---" >> "$0.calls"
@@ -2555,7 +2551,6 @@ case "$mode:$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         Ok(program)
     }
 
@@ -2665,7 +2660,7 @@ esac
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.calls"
@@ -2696,7 +2691,6 @@ case "$1:$2:$mode" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let cloned = gh.clone();
         let calls_path = dir.path().join("gh.calls");
@@ -2788,7 +2782,7 @@ esac
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let program = dir.join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "---" >> "$0.calls"
@@ -2812,7 +2806,6 @@ case "$mode:$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         Ok(program)
     }
 
@@ -2896,7 +2889,7 @@ esac
         let program = dir.path().join("gh");
         let calls_path = dir.path().join("gh.calls");
         let mode_path = dir.path().join("gh.mode");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' "---" >> "$0.calls"
@@ -2918,7 +2911,6 @@ case "$mode" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program.clone()), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         let count_calls = || -> usize {
@@ -3002,7 +2994,7 @@ esac
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
         let calls_path = dir.path().join("gh.calls");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 for arg in "$@"; do
@@ -3011,7 +3003,6 @@ done
 printf '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}\n'
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         gh.resolve_review_thread(&repo, "@/etc/passwd")?;
@@ -3038,7 +3029,7 @@ printf '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}\n'
         let program = dir.path().join("gh");
         let args_path = dir.path().join("gh.args");
         let stdin_path = dir.path().join("gh.stdin");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 : > "$0.args"
@@ -3049,7 +3040,6 @@ cat > "$0.stdin"
 printf 'https://github.com/acme/widgets/pull/42\n'
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         let body = "--flag-like-body\n\nLine 2 with secret-details";
@@ -3090,7 +3080,7 @@ printf 'https://github.com/acme/widgets/pull/42\n'
         let program = dir.path().join("gh");
         let args_path = dir.path().join("gh.args");
         let stdin_path = dir.path().join("gh.stdin");
-        std::fs::write(
+        write_executable(
             &program,
             r#"#!/bin/sh
 : > "$0.args"
@@ -3108,7 +3098,6 @@ case "$*" in
 esac
 "#,
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
         let reply_id = gh.reply_to_review_thread(&repo, "PRRT_1", "@/etc/passwd\nLine 2")?;
@@ -3137,8 +3126,6 @@ esac
 
     #[test]
     fn gh_auth_classification_distinguishes_signed_out_from_network_errors() {
-        use crate::setup::ToolAuthStatus;
-
         assert_eq!(
             classify_gh_auth(true, "github.com\n  Logged in", ""),
             ToolAuthStatus::SignedIn
@@ -3170,16 +3157,12 @@ esac
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let program = dir.path().join("gh");
-        std::fs::write(
+        write_executable(
             &program,
             "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--no-refresh\" ]; then\n    echo 'unknown flag: --no-refresh' >&2\n    exit 1\n  fi\ndone\necho 'Logged in to github.com'\nexit 0\n",
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
-        assert_eq!(
-            gh.cli_status().auth,
-            Some(crate::setup::ToolAuthStatus::SignedIn)
-        );
+        assert_eq!(gh.cli_status().auth, Some(ToolAuthStatus::SignedIn));
         Ok(())
     }
 }

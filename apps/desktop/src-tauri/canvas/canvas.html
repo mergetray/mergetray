@@ -1,0 +1,1798 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Canvas</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --ground: #e9e9e7;
+        --dot: #cfcfcb;
+        --panel: #ffffff;
+        --thumb: #ffffff;
+        --component: #8a4bdb;
+        --edited: #c03d19;
+        --line: #d4d4d0;
+        --text: #1d1d1f;
+        --quiet: #5c5c62;
+        --on: #2f7df6;
+        font: 13px/1.4 system-ui, sans-serif;
+        color: var(--text);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ground: #1a1a1c;
+          --dot: #2c2c30;
+          --panel: #27272a;
+          --thumb: #3f3f45;
+          --component: #b892ff;
+          --edited: #f26c47;
+          --line: #3c3c41;
+          --text: #ececef;
+          --quiet: #a8a8b0;
+        }
+      }
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      html, body { height: 100%; margin: 0; overflow: hidden; overscroll-behavior: none; }
+      body { -webkit-user-select: none; user-select: none; }
+      #space {
+        position: fixed; inset: 0; overflow: hidden; cursor: grab; touch-action: none;
+        background: radial-gradient(circle, var(--dot) 1px, transparent 1.5px) 0 0 / 24px 24px var(--ground);
+      }
+      #space:not(.hand) { cursor: default; }
+      /* The same arrow as INSPECT_CURSOR in src/lib/previewCanvas.ts. */
+      #space.inspect { cursor: -webkit-image-set(url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 24 24' stroke-linejoin='round'%3E%3Cpath d='M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z' fill='%23fff' stroke='%23fff' stroke-width='4'/%3E%3Cpath d='M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z' fill='%23fff' stroke='%23111' stroke-width='1.8'/%3E%3C/svg%3E") 2x) 4 4, default; }
+      #space.panning { cursor: grabbing; }
+      /* Over everything while Z is held, so a click zooms even on a page in use. */
+      #loupe { position: absolute; inset: 0; }
+      #loupe.in { cursor: zoom-in; }
+      #loupe.out { cursor: zoom-out; }
+      #frame { position: absolute; top: 0; left: 0; transform-origin: 0 0; background: #fff; }
+      #frame.glide { transition: transform 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+      #frame::after {
+        content: ""; position: absolute; inset: 0; pointer-events: none;
+        outline: calc(1px / var(--zoom)) solid var(--line);
+      }
+      /* Responsive: the page is the canvas, so it has no edge of its own and no zoom. */
+      .locked #frame:not(.active)::after { outline: 0; }
+      .locked #zoom { display: none; }
+      #frame.active::after { outline: calc(3px / var(--zoom)) solid var(--on); }
+      iframe { display: block; width: 100%; height: 100%; border: 0; }
+      #shield { position: absolute; inset: 0; }
+      #frame.active #shield, #frame.using #shield { display: none; }
+      /* Inspect's outlines, over the page and clipped to it. They lie outside
+         the zoomed frame: a web view enlarges what's in there, and blurs it. */
+      #marks { position: absolute; top: 0; left: 0; overflow: hidden; pointer-events: none; }
+      .mark { position: absolute; top: 0; left: 0; border: 1.5px solid var(--on); }
+      #selected { border-width: 2.5px; }
+      /* Its margin and padding, in the colors they have in the properties. */
+      .band { position: absolute; top: 0; left: 0; background: color-mix(in srgb, var(--band) 35%, transparent); }
+      .band.strong { background: color-mix(in srgb, var(--band) 65%, transparent); }
+      .band.margin { --band: #f5a524; }
+      .band.padding { --band: #30a46c; }
+      /* What's inside the selected element but sticks out of it. */
+      #spill {
+        position: absolute; top: 0; left: 0; opacity: 0.8;
+        border: 1.5px dashed var(--on); background: color-mix(in srgb, var(--on) 8%, transparent);
+      }
+      .mark span {
+        position: absolute; left: -1.5px; bottom: 100%;
+        padding: 1px 6px; white-space: nowrap; font-size: 11px; border-radius: 3px 3px 0 0;
+        background: var(--on); color: #fff; font-variant-numeric: tabular-nums;
+      }
+      /* No room above it: the name goes inside. */
+      .mark.low span { bottom: auto; top: 0; border-radius: 0 0 3px 0; }
+      #bar {
+        position: fixed; z-index: 2; display: flex; align-items: center; gap: 8px;
+        padding: 5px 8px; white-space: nowrap; cursor: grab;
+        background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+        box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
+      }
+      #bar.dragging { cursor: grabbing; }
+      #grip {
+        align-self: stretch; width: 8px;
+        background: radial-gradient(circle, var(--quiet) 1px, transparent 1.5px) 0 50% / 4px 5px;
+      }
+      #bar button { cursor: default; }
+      #extent, #size { display: flex; align-items: center; gap: 6px; }
+      #size-name { min-width: 72px; text-align: left; font-variant-numeric: tabular-nums; }
+      /* As wide as its longest name needs. The numbers line up on their ×. */
+      #sizes { width: max-content; min-width: 190px; }
+      #sizes button { height: 30px; padding: 0 10px 0 8px; white-space: nowrap; }
+      #sizes span { padding-right: 28px; }
+      #sizes kbd { display: grid; grid-template-columns: 4ch 1.6ch 4ch; font-size: 12px; font-variant-numeric: tabular-nums; text-align: center; }
+      #sizes kbd i { font-style: normal; text-align: right; }
+      #sizes kbd i:last-child { text-align: left; }
+      #sizes kbd i:only-child { grid-column: 1 / -1; text-align: right; }
+      #sizes button[aria-checked="true"] kbd { color: var(--text); }
+      /* As wide for either name, so the bar doesn't jump. */
+      #extent-name { min-width: 62px; text-align: left; }
+      /* A narrow tab keeps the icon and drops the name. */
+      @media (max-width: 560px) { #extent-name { display: none; } }
+      #devices { position: relative; display: flex; padding: 2px; border-radius: 8px; background: var(--ground); }
+      /* The part that slides under the one that's on. */
+      #devices::before {
+        content: ""; position: absolute; top: 2px; bottom: 2px; left: 2px; width: 30px;
+        border-radius: 6px; background: var(--thumb); box-shadow: 0 1px 3px rgb(0 0 0 / 0.2);
+        transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      }
+      #devices:has([value="tablet"]:checked)::before { transform: translateX(30px); }
+      #devices:has([value="mobile"]:checked)::before { transform: translateX(60px); }
+      #devices label {
+        position: relative; display: grid; place-items: center; width: 30px; height: 24px;
+        border-radius: 6px; color: var(--quiet); cursor: default;
+      }
+      #devices label:hover, #devices label:has(:checked) { color: var(--text); }
+      #devices label:has(:focus-visible) { outline: 2px solid var(--on); }
+      #devices input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: default; }
+      #bar #devices svg { width: 15px; height: 15px; }
+      #bar.full #extent svg[data-extent="viewport"], #bar:not(.full) #extent svg[data-extent="full"] { display: none; }
+      button {
+        font: inherit; color: inherit; background: transparent; border: 0; border-radius: 6px;
+        padding: 3px 8px; min-height: 26px;
+      }
+      button:hover { background: var(--ground); }
+      button[aria-pressed="true"] { background: var(--on); color: #fff; }
+      :focus-visible { outline: 2px solid var(--on); outline-offset: 1px; }
+      #zoom {
+        display: flex; align-items: center; justify-content: flex-end; gap: 4px;
+        min-width: 62px; font-variant-numeric: tabular-nums;
+      }
+      #bar svg, .menu svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.5; }
+      #bar button[aria-expanded="true"] { background: var(--ground); }
+      .menu {
+        position: fixed; z-index: 3; width: 200px; padding: 6px; cursor: default;
+        background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+        box-shadow: 0 8px 28px rgb(0 0 0 / 0.22);
+      }
+      #zooms input {
+        display: block; width: 100%; padding: 4px 8px; font: inherit; color: inherit;
+        background: var(--ground); border: 1px solid var(--line); border-radius: 6px;
+        -webkit-user-select: text; user-select: text; font-variant-numeric: tabular-nums;
+      }
+      .menu hr { margin: 6px -6px; border: 0; border-top: 1px solid var(--line); }
+      .menu button { display: flex; justify-content: space-between; width: 100%; text-align: left; }
+      .menu button:focus { background: var(--ground); outline: none; }
+      .menu button:disabled { opacity: 0.4; pointer-events: none; }
+      .menu kbd { font: inherit; color: var(--quiet); }
+      #bar svg.icon, .menu svg.icon {
+        width: 16px; height: 16px; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+      }
+      #tool { display: flex; align-items: center; gap: 5px; }
+      #bar #tool { background: var(--on); color: #fff; }
+      #tool svg[data-tool]:not(.on) { display: none; }
+      .choices { width: 160px; }
+      .choices button { align-items: center; justify-content: flex-start; gap: 8px; }
+      .choices span { flex: 1; }
+      .choices button:not([aria-checked="true"]) .tick { visibility: hidden; }
+      /* Beside the page while an element is selected: the layers, and its properties. */
+      .side {
+        --row: 28px; --step: 14px; --ease: cubic-bezier(0.2, 0.9, 0.25, 1);
+        position: fixed; z-index: 1; left: 12px; top: 12px; bottom: 12px;
+        width: min(var(--wide, 272px), calc(50vw - 18px)); display: flex; flex-direction: column; overflow: hidden;
+        background: color-mix(in srgb, var(--panel) 86%, transparent);
+        -webkit-backdrop-filter: blur(28px) saturate(1.8); backdrop-filter: blur(28px) saturate(1.8);
+        border: 1px solid color-mix(in srgb, var(--text) 10%, transparent); border-radius: 14px;
+        box-shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 12px 40px rgb(0 0 0 / 0.16),
+          inset 0 1px 0 color-mix(in srgb, #fff 14%, transparent);
+        transition: transform 420ms var(--ease), opacity 220ms ease-out, visibility 0s;
+      }
+      .side.away {
+        transform: translateX(calc(-100% - 24px)); opacity: 0; visibility: hidden;
+        transition: transform 300ms cubic-bezier(0.5, 0, 0.8, 0.3), opacity 240ms ease-in, visibility 0s 300ms;
+      }
+      /* Its right edge drags. The line shows once the mouse has settled on it. */
+      .edge { position: absolute; z-index: 1; top: 0; bottom: 0; right: 0; width: 7px; cursor: col-resize; outline: none; }
+      .edge::after {
+        content: ""; position: absolute; top: 14px; bottom: 14px; right: 0; width: 3px; border-radius: 3px 0 0 3px;
+        background: var(--on); opacity: 0; transition: opacity 160ms;
+      }
+      .edge:hover::after { opacity: 1; transition-delay: 80ms; }
+      .edge:focus-visible::after, .resizing .edge::after { opacity: 1; }
+      .resizing * { cursor: col-resize !important; }
+      .sliding * { cursor: ew-resize !important; }
+      .side header { display: flex; align-items: center; gap: 2px; padding: 10px 8px 6px 16px; }
+      .side h2 { flex: 1; margin: 0; font-size: 13px; font-weight: 600; letter-spacing: -0.005em; }
+      .side header button {
+        display: grid; place-items: center; width: 26px; height: 26px; min-height: 0; padding: 0; color: var(--quiet);
+      }
+      .side header button:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+      .side svg {
+        flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor;
+        stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round;
+      }
+      #tree {
+        position: relative; flex: 1; overflow: auto; overscroll-behavior: contain; outline: none;
+        padding: 0 0 12px; scrollbar-width: none;
+        -webkit-mask-image: linear-gradient(transparent, #000 10px calc(100% - 22px), transparent);
+        mask-image: linear-gradient(transparent, #000 10px calc(100% - 22px), transparent);
+      }
+      #tree::-webkit-scrollbar { display: none; }
+      #rows { position: relative; min-width: 100%; margin-top: 8px; }
+      .row {
+        position: absolute; top: 0; left: 8px; right: 8px; height: var(--row); border-radius: 7px;
+        display: flex; align-items: center; gap: 7px; padding-right: 10px; white-space: nowrap;
+        transition: transform 260ms var(--ease);
+      }
+      .row .in { flex: none; width: calc(var(--depth) * var(--step) + 4px); }
+      /* A thin line down from the middle of each open arrow around this row:
+         4px of space, the 7px gap, and half the arrow's 14px, less half a line. */
+      .row::after {
+        content: ""; position: absolute; top: 0; bottom: 0; left: 17.5px; pointer-events: none;
+        width: calc(var(--depth) * var(--step));
+        background: repeating-linear-gradient(to right,
+          color-mix(in srgb, var(--text) 11%, transparent) 0 1px, transparent 1px var(--step));
+      }
+      .row .turn { display: grid; place-items: center; align-self: stretch; width: 14px; margin-right: -4px; color: var(--quiet); opacity: 0.75; }
+      .row .turn svg { width: 9px; height: 9px; stroke-width: 1.5; transition: transform 220ms var(--ease); }
+      .row .turn:hover { opacity: 1; color: var(--text); }
+      .row[aria-expanded="true"] .turn svg { transform: rotate(90deg); }
+      .row:not([aria-expanded]) .turn svg { display: none; }
+      .row .kind { display: grid; color: var(--quiet); transition: color 140ms; }
+      .row[data-kind="component"] .kind, .row[data-kind="component"] b { color: var(--component); }
+      .row b { font-weight: 450; }
+      .row i { flex: 1; overflow: hidden; text-overflow: ellipsis; font-style: normal; color: var(--quiet); font-size: 12px; }
+      .row.unseen > :not(.dot) { opacity: 0.45; }
+      /* What's changed: solid on the element itself, lighter on all it's in. */
+      .row .dot {
+        position: sticky; right: 9px; flex: none; width: 7px; height: 7px; margin: 0 9px 0 auto; border-radius: 50%;
+        background: var(--edited); opacity: 0; transform: scale(0.2);
+        transition: opacity 200ms, transform 320ms cubic-bezier(0.3, 1.6, 0.5, 1);
+      }
+      .row .dot[data-edit="within"] { opacity: 0.38; transform: scale(0.86); }
+      .row .dot[data-edit="own"] { opacity: 1; transform: none; }
+      .row::before {
+        content: ""; position: absolute; inset: 1px 0; border-radius: 7px; pointer-events: none;
+        box-shadow: inset 0 0 0 1.5px var(--on); opacity: 0; transition: opacity 120ms;
+      }
+      .row.over::before { opacity: 0.85; }
+      .row[aria-selected="true"] .kind { color: var(--on); }
+      .row[aria-selected="true"] b { font-weight: 600; }
+      /* Under the rows: the selected one, and what's inside it. They slide. */
+      #pill, #kin {
+        position: absolute; top: 0; left: 8px; right: 8px; height: var(--row);
+        transition: transform 300ms var(--ease), height 260ms var(--ease), opacity 160ms;
+      }
+      #pill { border-radius: 7px; background: color-mix(in srgb, var(--on) 20%, transparent); }
+      #pill.within { opacity: 0.5; }
+      #kin { border-radius: 7px; background: color-mix(in srgb, var(--on) 7%, transparent); }
+      #tree:focus-visible #pill { box-shadow: inset 0 0 0 1.5px var(--on); }
+      #bar.glide { transition: left 420ms cubic-bezier(0.2, 0.9, 0.25, 1); }
+      #frame.glide.slow { transition-duration: 420ms; }
+      #note {
+        position: fixed; inset: 0; z-index: 1; margin: auto; width: max-content; height: max-content;
+        max-width: 340px; padding: 12px 16px; text-align: center;
+        background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+      }
+      @media (prefers-reduced-motion: reduce) { #frame.glide, #frame.glide.slow, #devices::before, #bar.glide, .side, .side * { transition: none; } }
+    </style>
+    <link rel="stylesheet" href="/properties.css" />
+    <script src="/edits.js"></script>
+    <script src="/properties.js"></script>
+  </head>
+  <body>
+    <div id="space">
+      <div id="frame">
+        <iframe id="page" name="mergetray-canvas" title="Page"></iframe>
+        <div id="shield"></div>
+      </div>
+      <div id="marks">
+        <div id="bands"></div>
+        <div class="mark" id="over" hidden><span></span></div>
+        <div id="spill" hidden></div>
+        <div class="mark" id="selected" hidden><span></span></div>
+      </div>
+      <div id="loupe" hidden></div>
+    </div>
+    <div id="bar" role="toolbar" aria-label="Canvas">
+      <span id="grip" title="Drag to move" aria-hidden="true"></span>
+      <button type="button" id="tool" aria-haspopup="menu" aria-expanded="false" aria-controls="tools">
+        <svg class="icon" data-tool="inspect" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z" /></svg>
+        <svg class="icon" data-tool="hand" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0M14 10V4a2 2 0 0 0-4 0v2M10 10.5V6a2 2 0 0 0-4 0v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-6-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></svg>
+        <svg class="icon" data-tool="navigate" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 2.5v16.2l3.9-3.7 2.5 5.9 2.7-1.150-2.5-5.850H18z" /></svg>
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>
+      </button>
+      <button type="button" id="extent" aria-haspopup="menu" aria-expanded="false" aria-controls="extents">
+        <svg class="icon" data-extent="viewport" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5.5" width="18" height="13" rx="2" /><path d="M3 9.5h18" /></svg>
+        <svg class="icon" data-extent="full" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2" /><path d="M6 6h12M9.5 10h5M9.5 13.5h5M9.5 17h3" /></svg>
+        <span id="extent-name"></span>
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>
+      </button>
+      <div id="devices" role="radiogroup" aria-label="Device">
+        <label title="Desktop">
+          <input type="radio" name="device" value="desktop" aria-label="Desktop" />
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.25" y="2" width="13.5" height="9" rx="1.25" /><path d="M5 13.75h6M8 11v2.75" /></svg>
+        </label>
+        <label title="Tablet">
+          <input type="radio" name="device" value="tablet" aria-label="Tablet" />
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="3" width="12.5" height="10" rx="1.5" /><path d="M12.25 7v2" /></svg>
+        </label>
+        <label title="Mobile">
+          <input type="radio" name="device" value="mobile" aria-label="Mobile" />
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="1.25" width="7" height="13.5" rx="1.75" /><path d="M7 3.25h2M6.75 12.75h2.5" /></svg>
+        </label>
+      </div>
+      <button type="button" id="size" aria-haspopup="menu" aria-expanded="false" aria-controls="sizes">
+        <span id="size-name"></span>
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>
+      </button>
+      <button type="button" id="zoom" aria-haspopup="true" aria-expanded="false" aria-controls="zooms" title="Zoom (or hold Z and click; with Option to zoom out)">
+        <span id="percent">100%</span>
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>
+      </button>
+    </div>
+    <aside id="layers" class="side away" aria-label="Layers">
+      <header>
+        <h2>Layers</h2>
+        <button type="button" id="collapse" title="Collapse layers" aria-label="Collapse layers"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h6M2.5 8h6M2.5 12h6M11 3.5l1.75 2 1.75-2M11 12.5l1.75-2 1.75 2" /></svg></button>
+        <button type="button" id="shut" title="Clear the selection (Esc)" aria-label="Clear the selection"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7" /></svg></button>
+      </header>
+      <div id="tree" role="tree" aria-label="Layers" tabindex="0"><div id="rows"><div id="kin"></div><div id="pill"></div></div></div>
+      <div class="edge" role="separator" aria-orientation="vertical" aria-label="Layers width" tabindex="0" title="Drag to resize, double-click to reset"></div>
+    </aside>
+    <aside id="properties" class="side away" aria-label="Properties">
+      <header>
+        <h2 id="what"></h2>
+        <button type="button" id="undo-all" title="Put back everything changed on this element" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3 2.5 6l3 3M2.5 6h7a4 4 0 0 1 0 8H7" /></svg>Reset</button>
+      </header>
+      <div id="sections"></div>
+      <p id="unwritten" role="status" hidden></p>
+      <div class="edge" role="separator" aria-orientation="vertical" aria-label="Properties width" tabindex="0" title="Drag to resize, double-click to reset"></div>
+    </aside>
+    <datalist id="fonts"></datalist>
+    <div id="picker" class="menu" role="dialog" aria-label="Color" hidden>
+      <div id="plane" role="application" aria-label="Shade: arrow keys change it" tabindex="0"><span class="dot"></span></div>
+      <div id="hue" class="slide" role="slider" aria-label="Hue" aria-valuemin="0" aria-valuemax="360" tabindex="0"><span class="dot"></span></div>
+      <div id="alpha" class="slide" role="slider" aria-label="Opacity" aria-valuemin="0" aria-valuemax="100" tabindex="0"><span class="dot"></span></div>
+      <div id="used"></div>
+    </div>
+    <div id="extents" class="menu choices" role="menu" aria-label="How much of the page to show" hidden>
+      <button type="button" role="menuitemradio" data-extent="viewport" title="One screen of the page. Hold Shift to scroll it">
+        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5.5" width="18" height="13" rx="2" /><path d="M3 9.5h18" /></svg>
+        <span>Viewport</span>
+      </button>
+      <button type="button" role="menuitemradio" data-extent="full" title="The page's whole height">
+        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2" /><path d="M6 6h12M9.5 10h5M9.5 13.5h5M9.5 17h3" /></svg>
+        <span>Full frame</span>
+      </button>
+    </div>
+    <div id="sizes" class="menu choices" role="menu" aria-label="Size" hidden></div>
+    <div id="tools" class="menu choices" role="menu" aria-label="Tool" hidden>
+      <button type="button" role="menuitemradio" data-tool="inspect" title="Point at an element to see it, click to select it. Hold Shift to use the page">
+        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z" /></svg>
+        <span>Inspect</span> <kbd>V</kbd>
+      </button>
+      <button type="button" role="menuitemradio" data-tool="hand" title="Drag to move around the canvas">
+        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0M14 10V4a2 2 0 0 0-4 0v2M10 10.5V6a2 2 0 0 0-4 0v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-6-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></svg>
+        <span>Hand</span> <kbd>H</kbd>
+      </button>
+      <button type="button" role="menuitemradio" data-tool="navigate" title="Click, type and scroll in the page">
+        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 2.5v16.2l3.9-3.7 2.5 5.9 2.7-1.150-2.5-5.850H18z" /></svg>
+        <span>Navigate</span> <kbd>N</kbd>
+      </button>
+    </div>
+    <div id="zooms" class="menu" role="group" aria-label="Zoom" hidden>
+      <input id="amount" aria-label="Zoom amount" autocomplete="off" spellcheck="false" />
+      <hr />
+      <button type="button" data-zoom="in">Zoom in <kbd>⌘+</kbd></button>
+      <button type="button" data-zoom="out">Zoom out <kbd>⌘−</kbd></button>
+      <button type="button" data-zoom="fit">Zoom to fit <kbd>⇧1</kbd></button>
+      <button type="button" data-zoom="selection">Fit selection <kbd>⇧2</kbd></button>
+      <button type="button" data-zoom="0.5">Zoom to 50%</button>
+      <button type="button" data-zoom="1">Zoom to 100% <kbd>⌘0</kbd></button>
+      <button type="button" data-zoom="2">Zoom to 200%</button>
+    </div>
+    <p id="note" role="status" hidden>This page didn't load on the canvas. It may not allow being embedded.</p>
+    <script>
+      (() => {
+        // What the helper in the page signs its messages with, and what the app
+        // asks for with each request. The helper, which the app runs here
+        // first, hands it over; without it, the canvas trusts nothing.
+        const KEY = typeof window.mergetrayCanvasKey === "string" ? window.mergetrayCanvasKey : null;
+        const HEADERS = { "X-Canvas": "1", "X-Canvas-Key": KEY ?? "" };
+        // The site of the page in the frame, as its helper last said. What the
+        // canvas tells the page goes only there, not to whatever the frame
+        // shows by the time it arrives.
+        let pageOrigin = null;
+        const edits = createEdits();
+        const toPage = (message) =>
+          pageOrigin && page.contentWindow.postMessage({ canvas: true, ...message, edit: edits.ask(message) }, pageOrigin);
+        // The sizes each device comes in. The first is the one it starts at.
+        const SIZES = {
+          desktop: [
+            ["MacBook Air", 1280, 832],
+            ["Desktop", 1440, 1024],
+            ["MacBook Pro 14″", 1512, 982],
+            ["MacBook Pro 16″", 1728, 1117],
+            ["Full HD", 1920, 1080],
+          ],
+          tablet: [
+            ["Tablet", 768, 1024],
+            ["iPad mini", 744, 1133],
+            ["iPad", 820, 1180],
+            ["iPad Pro 11″", 834, 1194],
+            ["iPad Pro 13″", 1032, 1376],
+          ],
+          mobile: [
+            ["iPhone 16", 393, 852],
+            ["iPhone 16 Pro", 402, 874],
+            ["iPhone 16 Pro Max", 440, 956],
+            ["iPhone SE", 375, 667],
+            ["Android", 412, 917],
+          ],
+        };
+        const RESPONSIVE = "Responsive"; // as big as the canvas, at 100%
+        const MARGIN = 12;
+        const MORPH = 520; // ms
+        const $ = (id) => document.getElementById(id);
+        const [space, frame, page, bar] = ["space", "frame", "page", "bar"].map($);
+        const [layers, properties, tree, rows] = ["layers", "properties", "tree", "rows"].map($);
+
+        // What's shown lives in the address, so a reload keeps it and the app can read it.
+        const asked = new URLSearchParams(location.hash.slice(1));
+        const state = {
+          page: asked.get("page") ?? "",
+          viewport: asked.get("viewport") in SIZES ? asked.get("viewport") : "desktop",
+          full: asked.get("full") === "1",
+          stream: asked.get("stream") ?? "",
+        };
+        const save = () => {
+          const next = new URLSearchParams({ page: state.page, viewport: state.viewport });
+          if (state.full) next.set("full", "1");
+          if (Object.keys(picked).length) next.set("sizes", JSON.stringify(picked));
+          // The zoom, and the spot on the page in the middle. Fitted needs neither.
+          if (!fitted) next.set("at", [view.zoom, ...middle()].map((each) => Number(each.toFixed(4))).join());
+          if (state.stream) next.set("stream", state.stream);
+          history.replaceState(null, "", `#${next}`);
+        };
+
+        const view = { x: 0, y: 0, zoom: 1 };
+        // inspect: points at the page, which doesn't react. hand: moves the
+        // canvas. navigate: the page has the mouse and keyboard.
+        const TOOLS = { inspect: "Inspect (V)", hand: "Hand (H)", navigate: "Navigate (N)" };
+        let tool = "navigate";
+        let before = "hand"; // what Esc goes back to from navigating
+        let zooming = false; // while Z is held
+        let using = false; // while Shift is held with Inspect: the page has the mouse
+        let fitted = true; // until the person moves the canvas themselves
+        let height = 0; // the whole page's, as it reports it
+        let ready = false;
+
+        // The size picked for each device, by name.
+        const picked = {};
+        try {
+          Object.assign(picked, JSON.parse(asked.get("sizes")));
+        } catch {
+          // Unreadable: each device starts at its first size.
+        }
+        // Desktop starts as big as the canvas, until another size is picked.
+        // A whole page has no screen to fill, so there it needs a width.
+        const responsive = () =>
+          state.viewport === "desktop" && !state.full && !SIZES.desktop.some(([name]) => name === picked.desktop);
+        const middle = () => [(innerWidth / 2 - view.x) / view.zoom, (innerHeight / 2 - view.y) / view.zoom];
+        // Where the canvas was left, until it's moved from there.
+        let left = /^[\d.]+(,-?[\d.]+){2}$/.test(asked.get("at") ?? "") ? { at: asked.get("at").split(",").map(Number) } : null;
+        let saving = 0;
+        const preset = () => {
+          const sizes = SIZES[state.viewport];
+          return sizes.find(([name]) => name === picked[state.viewport]) ?? sizes[0];
+        };
+        const size = () => {
+          if (responsive()) return [innerWidth, innerHeight];
+          const [, width, screen] = preset();
+          return [width, state.full ? Math.max(screen, height) : screen];
+        };
+        const tellFull = () => toPage({ type: "full", height: state.full ? preset()[2] : 0 });
+        // The frame on its way to another size. Its real size moves too, not
+        // only its scale, so the page flows through its layouts on the way.
+        let morphing = null;
+        /** The frame as it is right now: its place, its scale, and its size. */
+        const shape = () => {
+          const { x, y, width } = frame.getBoundingClientRect();
+          const wide = Number.parseFloat(frame.style.width);
+          return { x, y, zoom: width / wide, width: wide, tall: Number.parseFloat(frame.style.height) };
+        };
+        function paint({ x, y, zoom, width, tall }) {
+          frame.style.width = `${width}px`;
+          frame.style.height = `${tall}px`;
+          frame.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+          frame.style.setProperty("--zoom", zoom);
+        }
+        /** Makes a change to the size, and moves the frame there in one go. */
+        function morph(change) {
+          const from = shape();
+          const started = performance.now();
+          const mine = {};
+          morphing = matchMedia("(prefers-reduced-motion: reduce)").matches ? null : mine;
+          change();
+          if (!morphing) return;
+          frame.classList.remove("glide");
+          const step = (now) => {
+            if (morphing !== mine) return; // another one took over
+            const past = Math.min(1, Math.max(0, now - started) / MORPH);
+            if (past === 1) {
+              morphing = null;
+              draw();
+              return place();
+            }
+            const part = (1 - Math.cos(Math.PI * past)) / 2;
+            const between = (one, other) => one + (other - one) * part;
+            // Where it's going may change on the way, as when the page's
+            // height comes in, so it's read again each time.
+            const [width, tall] = size();
+            const next = between(from.width, width);
+            const zoom = between(from.width * from.zoom, width * view.zoom) / next;
+            paint({
+              x: between(from.x, view.x),
+              y: between(from.y, view.y),
+              zoom,
+              width: next,
+              tall: between(from.tall * from.zoom, tall * view.zoom) / zoom,
+            });
+            drawMarks();
+            requestAnimationFrame(step);
+          };
+          paint(from);
+          requestAnimationFrame(step);
+        }
+        function draw() {
+          const [width, tall] = size();
+          document.body.classList.toggle("locked", responsive());
+          if (!morphing) {
+            frame.style.width = `${width}px`;
+            frame.style.height = `${tall}px`;
+          }
+          frame.classList.toggle("active", tool === "navigate");
+          page.inert = tool === "hand";
+          // Inspect has to find elements in the page, which it can't in an
+          // inert one. The shield keeps the mouse out; this, the Tab key.
+          page.tabIndex = tool === "navigate" ? 0 : -1;
+          drawMarks();
+          lookSoon();
+          bar.classList.toggle("full", state.full);
+          $("devices").querySelector(`[value="${state.viewport}"]`).checked = true;
+          drawSizes();
+          $("extent-name").textContent = state.full ? "Full frame" : "Viewport";
+          $("extent").title = state.full
+            ? "Showing the page's whole height"
+            : "Showing one screen of the page";
+          space.classList.toggle("hand", tool === "hand");
+          space.classList.toggle("inspect", tool === "inspect");
+          for (const icon of $("tool").querySelectorAll("[data-tool]"))
+            icon.classList.toggle("on", icon.dataset.tool === tool);
+          for (const item of $("tools").children)
+            item.setAttribute("aria-checked", String(item.dataset.tool === tool));
+          for (const item of $("extents").children)
+            item.setAttribute("aria-checked", String((item.dataset.extent === "full") === state.full));
+          $("tool").setAttribute("aria-label", TOOLS[tool]);
+          $("tool").title = TOOLS[tool];
+        }
+        /** The size select: what the device comes in, or only its widths for a whole page. */
+        function drawSizes() {
+          const fills = responsive();
+          const [name, width, screen] = preset();
+          $("size-name").textContent = fills ? RESPONSIVE : state.full ? String(width) : `${width} × ${screen}`;
+          $("size").title = fills ? "Fills the canvas at 100%" : state.full ? `${name} width` : name;
+          const now = `${state.viewport} ${state.full} ${fills || name}`;
+          if ($("sizes").dataset.shows === now) return;
+          $("sizes").dataset.shows = now;
+          const items = SIZES[state.viewport].map(([each, wide, tall]) => [each, state.full ? [wide] : [wide, tall]]);
+          if (state.viewport === "desktop" && !state.full) items.unshift([RESPONSIVE, []]);
+          $("sizes").replaceChildren(
+            ...items.flatMap(([each, sides]) => {
+              const item = $("extents").querySelector("button").cloneNode(true);
+              item.removeAttribute("title");
+              delete item.dataset.extent;
+              item.dataset.size = each;
+              item.setAttribute("aria-checked", String(each === (fills ? RESPONSIVE : name)));
+              item.querySelector(".icon").remove();
+              item.querySelector("span").textContent = each;
+              // A size of its own making, so it's apart from the fixed ones.
+              if (each === RESPONSIVE) return [item, document.createElement("hr")];
+              const numbers = document.createElement("kbd");
+              numbers.append(...sides.map((side) => Object.assign(document.createElement("i"), { textContent: side })));
+              if (sides.length > 1) numbers.firstChild.after("×");
+              item.append(numbers);
+              return item;
+            }),
+          );
+        }
+        function place(glide = false) {
+          // Responsive is locked to the canvas: nothing moves or zooms it.
+          if (responsive()) {
+            fitted = true;
+            Object.assign(view, { x: 0, y: 0, zoom: 1 });
+          }
+          if (!morphing) {
+            frame.classList.toggle("glide", glide);
+            frame.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`;
+            frame.style.setProperty("--zoom", view.zoom);
+          }
+          if (left && (view.x !== left.x || view.y !== left.y || view.zoom !== left.at[0])) left = null;
+          clearTimeout(saving);
+          saving = setTimeout(save, 250);
+          const before = $("percent").textContent;
+          $("percent").textContent = `${Math.round(view.zoom * 100)}%`;
+          // Keep the open menu's amount current, unless it's being typed in.
+          if (!$("zooms").hidden && $("amount").value === before) showAmount();
+          drawMarks();
+          lookSoon(); // something else may be under a still mouse now
+        }
+        // The room the panels take on each side, unless there's too little to
+        // share. Then they lie over the page, the properties first.
+        const asides = () => {
+          if (layers.classList.contains("away")) return { left: 0, right: 0 };
+          const left = layers.offsetWidth + MARGIN;
+          const right = properties.offsetWidth + MARGIN;
+          if (innerWidth - left - right >= 320) return { left, right };
+          return { left: innerWidth - left >= 320 ? left : 0, right: 0 };
+        };
+        /** Puts the canvas back where it was left. */
+        function putBack() {
+          const [zoom, x, y] = left.at;
+          view.zoom = Math.min(4, Math.max(0.02, zoom));
+          left = { at: [view.zoom, x, y], x: innerWidth / 2 - x * view.zoom, y: innerHeight / 2 - y * view.zoom };
+          view.x = left.x;
+          view.y = left.y;
+          fitted = false;
+          place();
+        }
+        function fit(glide = true) {
+          const [width, tall] = size();
+          const { left, right } = asides();
+          const room = innerWidth - left - right;
+          fitted = true;
+          if (responsive()) return place(glide);
+          view.zoom = Math.max(0.02, Math.min(1, (room - (left ? 64 : 96)) / width, (innerHeight - 128) / tall));
+          view.x = left + (room - width * view.zoom) / 2;
+          view.y = (innerHeight - tall * view.zoom) / 2;
+          place(glide);
+        }
+        function zoomAt(x, y, zoom, glide = false) {
+          const next = Math.min(4, Math.max(0.02, zoom));
+          fitted = false;
+          view.x = x - ((x - view.x) * next) / view.zoom;
+          view.y = y - ((y - view.y) * next) / view.zoom;
+          view.zoom = next;
+          place(glide);
+        }
+        function pan(x, y, at = { x: innerWidth / 2, y: innerHeight / 2 }) {
+          // Locked to the canvas, the page scrolls instead.
+          if (responsive()) return ask({ type: "scroll", x, y, at });
+          fitted = false;
+          view.x -= x;
+          view.y -= y;
+          place();
+        }
+        function pick(next) {
+          if (!(next in TOOLS)) return;
+          if (next === "navigate" && tool !== "navigate") before = tool;
+          tool = next;
+          usePage(false);
+          draw();
+          pointed();
+          showLayers();
+          if (tool === "navigate") page.focus();
+          else window.focus();
+        }
+        function leave() {
+          if (tool === "navigate") pick(before);
+        }
+        function resized() {
+          // The page measures itself again at the new size.
+          if (!state.full) height = 0;
+          tellFull();
+          draw();
+          if (state.full) {
+            // Fitting a whole page would make it tiny. Keep the scale and its top.
+            const { left, right } = asides();
+            view.x = left + (innerWidth - left - right - size()[0] * view.zoom) / 2;
+            place(true);
+          } else fit();
+          save();
+        }
+        // The app reads all this back from the address, to keep it after leaving.
+        function setViewport(viewport) {
+          if (!(viewport in SIZES) || viewport === state.viewport) return;
+          morph(() => {
+            state.viewport = viewport;
+            resized();
+          });
+        }
+        function setSize(name) {
+          if (name === (responsive() ? RESPONSIVE : preset()[0])) return;
+          picked[state.viewport] = name;
+          morph(resized);
+        }
+        $("devices").addEventListener("change", (event) => setViewport(event.target.value));
+
+        /* Moving around */
+        // With Shift, scrolling scrolls the page, whichever tool it is. Letting
+        // go of Shift doesn't hand what's left of that scroll to the canvas.
+        let pageScrolled = -Infinity;
+        function scrollsPage(event) {
+          if (state.full || (!event.shiftKey && event.timeStamp - pageScrolled > 150)) return false;
+          pageScrolled = event.timeStamp;
+          return true;
+        }
+        space.addEventListener(
+          "wheel",
+          (event) => {
+            // The desktop app's web view also sends what the page scrolled, or
+            // had no room for, here. The page moves for that, not the canvas.
+            const zooms = event.ctrlKey || event.metaKey;
+            if (event.target === page && !zooms) return;
+            event.preventDefault();
+            const unit = event.deltaMode === 1 ? 16 : 1;
+            if (zooms) {
+              const speed = event.ctrlKey ? 0.01 : 0.003;
+              zoomAt(event.clientX, event.clientY, view.zoom * Math.exp(-event.deltaY * unit * speed));
+            } else if (responsive() || scrollsPage(event)) {
+              // With Shift, a mouse's wheel says it scrolls sideways.
+              const sideways = event.shiftKey && !event.deltaY;
+              ask({
+                type: "scroll",
+                x: sideways ? 0 : event.deltaX * unit,
+                y: (sideways ? event.deltaX : event.deltaY) * unit,
+                at: { x: (event.clientX - view.x) / view.zoom, y: (event.clientY - view.y) / view.zoom },
+              });
+            } else pan(event.deltaX * unit, event.deltaY * unit);
+          },
+          { passive: false },
+        );
+        // The desktop app's web view reports a trackpad pinch this way, not as a wheel.
+        let pinch = 1;
+        addEventListener("gesturestart", (event) => {
+          event.preventDefault();
+          pinch = view.zoom;
+        });
+        addEventListener("gesturechange", (event) => {
+          event.preventDefault();
+          zoomAt(event.clientX, event.clientY, pinch * event.scale);
+        });
+        /** Follows a drag, once it has really moved: a click or double-click isn't one. */
+        function dragged(event, target, { start, move, end }) {
+          const from = { x: event.clientX, y: event.clientY };
+          let moving = false;
+          const onMove = (next) => {
+            const x = next.clientX - from.x;
+            const y = next.clientY - from.y;
+            if (!moving && Math.hypot(x, y) < 4) return;
+            if (!moving) {
+              moving = true;
+              target.setPointerCapture(event.pointerId);
+              start?.();
+            }
+            move(x, y);
+          };
+          const onEnd = (last) => {
+            removeEventListener("pointermove", onMove);
+            removeEventListener("pointerup", onEnd);
+            removeEventListener("pointercancel", onEnd);
+            end(moving, last);
+          };
+          addEventListener("pointermove", onMove);
+          addEventListener("pointerup", onEnd);
+          addEventListener("pointercancel", onEnd);
+        }
+        space.addEventListener("pointerdown", (event) => {
+          if (event.button > 1) return;
+          // Only the hand moves the canvas; the middle button always does.
+          if (tool !== "hand" && !zooming && event.button === 0) return;
+          const from = { ...view };
+          const at = { x: event.clientX, y: event.clientY };
+          let before = { x: 0, y: 0 };
+          dragged(event, space, {
+            start: () => space.classList.add("panning"),
+            move: (x, y) => {
+              if (responsive()) {
+                pan(before.x - x, before.y - y, at);
+                before = { x, y };
+                return;
+              }
+              fitted = false;
+              view.x = from.x + x;
+              view.y = from.y + y;
+              place();
+            },
+            end: (moved, last) => {
+              space.classList.remove("panning");
+              if (zooming && !moved && last.type === "pointerup" && event.button === 0)
+                zoomAt(last.clientX, last.clientY, view.zoom * (last.altKey ? 1 / 1.5 : 1.5), true);
+            },
+          });
+        });
+        $("shield").addEventListener("dblclick", () => {
+          if (tool === "hand") pick("navigate");
+        });
+
+        /* Inspect: outline what's under the mouse, and select it with a click.
+           The helper in the page finds the element and says where it is. */
+        const marks = { over: null, selected: null };
+        // The selected element's margin or padding, while the properties point
+        // at it or edit it: { kind, side }, or every side when that's null.
+        let lit = [];
+        const bands = ["margin", "padding"].flatMap((kind) =>
+          [0, 1, 2, 3].map((side) => {
+            const element = document.createElement("div");
+            element.className = `band ${kind}`;
+            $("bands").append(element);
+            return { kind, side, element };
+          }),
+        );
+        /** Where one side of the margin or padding is on the page. */
+        function bandOf({ x, y, width, height, space }, kind, side) {
+          const [top, right, bottom, left] = space[kind];
+          if (kind === "padding") {
+            const [above, after, below, before] = space.border;
+            x += before;
+            y += above;
+            width -= before + after;
+            height -= above + below;
+            if (side === 0) return { x, y, width, height: top };
+            if (side === 2) return { x, y: y + height - bottom, width, height: bottom };
+            const tall = Math.max(0, height - top - bottom);
+            if (side === 3) return { x, y: y + top, width: left, height: tall };
+            return { x: x + width - right, y: y + top, width: right, height: tall };
+          }
+          // A negative margin pulls things in, so it's drawn over the element.
+          const across = { x: x - Math.max(0, left), width: width + Math.max(0, left) + Math.max(0, right) };
+          if (side === 0) return { ...across, y: y - Math.max(0, top), height: Math.abs(top) };
+          if (side === 2) return { ...across, y: y + height + Math.min(0, bottom), height: Math.abs(bottom) };
+          if (side === 3) return { x: x - Math.max(0, left), y, width: Math.abs(left), height };
+          return { x: x + width + Math.min(0, right), y, width: Math.abs(right), height };
+        }
+        let gliding = false;
+        function drawMarks() {
+          // Where the frame is on screen right now, also on its way somewhere.
+          const at = shape();
+          // On whole pixels of the screen, so the names stay sharp.
+          const whole = (length) => Math.round(length * devicePixelRatio) / devicePixelRatio;
+          const left = whole(at.x);
+          const top = whole(at.y);
+          const put = (element, { x, y, width, height }) => {
+            element.style.width = `${width * at.zoom}px`;
+            element.style.height = `${height * at.zoom}px`;
+            element.style.transform = `translate(${whole(at.x + x * at.zoom) - left}px, ${whole(at.y + y * at.zoom) - top}px)`;
+          };
+          $("marks").style.width = `${at.width * at.zoom}px`;
+          $("marks").style.height = `${at.tall * at.zoom}px`;
+          $("marks").style.transform = `translate(${left}px, ${top}px)`;
+          if (!gliding && (marks.over || marks.selected) && frame.getAnimations().length) {
+            gliding = true;
+            requestAnimationFrame(() => {
+              gliding = false;
+              drawMarks();
+            });
+          }
+          for (const { kind, side, element } of bands) {
+            const on = lit.filter((each) => each.kind === kind);
+            element.hidden = !on.length || !marks.selected?.space || tool === "navigate";
+            if (element.hidden) continue;
+            element.classList.toggle("strong", on.some((each) => each.side === side));
+            put(element, bandOf(marks.selected, kind, side));
+          }
+          for (const mark of ["over", "selected"]) {
+            const box = marks[mark];
+            const same = JSON.stringify(marks.over) === JSON.stringify(marks.selected);
+            const shown = box && (mark === "over" ? tool === "inspect" && !using && !same : tool !== "navigate");
+            const outline = $(mark);
+            outline.hidden = !shown;
+            if (!shown) continue;
+            put(outline, box);
+            outline.classList.toggle("low", box.y * at.zoom < 20);
+            // With its top scrolled away, the name stays at the page's edge.
+            outline.firstElementChild.style.marginTop = `${Math.max(0, -box.y * at.zoom)}px`;
+            outline.firstElementChild.textContent =
+              `${box.name}  ${Math.round(box.width)} × ${Math.round(box.height)}`;
+          }
+          const box = marks.selected;
+          $("zooms").querySelector('[data-zoom="selection"]').disabled = !box;
+          const out = box?.spill;
+          $("spill").hidden = !out || tool === "navigate";
+          if (!out) return;
+          put($("spill"), {
+            x: box.x - out.left,
+            y: box.y - out.top,
+            width: box.width + out.left + out.right,
+            height: box.height + out.top + out.bottom,
+          });
+        }
+        const ask = toPage;
+        const inspect = (mark, at) => ask({ type: "inspect", mark, at });
+        const inspectRow = (mark, id) => ask({ type: "inspect", mark, id });
+        const inPage = (x, y) => ({ x: (x - view.x) / view.zoom, y: (y - view.y) / view.zoom });
+        let looking = false;
+        function lookSoon() {
+          if (looking || using || tool !== "inspect" || document.body.matches(".resizing, .sliding")) return;
+          looking = true;
+          requestAnimationFrame(() => {
+            looking = false;
+            if (using) return;
+            const at = mouse && document.elementFromPoint(mouse.x, mouse.y);
+            const row = at?.closest(".row");
+            if (row && tool === "inspect") return inspectRow("over", Number(row.dataset.id));
+            const on = at === $("shield");
+            inspect("over", on && tool === "inspect" ? inPage(mouse.x, mouse.y) : null);
+          });
+        }
+        // A page can put the keyboard in one of its own fields. Only Navigate
+        // uses the page, so otherwise the canvas's keys take it back.
+        addEventListener("blur", () => {
+          setTimeout(() => {
+            if (using && document.activeElement !== page) usePage(false); // Shift may be let go elsewhere
+            if (tool === "navigate" || using) return;
+            takeKeys();
+          });
+        });
+        function takeKeys() {
+          if (document.activeElement !== page) return;
+          page.blur();
+          window.focus();
+        }
+        /* Hold Shift to use the page without leaving Inspect. */
+        function usePage(on) {
+          if (using === on || (on && (tool !== "inspect" || !ready))) return;
+          using = on;
+          frame.classList.toggle("using", on);
+          ask({ type: "using", on });
+          if (on) {
+            pageCursor = "default";
+            inspect("over", null);
+          } else if (tool !== "navigate") takeKeys();
+          drawMarks();
+          pointed();
+          lookSoon();
+        }
+        addEventListener("keydown", (event) => {
+          if (event.key === "Shift" && !typing(event)) usePage(true);
+        });
+        addEventListener("keyup", (event) => {
+          if (event.key === "Shift") usePage(false);
+        });
+        addEventListener("pointermove", (event) => {
+          // The keyboard may be elsewhere in the app, so go by the mouse too.
+          // Not during a drag, which the page would take over.
+          if (!event.shiftKey) usePage(false);
+          else if (event.target === $("shield") && !event.buttons) usePage(true);
+          lookSoon();
+        });
+        document.documentElement.addEventListener("pointerleave", () => inspect("over", null));
+        space.addEventListener("click", (event) => {
+          if (tool !== "inspect" || zooming) return;
+          const on = event.target === $("shield");
+          // Shift went down with the keyboard elsewhere and the mouse still,
+          // so the page doesn't have the mouse yet. Pass this click on to it.
+          if (on && event.shiftKey) {
+            ask({ type: "click", at: inPage(event.clientX, event.clientY) });
+            return usePage(true);
+          }
+          inspect("selected", on ? inPage(event.clientX, event.clientY) : null);
+        });
+
+        /* The layers: the page's elements as a tree. The helper sends a row for
+           each one that's showing; a row's place is its number times its height. */
+        const ROW = 28;
+        const STEP = 14;
+        const calm = matchMedia("(prefers-reduced-motion: reduce)");
+        const ICONS = {
+          frame: "M5 2v12M11 2v12M2 5h12M2 11h12",
+          text: "M3.5 5V3.5h9V5M8 3.5v9M6.25 12.5h3.5",
+          image: "M4 2.5h8A1.5 1.5 0 0 1 13.5 4v8a1.500 1.500 0 0 1-1.500 1.500H4A1.500 1.500 0 0 1 2.500 12V4A1.500 1.500 0 0 1 4 2.500zM2.500 11l3-3 5 5.250M9 9.500l1.750-1.750L13.500 10.500M10.250 5.250h.01",
+          shape: "M8 2.500 13.500 12.500H2.500z",
+          link: "M6.750 9.250a2.500 2.500 0 0 0 3.600 0l2.150-2.150a2.550 2.550 0 0 0-3.600-3.600l-.9.9M9.250 6.750a2.500 2.500 0 0 0-3.600 0L3.500 8.900a2.550 2.550 0 0 0 3.600 3.600l.9-.9",
+          button: "M4.500 4.500h7a3.500 3.500 0 0 1 0 7h-7a3.500 3.500 0 0 1 0-7zM6 8h4",
+          field: "M3.500 4.500h9a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM5 6.750v2.500",
+          list: "M6 4h7.500M6 8h7.500M6 12h7.500M2.750 4h.01M2.750 8h.01M2.750 12h.01",
+          embed: "M5.500 5 2.500 8l3 3M10.500 5l3 3-3 3",
+          component: "M8 2 14 8 8 14 2 8z",
+        };
+        let shown = null; // the rows, or null with nothing selected
+        let drawn = new Map(); // what's in the list, by element id
+        let chosen = null; // the selected element's id, once the list has gone to it
+        function picture(path) {
+          const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          svg.setAttribute("viewBox", "0 0 16 16");
+          svg.setAttribute("aria-hidden", "true");
+          svg.append(document.createElementNS("http://www.w3.org/2000/svg", "path"));
+          svg.firstChild.setAttribute("d", path);
+          return svg;
+        }
+        function makeRow(id) {
+          const row = document.createElement("div");
+          row.id = `row-${id}`;
+          row.dataset.id = id;
+          row.setAttribute("role", "treeitem");
+          const [space, turn, kind, name, label] = ["span", "span", "span", "b", "i"].map((tag) =>
+            document.createElement(tag),
+          );
+          space.className = "in";
+          turn.className = "turn";
+          turn.append(picture("M5.500 3 10.500 8 5.500 13"));
+          kind.className = "kind";
+          const dot = document.createElement("span");
+          dot.className = "dot";
+          row.append(space, turn, kind, name, label, dot);
+          return row;
+        }
+        /** Puts the rows near the visible part in the list. New ones fan out of the row they're in. */
+        function drawRows(fan = false) {
+          if (!shown) return;
+          const first = Math.max(0, Math.floor(tree.scrollTop / ROW) - 12);
+          const last = Math.min(shown.length, Math.ceil((tree.scrollTop + tree.clientHeight) / ROW) + 12);
+          const places = fan ? new Map(shown.map((each, index) => [each.id, index])) : null;
+          const next = new Map();
+          const selected = marks.selected;
+          for (let index = first; index < last; index++) {
+            const each = shown[index];
+            const old = drawn.get(each.id);
+            const row = old ?? makeRow(each.id);
+            next.set(each.id, row);
+            drawn.delete(each.id);
+            row.className = `row${each.unseen ? " unseen" : ""}`;
+            row.style.setProperty("--depth", each.depth);
+            row.style.transform = `translateY(${index * ROW}px)`;
+            row.setAttribute("aria-level", String(each.depth + 1));
+            row.setAttribute("aria-selected", String(each.id === selected?.id));
+            if (each.kids) row.setAttribute("aria-expanded", String(each.open));
+            else row.removeAttribute("aria-expanded");
+            if (row.dataset.kind !== each.kind) {
+              row.dataset.kind = each.kind;
+              row.children[2].replaceChildren(picture(ICONS[each.kind] ?? ICONS.frame));
+            }
+            row.children[3].textContent = each.name;
+            row.children[4].textContent = each.label;
+            const dot = row.children[5];
+            dot.dataset.edit = each.edit ?? "";
+            dot.title = { own: "Changed", within: "Something inside is changed" }[each.edit] ?? "";
+            if (each.edit) row.setAttribute("aria-description", dot.title);
+            else row.removeAttribute("aria-description");
+            if (old) continue;
+            rows.append(row);
+            if (!fan || calm.matches) continue;
+            const from = places.get(each.parent) ?? index;
+            row.animate(
+              [
+                { opacity: 0, transform: `translateY(${Math.max(from, index - 6) * ROW}px)` },
+                { opacity: 1, transform: `translateY(${index * ROW}px)` },
+              ],
+              {
+                duration: 280,
+                delay: Math.min(index - from, 14) * 10,
+                easing: "cubic-bezier(0.2, 0.9, 0.25, 1)",
+                fill: "backwards",
+              },
+            );
+          }
+          for (const row of drawn.values()) row.remove();
+          drawn = next;
+          lightRow();
+        }
+        function lightRow() {
+          const id = tool === "inspect" ? marks.over?.row : null;
+          for (const [each, row] of drawn) row.classList.toggle("over", each === id && each !== chosen);
+        }
+        function drawTree(fan) {
+          if (!shown) return;
+          const at = shown.findIndex((each) => each.id === marks.selected?.row);
+          const deepest = shown.reduce((most, each) => Math.max(most, each.depth), 0);
+          rows.style.height = `${shown.length * ROW}px`;
+          rows.style.width = `max(100%, ${deepest * STEP + 190}px)`;
+          drawRows(fan);
+          $("pill").hidden = $("kin").hidden = at < 0;
+          if (at < 0) return;
+          let end = at + 1;
+          while (end < shown.length && shown[end].depth > shown[at].depth) end++;
+          $("pill").classList.toggle("within", marks.selected.id !== marks.selected.row);
+          $("pill").style.transform = `translateY(${at * ROW}px)`;
+          $("kin").style.transform = `translateY(${at * ROW}px)`;
+          $("kin").style.height = `${(end - at) * ROW}px`;
+          tree.setAttribute("aria-activedescendant", `row-${shown[at].id}`);
+          if (chosen === marks.selected.id) return;
+          // Newly selected: bring its row into view.
+          const behavior = chosen === null || calm.matches ? "instant" : "smooth";
+          chosen = marks.selected.id;
+          const top = at * ROW;
+          const inset = shown[at].depth * STEP;
+          const high = top < tree.scrollTop + ROW || top > tree.scrollTop + tree.clientHeight - ROW * 3;
+          const aside = inset < tree.scrollLeft + STEP || inset > tree.scrollLeft + tree.clientWidth - 150;
+          tree.scrollTo({
+            top: high ? top - tree.clientHeight * 0.4 : tree.scrollTop,
+            left: aside ? Math.max(0, inset - 56) : tree.scrollLeft,
+            behavior,
+          });
+          drawRows();
+          lightRow();
+        }
+        /** The layers are there while something is selected, and the page makes room. */
+        function showLayers() {
+          const away = !shown || tool === "navigate";
+          if (layers.classList.contains("away") === away) return;
+          layers.classList.toggle("away", away);
+          properties.classList.toggle("away", away);
+          if (away) inspector.closePicker();
+          bar.classList.add("glide");
+          setTimeout(() => bar.classList.remove("glide"), 450);
+          dock();
+          // Showing a selected element may have moved it off the edges.
+          if (!fitted || responsive()) return;
+          frame.classList.add("slow");
+          setTimeout(() => frame.classList.remove("slow"), 450);
+          fit();
+        }
+        /** Moves the canvas, only as far as it takes, to show what was selected. */
+        /** Fills the room between the panels with what's selected. */
+        function fitSelection() {
+          if (!marks.selected || responsive()) return;
+          const zoomIn = () => {
+            const box = marks.selected;
+            if (!box || responsive()) return;
+            const [width, tall] = size();
+            // Only the part the frame shows: one screen of a page cuts off the rest.
+            const from = { x: Math.max(0, box.x), y: Math.max(0, box.y) };
+            const wide = Math.min(width, box.x + box.width) - from.x;
+            const high = Math.min(tall, box.y + box.height) - from.y;
+            if (wide <= 0 || high <= 0) return;
+            const { left, right } = asides();
+            const room = innerWidth - left - right;
+            const [top, bottom] = [56, 88]; // its name above, the toolbar below
+            const deep = innerHeight - top - bottom;
+            fitted = false;
+            view.zoom = Math.max(0.02, Math.min(4, (room - 80) / wide, deep / high));
+            view.x = left + room / 2 - (from.x + wide / 2) * view.zoom;
+            view.y = top + deep / 2 - (from.y + high / 2) * view.zoom;
+            place(true);
+          };
+          if (state.full) return zoomIn();
+          ask({ type: "bring" }); // it may be scrolled out of sight
+          setTimeout(zoomIn, 80);
+        }
+        function reveal(box) {
+          if (!box || tool === "navigate" || responsive()) return;
+          const [width, tall] = size();
+          const shift = (start, length, limit, at, low, high) => {
+            const from = at + Math.max(0, start) * view.zoom;
+            const to = at + Math.min(limit, start + length) * view.zoom;
+            const seen = Math.min(to, high) - Math.max(from, low);
+            if (to - from > high - low) return seen > (high - low) / 2 ? 0 : low - from;
+            return from < low ? low - from : to > high ? high - to : 0;
+          };
+          const { left, right } = asides();
+          const x = shift(box.x, box.width, width, view.x, left + 20, innerWidth - right - 20);
+          const y = shift(box.y, box.height, tall, view.y, 36, innerHeight - 72);
+          if (Math.abs(x) < 1 && Math.abs(y) < 1) return;
+          fitted = false;
+          view.x += x;
+          view.y += y;
+          place(true);
+        }
+        /* A panel's width: drag its edge, and the page makes room as it moves. */
+        function resizable(side, other, key, usual, toward) {
+          const edge = side.querySelector(".edge");
+          const widen = (to, keep = true) => {
+            const most = Math.max(200, Math.min(640, innerWidth - other.offsetWidth - MARGIN * 2 - 320));
+            const wide = Math.round(Math.max(200, Math.min(most, to)));
+            side.style.setProperty("--wide", `${wide}px`);
+            edge.setAttribute("aria-valuenow", String(wide));
+            if (!side.classList.contains("away")) {
+              dock();
+              if (fitted) fit(false);
+            }
+            if (!keep) return;
+            try {
+              localStorage.setItem(key, String(wide));
+            } catch {
+              // Storage is off; it lasts until the page reloads.
+            }
+          };
+          edge.addEventListener("pointerdown", (event) => {
+            if (event.button !== 0) return;
+            const from = side.offsetWidth;
+            dragged(event, edge, {
+              start: () => {
+                document.body.classList.add("resizing");
+                inspector.closePicker();
+                inspect("over", null);
+              },
+              move: (x) => widen(from + x * toward, false),
+              end: (moved) => {
+                document.body.classList.remove("resizing");
+                if (moved) widen(side.offsetWidth);
+              },
+            });
+          });
+          edge.addEventListener("dblclick", () => widen(usual));
+          edge.addEventListener("keydown", (event) => {
+            const by = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+            if (!by || event.metaKey || event.ctrlKey || event.altKey) return;
+            event.preventDefault();
+            event.stopPropagation(); // not a step through the tree
+            widen(side.offsetWidth + by * toward);
+          });
+          try {
+            const wide = Number(localStorage.getItem(key));
+            if (wide > 0) side.style.setProperty("--wide", `${wide}px`);
+          } catch {
+            // Storage is off; it starts at its usual width.
+          }
+        }
+        resizable(layers, properties, "canvas-layers", 272, 1);
+        resizable(properties, layers, "canvas-properties", 288, -1);
+
+        tree.addEventListener("scroll", () => {
+          drawRows();
+          lookSoon();
+        });
+        tree.addEventListener("click", (event) => {
+          const id = Number(event.target.closest(".row")?.dataset.id);
+          const row = shown?.find((each) => each.id === id);
+          if (!row) return;
+          if (row.kids && event.target.closest(".turn"))
+            ask({ type: "toggle", id, open: !row.open, all: event.altKey });
+          else inspectRow("selected", id);
+        });
+        // A pinch here would zoom the whole window.
+        for (const each of [layers, properties, $("picker")])
+          each.addEventListener("wheel", (event) => event.ctrlKey && event.preventDefault(), { passive: false });
+        const inspector = createProperties({
+          ask,
+          dragged,
+          panel: properties,
+          picker: $("picker"),
+          light: (next) => {
+            lit = next;
+            drawMarks();
+          },
+        });
+        const code = createCode({ ask, headers: HEADERS, stream: () => state.stream, page: () => state.page, frame: () => pageOrigin });
+        $("collapse").addEventListener("click", () => ask({ type: "collapse" }));
+        $("shut").addEventListener("click", () => inspect("selected", null));
+        /** The arrow keys walk the tree: up and down, into what's open and back out. */
+        function walk(key) {
+          const at = shown?.findIndex((each) => each.id === marks.selected?.row) ?? -1;
+          if (at < 0 || tool === "navigate") return false;
+          const row = shown[at];
+          let to = null;
+          if (key === "ArrowUp") to = shown[at - 1];
+          else if (key === "ArrowDown") to = shown[at + 1];
+          else if (key === "ArrowRight" && row.open) to = shown[at + 1];
+          else if (key === "ArrowLeft" && !row.open) to = shown.find((each) => each.id === row.parent);
+          else if (key === "ArrowRight" || key === "ArrowLeft") {
+            if (row.kids) ask({ type: "toggle", id: row.id, open: key === "ArrowRight" });
+          } else return false;
+          if (to) inspectRow("selected", to.id);
+          return true;
+        }
+
+        /* Z: zoom in where you click. Z and Option: zoom out. */
+        let out = false;
+        function loupe(on, outward) {
+          if (zooming === on && out === outward) return; // a held key repeats
+          const appeared = on && !zooming;
+          zooming = on;
+          out = outward;
+          $("loupe").hidden = !on;
+          const point = () => {
+            $("loupe").className = !zooming ? "" : out ? "out" : "in";
+            pointed();
+          };
+          // The web view sets the pointer on a mouse move or a change of
+          // cursor, not for something new under a still mouse. So let it
+          // appear first, then change its cursor.
+          if (appeared) requestAnimationFrame(() => requestAnimationFrame(point));
+          else point();
+        }
+
+        /* MergeTray's own page lies under this one, gets the same mouse moves
+           and sets the pointer too. Tell it which one, so the two agree. */
+        let mouse = null;
+        let pageCursor = "default";
+        let cursor = "";
+        let told = "";
+        async function tellCursor() {
+          if (told) return; // sent again below if it has changed since
+          while (told !== cursor) {
+            told = cursor;
+            try {
+              await fetch(`/cursor?${told}`, { headers: HEADERS });
+            } catch {
+              // Only looks: the pointer may flicker.
+            }
+          }
+          told = "";
+        }
+        function pointed() {
+          const at = mouse && document.elementFromPoint(mouse.x, mouse.y);
+          if (!at) return;
+          const own = getComputedStyle(at).cursor;
+          const shown = at === page ? pageCursor : own.includes("url(") ? "inspect" : own;
+          const next = /^[a-z-]+$/.test(shown) && shown !== "auto" ? shown : "default";
+          if (next === cursor) return;
+          cursor = next;
+          tellCursor();
+        }
+        for (const type of ["pointermove", "pointerdown", "pointerup", "wheel"])
+          addEventListener(
+            type,
+            (event) => {
+              mouse = { x: event.clientX, y: event.clientY };
+              requestAnimationFrame(pointed);
+            },
+            { capture: true, passive: true },
+          );
+        // Keep the keyboard where it is, so letting go of Z is still noticed.
+        $("loupe").addEventListener("mousedown", (event) => event.preventDefault());
+        const typing = (event) =>
+          event.target instanceof Element && event.target.matches("input:not([type=radio]), textarea, select");
+        const zoomKey = (event) => {
+          if (typing(event)) return;
+          const down = event.type === "keydown";
+          // By position on the keyboard: Option turns a Z into another character.
+          if (event.code === "KeyZ") {
+            if (down && (event.metaKey || event.ctrlKey)) return;
+            loupe(down, event.altKey);
+          } else if (event.key === "Alt" && zooming) loupe(true, event.altKey);
+          else return;
+          event.preventDefault();
+        };
+        const TOOL_KEYS = { v: "inspect", h: "hand", n: "navigate" };
+        addEventListener("keydown", zoomKey);
+        addEventListener("keyup", zoomKey);
+        addEventListener("blur", () => loupe(false, false));
+        addEventListener("keydown", (event) => {
+          const zoom = zoomShortcut(event);
+          if (zoom) {
+            event.preventDefault();
+            zoomTo(zoom);
+            return;
+          }
+          if (event.metaKey || event.ctrlKey || event.altKey) return;
+          if (!event.target.closest?.("#devices, .menu, #properties") && walk(event.key)) {
+            event.preventDefault();
+            return;
+          }
+          if (event.key === "Escape") {
+            const open = menus.find((each) => each.isOpen());
+            if (open) open.close(true);
+            else if (tool === "navigate") leave();
+            else inspect("selected", null);
+          } else if (typing(event) || event.shiftKey) return;
+          else if (event.key === "0") fit();
+          else if (event.key in TOOL_KEYS) {
+            tools.close();
+            pick(TOOL_KEYS[event.key]);
+          }
+        });
+
+        /* The bar: drag it to any corner, or the middle of the top or bottom. */
+        const SPOT = "canvas-bar";
+        let spot = "bottom center";
+        try {
+          spot = localStorage.getItem(SPOT) ?? spot;
+        } catch {
+          // Storage is off; the bar starts where it always does.
+        }
+        function dock() {
+          const [edge, side] = spot.split(" ");
+          const { offsetWidth: width, offsetHeight: tall } = bar;
+          const taken = asides();
+          const { left } = taken;
+          const right = innerWidth - taken.right - width - MARGIN;
+          const sides = { left: Math.min(left + MARGIN, right), center: left + (innerWidth - left - taken.right - width) / 2, right };
+          bar.style.left = `${Math.min(sides[side] ?? sides.center, Math.max(right, MARGIN))}px`;
+          bar.style.top = `${edge === "top" ? MARGIN : innerHeight - tall - MARGIN}px`;
+        }
+        bar.addEventListener("pointerdown", (event) => {
+          if (event.button !== 0) return;
+          const from = { x: bar.offsetLeft, y: bar.offsetTop };
+          dragged(event, bar, {
+            start: () => bar.classList.add("dragging"),
+            move: (x, y) => {
+              bar.style.left = `${from.x + x}px`;
+              bar.style.top = `${from.y + y}px`;
+            },
+            end: (moved) => {
+              bar.classList.remove("dragging");
+              if (!moved) return;
+              const { left, right } = asides();
+              const x = (bar.offsetLeft + bar.offsetWidth / 2 - left) / (innerWidth - left - right);
+              const y = (bar.offsetTop + bar.offsetHeight / 2) / innerHeight;
+              spot = `${y < 0.5 ? "top" : "bottom"} ${x < 1 / 3 ? "left" : x > 2 / 3 ? "right" : "center"}`;
+              dock();
+              try {
+                localStorage.setItem(SPOT, spot);
+              } catch {
+                // Storage is off; it stays put until the page reloads.
+              }
+            },
+          });
+        });
+
+        /* Menus: a button in the bar that opens a list. */
+        const menus = [];
+        function menu(button, list, choose) {
+          const close = (back = false) => {
+            if (list.hidden) return;
+            list.hidden = true;
+            button.setAttribute("aria-expanded", "false");
+            if (back) button.focus();
+          };
+          button.addEventListener("click", () => {
+            if (!list.hidden) return close(true);
+            list.hidden = false;
+            button.setAttribute("aria-expanded", "true");
+            const at = button.getBoundingClientRect();
+            const { offsetWidth: wide, offsetHeight: tall } = list;
+            const left = at.left + (at.width - wide) / 2;
+            list.style.left = `${Math.max(MARGIN, Math.min(left, innerWidth - wide - MARGIN))}px`;
+            list.style.top = `${at.top > innerHeight / 2 ? at.top - tall - 10 : at.bottom + 10}px`;
+            const stops = [...list.querySelectorAll("input, button:not(:disabled)")];
+            (stops.find((stop) => stop.getAttribute("aria-checked") === "true") ?? stops[0]).focus();
+          });
+          list.addEventListener("click", (event) => {
+            const item = event.target.closest("button");
+            if (!item) return;
+            close(true);
+            choose(item);
+          });
+          list.addEventListener("keydown", (event) => {
+            if (event.metaKey || event.ctrlKey || event.altKey) return;
+            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+            event.preventDefault();
+            const stops = [...list.querySelectorAll("input, button:not(:disabled)")];
+            const next = stops.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1);
+            stops.at(next % stops.length).focus();
+          });
+          list.addEventListener("pointerover", (event) => event.target.closest("button")?.focus());
+          addEventListener(
+            "pointerdown",
+            ({ target }) => {
+              if (!list.contains(target) && !button.contains(target)) close();
+            },
+            true,
+          );
+          // Clicking into the page takes the keyboard from this one.
+          addEventListener("blur", () => close());
+          addEventListener("resize", () => close());
+          const made = { close, isOpen: () => !list.hidden };
+          menus.push(made);
+          return made;
+        }
+
+        /* Undo and redo. The app's Edit menu has the shortcuts and calls this. */
+        const STEPS = `canvas-steps:${state.stream}`;
+        const past = [];
+        const undone = [];
+        try {
+          // Reloading the canvas keeps what can still be undone: changes to the code.
+          const kept = JSON.parse(sessionStorage.getItem(STEPS)) ?? [];
+          for (const [index, steps] of kept.entries())
+            for (const step of steps) {
+              const changes = step.changes.filter(({ home }) => home);
+              if (changes.length) [past, undone][index].push({ changes, at: 0, held: 0 });
+            }
+        } catch {
+          // Storage is off; undo starts over.
+        }
+        let keeping = 0;
+        function keepSteps() {
+          clearTimeout(keeping);
+          keeping = setTimeout(() => {
+            try {
+              sessionStorage.setItem(STEPS, JSON.stringify([past, undone]));
+            } catch {
+              // Storage is off or full; undo lasts until the canvas reloads.
+            }
+          }, 120);
+        }
+        let held = 0; // counts presses of the mouse while it's down, or 0
+        let presses = 0;
+        let draft = null; // a field being typed in: what it said before
+        addEventListener("pointerdown", () => (held = ++presses), true);
+        for (const type of ["pointerup", "pointercancel"]) addEventListener(type, () => (held = 0), true);
+        addEventListener("focusin", ({ target }) => (draft = typing({ target }) ? { field: target, was: target.value } : null), true);
+        addEventListener(
+          "input",
+          ({ target, inputType }) => {
+            if (draft?.field !== target) return;
+            draft.edited = true;
+            // New typing ends what the field could redo.
+            if (inputType !== "historyUndo" && inputType !== "historyRedo") draft.redos = 0;
+          },
+          true,
+        );
+        addEventListener(
+          "keydown",
+          ({ key, target }) => {
+            if (key === "Enter" && draft?.field === target) Object.assign(draft, { edited: false, redos: 0 });
+          },
+          true,
+        );
+        function remember(changes) {
+          undone.length = 0;
+          keepSteps();
+          const last = past.at(-1);
+          const now = performance.now();
+          const same = (one) => (other) => one.load === other.load && one.id === other.id && one.name === other.name;
+          // One drag, or a held arrow key, is one change.
+          const goesOn = last && (held ? last.held === held : now - last.at < 400) && changes.some((each) => last.changes.some(same(each)));
+          if (!goesOn) {
+            past.push({ changes, at: now, held });
+            if (past.length > 200) past.shift();
+            return;
+          }
+          last.at = now;
+          for (const each of changes) {
+            const known = last.changes.find(same(each));
+            if (known) known.after = each.after;
+            else last.changes.push(each);
+          }
+          last.changes = last.changes.filter(({ before, after }) => before !== after);
+          if (!last.changes.length) past.pop();
+        }
+        function stepBack(way) {
+          const back = way === "undo";
+          const step = (back ? past : undone).pop();
+          if (!step) return;
+          step.at = 0; // the next change is one of its own
+          (back ? undone : past).push(step);
+          keepSteps();
+          const changes = step.changes.map(({ before, after, ...each }) => ({ ...each, value: back ? before : after }));
+          ask({ type: "replay", changes: back ? changes.reverse() : changes });
+        }
+        // The app asks before closing the canvas, which ends any write still waiting.
+        window.mergetraySave = () => code.flush();
+        window.mergetrayUndo = (way) => {
+          if (document.activeElement === page) ask({ type: "history", way });
+          else if (draft?.edited && draft.field === document.activeElement && (way === "undo" ? draft.field.value !== draft.was : draft.redos > 0)) {
+            // The field's own typing goes back and forth first, redo included.
+            document.execCommand(way);
+            draft.redos = Math.max(0, (draft.redos ?? 0) + (way === "undo" ? 1 : -1));
+          } else stepBack(way);
+        };
+
+        /* The zoom menu: pick one, or type an amount. */
+        const amount = $("amount");
+        function zoomTo(to) {
+          const middle = (zoom) => zoomAt(innerWidth / 2, innerHeight / 2, zoom, true);
+          if (to === "fit") fit();
+          else if (to === "selection") fitSelection();
+          else if (to === "in") middle(view.zoom * 1.25);
+          else if (to === "out") middle(view.zoom / 1.25);
+          else if (Number(to) > 0) middle(Number(to));
+        }
+        function zoomShortcut(event) {
+          if (event.ctrlKey || event.altKey) return null;
+          if (event.metaKey)
+            return { "=": "in", "+": "in", "-": "out", _: "out", 0: "1" }[event.key] ?? null;
+          if (!event.shiftKey || typing(event)) return null;
+          return { Digit1: "fit", Digit2: "selection" }[event.code] ?? null;
+        }
+        function showAmount() {
+          amount.value = $("percent").textContent;
+          if (document.activeElement === amount) amount.select();
+        }
+        const zooms = menu($("zoom"), $("zooms"), (item) => zoomTo(item.dataset.zoom));
+        $("zoom").addEventListener("click", showAmount);
+        $("zooms").querySelector('[data-zoom="selection"]').disabled = true;
+        amount.addEventListener("keydown", (event) => {
+          if (event.key !== "Enter") return;
+          event.preventDefault();
+          const typed = /^\s*(\d+(?:[.,]\d+)?)\s*%?\s*$/.exec(amount.value);
+          const percent = typed ? Number(typed[1].replace(",", ".")) : 0;
+          if (percent > 0) {
+            zoomTo(percent / 100);
+            zooms.close(true);
+          } else showAmount(); // not an amount: back to the one it's at
+        });
+
+        /* How much of the page to show: one screen, or its whole height. */
+        menu($("extent"), $("extents"), (item) => {
+          const full = item.dataset.extent === "full";
+          if (full === state.full) return;
+          morph(() => {
+            state.full = full;
+            // The zoom and the page's top stay where they are; only the height changes.
+            fitted = false;
+            height = 0; // measured again at the new size
+            tellFull();
+            draw();
+            save();
+            if (responsive()) return fit();
+            // Back from far down a long page, one screen of it may be out of sight.
+            const [wide, tall] = size();
+            const bottom = view.y + tall * view.zoom;
+            if (bottom < 120 || view.y > innerHeight - 120) view.y = (innerHeight - tall * view.zoom) / 2;
+            if (view.x > innerWidth - 120 || view.x + wide * view.zoom < 120) view.x = (innerWidth - wide * view.zoom) / 2;
+            place(true);
+          });
+        });
+
+        menu($("size"), $("sizes"), (item) => setSize(item.dataset.size));
+        const tools = menu($("tool"), $("tools"), (item) => pick(item.dataset.tool));
+        addEventListener("resize", () => {
+          if (responsive()) draw();
+          dock();
+          if (left) putBack();
+          else if (fitted) fit(false);
+          drawRows();
+        });
+
+        /* What the page says, from helper.js inside it */
+        addEventListener("message", ({ source, origin, data }) => {
+          // Only the helper knows the key; the page's own scripts post from here too.
+          if (KEY === null || source !== page.contentWindow || data?.canvas !== true || data.key !== KEY) return;
+          // A page that refused to be embedded is empty and has no origin, but
+          // the desktop app's web view still runs the helper in it.
+          if (origin === "null") {
+            if (data.type === "location") refused(data.url);
+            return;
+          }
+          pageOrigin = origin;
+          if (data.type === "ready") {
+            ready = true;
+            edits.clear();
+            if (using) ask({ type: "using", on: true });
+            marks.over = marks.selected = null; // a new page
+            shown = chosen = null;
+            showLayers();
+            drawMarks();
+            lookSoon();
+            inspector.want();
+            code.tell();
+            note("");
+            tellFull();
+          } else if (data.type === "location") {
+            state.page =
+              through && data.url.startsWith(`${through.port}/`)
+                ? through.page + data.url.slice(through.port.length)
+                : data.url;
+            save();
+          } else if (data.type === "height") {
+            if (height === data.height) return;
+            height = data.height;
+            draw();
+            if (state.full && fitted) fit();
+            // The page got shorter than where it was left.
+            else if (left && view.y + size()[1] * view.zoom < 120) fit();
+          } else if (data.type === "leave") leave();
+          else if (data.type === "tool") pick(data.tool);
+          else if (data.type === "shift-up") usePage(false);
+          else if (data.type === "scrolled") pageScrolled = performance.now();
+          else if (data.type === "zoom-key") loupe(data.on && tool === "navigate", data.out);
+          else if (data.type === "pan") pan(data.x, data.y);
+          else if (data.type === "zoom") zoomTo(data.to);
+          else if (data.type === "mark" && data.mark in marks) {
+            const same = marks[data.mark]?.id === data.box?.id && marks[data.mark]?.row === data.box?.row;
+            marks[data.mark] = data.box;
+            drawMarks();
+            if (data.mark === "over") lightRow();
+            else if (!same) {
+              drawTree(false);
+              reveal(data.box);
+            }
+          } else if (data.type === "write") {
+            const writes = edits.answer(data.edit, data.writes);
+            code.write(writes, data.writes.length - writes.length);
+          }
+          else if (data.type === "step") {
+            const changes = edits.step(data.edit, data.changes, code.asked).filter(({ before, after }) => before !== after);
+            if (changes.length) remember(changes);
+          }
+          else if (data.type === "history") stepBack(data.way);
+          else if (data.type === "properties") {
+            inspector.show(data.properties);
+            code.about(data.properties?.id ?? null);
+          } else if (data.type === "tree") {
+            const opening = !shown;
+            shown = data.rows;
+            if (!shown) chosen = null;
+            if (opening) {
+              for (const row of drawn.values()) row.remove();
+              drawn.clear();
+            }
+            showLayers();
+            drawTree(true);
+          } else if (data.type === "cursor") {
+            pageCursor = data.cursor;
+            const box = page.getBoundingClientRect();
+            mouse = { x: box.x + data.x * view.zoom, y: box.y + data.y * view.zoom };
+            pointed();
+          }
+        });
+        page.addEventListener("load", () => {
+          setTimeout(() => {
+            if (!ready) note(REFUSED);
+          }, 1500);
+        });
+
+        const REFUSED = "This page didn't load on the canvas. It may not allow being embedded.";
+        function note(text) {
+          $("note").textContent = text;
+          $("note").hidden = !text;
+        }
+        // A page on this Mac that refuses to be embedded comes through another
+        // local port, which allows the canvas: { page, port } are the origins.
+        let through = null;
+        let opening = 0;
+        // A dev server can say its address before it's listening.
+        const STARTING = 60_000;
+        function refused(url) {
+          if (through && url.startsWith(`${through.port}/`)) return note(REFUSED);
+          state.page = url;
+          save();
+          open(true);
+        }
+        async function open(retry = false) {
+          const turn = ++opening;
+          ready = false;
+          note("");
+          let target = null;
+          try {
+            target = new URL(state.page);
+          } catch {
+            // Not an address; the note says so below.
+          }
+          if (target?.protocol !== "http:" && target?.protocol !== "https:") return note(REFUSED);
+          let port = "";
+          const began = performance.now();
+          const knock = () =>
+            fetch(`/open?page=${encodeURIComponent(target.href)}`, {
+              headers: { ...HEADERS, "X-Canvas": retry ? "refused" : "1" },
+            });
+          try {
+            let answer = await knock();
+            while (answer.status === 503 && turn === opening && performance.now() - began < STARTING) {
+              note("Waiting for the page's server to start…");
+              await new Promise((done) => setTimeout(done, 400));
+              if (turn !== opening) return;
+              answer = await knock();
+            }
+            const text = await answer.text();
+            if (turn !== opening) return;
+            if (answer.ok) note("");
+            if (!answer.ok) return note(`The page didn't answer. ${text}`);
+            port = text;
+          } catch {
+            // Without an answer, try the page directly.
+          }
+          if (turn !== opening) return;
+          if (retry && !port) return note(REFUSED);
+          through = port ? { page: target.origin, port: `http://${target.hostname}:${port}` } : null;
+          page.src = through ? through.port + target.href.slice(target.origin.length) : target.href;
+          setTimeout(() => {
+            if (turn === opening && !ready) note(REFUSED);
+          }, 15000);
+        }
+        // A new address from the app changes only the part after the #, which
+        // doesn't reload the canvas.
+        addEventListener("hashchange", () => {
+          const next = new URLSearchParams(location.hash.slice(1));
+          state.page = next.get("page") ?? "";
+          setViewport(next.get("viewport"));
+          open();
+        });
+
+        // Start where it was left. Otherwise, with the page filling the window,
+        // as it did a moment ago, then step back from it.
+        if (responsive()) left = null;
+        draw();
+        if (left) putBack();
+        else {
+          view.zoom = innerWidth / size()[0];
+          place();
+          requestAnimationFrame(() => requestAnimationFrame(() => fit()));
+        }
+        dock();
+        open();
+      })();
+    </script>
+  </body>
+</html>

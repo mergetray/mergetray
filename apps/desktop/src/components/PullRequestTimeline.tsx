@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, usePullRequestAvatar } from "../api/queries";
+import { useDispatch, usePullRequestAvatar, useStreamDeviceContext } from "../api/queries";
 import type { CheckRun } from "../bindings/CheckRun";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { ChecksState } from "../bindings/ChecksState";
@@ -175,9 +175,10 @@ export function Avatar({
   /** The avatar's address; the timeline's own when not given. */
   url?: string | undefined;
 }) {
+  const deviceId = useStreamDeviceContext();
   const known = useContext(AvatarUrls);
   const address = url ?? (login === null ? undefined : known[login]);
-  const image = usePullRequestAvatar(address ?? null);
+  const image = usePullRequestAvatar(address ?? null, deviceId);
   const [broken, setBroken] = useState<string | null>(null);
   const src = image.data ?? null;
   return (
@@ -232,7 +233,7 @@ function Thread({ thread }: { thread: ReviewThread }) {
         <span className="prc-ln">{where}</span>
         {done && <span className="prc-st">✓ Resolved</span>}
         {linked?.github?.pendingSync === true && (
-          <span className="ct-gh-pending">Pending sync</span>
+          <span className="ct-gh-pending">Not posted to GitHub</span>
         )}
         {thread.outdated && !done && <span className="prc-ln">Outdated</span>}
         <span className="prp-spacer" />
@@ -767,6 +768,8 @@ function mergeBlocker(s: PullRequestSnapshot, ahead: boolean, fixed: number): st
   if (s.checks.state === "failing") return "A check is failing";
   if (s.reviewDecision === "changes_requested") return "Changes were requested";
   if (s.reviewDecision === "review_required") return "A review is required";
+  if (s.mergeState === "blocked" && s.mergeable === "mergeable" && s.checks.state === "none")
+    return "Checks haven’t run yet";
   if (s.mergeState === "blocked") return "Branch protection blocks merging";
   if (s.mergeState === "behind") return "The branch is behind its base";
   return null;

@@ -11,6 +11,7 @@ import type { Repository } from "../bindings/Repository";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import type { WorkflowState } from "../bindings/WorkflowState";
 import type { WorkflowView } from "../bindings/WorkflowView";
+import type { WorktreeEntry } from "../bindings/WorktreeEntry";
 import { stream } from "../lib/streamFixture.test-support";
 import { RemoveRepositoryDialog } from "./RemoveRepositoryDialog";
 
@@ -24,9 +25,6 @@ const REPO: Repository = {
   checksCommand: "",
   excludedFiles: [],
   mergeMethod: null,
-  previewCommand: "",
-  previewUrl: "",
-  previewTeardownCommand: "",
   previewUnavailable: "",
   agentConfigTrusted: null,
 };
@@ -120,6 +118,32 @@ async function flush() {
   }
 }
 
+function worktree(path: string, overrides: Partial<WorktreeEntry> = {}): WorktreeEntry {
+  return {
+    path,
+    kind: "orphaned",
+    repositoryId: REPO.id,
+    repository: "acme/widgets",
+    branch: null,
+    stream: null,
+    changedPaths: 0,
+    blocker: null,
+    forceCleanable: false,
+    ...overrides,
+  };
+}
+
+/** Types the repository's name into the confirmation field. */
+function typeConfirmation(text: string) {
+  const input = document.querySelector<HTMLInputElement>("input[type='text']");
+  expect(input).not.toBeNull();
+  act(() => {
+    // The prototype's setter, past React's own, so React sees a change.
+    Reflect.set(HTMLInputElement.prototype, "value", text, input);
+    input?.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
 function buttonByText(label: string): HTMLButtonElement | undefined {
   return [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
 }
@@ -128,18 +152,25 @@ async function mountDialog({
   streams = [],
   workflows = [],
   attachedWorkflows = [],
+  worktrees = [],
   onRemoved = vi.fn(),
   onClose = vi.fn(),
 }: {
   streams?: StreamSummary[];
   workflows?: WorkflowView[];
   attachedWorkflows?: AttachedWorkflowSummary[];
+  worktrees?: WorktreeEntry[];
   onRemoved?: () => void;
   onClose?: () => void;
 }) {
   vi.spyOn(backend, "listStreams").mockResolvedValue(streams);
   vi.spyOn(backend, "listWorkflows").mockResolvedValue(workflows);
   vi.spyOn(backend, "attachedWorkflows").mockResolvedValue(attachedWorkflows);
+  vi.spyOn(backend, "worktrees").mockResolvedValue({
+    root: "/Users/dev/.mergetray/worktrees",
+    entries: worktrees,
+    problems: [],
+  });
 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const host = document.createElement("div");
@@ -211,6 +242,7 @@ it("keeps archived streams by default and removes them when the checkbox is chec
       repository: REPO,
       archivedStreamsRemoved:
         action.type === "remove_repository" && action.removeArchivedStreams ? 2 : 0,
+      worktreesRemoved: 0,
     });
   });
 
@@ -232,6 +264,8 @@ it("keeps archived streams by default and removes them when the checkbox is chec
   expect(checkbox?.getAttribute("aria-checked")).toBe("false");
 
   const confirm = buttonByText("Remove repository");
+  expect(confirm?.disabled).toBe(true);
+  typeConfirmation("acme/widgets");
   expect(confirm?.disabled).toBe(false);
   act(() => {
     confirm?.click();
@@ -256,6 +290,7 @@ it("keeps archived streams by default and removes them when the checkbox is chec
     checkbox2?.click();
   });
   expect(checkbox2?.getAttribute("aria-checked")).toBe("true");
+  typeConfirmation("acme/widgets");
   act(() => {
     buttonByText("Remove repository")?.click();
   });
@@ -280,11 +315,13 @@ it("omits the archived streams checkbox when there are no archived streams", asy
       type: "repository_removed",
       repository: REPO,
       archivedStreamsRemoved: 0,
+      worktreesRemoved: 0,
     });
   });
 
   const { onRemoved, cleanup } = await mountDialog({});
   expect(document.body.textContent).not.toContain("Also remove all archived streams");
+  typeConfirmation("acme/widgets");
   act(() => {
     buttonByText("Remove repository")?.click();
   });
@@ -298,5 +335,42 @@ it("omits the archived streams checkbox when there are no archived streams", asy
     },
   ]);
   expect(onRemoved).toHaveBeenCalledTimes(1);
+  cleanup();
+});
+
+it("warns about the worktrees it deletes and needs the repository's name to confirm", async () => {
+  const { cleanup } = await mountDialog({
+    streams: [stream("Shipped A", { repository: REPO.id, attention: "done" })],
+    worktrees: [
+      worktree("/Users/dev/.mergetray/worktrees/acme-widgets/shipped-a", {
+        kind: "finished",
+        changedPaths: 3,
+        stream: { id: "s-1", title: "Shipped A", attention: "done" },
+      }),
+      worktree("/Users/dev/.mergetray/worktrees/acme-widgets/stray"),
+      worktree("/Users/dev/.mergetray/worktrees/acme-widgets/gone", { kind: "missing" }),
+      worktree("/Users/dev/code/widgets-mine", { kind: "outside" }),
+      worktree("/Users/dev/.mergetray/worktrees/acme-gadgets/other", {
+        repositoryId: "repo-2",
+        repository: "acme/gadgets",
+      }),
+    ],
+  });
+
+  const text = document.body.textContent;
+  expect(text).toContain("Deletes 2 worktrees");
+  expect(text).toContain("Shipped A");
+  expect(text).toContain("3 uncommitted changes");
+  expect(text).toContain("stray");
+  expect(text).not.toContain("widgets-mine");
+  expect(text).not.toContain("acme-gadgets");
+  expect(text).toContain("can't be undone");
+
+  const confirm = buttonByText("Remove repository");
+  expect(confirm?.disabled).toBe(true);
+  typeConfirmation("acme/widget");
+  expect(confirm?.disabled).toBe(true);
+  typeConfirmation("acme/widgets");
+  expect(confirm?.disabled).toBe(false);
   cleanup();
 });

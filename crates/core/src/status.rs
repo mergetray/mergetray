@@ -100,6 +100,8 @@ pub struct PullRequestStatus {
     pub author: Option<String>,
     pub viewer_is_author: bool,
     pub state: PullRequestState,
+    pub head_branch: String,
+    pub base_branch: String,
     pub checks: ChecksSummary,
     pub review_decision: Option<ReviewDecision>,
     pub approved_by: Vec<String>,
@@ -349,8 +351,14 @@ pub struct StreamStatus {
     /// Still being planned: it's in Planning until someone builds it or a
     /// pull request is attached. Otherwise it's delivery work.
     pub planning: bool,
-    /// Personal, unsnoozed work that is open or has unread results.
+    /// Personal, unsnoozed work that is open, or done with unread results
+    /// from after it closed.
     pub in_inbox: bool,
+    /// When the latest unread source happened. Closing settles what came
+    /// before, though it stays unread.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) latest_unread_at: Option<Timestamp>,
     /// Deferral, apart from lifecycle and from every other signal.
     pub snooze: SnoozeStatus,
     pub execution: Vec<SessionActivity>,
@@ -362,13 +370,25 @@ pub struct StreamStatus {
     pub delivery: Option<DeliveryPhase>,
     pub pull_request: Option<PullRequestStatus>,
     pub descendants: DescendantStatus,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) winner_category: Option<ReadinessCategory>,
 }
 
 impl StreamStatus {
     pub(crate) fn in_inbox(&self) -> bool {
         self.involvement == Involvement::Yours
             && self.snooze.effective.is_none()
-            && (self.lifecycle.state == LifecycleState::Open || !self.unread_sources.is_empty())
+            && (self.lifecycle.state == LifecycleState::Open || self.unread_since_closing())
+    }
+
+    /// An unknown closing time settles nothing.
+    fn unread_since_closing(&self) -> bool {
+        !self.unread_sources.is_empty()
+            && self
+                .lifecycle
+                .changed_at
+                .is_none_or(|closed| self.latest_unread_at.is_some_and(|at| at > closed))
     }
 
     pub(crate) fn action_priority(&self) -> u16 {
@@ -408,20 +428,6 @@ impl StreamStatus {
                 .any(|a| a.responsible == Responsibility::You && a.handled_by.is_none())
     }
 
-    pub(crate) fn awaiting_input(&self) -> bool {
-        self.pending_actions.iter().any(|a| {
-            matches!(
-                a.rule,
-                RuleId::ApprovalPending | RuleId::SessionNeedsInput | RuleId::WorktreeBroken
-            )
-        }) || self.execution.iter().any(|s| {
-            matches!(
-                s.state,
-                SessionState::WaitingForApproval | SessionState::WaitingForInput
-            )
-        })
-    }
-
     pub(crate) fn working(&self) -> bool {
         self.underway == Underway::Workflow
             || self
@@ -440,22 +446,20 @@ impl StreamStatus {
         self.in_inbox = self.in_inbox();
         self.group = if self.involvement == Involvement::Team {
             None
+        } else if self.lifecycle.state == LifecycleState::Done {
+            Some(
+                if !self.unread_sources.is_empty() || !self.unread_sessions.is_empty() {
+                    InboxGroup::NeedsYou
+                } else {
+                    InboxGroup::Idle
+                },
+            )
         } else {
-            Some(if self.awaiting_input() {
-                InboxGroup::NeedsYou
-            } else if self.working() {
-                InboxGroup::Working
-            } else if self.actionable()
-                || !self.unread_sources.is_empty()
-                || !self.unread_sessions.is_empty()
-                || (self.underway == Underway::Planning
-                    && self.lifecycle.state == LifecycleState::Open)
-            {
-                InboxGroup::NeedsYou
-            } else if self.waiting() {
-                InboxGroup::Waiting
-            } else {
-                InboxGroup::Idle
+            Some(match self.winner_category {
+                Some(ReadinessCategory::NeedsYou) => InboxGroup::NeedsYou,
+                Some(ReadinessCategory::Working) => InboxGroup::Working,
+                Some(ReadinessCategory::Waiting) => InboxGroup::Waiting,
+                Some(ReadinessCategory::Quiet | ReadinessCategory::Done) | None => InboxGroup::Idle,
             })
         };
     }
@@ -499,75 +503,15 @@ pub(crate) fn attach_pull_request(
     pull: &PullRequest,
     base: Option<&PullRequest>,
     fixed_threads: u32,
+    waiting_for_github: bool,
 ) {
     let pr = &pull.snapshot;
-    let can_merge = readiness::can_merge(pr) && !base_blocks(base);
+    let can_merge = readiness::can_merge(pr) && !base_blocks(base) && !waiting_for_github;
     status.delivery = Some(if phase(pr) == DeliveryPhase::ReadyToMerge && !can_merge {
         DeliveryPhase::InReview
     } else {
         phase(pr)
     });
-    if pr.state == PullRequestState::Open && base_blocks(base) {
-        status
-            .pending_actions
-            .retain(|a| !matches!(a.rule, RuleId::PrReadyToMerge | RuleId::PrAutoMerge));
-        if let Some(base) = base {
-            let closed = base.snapshot.state == PullRequestState::Closed;
-            let label = if closed {
-                format!(
-                    "Resolve base PR #{} closed without merge",
-                    base.snapshot.number
-                )
-            } else {
-                format!("Wait for #{} to merge", base.snapshot.number)
-            };
-            let target = ReadinessTarget::PullRequest {
-                number: pr.number,
-                url: pr.url.clone(),
-                can_merge: false,
-                merge_queue_enabled: pr.merge_queue_enabled,
-            };
-            status.pending_actions.push(PendingAction {
-                category: if closed && pr.is_yours() {
-                    ReadinessCategory::NeedsYou
-                } else {
-                    ReadinessCategory::Waiting
-                },
-                stable_key: format!(
-                    "{}:{}:base:{}:{:?}",
-                    pr.url, pr.head_sha, base.snapshot.number, base.snapshot.state
-                ),
-                rule: RuleId::PrBaseNotMerged,
-                priority: RuleId::PrBaseNotMerged.priority(),
-                label,
-                target,
-                responsible: if closed && pr.is_yours() {
-                    Responsibility::You
-                } else {
-                    Responsibility::External {
-                        process: format!("PR #{}", base.snapshot.number),
-                    }
-                },
-                handled_by: None,
-                actions: vec![CallToAction::OpenPullRequest {
-                    number: pr.number,
-                    url: pr.url.clone(),
-                }],
-            });
-        }
-    }
-    for pending in &mut status.pending_actions {
-        if let ReadinessTarget::PullRequest {
-            can_merge: allowed, ..
-        } = &mut pending.target
-        {
-            *allowed = can_merge;
-        }
-        if !can_merge {
-            pending.actions.retain(|button| !matches!(button, CallToAction::RunAction { action, .. } if matches!(action.as_ref(), crate::actions::Action::MergePullRequest { .. })));
-        }
-    }
-    status.pending_actions.sort_by_key(|a| a.priority);
     status.pull_request = Some(PullRequestStatus {
         repo: pull.repo.clone(),
         number: pr.number,
@@ -575,6 +519,8 @@ pub(crate) fn attach_pull_request(
         author: pr.author.clone(),
         viewer_is_author: pr.viewer_is_author,
         state: pr.state,
+        head_branch: pr.head_branch.clone(),
+        base_branch: pr.base_branch.clone(),
         checks: pr.checks.clone(),
         review_decision: pr.review_decision,
         approved_by: pr.approved_by.clone(),
@@ -595,40 +541,25 @@ pub(crate) fn attach_pull_request(
     status.regroup();
 }
 
-/// All actionable conditions and tracked waits, without legacy winner suppression.
+/// Derive stream status from the unified readiness candidate list.
 pub(crate) fn project(
     facts: &Facts<'_>,
     catalog: Option<&crate::tasks::TaskCatalog>,
 ) -> StreamStatus {
-    let mut candidates = Vec::new();
-    readiness::input_rules(facts, &mut candidates);
-    readiness::local_comment_rules(facts, &mut candidates);
-    readiness::local_change_rules(facts, &mut candidates);
-    readiness::workflow_stopped_rule(facts, &mut candidates);
-    candidates.extend(readiness::workflow_results(facts));
-    for comment in &facts.awaiting_comments {
-        candidates.push(readiness::result(
-            ReadinessCategory::NeedsYou,
-            "Reply or start a session".to_owned(),
-            RuleId::IssueCommentAwaitsYou,
-            ReadinessTarget::IssueComment {
-                link_id: comment.link_id,
-                comment_id: comment.comment_id.clone(),
-                number: comment.number,
-                url: comment.url.clone(),
-            },
-        ));
-    }
-    for pr in facts
-        .pull_requests
-        .iter()
-        .filter(|pr| pr.state == PullRequestState::Open)
-    {
-        pr_candidates(facts, pr, &mut candidates);
-    }
-    let pending_actions = candidates
+    let all = readiness::candidates(facts);
+    let winner = readiness::winner(&all);
+    let pending_actions = all
         .into_iter()
-        .map(|candidate| pending(facts, candidate, catalog))
+        .filter(|candidate| {
+            matches!(
+                candidate.readiness.category,
+                ReadinessCategory::NeedsYou | ReadinessCategory::Waiting
+            ) && !matches!(
+                candidate.readiness.rule,
+                RuleId::Planning | RuleId::UnreadUpdates | RuleId::SessionFinished
+            )
+        })
+        .map(|candidate| pending(facts, candidate.readiness, catalog))
         .collect();
     let mut status = StreamStatus {
         // Closure details and completion blockers are filled in from the
@@ -657,6 +588,7 @@ pub(crate) fn project(
             Underway::Nothing
         },
         in_inbox: false,
+        latest_unread_at: None,
         execution: facts
             .sessions
             .iter()
@@ -669,7 +601,7 @@ pub(crate) fn project(
             })
             .collect(),
         snooze: SnoozeStatus::default(),
-        unread_sources: Vec::new(),
+        unread_sources: facts.unread_sources.clone(),
         unread_sessions: facts
             .sessions
             .iter()
@@ -687,33 +619,11 @@ pub(crate) fn project(
         }),
         pull_request: None,
         descendants: DescendantStatus::default(),
+        winner_category: Some(winner.category),
     };
     status.pending_actions.sort_by_key(|a| a.priority);
     status.regroup();
     status
-}
-
-/// The same rules the header reads, with what the stream knows about its pull
-/// request (its agent reviews and local work), so the two always agree.
-fn pr_candidates(facts: &Facts<'_>, pr: &PullRequestSnapshot, out: &mut Vec<Readiness>) {
-    let mut candidates = Vec::new();
-    facts.pull_request_rules(pr, &mut candidates);
-    // Someone else's pull request asks nothing of you until it does.
-    candidates.retain(|c| c.rule != RuleId::PrNotYours);
-    if !readiness::can_merge(pr) && candidates.is_empty() {
-        candidates.push(readiness::result(
-            ReadinessCategory::Waiting,
-            format!("Wait for merge eligibility on #{}", pr.number),
-            RuleId::PrMergeBlocked,
-            ReadinessTarget::PullRequest {
-                number: pr.number,
-                url: pr.url.clone(),
-                can_merge: false,
-                merge_queue_enabled: pr.merge_queue_enabled,
-            },
-        ));
-    }
-    out.extend(candidates);
 }
 
 #[expect(

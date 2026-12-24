@@ -20,10 +20,13 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
+import { pendingMessages, promptText, turnOf, unconfirmed } from "../lib/pendingMessages";
+import { bottomOf, createChatMotion, takesFocus, type ChatMotion } from "../lib/chatMotion";
 import { arrived, isArriving } from "../lib/sessionLaunch";
 
 import { apiErrorOf, backend } from "../api";
 import {
+  useSessionDevice,
   useSessionSuggestion,
   queryKeys,
   requestStateRefresh,
@@ -43,8 +46,9 @@ import type { SessionTurn } from "../bindings/SessionTurn";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionState } from "../bindings/SessionState";
 import { plainText } from "../lib/markdown";
-import { absoluteDate, relativeTime } from "../lib/format";
+import { absoluteDate, relativeTime, shortDate, startsNewSitting } from "../lib/format";
 import { readStored, writeStored } from "../lib/storage";
+import { useToday } from "../lib/useToday";
 import {
   anyFailed,
   changeTotals,
@@ -56,6 +60,7 @@ import {
   type ChangeTotals,
 } from "../lib/transcript";
 import { Button } from "./Button";
+import { ChatReply } from "./ChatReply";
 import { Checkbox } from "./Checkbox";
 import { Disclosure } from "./Disclosure";
 import { ErrorNotice } from "./ErrorNotice";
@@ -157,6 +162,7 @@ const EMPTY_LIVE_STORE: LiveStore = {
 
 function useLiveTranscriptStore(sessionId: string): LiveStore {
   const client = useQueryClient();
+  const deviceId = useSessionDevice(sessionId);
   // One store per sessionId so streaming updates only re-render subscribed turns.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const store = useMemo(() => createLiveStore(), [sessionId]);
@@ -198,40 +204,52 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
       next.delete(key);
       return next;
     };
-    const key = queryKeys.session(sessionId);
-    void backend
-      .attachSession(sessionId, (event) => {
-        if (disposed) return;
-        switch (event.type) {
-          case "snapshot":
-            cancelFlush();
-            pendingDeltas.clear();
+    const key = queryKeys.session(sessionId, deviceId);
+    const onEvent = (event: import("../bindings/SessionEvent").SessionEvent) => {
+      if (disposed) return;
+      switch (event.type) {
+        case "snapshot":
+          cancelFlush();
+          pendingDeltas.clear();
+          // Sent again after a lost connection, so what was running may have finished.
+          store.update(() => ({
+            streaming: new Map(event.streaming.map((entry) => [entry.itemId, entry.text])),
+            running: new Map(),
+          }));
+          break;
+        case "item_started":
+          if (event.item.type === "agent_message") {
+            store.update((current) =>
+              current.streaming.has(event.itemId)
+                ? current
+                : { ...current, streaming: new Map(current.streaming).set(event.itemId, "") },
+            );
+          } else {
             store.update((current) => ({
               ...current,
-              streaming: new Map(event.streaming.map((entry) => [entry.itemId, entry.text])),
+              running: new Map(current.running).set(event.itemId, event.item),
             }));
-            break;
-          case "item_started":
-            if (event.item.type === "agent_message") {
-              store.update((current) =>
-                current.streaming.has(event.itemId)
-                  ? current
-                  : { ...current, streaming: new Map(current.streaming).set(event.itemId, "") },
-              );
-            } else {
-              store.update((current) => ({
-                ...current,
-                running: new Map(current.running).set(event.itemId, event.item),
-              }));
-            }
-            break;
-          case "agent_delta":
-            pendingDeltas.set(event.itemId, (pendingDeltas.get(event.itemId) ?? "") + event.delta);
-            scheduleFlush();
-            break;
-          case "item_completed":
-            pendingDeltas.delete(event.record.itemId);
-            if (pendingDeltas.size === 0) cancelFlush();
+          }
+          break;
+        case "agent_delta":
+          pendingDeltas.set(event.itemId, (pendingDeltas.get(event.itemId) ?? "") + event.delta);
+          scheduleFlush();
+          break;
+        case "item_completed":
+          pendingDeltas.delete(event.record.itemId);
+          if (pendingDeltas.size === 0) cancelFlush();
+          client.setQueryData<{ items: SessionItemRecord[] }>(
+            key,
+            (old) =>
+              old && !old.items.some((record) => record.itemId === event.record.itemId)
+                ? { ...old, items: [...old.items, event.record] }
+                : old,
+            // The rest of the detail is as old as its last fetch.
+            { updatedAt: client.getQueryState(key)?.dataUpdatedAt ?? 0 },
+          );
+          // Views hear about the record in a later task. Until then its live
+          // text stays, so the message never blinks out.
+          setTimeout(() => {
             store.update((current) => {
               const streaming = without(current.streaming, event.record.itemId);
               const running = without(current.running, event.record.itemId);
@@ -239,29 +257,39 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
                 ? current
                 : { streaming, running };
             });
-            client.setQueryData<{ items: SessionItemRecord[] }>(key, (old) =>
-              old && !old.items.some((record) => record.itemId === event.record.itemId)
-                ? { ...old, items: [...old.items, event.record] }
-                : old,
-            );
-            break;
-          case "changed":
-            // Session state also drives the sidebar and the stream's next step.
-            requestStateRefresh(client);
-            break;
-        }
-      })
+          }, 0);
+          break;
+        case "changed":
+          // Session state also drives the sidebar and the stream's next step.
+          requestStateRefresh(client);
+          break;
+      }
+    };
+    void (
+      deviceId === undefined
+        ? backend.attachSession(sessionId, onEvent)
+        : backend.attachSession(sessionId, onEvent, deviceId)
+    )
       .then((attached) => {
         token = attached;
-        if (disposed) void backend.detachSession(sessionId, attached);
-      });
+        if (disposed) {
+          void (deviceId === undefined
+            ? backend.detachSession(sessionId, attached)
+            : backend.detachSession(sessionId, attached, deviceId));
+        }
+      })
+      .catch(() => undefined);
     return () => {
       disposed = true;
       cancelFlush();
       pendingDeltas.clear();
-      if (token !== null) void backend.detachSession(sessionId, token);
+      if (token !== null) {
+        void (deviceId === undefined
+          ? backend.detachSession(sessionId, token)
+          : backend.detachSession(sessionId, token, deviceId));
+      }
     };
-  }, [sessionId, client, store]);
+  }, [sessionId, deviceId, client, store]);
 
   return store;
 }
@@ -301,6 +329,29 @@ export function useFillRemainingHeight(ref: RefObject<HTMLElement | null>, ready
   }, [ref, ready]);
 }
 
+/** Calls back when a scroller or anything in it changes size, including parts added later. */
+function watchSize(element: HTMLElement, onChange: () => void): () => void {
+  const resizes = new (windowOf(element).ResizeObserver)(onChange);
+  const watch = () => {
+    resizes.disconnect();
+    resizes.observe(element);
+    for (const child of element.children) resizes.observe(child);
+  };
+  const mutations = new MutationObserver(() => {
+    watch();
+    onChange();
+  });
+  watch();
+  mutations.observe(element, { childList: true });
+  return () => {
+    resizes.disconnect();
+    mutations.disconnect();
+  };
+}
+
+/** How long "Latest" takes to slide to the bottom. */
+const SLIDE_MS = 420;
+
 /** One session: what the agent was told, what happened, what it needs, and a way to continue. */
 export function SessionView({
   sessionId,
@@ -313,6 +364,7 @@ export function SessionView({
   hideHint = false,
   configuredChoice,
   agentLabel,
+  chat = false,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
@@ -329,6 +381,8 @@ export function SessionView({
   configuredChoice?: SessionChoice | undefined;
   /** Override the agent name shown in composer placeholders (e.g. "Oracle"). */
   agentLabel?: string;
+  /** Read like a messaging app: a bubble per message, typing dots, and motion between them. */
+  chat?: boolean;
 }) {
   return (
     <ImageSession value={sessionId}>
@@ -343,6 +397,7 @@ export function SessionView({
         hideHint={hideHint}
         configuredChoice={configuredChoice}
         agentLabel={agentLabel}
+        chat={chat}
       />
     </ImageSession>
   );
@@ -359,6 +414,7 @@ function SessionContent({
   hideHint,
   configuredChoice,
   agentLabel,
+  chat,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
@@ -370,6 +426,7 @@ function SessionContent({
   hideHint: boolean;
   configuredChoice: SessionChoice | undefined;
   agentLabel: string | undefined;
+  chat: boolean;
 }) {
   const detail = useSessionDetail(sessionId);
   const [replyToSend, setReplyToSend] = useState<string | null>(null);
@@ -416,14 +473,40 @@ function SessionContent({
   const liveStore = useLiveTranscriptStore(sessionId);
   // A session just started from the middle of the panel fades its first output in.
   const [arriving] = useState(() => isArriving(sessionId));
+  // A new chat hands its cursor over too, unless it has moved elsewhere since.
+  const [autoFocus] = useState(() => chat && takesFocus(sessionId));
   useEffect(() => {
     arrived(sessionId);
   }, [sessionId]);
   const dispatch = useDispatch();
   const [{ draft, files, choice }, setComposer] = useSessionDraft(sessionId);
+  const sentMessages = useSyncExternalStore(pendingMessages.subscribe, () =>
+    pendingMessages.of(sessionId),
+  );
+  const sending = sentMessages.some((message) => message.acceptedAt === null);
+  const { data: transcript, dataUpdatedAt: fetchedAt } = detail;
+  const waiting = useMemo(
+    () =>
+      transcript === undefined
+        ? []
+        : unconfirmed(sentMessages, {
+            turns: transcript.turns,
+            items: transcript.items,
+            active: isActive(transcript.summary.session.state),
+            currentTurnId: transcript.summary.session.currentTurnId,
+            fetchedAt,
+          }),
+    [sentMessages, transcript, fetchedAt],
+  );
+  // Cleared together: a record that confirmed one steer must not confirm its twin.
+  const allConfirmed = transcript !== undefined && !sending && waiting.length === 0;
+  useEffect(() => {
+    if (allConfirmed) pendingMessages.clear(sessionId);
+  }, [allConfirmed, sentMessages, sessionId]);
   const lastTurn = detail.data?.turns.at(-1);
   const readyForSuggestion =
     !dispatch.isPending &&
+    waiting.length === 0 &&
     detail.data?.summary.session.state === "idle" &&
     detail.data.summary.session.endedAt === null &&
     lastTurn?.status === "completed" &&
@@ -535,6 +618,46 @@ function SessionContent({
     }
     return turns;
   }, [detail.data?.items]);
+  // Sent messages the transcript lacks, under the turn each belongs to. A
+  // follow-up's own turn can be reported before the message in it.
+  const { waitingByTurn, starting } = useMemo(() => {
+    const byTurn = new Map<string, SessionItemRecord[]>();
+    const unplaced: SessionItemRecord[] = [];
+    for (const message of waiting) {
+      const turnId =
+        transcript &&
+        turnOf(message, {
+          turns: transcript.turns,
+          items: transcript.items,
+          currentTurnId: transcript.summary.session.currentTurnId,
+        });
+      const record: SessionItemRecord = {
+        itemId: message.id,
+        turnId: turnId ?? message.id,
+        item: { type: "user_message", text: message.text },
+        completedAt: message.sentAt,
+      };
+      if (turnId === undefined) {
+        unplaced.push(record);
+      } else {
+        byTurn.set(turnId, [...(byTurn.get(turnId) ?? itemsByTurn.get(turnId) ?? []), record]);
+      }
+    }
+    const first = unplaced[0];
+    const starting: { turn: SessionTurn; records: SessionItemRecord[] } | null = first
+      ? {
+          turn: {
+            turnId: first.itemId,
+            status: "in_progress",
+            error: null,
+            startedAt: first.completedAt,
+            completedAt: null,
+          },
+          records: unplaced,
+        }
+      : null;
+    return { waitingByTurn: byTurn, starting };
+  }, [waiting, transcript, itemsByTurn]);
   const questionsByTurn = useMemo(() => {
     const turns = new Map<string, Approval[]>();
     for (const approval of detail.data?.approvals ?? []) {
@@ -546,14 +669,32 @@ function SessionContent({
     return turns;
   }, [detail.data?.approvals]);
 
+  const motion = useRef<ChatMotion | null>(null);
   const contentSize = (detail.data?.items.length ?? 0) + (detail.data?.approvals.length ?? 0);
   const pinToBottom = useCallback(() => {
     const element = scroller.current;
     if (element) {
-      element.scrollTop = element.scrollHeight;
+      element.scrollTop = chat ? bottomOf(element) : element.scrollHeight;
+      lastTop.current = element.scrollTop;
+      motion.current?.update();
+    }
+  }, [chat]);
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    const view = windowRef.current;
+    if (!chat || !element || !view) return;
+    if (following) {
+      element.scrollTop = bottomOf(element);
       lastTop.current = element.scrollTop;
     }
-  }, []);
+    const moving = createChatMotion(view, sessionId);
+    motion.current = moving;
+    const stop = watchSize(element, moving.update);
+    return () => {
+      stop();
+      motion.current = null;
+    };
+  }, [chat, following, sessionId, detail.isSuccess]);
   useEffect(() => {
     if (following) pinToBottom();
   }, [
@@ -569,28 +710,10 @@ function SessionContent({
   useEffect(() => {
     const element = scroller.current;
     if (!element || !following) return;
-    const pin = () => {
-      element.scrollTop = element.scrollHeight;
-      lastTop.current = element.scrollTop;
-    };
-    const resizes = new (windowOf(element).ResizeObserver)(pin);
-    const watch = () => {
-      resizes.disconnect();
-      resizes.observe(element);
-      for (const child of element.children) resizes.observe(child);
-    };
-    const mutations = new MutationObserver(() => {
-      watch();
-      pin();
-    });
-    watch();
-    mutations.observe(element, { childList: true });
-    pin();
-    return () => {
-      resizes.disconnect();
-      mutations.disconnect();
-    };
-  }, [following, detail.isSuccess]);
+    const stop = watchSize(element, pinToBottom);
+    pinToBottom();
+    return stop;
+  }, [following, detail.isSuccess, pinToBottom]);
 
   const followLatest = () => {
     restored.current = true;
@@ -600,14 +723,58 @@ function SessionContent({
     setFollowing(true);
   };
 
+  /** The next step of the slide, in the window whose frames it uses. */
+  const slide = useRef<{ view: Window; frame: number } | undefined>(undefined);
+  useEffect(
+    () => () => {
+      slide.current?.view.cancelAnimationFrame(slide.current.frame);
+      slide.current = undefined;
+    },
+    [],
+  );
+  /** Slide down to the bottom, wherever new output has moved it, then follow. */
+  const slideToLatest = () => {
+    const element = scroller.current;
+    if (!element || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      followLatest();
+      return;
+    }
+    slide.current?.view.cancelAnimationFrame(slide.current.frame);
+    const view = windowOf(element);
+    const from = element.scrollTop;
+    let at = from;
+    let startedAt: number | undefined;
+    const step = (now: number) => {
+      slide.current = undefined;
+      // Something else scrolled, such as the reader: leave them there.
+      if (Math.abs(element.scrollTop - at) > 1) return;
+      startedAt ??= now;
+      const progress = Math.min(1, (now - startedAt) / SLIDE_MS);
+      const bottom = chat ? bottomOf(element) : element.scrollHeight - element.clientHeight;
+      // Instant even where the page scrolls smoothly, as in the website's demo.
+      element.scrollTo({
+        top: from + (bottom - from) * (1 - (1 - progress) ** 3),
+        behavior: "instant",
+      });
+      at = element.scrollTop;
+      // Keeps `onScroll` from taking this for the reader's own scrolling.
+      lastTop.current = at;
+      if (progress === 1) followLatest();
+      else slide.current = { view, frame: view.requestAnimationFrame(step) };
+    };
+    slide.current = { view, frame: view.requestAnimationFrame(step) };
+  };
+
   const onScroll = () => {
     const element = scroller.current;
     if (!element) return;
+    motion.current?.scrolled();
     const top = element.scrollTop;
     // A scroll event from restoring the saved position isn't a request to follow.
     if (top === lastTop.current) return;
     // Content growing below the viewport must not cancel following.
-    if (element.scrollHeight - top - element.clientHeight <= 2) {
+    const bottom = chat ? bottomOf(element) : element.scrollHeight - element.clientHeight;
+    if (bottom - top <= 2) {
       if (!following) followLatest();
     } else if (!following || top < lastTop.current - 1) {
       restored.current = true;
@@ -646,6 +813,7 @@ function SessionContent({
   const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
   const observation = session.executionPolicy.kind === "observation";
   const active = isActive(session.state);
+  const queueHeld = detail.data.queuedMessages.some((queued) => queued.sendError !== null);
   const steerable = session.provider !== "antigravity";
   const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
 
@@ -668,37 +836,53 @@ function SessionContent({
   };
 
   const send = () => {
-    if (dispatch.isPending || (draft.trim() === "" && files.length === 0)) return;
+    if (dispatch.isPending || sending || (draft.trim() === "" && files.length === 0)) return;
     if (active && !steerable) {
       queue();
       return;
     }
     followLatest();
-    dispatch.mutate(
-      active
-        ? { type: "steer_session", sessionId, text: draft, files }
-        : {
-            type: "send_follow_up",
-            ...approvalChange,
-            sessionId,
-            text: draft,
-            files,
-            model: picked.model !== current.model ? picked.model : null,
-            effort: picked.effort !== current.effort ? picked.effort : null,
-          },
-      {
-        onSuccess: () => {
-          if (!active) rememberApproval(session.provider, approvalLevel);
-        },
-        onError: () => {
-          setComposer((value) => ({
-            draft: value.draft || draft,
-            files: value.files.length ? value.files : files,
-            choice: value.choice ?? choice,
-          }));
-        },
-      },
-    );
+    const steers = active ? session.currentTurnId : null;
+    const pendingId = pendingMessages.add(sessionId, {
+      text: promptText(draft, files),
+      steers,
+      known: new Set(
+        steers === null
+          ? detail.data.turns.map((turn) => turn.turnId)
+          : detail.data.items.map((record) => record.itemId),
+      ),
+    });
+    // The promise settles even after this view unmounts, unlike mutate's callbacks.
+    dispatch
+      .mutateAsync(
+        active
+          ? { type: "steer_session", sessionId, text: draft, files }
+          : {
+              type: "send_follow_up",
+              ...approvalChange,
+              sessionId,
+              text: draft,
+              files,
+              model: picked.model !== current.model ? picked.model : null,
+              effort: picked.effort !== current.effort ? picked.effort : null,
+            },
+      )
+      .then((outcome) => {
+        pendingMessages.accept(
+          sessionId,
+          pendingId,
+          outcome.type === "session_updated" ? outcome.session.currentTurnId : null,
+        );
+        if (!active) rememberApproval(session.provider, approvalLevel);
+      })
+      .catch(() => {
+        pendingMessages.remove(sessionId, pendingId);
+        setComposer((value) => ({
+          draft: value.draft || draft,
+          files: value.files.length ? value.files : files,
+          choice: value.choice ?? choice,
+        }));
+      });
     setComposer(() => ({ draft: "", files: [], choice: null }));
   };
 
@@ -758,44 +942,83 @@ function SessionContent({
             />
           )}
           <ol className="conversation">
-            {detail.data.turns.map((turn) => {
-              const isCurrent = turn.turnId === session.currentTurnId;
-              const turnProps = {
-                attached: cardsByTurn.get(turn.turnId)?.attached,
-                outcome: cardsByTurn.get(turn.turnId)?.outcome,
-                onSendReply: sendReply,
-                turn,
-                sessionId,
-                streamId: session.streamId,
-                readable: detail.data.readSources.some(
-                  (source) => source.type === "session_output" && source.turnId === turn.turnId,
-                ),
-                unread: detail.data.unreadSources.some(
-                  (source) => source.type === "session_output" && source.turnId === turn.turnId,
-                ),
-                scroller,
-                records: itemsByTurn.get(turn.turnId) ?? EMPTY_RECORDS,
-                questions: questionsByTurn.get(turn.turnId) ?? EMPTY_QUESTIONS,
-                active: active && isCurrent,
-                state: isCurrent ? session.state : ("idle" as const),
-                agent,
-                provider: session.provider,
-                hideError:
-                  turn === detail.data.turns.at(-1) &&
-                  turn.error === session.stateDetail &&
-                  (session.state === "failed" || session.state === "interrupted"),
-              };
-              return (
-                <li key={turn.turnId} id={`turn-${turn.turnId}`}>
+            {/* One list, so a chat keeps a sent message in place as its turn is reported. */}
+            {[
+              ...detail.data.turns.map((turn, index, turns) => {
+                const isCurrent = turn.turnId === session.currentTurnId;
+                const previous = turns[index - 1];
+                const turnProps = {
+                  showDate: startsNewSitting(
+                    previous ? (previous.completedAt ?? previous.startedAt) : null,
+                    turn.startedAt,
+                  ),
+                  attached: cardsByTurn.get(turn.turnId)?.attached,
+                  outcome: cardsByTurn.get(turn.turnId)?.outcome,
+                  onSendReply: sendReply,
+                  turn,
+                  sessionId,
+                  streamId: session.streamId,
+                  readable: detail.data.readSources.some(
+                    (source) => source.type === "session_output" && source.turnId === turn.turnId,
+                  ),
+                  unread: detail.data.unreadSources.some(
+                    (source) => source.type === "session_output" && source.turnId === turn.turnId,
+                  ),
+                  scroller,
+                  records:
+                    waitingByTurn.get(turn.turnId) ?? itemsByTurn.get(turn.turnId) ?? EMPTY_RECORDS,
+                  questions: questionsByTurn.get(turn.turnId) ?? EMPTY_QUESTIONS,
+                  active: active && isCurrent,
+                  state: isCurrent ? session.state : ("idle" as const),
+                  agent,
+                  provider: session.provider,
+                  hideError:
+                    starting === null &&
+                    turn === detail.data.turns.at(-1) &&
+                    turn.error === session.stateDetail &&
+                    (session.state === "failed" || session.state === "interrupted"),
+                };
+                return (
+                  <li key={chat ? index : turn.turnId} id={`turn-${turn.turnId}`}>
+                    <LiveConversationTurn
+                      {...turnProps}
+                      chat={chat}
+                      liveStore={isCurrent ? liveStore : EMPTY_LIVE_STORE}
+                      following={isCurrent && following}
+                      onPinBottom={pinToBottom}
+                    />
+                  </li>
+                );
+              }),
+              starting !== null && (
+                <li key={chat ? detail.data.turns.length : "starting"}>
                   <LiveConversationTurn
-                    {...turnProps}
-                    liveStore={isCurrent ? liveStore : EMPTY_LIVE_STORE}
-                    following={isCurrent && following}
+                    chat={chat}
+                    liveStore={EMPTY_LIVE_STORE}
+                    following={false}
                     onPinBottom={pinToBottom}
+                    showDate={startsNewSitting(
+                      lastTurn ? (lastTurn.completedAt ?? lastTurn.startedAt) : null,
+                      starting.turn.startedAt,
+                    )}
+                    onSendReply={undefined}
+                    turn={starting.turn}
+                    sessionId={sessionId}
+                    streamId={session.streamId}
+                    readable={false}
+                    unread={false}
+                    scroller={scroller}
+                    records={starting.records}
+                    questions={EMPTY_QUESTIONS}
+                    active
+                    state="starting"
+                    agent={agent}
+                    provider={session.provider}
+                    hideError={false}
                   />
                 </li>
-              );
-            })}
+              ),
+            ]}
           </ol>
           {detail.data.refillResumeAt !== null && (
             <div role="status">
@@ -812,7 +1035,8 @@ function SessionContent({
               </Button>
             </div>
           )}
-          {session.stateDetail !== null &&
+          {starting === null &&
+            session.stateDetail !== null &&
             (session.state === "failed" || session.state === "interrupted") && (
               <SessionFailureNotice
                 provider={session.provider}
@@ -841,29 +1065,14 @@ function SessionContent({
             )}
         </div>
         {!following && (
-          <Button variant="outline" size="compact" className="jump-latest" onClick={followLatest}>
+          <Button variant="outline" size="compact" className="jump-latest" onClick={slideToLatest}>
             Latest ↓
           </Button>
         )}
       </div>
 
       <div className="session-footer">
-        {pending.length > 0 && (
-          <div className="session-pending">
-            {pending.map((approval) =>
-              approval.kind === "question" ? (
-                <QuestionCard key={approval.id} approval={approval} agent={agent} />
-              ) : (
-                <ApprovalCard
-                  key={approval.id}
-                  approval={approval}
-                  agent={agent}
-                  canApproveForSession={codex || session.provider === "antigravity"}
-                />
-              ),
-            )}
-          </div>
-        )}
+        <PendingApprovals session={session} approvals={pending} />
 
         {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
 
@@ -881,14 +1090,32 @@ function SessionContent({
             {detail.data.queuedMessages.map((queued) => (
               <div className="queued-message" key={queued.id}>
                 <span className="queued-message-badge">
-                  {active || (session.state === "idle" && session.endedAt === null)
-                    ? "Queued"
-                    : "Queued · paused"}
+                  {queued.sendError !== null
+                    ? "Held"
+                    : !queueHeld &&
+                        (active || (session.state === "idle" && session.endedAt === null))
+                      ? "Queued"
+                      : "Queued · paused"}
                 </span>
                 <span className="queued-message-text">
                   {queued.text ||
                     `${String(queued.files.length)} attached file${queued.files.length === 1 ? "" : "s"}`}
                 </span>
+                {queued.sendError !== null && !active && session.endedAt === null && (
+                  <Button
+                    size="compact"
+                    disabled={dispatch.isPending}
+                    onClick={() => {
+                      dispatch.mutate({
+                        type: "send_queued_message",
+                        sessionId,
+                        messageId: queued.id,
+                      });
+                    }}
+                  >
+                    Send again
+                  </Button>
+                )}
                 <button
                   type="button"
                   className="queued-message-remove"
@@ -904,6 +1131,9 @@ function SessionContent({
                 >
                   ×
                 </button>
+                {queued.sendError !== null && (
+                  <p className="queued-message-error">{queued.sendError}</p>
+                )}
               </div>
             ))}
           </div>
@@ -945,10 +1175,13 @@ function SessionContent({
                 : `Queue for ${agentLabel ?? agent}`
               : "Send follow-up"
           }
-          disabled={dispatch.isPending}
-          submitting={dispatch.isPending && dispatch.variables.type !== "interrupt_session"}
+          disabled={dispatch.isPending || sending}
+          submitting={
+            sending || (dispatch.isPending && dispatch.variables.type !== "interrupt_session")
+          }
           interrupting={dispatch.isPending && dispatch.variables.type === "interrupt_session"}
           allowDefault={false}
+          autoFocus={autoFocus}
           hideOptions={hideOptions}
           hideHint={hideHint}
           modelDisabled={active}
@@ -1014,7 +1247,13 @@ const ConversationTurn = memo(function ConversationTurn({
   attached,
   outcome,
   onSendReply,
+  showDate,
+  chat,
 }: {
+  /** Give every message its own bubble, and keep only the work in the steps. */
+  chat: boolean;
+  /** Date the turn: off when it follows closely on the one before. */
+  showDate: boolean;
   /** Shown under the prompt: the comments an addressing run was given. */
   attached?: ReactNode;
   /** Shown after the reply: what a review round found. */
@@ -1093,22 +1332,42 @@ const ConversationTurn = memo(function ConversationTurn({
   const warnings: SessionItemRecord[] = [];
   const changes: SessionItemRecord[] = [];
   const activity: SessionItemRecord[] = [];
+  // In a chat: what was said after the prompt, in order.
+  const said: (SessionItemRecord & { live?: true })[] = [];
   const questionItems = new Set(questions.map((question) => question.request.itemId));
   for (const record of records) {
     if (questionItems.has(record.itemId)) continue;
     const { item } = record;
+    // An agent can finish a message with nothing in it, which would look like it's still typing.
+    if (chat && item.type === "agent_message" && item.text.trim() === "") continue;
     if (item.type === "user_message") {
       if (prompts.length === 0) prompts.push(record);
-      else activity.push(record);
+      else (chat ? said : activity).push(record);
     } else if (item.type === "warning") warnings.push(record);
     // Images sit above the work so live activity streams below them.
     else if (item.type === "tool_image") images.push(record);
-    else if (item.type === "agent_message" && item.finalAnswer) output.push(record);
-    else if (item.type === "file_change" || item.type === "turn_diff") changes.push(record);
+    else if (item.type === "agent_message" && (item.finalAnswer || chat)) {
+      if (item.finalAnswer) output.push(record);
+      if (chat) said.push(record);
+    } else if (item.type === "file_change" || item.type === "turn_diff") changes.push(record);
     else activity.push(record);
   }
+  // A finished message is recorded a moment before its live text goes.
+  const recorded = new Set(records.map((record) => record.itemId));
+  const streaming = active
+    ? [...live.streaming.entries()]
+        .filter(([id, text]) => text !== "" && !questionItems.has(id) && !recorded.has(id))
+        .map(([itemId, text]) => ({
+          itemId,
+          turnId: turn.turnId,
+          item: { type: "agent_message", text, finalAnswer: false } as const,
+          completedAt: Number.MAX_SAFE_INTEGER,
+          live: true as const,
+        }))
+    : [];
+  if (chat) said.push(...streaming);
   const running = active
-    ? [...live.running.entries()].filter(([id]) => !questionItems.has(id))
+    ? [...live.running.entries()].filter(([id]) => !questionItems.has(id) && !recorded.has(id))
     : [];
   const entries = [
     ...activity.map((record) => ({
@@ -1123,16 +1382,12 @@ const ConversationTurn = memo(function ConversationTurn({
       .filter((question) => question.status !== "pending")
       .map((question) => ({ id: question.id, question, time: question.createdAt })),
     ...running.map(([id, item]) => ({ id, item, live: true, time: Number.MAX_SAFE_INTEGER })),
-    ...(active
-      ? [...live.streaming.entries()]
-          .filter(([id, text]) => text !== "" && !questionItems.has(id))
-          .map(([id, text]) => ({
-            id,
-            item: { type: "agent_message", text, finalAnswer: false } as const,
-            live: true,
-            time: Number.MAX_SAFE_INTEGER,
-          }))
-      : []),
+    ...(chat ? [] : streaming).map(({ itemId, item, completedAt }) => ({
+      id: itemId,
+      item,
+      live: true,
+      time: completedAt,
+    })),
   ].sort((a, b) => a.time - b.time);
   // Waiting on a person before any activity: an open list would be empty
   // space, since the question or approval shows below the transcript.
@@ -1151,7 +1406,7 @@ const ConversationTurn = memo(function ConversationTurn({
     activity.length + changes.filter((record) => record.item.type === "file_change").length;
   const observed = changes.some((record) => record.item.type === "turn_diff");
   const duration = formatDuration((turn.completedAt ?? turn.startedAt) - turn.startedAt);
-  const writing = active && [...live.streaming.values()].some((text) => text !== "");
+  const writing = streaming.length > 0;
   const latest = running.at(-1)?.[1];
   const label = active
     ? SESSION_STATE_LABEL[state]
@@ -1173,17 +1428,74 @@ const ConversationTurn = memo(function ConversationTurn({
     totals.files > 0 ? (observed ? filesLabel(totals.files) : "Reported edits") : null,
   ].filter((part): part is string => part !== null);
   const hasCounts = totals.additions > 0 || totals.deletions > 0;
+  // A chat's dots say it's thinking, so its steps show once there are some.
+  const hasWork =
+    !chat ||
+    entries.length > 0 ||
+    meta.length > 0 ||
+    hasCounts ||
+    (!active && turn.status !== "completed");
   const disclosureKey = `mergetray.sessionDisclosure.${sessionId}.${turn.turnId}`;
+  // Keyed by order, not by item: the dots become the reply, and a sent message
+  // becomes its record, without leaving the screen.
+  const chatBubbles: ReactNode[] = [];
+  if (chat) {
+    let prompted = 0;
+    let replied = 0;
+    const bubble = (text: string | null, more: boolean, actions?: ReactNode) => (
+      <ChatReply
+        key={`reply-${String(replied)}`}
+        text={text}
+        live={more}
+        first={replied === 0}
+        agent={agent}
+      >
+        {actions}
+      </ChatReply>
+    );
+    for (const record of said) {
+      const { item } = record;
+      if (item.type === "agent_message") {
+        chatBubbles.push(
+          bubble(
+            item.text,
+            record.live === true,
+            item.finalAnswer && (
+              <ReplyActions
+                text={item.text}
+                onSendReply={onSendReply}
+                finishedAt={record === output.at(-1) ? turn.completedAt : null}
+                startedAt={turn.startedAt}
+              />
+            ),
+          ),
+        );
+        replied += 1;
+      } else {
+        prompted += 1;
+        chatBubbles.push(
+          <TranscriptItem key={`prompt-${String(prompted)}`} item={item} agent={agent} />,
+        );
+      }
+    }
+    const last = said.at(-1)?.item;
+    const answered = last?.type === "agent_message" && last.finalAnswer;
+    if (
+      active &&
+      !answered &&
+      streaming.length === 0 &&
+      (state === "starting" || state === "working")
+    )
+      chatBubbles.push(bubble(null, true));
+  }
   return (
     <section
       className="conversation-turn"
       aria-label={`Turn started ${absoluteDate(turn.startedAt)}`}
     >
-      <time className="turn-date" dateTime={new Date(turn.startedAt).toISOString()}>
-        {absoluteDate(turn.startedAt)}
-      </time>
+      {showDate && <StartTime at={turn.startedAt} />}
       {prompts.map((record) => (
-        <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
+        <TranscriptItem key={chat ? "prompt" : record.itemId} item={record.item} agent={agent} />
       ))}
       {attached}
       {warnings.map((record) => (
@@ -1192,138 +1504,172 @@ const ConversationTurn = memo(function ConversationTurn({
       {images.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
       ))}
-      <Disclosure
-        // Remount when activity first arrives, so it opens then.
-        key={`${turn.status}-${String(nothingYet)}`}
-        openStorageKey={`${disclosureKey}.work`}
-        title={
-          <span className="work-label">
-            {active && <span className="working-dot" />}
-            <span className="work-title">{label}</span>
-            {hint !== null && <span className="work-hint">{hint}</span>}
-          </span>
-        }
-        trailing={
-          meta.length > 0 || hasCounts ? (
-            <span className="work-meta">
-              {meta.map((part) => (
-                <span key={part}>{part}</span>
-              ))}
-              <DiffCounts totals={totals} />
+      {hasWork && (
+        <Disclosure
+          // Remount when activity first arrives, so it opens then.
+          key={chat ? "work" : `${turn.status}-${String(nothingYet)}`}
+          openStorageKey={`${disclosureKey}.work`}
+          title={
+            <span className="work-label">
+              {active && <span className="working-dot" />}
+              <span className="work-title">{label}</span>
+              {hint !== null && <span className="work-hint">{hint}</span>}
             </span>
-          ) : undefined
-        }
-        className={active ? "turn-work turn-work-active" : "turn-work"}
-        defaultOpen={
-          !nothingYet &&
-          // The website's demo keeps a finished turn's steps open, so the
-          // conversation doesn't jump as the turn ends.
-          (WEBSITE_DEMO ||
-            active ||
-            !hasOutput ||
-            questions.some((question) => question.status === "pending"))
-        }
-      >
-        <ol className="transcript">
-          {groups.map((group) => {
-            const first = group[0];
-            if (first && isToolEntry(first)) {
-              const items = group.flatMap((entry) => ("item" in entry ? [entry.item] : []));
-              const anyLive = group.some((entry) => "item" in entry && entry.live);
-              return (
-                <li key={first.id}>
-                  <Disclosure
-                    title={
-                      <span
-                        className={anyFailed(items) ? "activity-title failed" : "activity-title"}
-                      >
-                        {describeActivity(items)}
+          }
+          trailing={
+            meta.length > 0 || hasCounts ? (
+              <span className="work-meta">
+                {meta.map((part) => (
+                  <span key={part}>{part}</span>
+                ))}
+                <DiffCounts totals={totals} />
+              </span>
+            ) : undefined
+          }
+          className={active ? "turn-work turn-work-active" : "turn-work"}
+          defaultOpen={
+            !chat &&
+            !nothingYet &&
+            // The website's demo keeps a finished turn's steps open, so the
+            // conversation doesn't jump as the turn ends.
+            (WEBSITE_DEMO ||
+              active ||
+              !hasOutput ||
+              questions.some((question) => question.status === "pending"))
+          }
+        >
+          <ol className="transcript">
+            {groups.map((group) => {
+              const first = group[0];
+              if (first && isToolEntry(first)) {
+                const items = group.flatMap((entry) => ("item" in entry ? [entry.item] : []));
+                const anyLive = group.some((entry) => "item" in entry && entry.live);
+                return (
+                  <li key={first.id}>
+                    <Disclosure
+                      title={
+                        <span
+                          className={anyFailed(items) ? "activity-title failed" : "activity-title"}
+                        >
+                          {describeActivity(items)}
+                        </span>
+                      }
+                      defaultOpen={anyLive || anyFailed(items)}
+                      openStorageKey={`${disclosureKey}.group.${first.id}`}
+                      className="activity-group"
+                    >
+                      <ol className="transcript transcript-tool-calls">
+                        {group.map(
+                          (entry) =>
+                            "item" in entry && (
+                              <li
+                                key={entry.id}
+                                className={entry.live ? "transcript-live" : undefined}
+                              >
+                                <TranscriptItem
+                                  item={entry.item}
+                                  agent={agent}
+                                  openStorageKey={`${disclosureKey}.item.${entry.id}`}
+                                />
+                              </li>
+                            ),
+                        )}
+                      </ol>
+                    </Disclosure>
+                  </li>
+                );
+              }
+              return group.map((entry) => (
+                <li
+                  key={entry.id}
+                  className={"item" in entry && entry.live ? "transcript-live" : undefined}
+                >
+                  {"question" in entry ? (
+                    <div className="approval">
+                      <strong>{agent} asked</strong>
+                      <p>
+                        {entry.question.request.questions
+                          .map((question) => question.question)
+                          .join(" · ")}
+                      </p>
+                      <span>
+                        {entry.question.status === "accepted"
+                          ? "Answered"
+                          : "No longer waiting for an answer"}
                       </span>
-                    }
-                    defaultOpen={anyLive || anyFailed(items)}
-                    openStorageKey={`${disclosureKey}.group.${first.id}`}
-                    className="activity-group"
-                  >
-                    <ol className="transcript transcript-tool-calls">
-                      {group.map(
-                        (entry) =>
-                          "item" in entry && (
-                            <li
-                              key={entry.id}
-                              className={entry.live ? "transcript-live" : undefined}
-                            >
-                              <TranscriptItem
-                                item={entry.item}
-                                agent={agent}
-                                openStorageKey={`${disclosureKey}.item.${entry.id}`}
-                              />
-                            </li>
-                          ),
-                      )}
-                    </ol>
-                  </Disclosure>
+                    </div>
+                  ) : (
+                    <TranscriptItem
+                      item={entry.item}
+                      agent={agent}
+                      live={entry.live}
+                      openStorageKey={`${disclosureKey}.item.${entry.id}`}
+                    />
+                  )}
                 </li>
-              );
-            }
-            return group.map((entry) => (
-              <li
-                key={entry.id}
-                className={"item" in entry && entry.live ? "transcript-live" : undefined}
-              >
-                {"question" in entry ? (
-                  <div className="approval">
-                    <strong>{agent} asked</strong>
-                    <p>
-                      {entry.question.request.questions
-                        .map((question) => question.question)
-                        .join(" · ")}
-                    </p>
-                    <span>
-                      {entry.question.status === "accepted"
-                        ? "Answered"
-                        : "No longer waiting for an answer"}
-                    </span>
-                  </div>
-                ) : (
-                  <TranscriptItem
-                    item={entry.item}
-                    agent={agent}
-                    live={entry.live}
-                    openStorageKey={`${disclosureKey}.item.${entry.id}`}
-                  />
-                )}
+              ));
+            })}
+            {!chat && active && entries.length === 0 && (
+              <li className="transcript-pending" aria-live="polite">
+                {state === "starting" ? `Starting ${agent}…` : "Thinking…"}
               </li>
-            ));
-          })}
-          {active && entries.length === 0 && (
-            <li className="transcript-pending" aria-live="polite">
-              {state === "starting" ? `Starting ${agent}…` : "Thinking…"}
-            </li>
-          )}
-        </ol>
-      </Disclosure>
-      {output.map((record) => (
-        <TranscriptItem
-          key={record.itemId}
-          item={record.item}
-          agent={agent}
-          onSendReply={onSendReply}
-        />
-      ))}
+            )}
+          </ol>
+        </Disclosure>
+      )}
+      {chat
+        ? chatBubbles
+        : output.map((record, index) => (
+            <TranscriptItem
+              key={record.itemId}
+              item={record.item}
+              agent={agent}
+              onSendReply={onSendReply}
+              // The last answer carries when the turn finished.
+              finishedAt={index === output.length - 1 ? turn.completedAt : null}
+              startedAt={turn.startedAt}
+            />
+          ))}
       {outcome}
       <div id={`output-${turn.turnId}`} ref={outputEnd} style={{ height: 1 }} />
 
       {turn.error && !hideError && (
         <SessionFailureNotice tone="danger" provider={provider} error={turn.error} />
       )}
-      {turn.completedAt !== null && (
-        <time className="turn-date" dateTime={new Date(turn.completedAt).toISOString()}>
-          Finished {absoluteDate(turn.completedAt)}
-        </time>
+      {output.length === 0 && turn.completedAt !== null && (
+        <TurnTime className="turn-finished" at={turn.completedAt} reference={turn.startedAt} />
       )}
     </section>
   );
 });
+
+/** When a turn started, dated unless it's today. */
+function StartTime({ at }: { at: number }) {
+  // Re-renders at midnight, so yesterday's stamps gain their date.
+  const today = useToday();
+  return <TurnTime className="turn-date" at={at} reference={today} />;
+}
+
+/**
+ * A short stamp with the full date on hover. It drops the date when `at` is
+ * on the same day as `reference`: today for a start, the turn's start for a
+ * finish, so a reply never repeats the date its turn already shows.
+ */
+function TurnTime({
+  at,
+  reference,
+  className,
+}: {
+  at: number;
+  reference: number;
+  className: string;
+}) {
+  return (
+    <time className={className} dateTime={new Date(at).toISOString()} title={absoluteDate(at)}>
+      {shortDate(at, reference)}
+    </time>
+  );
+}
 
 function isToolEntry(entry: { item?: SessionItem; question?: Approval }): boolean {
   return (
@@ -1367,6 +1713,35 @@ function DiffCounts({ totals }: { totals: Pick<ChangeTotals, "additions" | "dele
       )}
       {totals.deletions > 0 && <span className="diff-delete">−{totals.deletions}</span>}
     </span>
+  );
+}
+
+/** A session's open approvals and questions, answered in place. */
+export function PendingApprovals({
+  session,
+  approvals,
+}: {
+  session: Session;
+  approvals: readonly Approval[];
+}) {
+  if (approvals.length === 0) return null;
+  const agent = SESSION_PROVIDERS[session.provider].name;
+  const canApproveForSession = session.provider === "codex" || session.provider === "antigravity";
+  return (
+    <div className="session-pending">
+      {approvals.map((approval) =>
+        approval.kind === "question" ? (
+          <QuestionCard key={approval.id} approval={approval} agent={agent} />
+        ) : (
+          <ApprovalCard
+            key={approval.id}
+            approval={approval}
+            agent={agent}
+            canApproveForSession={canApproveForSession}
+          />
+        ),
+      )}
+    </div>
   );
 }
 
@@ -1652,9 +2027,15 @@ const TranscriptItem = memo(function TranscriptItem({
   live = false,
   openStorageKey,
   onSendReply,
+  finishedAt = null,
+  startedAt,
 }: {
   item: SessionItem;
   onSendReply?: ((text: string) => void) | undefined;
+  /** When the turn finished, shown after this answer's actions. */
+  finishedAt?: number | null;
+  /** When the turn started: the finish time is dated only if it's another day. */
+  startedAt?: number;
   agent: string;
   live?: boolean;
   openStorageKey?: string;
@@ -1693,19 +2074,12 @@ const TranscriptItem = memo(function TranscriptItem({
           <span className="message-author">{agent}</span>
           <Prose text={item.text} muted={!item.finalAnswer} streaming={live} />
           {item.finalAnswer && (
-            <CopyMessage text={item.text}>
-              {onSendReply && (
-                <Button
-                  variant="ghost"
-                  size="compact"
-                  onClick={() => {
-                    onSendReply(item.text);
-                  }}
-                >
-                  Send to session
-                </Button>
-              )}
-            </CopyMessage>
+            <ReplyActions
+              text={item.text}
+              onSendReply={onSendReply}
+              finishedAt={finishedAt}
+              startedAt={startedAt}
+            />
           )}
         </div>
       );
@@ -1830,6 +2204,38 @@ const TranscriptItem = memo(function TranscriptItem({
       );
   }
 });
+
+/** Under an answer: copy it, send it on, and when the turn finished. */
+function ReplyActions({
+  text,
+  onSendReply,
+  finishedAt,
+  startedAt,
+}: {
+  text: string;
+  onSendReply: ((text: string) => void) | undefined;
+  finishedAt: number | null;
+  startedAt: number | undefined;
+}) {
+  return (
+    <CopyMessage text={text}>
+      {onSendReply && (
+        <Button
+          variant="ghost"
+          size="compact"
+          onClick={() => {
+            onSendReply(text);
+          }}
+        >
+          Send to session
+        </Button>
+      )}
+      {finishedAt !== null && (
+        <TurnTime className="reply-time" at={finishedAt} reference={startedAt ?? finishedAt} />
+      )}
+    </CopyMessage>
+  );
+}
 
 /** Reasoning: a few lines by default, the rest on request. */
 function Reasoning({

@@ -598,9 +598,7 @@ impl HeadlessProvider for Antigravity {
             _ => text.to_owned(),
         };
         if first && let Some(schema) = &self.result_schema {
-            text = format!(
-                "{text}\n\nReturn only a single JSON object matching this JSON Schema, with no surrounding prose or markdown code fences:\n{schema}"
-            );
+            text = super::results::append_schema_instructions(&text, schema);
         }
         *lock(&self.active_prompt_id)? = Some(id);
         if let Err(error) = self.write(&json!({
@@ -1415,7 +1413,12 @@ impl Transcript {
                 && let Some(conn) = runtime.writable()?
                 && let Some(turn_id) = store::require_session(&conn, id)?.current_turn_id
             {
-                super::results::capture(&conn, id, &turn_id, unwrap_json_fence(&chunk.text))?;
+                super::results::capture(
+                    &conn,
+                    id,
+                    &turn_id,
+                    super::results::unwrap_json_fence(&chunk.text),
+                )?;
             }
             let item = if chunk.thought {
                 SessionItem::Reasoning {
@@ -1452,19 +1455,6 @@ impl Transcript {
             runtime.apply_observation(id, Observation::Item { item_id, item })?;
         }
         Ok(())
-    }
-}
-
-fn unwrap_json_fence(text: &str) -> &str {
-    let trimmed = text.trim();
-    if let Some(after_open) = trimmed.strip_prefix("```")
-        && let Some((info, body)) = after_open.split_once('\n')
-        && (info.trim().is_empty() || info.trim().eq_ignore_ascii_case("json"))
-        && let Some(inner) = body.strip_suffix("```")
-    {
-        inner.trim()
-    } else {
-        text
     }
 }
 

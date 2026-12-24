@@ -193,7 +193,7 @@ impl Reader<'_> {
         Ok(self.command(args).run()?.stdout)
     }
 
-    fn paths(&self, args: &[&str]) -> Result<BTreeSet<String>, CoreError> {
+    pub(crate) fn paths(&self, args: &[&str]) -> Result<BTreeSet<String>, CoreError> {
         Ok(split_paths(&self.read(args)?))
     }
 
@@ -742,6 +742,7 @@ fn outcome_to_probe(
     outcome: ProbedOutcome,
     inputs: &ProbeInputs,
     active_session: bool,
+    waiting_for_github: bool,
     environment: Environment,
 ) -> Result<LocalChangeProbe, CoreError> {
     use crate::readiness::LocalChangesFact;
@@ -768,6 +769,7 @@ fn outcome_to_probe(
                     dirty: probed.dirty,
                     review,
                     unpushed: probed.unpushed,
+                    waiting_for_github,
                 }),
                 active_session,
                 environment: Some(environment),
@@ -919,10 +921,12 @@ impl Core {
             // Commits on top of the pull request's head. A head that isn't
             // here (not fetched yet) or a worktree behind it isn't a push.
             Some(pull) if environment.branch == pull.head_branch => {
-                if head.as_deref() == Some(pull.head_sha.as_str()) {
+                let pushed = self.pushed_head(stream, &pull.head_sha)?;
+                let pull_head = pushed.as_deref().unwrap_or(&pull.head_sha);
+                if head.as_deref() == Some(pull_head) {
                     false
                 } else {
-                    crate::tools::git::check_ref_arg(&pull.head_sha, "commit")
+                    crate::tools::git::check_ref_arg(pull_head, "commit")
                         .ok()
                         .and_then(|head_sha| {
                             reader
@@ -1022,7 +1026,26 @@ impl Core {
                 outcome: outcome.clone(),
             },
         );
-        outcome_to_probe(outcome, &inputs, active_session, environment)
+        let waiting_for_github = self.waiting_for_github(stream, &inputs)?;
+        outcome_to_probe(
+            outcome,
+            &inputs,
+            active_session,
+            waiting_for_github,
+            environment,
+        )
+    }
+
+    /// Whether GitHub still reports a head from before the last push here.
+    pub(crate) fn waiting_for_github(
+        &self,
+        stream: StreamId,
+        inputs: &ProbeInputs,
+    ) -> Result<bool, CoreError> {
+        Ok(match &inputs.open {
+            Some(pull) => self.pushed_head(stream, &pull.head_sha)?.is_some(),
+            None => false,
+        })
     }
 
     /// Updates the stream's cached git observation using facts already gathered
@@ -1819,6 +1842,7 @@ mod tests {
                     parent_id: None,
                     source: None,
                     local_checkout: false,
+                    kind: Some(crate::domain::StreamKind::Delivery),
                 },
             )
             .unwrap()

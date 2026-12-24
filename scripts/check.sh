@@ -9,20 +9,23 @@
 #
 # CI runs parts of the gate on their own (see .github/workflows/ci.yml):
 #   --lane rustfmt       rustfmt (runs anywhere)
-#   --lane rust-core     rustfmt, clippy, mergetray-core tests, bindings are current (Linux or macOS)
+#   --lane rust-core     rustfmt, clippy, mergetray-types + mergetray-tools + mergetray-core tests, bindings are current (Linux or macOS)
 #   --lane rust-desktop  rustfmt, clippy, mergetray-desktop tests (macOS only)
 #   --lane rust          rustfmt, clippy, workspace Rust tests, bindings are current (macOS only)
 #   --lane desktop       typecheck, desktop build, eslint, prettier, frontend tests
 #   --lane website       website build, script tests
 #   --lane licenses      third-party licenses are current
 # Repeat --lane to run several, one after another. Without it, everything runs.
+#
+#   --changed            only the lanes this branch's changes need, chosen by the
+#                        same rules as CI (scripts/ci-changes.mjs)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TIMEFORMAT='Completed in %3R seconds'
 
 usage() {
-  echo "Usage: ./scripts/check.sh [--print-plan] [--lane rustfmt|rust|rust-core|rust-desktop|desktop|website|licenses]..." >&2
+  echo "Usage: ./scripts/check.sh [--print-plan] [--changed | --lane rustfmt|rust|rust-core|rust-desktop|desktop|website|licenses ...]" >&2
   exit 2
 }
 
@@ -35,6 +38,7 @@ add_lane() {
 
 # Leaves "$@" intact: the lock below re-runs this script with it.
 print_plan=0
+changed_only=0
 selected_lanes=""
 lane_next=0
 for arg in "$@"; do
@@ -45,12 +49,48 @@ for arg in "$@"; do
   fi
   case "$arg" in
     --print-plan) print_plan=1 ;;
+    --changed) changed_only=1 ;;
     --lane) lane_next=1 ;;
     --lane=*) add_lane "${arg#--lane=}" ;;
     *) usage ;;
   esac
 done
 [ "$lane_next" -eq 0 ] || usage
+[ "$changed_only" -eq 0 ] || [ -z "$selected_lanes" ] || usage
+
+# Prints `lane=true|false` for everything that differs from where this branch
+# left main: commits, uncommitted edits, and untracked files.
+changed_lanes() {
+  local base files untracked
+  base=$(git merge-base origin/main HEAD 2>/dev/null) || return
+  files=$(git -c core.quotePath=false diff --name-only --no-renames "$base") || return
+  untracked=$(git -c core.quotePath=false ls-files --others --exclude-standard) || return
+  printf '%s\n%s\n' "$files" "$untracked" | node scripts/ci-changes.mjs
+}
+
+if [ "$changed_only" -eq 1 ]; then
+  if lanes=$(changed_lanes); then
+    case "$lanes" in
+      *=false*)
+        for lane in $lanes; do
+          case "$lane" in *=true) add_lane "${lane%=true}" ;; esac
+        done
+        if [ -z "$selected_lanes" ]; then
+          echo "No checks needed for these changes."
+          exit 0
+        fi
+        # Together, the two Rust lanes would compile mergetray-core twice.
+        case "$selected_lanes" in
+          *" rust-core rust-desktop"*)
+            selected_lanes=" rust${selected_lanes# rust-core rust-desktop}" ;;
+        esac
+        ;;
+      # Every lane is needed, so do the ordinary full run.
+    esac
+  else
+    echo "Couldn't compare with origin/main; running every check." >&2
+  fi
+fi
 
 # mergetray-desktop builds only on macOS; mergetray-core builds on macOS and
 # Linux; the other lanes run anywhere.
@@ -112,6 +152,15 @@ cpu_percent=$(( 10#$cpu_percent ))
 if [ "$cpu_percent" -lt 1 ] || [ "$cpu_percent" -gt 100 ]; then
   echo "CHECK_CPU_PERCENT must be an integer between 1 and 100 (got: $cpu_percent)" >&2
   exit 2
+fi
+
+# Locally on macOS, run everything at utility priority, so apps in use get the
+# processor first. The tests' git and agent processes inherit it; `renice` alone
+# doesn't change how macOS shares out its cores.
+if [ -z "${CI:-}" ] && [ -z "${_MERGETRAY_CHECK_PRIORITY:-}" ] && [ "$cpu_percent" -lt 100 ] \
+  && [ "$host_os" = Darwin ] && command -v taskpolicy >/dev/null 2>&1; then
+  export _MERGETRAY_CHECK_PRIORITY=1
+  exec taskpolicy -c utility ./scripts/check.sh "$@"
 fi
 
 # Locally, target ~75% of cores across a multi-slot lock pool (2 slots on 16+
@@ -321,6 +370,7 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/mergetray-check.XXXXXX")
 lane_pids=""
+lane_pid_list=""
 stop_lanes() {
   for pid in $lane_pids; do
     kill -TERM -- "-$pid" 2>/dev/null || true
@@ -384,15 +434,35 @@ rust_lane() {
 
 rust_core_lane() {
   check "rustfmt" cargo fmt --all --check || return
-  check "clippy (mergetray-core, warnings are errors)" \
-    cargo clippy -p mergetray-core --all-targets --locked -- -D warnings || return
+  if [ -z "${CI:-}" ]; then
+    core_clippy || return
+    core_tests
+    return
+  fi
+  # Clippy keeps about one core busy, so on CI it runs beside the tests. Its own
+  # target directory keeps the two from waiting on each other's build lock.
+  local status=0 clippy_pid
+  CARGO_TARGET_DIR=target/clippy core_clippy > "$work/clippy.log" 2>&1 &
+  clippy_pid=$!
+  core_tests || status=$?
+  wait "$clippy_pid" || status=$?
+  cat "$work/clippy.log"
+  return "$status"
+}
+
+core_clippy() {
+  check "clippy (rust-core, warnings are errors)" \
+    cargo clippy -p mergetray-types -p mergetray-tools -p mergetray-core --all-targets --locked -- -D warnings
+}
+
+core_tests() {
   local test_threads="$RUST_TEST_THREADS"
   if [ -z "$user_rust_test_threads" ]; then
     test_threads=$(test_threads_for_active "$(count_active_slots)")
   fi
-  check "mergetray-core tests (also regenerates TypeScript bindings, $test_threads threads)" \
+  check "rust-core tests (also regenerates TypeScript bindings, $test_threads threads)" \
     env RUST_TEST_THREADS="$test_threads" \
-    cargo test -p mergetray-core --locked --quiet \
+    cargo test -p mergetray-types -p mergetray-tools -p mergetray-core --locked --quiet \
     --config "env.TS_RS_EXPORT_DIR.value=\"$bindings\"" \
     --config 'env.TS_RS_EXPORT_DIR.force=true'
 }
@@ -506,7 +576,31 @@ start_lane() {
     mv "$work/$lane.status.tmp" "$work/$lane.status"
   } &
   lane_pids="$lane_pids $!"
+  lane_pid_list="$lane_pid_list $lane:$!"
   set +m
+}
+
+# lane_status LANE: prints LANE's exit status, or nothing while it's still
+# running. A lane that ended without recording one (say, the disk was full)
+# failed.
+lane_status() {
+  local lane=$1 entry pid=""
+  if [ -f "$work/$lane.status" ]; then
+    cat "$work/$lane.status"
+    return
+  fi
+  for entry in $lane_pid_list; do
+    if [ "${entry%%:*}" = "$lane" ]; then pid=${entry#*:}; fi
+  done
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    # It may have recorded one just before ending.
+    if [ -f "$work/$lane.status" ]; then
+      cat "$work/$lane.status"
+    else
+      echo "The $lane checks ended without recording a result." >&2
+      echo 1
+    fi
+  fi
 }
 
 # finish: prints the summary of failed steps and exits.
@@ -537,7 +631,7 @@ if [ -n "$selected_lanes" ]; then
     start_lane "$lane"
     wait $lane_pids || true
     lane_pids=""
-    status=$(cat "$work/$lane.status")
+    status=$(lane_status "$lane")
     if [ "$status" -eq 0 ] && { [ "$lane" = rust ] || [ "$lane" = rust-core ]; }; then
       copy_bindings
       check "bindings are committed and current" bindings_current || status=$?
@@ -572,10 +666,11 @@ remaining="rust js"
 while [ -n "$remaining" ]; do
   still=""
   for lane in $remaining; do
-    if [ -f "$work/$lane.status" ]; then
+    status=$(lane_status "$lane")
+    if [ -n "$status" ]; then
       printf '\n\033[1;34m━━ %s checks ━━\033[0m\n' "$(title "$lane")"
       cat "$work/$lane.log"
-      if [ "$(cat "$work/$lane.status")" != 0 ]; then
+      if [ "$status" != 0 ]; then
         failed_lanes="$failed_lanes $lane"
       fi
     else

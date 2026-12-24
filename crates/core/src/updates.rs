@@ -11,6 +11,7 @@ use crate::actions::ActionOutcome;
 use crate::db::SESSION_WORKING_STATES;
 use crate::error::CoreError;
 use crate::ids::ActionId;
+use crate::settings::UpdateChannel;
 
 pub trait AppUpdater: Debug + Send + Sync {
     /// Cancel in-flight feed checks during engine shutdown.
@@ -18,7 +19,8 @@ pub trait AppUpdater: Debug + Send + Sync {
     fn cancel_pending(&self) {}
 
     fn current_version(&self) -> String;
-    fn check(&self) -> Result<Option<UpdateInfo>, CoreError>;
+    /// Reads the channel's feed. A later download installs what this found.
+    fn check(&self, channel: UpdateChannel) -> Result<Option<UpdateInfo>, CoreError>;
     /// Downloads and verifies the cryptographic update signature.
     fn download(&self, progress: &dyn Fn(usize, Option<u64>)) -> Result<Vec<u8>, CoreError>;
     fn install(&self, bytes: &[u8]) -> Result<(), CoreError>;
@@ -113,12 +115,13 @@ impl Core {
             } else {
                 None
             };
+        let channel = self.update_channel()?;
         if let Some(last_check) = check.as_mut() {
-            **last_check = Some(self.now());
+            **last_check = Some((self.now(), channel));
         }
         let result = match version {
             Some(version) => self.update_and_restart(id, version),
-            None => self.check_for_updates(id),
+            None => self.check_for_updates(id, channel),
         };
         if let Err(error) = &result {
             self.update_failure(error)?;
@@ -143,11 +146,14 @@ impl Core {
             Err(TryLockError::Poisoned(_)) => return Err(CoreError::LockPoisoned),
         };
         let now = self.now();
-        if last_check.is_some_and(|last| now < last.plus_millis(30 * 60_000)) {
+        let channel = self.update_channel()?;
+        if last_check.is_some_and(|(last, checked)| {
+            checked == channel && now < last.plus_millis(30 * 60_000)
+        }) {
             return Ok(());
         }
-        *last_check = Some(now);
-        let result = self.observe_app_update();
+        *last_check = Some((now, channel));
+        let result = self.observe_app_update(channel);
         if let Err(error) = &result {
             self.update_failure(error)?;
         }
@@ -161,13 +167,34 @@ impl Core {
         })
     }
 
-    fn check_for_updates(&self, id: ActionId) -> Result<ActionOutcome, CoreError> {
-        self.observe_app_update()?;
+    fn update_channel(&self) -> Result<UpdateChannel, CoreError> {
+        Ok(self.lock()?.query_row(
+            "SELECT update_channel FROM settings WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Drops what the previous channel offered. The next poll checks the new one.
+    pub(crate) fn forget_available_update(&self) -> Result<(), CoreError> {
+        self.update_progress(|status| {
+            status.phase = UpdatePhase::Idle;
+            status.update = None;
+            status.error = None;
+        })
+    }
+
+    fn check_for_updates(
+        &self,
+        id: ActionId,
+        channel: UpdateChannel,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.observe_app_update(channel)?;
         let status = self.update_status()?;
         self.commit(id, |_| Ok(ActionOutcome::UpdateStatusChanged { status }))
     }
 
-    fn observe_app_update(&self) -> Result<(), CoreError> {
+    fn observe_app_update(&self, channel: UpdateChannel) -> Result<(), CoreError> {
         let updater =
             self.deps.updater.as_ref().ok_or_else(|| {
                 CoreError::invalid("App updates are not configured for this build.")
@@ -176,19 +203,29 @@ impl Core {
             status.phase = UpdatePhase::Checking;
             status.error = None;
         })?;
-        let result = updater.check();
+        let result = updater.check(channel);
         if self.is_stopping() {
             return Ok(());
         }
         let update = result?;
-        self.update_progress(|status| {
+        {
+            let mut status = self
+                .updates
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)?;
+            // Read under the status lock: a channel saved after this clears the
+            // status once we let go of it.
+            if self.update_channel()? != channel {
+                return Ok(());
+            }
             status.phase = if update.is_some() {
                 UpdatePhase::Available
             } else {
                 UpdatePhase::UpToDate
             };
             status.update = update;
-        })?;
+        }
+        self.notify_change();
         Ok(())
     }
 
@@ -220,7 +257,7 @@ impl Core {
         });
         let bytes = match bytes {
             Err(CoreError::UpdateDownloadNotFound) => {
-                self.observe_app_update()?;
+                self.observe_app_update(self.update_channel()?)?;
                 if self
                     .update_status()?
                     .update

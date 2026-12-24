@@ -1,14 +1,23 @@
 import { useState } from "react";
 import { apiErrorOf } from "../api";
-import { useAttachedWorkflows, useDispatch, useStreams, useWorkflows } from "../api/queries";
+import {
+  useAttachedWorkflows,
+  useDispatch,
+  useLocalStreams,
+  useWorkflows,
+  useWorktrees,
+} from "../api/queries";
 import type { Repository } from "../bindings/Repository";
+import type { WorktreeEntry } from "../bindings/WorktreeEntry";
 import { repositoryLabel } from "../lib/repository";
 import { Button } from "./Button";
 import { Checkbox } from "./Checkbox";
 import { ErrorNotice } from "./ErrorNotice";
+import { Field } from "./Field";
 import { Modal } from "./Modal";
 import { Notice } from "./Notice";
 import { Spinner } from "./Spinner";
+import { TextInput } from "./TextInput";
 
 const MAX_LISTED = 5;
 
@@ -29,7 +38,30 @@ function ItemList({ items }: { items: readonly string[] }) {
   );
 }
 
-/** Confirms removing a repository after checking for open streams and routines. */
+/** The worktrees removal deletes: every one of the repository's in MergeTray's
+ *  folder that still exists on disk. */
+function deletedWorktree(entry: WorktreeEntry, repository: Repository): boolean {
+  if (entry.repositoryId !== repository.id) return false;
+  switch (entry.kind) {
+    case "in_use":
+    case "finished":
+    case "orphaned":
+      return true;
+    case "missing":
+    case "outside":
+    case "unknown_folder":
+      return false;
+  }
+}
+
+function worktreeLine(entry: WorktreeEntry): string {
+  const name = entry.stream?.title ?? entry.path.split("/").pop() ?? entry.path;
+  const changes = entry.changedPaths ?? 0;
+  return changes > 0 ? `${name}: ${plural(changes, "uncommitted change")}` : name;
+}
+
+/** Confirms removing a repository after checking for open streams and routines.
+ *  Removal deletes the repository's worktrees, so it takes typing its name. */
 export function RemoveRepositoryDialog({
   repository,
   onClose,
@@ -39,14 +71,23 @@ export function RemoveRepositoryDialog({
   onClose: () => void;
   onRemoved: () => void;
 }) {
-  const streams = useStreams();
+  const streams = useLocalStreams();
   const workflows = useWorkflows();
   const attachedWorkflows = useAttachedWorkflows();
+  const worktrees = useWorktrees();
   const dispatch = useDispatch();
   const [removeArchivedStreams, setRemoveArchivedStreams] = useState(false);
+  const [confirmation, setConfirmation] = useState("");
+  const label = repositoryLabel(repository);
 
-  const loading = streams.isPending || workflows.isPending || attachedWorkflows.isPending;
-  const loadError = streams.error ?? workflows.error ?? attachedWorkflows.error;
+  const loading =
+    streams.isPending || workflows.isPending || attachedWorkflows.isPending || worktrees.isPending;
+  const loadError = streams.error ?? workflows.error ?? attachedWorkflows.error ?? worktrees.error;
+
+  const doomedWorktrees = (worktrees.data?.entries ?? []).filter((entry) =>
+    deletedWorktree(entry, repository),
+  );
+  const uncommitted = doomedWorktrees.reduce((sum, entry) => sum + (entry.changedPaths ?? 0), 0);
 
   const repoStreams = (streams.data ?? []).filter(
     (summary) => summary.stream.repositoryId === repository.id,
@@ -64,13 +105,14 @@ export function RemoveRepositoryDialog({
 
   const blocked =
     openStreams.length > 0 || blockingRoutines.length > 0 || blockingWorkflows.length > 0;
-  const canRemove = !loading && loadError === null && !blocked && !dispatch.isPending;
+  const confirmed = confirmation.trim() === label;
+  const canRemove = !loading && loadError === null && !blocked && confirmed && !dispatch.isPending;
 
   return (
     <Modal
       open
       busy={dispatch.isPending}
-      title={`Remove ${repositoryLabel(repository)}?`}
+      title={`Remove ${label}?`}
       onClose={onClose}
       footer={
         <>
@@ -100,7 +142,7 @@ export function RemoveRepositoryDialog({
     >
       <p className="text-[var(--text-muted)]">
         Stops tracking this repository in MergeTray. Your local clone at{" "}
-        <span className="mono">{repository.clonePath}</span> stays on disk.
+        <span className="mono">{repository.clonePath}</span> and its branches stay on disk.
       </p>
 
       {loading ? (
@@ -142,6 +184,17 @@ export function RemoveRepositoryDialog({
             </Notice>
           )}
 
+          {!blocked && doomedWorktrees.length > 0 && (
+            <Notice tone="danger">
+              <p>
+                Deletes {plural(doomedWorktrees.length, "worktree")} from MergeTray&apos;s folder
+                {uncommitted > 0 ? `, including ${plural(uncommitted, "uncommitted change")}` : ""}.
+                This can&apos;t be undone.
+              </p>
+              <ItemList items={doomedWorktrees.map(worktreeLine)} />
+            </Notice>
+          )}
+
           {archivedStreams.length > 0 && (
             <Checkbox
               checked={removeArchivedStreams}
@@ -154,6 +207,20 @@ export function RemoveRepositoryDialog({
                   : `${plural(archivedStreams.length, "archived stream")} will stay in MergeTray without a repository unless checked.`
               }
             />
+          )}
+
+          {!blocked && (
+            <Field label={`Type ${label} to confirm`}>
+              <TextInput
+                label={`Type ${label} to confirm`}
+                value={confirmation}
+                onChange={setConfirmation}
+                placeholder={label}
+                mono
+                noAutoCorrect
+                disabled={dispatch.isPending}
+              />
+            </Field>
           )}
         </>
       )}

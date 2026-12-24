@@ -204,8 +204,9 @@ fn work_continues_while_snoozed_and_starting_a_turn_wakes_only_its_path() {
     assert_eq!(h.deferred_by(sibling), Some(parent));
     // The parent's own snooze still covers the rest of its branch.
     assert!(h.detail(parent).summary.status.snooze.own.is_some());
+    // Still planning, so Planning is what the finished turn leaves next.
     assert_eq!(
         h.detail(child).summary.readiness.rule,
-        mergetray_core::readiness::RuleId::SessionFinished
+        mergetray_core::readiness::RuleId::Planning
     );
 }

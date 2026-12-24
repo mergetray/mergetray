@@ -387,6 +387,14 @@ fn a_stack_is_one_top_level_stream_per_pull_request() {
             .base_pull_request,
         Some(middle)
     );
+    assert_eq!(
+        summary.status.pull_request.as_ref().unwrap().head_branch,
+        "c"
+    );
+    assert_eq!(
+        summary.status.pull_request.as_ref().unwrap().base_branch,
+        "b"
+    );
     assert!(!summary.status.pull_request.unwrap().can_merge);
     assert!(
         h.dispatch(Action::MergePullRequest {
@@ -540,7 +548,7 @@ fn sync_marks_pull_request_streams_done_and_wakes_them_only_when_needed() {
         h.readiness_of(stream),
         (
             ReadinessCategory::NeedsYou,
-            format!("#{number} merged into main: archive the stream")
+            "Read pull request updates".to_owned()
         )
     );
 

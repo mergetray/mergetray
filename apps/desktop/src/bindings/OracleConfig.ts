@@ -4,6 +4,6 @@ import type { OracleVoiceConfig } from "./OracleVoiceConfig";
 import type { SessionProvider } from "./SessionProvider";
 
 /**
- * Agent and voice configuration for the alpha Oracle orchestrator.
+ * Agent and voice configuration for the Oracle orchestrator.
  */
 export type OracleConfig = { provider: SessionProvider, model: string | null, effort: string | null, approvalLevel: ApprovalLevel | null, voice: OracleVoiceConfig | null, };

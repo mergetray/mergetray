@@ -1,4 +1,4 @@
-import { repositoryName } from "./repository";
+import { repositoryName, repositoryWeaveKey } from "./repository";
 import { overviewOrder } from "./overview";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
@@ -113,10 +113,13 @@ export function buildForest(
   const repositoryById = new Map(repositories.map((view) => [view.repository.id, view]));
   const groups = new Map<string, StreamGroup>();
   const groupFor = (repositoryId: RepositoryId | null): StreamGroup => {
-    const key = repositoryId ?? CROSS_REPOSITORY_KEY;
+    const repository = repositoryId === null ? null : (repositoryById.get(repositoryId) ?? null);
+    const key =
+      repository !== null
+        ? repositoryWeaveKey(repository.repository)
+        : (repositoryId ?? CROSS_REPOSITORY_KEY);
     let group = groups.get(key);
     if (!group) {
-      const repository = repositoryId === null ? null : (repositoryById.get(repositoryId) ?? null);
       group = {
         key,
         label: repository ? repositoryName(repository.repository) : "Ideas & cross-repository",
@@ -224,28 +227,20 @@ export function placeAttentionGroups(
   });
 }
 
-/** Only own, unhandled human obligations or the core's own recommendation. */
+/** The stream's own next step from the unified readiness/status engine. */
 export function nextMove(
   summary: StreamSummary,
 ): { label: string; target: StreamSummary["readiness"]["target"] } | null {
   if (summary.status.involvement === "team") return null;
 
-  const pending = summary.status.pendingActions;
-  const action = pending.find((a) => a.responsible.kind === "you" && a.handledBy === null);
-  if (action) return { label: action.label, target: action.target };
   const own =
     summary.readiness.explanation.rollup.find((candidate) => candidate.fromStream === null) ??
     (summary.readiness.fromStream === null ? summary.readiness : null);
-  if (
-    !own ||
-    pending.some(
-      (a) =>
-        a.rule === own.rule &&
-        (a.handledBy !== null || (own.category === "needs_you" && a.responsible.kind !== "you")),
-    )
-  )
-    return null;
-  return { label: own.nextAction, target: own.target };
+  if (own) return { label: own.nextAction, target: own.target };
+  const action = summary.status.pendingActions.find(
+    (a) => a.responsible.kind === "you" && a.handledBy === null,
+  );
+  return action ? { label: action.label, target: action.target } : null;
 }
 
 export function nextMoveOf(summary: StreamSummary): string | null {

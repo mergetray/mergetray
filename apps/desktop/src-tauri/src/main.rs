@@ -13,13 +13,17 @@ mod linear_handoff;
 mod links;
 mod notifications;
 mod panel_window;
+mod preview_canvas;
 mod preview_view;
 mod quit;
+mod remote;
 mod telemetry;
+mod undo;
 mod updater;
 #[cfg(feature = "local-updater-test")]
 mod updater_smoke;
 mod view_menu;
+mod zoom;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -58,7 +62,9 @@ fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<(Menu<tauri::Wry>, view_
         )?;
     }
     quit::replace_menu_item(handle, &menu)?;
+    undo::replace_menu_items(handle, &menu)?;
     let tools = view_menu::attach_to_view(handle, &menu)?;
+    zoom::add_to_menu(handle, tools.view())?;
     Ok((menu, tools))
 }
 
@@ -70,6 +76,10 @@ fn on_menu_event(handle: &tauri::AppHandle, event: &tauri::menu::MenuEvent) {
         );
     } else if event.id() == quit::MENU_ID {
         quit::request(handle);
+    } else if let Some(way) = undo::way(event.id().as_ref()) {
+        undo::request(handle, way);
+    } else if let Some(step) = zoom::menu_step(event.id().as_ref()) {
+        zoom::step(handle, step);
     } else if let Some(id) = view_menu::tool_item_id(event.id().as_ref())
         && let Err(error) = handle.emit(view_menu::EVENT, id)
     {
@@ -234,9 +244,14 @@ fn open_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
         .find(|window| window.label == "main")
         .ok_or("tauri.conf.json has no main window")?;
     let handle = app.handle().clone();
-    let _window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
+    let window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
         .on_new_window(move |url, features| panel_window::open(&handle, url, features))
+        // The room for the window buttons scales against the zoom; set it
+        // before the page runs, or it shows at actual size until asked.
+        .initialization_script(zoom::style_script(zoom::current(app.handle())))
         .build()?;
+    // Before the page loads, so it doesn't open at actual size and then jump.
+    zoom::apply_to(app.handle(), window.as_ref());
     Ok(())
 }
 
@@ -260,6 +275,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .with_filter(|label| !panel_window::is_panel_window(label))
             .build(),
     )?;
+    // Beside the window plugin's saved state.
+    let config_dir = app.path().app_config_dir().ok();
+    let _previous = app.manage(zoom::Zoom::load(config_dir.as_deref()));
     open_main_window(app)?;
     let (menu, tools_menu) = app_menu(app.handle())?;
     let _previous = app.set_menu(menu)?;
@@ -331,6 +349,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "local-updater-test")]
     updater_smoke::start(Arc::clone(&core), app.handle().clone());
     telemetry::start(Arc::clone(&core), telemetry_config);
+    let remote_router = remote::RemoteRouter::start(Arc::clone(&core), app.handle().clone())?;
+    let _previous = app.manage(remote_router);
     let _previous = app.manage(core);
     let _previous = app.manage(Mutex::new(runtime));
     // Registered last, so a link that launched the app finds the core. On
@@ -345,6 +365,31 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         );
     });
     Ok(())
+}
+
+fn on_run_event(handle: &tauri::AppHandle, event: &RunEvent) {
+    // The shell owns the remote router and runtime for as long as the app runs.
+    if let RunEvent::Exit = event {
+        if let Some(router) = handle.try_state::<remote::RemoteRouter>() {
+            router.shutdown();
+        }
+        if let Some(runtime) = handle.try_state::<Mutex<Runtime>>()
+            && let Ok(mut runtime) = runtime.lock()
+        {
+            runtime.shutdown();
+        }
+    }
+}
+
+fn run(app: tauri::Result<tauri::App>) {
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(%error, "MergeTray could not start");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| on_run_event(handle, &event));
 }
 
 fn main() {
@@ -372,6 +417,10 @@ fn main() {
             commands::settings,
             commands::device_identity,
             commands::remote_access_state,
+            commands::remote_connections,
+            commands::pair_remote_host,
+            commands::connect_remote_host,
+            commands::disconnect_remote_host,
             commands::launch_telemetry_status,
             commands::update_status,
             commands::list_streams,
@@ -398,7 +447,7 @@ fn main() {
             commands::inspect_repository,
             commands::resolve_source,
             commands::inspect_environment,
-            commands::stream_preview,
+            commands::stream_previews,
             commands::attach_terminal,
             commands::detach_terminal,
             commands::write_terminal,
@@ -407,6 +456,7 @@ fn main() {
             commands::session_image,
             commands::pull_request_avatar,
             commands::comment_image,
+            commands::attached_image,
             commands::session_file_path,
             commands::reveal_path,
             commands::context_image,
@@ -425,34 +475,24 @@ fn main() {
             panel_window::window_under_pointer,
             panel_window::close_panel_window,
             panel_window::panel_window_place,
+            preview_canvas::preview_canvas_port,
             preview_view::preview_view_open,
             preview_view::preview_view_place,
+            preview_view::preview_view_veil,
             preview_view::preview_view_go,
             preview_view::preview_view_url,
             preview_view::preview_view_close,
             linear_handoff::take_linear_handoff,
             links::take_links,
             view_menu::set_tools_menu,
+            zoom::interface_zoom,
+            zoom::zoom_step,
         ])
         .build(context);
 
-    let app = match app {
-        Ok(app) => app,
-        Err(error) => {
-            tracing::error!(%error, "MergeTray could not start");
-            std::process::exit(1);
-        }
-    };
-    app.run(|handle, event| {
-        // The shell owns the runtime for as long as the app runs.
-        if let RunEvent::Exit = event
-            && let Some(runtime) = handle.try_state::<Mutex<Runtime>>()
-            && let Ok(mut runtime) = runtime.lock()
-        {
-            runtime.shutdown();
-        }
-    });
+    run(app);
 }
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

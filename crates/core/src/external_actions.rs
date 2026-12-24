@@ -47,6 +47,22 @@ const SOCKET_ENV: &str = "MERGETRAY_CONTROL_SOCKET";
 const TOKEN_FILE_ENV: &str = "MERGETRAY_CONTROL_TOKEN_FILE";
 const MAX_CHILDREN_PER_TURN: u32 = 25;
 
+/// The kind of a stream an agent creates. Delivery unless it asks, so
+/// `start_session` can build it later; an Issue can't start building.
+fn agent_stream_kind(
+    kind: Option<crate::domain::StreamKind>,
+    start_work: bool,
+) -> Result<crate::domain::StreamKind, CoreError> {
+    use crate::domain::StreamKind;
+    let kind = kind.unwrap_or(StreamKind::Delivery);
+    if start_work && kind == StreamKind::Issue {
+        return Err(CoreError::invalid(
+            "startWork builds, and an Issue stream only plans. Omit startWork, or use kind delivery.",
+        ));
+    }
+    Ok(kind)
+}
+
 struct ControlCaller {
     session_id: SessionId,
     root_id: StreamId,
@@ -61,11 +77,34 @@ struct CreateChildRequest {
     repository_id: Option<RepositoryId>,
     #[serde(default)]
     start_work: bool,
+    kind: Option<crate::domain::StreamKind>,
     provider: Option<SessionProvider>,
     model: Option<String>,
     effort: Option<String>,
     approval_level: Option<crate::sessions::ApprovalLevel>,
     parent_stream_id: Option<StreamId>,
+}
+
+/// A server a preview setup session found.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetupServer {
+    name: String,
+    command: String,
+    #[serde(default)]
+    teardown_command: Option<String>,
+}
+
+impl SetupServer {
+    fn spec(self) -> crate::previews::ServerSpec {
+        crate::previews::ServerSpec {
+            id: None,
+            name: self.name,
+            command: self.command,
+            teardown_command: self.teardown_command.unwrap_or_default(),
+            url: String::new(),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -81,6 +120,7 @@ enum SessionRequest {
     StartBuilding {},
     SavePreviewCommand {
         command: Option<String>,
+        servers: Option<Vec<SetupServer>>,
         unavailable_reason: Option<String>,
         teardown_command: Option<String>,
     },
@@ -370,12 +410,14 @@ impl Core {
             SessionRequest::StartBuilding {} => self.start_building_tool(session_id, root_id),
             SessionRequest::SavePreviewCommand {
                 command,
+                servers,
                 unavailable_reason,
                 teardown_command,
             } => self.save_preview_command_tool(
                 session_id,
                 root_id,
                 command,
+                servers.map(|servers| servers.into_iter().map(SetupServer::spec).collect()),
                 unavailable_reason,
                 teardown_command,
             ),
@@ -516,6 +558,7 @@ impl Core {
             intent,
             repository_id,
             start_work,
+            kind,
             provider,
             model,
             effort,
@@ -523,6 +566,7 @@ impl Core {
             parent_stream_id,
         } = request;
         let parent_id = parent_stream_id.unwrap_or(root_id);
+        let kind = agent_stream_kind(kind, start_work)?;
         let provider = match provider {
             Some(provider) => provider,
             None => store::require_session(&*self.lock()?, session_id)?.provider,
@@ -542,6 +586,7 @@ impl Core {
             parent_id: Some(parent_id),
             source: None,
             local_checkout: false,
+            kind: Some(kind),
         };
         let outcome = self.dispatch(Actor::Agent { session_id }, action)?;
         let ActionOutcome::StreamCreated { stream } = outcome else {
@@ -570,6 +615,7 @@ impl Core {
         Ok(json!({
             "id": stream.id,
             "title": stream.title,
+            "kind": stream.kind,
             "parentStreamId": parent_id,
             "repositoryId": stream.repository_id,
             "sessionId": started_session_id,

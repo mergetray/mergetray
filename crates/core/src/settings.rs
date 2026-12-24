@@ -41,6 +41,17 @@ text_enum!(
 );
 
 text_enum!(
+    /// Which builds the app offers as updates.
+    #[derive(Default)]
+    UpdateChannel {
+        #[default]
+        Stable => "stable",
+        /// Builds of main, made before the next release.
+        Preview => "preview",
+    }
+);
+
+text_enum!(
     /// An agent button whose session behavior can be chosen per repository.
     SessionAction {
         StreamWork => "stream_work",
@@ -126,6 +137,8 @@ pub struct Settings {
     pub session_reuse: Vec<SessionReuse>,
     #[serde(default)]
     pub launch_telemetry: LaunchTelemetry,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
 }
 
 /// The model used to interpret completed Workflow session turns.
@@ -175,7 +188,7 @@ pub struct OracleVoiceConfig {
     pub voice: Option<String>,
 }
 
-/// Agent and voice configuration for the alpha Oracle orchestrator.
+/// Agent and voice configuration for the Oracle orchestrator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -196,12 +209,10 @@ pub struct OracleConfig {
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum AlphaFeature {
-    /// Expand Build & Preview and temporarily hide the sidebar.
+    /// Expand Design and temporarily hide the sidebar.
     ExpandBuildPreview,
     /// Split sidebar streams into Planning and Delivery sections.
     SplitAttentionByPhase,
-    /// Workspace-wide Oracle agent orchestrator overlay.
-    Oracle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -290,7 +301,7 @@ impl Core {
                     automatic_step_limit, approval_levels,
                     allow_cross_stream_reads_mcp, allow_cross_stream_orchestration_mcp,
                     allow_workflow_runs_mcp, allow_workflow_configuration_mcp,
-                    allow_automatic_full_access, oracle
+                    allow_automatic_full_access, oracle, update_channel
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -300,6 +311,7 @@ impl Core {
                     color_vision: row.get(9)?,
                     notifications_enabled: row.get(1)?,
                     launch_telemetry: row.get(12)?,
+                    update_channel: row.get(22)?,
                     notification_sound: row.get(2)?,
                     notify_when_focused: row.get(3)?,
                     activity_snooze_days: row.get(4)?,
@@ -379,7 +391,9 @@ impl Core {
         settings: &Settings,
     ) -> Result<ActionOutcome, CoreError> {
         validate_settings(settings)?;
-        self.commit(action_id, |tx| {
+        let mut channel_changed = false;
+        let outcome = self.commit(action_id, |tx| {
+            channel_changed = Self::read_settings(tx)?.update_channel != settings.update_channel;
             let _rows = tx.execute(
                 "UPDATE settings SET theme = ?1, notifications_enabled = ?2,
                  notification_sound = ?3, notify_when_focused = ?4,
@@ -396,7 +410,8 @@ impl Core {
                  telemetry_install_id = CASE
                      WHEN ?11 = 'enabled' THEN COALESCE(NULLIF(telemetry_install_id, ''), ?19)
                      ELSE NULL
-                 END
+                 END,
+                 update_channel = ?20
                  WHERE id = 1",
                 params![
                     settings.theme,
@@ -426,12 +441,17 @@ impl Core {
                         .map(serde_json::to_string)
                         .transpose()?,
                     uuid::Uuid::new_v4().to_string(),
+                    settings.update_channel,
                 ],
             )?;
             Ok(ActionOutcome::SettingsSaved {
                 settings: Self::read_settings(tx)?,
             })
-        })
+        })?;
+        if channel_changed {
+            self.forget_available_update()?;
+        }
+        Ok(outcome)
     }
 }
 
@@ -557,13 +577,4 @@ pub(crate) fn allow_automatic_full_access(conn: &rusqlite::Connection) -> Result
         [],
         |row| row.get(0),
     )?)
-}
-
-pub(crate) fn oracle_enabled(conn: &rusqlite::Connection) -> Result<bool, CoreError> {
-    let alpha_features: Vec<AlphaFeature> = conn.query_row(
-        "SELECT alpha_features FROM settings WHERE id = 1",
-        [],
-        |row| crate::db::json_column(row, 0),
-    )?;
-    Ok(alpha_features.contains(&AlphaFeature::Oracle))
 }

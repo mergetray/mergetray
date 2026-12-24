@@ -1,5 +1,5 @@
 import type { UpdateInfo } from "../bindings/UpdateInfo";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { apiErrorOf } from "../api";
 import { useAppUpdateStatus, useDispatch } from "../api/queries";
 import type { UpdatePhase } from "../bindings/UpdatePhase";
@@ -30,12 +30,21 @@ function inProgress(phase: UpdatePhase | undefined) {
   );
 }
 
-export function AppUpdates({ compact = false }: { compact?: boolean }) {
+interface AppUpdatesProps {
+  compact?: boolean;
+  /** Settings shown under the installed version. */
+  children?: ReactNode;
+}
+
+export function AppUpdates({ compact = false, children }: AppUpdatesProps) {
   const action = useDispatch();
   const [confirm, setConfirm] = useState<UpdateInfo | null>(null);
   const query = useAppUpdateStatus((query) => {
     if (action.isPending || inProgress(query.state.data?.phase)) return 500;
-    return confirm !== null ? 1000 : compact ? 60_000 : false;
+    if (confirm !== null) return 1000;
+    if (compact) return 60_000;
+    // Idle only until the next background check, such as after changing channel.
+    return query.state.data?.configured && query.state.data.phase === "idle" ? 2000 : false;
   });
   const status = query.data;
   const busy = action.isPending || inProgress(status?.phase);
@@ -63,9 +72,10 @@ export function AppUpdates({ compact = false }: { compact?: boolean }) {
           description="Your version, and new ones."
         >
           {query.isError && <ErrorNotice error={apiErrorOf(query.error)} />}
+          {status?.currentVersion && <p>Version {status.currentVersion}</p>}
+          {children}
           {status && (
             <>
-              {status.currentVersion && <p>Version {status.currentVersion}</p>}
               <p role="status">
                 {status.configured
                   ? labels[status.phase]

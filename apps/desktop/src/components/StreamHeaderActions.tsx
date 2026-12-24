@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { backend } from "../api";
 import { useMergeMethods } from "../api/queries";
@@ -9,6 +9,7 @@ import type { ReadinessCategory } from "../bindings/ReadinessCategory";
 import type { ReadinessCounts } from "../bindings/ReadinessCounts";
 import type { SessionId } from "../bindings/SessionId";
 import type { StreamId } from "../bindings/StreamId";
+import type { StreamPlace } from "../bindings/StreamPlace";
 import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
 import { mergeButtonState } from "../lib/mergeButton";
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
@@ -17,6 +18,8 @@ import { Button } from "./Button";
 import { LinkIcon, PersonIcon, RobotIcon } from "./Icons";
 import { Menu, type MenuEntry } from "./Menu";
 import { MergeButton, MergeCautionModal, type MergeAction } from "./MergeButton";
+import { AGENT_OPERATIONS } from "./NextMove";
+import { OpenOnGitHub } from "./OpenOnGitHub";
 import { RequestReviewDialog } from "./RequestReviewDialog";
 import { StatusDot, StatusSpinner } from "./StatusDot";
 
@@ -63,6 +66,8 @@ interface StreamHeaderActionsProps {
   onUpdatePullRequest: () => void;
   onMarkDone: (action: Extract<Action, { type: "set_attention" }>) => void;
   onGo: (readiness: Readiness) => void;
+  /** Shows where the next step is done, when no button can do it. */
+  onOpenPlace: (place: StreamPlace) => void;
 }
 
 function actionTitle(item: StreamWorkflowAction): string | undefined {
@@ -75,6 +80,14 @@ function actionTitle(item: StreamWorkflowAction): string | undefined {
     parts.push(`Runs with ${SESSION_PROVIDERS[item.provider].name}`);
   }
   return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+/** An agent takes it, rather than you. */
+function isAgentAction(item: StreamWorkflowAction): boolean {
+  if (item.provider !== null || item.source.kind === "state_action") return true;
+  if (item.source.kind !== "next_step" || item.action.kind !== "run_action") return false;
+  const operation = item.action.action.type;
+  return operation === "continue_stream_run" || AGENT_OPERATIONS.has(operation);
 }
 
 function isActionLoading(item: StreamWorkflowAction, dispatch: StreamActionDispatch): boolean {
@@ -206,12 +219,15 @@ export function StreamHeaderActions({
   onUpdatePullRequest,
   onMarkDone,
   onGo,
+  onOpenPlace,
 }: StreamHeaderActionsProps) {
   const [reviewing, setReviewing] = useState<number | null>(null);
   const [confirmingMerge, setConfirmingMerge] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const badgeRef = useRef<HTMLSpanElement>(null);
   const [hideDetail, setHideDetail] = useState(false);
+  // Kept while the detail is hidden, so hiding it doesn't make room to show it.
+  const linkWidth = useRef(0);
 
   const extra = [
     counts.needsYou > 0 && `${counts.needsYou} inside need${counts.needsYou === 1 ? "s" : ""} you`,
@@ -224,24 +240,12 @@ export function StreamHeaderActions({
 
   const working = readiness.category === "working";
   const shimmer = working ? " next-move-shimmer" : "";
-  const isLink = target.kind === "pull_request";
-
-  let label: ReactNode = readiness.nextAction;
-  if (target.kind === "pull_request") {
-    // The shimmer clips its gradient to text, so it goes on the span that holds the text,
-    // not on a wrapper around the button.
-    label = (
-      <button
-        type="button"
-        className="next-move-link"
-        title="Open on GitHub"
-        onClick={() => void backend.openUrl(target.url)}
-      >
-        <span className={`next-move-link-text${shimmer}`}>{readiness.nextAction}</span>
-        <LinkIcon />
-      </button>
-    );
-  }
+  // A planned stream reads "Continue planning or [Build it]": the label leads
+  // into its build button. The sidebar keeps the full next action.
+  const planningChoice =
+    readiness.rule === "planning" &&
+    readiness.nextAction.startsWith("Continue planning or ") &&
+    actions.some((action) => !isAmbientHeaderAction(action));
 
   const runAction = (item: StreamWorkflowAction) => {
     const cta = item.action;
@@ -256,6 +260,16 @@ export function StreamHeaderActions({
           onSuccess: (outcome) => {
             if (outcome.type === "workflow_run_updated") {
               onWorkflowStarted(outcome.run.workflowId, outcome.run.id);
+              return;
+            }
+            // New delivery stream: open it. Build in an Issue opens the
+            // delivery stream it started, where the build runs.
+            if (outcome.type === "stream_created") {
+              onSelectStream(outcome.stream.id);
+              return;
+            }
+            if (operation.type === "start_delivery" && outcome.type === "session_started") {
+              onSelectStream(outcome.stream.id);
               return;
             }
             if (outcome.type === "session_started" || outcome.type === "session_updated") {
@@ -285,6 +299,12 @@ export function StreamHeaderActions({
         return;
       case "open_session":
         onSessionStarted(cta.sessionId);
+        return;
+      case "open_stream":
+        onSelectStream(cta.streamId);
+        return;
+      case "open_place":
+        onOpenPlace(cta.place);
         return;
       case "open_workflow_run":
       case "start_session":
@@ -351,6 +371,14 @@ export function StreamHeaderActions({
           },
         ]),
   ];
+  // Not beside a button that already opens it.
+  const github =
+    target.kind === "pull_request" &&
+    !inline.some((item) => item.action.kind === "open_pull_request")
+      ? target
+      : null;
+
+  const hasLink = github !== null;
 
   // Hide the separator + detail label cleanly when remaining space is too tight for readable text,
   // so the Needs you badge never clips and no orphan middot appears.
@@ -371,7 +399,10 @@ export function StreamHeaderActions({
       const totalGaps = gap * fixedChildren.length;
       const availableForDetail =
         el.clientWidth - padding - badge.offsetWidth - fixedWidth - totalGaps;
-      setHideDetail(availableForDetail < MIN_DETAIL_PX);
+      const link = el.querySelector(".next-move-link");
+      if (link instanceof HTMLElement) linkWidth.current = link.offsetWidth + gap;
+      const linkRoom = hasLink ? linkWidth.current : 0;
+      setHideDetail(availableForDetail < MIN_DETAIL_PX + linkRoom);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -387,6 +418,7 @@ export function StreamHeaderActions({
     overflow.length,
     primaryMerge,
     otherMerge,
+    hasLink,
   ]);
 
   return (
@@ -411,12 +443,12 @@ export function StreamHeaderActions({
             <span className="next-move-sep" aria-hidden>
               ·
             </span>
-            <span
-              className={`next-move-label${isLink ? "" : shimmer}`}
-              title={readiness.nextAction}
-            >
-              {label}
+            <span className="next-move-label" title={readiness.nextAction}>
+              <span className={`next-move-text${shimmer}`}>
+                {planningChoice ? "Continue planning or" : readiness.nextAction}
+              </span>
             </span>
+            {github !== null && <OpenOnGitHub number={github.number} url={github.url} />}
             {about !== null && (
               <span className="next-move-about">
                 in{" "}
@@ -453,12 +485,9 @@ export function StreamHeaderActions({
 
       {inline.map((item) => {
         const title = actionTitle(item);
-        const icon =
-          item.provider !== null || item.source.kind === "state_action" ? (
-            <RobotIcon />
-          ) : (
-            <PersonIcon />
-          );
+        const icon = isAgentAction(item) ? <RobotIcon /> : <PersonIcon />;
+        const external =
+          item.action.kind === "open_pull_request" || item.action.kind === "open_issue_comment";
         const solid =
           item.primary &&
           primaryMerge === null &&
@@ -471,6 +500,7 @@ export function StreamHeaderActions({
             disabled={dispatch.isPending || item.unavailable !== null}
             loading={isActionLoading(item, dispatch)}
             iconLeft={icon}
+            iconRight={external ? <LinkIcon /> : undefined}
             {...(title === undefined ? {} : { title })}
             onClick={() => {
               runAction(item);

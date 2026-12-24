@@ -13,9 +13,10 @@ import type { SettingsSection } from "../bindings/SettingsSection";
 import type { StreamId } from "../bindings/StreamId";
 import type { ColorVision } from "../bindings/ColorVision";
 import type { ThemeMode } from "../bindings/ThemeMode";
+import type { UpdateChannel } from "../bindings/UpdateChannel";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
-import { defaultOracleConfig, OracleSettings } from "./OracleSettings";
+import { OracleSettings } from "./OracleSettings";
 import { RadioGroup } from "./RadioGroup";
 import { Switch } from "./Switch";
 import { Select } from "./Select";
@@ -35,7 +36,9 @@ const shortcuts = {
     ["Next stream that needs you", "⌘J"],
     ["Back / forward", "⌘[ / ⌘]"],
     ["Show or hide the sidebar", "⌘B"],
-    ["Toggle Dingus the Oracle (Alpha)", "⌘⇧O"],
+    ["Zoom in / out / actual size", "⌘+ or ⌘= / ⌘- / ⌘0"],
+    ["Show or hide Dingus the Oracle", "⌘D"],
+    ["Open or close Dingus's chat", "⌘⇧D"],
     ["Search stream titles and intents", "/"],
     ["Open the first stream search result", "Return"],
     ["Find text in the open stream", "⌘F or ⌃F"],
@@ -90,6 +93,15 @@ const themes: { value: ThemeMode; label: string }[] = [
 const visions: { value: ColorVision; label: string }[] = [
   { value: "standard", label: "Standard" },
   { value: "red_green", label: "Red-green safe (protanopia, deuteranopia)" },
+];
+
+const channels: { value: UpdateChannel; label: string; description: string }[] = [
+  { value: "stable", label: "Stable", description: "Releases." },
+  {
+    value: "preview",
+    label: "Preview",
+    description: "Builds of main before release. You can’t go back until the next release.",
+  },
 ];
 
 const snoozeDays = [1, 3, 7, 14, 30, 90, 365].map((days) => ({
@@ -167,7 +179,10 @@ export function SettingsView({
       ) : tab === "agents" ? (
         <AgentSettings />
       ) : tab === "repositories" ? (
-        <RepositoriesPanel onRegisterRepository={onRegisterRepository} />
+        <RepositoriesPanel
+          onRegisterRepository={onRegisterRepository}
+          onOpenStream={onSelectStream}
+        />
       ) : tab === "worktrees" ? (
         <WorktreesPanel onSelectStream={onSelectStream} />
       ) : tab === "terminals" ? (
@@ -195,7 +210,20 @@ function GeneralSettings() {
       {save.isError && <ErrorNotice error={apiErrorOf(save.error)} />}
       {settings && (
         <>
-          <AppUpdates />
+          <AppUpdates>
+            <fieldset disabled={busy}>
+              <legend>Channel</legend>
+              <RadioGroup
+                value={settings.updateChannel}
+                onChange={(updateChannel) => {
+                  change({ ...settings, updateChannel });
+                }}
+                options={channels}
+                label="Channel"
+                disabled={busy}
+              />
+            </fieldset>
+          </AppUpdates>
           <SettingsGroup
             id="appearance-heading"
             title="Appearance"
@@ -293,6 +321,13 @@ function GeneralSettings() {
               />
             </fieldset>
           </SettingsGroup>
+          <SettingsGroup
+            id="dingus-heading"
+            title="Dingus the Oracle"
+            description="Oversees your streams, sessions, and workflows. ⌘D shows or hides him."
+          >
+            <OracleSettings settings={settings} disabled={busy} onChange={change} />
+          </SettingsGroup>
           <SettingsGroup id="privacy-heading" title="Privacy" description="What MergeTray shares.">
             <PrivacySettings settings={settings} busy={busy} onChange={change} />
           </SettingsGroup>
@@ -310,7 +345,7 @@ function GeneralSettings() {
                     alphaFeatures: toggled(settings.alphaFeatures, "expand_build_preview", on),
                   });
                 }}
-                label="Expand Build & Preview"
+                label="Expand Design"
                 disabled={busy}
               />
               <p className="text-[var(--text-muted)]">
@@ -332,29 +367,6 @@ function GeneralSettings() {
               <p className="text-[var(--text-muted)]">
                 Split sidebar streams into Planning and Delivery sections.
               </p>
-            </div>
-            <div className="flex flex-col gap-1">
-              <Switch
-                checked={settings.alphaFeatures.includes("oracle")}
-                onChange={(on) => {
-                  change({
-                    ...settings,
-                    alphaFeatures: toggled(settings.alphaFeatures, "oracle", on),
-                    oracle: on
-                      ? (settings.oracle ?? defaultOracleConfig(settings))
-                      : settings.oracle,
-                  });
-                }}
-                label="Dingus the Oracle"
-                disabled={busy}
-              />
-              <p className="text-[var(--text-muted)]">
-                Floating workspace overseer that can inspect and orchestrate streams, sessions, and
-                workflows from anywhere in MergeTray.
-              </p>
-              {settings.alphaFeatures.includes("oracle") && (
-                <OracleSettings settings={settings} disabled={busy} onChange={change} />
-              )}
             </div>
           </SettingsGroup>
         </>

@@ -5,6 +5,10 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { backend } from "../api";
+import { apiErrorOf } from "../api/backend";
+import { useDeviceIdentity, useTerminalDevice } from "../api/queries";
+import type { DeviceId } from "../bindings/DeviceId";
+import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { TerminalId } from "../bindings/TerminalId";
 import { droppedPathsText } from "../lib/droppedPaths";
 import { windowOf } from "../lib/realms";
@@ -13,6 +17,8 @@ interface TerminalViewProps {
   terminalId: TerminalId;
   /** False for an ended session: output only, no input. */
   interactive: boolean;
+  /** Explicit remote device override; defaults to the terminal's owning stream device. */
+  deviceId?: DeviceId;
   /** Called when the shell ends, with its exit code when it has one. */
   onExit?: (code: number | null) => void;
 }
@@ -95,19 +101,34 @@ function themeFromCss(): ITheme {
  * An xterm.js view of a terminal owned by the Rust core. The shell keeps
  * running when this view unmounts; remounting reattaches and replays scrollback.
  */
-export function TerminalView({ terminalId, interactive, onExit }: TerminalViewProps) {
+export function TerminalView({ terminalId, interactive, deviceId, onExit }: TerminalViewProps) {
+  const resolvedDeviceId = useTerminalDevice(terminalId);
+  const targetDevice = deviceId ?? resolvedDeviceId;
   const container = useRef<HTMLDivElement>(null);
   const [dropTarget, setDropTarget] = useState(false);
+  const localDevice = useDeviceIdentity().data;
+  // The device whose viewer replaced this one; a terminal has one at a time.
+  const [holder, setHolder] = useState<{
+    terminalId: TerminalId;
+    targetDevice: DeviceId | undefined;
+    device: DeviceIdentity;
+  } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const activeHolder =
+    holder?.terminalId === terminalId && holder.targetDevice === targetDevice
+      ? holder.device
+      : null;
+  const typing = interactive && activeHolder === null;
   // Read when the shell ends, so a new callback doesn't reattach the terminal.
   const exitHandler = useRef(onExit);
-  const inputEnabled = useRef(interactive);
+  const inputEnabled = useRef(typing);
   const view = useRef<Terminal | null>(null);
   useLayoutEffect(() => {
     exitHandler.current = onExit;
-    inputEnabled.current = interactive;
+    inputEnabled.current = typing;
     if (view.current) {
-      view.current.options.disableStdin = !interactive;
-      view.current.options.cursorBlink = interactive;
+      view.current.options.disableStdin = !typing;
+      view.current.options.cursorBlink = typing;
     }
   });
 
@@ -133,37 +154,68 @@ export function TerminalView({ terminalId, interactive, onExit }: TerminalViewPr
 
     let disposed = false;
     let token: number | null = null;
-    void backend
-      .attachTerminal(terminalId, (event) => {
-        if (disposed) return;
-        if (event.type === "output") {
+    let resizeTimer: number | undefined;
+    const onEvent = (event: import("../bindings/TerminalEvent").TerminalEvent) => {
+      if (disposed) return;
+      switch (event.type) {
+        case "output":
           terminal.write(decodeBase64(event.data));
-        } else {
+          break;
+        case "exited": {
           const code = event.code === null ? "" : ` (exit code ${event.code})`;
           terminal.write(`\r\n\x1b[2m[session ended${code}]\x1b[0m\r\n`);
           exitHandler.current?.(event.code);
+          break;
         }
-      })
+        case "taken_over":
+          window.clearTimeout(resizeTimer);
+          setHolder({
+            terminalId,
+            targetDevice,
+            device: { id: event.deviceId, name: event.deviceName },
+          });
+          break;
+      }
+    };
+    void (
+      targetDevice === undefined
+        ? backend.attachTerminal(terminalId, onEvent)
+        : backend.attachTerminal(terminalId, onEvent, targetDevice)
+    )
       .then((attached) => {
         token = attached;
-        if (disposed && attached !== null) void backend.detachTerminal(terminalId, attached);
+        if (disposed && attached !== null) {
+          void (targetDevice === undefined
+            ? backend.detachTerminal(terminalId, attached)
+            : backend.detachTerminal(terminalId, attached, targetDevice));
+        }
+      })
+      .catch((error: unknown) => {
+        if (!disposed) terminal.write(`\x1b[2m[${apiErrorOf(error).message}]\x1b[0m\r\n`);
       });
 
-    let resizeTimer: number | undefined;
     const subscriptions = [
       terminal.onData((data) => {
-        if (inputEnabled.current) void backend.writeTerminal(terminalId, data);
+        if (inputEnabled.current) {
+          void (targetDevice === undefined
+            ? backend.writeTerminal(terminalId, data)
+            : backend.writeTerminal(terminalId, data, targetDevice));
+        }
       }),
       terminal.onResize(({ rows, cols }) => {
         if (!inputEnabled.current) return;
         window.clearTimeout(resizeTimer);
         resizeTimer = window.setTimeout(() => {
-          void backend.resizeTerminal(terminalId, rows, cols);
+          void (targetDevice === undefined
+            ? backend.resizeTerminal(terminalId, rows, cols)
+            : backend.resizeTerminal(terminalId, rows, cols, targetDevice));
         }, RESIZE_SHELL_AFTER_MS);
       }),
     ];
     if (inputEnabled.current) {
-      void backend.resizeTerminal(terminalId, terminal.rows, terminal.cols);
+      void (targetDevice === undefined
+        ? backend.resizeTerminal(terminalId, terminal.rows, terminal.cols)
+        : backend.resizeTerminal(terminalId, terminal.rows, terminal.cols, targetDevice));
       terminal.focus();
     }
 
@@ -239,17 +291,40 @@ export function TerminalView({ terminalId, interactive, onExit }: TerminalViewPr
       stopFileDrag?.();
       element.removeEventListener("paste", onPaste, { capture: true });
       setDropTarget(false);
-      if (token !== null) void backend.detachTerminal(terminalId, token);
+      setHolder(null);
+      if (token !== null) {
+        void (targetDevice === undefined
+          ? backend.detachTerminal(terminalId, token)
+          : backend.detachTerminal(terminalId, token, targetDevice));
+      }
       view.current = null;
       terminal.dispose();
     };
-  }, [terminalId]);
+  }, [terminalId, targetDevice, attempt]);
 
   // xterm's fit measures its parent's box, padding included, so the padding
   // lives on the outer frame and xterm gets an unpadded host of its own.
   return (
     <div className={dropTarget ? "terminal-view drop-target" : "terminal-view"}>
       <div ref={container} className="terminal-host" />
+      {activeHolder && (
+        <div className="terminal-taken" role="status">
+          <p>
+            {activeHolder.id === localDevice?.id
+              ? "Open in another view"
+              : `Open on ${activeHolder.name}`}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setHolder(null);
+              setAttempt((current) => current + 1);
+            }}
+          >
+            Take it back
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -42,24 +42,7 @@ pub enum SetupTarget {
     SignInGithubCli,
 }
 
-/// Whether an installed tool is signed in (or configured with credentials).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum ToolAuthStatus {
-    SignedIn,
-    SignedOut,
-    Unknown,
-}
-
-/// Availability and sign-in state of one coding agent or CLI prerequisite.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct ToolSetupStatus {
-    pub path: Option<String>,
-    pub auth: Option<ToolAuthStatus>,
-}
+pub use mergetray_types::setup::{ToolAuthStatus, ToolSetupStatus};
 
 /// Live onboarding status of coding agents and Git / GitHub prerequisites.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -578,7 +561,7 @@ fn classify_agy_auth(success: bool, stdout: &str, stderr: &str) -> ToolAuthStatu
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::write_executable;
 
     use super::*;
 
@@ -644,8 +627,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real_git = dir.path().join("usr/bin/git");
         std::fs::create_dir_all(real_git.parent().unwrap()).unwrap();
-        std::fs::write(&real_git, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&real_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&real_git, "#!/bin/sh\n").unwrap();
 
         assert_eq!(
             env::usable_git(Some(real_git.clone()), || None),

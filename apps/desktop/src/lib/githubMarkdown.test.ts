@@ -396,6 +396,23 @@ describe("images in comments", () => {
     );
   });
 
+  it("keeps brackets in a link's text", () => {
+    const link = '<sup><a href="https://app.test/pr/1">Open in [code]smith</a></sup>';
+    expect(parseMarkdown(githubMarkdown(link))).toEqual([
+      {
+        kind: "paragraph",
+        parts: [
+          {
+            kind: "link",
+            text: "Open in [code]smith",
+            href: "https://app.test/pr/1",
+            external: true,
+          },
+        ],
+      },
+    ]);
+  });
+
   it("turns every GitHub alert marker into a bold label", () => {
     for (const [marker, label] of [
       ["NOTE", "Note"],

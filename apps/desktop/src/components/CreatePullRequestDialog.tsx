@@ -3,9 +3,11 @@ import { TextInput } from "./TextInput";
 import { useEffect, useRef, useState } from "react";
 
 import { apiErrorOf } from "../api";
-import { usePullRequestDraft, useDispatch, useStreamCode } from "../api/queries";
+import { useDispatch, useStreamCode } from "../api/queries";
+import type { SessionId } from "../bindings/SessionId";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { draftPullRequest } from "../lib/pullRequestDraft";
+import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import { sourceFacts } from "../lib/sources";
 import { typeOut } from "../lib/typeOut";
 import { Button } from "./Button";
@@ -19,33 +21,39 @@ import { Spinner } from "./Spinner";
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /**
- * Push the stream's branch and open a pull request from it. An agent drafts
- * the title and description while the dialog waits, then types them out; you
- * can skip the wait and write your own from a template. The description is
- * edited as formatted text, or as Markdown in its own tab. Uncommitted files are
- * committed first unless you say not to.
+ * Prepare the stream's branch with an agent in repo context (following AGENTS.md,
+ * running checks, and drafting the title and description), then preview and open
+ * the pull request on GitHub. Uncommitted files are committed first unless you
+ * say not to.
  */
 export function CreatePullRequestDialog({
   detail,
   onClose,
   onCreated,
+  onOpenSession,
 }: {
   detail: StreamDetail;
   onClose: () => void;
   /** After the pull request opens, so its checks can be watched. */
   onCreated: () => void;
+  /** Open the live Prepare PR agent session. */
+  onOpenSession?: (sessionId: SessionId) => void;
 }) {
   const { stream } = detail.summary;
   const code = useStreamCode(stream.id, { type: "branch" });
   const dispatch = useDispatch();
-  const drafted = usePullRequestDraft(stream.id);
+  const prepare = useDispatch();
   const [edited, setEdited] = useState<{ title: string; body: string } | null>(null);
   const [draft, setDraft] = useState(false);
   const [commitRemaining, setCommitRemaining] = useState(true);
   const titleRef = useRef<HTMLInputElement>(null);
   const descriptionRef = useRef<DescriptionEditorHandle>(null);
+  const autoStartedRef = useRef(false);
   const commits = code.data?.commits ?? [];
   const uncommitted = code.data?.uncommittedFiles ?? 0;
+  const hasChanges = commits.length > 0 || uncommitted > 0;
+  const openPullRequest =
+    detail.pullRequest?.snapshot.state === "closed" ? null : detail.pullRequest;
   const issue = detail.links[0] ? sourceFacts(detail.links[0].source).reference : null;
   const template = draftPullRequest({
     streamTitle: stream.title,
@@ -54,10 +62,79 @@ export function CreatePullRequestDialog({
     files: code.data?.files ?? [],
     issue,
   });
-  const agentDraft = drafted.data;
+
+  const preparation = detail.pullRequestPreparation;
+  const preparationStatus = preparation?.status;
+  const { refetch: refetchCode } = code;
+  const prevPreparationStatusRef = useRef<typeof preparationStatus>(undefined);
+  useEffect(() => {
+    const prevStatus = prevPreparationStatusRef.current;
+    prevPreparationStatusRef.current = preparationStatus;
+    if (
+      preparationStatus !== prevStatus &&
+      (preparationStatus === "ready" ||
+        (prevStatus === "running" && preparationStatus !== undefined))
+    ) {
+      void refetchCode();
+    }
+  }, [preparationStatus, refetchCode]);
+  const agentDraft = preparation?.status === "ready" ? (preparation.draft ?? undefined) : undefined;
   const following = edited === null;
-  const drafting = following && drafted.isPending;
+  const preparing =
+    following &&
+    openPullRequest === null &&
+    hasChanges &&
+    (prepare.isPending || preparation?.status === "running");
+  const needsInputSessionId =
+    following && preparation?.status === "needs_input" ? preparation.sessionId : null;
+  const needsInput = needsInputSessionId !== null;
+  const failed = preparation?.status === "failed" || prepare.isError;
+  const failureMessage = prepare.isError
+    ? apiErrorOf(prepare.error).message
+    : (preparation?.error ?? "Pull request preparation failed.");
+  const failureDetail = prepare.isError
+    ? (apiErrorOf(prepare.error).detail ?? undefined)
+    : undefined;
   const message = edited ?? agentDraft ?? template;
+
+  const startPreparation = () => {
+    setTyped(null);
+    setSkipped(false);
+    setEdited(null);
+    prepare.mutate({
+      type: "prepare_pull_request",
+      streamId: stream.id,
+    });
+  };
+
+  // Start a repo-context Prepare PR session on open when none has run yet.
+  useEffect(() => {
+    if (
+      autoStartedRef.current ||
+      code.isPending ||
+      code.isError ||
+      !hasChanges ||
+      openPullRequest !== null ||
+      preparation !== null ||
+      !following
+    ) {
+      return;
+    }
+    autoStartedRef.current = true;
+    prepare.mutate({
+      type: "prepare_pull_request",
+      streamId: stream.id,
+    });
+  }, [
+    code.isPending,
+    code.isError,
+    hasChanges,
+    openPullRequest,
+    preparation,
+    following,
+    prepare,
+    stream.id,
+  ]);
 
   // The agent's draft types out once it lands. A click or any key shows it whole.
   const [typed, setTyped] = useState<ReturnType<typeof typeOut> | null>(null);
@@ -84,12 +161,11 @@ export function CreatePullRequestDialog({
   );
   const landed = agentDraft !== undefined && following && !typing;
 
-  const openPullRequest =
-    detail.pullRequest?.snapshot.state === "closed" ? null : detail.pullRequest;
   const base = (code.data?.baseBranch ?? "").replace(/^origin\//, "");
   const canCreate =
     !dispatch.isPending &&
-    !drafting &&
+    !preparing &&
+    !needsInput &&
     !code.isPending &&
     !code.isError &&
     !code.isPlaceholderData &&
@@ -129,6 +205,9 @@ export function CreatePullRequestDialog({
   const offerAgentDraft =
     agentDraft !== undefined && edited?.title === template.title && edited.body === template.body;
   const shown = typing ? (typed ?? { title: "", body: "" }) : message;
+  const providerName =
+    preparation !== null ? SESSION_PROVIDERS[preparation.provider].name : "an agent";
+
   return (
     <Modal
       open
@@ -145,13 +224,13 @@ export function CreatePullRequestDialog({
             variant="solid"
             className="button-primary"
             disabled={!canCreate}
-            loading={dispatch.isPending || drafting}
+            loading={dispatch.isPending || preparing}
             onClick={create}
           >
             {dispatch.isPending
               ? "Creating…"
-              : drafting
-                ? "Drafting…"
+              : preparing
+                ? "Preparing…"
                 : draft
                   ? "Create draft PR"
                   : "Create PR"}
@@ -165,11 +244,38 @@ export function CreatePullRequestDialog({
         <ErrorNotice error={apiErrorOf(code.error)} />
       ) : (
         <div className="commit-dialog create-pr-dialog">
-          <p className="create-pr-route">
-            <span className="font-mono">{code.data?.branch ?? "this branch"}</span> →{" "}
-            <span className="font-mono">{base}</span> ·{" "}
-            {commits.length === 1 ? "1 commit" : `${String(commits.length)} commits`}
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="create-pr-route">
+              <span className="font-mono">{code.data?.branch ?? "this branch"}</span> →{" "}
+              <span className="font-mono">{base}</span> ·{" "}
+              {commits.length === 1 ? "1 commit" : `${String(commits.length)} commits`}
+            </p>
+            {!preparing && openPullRequest === null && hasChanges && (
+              <div className="flex items-center gap-2">
+                {preparation !== null && onOpenSession !== undefined && (
+                  <Button
+                    variant="link"
+                    size="compact"
+                    onClick={() => {
+                      onOpenSession(preparation.sessionId);
+                    }}
+                  >
+                    View session
+                  </Button>
+                )}
+                {preparation !== null && (
+                  <Button
+                    variant="link"
+                    size="compact"
+                    disabled={prepare.isPending || dispatch.isPending}
+                    onClick={startPreparation}
+                  >
+                    Prepare again
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
           {openPullRequest !== null && (
             <Notice size="compact">
               This stream already has pull request #{String(openPullRequest.snapshot.number)}.
@@ -178,15 +284,41 @@ export function CreatePullRequestDialog({
           {commits.length === 0 && uncommitted === 0 && (
             <Notice size="compact">Commit something first: a pull request needs a commit.</Notice>
           )}
-          {drafted.isError && (
-            <Notice size="compact" detail={apiErrorOf(drafted.error).detail ?? undefined}>
-              Couldn’t draft with an agent: {apiErrorOf(drafted.error).message} Starting from the
-              template.
+          {needsInputSessionId !== null && (
+            <Notice
+              size="compact"
+              action={
+                onOpenSession !== undefined
+                  ? {
+                      label: "Open session",
+                      onClick: () => {
+                        onOpenSession(needsInputSessionId);
+                      },
+                    }
+                  : {
+                      label: "Write it myself",
+                      onClick: writeOwn,
+                    }
+              }
+            >
+              {providerName} needs your input before finishing the pull request draft.
+            </Notice>
+          )}
+          {failed && !preparing && (
+            <Notice
+              size="compact"
+              detail={failureDetail}
+              action={{
+                label: "Try again",
+                onClick: startPreparation,
+              }}
+            >
+              Couldn’t prepare with {providerName}: {failureMessage} Starting from the template.
             </Notice>
           )}
           <div
-            className={`create-pr-compose${drafting ? " drafting" : ""}${typing ? " typing" : ""}${landed ? " landed" : ""}`}
-            aria-busy={drafting || typing}
+            className={`create-pr-compose${preparing ? " drafting" : ""}${typing ? " typing" : ""}${landed ? " landed" : ""}`}
+            aria-busy={preparing || typing}
             onClick={
               typing
                 ? () => {
@@ -195,14 +327,27 @@ export function CreatePullRequestDialog({
                 : undefined
             }
           >
-            {drafting ? (
+            {preparing ? (
               <>
                 <div className="create-pr-status" role="status">
                   {/* The status text speaks for the region; the spinner is decoration. */}
                   <span className="flex shrink-0" aria-hidden="true">
                     <Spinner size="micro" label="Working" />
                   </span>
-                  <span className="create-pr-status-text">Drafting the title and description</span>
+                  <span className="create-pr-status-text">
+                    Preparing pull request with {providerName}
+                  </span>
+                  {preparation !== null && onOpenSession !== undefined && (
+                    <Button
+                      variant="link"
+                      size="compact"
+                      onClick={() => {
+                        onOpenSession(preparation.sessionId);
+                      }}
+                    >
+                      View session
+                    </Button>
+                  )}
                   <Button variant="link" size="compact" onClick={writeOwn}>
                     Write it myself
                   </Button>

@@ -139,7 +139,7 @@ pub(crate) fn commands(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::write_executable;
 
     use super::*;
 
@@ -148,7 +148,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("pi");
         let log = dir.path().join("probe.log");
-        std::fs::write(
+        write_executable(
             &program,
             format!(
                 r#"#!/bin/sh
@@ -161,7 +161,6 @@ printf '{{"type":"response","id":"get_available_models","success":true,"data":{{
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let listed = models(&program, "/usr/bin:/bin").unwrap();
         assert_eq!(listed.len(), 1);

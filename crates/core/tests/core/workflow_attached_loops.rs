@@ -112,10 +112,9 @@ impl<'a> Loop<'a> {
     /// Waits for the node's agent, returning it as an actor.
     fn agent(&self, node: &str) -> SessionId {
         until(self.h, self.stream, &format!("{node} to ask"), |run| {
-            assert_ne!(run.state, State::NeedsYou, "{:?}", run.detail);
-            (run.active_state_action.as_deref() == Some(node)
-                || run.cursor.as_deref() == Some(node))
-                && run.state == State::Running
+            assert_ne!(run.state(), State::NeedsYou, "{:?}", run.detail());
+            (run.active_state_action() == Some(node) || run.cursor.as_deref() == Some(node))
+                && run.state() == State::Running
                 && run.steps.last().unwrap().session_id.is_some()
         });
         let session = run(self.h, self.stream)
@@ -206,7 +205,7 @@ impl<'a> Loop<'a> {
 
     fn stopped(&self) -> StreamRun {
         until(self.h, self.stream, "the workflow to ask", |run| {
-            run.state == State::NeedsYou
+            run.state() == State::NeedsYou
         });
         for _ in 0..3 {
             pass(self.h);
@@ -236,7 +235,7 @@ fn a_review_loop_stops_at_its_limit_and_a_person_can_give_it_more() {
     let stopped = work.stopped();
     assert_eq!(stopped.cursor.as_deref(), Some("check"));
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some("Stopped after 1 round. 1 finding remains.")
     );
     assert_eq!(visits(&stopped, "fix"), 1);
@@ -254,7 +253,7 @@ fn a_review_loop_stops_at_its_limit_and_a_person_can_give_it_more() {
     work.finish_review(third);
     let stopped = work.stopped();
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some("Stopped after 1 round. 1 finding remains.")
     );
     assert_eq!(visits(&stopped, "fix"), 2);
@@ -288,7 +287,7 @@ fn a_review_loop_stops_when_a_fixed_finding_comes_back() {
 
     let stopped = work.stopped();
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some("Stopped: a fixed finding came back. 1 finding remains.")
     );
     assert_eq!(visits(&stopped, "fix"), 2);
@@ -311,7 +310,7 @@ fn a_blocking_finding_an_agent_wont_fix_needs_a_person() {
 
     let stopped = work.stopped();
     assert_eq!(stopped.cursor.as_deref(), Some("check"));
-    assert!(stopped.detail.as_ref().unwrap().contains("won't fix"));
+    assert!(stopped.detail().unwrap().contains("won't fix"));
 
     // A person's decision counts, so it's clean once they've made it.
     let _decided = h
@@ -431,9 +430,9 @@ fn a_clean_review_of_no_changes_goes_back_to_build_instead_of_asking_for_a_pull_
 
     let stopped = work.stopped();
     assert_eq!(stopped.cursor.as_deref(), Some("build"));
-    assert_eq!(stopped.state, State::NeedsYou);
+    assert_eq!(stopped.state(), State::NeedsYou);
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some(
             "The build left no changes, so there's no pull request to open. Build again, or mark the stream Done."
         )
@@ -459,16 +458,16 @@ fn an_automatic_step_stops_at_its_time_limit_and_one_a_person_starts_does_not() 
         let session = working(&h, stream, "build");
         h.clock.advance_millis(9 * 60_000);
         pass(&h);
-        assert_eq!(run(&h, stream).state, State::Running);
+        assert_eq!(run(&h, stream).state(), State::Running);
         h.clock.advance_millis(2 * 60_000);
         pass(&h);
         if automatic {
             let _stopped = h.wait_for_state(session, SessionState::Interrupted);
             let stopped = run(&h, stream);
-            assert_eq!(stopped.state, State::NeedsYou);
-            assert!(stopped.detail.unwrap().contains("10 minutes"));
+            assert_eq!(stopped.state(), State::NeedsYou);
+            assert!(stopped.detail().unwrap().contains("10 minutes"));
         } else {
-            assert_eq!(run(&h, stream).state, State::Running);
+            assert_eq!(run(&h, stream).state(), State::Running);
         }
     }
 }
@@ -569,7 +568,7 @@ fn pull_request_problems_are_handed_to_an_agent_then_the_run_waits_again() {
     )
     .unwrap();
     until(&h, stream, "update step after state action", |run| {
-        run.cursor.as_deref() == Some("update") && run.state == State::NeedsYou
+        run.cursor.as_deref() == Some("update") && run.state() == State::NeedsYou
     });
     let first_step = run(&h, stream)
         .steps
@@ -590,7 +589,7 @@ fn pull_request_problems_are_handed_to_an_agent_then_the_run_waits_again() {
     until(&h, stream, "your turn again", |run| {
         run.cursor.as_deref() == Some("respond")
     });
-    assert_eq!(run(&h, stream).state, State::NeedsYou);
+    assert_eq!(run(&h, stream).state(), State::NeedsYou);
 
     // Without an override, the state action uses the default agent.
     choose(
@@ -609,7 +608,7 @@ fn pull_request_problems_are_handed_to_an_agent_then_the_run_waits_again() {
             .filter(|s| s.node_id == "fix-checks" && s.status == Step::Succeeded)
             .count()
             == 2
-            && run.state == State::NeedsYou
+            && run.state() == State::NeedsYou
     });
     let second_step = run(&h, stream)
         .steps
@@ -623,6 +622,108 @@ fn pull_request_problems_are_handed_to_an_agent_then_the_run_waits_again() {
         .session;
     assert_eq!(session.provider, SessionProvider::ClaudeCode);
     assert_eq!(session.execution_policy, ExecutionPolicy::Ordinary);
+}
+
+/// Pushing is what the step waits for, so the stream moves on with the action
+/// itself, even while GitHub still reports the commit from before the push.
+#[test]
+fn updating_the_pull_request_leaves_the_update_step_at_once() {
+    let h = harness();
+    let fixture = h.register_clone("update-step");
+    let repo = fixture.repository;
+    let stage = Stage::PullRequest;
+    let mut update = your_turn("update", PersonTask::UpdatePullRequest, stage, false);
+    update.placement.while_changed = true;
+    let steps = vec![
+        planning(),
+        agent("build", "reply built", Stage::Build, true, true),
+        your_turn("respond", PersonTask::RespondToPullRequest, stage, true),
+        update,
+        done(),
+    ];
+    let edges = vec![
+        edge("planning", "build", "build"),
+        edge("build", "next", "respond"),
+        edge("respond", "merged", "end"),
+        edge("update", "next", "respond"),
+    ];
+    let mut definition = draft(&h, repo, (steps, edges));
+    definition.attached.as_mut().unwrap().state_actions =
+        vec![mergetray_core::workflows::StateActionRule {
+            id: "fix-checks".to_owned(),
+            state: RuleId::PrChecksFailing,
+            automatic: false,
+            then_node: Some("update".to_owned()),
+            time_limit_minutes: None,
+            node: task_node("fix-checks", "reply fixed".to_owned()),
+        }];
+    let workflow = definition.id;
+    h.edit_current(definition);
+    approve(&h, workflow);
+    let stream = h.create("Update step", Some(repo), None);
+    let path = PathBuf::from(h.environment(stream).path);
+    git(&path, &["commit", "--allow-empty", "-m", "A"]);
+    let pull = h.open_pr(stream, "Update step").unwrap();
+    let before = git_output(&path, &["rev-parse", "HEAD"]);
+    h.github
+        .update_pull_request(pull.snapshot.number, |pr| pr.head_sha.clone_from(&before));
+    let _report = h.core.sync_pull_requests();
+    attach(&h, stream, workflow).unwrap();
+    until(&h, stream, "your turn", |run| {
+        run.cursor.as_deref() == Some("respond")
+    });
+
+    std::fs::write(path.join("a.txt"), "fixed\n").unwrap();
+    choose(
+        &h,
+        &run(&h, stream),
+        Choice::Move {
+            node_id: "update".to_owned(),
+            agent: None,
+            start: false,
+        },
+    )
+    .unwrap();
+    let offers_update = || {
+        h.detail(stream)
+            .attached_workflow
+            .actions
+            .iter()
+            .any(|item| item.action == CallToAction::UpdatePullRequest)
+    };
+    assert!(offers_update());
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::PrPushNeeded
+    );
+
+    let _updated = h
+        .dispatch(Action::UpdatePullRequest {
+            stream_id: stream,
+            title: "Fix".to_owned(),
+            body: String::new(),
+            reply_comment_ids: Vec::new(),
+        })
+        .unwrap();
+
+    // No runner pass, no git check since, and GitHub hasn't caught up.
+    let shown = h.core.stream_detail_cached(stream).unwrap();
+    assert_ne!(shown.summary.readiness.rule, RuleId::PrPushNeeded);
+    let detail = h.detail(stream);
+    assert_eq!(
+        detail.pull_request.as_ref().unwrap().snapshot.head_sha,
+        before
+    );
+    assert_eq!(run(&h, stream).cursor.as_deref(), Some("respond"));
+    assert!(!offers_update());
+    assert_ne!(detail.summary.readiness.rule, RuleId::PrPushNeeded);
+
+    // A commit made after the push is still something to push.
+    git(&path, &["commit", "--allow-empty", "-m", "Later"]);
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::PrPushNeeded
+    );
 }
 
 #[test]
@@ -659,7 +760,7 @@ fn build_it_in_the_header_is_the_workflows_build_step() {
     }
     let building = run(&h, stream);
     assert_eq!(
-        (building.cursor.as_deref(), building.state),
+        (building.cursor.as_deref(), building.state()),
         (Some("build"), State::Running)
     );
     assert_eq!(building.steps.last().unwrap().session_id, Some(session.id));
@@ -740,7 +841,13 @@ fn scripted_semi_automatic(h: &Harness, repo: RepositoryId, stream: StreamId) ->
     definition.edges = shipped.definition.edges;
     definition.nodes = shipped.definition.nodes;
     for node in &mut definition.nodes {
-        if let NodeBody::AgentTask { instructions, .. } = &mut node.body {
+        if let NodeBody::AgentTask {
+            instructions,
+            purpose,
+            ..
+        } = &mut node.body
+            && *purpose != Some(AgentTaskKind::PreparePullRequest)
+        {
             ASK.clone_into(instructions);
         }
     }
@@ -801,7 +908,7 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
         stopped.cursor.as_deref(),
         Some("open-pr"),
         "{:?}",
-        stopped.detail
+        stopped.detail()
     );
     let order: Vec<_> = stopped
         .steps
@@ -811,20 +918,24 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
         .collect();
     assert_eq!(
         order,
-        ["build", "review", "check", "fix", "review", "check"]
+        [
+            "build",
+            "review",
+            "check",
+            "fix",
+            "review",
+            "check",
+            "prepare-pr"
+        ]
     );
-    let mut by_node: BTreeMap<&str, Vec<SessionId>> = BTreeMap::new();
-    let mut sessions = std::collections::HashSet::new();
+    assert_eq!(fixer, builder);
+    assert_ne!(first, builder);
+    assert_eq!(second, first);
     for step in &stopped.steps {
         let Some(session) = step.session_id else {
             continue;
         };
         assert!(step.automatic, "{} was started by a person", step.node_id);
-        let _inserted = sessions.insert(session);
-        by_node
-            .entry(step.node_id.as_str())
-            .or_default()
-            .push(session);
         assert_eq!(
             h.session(session).summary.session.execution_policy,
             ExecutionPolicy::WorktreeOnly,
@@ -832,18 +943,19 @@ fn semi_automatic_builds_reviews_and_fixes_until_the_pull_request_is_yours() {
             step.node_id
         );
     }
-    let review_sessions = &by_node["review"];
-    assert_eq!(review_sessions.len(), 2);
-    assert_eq!(
-        review_sessions[0], review_sessions[1],
-        "re-review should reuse the review session"
-    );
-    assert_eq!(sessions.len(), 3);
+    let preparer = stopped
+        .steps
+        .iter()
+        .find(|step| step.node_id == "prepare-pr")
+        .and_then(|step| step.session_id)
+        .unwrap();
+    assert_ne!(preparer, builder);
+    assert_ne!(preparer, first);
 
     // Codex ran its own checks, so there's nothing to remind about.
     assert_eq!(stopped.unchecked_fixes, None);
     let view = h.detail(stream).attached_workflow.run.unwrap();
-    assert_eq!(view.detail, None);
+    assert_eq!(view.detail(), None);
 }
 
 /// The shipped Semi-automatic workflow, with its fix steps on `provider`
@@ -878,9 +990,9 @@ fn semi_automatic_fixing_with(
 /// working, returning it.
 fn shell_free_fixer(work: &Loop, node: &str) -> SessionId {
     until(work.h, work.stream, &format!("{node} to start"), |run| {
-        assert_ne!(run.state, State::NeedsYou, "{:?}", run.detail);
+        assert_ne!(run.state(), State::NeedsYou, "{:?}", run.detail());
         run.cursor.as_deref() == Some(node)
-            && run.state == State::Running
+            && run.state() == State::Running
             && run.steps.last().unwrap().session_id.is_some()
     });
     let fixer = run(work.h, work.stream)
@@ -952,12 +1064,12 @@ fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
             stopped.cursor.as_deref(),
             Some("open-pr"),
             "{:?}",
-            stopped.detail
+            stopped.detail()
         );
-        assert_eq!(stopped.detail, None, "a reminder isn't a stop");
+        assert_eq!(stopped.detail(), None, "a reminder isn't a stop");
         let view = h.detail(stream).attached_workflow.run.unwrap();
         assert_eq!(
-            view.detail.as_deref(),
+            view.detail(),
             Some(
                 format!(
                     "Automatic {} fixes haven't been checked. Run your repository checks before opening the pull request.",
@@ -1002,13 +1114,13 @@ fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
         work.update(pr_review, again, CommentProgress::Resolved);
         work.finish_review(pr_review);
         until(&h, stream, "the update", |run| {
-            run.cursor.as_deref() == Some("update-pr") && run.state == State::NeedsYou
+            run.cursor.as_deref() == Some("update-pr") && run.state() == State::NeedsYou
         });
         let waiting = run(&h, stream);
-        assert_eq!(waiting.detail, None, "a reminder isn't a stop");
+        assert_eq!(waiting.detail(), None, "a reminder isn't a stop");
         let view = h.detail(stream).attached_workflow.run.unwrap();
         assert_eq!(
-            view.detail.as_deref(),
+            view.detail(),
             Some(
                 format!(
                     "Automatic {} fixes haven't been checked. Run your repository checks before updating the pull request.",
@@ -1104,7 +1216,7 @@ fn a_review_loop_that_stops_after_shell_free_fixes_reminds_about_checks() {
     let stopped = work.stopped();
     assert_eq!(stopped.cursor.as_deref(), Some("check"));
     assert_eq!(
-        stopped.detail.as_deref(),
+        stopped.detail(),
         Some(
             "Stopped after 1 round. 1 finding remains. Automatic Claude Code fixes haven't been checked. Run your repository checks before you continue."
         )
@@ -1168,7 +1280,7 @@ fn choosing_a_repository_before_work_starts_uses_that_repositorys_default() {
     let active_name = |stream| {
         let view = h.detail(stream).attached_workflow;
         view.run
-            .filter(|run| !matches!(run.state, State::Finished | State::Replaced))
+            .filter(|run| !matches!(run.state(), State::Finished | State::Replaced))
             .map(|run| run.definition.name)
     };
     let probe = h.create("Probe", Some(first), None);
@@ -1209,7 +1321,7 @@ fn choosing_a_repository_before_work_starts_uses_that_repositorys_default() {
     let _moved = move_to(wrong, Some(first));
     assert_eq!(active_name(wrong).as_deref(), Some("Manual"));
     let runs = h.core.stream_runs(wrong).unwrap();
-    let ended = |run: &&StreamRun| matches!(run.state, State::Finished | State::Replaced);
+    let ended = |run: &&StreamRun| matches!(run.state(), State::Finished | State::Replaced);
     assert_eq!(runs.iter().filter(|run| !ended(run)).count(), 1);
 
     // Moving to No repository clears an untouched repository default, so picking
@@ -1305,7 +1417,7 @@ fn a_move_tells_a_persons_choice_from_an_inherited_default_and_keeps_a_stop() {
             .stream_runs(stream)
             .unwrap()
             .into_iter()
-            .find(|run| !matches!(run.state, State::Finished | State::Replaced))
+            .find(|run| !matches!(run.state(), State::Finished | State::Replaced))
     };
     let active_name = |stream| active(stream).map(|run| run.definition.name);
 
@@ -1338,11 +1450,11 @@ fn a_move_tells_a_persons_choice_from_an_inherited_default_and_keeps_a_stop() {
         .dispatch(Action::StopStreamRun { run_id: run.id })
         .unwrap();
     move_to(stopped, None);
-    assert!(active(stopped).is_some_and(|run| run.held));
+    assert!(active(stopped).is_some_and(|run| run.held()));
     move_to(stopped, Some(second));
     let run = active(stopped).unwrap();
     assert_eq!(run.definition.name, "Semi-automatic");
-    assert!(run.held);
+    assert!(run.held());
 }
 
 #[test]
@@ -1413,6 +1525,24 @@ fn moving_requires_a_compatible_starting_step() {
         .unwrap_err();
     assert!(error.to_string().contains("has no"), "{error}");
     assert_eq!(h.detail(id).summary.stream.repository_id, Some(first));
+
+    // Linking an issue from there still links; only the move is left out.
+    let issue = IssueRef {
+        repo: RepoRef::new("acme", "second").unwrap(),
+        number: 7,
+    };
+    h.github.add_issue(&issue, "Elsewhere");
+    let before = run(&h, id);
+    let _linked = h
+        .dispatch(Action::LinkSource {
+            stream_id: id,
+            source: SourceInput::GithubIssue { issue },
+        })
+        .unwrap();
+    let detail = h.detail(id);
+    assert_eq!(detail.links.len(), 1);
+    assert_eq!(detail.summary.stream.repository_id, Some(first));
+    assert_eq!(run(&h, id).id, before.id);
 }
 
 fn pr_check_loop(h: &Harness, repo: RepositoryId) -> WorkflowId {
@@ -1546,8 +1676,8 @@ fn pr_checks_use_button_priority_and_wait_for_current_results() {
         let current = h.detail(stream).attached_workflow.run.unwrap();
         for waiting in [history, current] {
             assert_eq!(waiting.cursor.as_deref(), Some("which"));
-            assert_eq!(waiting.state, State::Ready);
-            assert_eq!(waiting.detail.as_deref(), Some(reason));
+            assert_eq!(waiting.state(), State::Ready);
+            assert_eq!(waiting.detail(), Some(reason));
         }
     };
     work.finish(fixer);
@@ -1700,7 +1830,7 @@ fn semi_automatic_waits_for_the_person_when_a_pull_request_appears_during_build(
     let _idle = h.wait_for_state(session_id, SessionState::Idle);
     let at_build = run(&h, stream);
     assert_eq!(
-        (at_build.cursor.as_deref(), at_build.state),
+        (at_build.cursor.as_deref(), at_build.state()),
         (Some("build"), State::NeedsYou)
     );
 
@@ -1725,10 +1855,10 @@ fn semi_automatic_waits_for_the_person_when_a_pull_request_appears_during_build(
     pass(&h);
     let moved = run(&h, stream);
     assert_eq!(
-        (moved.cursor.as_deref(), moved.state),
+        (moved.cursor.as_deref(), moved.state()),
         (Some("respond"), State::NeedsYou),
         "{:?}",
-        moved.detail
+        moved.detail()
     );
     assert!(
         moved
@@ -1739,6 +1869,16 @@ fn semi_automatic_waits_for_the_person_when_a_pull_request_appears_during_build(
         moved.steps
     );
     assert_eq!(h.detail(stream).sessions.len(), 1);
+    let unread = h.detail(stream).summary.status.unread_sources;
+    if !unread.is_empty() {
+        let _read = h
+            .dispatch(Action::SetSourcesRead {
+                stream_id: stream,
+                sources: unread,
+                read: true,
+            })
+            .unwrap();
+    }
     // Agent review is offered beside the step without taking the lead, and
     // only a person starts it.
     assert_eq!(
@@ -1791,7 +1931,7 @@ fn shipped_semi_automatic_archives_the_stream_when_its_pull_request_merges() {
         pass(&h);
         let merged = run(&h, stream);
         assert_eq!(merged.cursor.as_deref(), Some("merged"), "{name}");
-        assert_eq!(merged.state, State::Finished, "{name}");
+        assert_eq!(merged.state(), State::Finished, "{name}");
         let attention = h.detail(stream).summary.stream.attention;
         assert_eq!(
             attention == Attention::Done,
@@ -1862,8 +2002,8 @@ fn merge_mid_turn(h: &Harness, repo: RepositoryId, script: &str, state: SessionS
     )
     .unwrap();
     until(h, stream, "the fix to start", |run| {
-        run.active_state_action.as_deref() == Some("pr-failing-checks")
-            && run.state == State::Running
+        run.active_state_action() == Some("pr-failing-checks")
+            && run.state() == State::Running
             && run.steps.last().unwrap().session_id.is_some()
     });
     let fixer = run(h, stream).steps.last().unwrap().session_id.unwrap();
@@ -1873,10 +2013,10 @@ fn merge_mid_turn(h: &Harness, repo: RepositoryId, script: &str, state: SessionS
     pass(h);
     let merged = run(h, stream);
     assert_eq!(
-        (merged.cursor.as_deref(), merged.state),
+        (merged.cursor.as_deref(), merged.state()),
         (Some("merged"), State::Finished),
         "{state:?}: {:?}",
-        merged.detail
+        merged.detail()
     );
     assert_eq!(
         h.detail(stream).summary.stream.attention,
@@ -1904,7 +2044,7 @@ fn semi_automatic_leaves_a_merged_stream_open_while_a_session_waits_for_input() 
     pass(&h);
     let merged = run(&h, stream);
     assert_eq!(
-        (merged.cursor.as_deref(), merged.state),
+        (merged.cursor.as_deref(), merged.state()),
         (Some("merged"), State::Finished)
     );
     assert_eq!(h.detail(stream).summary.stream.attention, Attention::Active);

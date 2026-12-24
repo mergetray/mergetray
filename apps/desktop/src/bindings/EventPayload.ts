@@ -25,6 +25,7 @@ import type { SessionProvider } from "./SessionProvider";
 import type { SnoozeScope } from "./SnoozeScope";
 import type { SourceChange } from "./SourceChange";
 import type { StreamId } from "./StreamId";
+import type { StreamKind } from "./StreamKind";
 import type { StreamOrigin } from "./StreamOrigin";
 import type { StreamRunId } from "./StreamRunId";
 import type { StreamRunState } from "./StreamRunState";
@@ -58,7 +59,7 @@ approved: boolean,
 /**
  * The comments posted inline with it.
  */
-commentIds: Array<ReviewCommentId>, } | { "type": "review_comment_added", commentId: ReviewCommentId, path: string, line: number, } | { "type": "review_comment_replied", commentId: ReviewCommentId, } | { "type": "review_comment_edited", commentId: ReviewCommentId, replyId: ReviewReplyId | null, } | { "type": "review_comment_deleted", commentId: ReviewCommentId, replyId: ReviewReplyId | null, } | { "type": "review_comment_fixing", commentId: ReviewCommentId, sessionId: SessionId, } | { "type": "review_comment_status_changed", commentId: ReviewCommentId, status: CommentStatus, } | { "type": "sources_read_changed", sources: Array<ReadSource>, read: boolean, } | { "type": "repository_registered", repo: RepoRef | null, clonePath: string, } | { "type": "repository_removed", repositoryId: RepositoryId, repo: RepoRef | null, clonePath: string, archivedStreamsRemoved: number, } | { "type": "repository_commands_updated" } | { "type": "repository_agent_config_trust_updated" } | { "type": "repository_excluded_files_updated" } | { "type": "stream_created", origin: StreamOrigin, parentId: StreamId | null, repositoryId: RepositoryId | null, } | { "type": "stream_edited", fields: Array<EditedField>, } | { "type": "context_edited", revision: number, 
+commentIds: Array<ReviewCommentId>, } | { "type": "review_comment_added", commentId: ReviewCommentId, path: string, line: number, } | { "type": "review_comment_replied", commentId: ReviewCommentId, } | { "type": "review_comment_edited", commentId: ReviewCommentId, replyId: ReviewReplyId | null, } | { "type": "review_comment_deleted", commentId: ReviewCommentId, replyId: ReviewReplyId | null, } | { "type": "review_comment_fixing", commentId: ReviewCommentId, sessionId: SessionId, } | { "type": "review_comment_status_changed", commentId: ReviewCommentId, status: CommentStatus, } | { "type": "sources_read_changed", sources: Array<ReadSource>, read: boolean, } | { "type": "repository_registered", repo: RepoRef | null, clonePath: string, } | { "type": "repository_removed", repositoryId: RepositoryId, repo: RepoRef | null, clonePath: string, archivedStreamsRemoved: number, worktreesRemoved: number, } | { "type": "repository_commands_updated" } | { "type": "repository_agent_config_trust_updated" } | { "type": "repository_excluded_files_updated" } | { "type": "stream_created", origin: StreamOrigin, parentId: StreamId | null, repositoryId: RepositoryId | null, } | { "type": "stream_edited", fields: Array<EditedField>, } | { "type": "context_edited", revision: number, 
 /**
  * Headings whose text changed.
  */
@@ -82,7 +83,7 @@ excerpt: string, } | { "type": "context_comment_edited", commentId: ContextComme
 /**
  * What a snooze covers. Missing from events recorded earlier.
  */
-scope: SnoozeScope | null, } | { "type": "note_written", text: string, } | { "type": "note_cleared", text: string, } | { "type": "work_type_changed", from: string | null, to: string | null, } | { "type": "source_linked", externalId: string, url: string, } | { "type": "source_unlinked", externalId: string, url: string, } | { "type": "environment_created", environmentId: EnvironmentId, 
+scope: SnoozeScope | null, } | { "type": "note_written", text: string, } | { "type": "note_cleared", text: string, } | { "type": "work_type_changed", from: string | null, to: string | null, } | { "type": "stream_kind_changed", from: StreamKind, to: StreamKind, } | { "type": "source_linked", externalId: string, url: string, } | { "type": "source_unlinked", externalId: string, url: string, } | { "type": "environment_created", environmentId: EnvironmentId, 
 /**
  * Events recorded before local checkouts existed are all worktrees.
  */

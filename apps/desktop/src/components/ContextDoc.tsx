@@ -1,3 +1,4 @@
+import { saveDelay } from "../lib/contextSave";
 import { TextInput } from "./TextInput";
 import { TextArea } from "./TextArea";
 import { useMutation } from "@tanstack/react-query";
@@ -12,7 +13,7 @@ import {
 } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch } from "../api/queries";
+import { useDispatch, useStreamDeviceContext } from "../api/queries";
 import type { ApiError } from "../bindings/ApiError";
 import type { ContextProposal } from "../bindings/ContextProposal";
 import type { ContextProposalId } from "../bindings/ContextProposalId";
@@ -40,8 +41,6 @@ import { windowOf } from "../lib/realms";
 import { fileDropOn } from "../lib/fileDropTarget";
 import { Notice } from "./Notice";
 
-/** How long typing pauses before the doc saves. */
-const SAVE_AFTER_MS = 3000;
 /** How long an agent's edit stays highlighted on screen before it counts as seen and fades. */
 const SEEN_AFTER_MS = 1000;
 
@@ -103,6 +102,9 @@ export function ContextDoc({
   const versions = detail.context.revision;
   return (
     <div className="ctx-doc" id="section-intent">
+      {!showHistory && (
+        <IssueBar detail={detail} doc={doc} selected={selected} onSelect={setChosen} />
+      )}
       <DocTitle streamId={stream.id} title={stream.title} />
       <div className="ctx-head">
         <StreamParent detail={detail} onSelectStream={onSelectStream} />
@@ -125,7 +127,6 @@ export function ContextDoc({
         <ContextHistory detail={detail} onOpenSession={onOpenSession} />
       ) : (
         <>
-          <IssueBar detail={detail} doc={doc} selected={selected} onSelect={setChosen} />
           <DocEditor
             streamId={stream.id}
             intent={stream.intent}
@@ -168,6 +169,22 @@ function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
   const shown = title === UNTITLED ? "" : title;
   const [draft, setDraft] = useState(shown);
   const editing = useRef(false);
+  // The title when this edit began, for Escape to put back, and the last one
+  // this edit saved, which `title` may not show yet.
+  const original = useRef(shown);
+  const sent = useRef<string | null>(null);
+  const send = (next: string) => {
+    sent.current = next;
+    dispatch.mutate(
+      // By name, since a stream without a repository can't have a blank title.
+      { type: "edit_stream", streamId, title: next === "" ? UNTITLED : next, intent: null },
+      {
+        onError: () => {
+          sent.current = null;
+        },
+      },
+    );
+  };
   const input = useRef<HTMLTextAreaElement>(null);
   // The title wraps: the field grows to fit its lines, at any width.
   useLayoutEffect(() => {
@@ -191,17 +208,11 @@ function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
   const discarding = useRef(false);
   const save = () => {
     editing.current = false;
-    if (discarding.current) {
-      discarding.current = false;
-      setDraft(shown);
-      return;
-    }
-    const next = draft.trim();
-    if (next === "" || next === title) {
-      setDraft(shown);
-      return;
-    }
-    dispatch.mutate({ type: "edit_stream", streamId, title: next, intent: null });
+    // Clearing the title leaves the stream untitled, as it started.
+    const next = discarding.current ? original.current : draft.trim();
+    discarding.current = false;
+    setDraft(next);
+    if (next !== (sent.current ?? shown)) send(next);
   };
   return (
     <>
@@ -216,10 +227,16 @@ function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
         value={draft}
         onFocus={() => {
           editing.current = true;
+          original.current = shown;
+          sent.current = null;
         }}
         onChange={(value) => {
           // A title is one line of text, even when it wraps; pasted line breaks become spaces.
-          setDraft(value.replace(/\s*\n\s*/g, " "));
+          const next = value.replace(/\s*\n\s*/g, " ");
+          // Gaining its first text or losing its last changes what the stream
+          // offers next, so that saves without waiting to leave the field.
+          if (saveDelay(draft, next) === 0) send(next.trim());
+          setDraft(next);
         }}
         onBlur={save}
         onKeyDown={(event) => {
@@ -257,6 +274,7 @@ function IssueBar({
   onSelect: (key: string) => void;
 }) {
   const { stream } = detail.summary;
+  const deviceId = useStreamDeviceContext();
   const [reference, setReference] = useState("");
   const [adding, setAdding] = useState(false);
   // While linking: what the bar is reading, then the link that just landed.
@@ -268,7 +286,10 @@ function IssueBar({
   const link = useMutation({
     mutationFn: async ({ input, first }: { input: string; first: boolean }) => {
       setReading({ reference: input, facts: null });
-      const resolution = await backend.resolveSource(input, stream.repositoryId);
+      const resolution =
+        deviceId === undefined
+          ? await backend.resolveSource(input, stream.repositoryId)
+          : await backend.resolveSource(input, stream.repositoryId, deviceId);
       if (resolution.linkedStreams.some((s) => s.stream.id === stream.id))
         throw new Error("This stream already links that issue.");
       const facts = sourceFacts(resolution.source);
@@ -508,6 +529,7 @@ function DocEditor({
   const editing = useRef(selected);
   const linked = useRef(keys);
   const flushNow = useRef<() => void>(() => undefined);
+  const deviceId = useStreamDeviceContext();
   const dispatch = useDispatch();
   const { mutateAsync } = dispatch;
   useEffect(() => {
@@ -539,7 +561,10 @@ function DocEditor({
       } catch (error) {
         if (apiErrorOf(error).kind !== "conflict") throw error;
         // Someone saved since this editor loaded: keep both when you changed different sections.
-        const current = await backend.streamDetail(streamId);
+        const current =
+          deviceId === undefined
+            ? await backend.streamDetail(streamId)
+            : await backend.streamDetail(streamId, deviceId);
         const theirs = { text: current.summary.stream.intent, revision: current.context.revision };
         const merged = mergeContext(saved.current.text, next, theirs.text);
         if (merged === null) {
@@ -551,7 +576,7 @@ function DocEditor({
         if (merged !== next) show(merged);
       }
     },
-    [mutateAsync, streamId, show],
+    [mutateAsync, streamId, deviceId, show],
   );
   // A failure shows through `dispatch`, and the draft stays held.
   const settle = useCallback((attempt: Promise<string | null>) => {
@@ -594,13 +619,15 @@ function DocEditor({
       upload: () => keepImages(backend.pickImages()),
       show: async (path) => {
         try {
-          return await backend.contextImage(streamId, path);
+          return deviceId === undefined
+            ? await backend.contextImage(streamId, path)
+            : await backend.contextImage(streamId, path, deviceId);
         } catch (error) {
           throw new Error(apiErrorOf(error).message, { cause: error });
         }
       },
     }),
-    [keepImages, streamId],
+    [keepImages, streamId, deviceId],
   );
 
   // Files dropped on the doc from Finder are added as images where they were dropped.
@@ -669,25 +696,27 @@ function DocEditor({
     };
     flushNow.current = flush;
     const asDoc = (markdown: string) => (isBlank(fromMarkdown(markdown)) ? "" : markdown);
-    const instance = createBlockEditor(
-      element,
-      docText(latest(), editing.current, linked.current),
-      {
-        label: "Stream context",
-        scrollArea: element.closest<HTMLElement>(".stream-tab-scroll"),
-        images,
-        onComment: (quote, section) => {
-          // Start saving now: the comment's quote is checked against the saved doc.
-          flush();
-          handlers.current.onComment({ quote, section });
-        },
-        onChange: (markdown) => {
-          pending = { key: editing.current, doc: asDoc(markdown) };
-          window.clearTimeout(timer);
-          timer = window.setTimeout(flush, SAVE_AFTER_MS);
-        },
+    const initialDoc = docText(latest(), editing.current, linked.current);
+    // What the editor showed before this edit, to tell when it gains or loses all its text.
+    let shownDoc = asDoc(initialDoc);
+    const instance = createBlockEditor(element, initialDoc, {
+      label: "Stream context",
+      scrollArea: element.closest<HTMLElement>(".stream-tab-scroll"),
+      images,
+      onComment: (quote, section) => {
+        // Start saving now: the comment's quote is checked against the saved doc.
+        flush();
+        handlers.current.onComment({ quote, section });
       },
-    );
+      onChange: (markdown) => {
+        const doc = asDoc(markdown);
+        const delay = saveDelay(shownDoc, doc);
+        shownDoc = doc;
+        pending = { key: editing.current, doc };
+        window.clearTimeout(timer);
+        timer = window.setTimeout(flush, delay);
+      },
+    });
     editor.current = instance;
     // A draft left by an earlier failed save tries again now the stream is open.
     track(drafts.retry(streamId, send));

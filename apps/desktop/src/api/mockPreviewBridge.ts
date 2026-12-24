@@ -1,6 +1,6 @@
 /**
  * The navigation bridge in the browser mock's preview page: it reports the
- * page's address to the Build & Preview tab and follows the tab's Back,
+ * page's address to the Design tab and follows the tab's Back,
  * Forward and Reload. The desktop app shows previews in a native view, which
  * needs none of this.
  *

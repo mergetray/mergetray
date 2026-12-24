@@ -19,6 +19,7 @@ const summary: StreamSummary = {
     closure: null,
     note: null,
     workType: null,
+    kind: "delivery",
     deviceId: "mock-device",
     createdAt: 0,
     updatedAt: 0,
@@ -152,4 +153,31 @@ it("keeps the snooze status in step: a snooze names itself, and waking a source 
   expect(woken.map((entry) => entry.effectiveAttention)).toEqual(["active", "active"]);
   expect(woken.map((entry) => entry.status.snooze.effective)).toEqual([null, null]);
   expect(woken.at(0)?.status.snooze.inherited).toEqual([]);
+});
+
+it("shows a new Type at once, so the composer and the header agree while it saves", () => {
+  const issue = optimisticSummary(summary, [
+    { type: "set_stream_kind", streamId: "a", kind: "issue" },
+  ]);
+  expect(issue.stream.kind).toBe("issue");
+  const other = optimisticSummary(summary, [
+    { type: "set_stream_kind", streamId: "b", kind: "issue" },
+  ]);
+  expect(other.stream.kind).toBe("delivery");
+});
+
+it("archiving takes a stream with unread news out of the inbox, keeping it unread", () => {
+  const unread = {
+    ...summary,
+    status: {
+      ...summary.status,
+      inInbox: true,
+      unreadSources: [{ type: "pull_request_update" as const, eventId: "merged" }],
+    },
+  };
+  const archived = optimisticSummary(unread, [
+    { type: "set_attention", streamId: "a", change: { state: "done" } },
+  ]);
+  expect(archived.status.inInbox).toBe(false);
+  expect(archived.status.unreadSources).toHaveLength(1);
 });

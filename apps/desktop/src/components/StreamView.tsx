@@ -12,6 +12,7 @@ import { restore, sweepAway } from "../lib/poof";
 import { DescriptionList } from "./DescriptionList";
 import { Badge } from "./Badge";
 import { Button } from "./Button";
+import { Notice } from "./Notice";
 import {
   lazy,
   Suspense,
@@ -29,13 +30,18 @@ import {
 import { apiErrorOf, backend } from "../api";
 import {
   restoreChangeOf,
+  StreamDeviceProvider,
   useArchiveStreams,
+  useDeviceIdentity,
+  useRemoteConnections,
+  useStreamDevice,
   useWorkflow,
   useDispatch,
   useEnvironmentInspection,
   useSettings,
   useStreamDetail,
 } from "../api/queries";
+import { offlineDeviceName, streamDeviceLabel } from "../lib/devices";
 import type { Action } from "../bindings/Action";
 import { activityEvents, eventLabel, mergeByTime, streamActivity } from "../lib/activity";
 import type { Event } from "../bindings/Event";
@@ -44,6 +50,7 @@ import type { Readiness } from "../bindings/Readiness";
 import type { RepositoryCommand } from "../bindings/RepositoryCommand";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
+import type { StreamPlace } from "../bindings/StreamPlace";
 import type { StreamLink } from "../bindings/StreamLink";
 import { absoluteDate, actionLabel, relativeTime } from "../lib/format";
 import type { ReadSource } from "../bindings/ReadSource";
@@ -112,7 +119,7 @@ interface StreamViewProps {
     action: Extract<Action, { type: "set_attention" }>,
     alongside?: Extract<Action, { type: "set_attention" }>[],
   ) => (error: unknown) => void;
-  /** Build and Preview is showing, so the app hides its sidebar; false puts it back. */
+  /** Design is showing, so the app hides its sidebar; false puts it back. */
   onMaximizePreview: (maximized: boolean) => void;
 }
 
@@ -145,7 +152,16 @@ const sessionTargets = new Set<StreamId>();
 const activityTargets = new Map<StreamId, string>();
 type Tab = Exclude<(typeof TABS)[number], "workflows">;
 
-export function StreamView({
+export function StreamView(props: StreamViewProps) {
+  const deviceId = useStreamDevice(props.streamId);
+  return (
+    <StreamDeviceProvider deviceId={deviceId}>
+      <StreamViewContent {...props} />
+    </StreamDeviceProvider>
+  );
+}
+
+function StreamViewContent({
   chrome,
   destination,
   streamId,
@@ -155,6 +171,9 @@ export function StreamView({
   onOpenWorkflowRun,
   onMaximizePreview,
 }: StreamViewProps) {
+  const deviceId = useStreamDevice(streamId);
+  const localDeviceId = useDeviceIdentity().data?.id;
+  const remoteConnections = useRemoteConnections().data ?? [];
   const detail = useStreamDetail(streamId);
   const inspection = useEnvironmentInspection(
     streamId,
@@ -195,7 +214,7 @@ export function StreamView({
   const settings = useSettings().data;
   const dockElement = useRef<HTMLElement>(null);
   const [dock, setDock] = useState<DockviewApi>();
-  // A split layout can show Build & Preview while another tool has focus.
+  // A split layout can show Design while another tool has focus.
   // Only the main window's dock expands it; an undocked window is its own size.
   const maximized =
     dock?.getPanel("design")?.api.isVisible === true &&
@@ -239,7 +258,7 @@ export function StreamView({
     workflowId: WorkflowId;
     runId: WorkflowRunId;
   } | null>(null);
-  const startedWorkflow = useWorkflow(pendingRun?.workflowId);
+  const startedWorkflow = useWorkflow(pendingRun?.workflowId, deviceId);
   const setSelectedSession = (selection: SessionSelection) => {
     setPendingRun(null);
     setSelectedSessionState(selection);
@@ -447,11 +466,17 @@ export function StreamView({
   useEffect(() => {
     activityTargets.delete(streamId);
     sessionTargets.delete(streamId);
-    void backend.focusStream(streamId);
+    void (
+      deviceId === undefined
+        ? backend.focusStream(streamId)
+        : backend.focusStream(streamId, deviceId)
+    ).catch(() => undefined);
     return () => {
-      void backend.focusStream(null);
+      void (
+        deviceId === undefined ? backend.focusStream(null) : backend.focusStream(null, deviceId)
+      ).catch(() => undefined);
     };
-  }, [streamId]);
+  }, [streamId, deviceId]);
   // Viewing a stream, or switching its tabs, quietly fetches its linked issues
   // again when they're over a minute old, so the intent's source, title, and
   // comments stay current. Failures are ignored: the stored facts still show.
@@ -493,6 +518,8 @@ export function StreamView({
 
   const data = detail.data;
   const { stream } = data.summary;
+  const deviceLabel = streamDeviceLabel(data.summary, localDeviceId, remoteConnections);
+  const offlineHost = offlineDeviceName(data.summary, localDeviceId, remoteConnections);
   const activity = streamActivity(data.actions, data.events);
   const comments = commentEntries(data.links, data.commentStates);
   const uncommittedFiles = inspection?.changedPaths ?? 0;
@@ -500,7 +527,7 @@ export function StreamView({
     SESSIONS_TOOL,
     { value: "context", label: "Context" },
     // The website's demo has nothing to preview.
-    ...(WEBSITE_DEMO ? [] : [{ value: "design" as const, label: "Build & Preview" }]),
+    ...(WEBSITE_DEMO ? [] : [{ value: "design" as const, label: "Design" }]),
     {
       value: "code",
       label: "Code",
@@ -608,6 +635,20 @@ export function StreamView({
         setTargetEvent({ id: `comment-${target.linkId}-${target.commentId}` });
         break;
       case "nothing":
+        break;
+    }
+  };
+  const openPlace = (place: StreamPlace) => {
+    switch (place) {
+      case "code":
+        showCode();
+        break;
+      case "workflow":
+      case "activity":
+        setTab(place);
+        break;
+      case "worktree":
+        setWorktreeOpen(true);
         break;
     }
   };
@@ -1001,6 +1042,10 @@ export function StreamView({
           onClose={() => {
             setCreatingPr(false);
           }}
+          onOpenSession={(sessionId) => {
+            setCreatingPr(false);
+            openSession(sessionId);
+          }}
           onCreated={() => {
             if (dock) revealToolTemporarily(dock, { value: "pull-request", label: "Pull Request" });
             selectTab("pull-request");
@@ -1008,11 +1053,21 @@ export function StreamView({
         />
       )}
       <StreamFind key={streamId} />
-      <header className="main-toolbar stream-toolbar" data-tauri-drag-region>
+      {/* "deep": the whole header, not just its gaps, drags the window and zooms it on double-click. */}
+      <header className="main-toolbar stream-toolbar" data-tauri-drag-region="deep">
         {chrome}
         <div className="stream-heading">
           <div className="stream-heading-row">
             <StreamTitle streamId={stream.id} title={stream.title} />
+            {deviceLabel !== null && (
+              <Badge
+                tone={offlineHost !== null ? "muted" : "neutral"}
+                className="stream-device-badge"
+                title={offlineHost !== null ? `${offlineHost} is offline` : `On ${deviceLabel}`}
+              >
+                {deviceLabel}
+              </Badge>
+            )}
             <WorkflowPicker detail={data} dispatch={dispatch} />
             <StreamHeaderActions
               {...nextMoveNavigation}
@@ -1020,6 +1075,7 @@ export function StreamView({
               counts={data.summary.descendantCounts}
               actions={data.attachedWorkflow.actions}
               visibleSessionId={visibleApprovalSessionId}
+              onOpenPlace={openPlace}
             />
           </div>
         </div>
@@ -1137,6 +1193,11 @@ export function StreamView({
           <StreamNote stream={stream} editing={editingNote} onEditingChange={setEditingNote} />
         </div>
       )}
+      {offlineHost !== null && (
+        <div className="stream-error">
+          <Notice tone="warning">{offlineHost} is offline.</Notice>
+        </div>
+      )}
       {(dispatch.isError || startedWorkflow.isError) && (
         <div className="stream-error">
           {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
@@ -1248,7 +1309,8 @@ function StreamTitle({ streamId, title }: { streamId: StreamId; title: string })
 function StreamFrame({ chrome, children }: { chrome: ReactNode; children: ReactNode }) {
   return (
     <div className="stream-layout">
-      <header className="main-toolbar" data-tauri-drag-region>
+      {/* "deep", like the loaded stream's header, so double-clicking it behaves the same. */}
+      <header className="main-toolbar" data-tauri-drag-region="deep">
         {chrome}
       </header>
       <div className="main-body">{children}</div>

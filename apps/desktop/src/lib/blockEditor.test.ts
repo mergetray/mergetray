@@ -548,6 +548,36 @@ it("duplicates blocks without the HTML comments inside their text", () => {
   }
 });
 
+it("duplicates on ⌘D, and leaves ⌘⇧D to the app", () => {
+  const { editor, root, selectAll, done } = editorWith("One");
+
+  try {
+    const ce = root.querySelector<HTMLElement>(".ce");
+    const text = ce?.firstChild;
+    if (!ce || !text) throw new Error("Expected a paragraph with text");
+    const range = document.createRange();
+    range.setStart(text, 1);
+    range.collapse(true);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+
+    // With the caret in a block.
+    expect(keydown(ce, { key: "D", metaKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+    expect(count(editor.markdown(), "One")).toBe(1);
+    expect(keydown(ce, { key: "d", metaKey: true }).defaultPrevented).toBe(true);
+    expect(count(editor.markdown(), "One")).toBe(2);
+
+    // With whole blocks selected.
+    selectAll();
+    expect(keydown(root, { key: "D", metaKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+    expect(count(editor.markdown(), "One")).toBe(2);
+    expect(keydown(root, { key: "d", metaKey: true }).defaultPrevented).toBe(true);
+    expect(count(editor.markdown(), "One")).toBe(4);
+  } finally {
+    done();
+  }
+});
+
 it("copies selected blocks without the HTML comments inside their text", () => {
   const markdown = "**A<!-- one --><!-- two -->B** `<!-- literal -->`";
   const { editor, root, selectAll, done } = editorWith(markdown);
@@ -576,6 +606,51 @@ it("keeps HTML comments inside a block's text when it turns into code", () => {
     expect(saved).toContain("```");
     expect(count(saved, "<!-- marker -->")).toBe(1);
     expect(saved.indexOf("<!-- marker -->")).toBeLessThan(saved.indexOf("```"));
+  } finally {
+    done();
+  }
+});
+
+it("shows raw HTML as GitHub does and saves it as written", async () => {
+  const footer =
+    '<p align="center"><img alt="Shot" src="https://x.test/shot.png"></p>\n<sup><a href="https://x.test/pr">Open in [code]smith</a> · Tag <code>@bot</code>.</sup>';
+  const markdown = `Intro\n\n${footer}`;
+  const host = document.body.appendChild(document.createElement("div"));
+  const loaded: string[] = [];
+  const editor = createBlockEditor(host, markdown, {
+    label: "Description",
+    onChange: () => undefined,
+    remoteImages: (url) => {
+      loaded.push(url);
+      return Promise.resolve("data:image/png;base64,AAAA");
+    },
+  });
+
+  try {
+    const block = host.querySelector<HTMLElement>(".blk.t-html");
+    expect(block?.getAttribute("contenteditable")).toBe("false");
+    expect(block?.textContent).not.toContain("<");
+    expect(block?.querySelector("a")?.textContent).toBe("Open in [code]smith");
+    expect(block?.querySelector("code")?.textContent).toBe("@bot");
+    expect(loaded).toEqual(["https://x.test/shot.png"]);
+    await vi.waitFor(() => {
+      expect(block?.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA");
+    });
+    expect(block?.querySelector("img")?.alt).toBe("Shot");
+    expect(editor.markdown()).toBe(markdown);
+  } finally {
+    editor.destroy();
+    host.remove();
+  }
+});
+
+it("shows raw HTML images by their alt text when it can't load them", () => {
+  const { root, editor, done } = editorWith('<img alt="Shot" src="https://x.test/shot.png">');
+
+  try {
+    expect(root.querySelector(".t-html img")).toBeNull();
+    expect(root.querySelector(".t-html")?.textContent).toContain("Shot");
+    expect(editor.markdown()).toBe('<img alt="Shot" src="https://x.test/shot.png">');
   } finally {
     done();
   }

@@ -1,4 +1,4 @@
-import { useCommentImage, useSessionImage } from "../api/queries";
+import { useCommentImage, useSessionImage, useStreamDeviceContext } from "../api/queries";
 import { Checkbox } from "./Checkbox";
 import { createContext, memo, useContext, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
@@ -19,6 +19,9 @@ interface Tasks {
   onTask: ((index: number, checked: boolean) => void) | null;
 }
 
+/** Whether text is being typed on, so each new word fades in. */
+const Typed = createContext(false);
+
 /** Text a person, an agent, or an issue tracker wrote, shown as Markdown.
  * With `onTask`, its task boxes can be ticked. */
 export const Prose = memo(function Prose({
@@ -26,22 +29,49 @@ export const Prose = memo(function Prose({
   muted = false,
   onTask = null,
   streaming = false,
+  typed = false,
 }: {
   text: string;
   muted?: boolean;
   onTask?: ((index: number, checked: boolean) => void) | null;
   streaming?: boolean;
+  /** Fade in words and blocks as they're added. */
+  typed?: boolean;
 }) {
   const blocks = parseMarkdown(text);
   // Boxes the source scan and the parser disagree on stay read-only.
   const tickable = onTask !== null && countTasks(blocks) === taskBoxes(text).length;
   const tasks: Tasks = { next: 0, onTask: tickable ? onTask : null };
   return (
-    <div className={muted ? "prose prose-muted" : "prose"}>
-      {renderBlocks(blocks, tasks, streaming)}
+    <div
+      className={["prose", muted && "prose-muted", typed && "prose-typed"]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <Typed value={typed}>{renderBlocks(blocks, tasks, streaming)}</Typed>
     </div>
   );
 });
+
+/** Words that may still be fading in. Earlier ones join the settled text. */
+const FADING_WORDS = 40;
+
+function TextRun({ text }: { text: string }) {
+  const typed = useContext(Typed);
+  if (!typed) return <span>{text}</span>;
+  const words = text.match(/\s*\S+\s*?|\s+/g) ?? [];
+  const settled = Math.max(0, words.length - FADING_WORDS);
+  return (
+    <>
+      <span>{words.slice(0, settled).join("")}</span>
+      {words.slice(settled).map((word, index) => (
+        <span key={settled + index} className="typed-word">
+          {word}
+        </span>
+      ))}
+    </>
+  );
+}
 
 function countTasks(blocks: readonly Block[]): number {
   let count = 0;
@@ -152,7 +182,7 @@ function renderInlines(parts: readonly Inline[], inTable = false): ReactNode[] {
 function renderInline(part: Inline, key: number, inTable = false): ReactNode {
   switch (part.kind) {
     case "text":
-      return <span key={key}>{part.text}</span>;
+      return <TextRun key={key} text={part.text} />;
     case "code":
       return <code key={key}>{part.text}</code>;
     case "strong":
@@ -190,9 +220,10 @@ export function MarkdownImage({
   compact?: boolean;
 }) {
   const sessionId = useContext(ImageSession);
+  const deviceId = useStreamDeviceContext();
   const preview = useSessionImage(sessionId, image.href, !image.external);
   const loadsRemote = useContext(CommentImages) && /^https:\/\//i.test(image.href);
-  const remote = useCommentImage(image.href, loadsRemote);
+  const remote = useCommentImage(image.href, loadsRemote, deviceId);
   if (image.external && remote.data !== undefined)
     return (
       <img
@@ -253,7 +284,9 @@ export function parseSessionFileLink(href: string): string | null {
 
 function FileLink({ href, text }: { href: string; text: string }) {
   const sessionId = useContext(ImageSession);
-  const parsedPath = sessionId === null ? null : parseSessionFileLink(href);
+  const deviceId = useStreamDeviceContext();
+  const parsedPath =
+    sessionId === null || deviceId !== undefined ? null : parseSessionFileLink(href);
   const reveal = useMutation({
     mutationFn: async () => {
       if (sessionId === null || parsedPath === null) {

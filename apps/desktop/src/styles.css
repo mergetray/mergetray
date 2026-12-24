@@ -55,6 +55,8 @@
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px rgb(0 0 0 / 0.08);
   --titlebar-height: 46px;
   --sidebar-width: 264px;
+  /* The app's page zoom (View → Zoom In and Zoom Out), set from Rust. */
+  --app-zoom: 1;
 
   --syntax-comment: #616168;
   --syntax-keyword: #8250df;
@@ -269,7 +271,8 @@
   display: grid;
   /* minmax(0, …): the main column never grows past the window, so nothing in it
      can push the app sideways. */
-  grid-template-columns: auto minmax(0, 1fr);
+  /* Dingus's left dock, the sidebar, the view, then his right dock. */
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
   grid-template-rows: 1fr;
   height: 100%;
   overflow: clip;
@@ -306,8 +309,9 @@
   padding-left: 12px;
 }
 
+/* Room for the macOS window buttons, which keep their size at any zoom. */
 .app-overlay .app-chrome {
-  padding-left: 80px;
+  padding-left: calc(80px / var(--app-zoom));
 }
 
 .app:not(.app-sidebar-hidden) .app-chrome {
@@ -343,10 +347,108 @@
   padding-left: 12px;
 }
 
-/* With the sidebar hidden, the macOS window buttons sit to the left of the inline chrome. */
-.app-overlay.app-sidebar-hidden .stream-toolbar,
-.app-overlay.app-sidebar-hidden .main-toolbar:not(.stream-toolbar) {
-  padding-left: 80px;
+/* In the native window, with the sidebar hidden, a bar across the top holds the
+   macOS window buttons, so the views below start at the window's left edge.
+   It's the window's drag area, and double-clicking it zooms the window. The bar
+   is always there but collapsed while the sidebar shows; its height animates in
+   step with the sidebar's width, so the views slide rather than jump. (The mock
+   backend has no window buttons, so it never gets the bar.) */
+.app-overlay {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.app-titlebar {
+  grid-row: 1;
+  grid-column: 2 / 4;
+  height: 0;
+  overflow: hidden;
+  /* A shadow, not a border, so the line vanishes with the collapsed bar. */
+  box-shadow: inset 0 -1px 0 var(--border);
+  background: var(--bg);
+  transition: height 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-sidebar-hidden > .app-titlebar {
+  height: var(--titlebar-height);
+}
+
+:root[data-resizing] .app-titlebar {
+  transition: none;
+}
+
+.app-overlay > .sidebar-slot,
+.app-overlay > .main {
+  grid-row: 2;
+}
+
+/* Dingus's dock: a column of its own at the window's edge, outside the sidebar and the view, and
+   as tall as the window. The chat itself floats over it (dockedGeometry in lib/oraclePosition.ts). */
+.oracle-dock {
+  position: relative;
+  grid-row: 1 / -1;
+  box-sizing: border-box;
+  width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.oracle-dock[data-open] {
+  width: var(--oracle-dock-width);
+}
+
+.oracle-dock-left {
+  grid-column: 1;
+}
+
+.oracle-dock-right {
+  grid-column: 4;
+}
+
+.oracle-dock-left[data-open] {
+  border-right: 1px solid var(--border);
+}
+
+.oracle-dock-right[data-open] {
+  border-left: 1px solid var(--border);
+}
+
+/* Over the chat, which floats at 44. */
+.oracle-dock > .sidebar-resizer {
+  right: 0;
+  z-index: 46;
+}
+
+.oracle-dock > .sidebar-resizer[data-edge="left"] {
+  right: auto;
+  left: 0;
+}
+
+/* On the left it takes the window's corner: the navigation controls move over with the sidebar,
+   and the window buttons sit on the dock, so they need no bar of their own. */
+.app-chrome {
+  transition: left 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app:has(> .oracle-dock-left[data-open]) > .app-chrome {
+  left: var(--oracle-dock-width);
+  padding-left: 12px;
+}
+
+.app:has(> .oracle-dock-left[data-open]) > .app-titlebar {
+  height: 0;
+}
+
+:root[data-resizing] :is(.oracle-dock, .app-chrome) {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oracle-dock,
+  .app-chrome {
+    transition: none;
+  }
 }
 
 /* Inline navigation controls beside page headings (Overview, Automate, Settings, Metrics). */
@@ -371,23 +473,6 @@
   display: flex;
   align-items: center;
   padding: 12px 16px 0;
-}
-
-.app-overlay.app-sidebar-hidden .welcome-chrome {
-  padding-left: 80px;
-}
-
-@media (max-width: 1360px) {
-  .app-overlay.app-sidebar-hidden .sticky-head > .stream-header,
-  .app-overlay.app-sidebar-hidden .sticky-head > .metrics-header,
-  .app-overlay.app-sidebar-hidden .page-chrome-row {
-    padding-left: 40px;
-  }
-}
-
-/* With the sidebar hidden, the navigation strip keeps the sidebar's color. */
-.app-sidebar-hidden .main-toolbar:not(.stream-toolbar) {
-  background: var(--bg);
 }
 
 .main-body {
@@ -420,7 +505,7 @@
 
 .sidebar-resizer:hover,
 .sidebar-resizer:focus-visible,
-:root[data-resizing] .sidebar-resizer {
+.sidebar-resizer:active {
   outline: none;
   background: linear-gradient(var(--active), var(--active)) center / 2px 100% no-repeat;
 }
@@ -432,6 +517,7 @@
 
 .sidebar-slot {
   grid-row: 1;
+  grid-column: 2;
   position: relative;
   width: var(--sidebar-width);
   min-width: 0;
@@ -456,6 +542,7 @@
 
 .main {
   grid-row: 1;
+  grid-column: 3;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -703,7 +790,7 @@
 }
 
 .app-overlay .sidebar-chrome {
-  padding-left: 70px;
+  padding-left: calc(70px / var(--app-zoom));
 }
 
 /* The first thing in the sidebar; with the sidebar's 4px gap, 12px above
@@ -1112,6 +1199,11 @@
 .tree-row-read {
   --tree-row-bg: var(--read-bg);
   background: var(--read-bg);
+}
+
+.tree-row-offline {
+  opacity: 0.55;
+  color: var(--text-muted);
 }
 
 .tree-row-unread .tree-text > :first-child {
@@ -1982,18 +2074,9 @@
   color: var(--text-muted);
 }
 
-.repository-row-chevron-cell {
-  width: 32px;
+.repository-row-actions-cell {
+  width: 40px;
   text-align: right;
-}
-
-.repository-row-chevron {
-  color: var(--text-faint);
-  transition: color 120ms ease;
-}
-
-.repository-table tbody tr:hover .repository-row-chevron {
-  color: var(--text-muted);
 }
 
 .repository-detail-header {
@@ -2907,6 +2990,7 @@ button.action-summary:hover .action-chevron {
 }
 
 .terminal-view {
+  position: relative;
   display: flex;
   height: min(62vh, 640px);
   min-height: 280px;
@@ -2920,6 +3004,35 @@ button.action-summary:hover .action-chevron {
 .terminal-view.drop-target {
   border-color: var(--focus);
   box-shadow: 0 0 0 1px var(--focus);
+}
+
+/* Over a terminal that another device or view has: its last output stays, dimmed. */
+.terminal-taken {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: color-mix(in srgb, var(--terminal-bg) 82%, transparent);
+  color: var(--terminal-fg);
+}
+
+.terminal-taken p {
+  margin: 0;
+}
+
+/* The terminal is dark in either theme, so its button takes the terminal's colors. */
+.terminal-taken button {
+  padding: 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--terminal-fg) 35%, transparent);
+  border-radius: var(--radius);
+  color: inherit;
+}
+
+.terminal-taken button:hover {
+  background: color-mix(in srgb, var(--terminal-fg) 12%, transparent);
 }
 
 .terminal-host {
@@ -3156,6 +3269,47 @@ button.action-summary:hover .action-chevron {
   overflow-wrap: anywhere;
 }
 
+.session-image {
+  position: relative;
+  flex: none;
+  width: 56px;
+  height: 56px;
+}
+
+.session-image-open {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+}
+
+.session-image-open:enabled {
+  cursor: zoom-in;
+}
+
+.session-image-open img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.session-image-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  opacity: 0;
+}
+
+.session-image:hover .session-image-remove,
+.session-image-remove:focus-visible {
+  opacity: 1;
+}
+
 .session-body {
   position: relative;
   display: flex;
@@ -3291,12 +3445,32 @@ button.action-summary:hover .action-chevron {
   font-size: 11px;
 }
 
+.tree-offline {
+  color: var(--text-muted);
+}
+
+.tree-device {
+  flex: none;
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
 .row.wrap {
   flex-wrap: wrap;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sidebar-slot {
+  .sidebar-slot,
+  .app-titlebar {
     transition: none;
   }
 }
@@ -4131,7 +4305,7 @@ button.action-summary:hover .action-chevron {
   color: var(--text-muted);
 }
 
-/* The Build and Preview tab: the stream's preview server in a small browser that fills the tab. */
+/* The Design tab: the stream's preview server in a small browser that fills the tab. */
 .design-tab {
   display: flex;
   flex: 1;
@@ -4161,7 +4335,7 @@ button.action-summary:hover .action-chevron {
 }
 
 /* Holds the page at the chosen device's width: centered, and scrolling when wider than the tab. */
-/* The Build and Preview tab with no page open: a centered call to start. */
+/* The Design tab with no page open: a centered call to start. */
 .preview-empty {
   display: flex;
   flex: 1;
@@ -4181,6 +4355,26 @@ button.action-summary:hover .action-chevron {
 
 .preview-empty-art > .exploded-module {
   align-self: stretch;
+}
+
+/* Detecting, the server table, and a starting or running server: the module
+   stays above them, scaled into whatever height they leave, so they always
+   show in full. `safe` keeps the top reachable when they alone are taller
+   than the tab. */
+.preview-stage {
+  justify-content: safe center;
+  min-height: 0;
+}
+
+.preview-stage > .exploded-module-fill,
+.preview-stage > .exploded-fallback-fill {
+  flex: 1 1 0;
+  align-self: stretch;
+  min-height: 0;
+}
+
+.preview-stage > :not(.exploded-module-fill, .exploded-fallback-fill) {
+  flex: none;
 }
 
 .preview-empty strong {
@@ -4243,6 +4437,32 @@ button.action-summary:hover .action-chevron {
   box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 
+/* Start and Shutdown: one opens as the other closes, so the button changes size smoothly. */
+.preview-power-name {
+  display: grid;
+  grid-template-columns: 1fr;
+  transition:
+    grid-template-columns 260ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 180ms ease;
+}
+
+.preview-power-name[aria-hidden="true"] {
+  grid-template-columns: 0fr;
+  opacity: 0;
+}
+
+.preview-power-name > span {
+  min-width: 0;
+  overflow: hidden;
+  line-height: 1.4;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preview-power-name {
+    transition: none;
+  }
+}
+
 .design-stage {
   display: flex;
   flex: 1;
@@ -4258,6 +4478,13 @@ button.action-summary:hover .action-chevron {
   min-height: 320px;
   border: 1px solid var(--border);
   background: white;
+}
+
+/* Shows while the native view is hidden under a dialog, a menu or Dingus.
+   The theme's surface (white in light mode, the dark panel colour in dark
+   mode); the page fades out to this same colour before it hides. */
+.design-frame-native {
+  background: var(--surface);
 }
 
 .sessions-head {
@@ -4841,8 +5068,7 @@ button.action-summary:hover .action-chevron {
   --shimmer-highlight: color-mix(in srgb, var(--active) 15%, var(--text));
 }
 
-.next-move.next-working .next-move-shimmer.next-move-label,
-.next-move.next-working .next-move-shimmer.next-move-link-text {
+.next-move.next-working .next-move-shimmer.next-move-text {
   animation-delay: 0.2s;
 }
 
@@ -4879,21 +5105,14 @@ button.action-summary:hover .action-chevron {
 
 .next-move-link {
   display: inline-flex;
+  flex: none;
   align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  min-width: 0;
+  gap: 3px;
   padding: 0;
   border: 0;
   background: none;
-  color: inherit;
+  color: var(--text-muted);
   font: inherit;
-}
-
-.next-move-link-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -6006,7 +6225,7 @@ button.action-summary:hover .action-chevron {
 .conversation {
   display: flex;
   flex-direction: column;
-  gap: 44px;
+  gap: 32px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -6019,11 +6238,24 @@ button.action-summary:hover .action-chevron {
   min-width: 0;
 }
 
+/* A turn's date sits midway between the turn before and its prompt. */
 .turn-date {
-  margin: 6px 0;
+  margin: 0 0 14px;
   color: var(--text-faint);
   text-align: center;
   font-size: 11px;
+}
+
+/* When the turn finished: after the reply's actions, or alone if it has none. */
+.reply-time,
+.turn-finished {
+  color: var(--text-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.reply-time {
+  margin-left: 2px;
 }
 
 .session-conversation .message {
@@ -6388,6 +6620,7 @@ button.action-summary:hover .action-chevron {
 
 .queued-message {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -6411,6 +6644,13 @@ button.action-summary:hover .action-chevron {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
+}
+
+.queued-message-error {
+  flex-basis: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--danger);
 }
 
 .queued-message-remove {
@@ -7034,6 +7274,23 @@ button.action-summary:hover .action-chevron {
 .overview-read {
   background: var(--read-bg);
 }
+.overview-offline {
+  opacity: 0.55;
+  color: var(--text-muted);
+}
+.overview-device {
+  flex: none;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overview-offline-note {
+  color: var(--text-muted);
+}
+.stream-device-badge {
+  flex: none;
+}
 .overview-unread .overview-title {
   font-weight: 650;
 }
@@ -7442,7 +7699,7 @@ button.overview-context:hover {
   cursor: pointer;
 }
 
-.ed .ce code {
+.ed :is(.ce, .raw-html) code {
   padding: 3px 6px;
   border-radius: 4px;
   background: var(--code-bg);
@@ -7809,6 +8066,34 @@ button.overview-context:hover {
 
 .ed .t-image {
   padding: 6px 0;
+}
+
+/* Raw HTML from GitHub, drawn as GitHub shows it; it's edited on GitHub's side, not here. */
+.ed .t-html {
+  padding: 2px 0;
+  cursor: default;
+}
+
+.ed .raw-html > :first-child {
+  margin-top: 0;
+}
+
+.ed .raw-html > :last-child {
+  margin-bottom: 0;
+}
+
+.ed .raw-html :is(p, ul, ol, blockquote, pre, table, details) {
+  margin: 4px 0;
+}
+
+.ed .raw-html img {
+  max-width: 100%;
+  max-height: 640px;
+  vertical-align: middle;
+}
+
+.ed .raw-html .raw-empty {
+  color: var(--text-muted);
 }
 
 .ed .fig {
@@ -8819,6 +9104,23 @@ button.overview-context:hover {
   filter: blur(2px);
 }
 
+/* Dingus's window coming and going in a puff of magic (lib/poof.ts). */
+.poof-puff-magic {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, #8b5cf6 55%, var(--text-muted)) 0%,
+    color-mix(in srgb, color-mix(in srgb, #8b5cf6 35%, var(--text-muted)) 30%, transparent) 55%,
+    transparent 72%
+  );
+  filter: blur(4px);
+}
+
+.poof-sparkle {
+  position: absolute;
+  background: radial-gradient(circle, #fff7d6 0%, #fbbf24 45%, var(--accent) 100%);
+  clip-path: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%);
+}
+
 /* A group's "No streams." line: the height a last row closes to (lib/poof.ts), fading in. */
 .group-empty {
   height: 20px;
@@ -8854,8 +9156,16 @@ button.overview-context:hover {
 }
 
 .doc-prop-key {
+  flex: none;
   color: var(--text-muted);
   font-size: 12px;
+}
+
+.doc-prop-parent {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
 }
 
 @layer utilities {
@@ -8878,6 +9188,18 @@ button.overview-context:hover {
   .doc-prop-empty button[aria-haspopup="menu"],
   .doc-prop-empty.doc-prop-button button {
     color: var(--text-muted) !important;
+  }
+
+  /* The parent: its title opens it, the pencil changes it. */
+  .doc-prop-link {
+    color: var(--link) !important;
+    font-size: 12.5px !important;
+  }
+
+  .doc-prop-parent button[aria-haspopup="menu"] {
+    width: 24px;
+    padding: 0 !important;
+    color: var(--text-muted);
   }
 }
 
@@ -9210,6 +9532,45 @@ button.overview-context:hover {
 .session-start-launching .session-start-title {
   opacity: 0;
   transform: translateY(-6px);
+  pointer-events: none;
+}
+
+/* Delivery or Issue, under the question: the stream's Type, as in its context header. */
+.session-start-kind {
+  width: 100%;
+  margin-bottom: 14px;
+  transition: opacity 0.22s ease-out;
+}
+
+/* The Issue/Delivery cards fold away once the stream has context. */
+.session-start-kind-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  width: 100%;
+  opacity: 1;
+  transition:
+    grid-template-rows 0.24s ease-out,
+    opacity 0.18s ease-out;
+}
+
+.session-start-kind-collapse > div {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.session-start-kind-collapse[data-collapsed="true"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-start-kind-collapse {
+    transition: none;
+  }
+}
+
+.session-start-launching .session-start-kind {
+  opacity: 0;
   pointer-events: none;
 }
 
@@ -10083,6 +10444,13 @@ button.overview-context:hover {
   padding: 24px 0;
   color: var(--text-muted);
   text-align: center;
+  animation: code-empty-in 260ms ease;
+}
+
+@keyframes code-empty-in {
+  from {
+    opacity: 0;
+  }
 }
 
 /* History: the branch as a timeline. */
@@ -10097,6 +10465,8 @@ button.overview-context:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+  box-sizing: border-box;
+  min-height: 41px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   color: var(--text-muted);
@@ -10151,6 +10521,28 @@ button.overview-context:hover {
   min-height: 34px;
   padding: 0 10px 0 14px;
   font-size: 13px;
+}
+
+/* Uncommitted changes open and close as they come and go. */
+.hx-wip {
+  overflow: clip;
+  height: 34px;
+  transition:
+    height 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    min-height 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 220ms ease;
+}
+
+.hx-away {
+  height: 0;
+  min-height: 0;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hx-wip {
+    transition: none;
+  }
 }
 
 .hx-row:hover:not(.hx-base) {
@@ -10361,6 +10753,64 @@ button.overview-context:hover {
   }
 }
 
+/* Someone's own edit, typed into the diff. The times match lib/typedDiff.ts. */
+.typed-rows .l,
+.typed-rows .l .n,
+.typed-rows .l .dmk {
+  transition:
+    background-color 220ms ease,
+    color 220ms ease;
+}
+
+.typed-rows .row-in,
+.typed-rows .row-out {
+  overflow: clip;
+  animation: typed-row 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.typed-rows .row-out {
+  animation-direction: reverse;
+  animation-timing-function: cubic-bezier(0.8, 0, 0.8, 0.2);
+}
+
+.typed-rows .row-turn {
+  animation: typed-turn 220ms ease;
+}
+
+.typed-rows .typing-at {
+  position: relative;
+}
+
+.typed-caret {
+  position: absolute;
+  top: 3px;
+  width: 2px;
+  height: 14px;
+  border-radius: 1px;
+  background: var(--active);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--active) 70%, transparent);
+}
+
+@keyframes typed-row {
+  from {
+    height: 0;
+    min-height: 0;
+    opacity: 0;
+  }
+
+  to {
+    height: 20px;
+    min-height: 20px;
+    opacity: 1;
+  }
+}
+
+@keyframes typed-turn {
+  from {
+    background: transparent;
+  }
+}
+
 .dfile > summary::-webkit-details-marker {
   display: none;
 }
@@ -10383,6 +10833,11 @@ button.overview-context:hover {
 .dfile-chip-new {
   background: color-mix(in srgb, var(--done) 18%, transparent);
   color: var(--done);
+}
+
+.dfile-chip-wont-fix {
+  background: var(--warning-bg);
+  color: var(--text);
 }
 
 .dfile-path {
@@ -10429,6 +10884,7 @@ button.overview-context:hover {
 .website-demo .conversation .reply-actions,
 .website-demo .conversation .transcript-pending,
 .website-demo .conversation-turn .turn-date,
+.website-demo .conversation-turn .turn-finished,
 .website-demo time:empty,
 .website-demo .cc-time:empty,
 .website-demo dd:empty,
@@ -11159,6 +11615,47 @@ button.overview-context:hover {
   border: 1px solid var(--border);
   border-radius: 8px;
   list-style: none;
+}
+
+.replies-to-post ul {
+  max-height: 240px;
+  margin: 6px 0 0;
+  padding: 0 10px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  list-style: none;
+}
+
+.replies-to-post li {
+  padding: 8px 0;
+  font-size: 12px;
+}
+
+.replies-to-post li + li {
+  border-top: 1px solid var(--border);
+}
+
+.replies-to-post li p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.reply-to-post-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.reply-to-post-about {
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-to-post-body {
+  white-space: pre-wrap;
 }
 
 .commit-files li > label {
@@ -14754,6 +15251,26 @@ button.cc-quote:hover:not(:disabled) {
   transition: filter 180ms ease;
 }
 
+/* In 3D his outline fades along with the rest of him (FADE_SECONDS in lib/dingus/fade.ts). */
+.oracle-fab-icon:has(.dingus-canvas) {
+  transition: filter 0.8s ease-in-out;
+}
+
+/* The canvas is larger than Dingus, so his hat and moustache aren't cut off as he turns. */
+.dingus {
+  position: relative;
+  display: inline-flex;
+}
+
+.dingus-canvas {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-width: none;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
 .oracle-fab:hover {
   transform: translateY(-2px);
 }
@@ -14788,6 +15305,17 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-fab-dragging.oracle-fab-working .oracle-fab-icon {
   animation-play-state: paused;
+}
+
+/* In 3D he moves and glows by himself; these rings and the bob are for his picture. */
+.oracle-fab-working .oracle-fab-icon:has(.dingus-canvas),
+.oracle-fab-needs-you .oracle-fab-icon:has(.dingus-canvas) {
+  filter: none;
+  animation: none;
+}
+
+.oracle-fab-aura:has(+ .oracle-fab-icon .dingus-canvas) {
+  display: none;
 }
 
 .oracle-fab-working .oracle-fab-aura {
@@ -14914,86 +15442,697 @@ button.cc-quote:hover:not(:disabled) {
   }
 }
 
+/* Full screen: the app blurs away behind the chat, and takes no clicks. */
+.oracle-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 43;
+  visibility: hidden;
+  background: color-mix(in srgb, var(--bg) 62%, transparent);
+  opacity: 0;
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  transition:
+    opacity 300ms ease,
+    visibility 0s 300ms;
+}
+
+.oracle-scrim[data-shown] {
+  visibility: visible;
+  opacity: 1;
+  transition: opacity 300ms ease;
+}
+
+/* The window can still be moved by its top edge. */
+.oracle-scrim-titlebar {
+  height: var(--titlebar-height);
+}
+
+.oracle-fab-anchored {
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oracle-scrim,
+  .oracle-scrim[data-shown] {
+    transition: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .oracle-scrim {
+    background: var(--bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* How far the transcript has scrolled, up to its full fade. Set by `fadeScrolledTop` in
+   OracleOverlay.tsx; not inherited, so scrolling doesn't restyle every message. */
+@property --oracle-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* Dingus's chat has no panel: glass controls, bubbles and a composer float over the app. This
+   box is the most room they can take, and they sit against Dingus. Clicks in the rest of the box
+   reach the app; the chat takes its own, gaps included, so it can be dragged by any of it. */
 .oracle-flyout {
+  --oracle-bubble: var(--surface);
+  --oracle-mine: color-mix(in srgb, #8433f5 13%, var(--surface));
+  --oracle-edge: color-mix(in srgb, var(--text) 11%, transparent);
+  --oracle-shadow: 0 1px 2px rgb(0 0 0 / 0.07), 0 4px 12px rgb(0 0 0 / 0.1);
+  --oracle-shade: rgb(0 0 0 / 0.26);
+  --oracle-glass: color-mix(in srgb, var(--surface) 58%, transparent);
+  --oracle-shine: inset 0 1px 0 rgb(255 255 255 / 0.22);
+  /* Which way Dingus is from his controls. */
+  --oracle-toward: -1;
+
   position: fixed;
   z-index: 44;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-  border-radius: var(--radius-large);
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
+  justify-content: flex-end;
   color: var(--text);
-  box-shadow:
-    0 4px 12px rgb(0 0 0 / 0.08),
-    0 20px 48px rgb(0 0 0 / 0.18);
+  pointer-events: none;
+}
+
+:root[data-theme="dark"] .oracle-flyout {
+  --oracle-bubble: var(--surface-muted);
+  --oracle-mine: color-mix(in srgb, #8433f5 36%, var(--surface));
+  --oracle-edge: color-mix(in srgb, var(--text) 15%, transparent);
+  --oracle-shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 14px rgb(0 0 0 / 0.38);
+  --oracle-shade: rgb(0 0 0 / 0.6);
+}
+
+.oracle-flyout[data-align="right"] {
+  --oracle-toward: 1;
+}
+
+.oracle-flyout[data-placement="below"] {
+  justify-content: flex-start;
 }
 
 .oracle-flyout:focus {
   outline: none;
 }
 
-.oracle-flyout-header {
+.oracle-flyout-content {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+  padding-top: 8px;
+  pointer-events: auto;
+}
+
+/* The strip between the chat and Dingus's row belongs to the chat too. */
+.oracle-flyout-content::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 0;
+  height: 12px;
+}
+
+.oracle-flyout[data-placement="below"] .oracle-flyout-content::after {
+  top: auto;
+  bottom: 100%;
+}
+
+/* Dragging moves the chat, so its text is only selectable where it stays put: docked or in full screen. */
+.oracle-flyout:not([data-anchored]) :is(.oracle-flyout-content, .oracle-controls) {
+  cursor: grab;
+}
+
+.oracle-flyout:not([data-anchored])
+  .oracle-flyout-content
+  :not(input, textarea, .oracle-memory pre) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.oracle-flyout[data-dragging] :is(.oracle-flyout-content, .oracle-controls) {
+  cursor: grabbing;
+}
+
+/* A soft shadow behind the whole chat, so the app showing through the gaps is quieter. It fades
+   in from the top like the bubbles do. */
+.oracle-flyout-content::before {
+  content: "";
+  position: absolute;
+  inset: -8px -16px -4px;
+  z-index: -1;
+  border-radius: 48px;
+  background: linear-gradient(to bottom, transparent, var(--oracle-shade) min(120px, 45%));
+  filter: blur(22px);
+  pointer-events: none;
+}
+
+/* The blur already quiets the app in full screen, and a dock has its own background. */
+.oracle-flyout[data-anchored] .oracle-flyout-content::before {
+  display: none;
+}
+
+/* Beside Dingus's face, level with it (controlsGeometry in lib/oraclePosition.ts). */
+.oracle-controls {
+  position: absolute;
+  z-index: 4;
+  display: flex;
+  gap: 6px;
+  pointer-events: auto;
+}
+
+.oracle-flyout[data-align="right"] .oracle-controls {
+  justify-content: flex-end;
+}
+
+/* As the chat opens, each button slides out from behind Dingus, nearest first, a little past
+   its place and back. The wait lets the chat's own poof (lib/poof.ts) mostly clear. */
+.oracle-controls[data-arriving] > * {
+  --oracle-step: 0;
+
+  animation: oracle-control-out 480ms cubic-bezier(0.3, 1.45, 0.5, 1)
+    calc(260ms + var(--oracle-step) * 40ms) backwards;
+}
+
+.oracle-flyout[data-align="left"] .oracle-controls > :nth-child(2),
+.oracle-flyout[data-align="right"] .oracle-controls > :nth-last-child(2) {
+  --oracle-step: 1;
+}
+
+.oracle-flyout[data-align="left"] .oracle-controls > :nth-child(3),
+.oracle-flyout[data-align="right"] .oracle-controls > :nth-last-child(3) {
+  --oracle-step: 2;
+}
+
+.oracle-flyout[data-align="left"] .oracle-controls > :nth-child(4),
+.oracle-flyout[data-align="right"] .oracle-controls > :nth-last-child(4) {
+  --oracle-step: 3;
+}
+
+.oracle-flyout[data-align="left"] .oracle-controls > :nth-child(5),
+.oracle-flyout[data-align="right"] .oracle-controls > :nth-last-child(5) {
+  --oracle-step: 4;
+}
+
+.oracle-flyout[data-align="left"] .oracle-controls > :nth-child(6),
+.oracle-flyout[data-align="right"] .oracle-controls > :nth-last-child(6) {
+  --oracle-step: 5;
+}
+
+.oracle-flyout[data-align="left"] .oracle-controls > :nth-child(7),
+.oracle-flyout[data-align="right"] .oracle-controls > :nth-last-child(7) {
+  --oracle-step: 6;
+}
+
+@keyframes oracle-control-out {
+  from {
+    opacity: 0;
+    transform: translateX(calc(var(--oracle-toward) * (48px + var(--oracle-step) * 38px)))
+      scale(0.6);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oracle-controls[data-arriving] > * {
+    animation: none;
+  }
+}
+
+/* Docked or in full screen they line up with the bubbles' right edge, across from Dingus. */
+.oracle-flyout[data-anchored] .oracle-controls {
+  box-sizing: border-box;
+  justify-content: flex-end;
+  padding-right: 10px;
+}
+
+/* The dock's top row, level with the window buttons and the sidebar's controls. */
+.oracle-dock-header {
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  left: 0;
+  z-index: 4;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-muted);
-  flex-shrink: 0;
+  height: var(--titlebar-height);
+  padding: 0 10px;
+  pointer-events: auto;
 }
 
-.oracle-conversation-bar {
+.app-overlay .oracle-flyout[data-docked="left"] .oracle-dock-header {
+  padding-left: calc(80px / var(--app-zoom));
+}
+
+.oracle-dock-header .oracle-conversation-picker {
+  flex: 0 1 auto;
+}
+
+.oracle-dock-menu {
   display: flex;
+  flex: none;
+}
+
+.oracle-dock-menu > button {
+  gap: 0;
+  width: 32px;
+  padding: 0;
+}
+
+.oracle-conversation-picker {
+  display: flex;
+  flex: 0 1 180px;
   min-width: 0;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-muted);
-  flex-shrink: 0;
 }
 
-.oracle-flyout-body {
+/* Real glass: the controls and composer sit outside the transcript's mask, so they can blur
+   the app. */
+.oracle-controls button:not([role="menuitem"]) {
+  border: 1px solid var(--oracle-edge);
+  border-radius: 999px;
+  background: var(--oracle-glass);
+  color: var(--text);
+  box-shadow: var(--oracle-shine), var(--oracle-shadow);
+  -webkit-backdrop-filter: blur(14px) saturate(1.6);
+  backdrop-filter: blur(14px) saturate(1.6);
+  transition: background 120ms ease;
+}
+
+.oracle-controls button:not([role="menuitem"]):hover {
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+}
+
+.oracle-controls button:not([role="menuitem"])[data-pressed] {
+  background: color-mix(in srgb, var(--oracle-mine) 88%, transparent);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .oracle-controls button:not([role="menuitem"]),
+  .oracle-controls button:not([role="menuitem"]):hover {
+    background: var(--surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .oracle-controls button:not([role="menuitem"])[data-pressed] {
+    background: var(--oracle-mine);
+  }
+}
+
+.oracle-flyout-body,
+.oracle-session-host,
+.oracle-session-host .session {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
-  flex: 1;
   min-height: 0;
-  overflow: hidden;
 }
 
-.oracle-session-host {
+.oracle-session-host .session {
+  background: transparent;
+}
+
+/* Whatever shows while there's no transcript: loading, or an error. */
+.oracle-notice,
+.oracle-loading,
+.oracle-session-host > :not(.session) {
+  flex: none;
+  margin: 6px 10px 10px;
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: var(--oracle-shadow);
+}
+
+.oracle-loading,
+.oracle-session-host > p {
   display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-  padding: 0 12px 12px;
-}
-
-.oracle-session-host .session-conversation {
-  flex: 1;
-  min-height: 0;
-}
-
-.oracle-new-chat {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 12px;
-}
-
-.oracle-new-chat-spacer {
-  flex: 1 1 0;
-  min-height: 0;
-}
-
-.oracle-new-chat-composer {
-  display: flex;
-  flex-direction: column;
-  flex-shrink: 0;
+  align-items: center;
+  align-self: flex-start;
   gap: 8px;
+  padding: 9px 14px;
+  border: 1px solid var(--oracle-edge);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.oracle-flyout[data-align="right"] :is(.oracle-loading, .oracle-session-host > p) {
+  align-self: flex-end;
+}
+
+/* The transcript gives up its height long before the footer does. */
+.oracle-session-host .session-body {
+  flex: 0 1000 auto;
+}
+
+.oracle-session-host .session-body:has(+ .session-footer .session-pending) {
+  min-height: 32px;
+}
+
+/* Bubbles fade out as they rise to the top, and just above the composer. A small chat
+   keeps most of its height unfaded. The scrollbar goes. */
+.oracle-session-host .session-scroll {
+  gap: 10px;
+  padding: 6px 10px 18px;
+  scrollbar-gutter: auto;
+  scrollbar-width: none;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 min(var(--oracle-fade, 0px), 35%),
+    #000 calc(100% - 14px),
+    transparent
+  );
+}
+
+.oracle-session-host .session-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* The auto-resume message is a bare status line, so it gets its card here. */
+.oracle-session-host .session-scroll > [role="status"]:not([class]) {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  align-self: flex-start;
+  gap: 8px;
+  box-sizing: border-box;
+  max-width: 92%;
+  padding: 11px 15px;
+  border: 1px solid var(--oracle-edge);
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: var(--oracle-shadow);
+}
+
+.oracle-session-host .session-scroll > [role="status"]:not([class]) > p {
+  margin: 0;
+}
+
+.oracle-session-host .conversation {
+  gap: 20px;
+}
+
+.oracle-session-host .conversation-turn {
+  gap: 8px;
+}
+
+.oracle-session-host .conversation-turn > .message,
+.oracle-session-host .turn-work > :nth-child(2) {
+  align-self: stretch;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 11px 15px;
+  border: 1px solid var(--oracle-edge);
+  border-radius: 20px 20px 20px 6px;
+  background: var(--oracle-bubble);
+  box-shadow: var(--oracle-shadow);
+}
+
+.oracle-session-host .message-user,
+.oracle-session-host .conversation-turn > .message-user {
+  align-self: stretch;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: none;
+  margin-bottom: 0;
+  padding: 9px 14px;
+  border: 1px solid var(--oracle-edge);
+  border-radius: 20px 20px 6px;
+  background: var(--oracle-mine);
+}
+
+/* Keeps the copy button at the bubble's right edge. */
+.oracle-session-host .prompt-content .prose {
+  flex: 1;
+}
+
+/* New bubbles pop out from the side they're said on (lib/chatMotion.ts). */
+.oracle-session-host .conversation-turn > .message {
+  transform-origin: 0 100%;
+}
+
+.oracle-session-host .conversation-turn > .message-user {
+  transform-origin: 100% 100%;
+}
+
+/* A reply starts as a small bubble of typing dots, which widens as its first words come. */
+.oracle-session-host .conversation-turn > .chat-reply {
+  overflow: clip;
+  transition: width 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.oracle-session-host .conversation-turn > .chat-reply[data-waiting] {
+  align-self: flex-start;
+  width: 62px;
+}
+
+/* The text keeps its final width meanwhile, so its lines don't reflow. */
+.oracle-session-host .conversation-turn {
+  container-type: inline-size;
+}
+
+.chat-reply-text {
+  box-sizing: border-box;
+  width: calc(100cqw - 32px);
+}
+
+.chat-dots {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 1.5em;
+}
+
+.chat-dots > span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.35;
+  animation: chat-dot 1.3s ease-in-out infinite;
+}
+
+.chat-dots > span:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.chat-dots > span:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@keyframes chat-dot {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+
+  30% {
+    opacity: 0.9;
+    transform: translateY(-4px);
+  }
+}
+
+/* Words fade in as they're typed, and so do parts that have no words of their own. */
+.typed-word,
+.prose-typed :is(li, hr, blockquote, code, a, button, .prose-code-block, .prose-table-wrap, tr),
+.chat-reply-text > .reply-actions,
+.oracle-session-host .turn-work > :nth-child(2) {
+  animation: typed-in 0.32s ease-out backwards;
+}
+
+@keyframes typed-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oracle-session-host .conversation-turn > .chat-reply {
+    transition: none;
+  }
+
+  .chat-dots > span,
+  .typed-word,
+  .prose-typed *,
+  .chat-reply-text > .reply-actions,
+  .oracle-session-host .turn-work > :nth-child(2) {
+    animation: none;
+  }
+}
+
+/* "Worked for…" is a full-width bar; dates and the session's context are small pills. */
+.oracle-session-host .turn-work {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+}
+
+.oracle-session-host .turn-work > :first-child,
+.oracle-session-host :is(.session-context, .turn-date, .turn-finished) {
+  align-self: flex-start;
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  padding: 1px 11px;
+  border: 1px solid var(--oracle-edge);
+  border-radius: 14px;
+  background: var(--oracle-bubble);
+  box-shadow: var(--oracle-shadow);
+}
+
+.oracle-session-host .turn-work > :first-child {
+  align-self: stretch;
+  width: 100%;
+}
+
+.oracle-session-host .turn-date {
+  align-self: center;
+  color: var(--text-muted);
+}
+
+.oracle-session-host .session-context pre {
+  margin: 0 0 8px;
+}
+
+.oracle-session-host .turn-work .transcript {
+  padding: 0;
+}
+
+.oracle-session-host .turn-work .transcript-tool-calls {
+  padding-left: 18px;
+}
+
+/* Everything in the footer floats too. The footer doesn't clip, so the composer keeps its shadow
+   and its file and command menu can open over the transcript. Instead its parts are sized from
+   the flyout's height (--oracle-height, set in OracleOverlay.tsx) to fit the smallest chat: the
+   queue and approval shrink and scroll, and a long draft scrolls sooner. */
+.oracle-session-host .session-footer {
+  z-index: 2;
+  flex: 0 1 auto;
+  gap: 8px;
+  min-height: 0;
+  max-height: none;
+  padding: 0 10px 10px;
+  overflow: visible;
+  background: transparent;
+}
+
+.oracle-session-host .session-footer > :not(.session-pending, .queued-messages) {
+  flex: none;
+}
+
+/* Room for an approval's title and answers, after the 192px everything else needs at least. */
+.oracle-session-host .session-pending {
+  min-height: clamp(0px, calc(var(--oracle-height) - 192px), 120px);
+  border-radius: 16px;
+  box-shadow: var(--oracle-shadow);
+}
+
+.oracle-session-host .session-pending > .approval {
+  border-radius: 16px;
+}
+
+/* All three answers fit on one row at the smallest size, leaving room for the command. */
+.oracle-session-host .approval-actions {
+  gap: 4px;
+}
+
+.oracle-session-host .approval-actions button {
+  padding-inline: 6px;
+}
+
+.oracle-session-host .queued-messages {
+  flex: 0 1000 auto;
+  min-height: 0;
+  max-height: min(132px, calc(var(--oracle-height) * 0.22));
+  margin: 0;
+  overflow-y: auto;
+}
+
+.oracle-session-host .queued-message {
+  flex: none;
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.oracle-flyout .composer {
+  border-color: var(--oracle-edge);
+  border-radius: 22px;
+  /* A little less clear than the buttons, to keep small text readable over the chat's shadow. */
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  box-shadow: var(--oracle-shine), var(--oracle-shadow);
+  -webkit-backdrop-filter: blur(14px) saturate(1.6);
+  backdrop-filter: blur(14px) saturate(1.6);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .oracle-flyout .composer {
+    background: var(--surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* A suggested follow-up's keys go between the buttons, so the composer keeps its size. */
+.oracle-flyout .composer .composer-hint {
+  position: absolute;
+  top: calc(100% + 16px);
+  right: 44px;
+  left: 44px;
+  margin: 0;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* At the usual size a draft still grows to its eight lines. */
+.oracle-flyout .composer textarea {
+  max-height: calc(var(--oracle-height) * 0.28);
+}
+
+.oracle-session-host .session-pending ~ .composer textarea {
+  max-height: calc(var(--oracle-height) * 0.15);
+}
+
+/* Attached files scroll once they'd crowd out the draft or push the composer off the chat. */
+.oracle-flyout .session-files {
+  max-height: max(28px, calc(var(--oracle-height) * 0.16));
+  overflow-y: auto;
+}
+
+/* Under Dingus near the top of the window, a new chat has no room for the menu above it. */
+.oracle-flyout[data-placement="below"] .oracle-new-chat .prompt-completions {
+  top: 100%;
+  bottom: auto;
+}
+
+.oracle-memory {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  margin: 0 10px 10px;
+  padding: 14px;
+  overflow-y: auto;
+  border: 1px solid var(--oracle-edge);
+  border-radius: 20px;
+  background: var(--surface);
+  box-shadow: var(--oracle-shadow);
 }
 
 .oracle-resize-handle {
@@ -15005,64 +16144,234 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-resize-n {
   top: 0;
-  right: 12px;
-  left: 12px;
-  height: 6px;
+  right: 18px;
+  left: 18px;
+  height: 8px;
   cursor: ns-resize;
 }
 
 .oracle-resize-s {
-  right: 12px;
+  right: 18px;
   bottom: 0;
-  left: 12px;
-  height: 6px;
+  left: 18px;
+  height: 8px;
   cursor: ns-resize;
 }
 
 .oracle-resize-e {
-  top: 12px;
+  top: 18px;
   right: 0;
-  bottom: 12px;
-  width: 6px;
+  bottom: 18px;
+  width: 8px;
   cursor: ew-resize;
 }
 
 .oracle-resize-w {
-  top: 12px;
-  bottom: 12px;
+  top: 18px;
+  bottom: 18px;
   left: 0;
-  width: 6px;
+  width: 8px;
   cursor: ew-resize;
 }
 
 .oracle-resize-ne {
   top: 0;
   right: 0;
-  width: 14px;
-  height: 14px;
   cursor: nesw-resize;
 }
 
 .oracle-resize-nw {
   top: 0;
   left: 0;
-  width: 14px;
-  height: 14px;
   cursor: nwse-resize;
 }
 
 .oracle-resize-se {
   right: 0;
   bottom: 0;
-  width: 14px;
-  height: 14px;
   cursor: nwse-resize;
 }
 
 .oracle-resize-sw {
   bottom: 0;
   left: 0;
-  width: 14px;
-  height: 14px;
   cursor: nesw-resize;
+}
+
+/* A chat shorter than its box only changes width. */
+.oracle-resize-handle[data-fixed-height] {
+  cursor: ew-resize;
+}
+
+:is(.oracle-resize-n, .oracle-resize-s)[data-fixed-height] {
+  cursor: default;
+}
+
+/* The free corner shows a small diagonal grip while the chat is pointed at, so resizing is
+   discoverable. */
+.oracle-resize-corner {
+  width: 18px;
+  height: 18px;
+}
+
+.oracle-resize-corner::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  background: linear-gradient(
+    var(--oracle-grip-angle),
+    transparent 0 45%,
+    var(--text-muted) 45% 52%,
+    transparent 52% 68%,
+    var(--text-muted) 68% 75%,
+    transparent 75%
+  );
+}
+
+.oracle-flyout-content:hover .oracle-resize-corner::after {
+  opacity: 0.45;
+}
+
+.oracle-flyout-content .oracle-resize-corner:hover::after {
+  opacity: 1;
+}
+
+.oracle-resize-se.oracle-resize-corner::after {
+  --oracle-grip-angle: 135deg;
+}
+
+.oracle-resize-sw.oracle-resize-corner::after {
+  --oracle-grip-angle: 225deg;
+}
+
+.oracle-resize-ne.oracle-resize-corner::after {
+  --oracle-grip-angle: 45deg;
+}
+
+.oracle-resize-nw.oracle-resize-corner::after {
+  --oracle-grip-angle: 315deg;
+}
+
+/* The setup agent's open approval, answered from the Design tab. Capped so a long command or
+   several cards scroll inside it (.session-pending scrolls) rather than squeezing the page. */
+.preview-approvals {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 60%;
+  padding: 12px;
+}
+
+.server-table {
+  table-layout: fixed;
+}
+
+.server-table td {
+  padding: 6px 8px;
+  vertical-align: middle;
+}
+
+.server-table td > *,
+.server-table td input {
+  width: 100%;
+  min-width: 0;
+}
+
+.server-table th {
+  padding: 9px 8px;
+}
+
+.server-table th:first-child {
+  width: 20%;
+}
+
+.server-table th:last-child {
+  width: 44px;
+}
+
+/* ---- Design servers -------------------------------------------------------- */
+
+.server-switch {
+  display: inline-flex;
+  max-width: 10rem;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-faint);
+  opacity: 0.6;
+}
+
+.server-dot[data-state="running"] {
+  background: var(--done);
+  opacity: 1;
+}
+
+.server-dot[data-state="starting"] {
+  background: var(--done);
+  opacity: 1;
+  animation: server-dot-pulse 1.2s ease-in-out infinite;
+}
+
+.server-dot[data-state="cleanup_required"] {
+  background: var(--danger);
+  opacity: 1;
+}
+
+@keyframes server-dot-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .server-dot[data-state="starting"] {
+    animation: none;
+  }
+}
+
+.server-list {
+  width: min(100%, 720px);
+  color: var(--text);
+  text-align: left;
+}
+
+.server-list tr[aria-current="true"] .server-list-name {
+  font-weight: 600;
+}
+
+.server-list td:first-child {
+  white-space: nowrap;
+}
+
+.server-list-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.server-list-command {
+  max-width: 320px;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-list td:last-child {
+  width: 1%;
+  text-align: right;
 }

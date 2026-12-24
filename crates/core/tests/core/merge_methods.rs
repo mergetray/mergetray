@@ -2,6 +2,7 @@
 //! one you picked for that repository.
 
 use mergetray_core::pulls::MergeMethods;
+use mergetray_core::readiness::RuleId;
 
 use super::*;
 
@@ -134,6 +135,198 @@ fn merging_refuses_to_leave_local_work_behind_unless_told_to() {
     let _merged = h.dispatch(merge(true)).unwrap();
     assert_eq!(h.github.merges.lock().unwrap().len(), 1);
     assert_eq!(h.github.merges.lock().unwrap()[0].0, number);
+}
+
+/// Has GitHub report `head` for the pull request, then refreshes it.
+fn report_head(h: &Harness, stream: StreamId, head: &str) {
+    let pull = h.detail(stream).pull_request.unwrap();
+    h.github
+        .update_pull_request(pull.snapshot.number, |pr| head.clone_into(&mut pr.head_sha));
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull.id,
+        })
+        .unwrap();
+}
+
+fn is_pending(detail: &StreamDetail, rule: RuleId) -> bool {
+    detail
+        .summary
+        .status
+        .pending_actions
+        .iter()
+        .any(|action| action.rule == rule)
+}
+
+fn can_merge(detail: &StreamDetail) -> bool {
+    detail
+        .summary
+        .status
+        .pull_request
+        .as_ref()
+        .unwrap()
+        .can_merge
+}
+
+fn push(h: &Harness, stream: StreamId) {
+    let _pushed = h
+        .dispatch(Action::PushPullRequest { stream_id: stream })
+        .unwrap();
+}
+
+fn merge_error(h: &Harness, stream: StreamId, leave_local_work: bool) -> String {
+    let refused = ApiError::from(
+        h.dispatch(Action::MergePullRequest {
+            stream_id: stream,
+            method: None,
+            leave_local_work,
+            when_ready: true,
+        })
+        .unwrap_err(),
+    );
+    assert_eq!(refused.kind, ApiErrorKind::Invalid);
+    let [logged] = h.core.action_log(1).unwrap().try_into().unwrap();
+    assert_eq!(logged.kind, "merge_pull_request");
+    assert_eq!(logged.status, ActionStatus::Failed);
+    assert!(h.github.merges.lock().unwrap().is_empty());
+    assert!(h.github.auto_merges.lock().unwrap().is_empty());
+    refused.message
+}
+
+/// The old head's approval and checks say nothing about what was just pushed.
+#[test]
+fn merging_waits_until_github_reports_the_pushed_commit() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let (stream, number) = mergeable(&h, fixture.repository, "Lag");
+    let environment = h.environment(stream);
+    let worktree = Path::new(&environment.path);
+    let before = git_output(worktree, &["rev-parse", "HEAD"]);
+    report_head(&h, stream, &before);
+    let ready = h.detail(stream);
+    assert!(can_merge(&ready));
+    assert!(is_pending(&ready, RuleId::PrReadyToMerge));
+
+    let pushed = commit(worktree, "Fix");
+    push(&h, stream);
+
+    // GitHub still reports the approved, passing commit from before the push.
+    for detail in [
+        h.core.stream_detail_cached(stream).unwrap(),
+        h.detail(stream),
+    ] {
+        let snapshot = &detail.pull_request.as_ref().unwrap().snapshot;
+        assert_eq!(snapshot.head_sha, before);
+        assert!(!can_merge(&detail));
+        assert!(!is_pending(&detail, RuleId::PrReadyToMerge));
+        assert!(!is_pending(&detail, RuleId::PrPushNeeded));
+        assert!(is_pending(&detail, RuleId::PrMergeBlocked));
+    }
+    for leave_local_work in [false, true] {
+        let message = merge_error(&h, stream, leave_local_work);
+        assert!(message.contains("latest push"), "{message}");
+    }
+
+    report_head(&h, stream, &pushed);
+    let caught_up = h.detail(stream);
+    assert!(can_merge(&caught_up));
+    assert!(is_pending(&caught_up, RuleId::PrReadyToMerge));
+    let _merged = h
+        .dispatch(Action::MergePullRequest {
+            stream_id: stream,
+            method: None,
+            leave_local_work: false,
+            when_ready: false,
+        })
+        .unwrap();
+    assert_eq!(h.github.merges.lock().unwrap()[0].0, number);
+}
+
+/// Merging asks GitHub itself, so it doesn't wait for the next refresh to
+/// learn that the push arrived.
+#[test]
+fn merging_goes_ahead_once_github_has_the_push_even_before_a_refresh() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let (stream, number) = mergeable(&h, fixture.repository, "No refresh");
+    let environment = h.environment(stream);
+    let worktree = Path::new(&environment.path);
+    let before = git_output(worktree, &["rev-parse", "HEAD"]);
+    report_head(&h, stream, &before);
+    let pushed = commit(worktree, "Fix");
+    push(&h, stream);
+    let message = merge_error(&h, stream, false);
+    assert!(message.contains("latest push"), "{message}");
+
+    // GitHub catches up, and nothing here has refreshed since.
+    h.github
+        .update_pull_request(number, |pr| pushed.clone_into(&mut pr.head_sha));
+    let stored = h.core.stream_detail_cached(stream).unwrap();
+    assert_eq!(stored.pull_request.unwrap().snapshot.head_sha, before);
+    let _merged = h
+        .dispatch(Action::MergePullRequest {
+            stream_id: stream,
+            method: None,
+            leave_local_work: false,
+            when_ready: false,
+        })
+        .unwrap();
+    assert_eq!(h.github.merges.lock().unwrap()[0].0, number);
+    let merged = h.core.stream_detail_cached(stream).unwrap();
+    assert_eq!(merged.pull_request.unwrap().snapshot.head_sha, pushed);
+}
+
+#[test]
+fn a_push_is_forgotten_once_github_reports_it_or_never_does() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let (stream, _number) = mergeable(&h, fixture.repository, "Reset");
+    let environment = h.environment(stream);
+    let worktree = Path::new(&environment.path);
+    let before = git_output(worktree, &["rev-parse", "HEAD"]);
+    report_head(&h, stream, &before);
+    let pushed = commit(worktree, "Fix");
+    push(&h, stream);
+    report_head(&h, stream, &pushed);
+    assert!(can_merge(&h.detail(stream)));
+
+    // Someone resets the branch on GitHub: the fix is only here again.
+    report_head(&h, stream, &before);
+    assert!(is_pending(&h.detail(stream), RuleId::PrPushNeeded));
+    let message = merge_error(&h, stream, false);
+    assert!(message.contains("not pushed"), "{message}");
+
+    // Pushed again, but GitHub never reports it: stop waiting for it.
+    push(&h, stream);
+    assert!(!is_pending(&h.detail(stream), RuleId::PrPushNeeded));
+    h.clock.advance_millis(10 * 60_000);
+    assert!(is_pending(&h.detail(stream), RuleId::PrPushNeeded));
+}
+
+#[test]
+fn github_can_report_an_earlier_push_while_a_later_one_is_on_its_way() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let (stream, _number) = mergeable(&h, fixture.repository, "Two pushes");
+    let environment = h.environment(stream);
+    let worktree = Path::new(&environment.path);
+    let before = git_output(worktree, &["rev-parse", "HEAD"]);
+    report_head(&h, stream, &before);
+    let first = commit(worktree, "First");
+    push(&h, stream);
+    let second = commit(worktree, "Second");
+    push(&h, stream);
+
+    for reported in [&before, &first] {
+        report_head(&h, stream, reported);
+        assert!(!is_pending(&h.detail(stream), RuleId::PrPushNeeded));
+        let message = merge_error(&h, stream, false);
+        assert!(message.contains("latest push"), "{message}");
+    }
+    report_head(&h, stream, &second);
+    let caught_up = h.detail(stream);
+    assert!(!is_pending(&caught_up, RuleId::PrPushNeeded));
+    assert!(can_merge(&caught_up));
 }
 
 #[test]

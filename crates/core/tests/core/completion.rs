@@ -217,14 +217,14 @@ fn codex_repository_trust_enforces_thread_config_and_skill_discovery() {
 
 #[test]
 fn prompt_commands_without_a_folder_use_private_tempdir_not_shared_tmp() {
-    use std::os::unix::fs::PermissionsExt;
+    use mergetray_core::test_support::write_executable;
 
     let probe_dir = tempfile::tempdir().unwrap();
     let claude_log = probe_dir.path().join("claude.log");
     let pi_log = probe_dir.path().join("pi.log");
     let fake_claude = probe_dir.path().join("claude");
     let fake_pi = probe_dir.path().join("pi");
-    std::fs::write(
+    write_executable(
         &fake_claude,
         format!(
             r#"#!/bin/sh
@@ -236,8 +236,7 @@ printf '{{"type":"control_response","response":{{"subtype":"success","request_id
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(
+    write_executable(
         &fake_pi,
         format!(
             r#"#!/bin/sh
@@ -249,7 +248,6 @@ printf '{{"type":"response","id":"get_commands","success":true,"data":{{"command
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let mut deps = deps(
@@ -270,6 +268,7 @@ printf '{{"type":"response","id":"get_commands","success":true,"data":{{"command
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()

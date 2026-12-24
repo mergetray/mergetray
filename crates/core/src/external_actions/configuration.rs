@@ -309,8 +309,19 @@ fn dispatch_action(core: &Core, actor: Actor, action: Action) -> Result<Value, C
     if let Actor::Agent { session_id } = actor {
         match core.dispatch(actor, action.clone()) {
             Err(CoreError::WorkflowApprovalRequired(_)) => {
-                let approval_id = core.request_workflow_change(session_id, &action)?;
-                return Ok(json!({"status": "approval_required", "approvalId": approval_id}));
+                let proposal = core.request_workflow_change(session_id, &action)?;
+                let mut payload = json!({
+                    "status": "approval_required",
+                    "approvalId": proposal.approval_id,
+                    "reason": proposal.reason,
+                    "message": "This change has not been applied yet. Summarize the proposed changes and ask the person to approve the pending request in MergeTray.",
+                });
+                if let Some(summary) = proposal.summary
+                    && let Value::Object(object) = &mut payload
+                {
+                    let _previous = object.insert("summary".to_owned(), Value::String(summary));
+                }
+                return Ok(payload);
             }
             result => return Ok(serde_json::to_value(result?)?),
         }
