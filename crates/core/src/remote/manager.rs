@@ -1169,6 +1169,7 @@ fn cached_response_for(request: &Request, cache: &HostCache) -> Option<Response>
         | Request::SessionImage { .. }
         | Request::PullRequestAvatar { .. }
         | Request::CommentImage { .. }
+        | Request::AttachedImage { .. }
         | Request::SessionFilePath { .. }
         | Request::ContextImage { .. }
         | Request::SessionDetail { .. }
@@ -1230,6 +1231,7 @@ fn update_cache_from_response(entry: &HostEntry, response: &Response) {
         | Response::SessionImage(_)
         | Response::PullRequestAvatar(_)
         | Response::CommentImage(_)
+        | Response::AttachedImage(_)
         | Response::SessionFilePath(_)
         | Response::ContextImage(_)
         | Response::SessionDetail(_)

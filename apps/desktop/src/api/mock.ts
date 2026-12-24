@@ -8512,6 +8512,11 @@ export const mockBackend: Backend = {
       const name = url.split("/").pop() ?? url;
       return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="491" height="120"><rect width="491" height="120" rx="8" fill="#2e3440"/><text x="245" y="66" font-family="monospace" font-size="16" text-anchor="middle" fill="#d8dee9">${name.replace(/[<>&"]/g, "")}</text></svg>`)}`;
     }),
+  attachedImage: (path) =>
+    delay(() => {
+      const name = path.split("/").pop() ?? path;
+      return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="750"><rect width="1200" height="750" fill="#d8dee9"/><circle cx="600" cy="300" r="150" fill="#5e81ac"/><text x="600" y="560" font-family="sans-serif" font-size="48" text-anchor="middle" fill="#4c566a">${name.replace(/[<>&"]/g, "")}</text></svg>`)}`;
+    }),
   sessionImage: () =>
     Promise.resolve(
       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZYkAAAAASUVORK5CYII=",
