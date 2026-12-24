@@ -1,0 +1,893 @@
+:root {
+  --bg: #0e0d0c;
+  --surface: #141416;
+  --surface-muted: #1c1c1f;
+  --border: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.17);
+  --text: #f5f1ea;
+  --text-muted: #a69f96;
+  --accent: #f47a1f;
+  --gold: #fbbf24;
+  --violet: #a78bfa;
+
+  /* Authentic MergeTray Oracle dark-mode tokens from apps/desktop/src/styles.css */
+  --oracle-bubble: #1c1c1f;
+  --oracle-mine: color-mix(in srgb, #8433f5 36%, #141416);
+  --oracle-edge: rgba(236, 236, 239, 0.15);
+  --oracle-shadow: 0 2px 6px rgba(0, 0, 0, 0.36), 0 8px 24px rgba(0, 0, 0, 0.45);
+  --oracle-glass: rgba(20, 20, 22, 0.62);
+  --oracle-composer-glass: rgba(20, 20, 22, 0.78);
+  --oracle-shine: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+#stage {
+  position: relative;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+/* ================= CLEAN STUDIO BACKGROUND ================= */
+.bg-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.bg-dots {
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(circle, rgba(255, 248, 238, 0.07) 1.2px, transparent 1.5px);
+  background-size: 28px 28px;
+  mask-image: radial-gradient(ellipse 75% 70% at 50% 50%, #000 10%, transparent 88%);
+}
+
+.bg-glow {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(150px);
+}
+
+.bg-glow-violet {
+  width: 1020px;
+  height: 1020px;
+  left: 450px;
+  top: 90px;
+  background: radial-gradient(circle, rgba(139, 92, 246, 0.28) 0%, transparent 70%);
+  opacity: 0.7;
+}
+
+.bg-glow-amber {
+  width: 960px;
+  height: 960px;
+  right: 120px;
+  bottom: -180px;
+  background: radial-gradient(circle, rgba(244, 122, 31, 0.24) 0%, transparent 70%);
+  opacity: 0.5;
+}
+
+/* ================= SCENES ================= */
+.scene {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 10;
+}
+
+/* ================= CLEAN EDITORIAL TYPE (ZERO CLIPPING) ================= */
+.center-top {
+  position: absolute;
+  top: 86px;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.meet-small {
+  font-size: 46px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--text-muted);
+  margin-bottom: 0;
+}
+
+/* Generous line-height & horizontal/bottom padding prevents Chromium background-clip from ever clipping g descenders or trailing periods */
+.giant-title {
+  font-size: 138px;
+  font-weight: 800;
+  line-height: 1.18;
+  letter-spacing: -0.04em;
+  padding: 0 0.14em 0.14em;
+  margin-top: -0.06em;
+  margin-bottom: -0.14em;
+  background: linear-gradient(180deg, #ffffff 15%, #ded5c8 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.big-title {
+  font-size: 92px;
+  font-weight: 800;
+  line-height: 1.08;
+  letter-spacing: -0.038em;
+  padding: 0 0.08em 0.08em;
+  color: #ffffff;
+}
+
+.accent-gold {
+  color: var(--gold);
+}
+
+#who-line-1,
+#who-line-2 {
+  position: absolute;
+  top: 24px;
+  left: 0;
+  right: 0;
+  text-align: center;
+}
+
+/* ================= APP SCENES (ASK & PLACE) ================= */
+.app-caption-wrap {
+  position: absolute;
+  top: 52px;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  z-index: 25;
+}
+
+.app-caption {
+  font-size: 66px;
+  font-weight: 800;
+  letter-spacing: -0.038em;
+  line-height: 1.12;
+  padding: 0 0.08em;
+  color: #ffffff;
+  text-align: center;
+}
+
+.app-caption.is-gold {
+  color: var(--gold);
+}
+
+.mt-window {
+  position: absolute;
+  left: 120px;
+  top: 176px;
+  width: 1680px;
+  height: 836px;
+  border-radius: 20px;
+  background: #0c0c0e;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 36px 96px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.mt-titlebar {
+  height: 44px;
+  background: #141416;
+  border-bottom: 1px solid #26262a;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 18px;
+  flex: none;
+}
+
+.traffic-lights {
+  display: flex;
+  gap: 8px;
+}
+
+.tl {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+.tl-red { background: #ff5f57; }
+.tl-yellow { background: #febc2e; }
+.tl-green { background: #28c840; }
+
+.mt-titlebar-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #8f8f99;
+}
+
+.mt-body {
+  position: relative;
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+}
+
+.mt-dock-slot {
+  width: 0px;
+  flex: none;
+  background: #131316;
+}
+.mt-dock-slot-left {
+  border-right: 1px solid transparent;
+}
+.mt-dock-slot-left.open {
+  border-right-color: #27272c;
+}
+.mt-dock-slot-right {
+  border-left: 1px solid transparent;
+}
+.mt-dock-slot-right.open {
+  border-left-color: #27272c;
+}
+
+.mt-sidebar {
+  width: 380px;
+  flex: none;
+  background: #111114;
+  border-right: 1px solid #252529;
+  padding: 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mt-sb-heading {
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #7c7c86;
+  padding: 4px 12px 6px;
+}
+
+.mt-sb-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 2px solid transparent;
+}
+
+.mt-sb-active {
+  background: #1c1c21;
+}
+
+.mt-sb-new {
+  display: none;
+  background: rgba(251, 191, 36, 0.12);
+  border-color: var(--gold);
+  box-shadow: 0 0 28px rgba(251, 191, 36, 0.25);
+}
+
+.mt-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-top: 7px;
+  flex: none;
+}
+
+.dot-amber { background: #f59e0b; }
+.dot-blue { background: #60a5fa; box-shadow: 0 0 10px rgba(96, 165, 250, 0.7); }
+.dot-green { background: #4ade80; }
+
+.mt-sb-title {
+  font-size: 17px;
+  font-weight: 650;
+  color: #f0f0f4;
+  line-height: 1.3;
+}
+
+.mt-sb-meta {
+  font-size: 14px;
+  color: #8d8d98;
+  margin-top: 2px;
+}
+
+.mt-main {
+  flex: 1;
+  min-width: 0;
+  background: #0c0c0e;
+  padding: 32px 38px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.mt-stream-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.mt-stream-title {
+  font-size: 28px;
+  font-weight: 700;
+  color: #f4f4f6;
+  letter-spacing: -0.02em;
+}
+
+.mt-btn-primary {
+  padding: 10px 20px;
+  border-radius: 10px;
+  background: #ececef;
+  color: #141416;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.mt-tabs {
+  display: flex;
+  gap: 22px;
+  border-bottom: 1px solid #242428;
+  padding-bottom: 10px;
+}
+
+.mt-tab {
+  font-size: 16px;
+  font-weight: 600;
+  color: #7e7e88;
+}
+
+.mt-tab-active {
+  color: #ffffff;
+  position: relative;
+}
+
+.mt-tab-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -11px;
+  height: 2px;
+  background: var(--accent);
+}
+
+.mt-code-box {
+  background: #131317;
+  border: 1px solid #25252b;
+  border-radius: 14px;
+  padding: 20px 22px;
+  font-family: var(--font-mono);
+  font-size: 16px;
+  line-height: 1.7;
+  color: #cfcfd8;
+  max-width: 780px;
+}
+
+.code-line {
+  padding: 2px 10px;
+  border-radius: 5px;
+  white-space: pre;
+}
+.cl-num { color: #5a5a66; margin-right: 14px; }
+.cl-kw { color: #c084fc; }
+.code-add { background: rgba(46, 160, 67, 0.16); color: #86efac; }
+
+.mt-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(9, 9, 11, 0.7);
+  backdrop-filter: blur(14px);
+  opacity: 0;
+  z-index: 20;
+}
+
+/* ================= AUTHENTIC MERGETRAY FLOATING DINGUS CHAT ================= */
+.oracle-flyout {
+  position: absolute;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  background: transparent;
+  overflow: visible;
+  opacity: 0;
+}
+
+/* Soft blurred backdrop behind floating bubbles (exact .oracle-flyout-content::before effect) */
+.of-shade {
+  position: absolute;
+  inset: 40px -18px 82px -18px;
+  border-radius: 44px;
+  background: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.58) 42%, rgba(0, 0, 0, 0.68) 100%);
+  filter: blur(26px);
+  z-index: 0;
+  pointer-events: none;
+}
+
+.oracle-flyout.is-anchored .of-shade {
+  display: none;
+}
+
+.of-body {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 14px;
+  padding: 18px 18px 16px;
+}
+
+.of-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+/* Real MergeTray Dingus bubbles: crisp 1px edge, deep shadow, asymmetric speech-bubble tails */
+.of-bubble {
+  padding: 15px 20px;
+  border: 1px solid var(--oracle-edge);
+  box-shadow: var(--oracle-shadow);
+  font-size: 20px;
+  line-height: 1.46;
+  color: #ececef;
+  display: none;
+}
+
+/* User bubble = purple-tinted with bottom-right tail */
+.of-bubble-user {
+  align-self: flex-end;
+  max-width: 88%;
+  border-radius: 22px 22px 6px 22px;
+  background: var(--oracle-mine);
+  font-weight: 500;
+  color: #f6f3ff;
+}
+
+/* Dingus reply bubble = dark muted surface with bottom-left tail */
+.of-bubble-dingus {
+  align-self: flex-start;
+  width: 100%;
+  border-radius: 22px 22px 22px 6px;
+  background: var(--oracle-bubble);
+  color: #ececef;
+}
+
+.of-bubble-dots {
+  width: 78px;
+  padding: 15px 18px;
+}
+
+.typing-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 22px;
+}
+
+.typing-dots > span {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #adadb6;
+}
+
+.of-list {
+  margin-top: 8px;
+  padding-left: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+/* Real MergeTray frosted glass composer */
+.of-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 12px 18px;
+  border-radius: 22px;
+  border: 1px solid var(--oracle-edge);
+  background: var(--oracle-composer-glass);
+  box-shadow: var(--oracle-shine), var(--oracle-shadow);
+  backdrop-filter: blur(16px) saturate(1.6);
+}
+
+.of-composer-row {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+}
+
+.of-input-text {
+  font-size: 19px;
+  color: #8b8b96;
+  white-space: nowrap;
+}
+
+.of-input-text.typing {
+  color: #f4f4f8;
+}
+
+.of-caret {
+  width: 2.5px;
+  height: 22px;
+  background: var(--violet);
+  margin-left: 2px;
+  opacity: 0;
+}
+
+.of-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.of-attach-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  color: #9e9ea8;
+  font-size: 20px;
+  font-weight: 500;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.of-send-btn {
+  padding: 7px 18px;
+  border-radius: 999px;
+  background: #ececef;
+  color: #161618;
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+/* Real MergeTray circular frosted glass control buttons beside Dingus at bottom */
+.of-controls {
+  position: relative;
+  z-index: 3;
+  height: 92px;
+  padding: 12px 18px 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.of-controls.align-right {
+  justify-content: flex-start;
+  padding-right: 118px;
+}
+
+.of-controls.align-left {
+  justify-content: flex-end;
+  padding-left: 118px;
+}
+
+.of-glass-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  border: 1px solid var(--oracle-edge);
+  background: var(--oracle-glass);
+  color: #dcdce2;
+  box-shadow: var(--oracle-shine), var(--oracle-shadow);
+  backdrop-filter: blur(14px) saturate(1.6);
+  display: grid;
+  place-items: center;
+}
+
+.of-glass-btn.of-glass-active,
+.of-glass-btn.active {
+  background: color-mix(in srgb, var(--oracle-mine) 88%, transparent);
+  color: #ffffff;
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+/* ================= SCENE 4: BRAIN & SETTINGS ================= */
+.brain-top {
+  position: absolute;
+  top: 86px;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+}
+
+.brain-agent-word {
+  font-size: 112px;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1.12;
+  padding: 0 0.1em;
+  color: var(--violet);
+  text-shadow: 0 0 60px rgba(167, 139, 250, 0.38);
+}
+
+.settings-card {
+  position: absolute;
+  left: 50%;
+  top: 348px;
+  transform: translateX(-50%);
+  width: 1080px;
+  border-radius: 26px;
+  background: #16161a;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 36px 96px rgba(0, 0, 0, 0.65);
+  padding: 40px 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 30px;
+  opacity: 0;
+}
+
+.set-field {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  margin: -16px -18px;
+  border-radius: 18px;
+  border: 2px solid transparent;
+}
+
+.set-field.highlight {
+  background: rgba(139, 92, 246, 0.12);
+  border-color: rgba(167, 139, 250, 0.72);
+  box-shadow: 0 0 36px rgba(139, 92, 246, 0.22);
+}
+
+.set-label {
+  font-size: 19px;
+  font-weight: 650;
+  color: #b4b4c0;
+}
+
+.set-select {
+  height: 68px;
+  padding: 0 24px;
+  border-radius: 14px;
+  background: #101014;
+  border: 1px solid #35353f;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 26px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.set-chev {
+  color: #888894;
+}
+
+.set-dropdown {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  top: 120px;
+  z-index: 30;
+  background: #1e1e25;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 16px;
+  padding: 8px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.78);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  opacity: 0;
+}
+
+.dd-opt {
+  padding: 14px 18px;
+  border-radius: 10px;
+  font-size: 23px;
+  font-weight: 650;
+  color: #d4d4df;
+}
+
+.dd-opt.selected {
+  background: var(--accent);
+  color: #160c05;
+}
+
+.set-row-2 {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 32px;
+}
+
+/* ================= SCENE 6: ⌘D POOF ================= */
+.hide-top {
+  position: absolute;
+  top: 96px;
+  left: 0;
+  right: 0;
+  text-align: center;
+}
+
+.big-keys {
+  position: absolute;
+  left: 50%;
+  top: 264px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 28px;
+}
+
+.big-key {
+  width: 148px;
+  height: 148px;
+  border-radius: 30px;
+  background: linear-gradient(180deg, #2b2928, #1c1a19);
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 14px 0 #100f0e, 0 24px 50px rgba(0, 0, 0, 0.55);
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 76px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.big-key.pressed {
+  background: linear-gradient(180deg, #fbbf24, #f47a1f);
+  border-color: #fde68a;
+  color: #180c04;
+  box-shadow: 0 3px 0 #9a3412, 0 12px 36px rgba(244, 122, 31, 0.45);
+  transform: translateY(11px) scale(0.96);
+}
+
+/* ================= SCENE 7: OUTRO ================= */
+.end-top {
+  position: absolute;
+  top: 68px;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.end-bottom {
+  position: absolute;
+  bottom: 84px;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+}
+
+.end-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 38px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #160c05;
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  box-shadow: 0 10px 44px rgba(244, 122, 31, 0.45);
+}
+
+.end-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+}
+
+.end-sub {
+  font-size: 28px;
+  font-weight: 500;
+  color: var(--text-muted);
+  letter-spacing: -0.015em;
+}
+
+/* ================= LIVE 3D DINGUS ================= */
+#dingus-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  z-index: 30;
+  pointer-events: none;
+}
+
+#dingus-host {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -50%);
+}
+
+#dingus-host canvas {
+  display: block;
+}
+
+/* ================= MAGIC POOFS & SPARKLES ================= */
+#poof-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.promo-puff {
+  position: absolute;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(139, 92, 246, 0.78) 0%,
+    rgba(139, 92, 246, 0.3) 50%,
+    transparent 74%
+  );
+  filter: blur(9px);
+}
+
+.promo-sparkle {
+  position: absolute;
+  background: radial-gradient(circle, #fff7d6 0%, #fbbf24 46%, #f47a1f 100%);
+  clip-path: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%);
+}
+
+/* ================= CURSOR ================= */
+#cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 50;
+  pointer-events: none;
+  opacity: 0;
+  filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.55));
+}
+
+#cursor-ripple {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 2.5px solid var(--gold);
+  transform: translate(-50%, -50%) scale(0.2);
+  opacity: 0;
+}
