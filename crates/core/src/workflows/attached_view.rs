@@ -960,7 +960,7 @@ fn next_step_actions(
     };
     let mut steps: Vec<_> = own.into_iter().map(|action| (action, None)).collect();
     if steps.is_empty() {
-        steps = crate::readiness::step_buttons(&summary.readiness, &summary.unread_sources)
+        steps = crate::readiness::step_buttons(&summary.readiness)
             .into_iter()
             .map(|step| (step.action, step.unavailable))
             .collect();

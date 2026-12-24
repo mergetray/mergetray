@@ -1735,7 +1735,6 @@ fn populate_summary(
         None
     };
     facts.base_pull_request = base.map(|b| (b.snapshot.number, b.snapshot.state));
-    facts.unread_sources.clone_from(&summary.unread_sources);
     let mut status = crate::status::project(&facts, Some(catalog));
     status.lifecycle = crate::status::LifecycleStatus::of(&summary.stream);
     status.recently_finished = status
@@ -1787,7 +1786,6 @@ fn populate_summary(
         }
     }
     status.snooze = std::mem::take(&mut summary.status.snooze);
-    status.latest_unread_at = summary.status.latest_unread_at;
     status.set_read_sources(summary.unread_sources.clone());
     summary.status = status;
     summary.readiness = readiness;
@@ -1958,7 +1956,7 @@ fn base_summaries(
 ) -> Result<Vec<StreamSummary>, CoreError> {
     let local_device = crate::device::require_identity(conn)?;
     let origin_references = origin_references(conn, scope)?;
-    let mut unread_sources = crate::reading::timed_sources_by_stream(conn, scope, true)?;
+    let mut unread_sources = crate::reading::sources_by_stream(conn, scope, true)?;
     let scope = scope.map(serde_json::to_string).transpose()?;
     // Start the approval count at the partial pending index instead of probing it for every session.
     let mut statement = conn.prepare_cached(&format!(
@@ -2019,17 +2017,15 @@ fn base_summaries(
             waiting_to_post: readiness::WaitingToPost::default(),
             agent_review: None,
             base_pull_request: None,
-            unread_sources: Vec::new(),
+            awaiting_pr_comments: Vec::new(),
         };
         let unread = unread_sources.remove(&stream.id).unwrap_or_default();
-        let latest_unread_at = unread.iter().filter_map(|timed| timed.at).max();
         summaries.push(StreamSummary {
             device_id: stream.device_id.unwrap_or(local_device.id),
             device_name: local_device.name.clone(),
-            unread_sources: unread.into_iter().map(|timed| timed.source).collect(),
+            unread_sources: unread,
             status: crate::status::StreamStatus {
                 snooze: snooze.cloned().unwrap_or_default(),
-                latest_unread_at,
                 ..crate::status::project(&facts, None)
             },
             comment_wakes_at,
@@ -2113,6 +2109,7 @@ struct ReadinessInputs {
     workflow_results: HashMap<StreamId, Vec<readiness::WorkflowResultFact>>,
     attached_runs: HashMap<StreamId, crate::workflows::attached::RunActivity>,
     awaiting_comments: HashMap<StreamId, Vec<readiness::AwaitingComment>>,
+    awaiting_pr_comments: HashMap<StreamId, Vec<readiness::AwaitingPrComment>>,
     /// The agent's latest review posted to each stream's pull request.
     agent_reviews: HashMap<StreamId, readiness::AgentReviewFact>,
     /// Streams whose Workflow is at Planning.
@@ -2377,6 +2374,60 @@ fn awaiting_comments_by_stream(
     Ok(awaiting_comments)
 }
 
+/// Comments on each stream's open pull requests that are waiting for the person.
+fn awaiting_pr_comments_by_stream(
+    conn: &Connection,
+    pull_requests: &HashMap<StreamId, Vec<PullRequest>>,
+    scope: Option<&[StreamId]>,
+) -> Result<HashMap<StreamId, Vec<readiness::AwaitingPrComment>>, CoreError> {
+    if !pull_requests
+        .values()
+        .flatten()
+        .any(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Open)
+    {
+        return Ok(HashMap::new());
+    }
+    let scope_json = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope_json.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut dismissed: HashMap<(StreamId, u32), Vec<String>> = HashMap::new();
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT stream_id, number, comment_id FROM pull_request_comment_states
+         WHERE dismissed_at IS NOT NULL {filter}"
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(&scope_json), |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })? {
+        let (stream, number, comment) = row?;
+        dismissed.entry((stream, number)).or_default().push(comment);
+    }
+    let work_started = work_started_by_stream(conn, scope_json.as_deref())?;
+    let mut awaiting: HashMap<StreamId, Vec<readiness::AwaitingPrComment>> = HashMap::new();
+    for (stream, pulls) in pull_requests {
+        for pull in pulls {
+            let waiting = readiness::awaiting_pr_comments(
+                &pull.snapshot,
+                pull.created_at,
+                dismissed
+                    .get(&(*stream, pull.snapshot.number))
+                    .map_or(&[][..], Vec::as_slice),
+                work_started.get(stream).copied(),
+            );
+            if !waiting.is_empty() {
+                awaiting.entry(*stream).or_default().extend(waiting);
+            }
+        }
+    }
+    Ok(awaiting)
+}
+
 fn sessions_by_stream(
     conn: &Connection,
     scope: Option<&[StreamId]>,
@@ -2397,8 +2448,8 @@ fn sessions_by_stream(
                 AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
                     AND json_extract(i.item_json, '$.type') = 'agent_message' AND json_extract(i.item_json, '$.finalAnswer') = 1
                     AND NOT {workflow_owned_turn})
-                AND NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.stream_id = s.stream_id
-                    AND m.source = json_object('type', 'session_output', 'sessionId', s.id, 'turnId', t.turn_id))),
+                AND t.rowid > COALESCE((SELECT r.rowid FROM session_turns r
+                    WHERE r.session_id = s.id AND r.turn_id = s.reviewed_turn_id), 0)),
             EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = s.id
                 AND json_extract(i.item_json, '$.type') = 'file_change'),
             s.task, s.current_turn_id,
@@ -2497,6 +2548,7 @@ impl ReadinessInputs {
                 .push(pull_request);
         }
         let awaiting_comments = awaiting_comments_by_stream(conn, now, scope)?;
+        let awaiting_pr_comments = awaiting_pr_comments_by_stream(conn, &pull_requests, scope)?;
         let mut open_local_comments = HashMap::new();
         let comment_filter = if scope_json.is_some() {
             "AND stream_id IN (SELECT value FROM json_each(?1))"
@@ -2535,6 +2587,7 @@ impl ReadinessInputs {
             sessions,
             pull_requests,
             awaiting_comments,
+            awaiting_pr_comments,
             workflow_results: pending_workflow_results(conn, scope)?,
             attached_runs: crate::workflows::attached::activity(conn, scope)?,
             planning: crate::stream_workflow::planning(conn, scope)?,
@@ -2606,7 +2659,11 @@ impl ReadinessInputs {
                 .copied()
                 .unwrap_or_default(),
             base_pull_request: None,
-            unread_sources: Vec::new(),
+            awaiting_pr_comments: self
+                .awaiting_pr_comments
+                .get(&stream.id)
+                .cloned()
+                .unwrap_or_default(),
             open_work: self
                 .progress
                 .get(&stream.id)

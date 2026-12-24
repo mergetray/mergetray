@@ -619,6 +619,7 @@ function StreamViewContent({
         setSelectedSession({ kind: "latest" });
         break;
       case "pull_request":
+      case "pull_request_comment":
         showSection(`pr-${target.number}`, "pull-request");
         break;
       case "pull_requests":

@@ -1769,6 +1769,21 @@ function mockActions(
           action: { type: "review_workflow_run", runId: target.runId },
         },
       ];
+    case "pull_request_comment":
+      return [
+        { kind: "open_issue_comment", number: target.number, url: target.url },
+        {
+          kind: "run_action",
+          name: "Dismiss",
+          action: {
+            type: "set_pull_request_comment_state",
+            streamId,
+            number: target.number,
+            commentId: target.commentId,
+            dismissed: true,
+          },
+        },
+      ];
     case "issue_comment":
       return [
         ...workflows,
@@ -2741,9 +2756,7 @@ function mockStatus(stream: Stream): StreamStatus {
       sources.flatMap((source) => (source.type === "session_output" ? [source.sessionId] : [])),
     ),
   ];
-  const pending =
-    own.category === "needs_you" &&
-    !["session_finished", "agent_review_finished", "pr_merged"].includes(own.rule);
+  const pending = own.category === "needs_you" && own.rule !== "pr_merged";
   const requestReview = pr !== undefined && needsReviewRequest(pr);
   const pendingActions: StreamStatus["pendingActions"] = pending
     ? [
@@ -2873,7 +2886,6 @@ function mockStatus(stream: Stream): StreamStatus {
       involvement,
       snooze,
       lifecycle: { state: done ? "done" : "open", reason: null, changedAt: null, closedBy: null },
-      unreadSources: sources,
     }),
     lifecycle: {
       state: done ? "done" : "open",
@@ -2886,29 +2898,29 @@ function mockStatus(stream: Stream): StreamStatus {
       done && stream.closure !== null && stream.closure.closedAt > Date.now() - 7 * 86400000,
     involvement,
     involvementOverride,
+    // As in the core, unread only makes a stream bold; it never places it.
     group:
       involvement === "team"
         ? null
-        : sessions.some(
-              (m) =>
-                m.session.state === "waiting_for_approval" ||
-                m.session.state === "waiting_for_input",
-            ) ||
-            pendingActions.some(
-              (action) =>
-                action.rule === "approval_pending" || action.rule === "session_needs_input",
-            )
-          ? "needs_you"
-          : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
-            ? "working"
-            : // As in the core, agent output alone doesn't end a wait.
-              sources.some(
-                  (source) => own.category !== "waiting" || source.type === "pull_request_update",
-                ) || pendingActions.some((action) => action.category === "needs_you")
-              ? "needs_you"
-              : own.category === "waiting"
-                ? "waiting"
-                : "idle",
+        : done
+          ? "idle"
+          : sessions.some(
+                (m) =>
+                  m.session.state === "waiting_for_approval" ||
+                  m.session.state === "waiting_for_input",
+              ) ||
+              pendingActions.some(
+                (action) =>
+                  action.rule === "approval_pending" || action.rule === "session_needs_input",
+              )
+            ? "needs_you"
+            : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
+              ? "working"
+              : pendingActions.some((action) => action.category === "needs_you")
+                ? "needs_you"
+                : own.category === "waiting"
+                  ? "waiting"
+                  : "idle",
     execution: sessions.map(({ session }) => ({
       sessionId: session.id,
       provider: session.provider,
@@ -4563,6 +4575,16 @@ function execute(action: Action, notify = true): ActionOutcome {
         }
         applyCommentChange(state, action.change, now);
         return { type: "comment_state_set", stream: { ...stream }, state: { ...state } };
+      }
+      case "set_pull_request_comment_state": {
+        const stream = findStream(action.streamId);
+        return {
+          type: "pull_request_comment_state_set",
+          stream: { ...stream },
+          number: action.number,
+          commentId: action.commentId,
+          dismissed: action.dismissed,
+        };
       }
       case "ensure_environment": {
         const stream = findStream(action.streamId);

@@ -132,6 +132,10 @@ export function eventLabel(payload: EventPayload): string {
       return `Marked ${String(payload.sources.length)} sources ${payload.read ? "read" : "unread"}`;
     case "session_reviewed":
       return "Session result reviewed";
+    case "pull_request_comment_state_changed":
+      return payload.dismissed
+        ? `Dismissed a comment on PR #${String(payload.number)}`
+        : `Brought back a comment on PR #${String(payload.number)}`;
     case "session_ended":
       return "Session ended";
     case "session_reopened":

@@ -91,6 +91,7 @@ fn thread(id: &str) -> ReviewThread {
             url: None,
             created_at,
             updated_at: None,
+            viewer_did_author: None,
         }],
         comments_complete: true,
         review_id: None,

@@ -201,6 +201,7 @@ impl Action {
             | Action::CheckContextCommentTasks { stream_id, .. }
             | Action::DeleteContextComment { stream_id, .. }
             | Action::SetCommentState { stream_id, .. }
+            | Action::SetPullRequestCommentState { stream_id, .. }
             | Action::EnsureEnvironment { stream_id, .. }
             | Action::UseLocalCheckout { stream_id, .. }
             | Action::ReleaseEnvironment { stream_id, .. }
