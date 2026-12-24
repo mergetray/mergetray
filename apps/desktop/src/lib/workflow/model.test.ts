@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import { variablesBefore, updateNode, type WorkflowDefinition, type WorkflowNode } from "./model";
+import type { PersonTask } from "../../bindings/PersonTask";
+
+import {
+  outputPorts,
+  variablesBefore,
+  updateNode,
+  type WorkflowDefinition,
+  type WorkflowNode,
+} from "./model";
 
 function definition(nodes: WorkflowNode[], edges: WorkflowDefinition["edges"]): WorkflowDefinition {
   return {
@@ -119,4 +127,20 @@ it("keeps review edges attached to their answer when choices are renamed, reorde
     },
   }));
   expect(removed.edges).toEqual([edge("review", "reject", "e")]);
+});
+
+describe("outputPorts", () => {
+  it("gives pull request steps an optional Closed port", () => {
+    const ids = (task: PersonTask) =>
+      outputPorts({ kind: "your_turn", task }).map(({ id, required }) => [id, required]);
+    expect(ids("respond_to_pull_request")).toEqual([
+      ["merged", true],
+      ["closed", false],
+    ]);
+    expect(ids("update_pull_request")).toEqual([
+      ["next", true],
+      ["closed", false],
+    ]);
+    expect(ids("open_pull_request")).toEqual([["next", true]]);
+  });
 });

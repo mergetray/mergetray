@@ -93,9 +93,14 @@ function outputPorts(body: NodeBody): Port[] {
         { id: "otherwise", label: "Otherwise", required: true },
       ];
     case "your_turn":
-      return body.task === "respond_to_pull_request"
-        ? [{ id: "merged", label: "Merged", required: true }]
-        : [{ id: "next", label: "Done", required: true }];
+      return [
+        body.task === "respond_to_pull_request"
+          ? { id: "merged", label: "Merged", required: true }
+          : { id: "next", label: "Done", required: true },
+        ...(body.task === "open_pull_request"
+          ? []
+          : [{ id: "closed", label: "Closed", required: false }]),
+      ];
     case "planning":
       return [{ id: "build", label: "Build", required: true }];
     case "end":
@@ -242,6 +247,18 @@ export function validate(definition: WorkflowDefinition): WorkflowProblem[] {
           nodeId: rule.id,
           message: "Choose a task or write instructions.",
         });
+      }
+    }
+    for (const edge of definition.edges) {
+      const from = definition.nodes.find((node) => node.id === edge.from);
+      const to = definition.nodes.find((node) => node.id === edge.to);
+      if (
+        edge.port === "closed" &&
+        from !== undefined &&
+        outputPorts(from.body).some((port) => port.id === "closed") &&
+        to?.body.kind !== "end"
+      ) {
+        problems.push({ nodeId: edge.from, message: "Connect “Closed” to an end step." });
       }
     }
     return [...problems, ...unconnectedPorts(definition)];

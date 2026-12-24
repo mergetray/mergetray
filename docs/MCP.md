@@ -99,6 +99,14 @@ destructive and open-world hints describe tools to clients and grant no rights.
 - Worktree-only sessions can submit review changes, edit context, add images
   and add or edit context comments. Dispatch refuses other writes, including
   reactions, thread resolution and `resolve_stream`, even when listed.
+- `simulator_screenshot` and `simulator_input` act on the caller's own stream's
+  iOS Simulator: the server given by `serverId`, or else the first whose output
+  named one (`MERGETRAY_PREVIEW_SIMULATOR=<udid>`). The screenshot is a read: a
+  tool result's `mcpImage` (`data`, `mimeType`) becomes MCP image content in the
+  [bridge](../crates/core/src/external_actions.rs), followed by the rest as text,
+  including the screen size in points. Input dispatches `Action::SimulatorInput`
+  (agents may target only their own stream), which runs AXe; the action log keeps
+  typed text as its length only.
 - `resolve_stream` requests Done on the caller's stream. Pending input, other
   active sessions and required open children can block it. It leaves the
   session and workflow running. `set_stream_attention` exposes active/reopen,

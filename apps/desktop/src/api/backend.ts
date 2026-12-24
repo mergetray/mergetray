@@ -17,6 +17,9 @@ import type { SetupStatus } from "../bindings/SetupStatus";
 import type { Diagnostics } from "../bindings/Diagnostics";
 import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
 import type { StreamPreviews } from "../bindings/StreamPreviews";
+import type { ServerId } from "../bindings/ServerId";
+import type { SimulatorDevice } from "../bindings/SimulatorDevice";
+import type { SimulatorFeed } from "../bindings/SimulatorFeed";
 import type { Metrics } from "../bindings/Metrics";
 import type { MetricsQuery } from "../bindings/MetricsQuery";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
@@ -212,6 +215,18 @@ export interface Backend {
   ): Promise<EnvironmentInspection | null>;
   /** The stream's preview server, for the Design tab. */
   streamPreviews(streamId: StreamId, deviceId?: DeviceId): Promise<StreamPreviews>;
+  /** The simulator a server runs in: its screen and bezel. On this Mac only. */
+  simulatorDevice(streamId: StreamId, serverId: ServerId): Promise<SimulatorDevice>;
+  /**
+   * Streams a simulator's screen to `onFeed` while it changes, then a
+   * `stopped` feed if the screen stops coming on its own. Returns a detach token.
+   */
+  attachSimulator(
+    streamId: StreamId,
+    serverId: ServerId,
+    onFeed: (feed: SimulatorFeed) => void,
+  ): Promise<number>;
+  detachSimulator(token: number): Promise<void>;
   /**
    * Streams a terminal to `onEvent`: its scrollback first, then live output
    * (or the saved output and exit, if it has ended).

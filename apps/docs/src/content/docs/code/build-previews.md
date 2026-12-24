@@ -1,6 +1,6 @@
 ---
 title: Design
-description: Start a stream’s web servers, change its styles on a canvas, and stop their resources.
+description: Start a stream’s web servers or iOS app, change its styles on a canvas, and stop their resources.
 sidebar:
   order: 4
 ---
@@ -22,6 +22,14 @@ To keep a layout to come back to, arrange the tools and choose **View → Save l
 ## Open the page
 
 MergeTray uses the server’s configured URL or looks for an address in its output. If the page hasn’t appeared, choose **Show output** and check whether the server started and which address it printed. Choose **Open detected URL** when offered, or enter an HTTP or HTTPS URL in **Address**. You can also enter an address for a server you already have running.
+
+## Preview an iOS app
+
+For an iOS app, a server runs the app in an iOS Simulator instead of serving a page, and Design shows the simulator in its device frame. When setup finds no web page in an Xcode project, it writes a server that makes a simulator for the stream, builds the app into a build folder of the stream’s own (outside the working folder), installs and launches it, and prints `MERGETRAY_PREVIEW_SIMULATOR=` with the simulator’s ID. Its teardown deletes that simulator and build folder. You need Xcode with an iOS simulator runtime. No Apple Developer account is needed.
+
+Choose **Start** and follow the build with **Show output**. Once the app launches, click the screen to tap, drag to swipe, hold to long-press, and type to type. The side button locks the screen, and **Home** in the toolbar goes home. Tapping and typing need [AXe](https://github.com/cameroncooke/AXe): install it with `brew install cameroncooke/axe/axe`. Until then, Design shows the screen and says how to install it. The screen updates a few times a second while Design is showing.
+
+Each running simulator uses a few GB of memory, and a stream’s build folder can grow to several GB. Choose **Shutdown** when you’re done with it.
 
 ## Look around on the canvas
 
