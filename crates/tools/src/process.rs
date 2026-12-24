@@ -16,13 +16,13 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use wait_timeout::ChildExt;
 
-use crate::time::{Clock, SystemClock};
+use mergetray_types::time::{Clock, SystemClock};
 
 #[expect(
     clippy::disallowed_methods,
     reason = "Start subprocesses in a dedicated group"
 )]
-pub(crate) fn spawn_group(command: &mut Command) -> std::io::Result<Child> {
+pub fn spawn_group(command: &mut Command) -> std::io::Result<Child> {
     let command = command.process_group(0);
     // Linux won't run a file that's open for writing, as a program is for a
     // moment while it's installed, or while another one starting holds a copy
@@ -38,7 +38,7 @@ pub(crate) fn spawn_group(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()
 }
 
-pub(crate) fn kill_group(child: &Child) {
+pub fn kill_group(child: &Child) {
     let pid = Pid::from_child(child);
     if kill_process_group(pid, Signal::KILL).is_err() {
         let _killed = kill_process(pid, Signal::KILL);
@@ -244,7 +244,7 @@ impl Invocation {
         self
     }
 
-    pub(crate) fn display(&self) -> String {
+    pub fn display(&self) -> String {
         let name = self
             .program
             .file_name()
@@ -439,7 +439,7 @@ impl Invocation {
     }
 
     /// Formats a non-zero [`CommandOutput`] as [`ToolError::Failed`].
-    pub(crate) fn failure(&self, output: &CommandOutput) -> ToolError {
+    pub fn failure(&self, output: &CommandOutput) -> ToolError {
         let stderr = output.stderr.trim();
         let detail = if stderr.is_empty() {
             let stdout = output.stdout.trim();
