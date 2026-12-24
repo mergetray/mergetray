@@ -269,7 +269,8 @@ impl Core {
             fetched_at: now,
             created_at: now,
         };
-        self.commit(id, |tx| {
+        let mut reopened = false;
+        let outcome = self.commit(id, |tx| {
             if let Some(existing) = store::by_number(tx, repo, pull_request.snapshot.number)? {
                 return Err(already_attached(&existing));
             }
@@ -298,11 +299,12 @@ impl Core {
                 ),
             )?;
             self.record_initial_mention(tx, id, &stream, &pull_request)?;
-            crate::workflows::attached::attach_for_pull_request(
+            reopened = crate::workflows::attached::attach_for_pull_request(
                 tx,
                 Some(id),
                 &stream,
                 &pull_request.snapshot,
+                true,
                 now,
             )?;
             Ok(ActionOutcome::PullRequestRecorded {
@@ -310,7 +312,22 @@ impl Core {
                 pull_request: Box::new(pull_request),
                 changes: Vec::new(),
             })
-        })
+        })?;
+        self.after_attached(reopened, &outcome);
+        Ok(outcome)
+    }
+
+    /// A pull request attached to a stream whose run a Closed port ended
+    /// brings that stream back, as reopening the closed one does.
+    fn after_attached(&self, reopened: bool, outcome: &ActionOutcome) {
+        if !reopened {
+            return;
+        }
+        let mut report = SyncReport::default();
+        self.reopen_after_closed_exit(outcome, &mut report);
+        for error in report.errors {
+            tracing::warn!(%error, "couldn't bring back the stream for its pull request");
+        }
     }
 
     pub(crate) fn link_pull_request(
@@ -329,7 +346,8 @@ impl Core {
             let snapshot = self.fetch_snapshot(repo, number)?;
             return self.record_attached(id, &stream, repo, snapshot);
         };
-        self.commit(id, |tx| {
+        let mut reopened = false;
+        let outcome = self.commit(id, |tx| {
             let current = store::by_number(tx, repo, number)?
                 .ok_or_else(|| CoreError::invalid("Pull request is no longer tracked."))?;
             if current.id != pull.id || current.stream_id != pull.stream_id {
@@ -362,11 +380,12 @@ impl Core {
                         },
                     ),
                 )?;
-                crate::workflows::attached::attach_for_pull_request(
+                reopened = crate::workflows::attached::attach_for_pull_request(
                     tx,
                     Some(id),
                     &stream,
                     &pull.snapshot,
+                    true,
                     self.now(),
                 )?;
             }
@@ -375,7 +394,9 @@ impl Core {
                 pull_request: Box::new(pull),
                 changes: Vec::new(),
             })
-        })
+        })?;
+        self.after_attached(reopened, &outcome);
+        Ok(outcome)
     }
 
     /// Pushes the stream's branch, opens a pull request from it into the
@@ -628,11 +649,12 @@ impl Core {
                 ),
             )?;
             self.record_initial_mention(tx, id, &stream, &pull_request)?;
-            crate::workflows::attached::attach_for_pull_request(
+            let _resumed = crate::workflows::attached::attach_for_pull_request(
                 tx,
                 Some(id),
                 &stream,
                 &pull_request.snapshot,
+                true,
                 now,
             )?;
             Ok(ActionOutcome::PullRequestRecorded {
@@ -1269,6 +1291,7 @@ impl Core {
             }
         };
         let changes = diff(&current.snapshot, &snapshot);
+        let mut reopened = false;
         let outcome = self.commit(id, |tx| {
             let mut pull_request = store::load(tx, pull_request_id)?
                 .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
@@ -1301,6 +1324,7 @@ impl Core {
                 // Something else recorded a newer snapshot meanwhile; diff against that.
                 diff(&pull_request.snapshot, &snapshot)
             };
+            let was_open = pull_request.snapshot.state == PullRequestState::Open;
             pull_request.snapshot = snapshot;
             pull_request.fetched_at = self.now();
             store::save_snapshot(tx, &pull_request)?;
@@ -1321,11 +1345,15 @@ impl Core {
                     ),
                 )?;
             }
-            crate::workflows::attached::attach_for_pull_request(
+            // Only the reopening itself brings the stream and its run back.
+            // Refreshing a pull request that's still open leaves a stream
+            // someone archived since then alone.
+            reopened = crate::workflows::attached::attach_for_pull_request(
                 tx,
                 Some(id),
                 &stream,
                 &pull_request.snapshot,
+                !was_open,
                 pull_request.fetched_at,
             )?;
             Ok(ActionOutcome::PullRequestRecorded {
@@ -1338,6 +1366,9 @@ impl Core {
             self.settle_push(pull_request.stream_id, &pull_request.snapshot.head_sha);
         }
         let mut report = SyncReport::default();
+        if reopened {
+            self.reopen_after_closed_exit(&outcome, &mut report);
+        }
         self.finish_team_transition(&current.snapshot, &outcome, &mut report);
         for error in report.errors {
             tracing::warn!(%error, "couldn't follow pull request transition");
@@ -2040,6 +2071,27 @@ impl Core {
                 Ok(_) => report.attention_changed += 1,
                 Err(error) => report.errors.push(error.to_string()),
             }
+        }
+    }
+
+    /// A reopened pull request brings back the stream its workflow archived
+    /// when the pull request closed.
+    fn reopen_after_closed_exit(&self, outcome: &ActionOutcome, report: &mut SyncReport) {
+        let ActionOutcome::PullRequestRecorded { stream, .. } = outcome else {
+            return;
+        };
+        if stream.attention != Attention::Done {
+            return;
+        }
+        match self.dispatch(
+            Actor::Sync,
+            Action::SetAttention {
+                stream_id: stream.id,
+                change: AttentionChange::Active,
+            },
+        ) {
+            Ok(_) => report.attention_changed += 1,
+            Err(error) => report.errors.push(error.to_string()),
         }
     }
 
