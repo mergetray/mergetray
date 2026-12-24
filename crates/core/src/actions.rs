@@ -575,6 +575,16 @@ pub enum Action {
         comment_id: String,
         change: CommentChange,
     },
+    /// Dismiss a comment on the stream's open pull request that waits for an
+    /// answer (or bring it back), without replying on GitHub.
+    SetPullRequestCommentState {
+        stream_id: StreamId,
+        /// The pull request's number.
+        number: u32,
+        /// GitHub's node id for the comment, review, or thread reply.
+        comment_id: String,
+        dismissed: bool,
+    },
     /// Create the stream's worktree if it doesn't have one yet.
     EnsureEnvironment {
         stream_id: StreamId,
@@ -1385,6 +1395,7 @@ impl Action {
             | Self::UnlinkSource { .. }
             | Self::RefreshSource { .. }
             | Self::SetCommentState { .. }
+            | Self::SetPullRequestCommentState { .. }
             | Self::EnsureEnvironment { .. }
             | Self::PullLatest { .. }
             | Self::UseLocalCheckout { .. }
@@ -1654,6 +1665,12 @@ pub enum ActionOutcome {
         stream: Stream,
         state: crate::domain::CommentState,
     },
+    PullRequestCommentStateSet {
+        stream: Stream,
+        number: u32,
+        comment_id: String,
+        dismissed: bool,
+    },
     EnvironmentReady {
         stream: Stream,
         environment: Box<Environment>,
@@ -1803,6 +1820,7 @@ impl ActionOutcome {
             | Self::SourceUnlinked { stream, .. }
             | Self::SourceRefreshed { stream, .. }
             | Self::CommentStateSet { stream, .. }
+            | Self::PullRequestCommentStateSet { stream, .. }
             | Self::EnvironmentReady { stream, .. }
             | Self::EnvironmentRetired { stream, .. }
             | Self::EnvironmentPulled { stream }
@@ -1920,6 +1938,7 @@ impl ActionOutcome {
             | Self::SourceUnlinked { .. }
             | Self::SourceRefreshed { .. }
             | Self::CommentStateSet { .. }
+            | Self::PullRequestCommentStateSet { .. }
             | Self::EnvironmentReady { .. }
             | Self::EnvironmentRetired { .. }
             | Self::EnvironmentPulled { .. }

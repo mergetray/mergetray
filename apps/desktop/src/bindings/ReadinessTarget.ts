@@ -23,4 +23,4 @@ canMerge: boolean,
 /**
  * The pull request's base branch has a merge queue enabled.
  */
-mergeQueueEnabled: boolean, } | { "kind": "pull_requests" } | { "kind": "issue_comment", linkId: LinkId, commentId: string, number: number, url: string, } | { "kind": "worktree" } | { "kind": "intent" } | { "kind": "nothing" };
+mergeQueueEnabled: boolean, } | { "kind": "pull_requests" } | { "kind": "pull_request_comment", number: number, commentId: string, url: string, } | { "kind": "issue_comment", linkId: LinkId, commentId: string, number: number, url: string, } | { "kind": "worktree" } | { "kind": "intent" } | { "kind": "nothing" };

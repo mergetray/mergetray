@@ -8,7 +8,6 @@ use crate::domain::{Attention, StreamOrigin};
 use crate::ids::StreamId;
 use crate::queries::StreamSummary;
 use crate::readiness::{ReadinessCategory, ReadinessTarget, RuleId};
-use crate::reading::ReadSource;
 use crate::status::{InboxGroup, Involvement};
 
 /// A stream that needs you now and didn't the last time anyone looked.
@@ -20,11 +19,11 @@ pub struct NeedsYou {
 }
 
 /// Why a stream needs you. A new reason counts as new, even without the
-/// stream leaving Needs you in between.
+/// stream leaving Needs you in between. Unread output is never a reason: it
+/// only marks a stream bold.
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum Reason {
     Readiness(RuleId, ReadinessTarget),
-    Unread(ReadSource),
 }
 
 /// Remembers which streams needed you when it last looked.
@@ -95,9 +94,7 @@ fn active_streams(streams: &[StreamSummary]) -> impl Iterator<Item = &StreamSumm
 
 fn reasons(summary: &StreamSummary) -> impl Iterator<Item = (Reason, &str)> {
     let readiness = &summary.readiness;
-    (readiness.category == ReadinessCategory::NeedsYou
-        && readiness.from_stream.is_none()
-        && readiness.rule != RuleId::UnreadUpdates)
+    (readiness.category == ReadinessCategory::NeedsYou && readiness.from_stream.is_none())
         .then(|| {
             (
                 Reason::Readiness(readiness.rule, readiness.target.clone()),
@@ -105,11 +102,4 @@ fn reasons(summary: &StreamSummary) -> impl Iterator<Item = (Reason, &str)> {
             )
         })
         .into_iter()
-        .chain(summary.status.unread_sources.iter().map(|source| {
-            let label = match source {
-                ReadSource::SessionOutput { .. } => "Read agent output",
-                ReadSource::PullRequestUpdate { .. } => "Read pull request updates",
-            };
-            (Reason::Unread(source.clone()), label)
-        }))
 }

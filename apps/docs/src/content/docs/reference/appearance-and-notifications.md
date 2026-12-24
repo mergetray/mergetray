@@ -13,6 +13,6 @@ Under **Color vision**, choose **Red-green safe (protanopia, deuteranopia)** if 
 
 ## Choose when to hear from a stream
 
-Under **Notifications**, turn on **Show notifications** for a macOS alert when a stream starts to need you. Select **Play a sound** if you also want a chime. Leave **Notify while MergeTray is focused** off if you only want alerts while working elsewhere.
+Under **Notifications**, turn on **Show notifications** for a macOS alert when a stream starts to need you. Unread output alone doesn't alert you; it only makes the stream bold. Select **Play a sound** if you also want a chime. Leave **Notify while MergeTray is focused** off if you only want alerts while working elsewhere.
 
 If you expected a banner, check whether the stream newly entered **Needs you** and whether MergeTray was focused at the time. To find streams already waiting for you, press **⌘J**. [Readiness, attention, and snoozing](/docs/streams/readiness-attention-and-snoozing/)

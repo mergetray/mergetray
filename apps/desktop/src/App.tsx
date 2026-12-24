@@ -622,7 +622,9 @@ export function App() {
     if (
       target &&
       "kind" in target &&
-      (target.kind === "pull_request" || target.kind === "issue_comment")
+      (target.kind === "pull_request" ||
+        target.kind === "pull_request_comment" ||
+        target.kind === "issue_comment")
     ) {
       void backend.openUrl(target.url);
       return;
