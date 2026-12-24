@@ -2110,11 +2110,31 @@ mod tests {
         let mut conn = connection_at_version(27);
         // (session, ended, reviewed cursor, turns)
         let sessions: [(&str, bool, Option<&str>, &[Turn]); 5] = [
-            ("read", false, None, &[("t1", true, true), ("t2", true, true)]),
-            ("unread", false, None, &[("t1", true, true), ("t2", true, false)]),
-            ("cursor", false, Some("t1"), &[("t1", true, false), ("t2", true, true)]),
+            (
+                "read",
+                false,
+                None,
+                &[("t1", true, true), ("t2", true, true)],
+            ),
+            (
+                "unread",
+                false,
+                None,
+                &[("t1", true, true), ("t2", true, false)],
+            ),
+            (
+                "cursor",
+                false,
+                Some("t1"),
+                &[("t1", true, false), ("t2", true, true)],
+            ),
             ("ended", true, None, &[("t1", true, true)]),
-            ("working", false, None, &[("t1", true, true), ("t2", false, false)]),
+            (
+                "working",
+                false,
+                None,
+                &[("t1", true, true), ("t2", false, false)],
+            ),
         ];
         for (session, ended, cursor, turns) in sessions {
             let _stream = conn
@@ -2124,11 +2144,18 @@ mod tests {
                     [session],
                 )
                 .unwrap();
+            let _environment = conn
+                .execute(
+                    "INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                     VALUES (?1, ?1, NULL, 'standalone', ?1, '', '', '', 'active', 0)",
+                    [session],
+                )
+                .unwrap();
             let _session = conn
                 .execute(
                     "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
                          title, brief, state, created_at, updated_at, reviewed_turn_id, ended_at)
-                     VALUES (?1, ?1, 'env', 'codex', ?1, '', '', 'idle', 0, 0, ?2, ?3)",
+                     VALUES (?1, ?1, ?1, 'codex', ?1, '', '', 'idle', 0, 0, ?2, ?3)",
                     params![session, cursor, ended.then_some(1_i64)],
                 )
                 .unwrap();

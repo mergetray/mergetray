@@ -230,6 +230,8 @@ fn creating_a_pull_request_handles_the_agents_answer() {
         h.detail(stream).summary.readiness.rule,
         RuleId::SessionFinished
     );
+    let path = PathBuf::from(h.detail(stream).environment.unwrap().environment.path);
+    std::fs::write(path.join("README.md"), "updated\n").unwrap();
 
     let _created = h
         .dispatch(Action::CreatePullRequest {
@@ -257,10 +259,23 @@ fn updating_a_pull_request_handles_the_agents_answer_but_not_a_review() {
     let h = harness();
     let fixture = h.register_clone("widgets");
     let stream = h.create("Odds and ends", Some(fixture.repository), None);
-    let number = h.open_pr(stream, "Odds and ends").unwrap().snapshot.number;
+    let pull = h.open_pr(stream, "Odds and ends").unwrap();
+    let number = pull.snapshot.number;
+    let path = PathBuf::from(h.detail(stream).environment.unwrap().environment.path);
+    let head = git_output(&path, &["rev-parse", "HEAD"]);
+    h.github.update_pull_request(number, |pr| {
+        pr.head_sha = head.trim().to_owned();
+    });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull.id,
+        })
+        .unwrap();
     let (session, _) = h.start_session(stream, "edit README.md").unwrap();
     let _idle = h.wait_for_state(session.id, SessionState::Idle);
-    let ActionOutcome::SessionStarted { session: review, .. } = h
+    let ActionOutcome::SessionStarted {
+        session: review, ..
+    } = h
         .dispatch(Action::StartAgentTask {
             stream_id: stream,
             task: AgentTask::ReviewPullRequest { number },
@@ -274,6 +289,7 @@ fn updating_a_pull_request_handles_the_agents_answer_but_not_a_review() {
     };
     let _idle = h.wait_for_state(review.id, SessionState::Idle);
     assert!(!h.session(session.id).summary.reviewed);
+    std::fs::write(path.join("README.md"), "updated\n").unwrap();
 
     let _updated = h
         .dispatch(Action::UpdatePullRequest {
