@@ -11,6 +11,17 @@ Open **Activity** in the affected stream and find the error nearest the failed a
 
 Check which path the error names. If the registered repository is missing, restore the clone at that path. If the stream’s own worktree was removed and its branch still exists, choose **Recreate worktree** to return to its commits. If the stream stopped using a local checkout, choose **Use local checkout again**. [Repositories and worktrees](/docs/code/repositories-and-worktrees/)
 
+## An agent says to run `/login`, or isn’t signed in
+
+`/login` only works in an agent’s own terminal app, not in a MergeTray session. Open a terminal on the computer running the stream and sign in there:
+
+- **Claude Code:** run `claude auth login`.
+- **Codex:** run `codex login`.
+- **Pi:** run `pi`, then use `/login`.
+- **Antigravity:** run `agy acp --login`.
+
+Then send your message again. If Pi wasn’t signed in when the session started, start a new session instead.
+
 ## A pull request won’t refresh
 
 Run `gh auth status` and check that the active account can access the stream’s GitHub repository. If you’re signed out, run `gh auth login`, then choose **Refresh** in **Pull Request**. Check the owner, repository, and PR number if GitHub still can’t find it. [GitHub setup](/docs/integrations/github/)

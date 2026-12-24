@@ -15,6 +15,7 @@ import type { BadgeTone } from "./Badge";
 import { Button } from "./Button";
 import { CheckIcon, LinkIcon, PersonIcon, RobotIcon } from "./Icons";
 import { MergeButton } from "./MergeButton";
+import { OpenOnGitHub } from "./OpenOnGitHub";
 import { RequestReviewDialog } from "./RequestReviewDialog";
 import { StatusDot } from "./StatusDot";
 
@@ -77,7 +78,7 @@ interface Step {
 }
 
 /** Operations an agent carries out, marked with the robot. */
-const AGENT_OPERATIONS = new Set<Action["type"]>([
+export const AGENT_OPERATIONS = new Set<Action["type"]>([
   "start_workflow_in_stream",
   "start_planning",
   "start_stream_work",
@@ -280,6 +281,15 @@ export function NextMove({
             onSelectStream(action.streamId);
           },
         };
+      case "open_place":
+        return {
+          key: action.kind,
+          label: action.name,
+          external: false,
+          run: () => {
+            onGo(readiness);
+          },
+        };
       case "open_workflow_run":
       case "open_session":
       case "start_session":
@@ -306,22 +316,6 @@ export function NextMove({
     caution,
   }));
 
-  let label: ReactNode = readiness.nextAction;
-  if (target.kind === "pull_request") {
-    // In the reading path: the PR this asks about opens on GitHub.
-    label = (
-      <button
-        type="button"
-        className="next-move-link"
-        title="Open on GitHub"
-        onClick={() => void backend.openUrl(target.url)}
-      >
-        <span className="next-move-link-text">{readiness.nextAction}</span>
-        <LinkIcon />
-      </button>
-    );
-  }
-
   return (
     <div
       className={`next-move next-${readiness.category} rule-${readiness.rule}`}
@@ -336,8 +330,11 @@ export function NextMove({
             ·
           </span>
           <span className="next-move-label" title={readiness.nextAction}>
-            {label}
+            <span className="next-move-text">{readiness.nextAction}</span>
           </span>
+          {target.kind === "pull_request" && (
+            <OpenOnGitHub number={target.number} url={target.url} />
+          )}
           {about !== null && (
             <span className="next-move-about">
               in{" "}

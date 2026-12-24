@@ -376,11 +376,18 @@ function magicCloud(rect: DOMRect, origin: { x: number; y: number }) {
 const relativeOrigin = (rect: DOMRect, origin: { x: number; y: number }) =>
   `${String(origin.x - rect.left)}px ${String(origin.y - rect.top)}px`;
 
-/** A floating window appearing in a puff of magic, grown out of `origin` (a point on screen). */
-export function poofIn(window_: HTMLElement, origin: { x: number; y: number }) {
+/**
+ * A floating window appearing in a puff of magic, grown out of `origin` (a point on screen).
+ * The cloud covers `content`, the part of the window that shows, when that's not all of it.
+ */
+export function poofIn(
+  window_: HTMLElement,
+  origin: { x: number; y: number },
+  content: HTMLElement = window_,
+) {
   if (reducedMotion()) return;
   const rect = window_.getBoundingClientRect();
-  magicCloud(rect, origin);
+  magicCloud(content.getBoundingClientRect(), origin);
   const grow = window_.animate(
     [
       {
@@ -405,7 +412,7 @@ export function poofIn(window_: HTMLElement, origin: { x: number; y: number }) {
 }
 
 /**
- * A floating window vanishing in a puff of magic back toward `origin`.
+ * A floating window vanishing in a puff of magic back toward `origin`, its cloud over `content`.
  * While it goes it is inert, so nothing in it can be clicked, focused or typed into.
  * Resolves once it is gone, or is null with nothing to wait for (reduced motion);
  * `cancelPoof` brings it back if it should stay.
@@ -413,12 +420,13 @@ export function poofIn(window_: HTMLElement, origin: { x: number; y: number }) {
 export function poofOut(
   window_: HTMLElement,
   origin: { x: number; y: number },
+  content: HTMLElement = window_,
 ): Promise<void> | null {
   if (reducedMotion()) return null;
   const rect = window_.getBoundingClientRect();
   window_.style.pointerEvents = "none";
   window_.inert = true;
-  magicCloud(rect, origin);
+  magicCloud(content.getBoundingClientRect(), origin);
   const vanish = window_.animate(
     [
       {
@@ -440,6 +448,30 @@ export function poofOut(
   return vanish.finished.then(
     () => undefined,
     () => undefined,
+  );
+}
+
+/** Slide an element to where it has just been placed from `offset` away. */
+export function glideFrom(element: HTMLElement, offset: { x: number; y: number }) {
+  if (reducedMotion()) return;
+  element.animate(
+    [
+      { transform: `translate(${String(offset.x)}px, ${String(offset.y)}px)` },
+      { transform: "translate(0, 0)" },
+    ],
+    { duration: 420, easing: "cubic-bezier(.2,.8,.2,1)" },
+  );
+}
+
+/** Fade a floating window in at its new size and place, once what it moved with is nearly there. */
+export function settleIn(window_: HTMLElement) {
+  if (reducedMotion()) return;
+  window_.animate(
+    [
+      { opacity: 0, transform: "translateY(14px)" },
+      { opacity: 1, transform: "translateY(0)" },
+    ],
+    { duration: 300, delay: 140, easing: "cubic-bezier(.2,.8,.2,1)", fill: "backwards" },
   );
 }
 

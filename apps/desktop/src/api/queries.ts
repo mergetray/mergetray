@@ -468,6 +468,8 @@ export const queryKeys = {
     withDeviceKey(["session-image", id, href] as const, deviceId),
   pullRequestAvatar: (url: string | null, deviceId?: DeviceId) =>
     withDeviceKey(["pull-request-avatar", url] as const, deviceId),
+  attachedImage: (path: string, deviceId?: DeviceId) =>
+    withDeviceKey(["attached-image", path] as const, deviceId),
   commentImage: (url: string, deviceId?: DeviceId) =>
     withDeviceKey(["comment-image", url] as const, deviceId),
   appUpdateStatus: ["app-update-status"] as const,
@@ -743,11 +745,10 @@ export function usePullRequests() {
   });
 }
 
-export function useOracleStream(enabled = true) {
+export function useOracleStream() {
   return useQuery({
     queryKey: queryKeys.oracleStream,
     queryFn: () => backend.oracleStream(),
-    enabled,
     refetchOnWindowFocus: "always",
   });
 }
@@ -951,10 +952,8 @@ export function useStreamCode(streamId: StreamId, scope: CodeScope) {
   });
 }
 
-export function useSessionDetail(sessionId: SessionId) {
-  const client = useQueryClient();
-  const deviceId = useSessionDevice(sessionId);
-  return useQuery({
+function sessionDetailQuery(client: QueryClient, sessionId: SessionId, deviceId?: DeviceId) {
+  return {
     queryKey: queryKeys.session(sessionId, deviceId),
     queryFn: async () => {
       const detail =
@@ -964,7 +963,22 @@ export function useSessionDetail(sessionId: SessionId) {
       recordSessionDetail(client, detail, deviceId);
       return detail;
     },
-  });
+  };
+}
+
+export function useSessionDetail(sessionId: SessionId) {
+  const client = useQueryClient();
+  const deviceId = useSessionDevice(sessionId);
+  return useQuery(sessionDetailQuery(client, sessionId, deviceId));
+}
+
+/** Loads a session on this device ahead of showing it, so its view opens complete. */
+export function useLoadSession(): (sessionId: SessionId) => Promise<void> {
+  const client = useQueryClient();
+  return async (sessionId) => {
+    // The view reports a failed load itself.
+    await client.query(sessionDetailQuery(client, sessionId)).catch(() => undefined);
+  };
 }
 
 /** Agents update themselves while the app runs, and their models change with them. */
@@ -1262,6 +1276,20 @@ export function useSessionImage(sessionId: SessionId | null, href: string, enabl
   });
 }
 
+/** An image attached to an unsent message, read from the stream's device. Read
+ * again each time it's attached, since the file can change on disk. */
+export function useAttachedImage(streamId: StreamId, path: string, enabled: boolean) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.attachedImage(path, deviceId),
+    queryFn: () =>
+      deviceId === undefined ? backend.attachedImage(path) : backend.attachedImage(path, deviceId),
+    enabled,
+    retry: false,
+    staleTime: 0,
+  });
+}
+
 /** An image in a pull request comment, loaded by the core, as a data URL. */
 export const useCommentImage = (url: string, enabled: boolean, deviceId?: DeviceId) =>
   useQuery({
@@ -1349,6 +1377,7 @@ const NEVER_INVALIDATE_QUERIES = new Set<string>([
   queryKeys.sessionImage(null, "")[0],
   queryKeys.pullRequestAvatar(null)[0],
   queryKeys.commentImage("")[0],
+  queryKeys.attachedImage("")[0],
   "mermaid",
   queryKeys.sessionSuggestion("", undefined)[0],
   queryKeys.pullRequestDraft("")[0],

@@ -550,29 +550,13 @@ impl Core {
         ))
     }
 
-    fn require_enabled_agent_session(
-        &self,
-        session_id: SessionId,
-    ) -> Result<crate::sessions::Session, CoreError> {
-        let conn = self.lock()?;
-        let session = session_store::require_session(&conn, session_id)?;
-        if crate::db::is_oracle_stream(&conn, session.stream_id)?
-            && !crate::settings::oracle_enabled(&conn)?
-        {
-            return Err(CoreError::invalid(
-                "Dingus the Oracle is turned off. Turn it back on in Settings → General → Alpha to use Oracle sessions.",
-            ));
-        }
-        Ok(session)
-    }
-
     fn allows_agent(
         &self,
         session_id: SessionId,
         action: &Action,
         scope: AgentScope,
     ) -> Result<bool, CoreError> {
-        let session = self.require_enabled_agent_session(session_id)?;
+        let session = session_store::require_session(&*self.lock()?, session_id)?;
         check_agent_execution_policy(&session.execution_policy, action)?;
         if session.ended_at.is_some()
             && !matches!(scope, AgentScope::No | AgentScope::WorkflowMemory(_))
@@ -1235,11 +1219,6 @@ pub(crate) fn agent_mcp_permissions_on(
     caller_stream_id: StreamId,
 ) -> Result<crate::settings::McpPermissions, CoreError> {
     if crate::db::is_oracle_stream(conn, caller_stream_id)? {
-        if !crate::settings::oracle_enabled(conn)? {
-            return Err(CoreError::invalid(
-                "Dingus the Oracle is turned off. Turn it back on in Settings → General → Alpha to use Oracle sessions.",
-            ));
-        }
         return Ok(crate::settings::McpPermissions {
             cross_stream_reads: true,
             cross_stream_orchestration: true,

@@ -17,7 +17,7 @@ A child created under **Sub-streams** starts with the parent’s repository and 
 
 ## Organize existing streams
 
-Use **Parent** under a stream’s title to choose a parent, open its current parent, or **Move to the top level**. You can also select several sidebar rows with **⌘-click** or a range with **Shift-click**. Control-click the selection to make them sub-streams of another stream, or to snooze, unsnooze, or archive them together.
+Use **Parent** under a stream’s title to choose a parent. Once it has one, click the parent’s title to open it, or the pencil beside it to choose another parent or **Move to the top level**. You can also select several sidebar rows with **⌘-click** or a range with **Shift-click**. Control-click the selection to make them sub-streams of another stream, or to snooze, unsnooze, or archive them together.
 
 ## Read progress from the parent
 

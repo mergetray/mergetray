@@ -381,6 +381,17 @@ fn on_run_event(handle: &tauri::AppHandle, event: &RunEvent) {
     }
 }
 
+fn run(app: tauri::Result<tauri::App>) {
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(%error, "MergeTray could not start");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| on_run_event(handle, &event));
+}
+
 fn main() {
     let context = tauri::generate_context!();
     if forwarder_command(&context.config().identifier) {
@@ -445,6 +456,7 @@ fn main() {
             commands::session_image,
             commands::pull_request_avatar,
             commands::comment_image,
+            commands::attached_image,
             commands::session_file_path,
             commands::reveal_path,
             commands::context_image,
@@ -478,15 +490,9 @@ fn main() {
         ])
         .build(context);
 
-    let app = match app {
-        Ok(app) => app,
-        Err(error) => {
-            tracing::error!(%error, "MergeTray could not start");
-            std::process::exit(1);
-        }
-    };
-    app.run(|handle, event| on_run_event(handle, &event));
+    run(app);
 }
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

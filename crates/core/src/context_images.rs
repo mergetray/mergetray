@@ -162,6 +162,15 @@ pub(crate) fn data_url_from_file(file: File, mime: &str) -> Result<String, CoreE
 }
 
 impl Core {
+    /// An image the person attached to a message they haven't sent, as a `data:`
+    /// URL. It can be anywhere on disk, like the files a message can name.
+    pub fn attached_image(&self, path: &str) -> Result<String, CoreError> {
+        let source = Path::new(path);
+        let mime = image_mime(source)
+            .ok_or_else(|| CoreError::invalid("Choose a PNG, JPEG, GIF, or WebP image."))?;
+        data_url_from_file(open_source_nofollow(source)?, mime)
+    }
+
     fn context_images_root(&self) -> PathBuf {
         self.deps.chats_root.with_file_name("context-images")
     }

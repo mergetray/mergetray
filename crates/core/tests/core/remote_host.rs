@@ -1711,6 +1711,43 @@ fn a_stalled_terminal_viewer_blocks_nothing_and_catches_up() {
 }
 
 #[test]
+fn a_reply_too_large_to_send_is_an_error_and_keeps_the_connection() {
+    let h = harness();
+    let folder = tempfile::tempdir().unwrap();
+    // Within the 20 MB image limit, but over 16 MiB once encoded.
+    let image = folder.path().join("large.png");
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(13 * 1024 * 1024)
+        .unwrap();
+    let mut host = start_host(&h.core);
+    let (mut ws, _, _) = pair_over_ws(
+        host.address(),
+        h.core.app_version(),
+        DeviceId::generate(),
+        "Laptop",
+        create_pairing_code(&h.core),
+    );
+
+    send_client(
+        &mut ws,
+        &ClientMessage::Request {
+            id: 1,
+            request: Box::new(Request::AttachedImage {
+                path: image.to_str().unwrap().to_owned(),
+            }),
+        },
+    );
+    expect_error(&mut ws, 1, ApiErrorKind::Invalid);
+
+    assert!(matches!(
+        send_request(&mut ws, 2, Request::DeviceIdentity),
+        Response::DeviceIdentity(_)
+    ));
+    host.shutdown();
+}
+
+#[test]
 fn terminals_taken_from_a_connection_free_their_channels() {
     let h = harness();
     let fixture = h.register_clone("widgets");

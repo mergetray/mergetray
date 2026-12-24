@@ -113,6 +113,7 @@ import {
 } from "./mockPulls";
 import {
   createAttachedWorkflowsMock,
+  leadWithNextStep,
   SEMI_AUTOMATIC_WORKFLOW,
   setMockStepMillis,
   setMockSwitchAtOnce,
@@ -142,8 +143,8 @@ const streams: Stream[] = [];
 const links: StreamLink[] = [];
 
 /** The website's picture leaves the workflow's buttons out of the stream header. */
-function demoView(view: AttachedWorkflowView): AttachedWorkflowView {
-  if (!WEBSITE_DEMO) return view;
+function demoView(view: AttachedWorkflowView, readiness: Readiness): AttachedWorkflowView {
+  if (!WEBSITE_DEMO) return { ...view, actions: leadWithNextStep(view.actions, readiness) };
   // The review scene ends on the workflow's next step (Create PR), shown once
   // the run gets there; it never shows Stop or Take over.
   if (DEMO_SCENE === "review" && view.now === "Open the pull request")
@@ -2218,6 +2219,27 @@ function mockReadiness(stream: Stream): Readiness {
         mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
       },
       "pr_merge_queue_rejected",
+    );
+  if (
+    pr &&
+    !pr.snapshot.isDraft &&
+    !pr.snapshot.inMergeQueue &&
+    pr.snapshot.mergeable === "mergeable" &&
+    pr.snapshot.checks.state === "none" &&
+    pr.snapshot.mergeState === "blocked" &&
+    pr.snapshot.reviewDecision !== "review_required"
+  )
+    return make(
+      "needs_you",
+      `Start checks on #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_checks_not_started",
     );
   // As in the core, a person still asked to review keeps it waiting.
   if (pr?.snapshot.approvedBy.length && (pr.snapshot.autoMerge || !awaitingAPerson(pr.snapshot)))
@@ -8293,6 +8315,7 @@ export const mockBackend: Backend = {
             stream.kind === "issue",
             openDeliveryOf(stream.id),
           ),
+          summary.readiness,
         ),
         context: contextMock.state(stream.id),
         contextThreads: threadsMock.threads(stream.id),
@@ -8510,6 +8533,11 @@ export const mockBackend: Backend = {
         });
       const name = url.split("/").pop() ?? url;
       return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="491" height="120"><rect width="491" height="120" rx="8" fill="#2e3440"/><text x="245" y="66" font-family="monospace" font-size="16" text-anchor="middle" fill="#d8dee9">${name.replace(/[<>&"]/g, "")}</text></svg>`)}`;
+    }),
+  attachedImage: (path) =>
+    delay(() => {
+      const name = path.split("/").pop() ?? path;
+      return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="750"><rect width="1200" height="750" fill="#d8dee9"/><circle cx="600" cy="300" r="150" fill="#5e81ac"/><text x="600" y="560" font-family="sans-serif" font-size="48" text-anchor="middle" fill="#4c566a">${name.replace(/[<>&"]/g, "")}</text></svg>`)}`;
     }),
   sessionImage: () =>
     Promise.resolve(

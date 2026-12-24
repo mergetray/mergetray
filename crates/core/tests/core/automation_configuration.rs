@@ -1401,11 +1401,10 @@ fn agent_manages_shared_nodes_through_mcp() {
 )]
 fn oracle_edits_semi_automatic_workflow_with_full_access_via_human_approval() {
     use mergetray_core::sessions::{ApprovalKind, ApprovalLevel};
-    use mergetray_core::settings::{AgentPreference, AlphaFeature};
+    use mergetray_core::settings::AgentPreference;
 
     let h = harness();
     let mut settings = h.core.settings().unwrap();
-    settings.alpha_features.push(AlphaFeature::Oracle);
     settings.allow_automatic_full_access = true;
     let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
     for preference in [

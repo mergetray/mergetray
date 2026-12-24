@@ -16,7 +16,7 @@ import type { ThemeMode } from "../bindings/ThemeMode";
 import type { UpdateChannel } from "../bindings/UpdateChannel";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
-import { defaultOracleConfig, OracleSettings } from "./OracleSettings";
+import { OracleSettings } from "./OracleSettings";
 import { RadioGroup } from "./RadioGroup";
 import { Switch } from "./Switch";
 import { Select } from "./Select";
@@ -37,8 +37,8 @@ const shortcuts = {
     ["Back / forward", "⌘[ / ⌘]"],
     ["Show or hide the sidebar", "⌘B"],
     ["Zoom in / out / actual size", "⌘+ or ⌘= / ⌘- / ⌘0"],
-    ["Show or hide Dingus the Oracle (Alpha)", "⌘D"],
-    ["Open or close Dingus's chat (Alpha)", "⌘⇧D"],
+    ["Show or hide Dingus the Oracle", "⌘D"],
+    ["Open or close Dingus's chat", "⌘⇧D"],
     ["Search stream titles and intents", "/"],
     ["Open the first stream search result", "Return"],
     ["Find text in the open stream", "⌘F or ⌃F"],
@@ -321,6 +321,13 @@ function GeneralSettings() {
               />
             </fieldset>
           </SettingsGroup>
+          <SettingsGroup
+            id="dingus-heading"
+            title="Dingus the Oracle"
+            description="Oversees your streams, sessions, and workflows. ⌘D shows or hides him."
+          >
+            <OracleSettings settings={settings} disabled={busy} onChange={change} />
+          </SettingsGroup>
           <SettingsGroup id="privacy-heading" title="Privacy" description="What MergeTray shares.">
             <PrivacySettings settings={settings} busy={busy} onChange={change} />
           </SettingsGroup>
@@ -360,29 +367,6 @@ function GeneralSettings() {
               <p className="text-[var(--text-muted)]">
                 Split sidebar streams into Planning and Delivery sections.
               </p>
-            </div>
-            <div className="flex flex-col gap-1">
-              <Switch
-                checked={settings.alphaFeatures.includes("oracle")}
-                onChange={(on) => {
-                  change({
-                    ...settings,
-                    alphaFeatures: toggled(settings.alphaFeatures, "oracle", on),
-                    oracle: on
-                      ? (settings.oracle ?? defaultOracleConfig(settings))
-                      : settings.oracle,
-                  });
-                }}
-                label="Dingus the Oracle"
-                disabled={busy}
-              />
-              <p className="text-[var(--text-muted)]">
-                Floating workspace overseer that can inspect and orchestrate streams, sessions, and
-                workflows from anywhere in MergeTray.
-              </p>
-              {settings.alphaFeatures.includes("oracle") && (
-                <OracleSettings settings={settings} disabled={busy} onChange={change} />
-              )}
             </div>
           </SettingsGroup>
         </>

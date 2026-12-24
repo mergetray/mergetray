@@ -180,6 +180,12 @@ function ChooseWorkflow({ streamId, view, pending, demotePrimary = false, onActi
 const robot = <RobotIcon />;
 const person = <PersonIcon />;
 
+/** The header's fallback for a step this workflow has no action for isn't the
+ *  workflow's own, so it stays in the header. */
+function workflowActions(view: AttachedWorkflowView): StreamWorkflowAction[] {
+  return view.actions.filter((item) => item.source.kind !== "next_step");
+}
+
 /**
  * Full ordered list of active workflow actions — the exact same source of truth
  * as the stream header, without the 2-button cap.
@@ -213,14 +219,16 @@ function UnifiedStepActions(props: PanelProps & { run: StreamRun }) {
         return;
       case "commit":
       case "request_review":
+      case "open_place":
       case "open_workflow_run":
       case "start_session":
         return;
     }
   };
 
-  const flowActions = view.actions.filter((item) => item.source.kind !== "state_action");
-  const stateActions = view.actions.filter((item) => item.source.kind === "state_action");
+  const actions = workflowActions(view);
+  const flowActions = actions.filter((item) => item.source.kind !== "state_action");
+  const stateActions = actions.filter((item) => item.source.kind === "state_action");
 
   const renderButton = (item: StreamWorkflowAction) => {
     const reason = item.unavailable ?? (stepBusy ? BUSY_REASON : null);
@@ -413,7 +421,7 @@ export function AttachedWorkflowPanel(props: PanelProps) {
         <Status
           run={run}
           busy={busy}
-          hasActions={view.actions.length > 0}
+          hasActions={workflowActions(view).length > 0}
           canBuild={view.buildAction !== null}
         />
         {!finished && hasFlow && view.stopsNext.length > 0 && (

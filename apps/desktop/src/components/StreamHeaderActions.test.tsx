@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { Readiness } from "../bindings/Readiness";
+import type { StreamPlace } from "../bindings/StreamPlace";
 import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
 import { mockBackend } from "../api/mock";
 import { headerHasPrimaryAction, StreamHeaderActions } from "./StreamHeaderActions";
@@ -114,6 +115,7 @@ it("shows the top 2 workflow actions inline and puts remaining actions in overfl
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
           onGo={vi.fn()}
+          onOpenPlace={vi.fn()}
         />
       </QueryClientProvider>,
     );
@@ -213,6 +215,7 @@ it("shows Merge when ready as primary in the header and keeps branch updates in 
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
           onGo={vi.fn()}
+          onOpenPlace={vi.fn()}
         />
       </QueryClientProvider>,
     );
@@ -276,6 +279,7 @@ it("keeps ambient branch-update actions out of inline header buttons while waiti
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
           onGo={vi.fn()}
+          onOpenPlace={vi.fn()}
         />
       </QueryClientProvider>,
     );
@@ -287,7 +291,7 @@ it("keeps ambient branch-update actions out of inline header buttons while waiti
   expect(buttons.some((label) => label.includes("More (+2)"))).toBe(true);
 });
 
-it("wraps PR next-move link text for clean ellipsis and demotes open_session when that session is visible", () => {
+it("wraps PR next-move text for clean ellipsis and demotes open_session when that session is visible", () => {
   const mutate = vi.fn<(action: Action) => void>();
   const approvalAction: StreamWorkflowAction = {
     id: "interrupt:approval",
@@ -319,12 +323,13 @@ it("wraps PR next-move link text for clean ellipsis and demotes open_session whe
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
           onGo={vi.fn()}
+          onOpenPlace={vi.fn()}
         />
       </QueryClientProvider>,
     );
   });
 
-  expect(host.querySelector(".next-move-link .next-move-link-text")?.textContent).toBe(
+  expect(host.querySelector(".next-move-label .next-move-text")?.textContent).toBe(
     "Merge conflicts on #42",
   );
   const reviewButton = [...host.querySelectorAll("button")].find(
@@ -337,6 +342,7 @@ function renderHeader(
   readiness: Readiness,
   actions: StreamWorkflowAction[] = [],
   mutate: (action: Action) => void = vi.fn(),
+  onOpenPlace: (place: StreamPlace) => void = vi.fn(),
 ) {
   act(() => {
     root.render(
@@ -354,6 +360,7 @@ function renderHeader(
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
           onGo={vi.fn()}
+          onOpenPlace={onOpenPlace}
         />
       </QueryClientProvider>,
     );
@@ -377,12 +384,10 @@ it("shows a spinner and shimmering text while working", () => {
   expect(host.querySelector(".next-move-state")?.classList.contains("next-move-shimmer")).toBe(
     true,
   );
-  expect(host.querySelector(".next-move-label")?.classList.contains("next-move-shimmer")).toBe(
-    true,
-  );
+  expect(host.querySelector(".next-move-text")?.classList.contains("next-move-shimmer")).toBe(true);
 });
 
-it("shimmers the link text, not its wrapper, when working on a pull request", () => {
+it("shimmers the text, not the GitHub link, when working on a pull request", () => {
   renderHeader({
     ...baseReadiness,
     category: "working",
@@ -396,7 +401,7 @@ it("shimmers the link text, not its wrapper, when working on a pull request", ()
   expect(host.querySelector(".next-move-link")?.classList.contains("next-move-shimmer")).toBe(
     false,
   );
-  const linkText = host.querySelector(".next-move-link .next-move-link-text");
+  const linkText = host.querySelector(".next-move-label .next-move-text");
   expect(linkText?.textContent).toBe("Checks running on #42");
   expect(linkText?.classList.contains("next-move-shimmer")).toBe(true);
 });
@@ -593,6 +598,7 @@ it("reads Needs you · Continue planning or [Build it now] for a planned Issue",
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
           onGo={vi.fn()}
+          onOpenPlace={vi.fn()}
         />
       </QueryClientProvider>,
     );
@@ -660,6 +666,7 @@ it("reads Needs you · Continue planning or [Build it] for a planned Delivery st
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
           onGo={vi.fn()}
+          onOpenPlace={vi.fn()}
         />
       </QueryClientProvider>,
     );
@@ -669,53 +676,101 @@ it("reads Needs you · Continue planning or [Build it] for a planned Delivery st
   expect(buttons).toEqual(["Build it"]);
 });
 
-it("offers to post review replies when that is the next step", () => {
+/** As the core sends a step the workflow has no action for (`attached_view.rs`). */
+function nextStep(label: string, action: StreamWorkflowAction["action"]): StreamWorkflowAction {
+  return {
+    id: "next:0",
+    label,
+    source: { kind: "next_step", rule: "pr_review_sync_pending" },
+    action,
+    primary: true,
+    unavailable: null,
+    provider: null,
+  };
+}
+
+function buttonNamed(label: string) {
+  const found = [...host.querySelectorAll("button")].find(
+    (button) => button.textContent.trim() === label,
+  );
+  if (found === undefined) throw new Error(`Expected a ${label} button`);
+  return found;
+}
+
+it("does the step it names from its button, and only links to GitHub from the link", () => {
   const mutate = vi.fn<(action: Action) => void>();
-  const post: Action = {
+  const openUrl = vi.spyOn(mockBackend, "openUrl").mockResolvedValue(undefined);
+  const sync: Action = {
     type: "sync_review_comments_to_github",
     streamId: "stream-1",
     commentIds: [],
   };
-  const readiness: Readiness = {
-    ...baseReadiness,
-    rule: "pr_review_sync_pending",
-    nextAction: "Post 3 replies on #42",
-    actions: [
-      {
-        action: { kind: "run_action", name: "Post 3 replies to GitHub", action: post },
-        primary: true,
-        unavailable: null,
-        caution: null,
-      },
+  const text = "Post 3 replies on #42";
+  renderHeader(
+    { ...baseReadiness, rule: "pr_review_sync_pending", nextAction: text },
+    [
+      nextStep("Post 3 replies to GitHub", {
+        kind: "run_action",
+        name: "Post 3 replies to GitHub",
+        action: sync,
+      }),
+      stateAction("pr-agent-review", "Agent review", "Needs an agent review"),
     ],
-  };
-  act(() => {
-    root.render(
-      <QueryClientProvider client={queryClient}>
-        <StreamHeaderActions
-          streamId="stream-1"
-          readiness={readiness}
-          actions={[]}
-          dispatch={{ mutate, isPending: false, variables: undefined }}
-          onSelectStream={vi.fn()}
-          onSessionStarted={vi.fn()}
-          onWorkflowStarted={vi.fn()}
-          onCommit={vi.fn()}
-          onCreatePullRequest={vi.fn()}
-          onUpdatePullRequest={vi.fn()}
-          onMarkDone={vi.fn()}
-          onGo={vi.fn()}
-        />
-      </QueryClientProvider>,
-    );
-  });
-  const button = [...host.querySelectorAll("button")].find(
-    (b) => b.textContent === "Post 3 replies to GitHub",
+    mutate,
   );
-  expect(button).toBeDefined();
+
+  // The text is only text: clicking it does nothing.
+  const label = host.querySelector<HTMLElement>(".next-move-label");
+  expect(label?.textContent).toBe(text);
+  expect(label?.closest("button")).toBeNull();
+  expect(label?.querySelector("button")).toBeNull();
   act(() => {
-    button?.click();
+    label?.click();
   });
-  expect(mutate).toHaveBeenCalledWith(post);
-  expect(headerHasPrimaryAction(readiness, [])).toBe(true);
+  expect(openUrl).not.toHaveBeenCalled();
+  expect(mutate).not.toHaveBeenCalled();
+
+  const link = buttonNamed("GitHub");
+  expect(link.getAttribute("aria-label")).toBe("Open #42 on GitHub");
+  act(() => {
+    link.click();
+  });
+  expect(openUrl).toHaveBeenCalledExactlyOnceWith("https://github.com/acme/widgets/pull/42");
+
+  const button = buttonNamed("Post 3 replies to GitHub");
+  expect(button.getAttribute("data-variant")).toBe("solid");
+  act(() => {
+    button.click();
+  });
+  expect(mutate.mock.calls.map(([action]) => action)).toEqual([sync]);
+});
+
+it("goes to the place a step is done when no button can do it", () => {
+  const onOpenPlace = vi.fn<(place: StreamPlace) => void>();
+  renderHeader(
+    { ...baseReadiness, rule: "pr_review_comments_open", nextAction: "Address 1 comment on #42" },
+    [nextStep("Open Code", { kind: "open_place", name: "Open Code", place: "code" })],
+    vi.fn(),
+    onOpenPlace,
+  );
+  act(() => {
+    buttonNamed("Open Code").click();
+  });
+  expect(onOpenPlace).toHaveBeenCalledExactlyOnceWith("code");
+});
+
+it("offers GitHub once when opening it is the step", () => {
+  const openUrl = vi.spyOn(mockBackend, "openUrl").mockResolvedValue(undefined);
+  renderHeader(baseReadiness, [
+    nextStep("Open #42 on GitHub", {
+      kind: "open_pull_request",
+      number: 42,
+      url: "https://github.com/acme/widgets/pull/42",
+    }),
+  ]);
+  expect(host.querySelector(".next-move-link")).toBeNull();
+  act(() => {
+    buttonNamed("Open #42 on GitHub").click();
+  });
+  expect(openUrl).toHaveBeenCalledOnce();
 });

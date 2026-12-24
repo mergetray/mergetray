@@ -11,7 +11,7 @@ Open a stream and choose **Sessions**, then find **Start a session**. Choose an 
 
 1. Open the stream where the work belongs. Check its **Context** tab for the goal and what counts as done.
 2. In **Sessions**, use **Start a session**. Under the heading, pick **Issue** (the default) to document an issue or write a plan, or **Delivery** to build a change. This is the stream's **Type**, the same one shown under its title, so changing either changes both. Once the stream has a title, context or a session, the choice folds away and the composer just continues; change **Type** under the title instead. Choose the agent and, if needed, its model, reasoning effort, and **Approval** level.
-3. Describe the result you want. For example, “Reproduce the sign-out after an update. Tell me which step loses the session before changing any code.” Use **@** to find a file or **Attach files** to include one. Press **Return** to start, or **Shift+Return** for a new line.
+3. Describe the result you want. For example, “Reproduce the sign-out after an update. Tell me which step loses the session before changing any code.” Use **@** to find a file or **Attach files** to include one. Attached images show as thumbnails: select one to see it full size, or point at it and select **×** to remove it. Press **Return** to start, or **Shift+Return** for a new line.
 
 The agent receives a brief with the stream’s context and working folder. Expand **Session context** in the session to see what it received at startup. The context doc can change later, so put decisions that future sessions need in the [Context tab](/docs/streams/context-docs-and-comments/). Agents keep it current themselves as the scope, decisions, or plan change.
 
