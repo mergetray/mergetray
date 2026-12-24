@@ -302,6 +302,10 @@ pub enum EventPayload {
     PreviewUrlDiscovered {
         url: String,
     },
+    /// A running server said which iOS Simulator it runs in.
+    PreviewSimulatorDiscovered {
+        udid: String,
+    },
     PreviewTeardownUpdated,
     PreviewCleanupFailed {
         detail: String,
@@ -526,6 +530,7 @@ impl EventPayload {
             Self::PreviewStarted { .. } => "preview_started",
             Self::PreviewStopped => "preview_stopped",
             Self::PreviewUrlDiscovered { .. } => "preview_url_discovered",
+            Self::PreviewSimulatorDiscovered { .. } => "preview_simulator_discovered",
             Self::PreviewTeardownUpdated => "preview_teardown_updated",
             Self::PreviewCleanupFailed { .. } => "preview_cleanup_failed",
             Self::TerminalExited { .. } => "terminal_exited",

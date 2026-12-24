@@ -59,6 +59,7 @@ mod sessions;
 mod settings;
 mod setup;
 mod shared_nodes;
+mod simulator;
 mod snoozes;
 mod sources;
 mod start_building;
@@ -954,6 +955,9 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
     tools.claude = Some(env!("CARGO_BIN_EXE_fake-claude").into());
     tools.agy = Some(env!("CARGO_BIN_EXE_fake-agy").into());
     tools.pi = Some(env!("CARGO_BIN_EXE_fake-pi").into());
+    // Never a real simulator either.
+    tools.xcrun = Some(env!("CARGO_BIN_EXE_fake-xcrun").into());
+    tools.axe = Some(env!("CARGO_BIN_EXE_fake-axe").into());
     tools.tailscale = None;
     CoreDeps {
         tools,
@@ -999,12 +1003,17 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
 }
 
 fn harness() -> Harness {
+    harness_with_tools(|_tools| {})
+}
+
+/// A harness whose tools `edit` changes first, such as to take one away.
+fn harness_with_tools(edit: impl FnOnce(&mut ToolPaths)) -> Harness {
     let github = Arc::new(FakeGitHub::default());
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
     let worktrees = tempfile::tempdir().unwrap();
-    let core = Arc::new(
-        Core::open_in_memory(deps(github.clone(), clock.clone(), worktrees.path())).unwrap(),
-    );
+    let mut deps = deps(github.clone(), clock.clone(), worktrees.path());
+    edit(&mut deps.tools);
+    let core = Arc::new(Core::open_in_memory(deps).unwrap());
     Harness {
         core,
         github,

@@ -399,7 +399,12 @@ fn main() {
     }
     init_process();
 
-    let app = tauri::Builder::default()
+    run(app_builder().build(context));
+}
+
+/// The app's plugins, window and menu handlers, and commands.
+fn app_builder() -> tauri::Builder<tauri::Wry> {
+    tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // Registers `mergetray://` (CFBundleURLTypes, from tauri.conf.json).
@@ -450,6 +455,9 @@ fn main() {
             commands::stream_previews,
             commands::attach_terminal,
             commands::detach_terminal,
+            commands::simulator_device,
+            commands::attach_simulator,
+            commands::detach_simulator,
             commands::write_terminal,
             commands::resize_terminal,
             commands::session_detail,
@@ -488,9 +496,6 @@ fn main() {
             zoom::interface_zoom,
             zoom::zoom_step,
         ])
-        .build(context);
-
-    run(app);
 }
 
 #[cfg(test)]

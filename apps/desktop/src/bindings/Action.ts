@@ -36,6 +36,7 @@ import type { Settings } from "./Settings";
 import type { SetupTarget } from "./SetupTarget";
 import type { SharedNodeId } from "./SharedNodeId";
 import type { SharedNodeSettings } from "./SharedNodeSettings";
+import type { SimulatorInput } from "./SimulatorInput";
 import type { SourceInput } from "./SourceInput";
 import type { StreamId } from "./StreamId";
 import type { StreamKind } from "./StreamKind";
@@ -94,7 +95,7 @@ commentId: string, dismissed: boolean, } | { "type": "ensure_environment", strea
 /**
  * A person's correction to this preview's saved cleanup command.
  */
-teardownCommand: string | null, } | { "type": "edit_page_styles", streamId: StreamId, rule: StyleRule, changes: Array<StyleChange>, written: WrittenStyles | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
+teardownCommand: string | null, } | { "type": "simulator_input", streamId: StreamId, serverId: ServerId, input: SimulatorInput, } | { "type": "edit_page_styles", streamId: StreamId, rule: StyleRule, changes: Array<StyleChange>, written: WrittenStyles | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
 /**
  * The agent; actions logged before Claude Code could start here meant Codex.
  */

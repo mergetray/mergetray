@@ -6,6 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type { DeviceId } from "../bindings/DeviceId";
 import type { SessionEvent } from "../bindings/SessionEvent";
+import type { SimulatorFeed } from "../bindings/SimulatorFeed";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
 import type { LinkEvent } from "../bindings/LinkEvent";
 import type { TerminalEvent } from "../bindings/TerminalEvent";
@@ -87,6 +88,13 @@ export const tauriBackend: Backend = {
     call("inspect_environment", deviceArgs({ streamId }, deviceId)),
   streamPreviews: (streamId, deviceId) =>
     call("stream_previews", deviceArgs({ streamId }, deviceId)),
+  simulatorDevice: (streamId, serverId) => call("simulator_device", { streamId, serverId }),
+  async attachSimulator(streamId, serverId, onFeed) {
+    const channel = new Channel<SimulatorFeed>();
+    channel.onmessage = onFeed;
+    return call<number>("attach_simulator", { streamId, serverId, channel });
+  },
+  detachSimulator: (token) => call("detach_simulator", { token }),
   async attachTerminal(terminalId, onEvent, deviceId) {
     const channel = new Channel<TerminalEvent>();
     channel.onmessage = onEvent;
