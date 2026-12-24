@@ -26,6 +26,42 @@ export function bubbleLanding(): Promise<void> {
   });
 }
 
+/** Which animation holds each property of an element at its start, inline. */
+const holders = new WeakMap<HTMLElement, Map<string, Animation>>();
+
+/**
+ * Plays keyframes, holding the first inline until they've run. Safari runs transform and opacity
+ * animations apart from the page and can paint a frame or two before one starts: the new layout
+ * without the offset that hides the move, so text jolts up and back as each line comes. Held
+ * inline, the start is painted with the layout, however late the animation starts.
+ */
+function play(element: HTMLElement, keyframes: Keyframe[], options: KeyframeAnimationOptions) {
+  const start = Object.entries(keyframes[0] ?? {}).filter(
+    (entry): entry is [string, string | number] =>
+      !["offset", "easing", "composite"].includes(entry[0]) &&
+      (typeof entry[1] === "string" || typeof entry[1] === "number"),
+  );
+  const held = holders.get(element) ?? new Map<string, Animation>();
+  holders.set(element, held);
+  for (const [property, value] of start) element.style.setProperty(property, String(value));
+  // Filled both ways, so letting go of the inline start at the end shows no change.
+  const animation = element.animate(keyframes, { ...options, fill: "both" });
+  for (const [property] of start) held.set(property, animation);
+  const release = () => {
+    for (const [property] of start) {
+      // A later animation of the same property holds its own start.
+      if (held.get(property) !== animation) continue;
+      held.delete(property);
+      element.style.removeProperty(property);
+    }
+  };
+  animation.finished.then(() => {
+    release();
+    animation.cancel();
+  }, release);
+  return animation;
+}
+
 /** An element's place in the window that holds the chat, whatever it's animating. */
 function place(element: HTMLElement): { top: number; box: HTMLElement } {
   let top = 0;
@@ -115,14 +151,16 @@ export function createChatMotion(chat: HTMLElement, sessionId?: SessionId): Chat
       Math.min(limit, shift + (last === undefined ? 0 : last.from * (1 - progress))),
     );
     last?.animation.cancel();
-    const animation = element.animate(
+    const animation = play(
+      element,
       [{ transform: `translateY(${String(from)}px)` }, { transform: "translateY(0px)" }],
       GLIDE,
     );
     glides.set(element, { animation, from });
   };
   const pop = (element: HTMLElement) => {
-    element.animate(
+    play(
+      element,
       element.matches(".message")
         ? [
             { opacity: 0, scale: "0.9" },
@@ -133,7 +171,6 @@ export function createChatMotion(chat: HTMLElement, sessionId?: SessionId): Chat
       {
         ...GLIDE,
         delay: element.matches(".chat-reply") ? REPLY_DELAY_MS : 0,
-        fill: "backwards",
       },
     );
   };
