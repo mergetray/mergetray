@@ -212,7 +212,7 @@ it("closes once everything is posted", () => {
   expect(onClose).toHaveBeenCalledOnce();
 });
 
-it("says the replies were posted when only the refresh after them fails", () => {
+it("says nothing is left to post when the error leaves no replies waiting", () => {
   act(() => {
     primary().click();
   });
@@ -224,7 +224,8 @@ it("says the replies were posted when only the refresh after them fails", () => 
     });
   });
   expect(onClose).not.toHaveBeenCalled();
-  expect(document.body.textContent).toContain("your replies were posted");
+  expect(document.body.textContent).toContain("no replies are left to post");
+  expect(document.body.textContent).not.toContain("replies were posted");
   expect(document.body.textContent).toContain("GitHub is down.");
   expect(document.body.textContent).not.toContain("weren’t posted");
   expect(document.querySelector('[aria-label="Replies to post"]')).toBeNull();

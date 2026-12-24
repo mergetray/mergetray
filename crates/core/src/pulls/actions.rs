@@ -1041,16 +1041,9 @@ impl Core {
                 pull_request.snapshot.number
             )));
         }
-        // GitHub's checks and approvals are still about the commit before it.
-        if self
-            .pushed_head(stream_id, &pull_request.snapshot.head_sha)?
-            .is_some()
-        {
-            return Err(CoreError::invalid(format!(
-                "GitHub doesn't show your latest push to #{} yet. Try again in a moment.",
-                pull_request.snapshot.number
-            )));
-        }
+        // A push GitHub didn't report at the last refresh. Its checks and
+        // approvals were about the commit before it then; ask again below.
+        let awaited = self.pushed_head(stream_id, &pull_request.snapshot.head_sha)?;
         let (_stream, repository) =
             self.stream_and_repository(stream_id, "This stream has no repository.")?;
         let methods = self.merge_methods(stream_id)?;
@@ -1078,10 +1071,21 @@ impl Core {
         }
         let fresh = self.fetch_snapshot(&pull_request.repo, pull_request.snapshot.number)?;
         let pulls = store::all(&*self.lock()?)?;
-        if fresh.head_sha != pull_request.snapshot.head_sha {
-            return Err(CoreError::invalid(
-                "The pull request head changed. Refresh before merging.",
-            ));
+        match awaited {
+            // GitHub has caught up with the push, so what it says is current.
+            Some(pushed) if fresh.head_sha == pushed => {}
+            Some(_) if fresh.head_sha == pull_request.snapshot.head_sha => {
+                return Err(CoreError::invalid(format!(
+                    "GitHub doesn't show your latest push to #{} yet. Try again in a moment.",
+                    pull_request.snapshot.number
+                )));
+            }
+            _ if fresh.head_sha != pull_request.snapshot.head_sha => {
+                return Err(CoreError::invalid(
+                    "The pull request head changed. Refresh before merging.",
+                ));
+            }
+            _ => {}
         }
         let current = PullRequest {
             snapshot: fresh,

@@ -120,12 +120,13 @@ export function UpdatePullRequestDialog({
   };
   if (postError !== null) {
     const error = dispatch.isError ? apiErrorOf(dispatch.error) : postError;
-    // Posting ends with a refresh. When only that fails, nothing is left to post.
+    // Nothing is left to post: the replies went and only the refresh after
+    // them failed, or their threads were settled some other way.
     if (replies.length === 0 && !dispatch.isPending) {
       return (
         <Modal
           open
-          title="Couldn’t refresh the pull request"
+          title="Pushed, with an error"
           onClose={onClose}
           footer={
             <Button variant="solid" className="button-primary" onClick={onClose}>
@@ -135,8 +136,8 @@ export function UpdatePullRequestDialog({
         >
           <div className="commit-dialog">
             <p className="code-head-meta">
-              Your changes were pushed and your replies were posted, but the pull request couldn’t
-              be refreshed.
+              Your changes were pushed and no replies are left to post, but something went wrong
+              along the way.
             </p>
             <ErrorNotice error={error} />
           </div>

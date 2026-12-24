@@ -242,6 +242,40 @@ fn merging_waits_until_github_reports_the_pushed_commit() {
     assert_eq!(h.github.merges.lock().unwrap()[0].0, number);
 }
 
+/// Merging asks GitHub itself, so it doesn't wait for the next refresh to
+/// learn that the push arrived.
+#[test]
+fn merging_goes_ahead_once_github_has_the_push_even_before_a_refresh() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let (stream, number) = mergeable(&h, fixture.repository, "No refresh");
+    let environment = h.environment(stream);
+    let worktree = Path::new(&environment.path);
+    let before = git_output(worktree, &["rev-parse", "HEAD"]);
+    report_head(&h, stream, &before);
+    let pushed = commit(worktree, "Fix");
+    push(&h, stream);
+    let message = merge_error(&h, stream, false);
+    assert!(message.contains("latest push"), "{message}");
+
+    // GitHub catches up, and nothing here has refreshed since.
+    h.github
+        .update_pull_request(number, |pr| pushed.clone_into(&mut pr.head_sha));
+    let stored = h.core.stream_detail_cached(stream).unwrap();
+    assert_eq!(stored.pull_request.unwrap().snapshot.head_sha, before);
+    let _merged = h
+        .dispatch(Action::MergePullRequest {
+            stream_id: stream,
+            method: None,
+            leave_local_work: false,
+            when_ready: false,
+        })
+        .unwrap();
+    assert_eq!(h.github.merges.lock().unwrap()[0].0, number);
+    let merged = h.core.stream_detail_cached(stream).unwrap();
+    assert_eq!(merged.pull_request.unwrap().snapshot.head_sha, pushed);
+}
+
 #[test]
 fn a_push_is_forgotten_once_github_reports_it_or_never_does() {
     let h = harness();
