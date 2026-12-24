@@ -190,8 +190,6 @@ impl Action {
             | Action::MarkPullRequestReady { stream_id, .. }
             | Action::ClosePullRequest { stream_id, .. }
             | Action::ReopenPullRequest { stream_id, .. }
-            | Action::PushPullRequest { stream_id, .. }
-            | Action::UpdatePullRequest { stream_id, .. }
             | Action::CommitChanges { stream_id, .. }
             | Action::StageFiles { stream_id, .. }
             | Action::EditPageStyles { stream_id, .. }
@@ -223,6 +221,13 @@ impl Action {
             | Action::StartPlanning { stream_id, .. }
             | Action::StartDelivery { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
+                ..HUMAN
+            },
+            // A workflow may be waiting for the push.
+            Action::PushPullRequest { stream_id, .. }
+            | Action::UpdatePullRequest { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                wakes_runner: true,
                 ..HUMAN
             },
             Action::StartLocalReview { stream_id, .. } => Policy {
@@ -395,7 +400,7 @@ impl Action {
             },
             Action::SyncReviewCommentsToGithub { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
-                denial: "Only a person can sync review comments to GitHub.",
+                denial: "Only a person can post review replies to GitHub.",
                 ..HUMAN
             },
             Action::AgentEditContext { stream_id, .. } => Policy {

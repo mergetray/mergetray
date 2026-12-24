@@ -1688,3 +1688,219 @@ fn reopening_a_thread_resolved_on_github_asks_to_address_it() {
         RuleId::LocalCommentsOpen
     );
 }
+
+/// A pull request stream with one imported thread per id, and a fix not
+/// pushed yet.
+fn stream_with_unpushed_fix(
+    h: &Harness,
+    name: &str,
+    threads: &[&str],
+) -> (StreamId, u32, PathBuf, CloneFixture) {
+    let (stream, pr_id, number, path, fixture) = pr_stream_with_file(h, name, "one\ntwo\n");
+    h.github.update_pull_request(number, |pr| {
+        pr.review_threads = threads.iter().map(|id| imported_thread(id)).collect();
+        pr.unresolved_threads = u32::try_from(threads.len()).unwrap();
+    });
+    refresh(h, pr_id);
+    std::fs::write(path.join("fix.ts"), "fixed\n").unwrap();
+    (stream, number, path, fixture)
+}
+
+fn thread_comment(h: &Harness, stream: StreamId, thread: &str) -> CodeComment {
+    file_comments(h, stream, "a.ts")
+        .into_iter()
+        .find(|c| c.github.as_ref().unwrap().thread_id == thread)
+        .unwrap()
+}
+
+fn close_thread(
+    h: &Harness,
+    stream: StreamId,
+    thread: &str,
+    status: CommentStatus,
+    reply: Option<&str>,
+) -> ReviewCommentId {
+    let comment_id = thread_comment(h, stream, thread).id;
+    if let Some(body) = reply {
+        let _replied = h
+            .dispatch(Action::ReplyToReviewComment {
+                comment_id,
+                body: body.to_owned(),
+            })
+            .unwrap();
+    }
+    let _closed = h
+        .dispatch(Action::SetReviewCommentStatus { comment_id, status })
+        .unwrap();
+    comment_id
+}
+
+fn update_pr(
+    h: &Harness,
+    stream: StreamId,
+    reply_comment_ids: Vec<ReviewCommentId>,
+) -> Result<ActionOutcome, CoreError> {
+    h.dispatch(Action::UpdatePullRequest {
+        stream_id: stream,
+        title: "Fix".to_owned(),
+        body: String::new(),
+        reply_comment_ids,
+    })
+}
+
+fn waiting_to_post(h: &Harness, stream: StreamId, thread: &str) -> bool {
+    thread_comment(h, stream, thread)
+        .github
+        .unwrap()
+        .pending_sync
+}
+
+#[test]
+fn updating_the_pull_request_posts_the_replies_the_person_saw() {
+    let h = harness();
+    let (stream, _number, _path, _fixture) = stream_with_unpushed_fix(
+        &h,
+        "update-posts",
+        &["fixed", "declined", "no_reason", "unseen"],
+    );
+    let fixed = close_thread(&h, stream, "fixed", CommentStatus::Resolved, Some("Done."));
+    let declined = close_thread(
+        &h,
+        stream,
+        "declined",
+        CommentStatus::WontFix,
+        Some("Kept for old clients."),
+    );
+    let no_reason = close_thread(&h, stream, "no_reason", CommentStatus::WontFix, None);
+    let _unseen = close_thread(
+        &h,
+        stream,
+        "unseen",
+        CommentStatus::Resolved,
+        Some("Later."),
+    );
+
+    let outcome = update_pr(&h, stream, vec![fixed, declined, no_reason]).unwrap();
+    let ActionOutcome::PullRequestUpdated {
+        pull_request,
+        replies_error,
+        ..
+    } = outcome
+    else {
+        panic!("Expected an updated pull request");
+    };
+    assert!(replies_error.is_none(), "{replies_error:?}");
+    let resolved: Vec<bool> = pull_request
+        .snapshot
+        .review_threads
+        .iter()
+        .map(|thread| thread.resolved)
+        .collect();
+    assert_eq!(resolved, [true, true, false, false]);
+    assert!(!waiting_to_post(&h, stream, "fixed"));
+    assert!(!waiting_to_post(&h, stream, "declined"));
+    assert!(waiting_to_post(&h, stream, "no_reason"));
+    assert!(waiting_to_post(&h, stream, "unseen"));
+
+    let log: Vec<_> = h
+        .core
+        .action_log(2)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.kind, entry.status))
+        .collect();
+    assert!(
+        log.contains(&("update_pull_request".to_owned(), ActionStatus::Succeeded)),
+        "{log:?}"
+    );
+    assert!(log.contains(&(
+        "sync_review_comments_to_github".to_owned(),
+        ActionStatus::Succeeded
+    )));
+}
+
+#[test]
+fn a_failed_reply_leaves_the_push_done_and_offers_to_post_again() {
+    let h = harness();
+    let (stream, _number, path, _fixture) =
+        stream_with_unpushed_fix(&h, "update-post-fails", &["fixed"]);
+    let fixed = close_thread(&h, stream, "fixed", CommentStatus::Resolved, Some("Done."));
+    *h.github.resolve_failure.lock().unwrap() = true;
+
+    let ActionOutcome::PullRequestUpdated { replies_error, .. } =
+        update_pr(&h, stream, vec![fixed]).unwrap()
+    else {
+        panic!("Expected an updated pull request");
+    };
+    assert!(replies_error.is_some());
+    let branch = h.environment(stream).branch;
+    let head = git_output(&path, &["rev-parse", "HEAD"]);
+    let remote = git_output(&path, &["ls-remote", "origin", &branch]);
+    assert!(remote.starts_with(head.trim()), "{remote}");
+    let log: Vec<_> = h
+        .core
+        .action_log(3)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.kind, entry.status))
+        .collect();
+    assert!(
+        log.contains(&("update_pull_request".to_owned(), ActionStatus::Succeeded)),
+        "{log:?}"
+    );
+    assert!(log.contains(&(
+        "sync_review_comments_to_github".to_owned(),
+        ActionStatus::Failed
+    )));
+
+    let readiness = h.detail(stream).summary.readiness;
+    assert_eq!(readiness.rule, RuleId::PrReviewSyncPending);
+    let CallToAction::RunAction { name, action } = readiness.actions[0].action.clone() else {
+        panic!("Expected a button that posts the reply");
+    };
+    assert_eq!(name, "Post 1 reply to GitHub");
+    *h.github.resolve_failure.lock().unwrap() = false;
+    let _posted = h.dispatch(*action).unwrap();
+    assert!(!waiting_to_post(&h, stream, "fixed"));
+}
+
+#[test]
+fn a_failed_push_posts_no_replies() {
+    let h = harness();
+    let (stream, _number, path, _fixture) =
+        stream_with_unpushed_fix(&h, "update-push-fails", &["fixed"]);
+    let fixed = close_thread(&h, stream, "fixed", CommentStatus::Resolved, Some("Done."));
+    git(
+        &path,
+        &["remote", "set-url", "origin", "/nowhere/missing.git"],
+    );
+
+    assert!(update_pr(&h, stream, vec![fixed]).is_err());
+    assert!(
+        !h.github
+            .review_reply_started
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(waiting_to_post(&h, stream, "fixed"));
+}
+
+#[test]
+fn a_reply_with_nothing_to_push_is_offered_on_its_own() {
+    let h = harness();
+    let (stream, _number, path, _fixture) =
+        stream_with_unpushed_fix(&h, "reply-only", &["question"]);
+    std::fs::remove_file(path.join("fix.ts")).unwrap();
+    let comment_id = thread_comment(&h, stream, "question").id;
+    let _replied = h
+        .dispatch(Action::ReplyToReviewComment {
+            comment_id,
+            body: "Which case do you mean?".to_owned(),
+        })
+        .unwrap();
+    let readiness = h.detail(stream).summary.readiness;
+    assert_eq!(readiness.rule, RuleId::PrReviewSyncPending);
+    assert!(
+        readiness.next_action.starts_with("Post 1 reply"),
+        "{readiness:?}"
+    );
+}

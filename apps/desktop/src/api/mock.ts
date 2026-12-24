@@ -128,6 +128,7 @@ import { validate, mockWorkflows } from "./mockWorkflows";
 import { mockMetrics } from "./mockMetrics";
 import coderabbitDescription from "../lib/fixtures/coderabbit-description.md?raw";
 import coderabbitReview from "../lib/fixtures/coderabbit-review.md?raw";
+import { waitingToPost } from "../lib/reviewReplies";
 
 /** GitHub avatar addresses for the mock's people and apps; others show initials. */
 const MOCK_AVATARS = Object.fromEntries(
@@ -3099,6 +3100,27 @@ function record(
   }
 }
 
+/** Puts pending replies and statuses on the pull request's review threads. */
+function postToGithub(snapshot: PullRequestSnapshot, comments: readonly CodeComment[]) {
+  for (const comment of comments) {
+    const github = comment.github;
+    if (github === null) continue;
+    const thread = snapshot.reviewThreads.find((t) => t.id === github.threadId);
+    for (const reply of comment.replies.filter((r) => r.pendingSync)) {
+      reply.githubCommentId = `PRRC_mock_${reply.id}`;
+      reply.pendingSync = false;
+      if (thread !== undefined) thread.comments += 1;
+    }
+    if (github.pendingStatus !== null) {
+      github.resolved = github.pendingStatus === "resolve";
+      if (thread !== undefined) thread.resolved = github.resolved;
+    }
+    github.pendingStatus = null;
+    github.pendingSync = false;
+  }
+  snapshot.unresolvedThreads = snapshot.reviewThreads.filter((t) => !t.resolved).length;
+}
+
 function emit(actionId: string | null, stream: Stream | null, payload: EventPayload, at: number) {
   const event: Event = {
     id: crypto.randomUUID(),
@@ -3313,22 +3335,8 @@ function execute(action: Action, notify = true): ActionOutcome {
               message:
                 "Write a comment explaining why you won't fix this before syncing to GitHub.",
             });
-          const thread = pull.snapshot.reviewThreads.find((t) => t.id === github.threadId);
-          for (const reply of comment.replies.filter((r) => r.pendingSync)) {
-            reply.githubCommentId = `PRRC_mock_${reply.id}`;
-            reply.pendingSync = false;
-            if (thread !== undefined) thread.comments += 1;
-          }
-          if (github.pendingStatus !== null) {
-            github.resolved = github.pendingStatus === "resolve";
-            if (thread !== undefined) thread.resolved = github.resolved;
-          }
-          github.pendingStatus = null;
-          github.pendingSync = false;
         }
-        pull.snapshot.unresolvedThreads = pull.snapshot.reviewThreads.filter(
-          (t) => !t.resolved,
-        ).length;
+        postToGithub(pull.snapshot, targets);
         pull.fetchedAt = now;
         emit(
           actionId,
@@ -6015,11 +6023,23 @@ function execute(action: Action, notify = true): ActionOutcome {
           });
         pr.snapshot.headSha = head;
         unpublishedHeads.delete(stream.id);
+        const replies = waitingToPost(mockComments(stream.id)).filter((comment) =>
+          action.replyCommentIds.includes(comment.id),
+        );
+        if (replies.length > 0) {
+          postToGithub(pr.snapshot, replies);
+          emit(
+            actionId,
+            stream,
+            { type: "review_comments_synced_to_github", count: replies.length },
+            now,
+          );
+        }
         return {
-          type: "pull_request_recorded",
+          type: "pull_request_updated",
           stream: { ...stream },
           pullRequest: { ...pr },
-          changes: [],
+          repliesError: null,
         };
       }
       case "push_pull_request":

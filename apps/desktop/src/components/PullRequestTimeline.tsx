@@ -233,7 +233,7 @@ function Thread({ thread }: { thread: ReviewThread }) {
         <span className="prc-ln">{where}</span>
         {done && <span className="prc-st">✓ Resolved</span>}
         {linked?.github?.pendingSync === true && (
-          <span className="ct-gh-pending">Pending sync</span>
+          <span className="ct-gh-pending">Not posted to GitHub</span>
         )}
         {thread.outdated && !done && <span className="prc-ln">Outdated</span>}
         <span className="prp-spacer" />

@@ -511,6 +511,7 @@ impl Core {
                         dirty: probed.dirty,
                         review,
                         unpushed,
+                        waiting_for_github: self.waiting_for_github(id, &inputs)?,
                     };
                     let readiness = (!active_session).then_some(Ok(facts));
                     (
@@ -1749,7 +1750,13 @@ fn populate_summary(
         );
     }
     if let Some(pull) = primary_pull {
-        crate::status::attach_pull_request(&mut status, pull, base, facts.fixed_review_threads);
+        crate::status::attach_pull_request(
+            &mut status,
+            pull,
+            base,
+            facts.fixed_review_threads,
+            facts.waiting_for_github(),
+        );
     }
     for action in &mut status.pending_actions {
         if let Some(occurrence) = occurrences.get(&(summary.stream.id, action.rule)) {
@@ -2009,7 +2016,7 @@ fn base_summaries(
             open_local_comments: 0,
             fixed_review_threads: 0,
             rereview_threads: 0,
-            github_resolution_pending: false,
+            waiting_to_post: readiness::WaitingToPost::default(),
             agent_review: None,
             base_pull_request: None,
             unread_sources: Vec::new(),
@@ -2047,6 +2054,48 @@ fn base_summaries(
     Ok(summaries)
 }
 
+/// Replies and resolutions each stream has for GitHub's review threads.
+fn waiting_to_post_by_stream(
+    conn: &Connection,
+    scope_json: Option<&str>,
+) -> Result<HashMap<StreamId, readiness::WaitingToPost>, CoreError> {
+    let pending_filter = if scope_json.is_some() {
+        "AND c.stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut waiting_to_post: HashMap<StreamId, readiness::WaitingToPost> = HashMap::new();
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT c.stream_id, COUNT(*) FROM review_comments c
+         WHERE c.github_resolved = 0 AND c.status != 'open' AND c.github_defer_resolution = 0
+           {pending_filter}
+           AND ({})
+         GROUP BY c.stream_id",
+        crate::review_comments::HAS_REQUIRED_EXPLANATION
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(scope_json), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })? {
+        let (stream, count) = row?;
+        waiting_to_post.entry(stream).or_default().resolutions = count;
+    }
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT c.stream_id, COUNT(*) FROM review_comment_replies r
+         JOIN review_comments c ON c.id = r.comment_id
+         WHERE c.github_thread_id IS NOT NULL
+           AND r.github_comment_id IS NULL AND NOT r.local_only
+           {pending_filter}
+         GROUP BY c.stream_id"
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(scope_json), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })? {
+        let (stream, count) = row?;
+        waiting_to_post.entry(stream).or_default().replies = count;
+    }
+    Ok(waiting_to_post)
+}
+
 /// Stored readiness inputs, loaded once per summary pass. `facts` adds effective
 /// attention from each summary and checks its environment's current paths.
 struct ReadinessInputs {
@@ -2055,7 +2104,7 @@ struct ReadinessInputs {
     open_local_comments: HashMap<StreamId, u32>,
     /// Open threads on each stream's pull request for comments closed here.
     fixed_review_threads: HashMap<StreamId, crate::pulls::agent_review::FixedHere>,
-    github_resolutions_pending: HashSet<StreamId>,
+    waiting_to_post: HashMap<StreamId, readiness::WaitingToPost>,
     involvement_facts: HashMap<StreamId, crate::status::InvolvementFacts>,
     repositories: HashMap<RepositoryId, Repository>,
     environments: HashMap<StreamId, Environment>,
@@ -2466,21 +2515,7 @@ impl ReadinessInputs {
             let (stream, count) = row?;
             let _previous = open_local_comments.insert(stream, count);
         }
-        let pending_filter = if scope_json.is_some() {
-            "AND c.stream_id IN (SELECT value FROM json_each(?1))"
-        } else {
-            ""
-        };
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT DISTINCT c.stream_id FROM review_comments c
-             WHERE c.github_resolved = 0 AND c.status != 'open' AND c.github_defer_resolution = 0
-               {pending_filter}
-               AND ({})",
-            crate::review_comments::HAS_REQUIRED_EXPLANATION
-        ))?;
-        let github_resolutions_pending = statement
-            .query_map(rusqlite::params_from_iter(&scope_json), |row| row.get(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
+        let waiting_to_post = waiting_to_post_by_stream(conn, scope_json.as_deref())?;
         Ok(Self {
             default_agent: crate::settings::default_agent(conn)?,
             local_changes: HashMap::new(),
@@ -2491,7 +2526,7 @@ impl ReadinessInputs {
                 &pull_requests,
                 scope,
             )?,
-            github_resolutions_pending,
+            waiting_to_post,
             involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
             open_deliveries: HashMap::new(),
@@ -2565,7 +2600,11 @@ impl ReadinessInputs {
                 .fixed_review_threads
                 .get(&stream.id)
                 .map_or(0, |fixed| fixed.by_rereview),
-            github_resolution_pending: self.github_resolutions_pending.contains(&stream.id),
+            waiting_to_post: self
+                .waiting_to_post
+                .get(&stream.id)
+                .copied()
+                .unwrap_or_default(),
             base_pull_request: None,
             unread_sources: Vec::new(),
             open_work: self

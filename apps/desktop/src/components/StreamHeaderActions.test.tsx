@@ -705,11 +705,15 @@ it("does the step it names from its button, and only links to GitHub from the li
     streamId: "stream-1",
     commentIds: [],
   };
-  const text = "Sync review comments on #42 to GitHub";
+  const text = "Post 3 replies on #42";
   renderHeader(
     { ...baseReadiness, rule: "pr_review_sync_pending", nextAction: text },
     [
-      nextStep("Sync to GitHub", { kind: "run_action", name: "Sync to GitHub", action: sync }),
+      nextStep("Post 3 replies to GitHub", {
+        kind: "run_action",
+        name: "Post 3 replies to GitHub",
+        action: sync,
+      }),
       stateAction("pr-agent-review", "Agent review", "Needs an agent review"),
     ],
     mutate,
@@ -733,7 +737,7 @@ it("does the step it names from its button, and only links to GitHub from the li
   });
   expect(openUrl).toHaveBeenCalledExactlyOnceWith("https://github.com/acme/widgets/pull/42");
 
-  const button = buttonNamed("Sync to GitHub");
+  const button = buttonNamed("Post 3 replies to GitHub");
   expect(button.getAttribute("data-variant")).toBe("solid");
   act(() => {
     button.click();

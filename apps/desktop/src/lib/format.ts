@@ -145,7 +145,7 @@ const ACTION_LABELS: Record<string, string> = {
   reply_to_review_comment: "Replied to a review comment",
   edit_review_comment: "Edited a review comment",
   clear_review_comments: "Cleared review comments",
-  sync_review_comments_to_github: "Synced review comments to GitHub",
+  sync_review_comments_to_github: "Posted review replies to GitHub",
   delete_review_comment: "Deleted a review comment",
   set_review_comment_status: "Updated a review comment status",
   update_review_comment: "Updated a review comment",

@@ -492,7 +492,7 @@ impl StreamRun {
             .to_owned()
     }
 
-    const fn asked_about_close(&self) -> bool {
+    pub(super) const fn asked_about_close(&self) -> bool {
         matches!(
             self.status,
             RunStatus::Waiting {

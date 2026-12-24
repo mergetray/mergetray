@@ -12,6 +12,7 @@ import {
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { onCodeFileRequest, takeCodeFile } from "../lib/codeFocus";
+import { allComments, postLabel, waitingToPost } from "../lib/reviewReplies";
 
 import { apiErrorOf } from "../api";
 import {
@@ -227,13 +228,11 @@ export function StreamCodeTab({
   const additions = files.reduce((n, file) => n + file.additions, 0);
   const deletions = files.reduce((n, file) => n + file.deletions, 0);
   const included = files.filter((file) => !data.excludedPaths.includes(file.path));
-  const allComments = [...data.files.flatMap((file) => file.comments), ...data.unlistedComments];
-  const readyToSyncGithub = allComments.filter(
-    (c) => c.github?.pendingSync === true && c.github.pendingStatus !== "needs_wont_fix_note",
-  ).length;
+  const comments = allComments(data);
+  const repliesToPost = waitingToPost(comments);
   const hasLocalComments =
     data.reviews.some((review) => review.commentsClearedAt === null) ||
-    allComments.some((c) => c.github === null);
+    comments.some((c) => c.github === null);
   return (
     <CommentStream key={streamId} streamId={streamId}>
       <OpenCommentSession.Provider value={onOpenSession}>
@@ -314,7 +313,7 @@ export function StreamCodeTab({
                     </Button>
                   </>
                 )}
-                {readyToSyncGithub > 0 && (
+                {repliesToPost.length > 0 && (
                   <Button
                     size="compact"
                     variant="solid"
@@ -331,9 +330,7 @@ export function StreamCodeTab({
                       );
                     }}
                   >
-                    {syncGithub.isPending
-                      ? "Syncing…"
-                      : `Sync ${String(readyToSyncGithub)} to GitHub`}
+                    {syncGithub.isPending ? "Posting…" : postLabel(repliesToPost)}
                   </Button>
                 )}
                 {hasLocalComments && (
