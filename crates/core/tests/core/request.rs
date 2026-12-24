@@ -180,6 +180,12 @@ fn session_and_diagnostics_wire_samples(
             json!({"method": "comment_image", "url": "https://example.com/a.gif"}),
         ),
         (
+            Request::AttachedImage {
+                path: "/tmp/shot.png".to_owned(),
+            },
+            json!({"method": "attached_image", "path": "/tmp/shot.png"}),
+        ),
+        (
             Request::SessionFilePath {
                 session_id,
                 path: "src/lib.rs".to_owned(),
@@ -317,6 +323,7 @@ fn core_handle_dispatches_as_human_and_enforces_actor_policy() {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             }),
         })
         .unwrap();

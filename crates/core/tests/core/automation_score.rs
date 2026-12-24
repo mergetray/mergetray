@@ -140,7 +140,10 @@ fn reviews_started_by_hand_are_suggested_and_switching_workflows_accepts() {
     history.streams(4, "review", false, Status::Succeeded);
     let before = history.metrics();
     assert!(before.suggestions.is_empty());
-    assert_eq!((before.hands_off.by_hand, before.hands_off.score), (0, None));
+    assert_eq!(
+        (before.hands_off.by_hand, before.hands_off.score),
+        (0, None)
+    );
 
     history.streams(1, "review", false, Status::Failed);
     let (_, accept, effects) = only_step(&history.metrics());

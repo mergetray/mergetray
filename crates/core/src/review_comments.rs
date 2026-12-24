@@ -41,13 +41,7 @@ impl Drop for SyncingReplies<'_> {
     }
 }
 
-text_enum!(
-    /// The side of the diff a comment is on: removed lines are old, the rest new.
-    CommentSide {
-        Old => "old",
-        New => "new",
-    }
-);
+pub use mergetray_types::domain::CommentSide;
 
 text_enum!(
     /// How much an agent review's finding matters. A person's comments have none.
@@ -971,6 +965,19 @@ impl Core {
                 EventPayload::ReviewCommentsCleared { count: u32::try_from(count).unwrap_or(u32::MAX) }))?;
             Ok(ActionOutcome::ReviewHistoryChanged { stream })
         })
+    }
+
+    /// The comments among `comment_ids` with something GitHub can take now.
+    pub(crate) fn pending_github_comments(
+        &self,
+        stream_id: StreamId,
+        comment_ids: &[ReviewCommentId],
+    ) -> Result<Vec<ReviewCommentId>, CoreError> {
+        let comments = stream_comments(&*self.lock()?, stream_id)?;
+        Ok(still_pending(comments, comment_ids)
+            .into_iter()
+            .map(|comment| comment.id)
+            .collect())
     }
 
     pub(crate) fn sync_review_comments_to_github(

@@ -4,19 +4,19 @@ import type { Action } from "./Action";
 /**
  * Something a person keeps doing that MergeTray could take over.
  */
-export type Suggestion = { "kind": "step",
+export type Suggestion = { "kind": "step", 
 /**
  * Stable, for dismissing it.
  */
-id: string, label: string, repository: string | null,
+id: string, label: string, repository: string | null, 
 /**
  * Streams where they started it, of the `streams` that reached it.
  */
-byHand: number, streams: number,
+byHand: number, streams: number, 
 /**
  * Makes it start on its own in new streams.
  */
-accept: Action,
+accept: Action, 
 /**
  * Everything accepting changes, in plain words.
  */

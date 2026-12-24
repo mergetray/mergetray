@@ -357,6 +357,7 @@ fn removing_a_repository_keeps_archived_streams_by_default_and_allows_reregister
             parent_id: None,
             source: None,
             local_checkout: true,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .unwrap()
     else {
@@ -427,6 +428,7 @@ fn removing_a_repository_keeps_archived_streams_by_default_and_allows_reregister
             parent_id: None,
             source: None,
             local_checkout: true,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .unwrap();
 }

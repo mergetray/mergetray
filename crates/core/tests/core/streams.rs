@@ -22,6 +22,7 @@ fn create_untitled(
             parent_id: None,
             source: None,
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         },
     )? {
         ActionOutcome::StreamCreated { stream } => Ok(stream),
@@ -170,6 +171,7 @@ fn create_from_issue(
                 issue: issue(number),
             }),
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .unwrap()
     {

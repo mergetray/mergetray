@@ -50,6 +50,7 @@ import type { Readiness } from "../bindings/Readiness";
 import type { RepositoryCommand } from "../bindings/RepositoryCommand";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
+import type { StreamPlace } from "../bindings/StreamPlace";
 import type { StreamLink } from "../bindings/StreamLink";
 import { absoluteDate, actionLabel, relativeTime } from "../lib/format";
 import type { ReadSource } from "../bindings/ReadSource";
@@ -618,6 +619,7 @@ function StreamViewContent({
         setSelectedSession({ kind: "latest" });
         break;
       case "pull_request":
+      case "pull_request_comment":
         showSection(`pr-${target.number}`, "pull-request");
         break;
       case "pull_requests":
@@ -634,6 +636,20 @@ function StreamViewContent({
         setTargetEvent({ id: `comment-${target.linkId}-${target.commentId}` });
         break;
       case "nothing":
+        break;
+    }
+  };
+  const openPlace = (place: StreamPlace) => {
+    switch (place) {
+      case "code":
+        showCode();
+        break;
+      case "workflow":
+      case "activity":
+        setTab(place);
+        break;
+      case "worktree":
+        setWorktreeOpen(true);
         break;
     }
   };
@@ -1060,6 +1076,7 @@ function StreamViewContent({
               counts={data.summary.descendantCounts}
               actions={data.attachedWorkflow.actions}
               visibleSessionId={visibleApprovalSessionId}
+              onOpenPlace={openPlace}
             />
           </div>
         </div>

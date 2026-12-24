@@ -72,6 +72,7 @@ fn setup(root: &Path) -> (Core, StreamId) {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             },
         )
         .unwrap()
@@ -452,6 +453,7 @@ fn start_semi_automatic(root: &Path) -> (Runtime, StreamId) {
         parent_id: None,
         source: None,
         local_checkout: false,
+        kind: Some(mergetray_core::domain::StreamKind::Delivery),
     }) {
         ActionOutcome::StreamCreated { stream } => stream.id,
         other => unreachable_outcome(&other),

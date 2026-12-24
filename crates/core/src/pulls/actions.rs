@@ -11,9 +11,9 @@ use super::{
 use crate::actions::{Action, ActionOutcome, Actor, AttentionChange};
 use crate::db;
 use crate::domain::{Attention, ParentRelation, RepoRef, Repository, Stream, StreamOrigin};
-use crate::error::CoreError;
+use crate::error::{ApiError, CoreError};
 use crate::events::EventPayload;
-use crate::ids::{ActionId, PullRequestId, RepositoryId, StreamId};
+use crate::ids::{ActionId, PullRequestId, RepositoryId, ReviewCommentId, StreamId};
 use crate::readiness;
 use crate::service::{Core, CoreObservation, MAX_TITLE_CHARS, validate_title};
 use crate::time::Timestamp;
@@ -235,7 +235,7 @@ impl Core {
             .is_some_and(|pull| pull.snapshot.viewer_mentioned);
         snapshot.viewer_mentioned |= mentioned || previously_mentioned;
         if !repository.excluded_files.is_empty() {
-            snapshot.apply_file_exclusions(&repository.excluded_files)?;
+            super::apply_file_exclusions(&mut snapshot, &repository.excluded_files)?;
         }
         Ok(snapshot)
     }
@@ -280,6 +280,9 @@ impl Core {
                 store::delete(tx, &own)?;
             }
             also(tx)?;
+            // Its work ships, so the stream delivers it.
+            let mut stream = db::require_stream(tx, stream.id)?;
+            self.make_delivery(tx, id, &mut stream)?;
             store::insert(tx, &pull_request)?;
             db::insert_event(
                 tx,
@@ -294,11 +297,11 @@ impl Core {
                     },
                 ),
             )?;
-            self.record_initial_mention(tx, id, stream, &pull_request)?;
+            self.record_initial_mention(tx, id, &stream, &pull_request)?;
             crate::workflows::attached::attach_for_pull_request(
                 tx,
                 Some(id),
-                stream,
+                &stream,
                 &pull_request.snapshot,
                 now,
             )?;
@@ -343,6 +346,9 @@ impl Core {
                 }
                 store::move_to_stream(tx, pull.id, stream_id)?;
                 pull.stream_id = stream_id;
+                // Its work ships, so the stream delivers it.
+                let mut stream = db::require_stream(tx, stream_id)?;
+                self.make_delivery(tx, id, &mut stream)?;
                 db::insert_event(
                     tx,
                     &self.event(
@@ -465,7 +471,8 @@ impl Core {
                     committed.files,
                 )?;
             }
-            Ok(())
+            // Opening the pull request acts on the agent's answers.
+            self.review_stream_answers(tx, id, stream_id)
         })
     }
 
@@ -586,26 +593,13 @@ impl Core {
             if let Some(existing) = store::by_number(tx, repo, number)? {
                 return Err(already_attached(&existing));
             }
-            let stream = Stream {
-                id: pull_request.stream_id,
-                repository_id: Some(repository_id),
-                parent_id: None,
-                title: title.clone(),
-                intent: String::new(),
-                origin: StreamOrigin::PullRequestSync,
-                attention: Attention::Active,
-                parent_relation: ParentRelation::Work,
-                closure: None,
-                snoozed_until: None,
-                snoozed_at: None,
-                snooze_scope: None,
-                woken_at: None,
-                note: None,
-                work_type: None,
-                device_id: Some(self.device_id),
-                created_at: now,
-                updated_at: now,
-            };
+            let stream = tracked_stream(
+                pull_request.stream_id,
+                repository_id,
+                title.clone(),
+                self.device_id,
+                now,
+            );
             db::insert_stream(tx, &stream)?;
             db::insert_event(
                 tx,
@@ -815,24 +809,98 @@ impl Core {
                 "The worktree is on a different branch. Restore the stream's branch first.",
             ));
         }
-        if git.resolve_commit(path, "HEAD")?.as_deref() == Some(pull.snapshot.head_sha.as_str()) {
+        let head = git.resolve_commit(path, "HEAD")?;
+        if head.as_deref() == Some(pull.snapshot.head_sha.as_str()) {
             return Err(CoreError::invalid(format!(
                 "Nothing to push: #{number} already has your latest commit."
             )));
         }
         git.push(path, &environment.branch, false)?;
-        self.refresh_pull_request_then(id, pull.id, also)
+        if let Some(pushed) = head {
+            self.remember_push(stream_id, pull.snapshot.head_sha, pushed)?;
+        }
+        let outcome = self.refresh_pull_request_then(id, pull.id, also)?;
+        // The stream page reads the last git check, which was before the push.
+        if let Err(error) = self.local_change_probe(stream_id, false) {
+            tracing::warn!(%stream_id, %error, "couldn't check the worktree after pushing");
+        }
+        Ok(outcome)
+    }
+
+    /// Remembers a push made while GitHub reported `reported`. GitHub may
+    /// still report any head pushed before it that it hadn't caught up with.
+    fn remember_push(
+        &self,
+        stream_id: StreamId,
+        reported: String,
+        pushed: String,
+    ) -> Result<(), CoreError> {
+        let now = self.now();
+        let mut by_stream = self
+            .pushed_heads
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+        let mut superseded = match by_stream.remove(&stream_id) {
+            Some(earlier) if earlier.awaited(&reported, now) => {
+                let mut heads = earlier.superseded;
+                heads.push(earlier.pushed);
+                heads
+            }
+            _ => vec![reported],
+        };
+        superseded.retain(|head| *head != pushed);
+        let _previous = by_stream.insert(
+            stream_id,
+            super::PushedHead {
+                superseded,
+                pushed,
+                pushed_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Forgets the push once GitHub reports it, or a head it doesn't know, so
+    /// a branch later reset to an older commit isn't taken for GitHub lagging.
+    fn settle_push(&self, stream_id: StreamId, reported: &str) {
+        if let Ok(mut pushes) = self.pushed_heads.lock()
+            && pushes
+                .get(&stream_id)
+                .is_some_and(|push| !push.supersedes(reported))
+        {
+            let _settled = pushes.remove(&stream_id);
+        }
+    }
+
+    /// The commit this run pushed, while GitHub still reports `reported`, a
+    /// head from before that push.
+    pub(crate) fn pushed_head(
+        &self,
+        stream_id: StreamId,
+        reported: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let now = self.now();
+        Ok(self
+            .pushed_heads
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?
+            .get(&stream_id)
+            .filter(|push| push.awaited(reported, now))
+            .map(|push| push.pushed.clone()))
     }
 
     /// Commits what's uncommitted in the stream's worktree, then pushes it to
     /// the open pull request. A message is needed only when there's
-    /// something to commit; with nothing to push either, it's refused.
+    /// something to commit; with nothing to push either, it's refused. Then
+    /// it posts the review replies the person confirmed with it, as their own
+    /// logged action: the push stands whether or not that works.
     pub(crate) fn update_pull_request(
         &self,
         id: ActionId,
         stream_id: StreamId,
         title: &str,
         body: &str,
+        reply_comment_ids: &[ReviewCommentId],
     ) -> Result<ActionOutcome, CoreError> {
         let pull = self.open_pull_request(stream_id)?;
         let dirty = self
@@ -857,7 +925,7 @@ impl Core {
         } else {
             None
         };
-        self.push_pull_request_then(id, stream_id, |tx| {
+        let pushed = self.push_pull_request_then(id, stream_id, |tx| {
             if let Some(committed) = &committed {
                 let _stream = self.record_commit(
                     tx,
@@ -868,8 +936,54 @@ impl Core {
                     committed.files,
                 )?;
             }
-            Ok(())
+            // Pushing to the pull request acts on the agent's answers.
+            self.review_stream_answers(tx, id, stream_id)?;
+            crate::workflows::attached::leave_update_step(tx, id, stream_id, self.now())
+        })?;
+        let (posted, replies_error) =
+            match self.post_confirmed_replies(stream_id, reply_comment_ids) {
+                Ok(posted) => (posted, None),
+                Err(error) => (None, Some(Box::new(ApiError::from(error)))),
+            };
+        let ActionOutcome::PullRequestRecorded {
+            stream,
+            pull_request,
+            ..
+        } = posted.unwrap_or(pushed)
+        else {
+            return Err(CoreError::invalid(
+                "Unexpected result after updating the pull request.",
+            ));
+        };
+        Ok(ActionOutcome::PullRequestUpdated {
+            stream,
+            pull_request,
+            replies_error,
         })
+    }
+
+    /// Posts what's still pending on these threads, if anything is.
+    fn post_confirmed_replies(
+        &self,
+        stream_id: StreamId,
+        comment_ids: &[ReviewCommentId],
+    ) -> Result<Option<ActionOutcome>, CoreError> {
+        if comment_ids.is_empty() {
+            return Ok(None);
+        }
+        let comment_ids = self.pending_github_comments(stream_id, comment_ids)?;
+        if comment_ids.is_empty() {
+            return Ok(None);
+        }
+        // Update PR is a person's action, and they confirmed these with it.
+        self.dispatch(
+            Actor::Human,
+            Action::SyncReviewCommentsToGithub {
+                stream_id,
+                comment_ids,
+            },
+        )
+        .map(Some)
     }
 
     pub(crate) fn request_review(
@@ -930,6 +1044,9 @@ impl Core {
                 pull_request.snapshot.number
             )));
         }
+        // A push GitHub didn't report at the last refresh. Its checks and
+        // approvals were about the commit before it then; ask again below.
+        let awaited = self.pushed_head(stream_id, &pull_request.snapshot.head_sha)?;
         let (_stream, repository) =
             self.stream_and_repository(stream_id, "This stream has no repository.")?;
         let methods = self.merge_methods(stream_id)?;
@@ -957,10 +1074,21 @@ impl Core {
         }
         let fresh = self.fetch_snapshot(&pull_request.repo, pull_request.snapshot.number)?;
         let pulls = store::all(&*self.lock()?)?;
-        if fresh.head_sha != pull_request.snapshot.head_sha {
-            return Err(CoreError::invalid(
-                "The pull request head changed. Refresh before merging.",
-            ));
+        match awaited {
+            // GitHub has caught up with the push, so what it says is current.
+            Some(pushed) if fresh.head_sha == pushed => {}
+            Some(_) if fresh.head_sha == pull_request.snapshot.head_sha => {
+                return Err(CoreError::invalid(format!(
+                    "GitHub doesn't show your latest push to #{} yet. Try again in a moment.",
+                    pull_request.snapshot.number
+                )));
+            }
+            _ if fresh.head_sha != pull_request.snapshot.head_sha => {
+                return Err(CoreError::invalid(
+                    "The pull request head changed. Refresh before merging.",
+                ));
+            }
+            _ => {}
         }
         let current = PullRequest {
             snapshot: fresh,
@@ -1209,6 +1337,9 @@ impl Core {
                 changes,
             })
         })?;
+        if let ActionOutcome::PullRequestRecorded { pull_request, .. } = &outcome {
+            self.settle_push(pull_request.stream_id, &pull_request.snapshot.head_sha);
+        }
         let mut report = SyncReport::default();
         self.finish_team_transition(&current.snapshot, &outcome, &mut report);
         for error in report.errors {
@@ -2485,6 +2616,38 @@ fn already_attached(existing: &PullRequest) -> CoreError {
         ),
         stream_id: Some(existing.stream_id),
         repository_id: None,
+    }
+}
+
+/// The stream a tracked pull request gets: a Delivery stream, since its work
+/// already ships.
+fn tracked_stream(
+    id: StreamId,
+    repository_id: RepositoryId,
+    title: String,
+    device_id: crate::ids::DeviceId,
+    now: Timestamp,
+) -> Stream {
+    Stream {
+        id,
+        repository_id: Some(repository_id),
+        parent_id: None,
+        title,
+        intent: String::new(),
+        origin: StreamOrigin::PullRequestSync,
+        attention: Attention::Active,
+        parent_relation: ParentRelation::Work,
+        closure: None,
+        snoozed_until: None,
+        snoozed_at: None,
+        snooze_scope: None,
+        woken_at: None,
+        note: None,
+        work_type: None,
+        kind: crate::domain::StreamKind::Delivery,
+        device_id: Some(device_id),
+        created_at: now,
+        updated_at: now,
     }
 }
 

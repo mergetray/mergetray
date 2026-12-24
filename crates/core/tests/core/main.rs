@@ -35,6 +35,8 @@ mod mcp_stream_inspection;
 mod mcp_workflow_runs;
 mod merge_methods;
 mod metrics;
+mod needs_you;
+mod next_step_buttons;
 mod notifications;
 mod observation;
 mod oracle;
@@ -62,6 +64,7 @@ mod snoozes;
 mod sources;
 mod start_building;
 mod stream_code;
+mod stream_kind;
 mod streams;
 mod suggestions;
 mod tasks;
@@ -476,6 +479,7 @@ impl GitHub for FakeGitHub {
                         url: None,
                         created_at: "2026-09-24T00:00:00Z".to_owned(),
                         updated_at: None,
+                        viewer_did_author: None,
                     }],
                     review_id: None,
                     diff_hunk: String::new(),
@@ -548,6 +552,7 @@ impl GitHub for FakeGitHub {
                             url: thread.url.clone(),
                             created_at: "2026-09-25T00:00:00Z".to_owned(),
                             updated_at: None,
+                            viewer_did_author: None,
                         });
                     if std::mem::take(&mut *self.review_reply_response_lost.lock().unwrap()) {
                         return Err(SourceError::Parse {
@@ -1280,6 +1285,8 @@ impl Harness {
                 parent_id,
                 source: None,
                 local_checkout: false,
+                // Most tests build; `stream_kind` covers the default.
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             })
             .unwrap()
         {

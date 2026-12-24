@@ -33,11 +33,11 @@ series: Array<MetricsBucket>,
 /**
  * Most tokens first.
  */
-models: Array<ModelUsage>, flow: MetricsFlow, handsOff: HandsOffScore,
+models: Array<ModelUsage>, flow: MetricsFlow, handsOff: HandsOffScore, 
 /**
  * What could run by itself, from the last 30 days whatever the period.
  */
-suggestions: Array<Suggestion>,
+suggestions: Array<Suggestion>, 
 /**
  * When token counts start: the earliest recorded. Older sessions have none.
  */

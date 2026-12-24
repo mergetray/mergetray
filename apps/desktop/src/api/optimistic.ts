@@ -8,12 +8,12 @@ import type { StreamSummary } from "../bindings/StreamSummary";
 
 /** Browser/optimistic approximation until the core supplies inInbox. */
 export function previewInInbox(
-  status: Pick<StreamStatus, "involvement" | "snooze" | "lifecycle" | "unreadSources">,
+  status: Pick<StreamStatus, "involvement" | "snooze" | "lifecycle">,
 ): boolean {
   return (
     status.involvement === "yours" &&
     status.snooze.effective === null &&
-    (status.lifecycle.state === "open" || status.unreadSources.length > 0)
+    status.lifecycle.state === "open"
   );
 }
 
@@ -79,14 +79,7 @@ export function optimisticSummary(
           ...current.status,
           lifecycle,
           snooze,
-          // Closing settles what's unread so far; only later news returns it.
-          inInbox: previewInInbox({
-            ...current.status,
-            lifecycle,
-            snooze,
-            unreadSources:
-              current.status.lifecycle.state === "open" ? [] : current.status.unreadSources,
-          }),
+          inInbox: previewInInbox({ ...current.status, lifecycle, snooze }),
         },
         stream: {
           ...current.stream,
@@ -127,6 +120,11 @@ export function optimisticSummary(
           }
         : current;
     }
+    if (action.type === "set_stream_kind") {
+      return action.streamId === current.stream.id
+        ? { ...current, stream: { ...current.stream, kind: action.kind } }
+        : current;
+    }
     if (action.type === "set_parent") {
       return action.streamIds.includes(current.stream.id)
         ? { ...current, stream: { ...current.stream, parentId: action.parentId } }
@@ -159,6 +157,7 @@ export const pendingActions = {
         "set_attention",
         "edit_stream",
         "set_note",
+        "set_stream_kind",
         "set_parent",
         "set_comment_state",
         "set_settings",

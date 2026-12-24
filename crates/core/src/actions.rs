@@ -23,24 +23,7 @@ use crate::triggers::sources::{TriggerSource, TriggerSourceInput};
 use crate::triggers::{DeliveryStatus, Trigger, TriggerDefinition};
 use crate::workflows::{Workflow, WorkflowDefinition};
 
-text_enum!(
-    /// Who invoked an action.
-    ActorKind {
-        Human => "human",
-        Hook => "hook",
-        Sync => "sync",
-        /// MergeTray's automation runner, doing what an enabled automation says.
-        Automation => "automation",
-        /// A coding session asking MergeTray to act on its stream tree.
-        Agent => "agent",
-        /// A delivery to a trigger from outside, through a source that
-        /// presents a secret (HTTP, a link or command).
-        External => "external",
-        /// A source MergeTray polls (GitHub), delivering a new item to its
-        /// trigger.
-        Source => "source",
-    }
-);
+pub use crate::domain::ActorKind;
 
 /// The caller's provenance. Coding sessions must carry their existing
 /// MergeTray identity when requesting an action.
@@ -317,6 +300,11 @@ pub enum Action {
         source: Option<SourceInput>,
         /// Work in the repository's local checkout instead of a worktree of its own.
         local_checkout: bool,
+        /// Omitted, a stream is an Issue, unless it comes from a linked
+        /// GitHub issue or sits under an Issue: those are Delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        kind: Option<crate::domain::StreamKind>,
     },
     /// Idempotently create or return the hidden singleton Oracle system stream.
     EnsureOracleStream,
@@ -554,6 +542,14 @@ pub enum Action {
         stream_id: StreamId,
         work_type: String,
     },
+    /// Make the stream an Issue, which plans, or a Delivery, which builds.
+    /// Delivery → Issue is refused once the stream has commits ahead of its
+    /// base, uncommitted changes or a pull request, or while it's building:
+    /// that work ships from a Delivery stream.
+    SetStreamKind {
+        stream_id: StreamId,
+        kind: crate::domain::StreamKind,
+    },
     /// Link another external source to an existing stream, such as a second
     /// issue that will be solved in the same pull request. The first issue a
     /// person links moves a stream that hasn't started work to the issue's
@@ -578,6 +574,16 @@ pub enum Action {
         link_id: LinkId,
         comment_id: String,
         change: CommentChange,
+    },
+    /// Dismiss a comment on the stream's open pull request that waits for an
+    /// answer (or bring it back), without replying on GitHub.
+    SetPullRequestCommentState {
+        stream_id: StreamId,
+        /// The pull request's number.
+        number: u32,
+        /// GitHub's node id for the comment, review, or thread reply.
+        comment_id: String,
+        dismissed: bool,
     },
     /// Create the stream's worktree if it doesn't have one yet.
     EnsureEnvironment {
@@ -817,6 +823,13 @@ pub enum Action {
         provider: SessionProvider,
         model: Option<String>,
         effort: Option<String>,
+        /// The person's own message, from the new-session composer. Empty
+        /// plans from the stream's intent alone.
+        #[serde(default)]
+        prompt: String,
+        /// Existing local files to include with the person's message.
+        #[serde(default)]
+        files: Vec<String>,
     },
     /// An agent in the stream says it's about to change code: ends Planning
     /// and moves an attached workflow from Planning to Build. Agents only.
@@ -833,6 +846,21 @@ pub enum Action {
         provider: SessionProvider,
         rows: u16,
         cols: u16,
+        /// A model id; None uses the provider's configured default.
+        model: Option<String>,
+        /// A reasoning effort; None uses the provider's default.
+        effort: Option<String>,
+    },
+    /// Build an Issue's plan: create a Delivery sub-stream titled "BUILD: "
+    /// and the Issue's title, with its repository and plan, and start
+    /// building there. The Issue keeps planning.
+    StartDelivery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval_level: Option<crate::sessions::ApprovalLevel>,
+        /// The Issue.
+        stream_id: StreamId,
+        provider: SessionProvider,
         /// A model id; None uses the provider's configured default.
         model: Option<String>,
         /// A reasoning effort; None uses the provider's default.
@@ -975,11 +1003,15 @@ pub enum Action {
     },
     /// Bring the stream's open pull request up to date with its worktree:
     /// commit every uncommitted file with this message, then push. With
-    /// nothing uncommitted, it only pushes.
+    /// nothing uncommitted, it only pushes. Once the push succeeds, it posts
+    /// what's pending on the GitHub threads the person saw listed
+    /// (`reply_comment_ids`); a failure there doesn't undo the push.
     UpdatePullRequest {
         stream_id: StreamId,
         title: String,
         body: String,
+        #[serde(default)]
+        reply_comment_ids: Vec<crate::ids::ReviewCommentId>,
     },
     /// Merge the stream's pull request on GitHub. Without a method, it uses
     /// the repository's preferred one; a method given becomes the preference.
@@ -1362,10 +1394,12 @@ impl Action {
             | Self::DiscardStream { .. }
             | Self::SetNote { .. }
             | Self::SetWorkType { .. }
+            | Self::SetStreamKind { .. }
             | Self::LinkSource { .. }
             | Self::UnlinkSource { .. }
             | Self::RefreshSource { .. }
             | Self::SetCommentState { .. }
+            | Self::SetPullRequestCommentState { .. }
             | Self::EnsureEnvironment { .. }
             | Self::PullLatest { .. }
             | Self::UseLocalCheckout { .. }
@@ -1400,6 +1434,7 @@ impl Action {
             | Self::StartPlanning { .. }
             | Self::StartBuilding { .. }
             | Self::StartStreamWork { .. }
+            | Self::StartDelivery { .. }
             | Self::StartIssueWork { .. }
             | Self::RespondToIssueComment { .. }
             | Self::SetSourcesRead { .. }
@@ -1586,6 +1621,9 @@ pub enum ActionOutcome {
     WorkTypeSet {
         stream: Stream,
     },
+    StreamKindSet {
+        stream: Stream,
+    },
     /// The context doc's text or its waiting proposals changed.
     ContextChanged {
         stream: Stream,
@@ -1631,6 +1669,12 @@ pub enum ActionOutcome {
     CommentStateSet {
         stream: Stream,
         state: crate::domain::CommentState,
+    },
+    PullRequestCommentStateSet {
+        stream: Stream,
+        number: u32,
+        comment_id: String,
+        dismissed: bool,
     },
     EnvironmentReady {
         stream: Stream,
@@ -1690,6 +1734,13 @@ pub enum ActionOutcome {
         pull_request: Box<PullRequest>,
         /// What changed since the previous snapshot; empty when newly attached.
         changes: Vec<PullRequestChange>,
+    },
+    /// Its commits are pushed. `replies_error` says why the review replies
+    /// that go with them weren't all posted.
+    PullRequestUpdated {
+        stream: Stream,
+        pull_request: Box<PullRequest>,
+        replies_error: Option<Box<crate::error::ApiError>>,
     },
     WorktreeRemoved {
         repository: Repository,
@@ -1769,6 +1820,7 @@ impl ActionOutcome {
             | Self::ChangesCommitted { stream, .. }
             | Self::NoteSet { stream }
             | Self::WorkTypeSet { stream }
+            | Self::StreamKindSet { stream }
             | Self::ContextChanged { stream, .. }
             | Self::AgentContextEdited { stream, .. }
             | Self::ContextCommentsChanged { stream, .. }
@@ -1776,6 +1828,7 @@ impl ActionOutcome {
             | Self::SourceUnlinked { stream, .. }
             | Self::SourceRefreshed { stream, .. }
             | Self::CommentStateSet { stream, .. }
+            | Self::PullRequestCommentStateSet { stream, .. }
             | Self::EnvironmentReady { stream, .. }
             | Self::EnvironmentRetired { stream, .. }
             | Self::EnvironmentPulled { stream }
@@ -1785,7 +1838,8 @@ impl ActionOutcome {
             | Self::SessionStarted { stream, .. }
             | Self::SessionUpdated { stream, .. }
             | Self::SessionMessageQueued { stream, .. }
-            | Self::PullRequestRecorded { stream, .. } => (Some(stream), None),
+            | Self::PullRequestRecorded { stream, .. }
+            | Self::PullRequestUpdated { stream, .. } => (Some(stream), None),
             Self::ParentSet { streams } => (streams.first(), None),
             Self::RepositoryRegistered { repository }
             | Self::RepositoryRemoved { repository, .. }
@@ -1881,6 +1935,7 @@ impl ActionOutcome {
             | Self::AttentionSet { .. }
             | Self::NoteSet { .. }
             | Self::WorkTypeSet { .. }
+            | Self::StreamKindSet { .. }
             | Self::ContextChanged { .. }
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }
@@ -1892,6 +1947,7 @@ impl ActionOutcome {
             | Self::SourceUnlinked { .. }
             | Self::SourceRefreshed { .. }
             | Self::CommentStateSet { .. }
+            | Self::PullRequestCommentStateSet { .. }
             | Self::EnvironmentReady { .. }
             | Self::EnvironmentRetired { .. }
             | Self::EnvironmentPulled { .. }
@@ -1905,6 +1961,7 @@ impl ActionOutcome {
             | Self::SessionMessageQueued { .. }
             | Self::SessionSuggestion { .. }
             | Self::PullRequestRecorded { .. }
+            | Self::PullRequestUpdated { .. }
             | Self::WorktreeRemoved { .. }
             | Self::WorktreesPruned { .. }
             | Self::WorktreesCleanedUp { .. }

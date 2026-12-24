@@ -40,6 +40,7 @@ fn run(core: &Core) -> Result<(), CoreError> {
                 parent_id: None,
                 source: None,
                 local_checkout: false,
+                kind: None,
             },
         )?;
     }

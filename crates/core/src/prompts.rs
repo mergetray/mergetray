@@ -541,25 +541,59 @@ impl Core {
         )
     }
 
+    /// Plans from the stream's intent, or from the person's own message
+    /// (and files) when the new-session composer sends one.
     pub(crate) fn start_planning(
         &self,
         id: ActionId,
         stream_id: StreamId,
         provider: SessionProvider,
-        model: Option<&str>,
-        effort: Option<&str>,
-        approval_level: Option<crate::sessions::ApprovalLevel>,
+        selection: (
+            Option<&str>,
+            Option<&str>,
+            Option<crate::sessions::ApprovalLevel>,
+        ),
+        (message, files): (&str, &[String]),
     ) -> Result<ActionOutcome, CoreError> {
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
         let instructions = "Plan this stream. Research the code, then write a concise approach and verification plan in the context doc with edit_context (naming key files, or recommending against the change if it isn't worth doing). Don't edit repository files or start building.";
-        let outcome = self.start_intent_session(
-            id,
-            &stream,
-            instructions,
-            crate::sessions::LaunchPurpose::Planning,
-            provider,
-            (model, effort, approval_level),
-        )?;
+        let message = message.trim();
+        let outcome = if message.is_empty() && files.is_empty() {
+            self.start_intent_session(
+                id,
+                &stream,
+                instructions,
+                crate::sessions::LaunchPurpose::Planning,
+                provider,
+                selection,
+            )?
+        } else {
+            let (model, effort, approval_level) = selection;
+            let opening = if message.is_empty() {
+                format!("Work on {}", stream.title)
+            } else {
+                message.to_owned()
+            };
+            let prompt = format!("{opening}\n\n{instructions}");
+            self.start_task_session(
+                id,
+                SessionAction::StreamWork,
+                &SessionLaunch {
+                    provider,
+                    stream_id: stream.id,
+                    prompt: &prompt,
+                    files,
+                    model,
+                    effort,
+                    approval_level,
+                    task: None,
+                    execution_policy: crate::sessions::ExecutionPolicy::Ordinary,
+                    preview_setup: false,
+                    workflow_memory: false,
+                    purpose: crate::sessions::LaunchPurpose::Planning,
+                },
+            )?
+        };
         if let ActionOutcome::SessionStarted { session, .. }
         | ActionOutcome::SessionUpdated { session, .. } = &outcome
         {
@@ -583,6 +617,10 @@ impl Core {
         human_started: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
+        crate::stream_workflow::refuse_building_an_issue(
+            &stream,
+            crate::stream_workflow::StreamWorkflowStage::Implement,
+        )?;
         let repository = stream
             .repository_id
             .map(|repository_id| db::load_repository(&*self.lock()?, repository_id))
@@ -618,6 +656,67 @@ impl Core {
         )?;
         self.end_planning_after_start(id, stream_id);
         Ok(outcome)
+    }
+
+    /// Builds an Issue's plan in a new Delivery sub-stream, which takes the
+    /// Issue's title (as "BUILD: …"), repository and plan. The Issue keeps
+    /// planning. If the build can't start, the sub-stream stays for the person
+    /// to start.
+    pub(crate) fn start_delivery(
+        &self,
+        id: ActionId,
+        actor: Actor,
+        issue_id: StreamId,
+        provider: SessionProvider,
+        selection: (
+            Option<&str>,
+            Option<&str>,
+            Option<crate::sessions::ApprovalLevel>,
+        ),
+    ) -> Result<ActionOutcome, CoreError> {
+        let issue = db::require_stream(&*self.lock()?, issue_id)?;
+        if issue.kind != crate::domain::StreamKind::Issue {
+            return Err(CoreError::invalid(
+                "Only an Issue builds in a new Delivery sub-stream.",
+            ));
+        }
+        // An Issue nobody has named goes by the first line of its plan.
+        let name = if issue.title == crate::domain::UNTITLED_STREAM {
+            if issue.intent.trim().is_empty() {
+                return Err(CoreError::invalid(
+                    "Add a title or context before building.",
+                ));
+            }
+            crate::naming::clean_title(&issue.intent).unwrap_or(issue.title)
+        } else {
+            issue.title
+        };
+        // "BUILD: " marks what builds the Issue, cut to fit a title.
+        let title: String = format!("BUILD: {name}")
+            .chars()
+            .take(crate::service::MAX_TITLE_CHARS)
+            .collect();
+        let ActionOutcome::StreamCreated { stream } = self.create_stream(
+            id,
+            actor,
+            (&title, &issue.intent),
+            (issue.repository_id, Some(issue.id)),
+            (None, Some(crate::domain::StreamKind::Delivery)),
+            false,
+        )?
+        else {
+            return Err(CoreError::invalid("Unexpected create stream result."));
+        };
+        let (model, effort, approval_level) = selection;
+        self.start_stream_work(
+            id,
+            stream.id,
+            provider,
+            model,
+            effort,
+            approval_level,
+            matches!(actor, Actor::Human),
+        )
     }
 
     /// The session already started, so a failure here can't fail the action.
@@ -675,7 +774,11 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         let link = {
             let conn = self.lock()?;
-            let _stream = db::require_stream(&conn, stream_id)?;
+            let stream = db::require_stream(&conn, stream_id)?;
+            crate::stream_workflow::refuse_building_an_issue(
+                &stream,
+                crate::stream_workflow::StreamWorkflowStage::Implement,
+            )?;
             db::links_for_stream(&conn, stream_id)?
                 .into_iter()
                 .find(|link| {
@@ -819,7 +922,7 @@ impl Core {
                 id,
                 session.id,
                 launch.prompt,
-                &[],
+                launch.files,
                 crate::sessions::TurnOptions {
                     approval_level: launch.approval_level,
                     model: launch.model,

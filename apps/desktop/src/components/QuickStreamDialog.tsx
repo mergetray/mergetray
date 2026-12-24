@@ -54,6 +54,8 @@ export function QuickStreamDialog({ defaultRepositoryId, onClose, onCreated }: P
           parentId: null,
           source: null,
           localCheckout: false,
+          // A quick stream starts working on the prompt right away.
+          kind: "delivery",
         });
         if (outcome.type !== "stream_created") return;
         streamId = outcome.stream.id;

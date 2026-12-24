@@ -4,9 +4,11 @@ use std::io::{ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use mergetray_core::ChangeNotifier;
 use mergetray_core::device::DeviceIdentity;
-use mergetray_core::ids::DeviceId;
+use mergetray_core::ids::{DeviceId, TerminalId};
 use mergetray_core::remote::host::{RemoteHost, RemoteHostManager};
 use mergetray_core::remote::protocol::{
     ClientMessage, DisconnectCode, HelloAuth, HelloErrorCode, PROTOCOL_VERSION, ServerMessage,
@@ -14,6 +16,7 @@ use mergetray_core::remote::protocol::{
 use mergetray_core::remote_access::RemoteHostStatus;
 use mergetray_core::request::{Request, RequestContext, Response};
 use mergetray_core::runtime::{Runtime, Timing};
+use mergetray_core::terminals::TerminalEvent;
 use mergetray_core::test_support::write_executable;
 use serde_json::json;
 use tungstenite::{Message, WebSocket};
@@ -40,9 +43,19 @@ fn send_client(ws: &mut TestWs, message: &ClientMessage) {
     ws.send(Message::text(text)).unwrap();
 }
 
+/// Reads a frame, retrying when a signal interrupts the blocking read.
+fn read_frame(ws: &mut TestWs) -> tungstenite::Result<Message> {
+    loop {
+        match ws.read() {
+            Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 fn recv_server(ws: &mut TestWs) -> ServerMessage {
     loop {
-        match ws.read().unwrap() {
+        match read_frame(ws).unwrap() {
             Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
             Message::Ping(_) | Message::Pong(_) => {}
             other => panic!("unexpected WebSocket frame: {other:?}"),
@@ -65,7 +78,7 @@ fn expect_ws_closed(ws: &mut TestWs) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "timed out waiting for WS close");
-        match ws.read() {
+        match read_frame(ws) {
             Ok(Message::Close(_))
             | Err(
                 tungstenite::Error::ConnectionClosed
@@ -231,6 +244,7 @@ fn create_stream_action(title: &str, repository_id: Option<RepositoryId>) -> Act
         repository_id,
         parent_id: None,
         source: None,
+        kind: None,
         local_checkout: false,
     }
 }
@@ -1193,7 +1207,7 @@ fn stop_with_rejects_in_flight_handshake_without_hanging_or_burning_pairing_code
     stop_thread.join().unwrap();
 
     // The upgraded client either receives HelloError + close or sees immediate close.
-    match ws.read() {
+    match read_frame(&mut ws) {
         Ok(Message::Text(text)) => {
             let reply: ServerMessage = serde_json::from_str(text.as_str()).unwrap();
             assert!(
@@ -1618,4 +1632,152 @@ fn stop_with_immediately_after_hello_ok_delivers_disconnected() {
 
     core.shutdown();
     assert_eq!(Arc::strong_count(&core), 1);
+}
+
+fn start_host(core: &Arc<Core>) -> RemoteHost {
+    enable_host(core);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    RemoteHost::serve_listener(Arc::clone(core), listener).unwrap()
+}
+
+/// Attaches a channel and returns whether it's live, skipping its first output.
+fn attach_terminal(ws: &mut TestWs, id: u64, terminal_id: TerminalId) -> bool {
+    send_client(
+        ws,
+        &ClientMessage::AttachTerminal {
+            id,
+            terminal_id,
+            resume: false,
+        },
+    );
+    match recv_until(
+        ws,
+        |msg| matches!(msg, ServerMessage::TerminalAttached { id: rid, .. } if *rid == id),
+    ) {
+        ServerMessage::TerminalAttached { attached, .. } => attached,
+        other => panic!("expected TerminalAttached({id}), got {other:?}"),
+    }
+}
+
+#[test]
+fn a_stalled_terminal_viewer_blocks_nothing_and_catches_up() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Noisy terminal", Some(fixture.repository), None);
+    let (terminal, _) = h.open_terminal(stream);
+    let mut host = start_host(&h.core);
+    let (mut ws, _, _) = pair_over_ws(
+        host.address(),
+        h.core.app_version(),
+        DeviceId::generate(),
+        "Slow viewer",
+        create_pairing_code(&h.core),
+    );
+    assert!(attach_terminal(&mut ws, 1, terminal.id));
+
+    // Print several megabytes while the viewer reads nothing.
+    h.core
+        .write_terminal(
+            terminal.id,
+            b"yes 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef | head -n 120000; echo done-flood\n",
+        )
+        .unwrap();
+    wait_until("the shell finishes despite the stalled viewer", || {
+        h.terminal(stream, terminal.id)
+            .tail
+            .iter()
+            .any(|line| line.starts_with("done-flood"))
+    });
+
+    // Reading again, the viewer reaches the end on the same connection.
+    let mut output = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&output).contains("\ndone-flood") {
+        assert!(Instant::now() < deadline, "the viewer never caught up");
+        match recv_server(&mut ws) {
+            ServerMessage::TerminalEvent {
+                event: TerminalEvent::Output { data },
+                ..
+            } => output.extend(BASE64.decode(data).unwrap()),
+            ServerMessage::Disconnected { message, .. } => panic!("disconnected: {message}"),
+            _ => {}
+        }
+    }
+    assert!(matches!(
+        send_request(&mut ws, 2, Request::DeviceIdentity),
+        Response::DeviceIdentity(_)
+    ));
+    host.shutdown();
+}
+
+#[test]
+fn a_reply_too_large_to_send_is_an_error_and_keeps_the_connection() {
+    let h = harness();
+    let folder = tempfile::tempdir().unwrap();
+    // Within the 20 MB image limit, but over 16 MiB once encoded.
+    let image = folder.path().join("large.png");
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(13 * 1024 * 1024)
+        .unwrap();
+    let mut host = start_host(&h.core);
+    let (mut ws, _, _) = pair_over_ws(
+        host.address(),
+        h.core.app_version(),
+        DeviceId::generate(),
+        "Laptop",
+        create_pairing_code(&h.core),
+    );
+
+    send_client(
+        &mut ws,
+        &ClientMessage::Request {
+            id: 1,
+            request: Box::new(Request::AttachedImage {
+                path: image.to_str().unwrap().to_owned(),
+            }),
+        },
+    );
+    expect_error(&mut ws, 1, ApiErrorKind::Invalid);
+
+    assert!(matches!(
+        send_request(&mut ws, 2, Request::DeviceIdentity),
+        Response::DeviceIdentity(_)
+    ));
+    host.shutdown();
+}
+
+#[test]
+fn terminals_taken_from_a_connection_free_their_channels() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Contested terminal", Some(fixture.repository), None);
+    let (terminal, _) = h.open_terminal(stream);
+    let mut host = start_host(&h.core);
+    let (mut ws, _, _) = pair_over_ws(
+        host.address(),
+        h.core.app_version(),
+        DeviceId::generate(),
+        "Laptop",
+        create_pairing_code(&h.core),
+    );
+    let at_host = Arc::new(environments::Viewer::default());
+    // More times than one connection may have channels.
+    for id in 1..=70 {
+        assert!(attach_terminal(&mut ws, id, terminal.id), "attach {id}");
+        let _token = h
+            .core
+            .attach_terminal(terminal.id, &at_host.sink())
+            .unwrap();
+        let _taken = recv_until(&mut ws, |msg| {
+            matches!(
+                msg,
+                ServerMessage::TerminalEvent {
+                    event: TerminalEvent::TakenOver { .. },
+                    ..
+                }
+            )
+        });
+    }
+    host.shutdown();
 }

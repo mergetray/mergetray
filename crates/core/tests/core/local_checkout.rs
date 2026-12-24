@@ -18,6 +18,7 @@ impl Harness {
             parent_id: None,
             source: None,
             local_checkout: true,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })? {
             ActionOutcome::StreamCreated { stream } => Ok(stream.id),
             other => panic!("unexpected outcome {other:?}"),

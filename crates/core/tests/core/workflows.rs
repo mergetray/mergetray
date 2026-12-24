@@ -1076,6 +1076,10 @@ fn workflow_failures_pause_with_a_reason_and_resume_starts_a_fresh_streak() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one workflow run checks results, dismissal, later answers and restart"
+)]
 fn workflow_results_wait_for_review_and_dismissal_survives_restart() {
     let mut h = harness();
     let database = h.worktrees.path().join("workflow-review.sqlite");
@@ -1158,7 +1162,19 @@ fn workflow_results_wait_for_review_and_dismissal_survives_restart() {
             assert_eq!(reviewed.runs[0].status, run.status);
             assert_eq!(reviewed.attention_count, 0);
             let summary = h.detail(stream).summary;
-            assert!(summary.status.pending_actions.is_empty());
+            // Only the later conversation's own answer is left to handle.
+            let rules: Vec<_> = summary
+                .status
+                .pending_actions
+                .iter()
+                .map(|pending| pending.rule)
+                .collect();
+            let later_answer: &[RuleId] = if requires_review {
+                &[RuleId::SessionFinished]
+            } else {
+                &[]
+            };
+            assert_eq!(rules, later_answer);
             assert_eq!(summary.unread_sources.len(), usize::from(requires_review));
             assert_ne!(summary.readiness.rule, RuleId::WorkflowResult);
             assert_eq!(
@@ -1167,7 +1183,14 @@ fn workflow_results_wait_for_review_and_dismissal_survives_restart() {
             );
             tasks::reopen(&mut h, &database);
             assert_eq!(h.core.workflow(id).unwrap().runs, reviewed.runs);
-            assert!(h.detail(stream).summary.status.pending_actions.is_empty());
+            assert!(
+                h.detail(stream)
+                    .summary
+                    .status
+                    .pending_actions
+                    .iter()
+                    .all(|pending| pending.rule != RuleId::WorkflowResult)
+            );
         }
         let _paused = h
             .dispatch(Action::PauseWorkflow { workflow_id: id })
@@ -1558,6 +1581,22 @@ fn shipped_own_stream_workflows_offer_an_agent_review_on_the_pull_request() {
             rule.node.body, review.body,
             "{name} runs its own review step"
         );
+        let again = attached
+            .state_actions
+            .iter()
+            .find(|rule| rule.state == RuleId::PrAgentReReviewNeeded)
+            .unwrap_or_else(|| panic!("{name} has no Re-review rule"));
+        assert_eq!(
+            (
+                again.id.as_str(),
+                again.node.label.as_str(),
+                again.automatic,
+                again.then_node.as_deref()
+            ),
+            ("pr-agent-re-review", "Re-review", false, None),
+            "{name}"
+        );
+        assert_eq!(again.node.body, review.body, "{name}");
         assert!(
             mergetray_core::workflows::validate(&workflow.definition).is_empty(),
             "{name}: {:?}",

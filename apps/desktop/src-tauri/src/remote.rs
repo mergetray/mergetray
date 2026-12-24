@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 use mergetray_core::Core;
 use mergetray_core::error::{ApiError, CoreError};
-use mergetray_core::ids::DeviceId;
+use mergetray_core::ids::{DeviceId, SessionId, TerminalId};
 use mergetray_core::remote::{
     RemoteClientManager, RemoteHostConnectionStatus, RemoteManagerEvent, RemoteManagerEventSink,
     RemoteManagerOptions, RemotePairTarget,
 };
 use mergetray_core::request::{Request, Response};
+use mergetray_core::sessions::SessionSink;
+use mergetray_core::terminals::TerminalSink;
 use tauri::{AppHandle, Emitter};
 
 use crate::commands::{STATE_CHANGED, STREAM_GIT_CHANGED};
@@ -85,6 +87,34 @@ impl RemoteRouter {
                 self.local.handle(request).map_err(ApiError::from)
             }
             Some(remote_id) => self.manager.request(remote_id, request),
+        }
+    }
+
+    /// Streams a session's live events from whichever machine it's on. Detach
+    /// with [`Request::DetachSession`] and the same `device_id`.
+    pub(crate) fn attach_session(
+        &self,
+        device_id: Option<DeviceId>,
+        session_id: SessionId,
+        sink: SessionSink,
+    ) -> Result<u64, ApiError> {
+        match device_id.filter(|id| !self.is_local(Some(*id))) {
+            None => Ok(self.local.attach_session(session_id, sink)?),
+            Some(remote_id) => self.manager.attach_session(remote_id, session_id, sink),
+        }
+    }
+
+    /// Streams a terminal from whichever machine it's on. Detach with
+    /// [`Request::DetachTerminal`] and the same `device_id`.
+    pub(crate) fn attach_terminal(
+        &self,
+        device_id: Option<DeviceId>,
+        terminal_id: TerminalId,
+        sink: TerminalSink,
+    ) -> Result<Option<u64>, ApiError> {
+        match device_id.filter(|id| !self.is_local(Some(*id))) {
+            None => Ok(self.local.attach_terminal(terminal_id, &sink)?),
+            Some(remote_id) => self.manager.attach_terminal(remote_id, terminal_id, sink),
         }
     }
 
@@ -175,6 +205,7 @@ mod tests {
             repository_id: None,
             parent_id: None,
             source: None,
+            kind: None,
             local_checkout: false,
         }
     }

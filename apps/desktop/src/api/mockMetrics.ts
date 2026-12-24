@@ -100,10 +100,7 @@ export function dismissMockSuggestion(id: string): void {
   dismissed.add(id);
 }
 
-function mockSuggestions(
-  repository: Repository | undefined,
-  semiAutomatic: string,
-): Suggestion[] {
+function mockSuggestions(repository: Repository | undefined, semiAutomatic: string): Suggestion[] {
   const step: Suggestion[] =
     repository === undefined
       ? []

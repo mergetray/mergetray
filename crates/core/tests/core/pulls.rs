@@ -188,8 +188,8 @@ fn sync_records_changes_as_events_and_readiness_follows() {
     assert_eq!(
         h.next_action(stream),
         (
-            ReadinessCategory::NeedsYou,
-            "Read pull request updates".to_owned()
+            ReadinessCategory::Quiet,
+            "#1 merged into main: archive the stream".to_owned()
         )
     );
     assert!(!h.detail(stream).pull_request_needs_you);
@@ -1160,7 +1160,7 @@ fn a_new_stream_stays_in_planning_until_build_it() {
     assert_eq!(build_buttons(&h, stream), 1);
     assert_eq!(
         h.detail(stream).summary.readiness.next_action,
-        "Start planning"
+        "Continue planning or build it"
     );
 
     // Talking to agents is planning, however many sessions it takes.

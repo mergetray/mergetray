@@ -4,23 +4,23 @@ import type { MeatCut } from "./MeatCut";
 /**
  * Of the steps that could run on their own, how many did.
  */
-export type HandsOffScore = {
+export type HandsOffScore = { 
 /**
  * Steps that started on their own and succeeded.
  */
-automatic: number,
+automatic: number, 
 /**
  * Steps started by hand that could have started on their own.
  */
-byHand: number,
+byHand: number, 
 /**
  * 0 to 100, or `None` with fewer than `minimum` steps.
  */
-score: number | null, cut: MeatCut | null,
+score: number | null, cut: MeatCut | null, 
 /**
  * The BMS level within Wagyu, 1 to 12.
  */
-level: number | null,
+level: number | null, 
 /**
  * BMS 8 and up.
  */

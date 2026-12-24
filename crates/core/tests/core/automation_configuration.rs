@@ -1052,6 +1052,10 @@ fn workflow_full_access_checks_catch_inherited_global_defaults() {
     let wf = create_draft();
     for provider in [Some(SessionProvider::Codex), None] {
         let err = edit_as(agent, &wf, provider, ExecutionPolicy::Ordinary, None).unwrap_err();
+        assert!(
+            matches!(err, CoreError::WorkflowApprovalRequired(_)),
+            "expected WorkflowApprovalRequired, got {err:?}"
+        );
         assert!(err.to_string().contains("Full access"), "{err}");
     }
     let _human = edit_as(Actor::Human, &wf, None, ExecutionPolicy::Ordinary, None).unwrap();
@@ -1064,6 +1068,10 @@ fn workflow_full_access_checks_catch_inherited_global_defaults() {
             },
         )
         .unwrap_err();
+    assert!(
+        matches!(err, CoreError::WorkflowApprovalRequired(_)),
+        "expected WorkflowApprovalRequired, got {err:?}"
+    );
     assert!(err.to_string().contains("Full access"), "{err}");
 
     // 2. Codex WorktreeOnly with approval_level: None does NOT inherit CodexFullAccess.
@@ -1104,6 +1112,10 @@ fn workflow_full_access_checks_catch_inherited_global_defaults() {
         None,
     )
     .unwrap_err();
+    assert!(
+        matches!(err, CoreError::WorkflowApprovalRequired(_)),
+        "expected WorkflowApprovalRequired, got {err:?}"
+    );
     assert!(err.to_string().contains("Full access"), "{err}");
     let _ok = edit_as(
         agent,
@@ -1273,17 +1285,39 @@ fn agent_manages_shared_nodes_through_mcp() {
         .unwrap()
     };
     let _changed = edit_draft(3, &full_access);
-    let denied = tool(
-        &socket,
-        token,
+    let full_access_preview = call(
         "edit_shared_node",
-        &json!({"nodeId": node_id, "expectedRevision": 2, "settings": settings}),
+        json!({
+            "nodeId": node_id,
+            "expectedRevision": 2,
+            "settings": settings,
+            "dryRun": true
+        }),
     );
+    assert_eq!(full_access_preview["requiresApproval"], true);
+    assert_eq!(full_access_preview["usesFullAccess"], true);
+    let full_access_req = call(
+        "edit_shared_node",
+        json!({"nodeId": node_id, "expectedRevision": 2, "settings": settings}),
+    );
+    assert_eq!(full_access_req["status"], "approval_required");
     assert!(
-        denied
-            .to_string()
-            .contains("Only a person can edit a workflow with Full access"),
-        "{denied}"
+        full_access_req["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("Full access")),
+        "{full_access_req}"
+    );
+    let full_access_approval_id =
+        serde_json::from_value(full_access_req["approvalId"].clone()).unwrap();
+    let _declined = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: full_access_approval_id,
+            decision: ApprovalDecision::Decline,
+        })
+        .unwrap();
+    assert_eq!(
+        call("get_shared_node", json!({"nodeId": node_id}))["node"]["revision"],
+        2
     );
     let _restored = edit_draft(4, original);
 
@@ -1358,4 +1392,405 @@ fn agent_manages_shared_nodes_through_mcp() {
     );
     let inspected_archived = call("get_shared_node", json!({"nodeId": node_id}));
     assert!(inspected_archived["node"]["archivedAt"].is_number());
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Oracle MCP test verifies Semi-automatic workflow and shared-node edits with Full access require and apply on approval"
+)]
+fn oracle_edits_semi_automatic_workflow_with_full_access_via_human_approval() {
+    use mergetray_core::sessions::{ApprovalKind, ApprovalLevel};
+    use mergetray_core::settings::AgentPreference;
+
+    let h = harness();
+    let mut settings = h.core.settings().unwrap();
+    settings.allow_automatic_full_access = true;
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+    for preference in [
+        AgentPreference::ApprovalLevel {
+            provider: SessionProvider::Codex,
+            level: Some(ApprovalLevel::CodexFullAccess),
+        },
+        AgentPreference::ApprovalLevel {
+            provider: SessionProvider::Antigravity,
+            level: Some(ApprovalLevel::AntigravityFullAccess),
+        },
+    ] {
+        let _saved = h
+            .dispatch(Action::SetAgentPreference { preference })
+            .unwrap();
+    }
+
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let (session, _) = h.start_session(oracle_id, "hang").unwrap();
+    let params = sessions::thread_start_params(&session);
+    let token = &external_actions::read_thread_token(&params);
+    let socket = h.worktrees.path().join("oracle-semi-edit.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+    let call = |name, args: Value| body(&tool(&socket, token, name, &args));
+
+    // Find the shipped Semi-automatic workflow (enabled, with automatic steps, and Full access via settings).
+    let stream_workflows = call("list_stream_workflows", json!({}));
+    let semi = stream_workflows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["definition"]["name"] == "Semi-automatic")
+        .expect("Semi-automatic should be listed");
+    let semi_id: WorkflowId = serde_json::from_value(semi["definition"]["id"].clone()).unwrap();
+    let initial_revision = semi["revision"].as_u64().unwrap();
+
+    // Invalid edits still fail validation before creating any approval request.
+    let mut invalid_def = semi["definition"].clone();
+    invalid_def["edges"] = json!([]);
+    let invalid_resp = tool(
+        &socket,
+        token,
+        "edit_workflow",
+        &json!({
+            "expectedRevision": initial_revision,
+            "definition": invalid_def,
+        }),
+    );
+    assert_eq!(invalid_resp["result"]["isError"], true, "{invalid_resp}");
+    assert!(h.session(session.id).approvals.is_empty());
+
+    // Valid edit to Semi-automatic (turning a PR state action automatic + overriding Build's agent)
+    // requests explicit human approval instead of hard-blocking.
+    let mut proposed = semi["definition"].clone();
+    proposed["attached"]["stateActions"][0]["automatic"] = json!(true);
+    for node in proposed["nodes"].as_array_mut().unwrap() {
+        if node["id"] == "build" {
+            node["body"]["provider"] = json!("codex");
+            node["body"]["model"] = json!("gpt-5");
+        }
+    }
+    let edit_req = call(
+        "edit_workflow",
+        json!({
+            "expectedRevision": initial_revision,
+            "definition": proposed,
+        }),
+    );
+    assert_eq!(edit_req["status"], "approval_required", "{edit_req}");
+    assert!(
+        edit_req["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("Semi-automatic") && r.contains("Full access")),
+        "{edit_req}"
+    );
+    assert!(
+        edit_req["summary"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.contains("Full access")),
+        "{edit_req}"
+    );
+    assert!(
+        edit_req["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{edit_req}"
+    );
+
+    let approval_id = serde_json::from_value(edit_req["approvalId"].clone()).unwrap();
+    let pending = h
+        .session(session.id)
+        .approvals
+        .into_iter()
+        .find(|a| a.id == approval_id)
+        .expect("approval should exist on Oracle session");
+    assert_eq!(pending.kind, ApprovalKind::WorkflowChange);
+    assert_eq!(pending.status, ApprovalStatus::Pending);
+    assert!(
+        pending
+            .request
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Semi-automatic") && r.contains("Full access")),
+        "{:?}",
+        pending.request
+    );
+    assert!(
+        pending
+            .request
+            .command
+            .as_deref()
+            .is_some_and(|c| !c.is_empty()),
+        "expected readable change summary on approval card: {:?}",
+        pending.request
+    );
+
+    // Workflow stays unchanged until the person decides.
+    assert_eq!(
+        u64::from(h.core.workflow(semi_id).unwrap().workflow.revision),
+        initial_revision
+    );
+
+    // Declining keeps Semi-automatic unchanged.
+    let _declined = h
+        .dispatch(Action::ResolveApproval {
+            approval_id,
+            decision: ApprovalDecision::Decline,
+        })
+        .unwrap();
+    assert_eq!(
+        u64::from(h.core.workflow(semi_id).unwrap().workflow.revision),
+        initial_revision
+    );
+
+    // Re-proposing and approving applies the edit and updates the approved revision.
+    let retry_req = call(
+        "edit_workflow",
+        json!({
+            "expectedRevision": initial_revision,
+            "definition": proposed,
+        }),
+    );
+    assert_eq!(retry_req["status"], "approval_required", "{retry_req}");
+    let approval_id = serde_json::from_value(retry_req["approvalId"].clone()).unwrap();
+    let _accepted = h
+        .dispatch(Action::ResolveApproval {
+            approval_id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+
+    let updated_list = call("list_stream_workflows", json!({}));
+    let updated_semi = updated_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["definition"]["id"] == semi["definition"]["id"])
+        .unwrap();
+    assert_eq!(
+        updated_semi["revision"].as_u64().unwrap(),
+        initial_revision + 1
+    );
+    assert_eq!(
+        updated_semi["approvedRevision"].as_u64().unwrap(),
+        initial_revision + 1
+    );
+    assert_eq!(
+        updated_semi["definition"]["attached"]["stateActions"][0]["automatic"],
+        true
+    );
+
+    // Editing a shared node linked to Semi-automatic also requests approval instead of hard-blocking.
+    let shared_nodes = call("list_shared_nodes", json!({}));
+    let build_node = shared_nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["usedBy"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["workflowId"] == semi["definition"]["id"] && u["stepId"] == "build")
+        })
+        .expect("Build shared node used by Semi-automatic");
+    let build_node_id = build_node["node"]["id"].clone();
+    let build_node_rev = build_node["node"]["revision"].as_u64().unwrap();
+    let mut new_settings = build_node["node"]["settings"].clone();
+    new_settings["instructions"] =
+        json!("Build the intent cleanly, run focused tests, and leave changes uncommitted.");
+
+    let dry_run = call(
+        "edit_shared_node",
+        json!({
+            "nodeId": build_node_id,
+            "expectedRevision": build_node_rev,
+            "settings": new_settings,
+            "dryRun": true,
+        }),
+    );
+    assert_eq!(dry_run["requiresApproval"], true, "{dry_run}");
+    assert_eq!(dry_run["usesFullAccess"], true, "{dry_run}");
+
+    let node_req = call(
+        "edit_shared_node",
+        json!({
+            "nodeId": build_node_id,
+            "expectedRevision": build_node_rev,
+            "settings": new_settings,
+        }),
+    );
+    assert_eq!(node_req["status"], "approval_required", "{node_req}");
+    assert!(
+        node_req["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("Full access")),
+        "{node_req}"
+    );
+    let node_approval_id = serde_json::from_value(node_req["approvalId"].clone()).unwrap();
+    let _accepted = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: node_approval_id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let after_node = call("get_shared_node", json!({"nodeId": build_node_id}));
+    assert_eq!(
+        after_node["node"]["revision"].as_u64().unwrap(),
+        build_node_rev + 1
+    );
+    assert_eq!(
+        after_node["node"]["settings"]["instructions"],
+        "Build the intent cleanly, run focused tests, and leave changes uncommitted."
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies draft/enable Full-access approval flow and stale Full-access escalation guard"
+)]
+fn agent_edits_and_enables_full_access_routine_via_approval_and_catches_escalation() {
+    use mergetray_core::sessions::ApprovalLevel;
+    use mergetray_core::settings::AgentPreference;
+
+    let h = harness();
+    h.enable_cross_stream_and_automation_mcp();
+    h.set_automatic_full_access(false);
+    let fixture = h.register_clone("full-access-routine-approval");
+    let root = h.create("Author", Some(fixture.repository), None);
+    let (session, _) = h.start_session(root, "hang").unwrap();
+    let params = sessions::thread_start_params(&session);
+    let token = &external_actions::read_thread_token(&params);
+    let socket = h.worktrees.path().join("full-access-routine.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+    let call = |name, args: Value| body(&tool(&socket, token, name, &args));
+
+    // 1. Draft a WorktreeOnly Antigravity routine while allow_automatic_full_access is off (no Full access yet).
+    let created = call(
+        "create_workflow",
+        json!({"repositoryId": fixture.repository, "timeZone": "UTC"}),
+    );
+    let wf_id: WorkflowId =
+        serde_json::from_value(created["workflow"]["definition"]["id"].clone()).unwrap();
+    let def = full_access_test_definition(
+        wf_id,
+        fixture.repository,
+        Some(SessionProvider::Antigravity),
+        ExecutionPolicy::WorktreeOnly,
+        None,
+    );
+    let drafted = call(
+        "edit_workflow",
+        json!({"expectedRevision": 1, "definition": def}),
+    );
+    assert_eq!(drafted["workflow"]["revision"], 2);
+
+    // Propose enabling while allow_automatic_full_access is OFF (card does NOT warn about Full access).
+    let enable_before = call("enable_workflow", json!({"workflowId": wf_id}));
+    assert_eq!(enable_before["status"], "approval_required");
+    assert!(
+        !enable_before["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("Full access")),
+        "{enable_before}"
+    );
+    let stale_enable_id = serde_json::from_value(enable_before["approvalId"].clone()).unwrap();
+
+    // Now turn ON allow_automatic_full_access -> the workflow now uses Full access!
+    // Accepting the earlier approval card must be refused so the person sees the Full access warning.
+    let mut settings = h.core.settings().unwrap();
+    settings.allow_automatic_full_access = true;
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+    let escalated = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: stale_enable_id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap_err();
+    assert!(
+        escalated.to_string().contains("changed since"),
+        "{escalated}"
+    );
+    assert_eq!(
+        h.core.workflow(wf_id).unwrap().workflow.state,
+        WorkflowState::Draft
+    );
+    let _declined = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: stale_enable_id,
+            decision: ApprovalDecision::Decline,
+        })
+        .unwrap();
+
+    // Re-requesting enable_workflow now succeeds with a Full access approval card and enables on Accept.
+    let enable_after = call("enable_workflow", json!({"workflowId": wf_id}));
+    assert_eq!(enable_after["status"], "approval_required");
+    assert!(
+        enable_after["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("Full access")),
+        "{enable_after}"
+    );
+    let fresh_enable_id = serde_json::from_value(enable_after["approvalId"].clone()).unwrap();
+    let _accepted = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: fresh_enable_id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    assert_eq!(
+        h.core.workflow(wf_id).unwrap().workflow.state,
+        WorkflowState::Enabled
+    );
+
+    // 2. Editing a Draft routine to use explicit Full access requests approval instead of failing.
+    let _saved = h
+        .dispatch(Action::SetAgentPreference {
+            preference: AgentPreference::ApprovalLevel {
+                provider: SessionProvider::Codex,
+                level: Some(ApprovalLevel::CodexFullAccess),
+            },
+        })
+        .unwrap();
+    let created_draft = call(
+        "create_workflow",
+        json!({"repositoryId": fixture.repository, "timeZone": "UTC"}),
+    );
+    let draft_workflow_id: WorkflowId =
+        serde_json::from_value(created_draft["workflow"]["definition"]["id"].clone()).unwrap();
+    let draft_def = full_access_test_definition(
+        draft_workflow_id,
+        fixture.repository,
+        Some(SessionProvider::Codex),
+        ExecutionPolicy::Ordinary,
+        Some(ApprovalLevel::CodexFullAccess),
+    );
+    let edit_draft_req = call(
+        "edit_workflow",
+        json!({"expectedRevision": 1, "definition": draft_def}),
+    );
+    assert_eq!(
+        edit_draft_req["status"], "approval_required",
+        "{edit_draft_req}"
+    );
+    assert!(
+        edit_draft_req["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("Full access")),
+        "{edit_draft_req}"
+    );
+    let edit_draft_approval_id =
+        serde_json::from_value(edit_draft_req["approvalId"].clone()).unwrap();
+    let _accepted = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: edit_draft_approval_id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    assert_eq!(
+        h.core
+            .workflow(draft_workflow_id)
+            .unwrap()
+            .workflow
+            .revision,
+        2
+    );
 }

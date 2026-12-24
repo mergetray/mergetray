@@ -132,6 +132,10 @@ export function eventLabel(payload: EventPayload): string {
       return `Marked ${String(payload.sources.length)} sources ${payload.read ? "read" : "unread"}`;
     case "session_reviewed":
       return "Session result reviewed";
+    case "pull_request_comment_state_changed":
+      return payload.dismissed
+        ? `Dismissed a comment on PR #${String(payload.number)}`
+        : `Brought back a comment on PR #${String(payload.number)}`;
     case "session_ended":
       return "Session ended";
     case "session_reopened":
@@ -232,8 +236,10 @@ export function eventLabel(payload: EventPayload): string {
       return `Note cleared: ${payload.text}`;
     case "work_type_changed":
       return payload.to === null
-        ? `Type cleared: ${payload.from ?? ""}`
-        : `Type set to ${payload.to}`;
+        ? `Label cleared: ${payload.from ?? ""}`
+        : `Label set to ${payload.to}`;
+    case "stream_kind_changed":
+      return payload.to === "issue" ? "Made an Issue" : "Made a Delivery";
     case "source_linked":
       return `Linked ${payload.externalId}`;
     case "source_unlinked":
@@ -249,7 +255,7 @@ export function eventLabel(payload: EventPayload): string {
     case "review_comments_cleared":
       return `Cleared ${String(payload.count)} local comments`;
     case "review_comments_synced_to_github":
-      return `Synced ${String(payload.count)} ${payload.count === 1 ? "comment" : "comments"} to GitHub`;
+      return `Updated ${String(payload.count)} review ${payload.count === 1 ? "thread" : "threads"} on GitHub`;
     case "code_review_changed":
       return `Code review ${payload.status}`;
     case "agent_review_posted":

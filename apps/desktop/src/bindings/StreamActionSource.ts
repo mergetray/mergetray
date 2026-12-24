@@ -5,4 +5,4 @@ import type { RuleId } from "./RuleId";
  * Where an active stream action came from, so the Workflow tab and stream
  * header can explain why it is offered.
  */
-export type StreamActionSource = { "kind": "interrupt" } | { "kind": "flow_step", nodeId: string, } | { "kind": "state_action", ruleId: string, state: RuleId, stateLabel: string, automatic: boolean, };
+export type StreamActionSource = { "kind": "interrupt" } | { "kind": "flow_step", nodeId: string, } | { "kind": "state_action", ruleId: string, state: RuleId, stateLabel: string, automatic: boolean, } | { "kind": "next_step", rule: RuleId, };

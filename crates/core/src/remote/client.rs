@@ -3,8 +3,8 @@
 //! Speaks the versioned JSON wire protocol in [`crate::remote::protocol`] over
 //! synchronous `tungstenite` using a non-blocking `poll(2)` I/O thread. Supports
 //! pairing (`HelloAuth::Pair`) and bearer-token (`HelloAuth::Token`) handshakes,
-//! concurrent correlated [`Request`]/[`Response`] calls, application keepalive
-//! probes, and host-pushed [`ServerMessage::StateChanged`] /
+//! concurrent correlated [`Request`]/[`Response`] calls, live session and
+//! terminal channels, application keepalive probes, and host-pushed [`ServerMessage::StateChanged`] /
 //! [`ServerMessage::StreamGitChanged`] notices.
 
 use std::collections::{HashMap, VecDeque};
@@ -25,12 +25,14 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 use crate::Core;
 use crate::device::DeviceIdentity;
 use crate::error::{ApiError, ApiErrorKind, CoreError};
-use crate::ids::{DeviceId, StreamId};
+use crate::ids::{DeviceId, SessionId, StreamId, TerminalId};
 use crate::remote::protocol::{
     ClientMessage, DisconnectCode, HelloAuth, HelloErrorCode, PROTOCOL_VERSION, ServerMessage,
 };
 use crate::remote_access::validate_host_port;
 use crate::request::{Request, Response};
+use crate::sessions::SessionSink;
+use crate::terminals::TerminalSink;
 use crate::tools::process::ToolError;
 
 /// Maximum WebSocket frame/message and write buffer sizes (matches host).
@@ -620,9 +622,25 @@ fn read_hello_reply(ws: &mut WebSocket<ClientStream>) -> Result<ServerMessage, R
     }
 }
 
+/// The host's answer to a message with an `id`.
+enum Reply {
+    Response(Box<Response>),
+    SessionAttached,
+    TerminalAttached(bool),
+}
+
+/// Receives a channel's events on the I/O thread, so it must not block.
+#[derive(Clone)]
+enum ChannelSink {
+    Session(SessionSink),
+    Terminal(TerminalSink),
+}
+
 struct ClientIoState {
     outbound: VecDeque<ClientMessage>,
-    pending: HashMap<u64, mpsc::Sender<Result<Response, ApiError>>>,
+    pending: HashMap<u64, mpsc::Sender<Result<Reply, ApiError>>>,
+    /// Live views, by the id of the message that attached them.
+    channels: HashMap<u64, ChannelSink>,
     closed: bool,
     close_reason: Option<RemoteDisconnect>,
 }
@@ -632,6 +650,7 @@ impl ClientIoState {
         Self {
             outbound: VecDeque::new(),
             pending: HashMap::new(),
+            channels: HashMap::new(),
             closed: false,
             close_reason: None,
         }
@@ -664,8 +683,10 @@ impl ClientShared {
         state.close_reason = Some(reason.clone());
         self.closed.store(true, Ordering::Release);
         let api_error = reason.to_api_error();
+        let channels = std::mem::take(&mut state.channels);
         let waiters: Vec<_> = state.pending.drain().map(|(_, tx)| tx).collect();
         drop(state);
+        drop(channels);
         for waiter in waiters {
             let _sent = waiter.send(Err(api_error.clone()));
         }
@@ -686,7 +707,7 @@ impl ClientShared {
             .is_ok_and(|state| !state.closed && !state.outbound.is_empty())
     }
 
-    fn complete_request(&self, id: u64, result: Result<Response, ApiError>) {
+    fn complete_request(&self, id: u64, result: Result<Reply, ApiError>) {
         let waiter = self
             .io
             .lock()
@@ -695,6 +716,35 @@ impl ClientShared {
         if let Some(tx) = waiter {
             let _sent = tx.send(result);
         }
+    }
+
+    fn channel(&self, id: u64) -> Option<ChannelSink> {
+        self.io.lock().ok()?.channels.get(&id).cloned()
+    }
+
+    /// Forgets a channel the host has already ended.
+    fn end_channel(&self, id: u64) {
+        let ended = self
+            .io
+            .lock()
+            .ok()
+            .and_then(|mut state| state.channels.remove(&id));
+        drop(ended);
+    }
+
+    /// Stops delivering a channel and tells the host to stop sending it.
+    fn detach_channel(&self, id: u64) {
+        let Ok(mut state) = self.io.lock() else {
+            return;
+        };
+        if state.channels.remove(&id).is_none() || state.closed {
+            return;
+        }
+        state
+            .outbound
+            .push_back(ClientMessage::Detach { channel_id: id });
+        drop(state);
+        self.wake();
     }
 }
 
@@ -734,6 +784,29 @@ fn cancel_or_transport(
         RemoteClientError::Transport("Connection attempt was cancelled.".to_owned())
     } else {
         RemoteClientError::Transport(detail())
+    }
+}
+
+fn check_host(
+    protocol_version: u32,
+    host_id: DeviceId,
+    own_id: DeviceId,
+    expected: Option<DeviceId>,
+) -> Result<(), RemoteClientError> {
+    if protocol_version != PROTOCOL_VERSION {
+        return Err(RemoteClientError::Protocol(format!(
+            "Incompatible remote access protocol (expected v{PROTOCOL_VERSION}, host replied v{protocol_version})."
+        )));
+    }
+    if host_id == own_id {
+        return Err(RemoteClientError::SelfConnection);
+    }
+    match expected {
+        Some(expected) if host_id != expected => Err(RemoteClientError::UnexpectedHostIdentity {
+            expected,
+            actual: host_id,
+        }),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -798,22 +871,12 @@ fn perform_client_handshake(
             host,
             issued_token,
         } => {
-            if protocol_version != PROTOCOL_VERSION {
-                return Err(RemoteClientError::Protocol(format!(
-                    "Incompatible remote access protocol (expected v{PROTOCOL_VERSION}, host replied v{protocol_version})."
-                )));
-            }
-            if host.id == identity.device_id {
-                return Err(RemoteClientError::SelfConnection);
-            }
-            if let Some(expected) = expected_host_id
-                && host.id != expected
-            {
-                return Err(RemoteClientError::UnexpectedHostIdentity {
-                    expected,
-                    actual: host.id,
-                });
-            }
+            check_host(
+                protocol_version,
+                host.id,
+                identity.device_id,
+                expected_host_id,
+            )?;
             if is_pairing && issued_token.as_deref().is_none_or(str::is_empty) {
                 return Err(RemoteClientError::Protocol(
                     "Host accepted pairing without issuing a bearer token.".to_owned(),
@@ -840,6 +903,10 @@ fn perform_client_handshake(
         }),
         ServerMessage::Response { .. }
         | ServerMessage::Error { .. }
+        | ServerMessage::SessionAttached { .. }
+        | ServerMessage::SessionEvent { .. }
+        | ServerMessage::TerminalAttached { .. }
+        | ServerMessage::TerminalEvent { .. }
         | ServerMessage::StateChanged
         | ServerMessage::StreamGitChanged { .. }
         | ServerMessage::Pong { .. }
@@ -1050,7 +1117,101 @@ impl RemoteClient {
         request: Request,
         timeout: Duration,
     ) -> Result<Response, ApiError> {
-        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id();
+        // Terminal input has its own messages, which the host runs in order.
+        let message = if let Request::WriteTerminal { terminal_id, data } = request {
+            ClientMessage::WriteTerminal {
+                id,
+                terminal_id,
+                data,
+            }
+        } else if let Request::ResizeTerminal {
+            terminal_id,
+            rows,
+            cols,
+        } = request
+        {
+            ClientMessage::ResizeTerminal {
+                id,
+                terminal_id,
+                rows,
+                cols,
+            }
+        } else {
+            ClientMessage::Request {
+                id,
+                request: Box::new(request),
+            }
+        };
+        match self.call(id, message, None, timeout)? {
+            Reply::Response(response) => Ok(*response),
+            Reply::SessionAttached | Reply::TerminalAttached(_) => Err(unexpected_reply()),
+        }
+    }
+
+    /// Streams a session's live events to `sink`. Returns the channel to pass
+    /// to [`Self::detach_channel`].
+    pub(crate) fn attach_session(
+        &self,
+        session_id: SessionId,
+        sink: SessionSink,
+    ) -> Result<u64, ApiError> {
+        let id = self.next_id();
+        let message = ClientMessage::AttachSession { id, session_id };
+        match self.call(
+            id,
+            message,
+            Some(ChannelSink::Session(sink)),
+            self.request_timeout,
+        )? {
+            Reply::SessionAttached => Ok(id),
+            Reply::Response(_) | Reply::TerminalAttached(_) => Err(unexpected_reply()),
+        }
+    }
+
+    /// Streams a terminal to `sink`, like [`Core::attach_terminal_as`]. Returns
+    /// the channel to pass to [`Self::detach_channel`], or `None` when the
+    /// terminal has ended or another device kept it.
+    pub(crate) fn attach_terminal(
+        &self,
+        terminal_id: TerminalId,
+        resume: bool,
+        sink: TerminalSink,
+    ) -> Result<Option<u64>, ApiError> {
+        let id = self.next_id();
+        let message = ClientMessage::AttachTerminal {
+            id,
+            terminal_id,
+            resume,
+        };
+        match self.call(
+            id,
+            message,
+            Some(ChannelSink::Terminal(sink)),
+            self.request_timeout,
+        )? {
+            Reply::TerminalAttached(attached) => Ok(attached.then_some(id)),
+            Reply::Response(_) | Reply::SessionAttached => Err(unexpected_reply()),
+        }
+    }
+
+    pub(crate) fn detach_channel(&self, channel_id: u64) {
+        self.shared.detach_channel(channel_id);
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Sends `message` and waits for the reply with its `id`. Events for
+    /// `channel` start arriving before that reply does.
+    fn call(
+        &self,
+        id: u64,
+        message: ClientMessage,
+        channel: Option<ChannelSink>,
+        timeout: Duration,
+    ) -> Result<Reply, ApiError> {
         let (tx, rx) = mpsc::channel();
         {
             let Ok(mut state) = self.shared.io.lock() else {
@@ -1066,10 +1227,10 @@ impl RemoteClient {
                     .to_api_error());
             }
             let _prev = state.pending.insert(id, tx);
-            state.outbound.push_back(ClientMessage::Request {
-                id,
-                request: Box::new(request),
-            });
+            if let Some(sink) = channel {
+                let _prev = state.channels.insert(id, sink);
+            }
+            state.outbound.push_back(message);
         }
         self.shared.wake();
 
@@ -1078,10 +1239,9 @@ impl RemoteClient {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut state) = self.shared.io.lock() {
                     let _removed = state.pending.remove(&id);
-                    state.outbound.retain(|message| {
-                        !matches!(message, ClientMessage::Request { id: queued, .. } if *queued == id)
-                    });
+                    state.outbound.retain(|queued| queued.id() != Some(id));
                 }
+                self.shared.detach_channel(id);
                 Err(ApiError {
                     kind: ApiErrorKind::Tool,
                     message: format!("Request to {} timed out.", self.host.name),
@@ -1118,6 +1278,10 @@ impl RemoteClient {
             tracing::error!("remote WebSocket client thread panicked");
         }
     }
+}
+
+fn unexpected_reply() -> ApiError {
+    ApiError::internal("The host sent an unexpected reply.".to_owned())
 }
 
 impl Drop for RemoteClient {
@@ -1186,11 +1350,40 @@ fn handle_server_text(
 ) -> Option<RemoteDisconnect> {
     match serde_json::from_str::<ServerMessage>(text) {
         Ok(ServerMessage::Response { id, response }) => {
-            shared.complete_request(id, Ok(*response));
+            shared.complete_request(id, Ok(Reply::Response(response)));
             None
         }
         Ok(ServerMessage::Error { id, error }) => {
+            shared.end_channel(id);
             shared.complete_request(id, Err(error));
+            None
+        }
+        Ok(ServerMessage::SessionAttached { id }) => {
+            shared.complete_request(id, Ok(Reply::SessionAttached));
+            None
+        }
+        Ok(ServerMessage::TerminalAttached { id, attached }) => {
+            if !attached {
+                shared.end_channel(id);
+            }
+            shared.complete_request(id, Ok(Reply::TerminalAttached(attached)));
+            None
+        }
+        Ok(ServerMessage::SessionEvent { channel_id, event }) => {
+            if let Some(ChannelSink::Session(sink)) = shared.channel(channel_id)
+                && sink(*event).is_err()
+            {
+                shared.detach_channel(channel_id);
+            }
+            None
+        }
+        Ok(ServerMessage::TerminalEvent { channel_id, event }) => {
+            if let Some(ChannelSink::Terminal(sink)) = shared.channel(channel_id) {
+                if event.ends_view() {
+                    shared.end_channel(channel_id);
+                }
+                sink(event);
+            }
             None
         }
         Ok(ServerMessage::StateChanged) => {

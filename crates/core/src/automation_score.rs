@@ -260,7 +260,10 @@ pub(crate) fn command_suggestions(facts: &[CommandFact], now: Timestamp) -> Vec<
     }
     let since = now.plus_millis(-HABIT_WINDOW);
     let mut tallies: HashMap<String, Tally> = HashMap::new();
-    for fact in facts.iter().filter(|fact| since < fact.at && fact.at <= now) {
+    for fact in facts
+        .iter()
+        .filter(|fact| since < fact.at && fact.at <= now)
+    {
         let Some(command) = routine_command(&fact.command) else {
             continue;
         };
@@ -320,8 +323,7 @@ fn routine_command(command: &str) -> Option<String> {
     let program = words.next()?;
     let sub = words.next().unwrap_or_default();
     let script = words.next().unwrap_or_default();
-    let is_script =
-        |name: &str| matches!(name, "test" | "lint" | "build" | "typecheck" | "check");
+    let is_script = |name: &str| matches!(name, "test" | "lint" | "build" | "typecheck" | "check");
     match program {
         "ls" | "cat" | "pwd" | "head" | "tail" | "wc" | "grep" | "rg" | "pytest" | "vitest"
         | "jest" | "eslint" | "tsc" | "mypy" => Some(program.to_owned()),

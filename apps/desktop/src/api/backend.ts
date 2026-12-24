@@ -235,6 +235,8 @@ export interface Backend {
   pullRequestAvatar(url: string, deviceId?: DeviceId): Promise<string>;
   /** An https image in a pull request comment, fetched by the core, as a data URL. */
   commentImage(url: string, deviceId?: DeviceId): Promise<string>;
+  /** An image attached to an unsent message, by its absolute path, as a data URL. */
+  attachedImage(path: string, deviceId?: DeviceId): Promise<string>;
   /** Resolves a Markdown file link inside a session to a verified path in its worktree. */
   sessionFilePath(sessionId: SessionId, path: string, deviceId?: DeviceId): Promise<string>;
   /** One of the stream's context images (from `add_context_image`) as a data URL. */

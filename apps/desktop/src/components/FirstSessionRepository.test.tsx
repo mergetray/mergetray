@@ -89,7 +89,8 @@ it("lets a person pick the repository before the first session, which brings its
     await settle();
     const heading = view.host.querySelector("h2");
     expect(heading?.textContent).toBe(
-      `What should we build in ${nameOf(repositoryLabel(first.repository))}?`,
+      // A new stream is an Issue, so the heading asks what to plan.
+      `What should we plan in ${nameOf(repositoryLabel(first.repository))}?`,
     );
     const button = view.host.querySelector<HTMLButtonElement>("h2 button");
     if (!button) throw new Error("Expected the repository picker in the heading");

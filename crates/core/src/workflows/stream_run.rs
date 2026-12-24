@@ -492,7 +492,7 @@ impl StreamRun {
             .to_owned()
     }
 
-    const fn asked_about_close(&self) -> bool {
+    pub(super) const fn asked_about_close(&self) -> bool {
         matches!(
             self.status,
             RunStatus::Waiting {
@@ -729,7 +729,7 @@ impl StreamRun {
                 .active_node()?
                 .map_or("this step", |node| node.label.as_str());
             self.needs_you(format!(
-                "The pull request was reopened during “{label}”. Check what it did, then run it again or move on."
+                "The pull request was reopened during “{label}”. Check what it did, then run it again."
             ));
         }
         Ok(())

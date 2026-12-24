@@ -177,6 +177,7 @@ fn a_session_starts_in_the_worktree_with_the_streams_brief() {
             parent_id: Some(parent),
             source: Some(SourceInput::GithubIssue { issue: issue(12) }),
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         })
         .unwrap()
     {
@@ -717,6 +718,14 @@ fn failures_are_reported_and_codex_restarts_after_a_crash() {
     );
     assert!(detail.contains("401 Unauthorized"), "{detail}");
 
+    // Never signed in: Codex only says a header is missing.
+    let (signed_out, _) = h.start_session(stream, "signed_out").unwrap();
+    let signed_out = h.wait_for_state(signed_out.id, SessionState::Failed);
+    let detail = signed_out.summary.session.state_detail.unwrap();
+    assert!(detail.starts_with("Codex isn't signed in."), "{detail}");
+    assert!(detail.contains("`codex login`"), "{detail}");
+    assert!(detail.contains("Missing bearer"), "{detail}");
+
     let (crashing, _) = h.start_session(stream, "crash_with_child").unwrap();
     let crashed = h.wait_for_state(crashing.id, SessionState::Failed);
     let detail = crashed.summary.session.state_detail.unwrap();
@@ -1098,6 +1107,33 @@ fn session_screenshots_are_read_from_the_working_folder() {
             .unwrap(),
         "data:image/png;base64,cHJpdmF0ZQ=="
     );
+}
+
+#[test]
+fn attached_images_are_read_before_a_session_starts() {
+    let h = harness();
+    let folder = tempfile::tempdir().unwrap();
+    let image = folder.path().join("shot.PNG");
+    std::fs::write(&image, b"png").unwrap();
+    assert_eq!(
+        h.core.attached_image(image.to_str().unwrap()).unwrap(),
+        "data:image/png;base64,cG5n"
+    );
+
+    let text = folder.path().join("notes.txt");
+    std::fs::write(&text, b"private").unwrap();
+    let link = folder.path().join("link.png");
+    std::os::unix::fs::symlink(&text, &link).unwrap();
+    let missing = folder.path().join("missing.png");
+    for refused in [&text, &link, &missing] {
+        assert!(
+            h.core.attached_image(refused.to_str().unwrap()).is_err(),
+            "{} should be refused",
+            refused.display()
+        );
+    }
+    let relative = h.core.attached_image("shot.png").unwrap_err().to_string();
+    assert!(relative.contains("must be an absolute path"), "{relative}");
 }
 
 #[test]

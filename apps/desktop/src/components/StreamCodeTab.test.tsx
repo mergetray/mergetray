@@ -360,12 +360,13 @@ it("renders GitHub review threads with pending sync badges and dispatches GitHub
     );
   });
 
-  // Header shows batch Sync to GitHub action for pending GitHub comments.
+  // The header posts everything pending on GitHub threads at once.
   const buttons = [...host.querySelectorAll<HTMLButtonElement>("button")];
-  const batchSync = buttons.find((b) => b.textContent.includes("Sync 1 to GitHub"));
+  const batchSync = buttons.find((b) => b.textContent === "Post 1 reply to GitHub");
   expect(batchSync).toBeDefined();
   expect(host.textContent).toContain("@mona");
-  expect(host.textContent).toContain("Pending GitHub sync");
+  expect(host.textContent).toContain("Not posted to GitHub");
+  expect(host.textContent).not.toContain("Pending sync");
   // GitHub-authored root comment cannot be edited/deleted.
   const rootMeta = host.querySelector('[data-comment-id="gh-thread"] .ct-meta');
   expect(rootMeta?.textContent).not.toContain("Delete");

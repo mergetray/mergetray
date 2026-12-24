@@ -29,6 +29,7 @@ struct CreateStreamRequest {
     repository_id: Option<RepositoryId>,
     #[serde(default)]
     start_work: bool,
+    kind: Option<crate::domain::StreamKind>,
     provider: Option<SessionProvider>,
     model: Option<String>,
     effort: Option<String>,
@@ -92,6 +93,10 @@ enum Request {
     SetStreamWorkType {
         stream_id: Option<StreamId>,
         work_type: String,
+    },
+    SetStreamKind {
+        stream_id: Option<StreamId>,
+        kind: crate::domain::StreamKind,
     },
     SetStreamInvolvement {
         stream_id: Option<StreamId>,
@@ -400,6 +405,17 @@ pub(super) fn call(
                 "workType": stream.work_type,
             }))
         }
+        Request::SetStreamKind { stream_id, kind } => {
+            let stream_id = stream_id.unwrap_or(root_id);
+            let outcome = core.dispatch(actor, Action::SetStreamKind { stream_id, kind })?;
+            let ActionOutcome::StreamKindSet { stream } = outcome else {
+                return Err(CoreError::invalid("Unexpected set stream kind result."));
+            };
+            Ok(json!({
+                "id": stream.id,
+                "kind": stream.kind,
+            }))
+        }
         Request::SetStreamInvolvement {
             stream_id,
             involvement,
@@ -570,11 +586,13 @@ fn create_top_level_stream(
         intent,
         repository_id,
         start_work,
+        kind,
         provider,
         model,
         effort,
         approval_level,
     } = request;
+    let kind = super::agent_stream_kind(kind, start_work)?;
     let provider = match provider {
         Some(provider) => provider,
         None => store::require_session(&*core.lock()?, session_id)?.provider,
@@ -591,6 +609,7 @@ fn create_top_level_stream(
             parent_id: None,
             source: None,
             local_checkout: false,
+            kind: Some(kind),
         },
     )?;
     let ActionOutcome::StreamCreated { stream } = outcome else {
@@ -619,6 +638,7 @@ fn create_top_level_stream(
     Ok(json!({
         "id": stream.id,
         "title": stream.title,
+        "kind": stream.kind,
         "repositoryId": stream.repository_id,
         "sessionId": started_session_id,
         "startError": start_error,

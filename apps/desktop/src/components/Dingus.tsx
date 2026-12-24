@@ -6,16 +6,19 @@ import { OracleIcon } from "./Icons";
 /**
  * Dingus in 3D. He spins twice, a random way round, when pointed at, bounces each
  * time `clicks` goes up (on top of any spin), and moves and glows to suit his `mood`.
+ * Raising `spins` spins him once round without being pointed at.
  * His picture stands in until he loads, and wherever he can't be drawn (no WebGL).
  */
 export function Dingus({
   size,
   mood,
   clicks = 0,
+  spins = 0,
 }: {
   size: number;
   mood: DingusMood;
   clicks?: number;
+  spins?: number;
 }) {
   const host = useRef<HTMLSpanElement>(null);
   const [handle, setHandle] = useState<DingusHandle | null>(null);
@@ -83,6 +86,13 @@ export function Dingus({
     seenClicks.current = clicks;
     handle?.bounce();
   }, [handle, clicks]);
+
+  const seenSpins = useRef(spins);
+  useEffect(() => {
+    if (spins === seenSpins.current) return;
+    seenSpins.current = spins;
+    handle?.whirl(1);
+  }, [handle, spins]);
 
   return (
     <span
