@@ -451,7 +451,7 @@ export function App() {
   const openingSeq = useRef(0);
   const clearStreamOpening = useCallback(() => {
     setStreamOpening(null);
-  }, []);
+  }, [setStreamOpening]);
   const [linkReport, setLinkReport] = useState<{ ok: boolean; message: string } | null>(null);
   useEffect(() => {
     let unsubscribe: (() => void) | null = null;

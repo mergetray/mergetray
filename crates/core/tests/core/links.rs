@@ -186,7 +186,7 @@ fn open_command_still_opens_the_oracle_stream() {
     // `mergetray open` reach the window for any stream.
     let (h, opened) = windowed();
     let oracle = match h.dispatch(Action::EnsureOracleStream).unwrap() {
-        mergetray_core::actions::ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
         other => panic!("expected OracleStreamReady, got {other:?}"),
     };
     let socket = h.worktrees.path().join("links.control.sock");

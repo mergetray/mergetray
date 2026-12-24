@@ -122,7 +122,9 @@ pub(super) fn call(core: &Core, name: &str, args: &Value) -> Result<Value, CoreE
             // Only this tool refuses it; links keep opening any stream.
             let stream = crate::db::require_stream(&*core.lock()?, stream_id)?;
             if stream.origin == crate::domain::StreamOrigin::Oracle {
-                return Err(CoreError::invalid("The Oracle's stream isn't shown in the window."));
+                return Err(CoreError::invalid(
+                    "The Oracle's stream isn't shown in the window.",
+                ));
             }
             OpenTarget::Stream {
                 stream_id,
