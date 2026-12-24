@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::tools::process::Invocation;
+use crate::process::Invocation;
 
 static STAGED: AtomicU64 = AtomicU64::new(0);
 

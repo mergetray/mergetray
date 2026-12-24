@@ -1,13 +1,13 @@
-//! Fake-binary tests for `ToolPaths::tailscale` and `mergetray_core::tools::tailscale`.
+//! Fake-binary tests for `ToolPaths::tailscale` and `mergetray_tools::tailscale`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mergetray_core::test_support::write_executable;
-use mergetray_core::tools::env::{PathSource, ToolPaths};
-use mergetray_core::tools::process::ToolError;
-use mergetray_core::tools::tailscale::{TailscaleBackendState, TailscaleTailnet, TailscaleUser};
+use mergetray_tools::env::{PathSource, ToolPaths};
+use mergetray_tools::process::ToolError;
+use mergetray_tools::tailscale::{TailscaleBackendState, TailscaleTailnet, TailscaleUser};
+use mergetray_tools::test_support::write_executable;
 
 fn write_fake_tailscale(dir: &Path, body: &str) -> std::io::Result<PathBuf> {
     let path = dir.join("tailscale");

@@ -53,8 +53,6 @@ pub mod status;
 pub mod stream_code;
 pub mod stream_workflow;
 pub mod terminals;
-#[cfg(any(test, feature = "test-fakes"))]
-pub mod test_support;
 pub mod tools;
 pub mod triggers;
 pub mod workflows;
@@ -62,6 +60,8 @@ mod workspace;
 pub mod worktrees;
 
 pub use db::legacy::{LegacyDataMigration, migrate_legacy_data_dir};
+#[cfg(any(test, feature = "test-fakes"))]
+pub use mergetray_tools::test_support;
 pub use mergetray_types::{domain, ids, time};
 pub use pulls::SyncReport;
 pub use request::{Request, RequestContext, Response};
