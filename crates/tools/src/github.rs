@@ -402,7 +402,7 @@ pub trait GitHub: Send + Sync + Debug {
 
 /// The largest image [`GitHub::image`] downloads: larger than any comment
 /// image GitHub would show inline.
-pub(crate) const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// How long [`GitHub::image`] waits for an image.
 const IMAGE_TIMEOUT_SECONDS: u64 = 10;
 
