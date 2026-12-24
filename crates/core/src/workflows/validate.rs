@@ -16,7 +16,8 @@ use crate::workflows::schedule::Calculator;
 pub(crate) struct Port {
     pub id: String,
     pub label: String,
-    /// A port a run must be able to follow. Optional ports fail the run when unconnected.
+    /// A port a run must be able to follow. When an optional port is
+    /// unconnected, Failed fails the run and Closed asks the person.
     pub required: bool,
 }
 
@@ -27,6 +28,11 @@ fn port(id: &str, label: &str, required: bool) -> Port {
         required,
     }
 }
+
+/// The way out of a pull request step when its pull request is closed
+/// without merging. It leads to an end: a closed pull request has nothing
+/// left to work on.
+pub(crate) const CLOSED_PORT: &str = "closed";
 
 /// The ports a step can leave through, in display order.
 pub(crate) fn output_ports(body: &NodeBody) -> Vec<Port> {
@@ -57,7 +63,16 @@ pub(crate) fn output_ports(body: &NodeBody) -> Vec<Port> {
             .collect(),
         NodeBody::YourTurn {
             task: super::PersonTask::RespondToPullRequest,
-        } => vec![port("merged", "Merged", true)],
+        } => vec![
+            port("merged", "Merged", true),
+            port(CLOSED_PORT, "Closed", false),
+        ],
+        NodeBody::YourTurn {
+            task: super::PersonTask::UpdatePullRequest,
+        } => vec![
+            port("next", "Done", true),
+            port(CLOSED_PORT, "Closed", false),
+        ],
         NodeBody::YourTurn { .. } => vec![port("next", "Done", true)],
         NodeBody::End { .. } => Vec::new(),
     }
@@ -305,6 +320,31 @@ fn check_ports(definition: &WorkflowDefinition, problems: &mut Vec<WorkflowProbl
                     format!("Connect “{}” to the next step.", port.label),
                 ));
             }
+        }
+    }
+}
+
+fn check_closed_exits(definition: &WorkflowDefinition, problems: &mut Vec<WorkflowProblem>) {
+    for edge in definition
+        .edges
+        .iter()
+        .filter(|edge| edge.port == CLOSED_PORT)
+    {
+        let leads_to_end = definition
+            .nodes
+            .iter()
+            .any(|node| node.id == edge.to && matches!(node.body, NodeBody::End { .. }));
+        let from_pull_request_step = definition.nodes.iter().any(|node| {
+            node.id == edge.from
+                && output_ports(&node.body)
+                    .iter()
+                    .any(|port| port.id == CLOSED_PORT)
+        });
+        if from_pull_request_step && !leads_to_end {
+            problems.push(node_problem(
+                &edge.from,
+                "Connect “Closed” to an end step.".to_owned(),
+            ));
         }
     }
 }
@@ -925,6 +965,7 @@ fn validate_attached(
         }
     }
     check_ports(definition, &mut problems);
+    check_closed_exits(definition, &mut problems);
     if has_hot_loop(definition) {
         problems.push(workflow_problem(
             "A loop needs an agent task so it can't spin.",
@@ -1354,6 +1395,97 @@ mod tests {
                 .any(|p| p.node_id.as_deref() == Some("respond")),
             "expected problem on respond outside PullRequest stage, got {problems:?}"
         );
+    }
+
+    /// Planning, then Update the pull request, then a `task` step whose
+    /// Closed port leads to `closed_to`.
+    fn closed_exit_graph(
+        task: super::super::PersonTask,
+        closed_to: Option<&str>,
+    ) -> WorkflowDefinition {
+        let end = |resolve_stream| NodeBody::End {
+            outcome: EndOutcome::Succeeded,
+            resolve_stream,
+            handoff: None,
+        };
+        let out = if task == super::super::PersonTask::RespondToPullRequest {
+            "merged"
+        } else {
+            "next"
+        };
+        let mut edges = vec![
+            edge("planning", "build", "update"),
+            edge("update", "next", "pr"),
+            edge("pr", out, "merged"),
+        ];
+        if let Some(to) = closed_to {
+            edges.push(edge("pr", "closed", to));
+        }
+        let mut graph = definition(
+            vec![
+                node("planning", NodeBody::Planning),
+                node(
+                    "update",
+                    NodeBody::YourTurn {
+                        task: super::super::PersonTask::UpdatePullRequest,
+                    },
+                ),
+                node("pr", NodeBody::YourTurn { task }),
+                node("merged", end(false)),
+                node("closed", end(true)),
+            ],
+            edges,
+        );
+        graph.target = WorkflowTarget::TriggerStream;
+        graph.attached = Some(super::super::AttachedWorkflow {
+            start: Some("planning".to_owned()),
+            nodes: [
+                ("planning", attached_place(WorkflowStage::Planning, true)),
+                ("update", attached_place(WorkflowStage::PullRequest, true)),
+                ("pr", attached_place(WorkflowStage::PullRequest, false)),
+                ("merged", attached_place(WorkflowStage::Done, true)),
+                ("closed", attached_place(WorkflowStage::Done, false)),
+            ]
+            .into_iter()
+            .map(|(id, place)| (id.to_owned(), place))
+            .collect(),
+            loops: std::collections::BTreeMap::new(),
+            state_actions: Vec::new(),
+        });
+        graph
+    }
+
+    #[test]
+    fn pull_request_steps_have_an_optional_closed_port_that_ends_the_run() {
+        for task in [
+            super::super::PersonTask::RespondToPullRequest,
+            super::super::PersonTask::UpdatePullRequest,
+        ] {
+            let ports = output_ports(&NodeBody::YourTurn { task });
+            let closed = ports.iter().find(|port| port.id == "closed").unwrap();
+            assert_eq!((closed.label.as_str(), closed.required), ("Closed", false));
+            assert_eq!(
+                validate(&closed_exit_graph(task, Some("closed"))),
+                [],
+                "{task:?}"
+            );
+            // Unconnected, a closed pull request asks the person, as before.
+            let mut unconnected = closed_exit_graph(task, None);
+            unconnected.edges.push(edge("update", "closed", "closed"));
+            assert_eq!(validate(&unconnected), [], "{task:?}");
+            // A closed pull request can't do more work, so the port ends the run.
+            let mut wrong = closed_exit_graph(task, Some("update"));
+            wrong.edges.push(edge("update", "closed", "closed"));
+            assert_eq!(
+                validate(&wrong),
+                [problem(Some("pr"), "Connect “Closed” to an end step.")],
+                "{task:?}"
+            );
+        }
+        let open = output_ports(&NodeBody::YourTurn {
+            task: super::super::PersonTask::OpenPullRequest,
+        });
+        assert!(open.iter().all(|port| port.id != "closed"));
     }
 
     #[test]

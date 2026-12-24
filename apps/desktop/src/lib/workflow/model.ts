@@ -76,6 +76,9 @@ export const PERSON_TASK_LABEL: Record<PersonTask, string> = {
   update_pull_request: "Update the pull request",
 };
 
+/** A pull request closed without merging leaves through this port to an end, if it's connected. */
+const closedPort: Port = { id: "closed", label: "Closed", required: false, tone: "neutral" };
+
 /** The ports a step can leave through, in display order. */
 export function outputPorts(body: NodeBody): Port[] {
   switch (body.kind) {
@@ -122,8 +125,10 @@ export function outputPorts(body: NodeBody): Port[] {
       ];
     case "your_turn":
       return body.task === "respond_to_pull_request"
-        ? [{ id: "merged", label: "Merged", required: true, tone: "neutral" }]
-        : [{ id: "next", label: "Done", required: true, tone: "neutral" }];
+        ? [{ id: "merged", label: "Merged", required: true, tone: "neutral" }, closedPort]
+        : body.task === "update_pull_request"
+          ? [{ id: "next", label: "Done", required: true, tone: "neutral" }, closedPort]
+          : [{ id: "next", label: "Done", required: true, tone: "neutral" }];
     case "planning":
       return [{ id: "build", label: "Build", required: true, tone: "neutral" }];
     case "end":
