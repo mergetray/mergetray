@@ -42,6 +42,7 @@ import type { Session } from "../bindings/Session";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionItem } from "../bindings/SessionItem";
 import type { SessionItemRecord } from "../bindings/SessionItemRecord";
+import type { SessionSuggestion } from "../bindings/SessionSuggestion";
 import type { SessionTurn } from "../bindings/SessionTurn";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionState } from "../bindings/SessionState";
@@ -75,7 +76,7 @@ import { SessionFailureNotice } from "./SessionFailureNotice";
 import { SessionComposer } from "./SessionComposer";
 import { SessionFiles } from "./SessionFiles";
 import { useCopy } from "./useCopy";
-import { useSessionDraft } from "./useSessionDraft";
+import { readSessionDraft, useSessionDraft } from "./useSessionDraft";
 import { ChevronIcon, CopyIcon } from "./Icons";
 import { windowOf } from "../lib/realms";
 
@@ -479,7 +480,19 @@ function SessionContent({
     arrived(sessionId);
   }, [sessionId]);
   const dispatch = useDispatch();
-  const [{ draft, files, choice }, setComposer] = useSessionDraft(sessionId);
+  const quietRead = useDispatch(undefined, { quiet: true });
+  const markTurnReadMutate = quietRead.mutate;
+  const markTurnRead = useCallback(
+    (streamId: StreamId, turnId: string) => {
+      markTurnReadMutate({
+        type: "set_sources_read",
+        streamId,
+        sources: [{ type: "session_output", sessionId, turnId }],
+        read: true,
+      });
+    },
+    [markTurnReadMutate, sessionId],
+  );
   const sentMessages = useSyncExternalStore(pendingMessages.subscribe, () =>
     pendingMessages.of(sessionId),
   );
@@ -504,38 +517,16 @@ function SessionContent({
     if (allConfirmed) pendingMessages.clear(sessionId);
   }, [allConfirmed, sentMessages, sessionId]);
   const lastTurn = detail.data?.turns.at(-1);
-  const readyForSuggestion =
-    !dispatch.isPending &&
-    waiting.length === 0 &&
-    detail.data?.summary.session.state === "idle" &&
-    detail.data.summary.session.endedAt === null &&
-    lastTurn?.status === "completed" &&
-    detail.data.approvals.every((a) => a.status !== "pending") &&
-    draft === "" &&
-    files.length === 0;
-  const canSuggest = readyForSuggestion && detail.data?.summary.session.provider === "codex";
-  const suggestion = useSessionSuggestion(sessionId, lastTurn?.turnId, canSuggest);
-  const observedSuggestion = detail.data?.suggestion ?? null;
-  const composerSuggestion =
-    readyForSuggestion && observedSuggestion?.turnId === lastTurn.turnId
-      ? observedSuggestion
-      : canSuggest &&
-          suggestion.data?.type === "session_suggestion" &&
-          suggestion.data.text !== null
-        ? { turnId: suggestion.data.turnId, text: suggestion.data.text }
-        : undefined;
-  const setDraft = (draft: string) => {
-    setComposer((value) => ({ ...value, draft }));
-  };
-  const setFiles = (files: SetStateAction<string[]>) => {
-    setComposer((value) => ({
-      ...value,
-      files: typeof files === "function" ? files(value.files) : files,
-    }));
-  };
-  const setChoice = (choice: SessionChoice | null) => {
-    setComposer((value) => ({ ...value, choice }));
-  };
+  const transcriptRef = useRef<{
+    turns: readonly SessionTurn[];
+    items: readonly SessionItemRecord[];
+  }>({ turns: [], items: [] });
+  useLayoutEffect(() => {
+    transcriptRef.current = {
+      turns: detail.data?.turns ?? [],
+      items: detail.data?.items ?? [],
+    };
+  }, [detail.data?.turns, detail.data?.items]);
   const scroller = useRef<HTMLDivElement>(null);
   const lastTop = useRef(0);
   const windowRef = useRef<HTMLDivElement>(null);
@@ -668,6 +659,20 @@ function SessionContent({
     }
     return turns;
   }, [detail.data?.approvals]);
+  const readTurnIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const source of detail.data?.readSources ?? []) {
+      if (source.type === "session_output") ids.add(source.turnId);
+    }
+    return ids;
+  }, [detail.data?.readSources]);
+  const unreadTurnIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const source of detail.data?.unreadSources ?? []) {
+      if (source.type === "session_output") ids.add(source.turnId);
+    }
+    return ids;
+  }, [detail.data?.unreadSources]);
 
   const motion = useRef<ChatMotion | null>(null);
   const contentSize = (detail.data?.items.length ?? 0) + (detail.data?.approvals.length ?? 0);
@@ -715,13 +720,13 @@ function SessionContent({
     return stop;
   }, [following, detail.isSuccess, pinToBottom]);
 
-  const followLatest = () => {
+  const followLatest = useCallback(() => {
     restored.current = true;
     window.clearTimeout(positionTimer.current);
     positionTimer.current = undefined;
     writeStored(positionKey, "");
     setFollowing(true);
-  };
+  }, [positionKey]);
 
   /** The next step of the slide, in the window whose frames it uses. */
   const slide = useRef<{ view: Window; frame: number } | undefined>(undefined);
@@ -793,98 +798,9 @@ function SessionContent({
 
   const { session } = detail.data.summary;
   const agent = SESSION_PROVIDERS[session.provider].name;
-  const codex = session.provider === "codex";
-  const current: SessionChoice = {
-    model: session.model,
-    effort: session.reasoningEffort,
-    approvalLevel: session.approvalLevel ?? defaultApproval[session.provider],
-  };
-  const external: SessionChoice | null =
-    configuredChoice === undefined
-      ? null
-      : {
-          model: configuredChoice.model ?? current.model,
-          effort: configuredChoice.effort ?? current.effort,
-          approvalLevel: configuredChoice.approvalLevel ?? current.approvalLevel,
-        };
-  const picked = choice ?? external ?? current;
-  const approvalLevel =
-    picked.approvalLevel !== current.approvalLevel ? picked.approvalLevel : undefined;
-  const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
-  const observation = session.executionPolicy.kind === "observation";
   const active = isActive(session.state);
   const queueHeld = detail.data.queuedMessages.some((queued) => queued.sendError !== null);
-  const steerable = session.provider !== "antigravity";
   const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
-
-  const queue = () => {
-    if (dispatch.isPending || !active || (draft.trim() === "" && files.length === 0)) return;
-    followLatest();
-    dispatch.mutate(
-      { type: "queue_session_message", sessionId, text: draft, files },
-      {
-        onError: () => {
-          setComposer((value) => ({
-            draft: value.draft || draft,
-            files: value.files.length ? value.files : files,
-            choice: value.choice ?? choice,
-          }));
-        },
-      },
-    );
-    setComposer(() => ({ draft: "", files: [], choice: null }));
-  };
-
-  const send = () => {
-    if (dispatch.isPending || sending || (draft.trim() === "" && files.length === 0)) return;
-    if (active && !steerable) {
-      queue();
-      return;
-    }
-    followLatest();
-    const steers = active ? session.currentTurnId : null;
-    const pendingId = pendingMessages.add(sessionId, {
-      text: promptText(draft, files),
-      steers,
-      known: new Set(
-        steers === null
-          ? detail.data.turns.map((turn) => turn.turnId)
-          : detail.data.items.map((record) => record.itemId),
-      ),
-    });
-    // The promise settles even after this view unmounts, unlike mutate's callbacks.
-    dispatch
-      .mutateAsync(
-        active
-          ? { type: "steer_session", sessionId, text: draft, files }
-          : {
-              type: "send_follow_up",
-              ...approvalChange,
-              sessionId,
-              text: draft,
-              files,
-              model: picked.model !== current.model ? picked.model : null,
-              effort: picked.effort !== current.effort ? picked.effort : null,
-            },
-      )
-      .then((outcome) => {
-        pendingMessages.accept(
-          sessionId,
-          pendingId,
-          outcome.type === "session_updated" ? outcome.session.currentTurnId : null,
-        );
-        if (!active) rememberApproval(session.provider, approvalLevel);
-      })
-      .catch(() => {
-        pendingMessages.remove(sessionId, pendingId);
-        setComposer((value) => ({
-          draft: value.draft || draft,
-          files: value.files.length ? value.files : files,
-          choice: value.choice ?? choice,
-        }));
-      });
-    setComposer(() => ({ draft: "", files: [], choice: null }));
-  };
 
   return (
     <div
@@ -958,12 +874,9 @@ function SessionContent({
                   turn,
                   sessionId,
                   streamId: session.streamId,
-                  readable: detail.data.readSources.some(
-                    (source) => source.type === "session_output" && source.turnId === turn.turnId,
-                  ),
-                  unread: detail.data.unreadSources.some(
-                    (source) => source.type === "session_output" && source.turnId === turn.turnId,
-                  ),
+                  readable: readTurnIds.has(turn.turnId),
+                  unread: unreadTurnIds.has(turn.turnId),
+                  onMarkRead: markTurnRead,
                   scroller,
                   records:
                     waitingByTurn.get(turn.turnId) ?? itemsByTurn.get(turn.turnId) ?? EMPTY_RECORDS,
@@ -1007,6 +920,7 @@ function SessionContent({
                     streamId={session.streamId}
                     readable={false}
                     unread={false}
+                    onMarkRead={markTurnRead}
                     scroller={scroller}
                     records={starting.records}
                     questions={EMPTY_QUESTIONS}
@@ -1050,6 +964,11 @@ function SessionContent({
                         size: "compact",
                         disabled: dispatch.isPending,
                         onClick: () => {
+                          const { current, picked, approvalChange } = resolveSessionChoice(
+                            session,
+                            configuredChoice,
+                            readSessionDraft(sessionId).choice,
+                          );
                           dispatch.mutate({
                             type: "retry_session",
                             ...approvalChange,
@@ -1084,7 +1003,6 @@ function SessionContent({
           />
         )}
 
-        {canSuggest && suggestion.isError && <ErrorNotice error={apiErrorOf(suggestion.error)} />}
         {detail.data.queuedMessages.length > 0 && (
           <div className="queued-messages" aria-label="Queued messages">
             {detail.data.queuedMessages.map((queued) => (
@@ -1138,75 +1056,318 @@ function SessionContent({
             ))}
           </div>
         )}
-        <SessionComposer
-          streamId={session.streamId}
-          provider={session.provider}
-          suggestion={composerSuggestion}
-          text={draft}
-          onTextChange={setDraft}
-          files={files}
-          setFiles={setFiles}
-          choice={picked}
-          observation={observation || session.executionPolicy.kind === "worktree_only"}
-          approvalHint={
-            approvalLevel === undefined
-              ? undefined
-              : codex
-                ? "Applies on the next turn."
-                : `${agent} restarts for the next turn.`
-          }
-          onChoiceChange={setChoice}
-          onSubmit={send}
-          onQueue={active && steerable && !WEBSITE_DEMO ? queue : undefined}
-          placeholder={
-            active
-              ? steerable
-                ? `Steer ${agentLabel ?? agent}…`
-                : `Queue for ${agentLabel ?? agent}…`
-              : agentLabel !== undefined
-                ? `Ask ${agentLabel}…`
-                : `Send a follow-up to ${agent}…`
-          }
-          label="Follow-up"
-          action={
-            active
-              ? steerable
-                ? `Steer ${agentLabel ?? agent}`
-                : `Queue for ${agentLabel ?? agent}`
-              : "Send follow-up"
-          }
-          disabled={dispatch.isPending || sending}
-          submitting={
-            sending || (dispatch.isPending && dispatch.variables.type !== "interrupt_session")
-          }
-          interrupting={dispatch.isPending && dispatch.variables.type === "interrupt_session"}
-          allowDefault={false}
-          autoFocus={autoFocus}
+        <SessionComposerSection
+          sessionId={sessionId}
+          session={session}
+          transcriptRef={transcriptRef}
+          lastTurn={lastTurn}
+          observedSuggestion={detail.data.suggestion}
+          hasPendingApproval={pending.length > 0}
+          hasWaiting={waiting.length > 0}
+          sending={sending}
+          configuredChoice={configuredChoice}
+          agent={agent}
+          agentLabel={agentLabel}
           hideOptions={hideOptions}
           hideHint={hideHint}
-          modelDisabled={active}
-          onInterrupt={
-            active && session.state !== "starting" && session.endedAt === null
-              ? () => {
-                  dispatch.mutate({ type: "interrupt_session", sessionId });
-                }
-              : undefined
-          }
-          interruptDisabled={dispatch.isPending}
-          toolbar={
-            session.executionPolicy.kind === "worktree_only" ? (
-              <span className="composer-permissions">
-                {session.approvalLevel === "antigravity_full_access"
-                  ? "Automatic · Full access"
-                  : "Automatic · Worktree only"}
-              </span>
-            ) : observation ? (
-              <span className="composer-permissions">Observation only</span>
-            ) : null
-          }
+          autoFocus={autoFocus}
+          onFollowLatest={followLatest}
         />
       </div>
     </div>
+  );
+}
+
+function resolveSessionChoice(
+  session: Session,
+  configuredChoice: SessionChoice | undefined,
+  draftChoice: SessionChoice | null,
+) {
+  const current: SessionChoice = {
+    model: session.model,
+    effort: session.reasoningEffort,
+    approvalLevel: session.approvalLevel ?? defaultApproval[session.provider],
+  };
+  const external: SessionChoice | null =
+    configuredChoice === undefined
+      ? null
+      : {
+          model: configuredChoice.model ?? current.model,
+          effort: configuredChoice.effort ?? current.effort,
+          approvalLevel: configuredChoice.approvalLevel ?? current.approvalLevel,
+        };
+  const picked = draftChoice ?? external ?? current;
+  const approvalLevel =
+    picked.approvalLevel !== current.approvalLevel ? picked.approvalLevel : undefined;
+  const approvalChange = approvalLevel === undefined ? {} : { approvalLevel };
+  return { current, picked, approvalLevel, approvalChange };
+}
+
+/** Isolates draft keystrokes and suggestion state from the transcript above it. */
+const SessionComposerSection = memo(function SessionComposerSection({
+  sessionId,
+  session,
+  transcriptRef,
+  lastTurn,
+  observedSuggestion,
+  hasPendingApproval,
+  hasWaiting,
+  sending,
+  configuredChoice,
+  agent,
+  agentLabel,
+  hideOptions,
+  hideHint,
+  autoFocus,
+  onFollowLatest,
+}: {
+  sessionId: SessionId;
+  session: Session;
+  transcriptRef: RefObject<{
+    turns: readonly SessionTurn[];
+    items: readonly SessionItemRecord[];
+  }>;
+  lastTurn: SessionTurn | undefined;
+  observedSuggestion: SessionSuggestion | null;
+  hasPendingApproval: boolean;
+  hasWaiting: boolean;
+  sending: boolean;
+  configuredChoice: SessionChoice | undefined;
+  agent: string;
+  agentLabel: string | undefined;
+  hideOptions: boolean;
+  hideHint: boolean;
+  autoFocus: boolean;
+  onFollowLatest: () => void;
+}) {
+  const dispatch = useDispatch();
+  const [{ draft, files, choice }, setComposer] = useSessionDraft(sessionId);
+  const readyForSuggestion =
+    !dispatch.isPending &&
+    !hasWaiting &&
+    session.state === "idle" &&
+    session.endedAt === null &&
+    lastTurn?.status === "completed" &&
+    !hasPendingApproval &&
+    draft === "" &&
+    files.length === 0;
+  const codex = session.provider === "codex";
+  const canSuggest = readyForSuggestion && codex;
+  const suggestion = useSessionSuggestion(sessionId, lastTurn?.turnId, canSuggest);
+  const composerSuggestion =
+    readyForSuggestion && observedSuggestion?.turnId === lastTurn.turnId
+      ? observedSuggestion
+      : canSuggest &&
+          suggestion.data?.type === "session_suggestion" &&
+          suggestion.data.text !== null
+        ? { turnId: suggestion.data.turnId, text: suggestion.data.text }
+        : undefined;
+  const setDraft = (nextDraft: string) => {
+    setComposer((value) => ({ ...value, draft: nextDraft }));
+  };
+  const setFiles = (nextFiles: SetStateAction<string[]>) => {
+    setComposer((value) => ({
+      ...value,
+      files: typeof nextFiles === "function" ? nextFiles(value.files) : nextFiles,
+    }));
+  };
+  const setChoice = (nextChoice: SessionChoice | null) => {
+    setComposer((value) => ({ ...value, choice: nextChoice }));
+  };
+  const { current, picked, approvalLevel, approvalChange } = resolveSessionChoice(
+    session,
+    configuredChoice,
+    choice,
+  );
+  const observation = session.executionPolicy.kind === "observation";
+  const active = isActive(session.state);
+  const steerable = session.provider !== "antigravity";
+
+  const queue = () => {
+    if (dispatch.isPending || !active || (draft.trim() === "" && files.length === 0)) return;
+    onFollowLatest();
+    dispatch.mutate(
+      { type: "queue_session_message", sessionId, text: draft, files },
+      {
+        onError: () => {
+          setComposer((value) => ({
+            draft: value.draft || draft,
+            files: value.files.length ? value.files : files,
+            choice: value.choice ?? choice,
+          }));
+        },
+      },
+    );
+    setComposer(() => ({ draft: "", files: [], choice: null }));
+  };
+
+  const send = () => {
+    if (dispatch.isPending || sending || (draft.trim() === "" && files.length === 0)) return;
+    if (active && !steerable) {
+      queue();
+      return;
+    }
+    onFollowLatest();
+    const steers = active ? session.currentTurnId : null;
+    const { turns, items } = transcriptRef.current;
+    const pendingId = pendingMessages.add(sessionId, {
+      text: promptText(draft, files),
+      steers,
+      known: new Set(
+        steers === null ? turns.map((turn) => turn.turnId) : items.map((record) => record.itemId),
+      ),
+    });
+    // The promise settles even after this view unmounts, unlike mutate's callbacks.
+    dispatch
+      .mutateAsync(
+        active
+          ? { type: "steer_session", sessionId, text: draft, files }
+          : {
+              type: "send_follow_up",
+              ...approvalChange,
+              sessionId,
+              text: draft,
+              files,
+              model: picked.model !== current.model ? picked.model : null,
+              effort: picked.effort !== current.effort ? picked.effort : null,
+            },
+      )
+      .then((outcome) => {
+        pendingMessages.accept(
+          sessionId,
+          pendingId,
+          outcome.type === "session_updated" ? outcome.session.currentTurnId : null,
+        );
+        if (!active) rememberApproval(session.provider, approvalLevel);
+      })
+      .catch(() => {
+        pendingMessages.remove(sessionId, pendingId);
+        setComposer((value) => ({
+          draft: value.draft || draft,
+          files: value.files.length ? value.files : files,
+          choice: value.choice ?? choice,
+        }));
+      });
+    setComposer(() => ({ draft: "", files: [], choice: null }));
+  };
+
+  return (
+    <>
+      {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+      {canSuggest && suggestion.isError && <ErrorNotice error={apiErrorOf(suggestion.error)} />}
+      <SessionComposer
+        streamId={session.streamId}
+        provider={session.provider}
+        suggestion={composerSuggestion}
+        text={draft}
+        onTextChange={setDraft}
+        files={files}
+        setFiles={setFiles}
+        choice={picked}
+        observation={observation || session.executionPolicy.kind === "worktree_only"}
+        approvalHint={
+          approvalLevel === undefined
+            ? undefined
+            : codex
+              ? "Applies on the next turn."
+              : `${agent} restarts for the next turn.`
+        }
+        onChoiceChange={setChoice}
+        onSubmit={send}
+        onQueue={active && steerable && !WEBSITE_DEMO ? queue : undefined}
+        placeholder={
+          active
+            ? steerable
+              ? `Steer ${agentLabel ?? agent}…`
+              : `Queue for ${agentLabel ?? agent}…`
+            : agentLabel !== undefined
+              ? `Ask ${agentLabel}…`
+              : `Send a follow-up to ${agent}…`
+        }
+        label="Follow-up"
+        action={
+          active
+            ? steerable
+              ? `Steer ${agentLabel ?? agent}`
+              : `Queue for ${agentLabel ?? agent}`
+            : "Send follow-up"
+        }
+        disabled={dispatch.isPending || sending}
+        submitting={
+          sending || (dispatch.isPending && dispatch.variables.type !== "interrupt_session")
+        }
+        interrupting={dispatch.isPending && dispatch.variables.type === "interrupt_session"}
+        allowDefault={false}
+        autoFocus={autoFocus}
+        hideOptions={hideOptions}
+        hideHint={hideHint}
+        modelDisabled={active}
+        onInterrupt={
+          active && session.state !== "starting" && session.endedAt === null
+            ? () => {
+                dispatch.mutate({ type: "interrupt_session", sessionId });
+              }
+            : undefined
+        }
+        interruptDisabled={dispatch.isPending}
+        toolbar={
+          session.executionPolicy.kind === "worktree_only" ? (
+            <span className="composer-permissions">
+              {session.approvalLevel === "antigravity_full_access"
+                ? "Automatic · Full access"
+                : "Automatic · Worktree only"}
+            </span>
+          ) : observation ? (
+            <span className="composer-permissions">Observation only</span>
+          ) : null
+        }
+      />
+    </>
+  );
+});
+
+function sameShallowArray<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+type LiveConversationTurnProps = Omit<ComponentProps<typeof ConversationTurn>, "live"> & {
+  liveStore: LiveStore;
+  following: boolean;
+  onPinBottom: () => void;
+};
+
+function sameLiveTurnProps(
+  prev: LiveConversationTurnProps,
+  next: LiveConversationTurnProps,
+): boolean {
+  return (
+    prev.liveStore === next.liveStore &&
+    prev.following === next.following &&
+    prev.onPinBottom === next.onPinBottom &&
+    prev.turn === next.turn &&
+    prev.sessionId === next.sessionId &&
+    prev.streamId === next.streamId &&
+    prev.readable === next.readable &&
+    prev.unread === next.unread &&
+    prev.onMarkRead === next.onMarkRead &&
+    prev.scroller === next.scroller &&
+    sameShallowArray(prev.records, next.records) &&
+    sameShallowArray(prev.questions, next.questions) &&
+    prev.active === next.active &&
+    prev.state === next.state &&
+    prev.agent === next.agent &&
+    prev.hideError === next.hideError &&
+    prev.provider === next.provider &&
+    prev.attached === next.attached &&
+    prev.outcome === next.outcome &&
+    prev.onSendReply === next.onSendReply &&
+    prev.showDate === next.showDate &&
+    prev.chat === next.chat
   );
 }
 
@@ -1216,16 +1377,231 @@ const LiveConversationTurn = memo(function LiveConversationTurn({
   following,
   onPinBottom,
   ...props
-}: Omit<ComponentProps<typeof ConversationTurn>, "live"> & {
-  liveStore: LiveStore;
-  following: boolean;
-  onPinBottom: () => void;
-}) {
+}: LiveConversationTurnProps) {
   const live = useSyncExternalStore(liveStore.subscribe, liveStore.snapshot, () => EMPTY_LIVE);
   useEffect(() => {
     if (liveStore !== EMPTY_LIVE_STORE && following) onPinBottom();
   }, [liveStore, live, following, onPinBottom]);
   return <ConversationTurn {...props} live={live} />;
+}, sameLiveTurnProps);
+
+type TranscriptEntry =
+  | { id: string; item: SessionItem; live: boolean; time: number }
+  | { id: string; question: Approval; time: number };
+
+interface StreamingRecord {
+  itemId: string;
+  turnId: string;
+  item: { readonly type: "agent_message"; readonly text: string; readonly finalAnswer: false };
+  completedAt: number;
+  live: true;
+}
+
+function groupEntries(entries: readonly TranscriptEntry[]): TranscriptEntry[][] {
+  const groups: TranscriptEntry[][] = [];
+  for (const entry of entries) {
+    const last = groups.at(-1);
+    if (isToolEntry(entry) && last?.[0] && isToolEntry(last[0])) last.push(entry);
+    else groups.push([entry]);
+  }
+  return groups;
+}
+
+interface ActivityGroupDisclosureProps {
+  group: readonly TranscriptEntry[];
+  disclosureKey: string;
+  agent: string;
+}
+
+function sameActivityGroupProps(
+  prev: ActivityGroupDisclosureProps,
+  next: ActivityGroupDisclosureProps,
+): boolean {
+  if (
+    prev.disclosureKey !== next.disclosureKey ||
+    prev.agent !== next.agent ||
+    prev.group.length !== next.group.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.group.length; i += 1) {
+    const a = prev.group[i];
+    const b = next.group[i];
+    if (a === undefined || b === undefined) return false;
+    if (a.id !== b.id) return false;
+    if ("item" in a && "item" in b) {
+      if (a.item !== b.item || a.live !== b.live) return false;
+    } else if ("question" in a && "question" in b) {
+      if (a.question !== b.question) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Memoized tool-call group so settled groups stay still while live text or later steps arrive. */
+const ActivityGroupDisclosure = memo(function ActivityGroupDisclosure({
+  group,
+  disclosureKey,
+  agent,
+}: ActivityGroupDisclosureProps) {
+  const first = group[0];
+  if (!first) return null;
+  const items = group.flatMap((entry) => ("item" in entry ? [entry.item] : []));
+  const anyLive = group.some((entry) => "item" in entry && entry.live);
+  return (
+    <li>
+      <Disclosure
+        title={
+          <span className={anyFailed(items) ? "activity-title failed" : "activity-title"}>
+            {describeActivity(items)}
+          </span>
+        }
+        defaultOpen={anyLive || anyFailed(items)}
+        openStorageKey={`${disclosureKey}.group.${first.id}`}
+        className="activity-group"
+      >
+        {() => (
+          <ol className="transcript transcript-tool-calls">
+            {group.map(
+              (entry) =>
+                "item" in entry && (
+                  <li key={entry.id} className={entry.live ? "transcript-live" : undefined}>
+                    <TranscriptItem
+                      item={entry.item}
+                      agent={agent}
+                      openStorageKey={`${disclosureKey}.item.${entry.id}`}
+                    />
+                  </li>
+                ),
+            )}
+          </ol>
+        )}
+      </Disclosure>
+    </li>
+  );
+}, sameActivityGroupProps);
+
+/** Mounted only while a turn's work disclosure is open, so collapsed turns build no step tree. */
+const TurnWorkBody = memo(function TurnWorkBody({
+  activity,
+  answeredQuestions,
+  running,
+  streaming,
+  chat,
+  active,
+  state,
+  agent,
+  disclosureKey,
+}: {
+  activity: readonly SessionItemRecord[];
+  answeredQuestions: readonly Approval[];
+  running: readonly (readonly [string, SessionItem])[];
+  streaming: readonly StreamingRecord[];
+  chat: boolean;
+  active: boolean;
+  state: SessionState;
+  agent: string;
+  disclosureKey: string;
+}) {
+  const settledGroups = useMemo(() => {
+    const settled: TranscriptEntry[] = [
+      ...activity.map((record) => ({
+        id: record.itemId,
+        item: record.item,
+        live: false,
+        time: record.completedAt,
+      })),
+      // An open question is answered in the form below the transcript; it joins
+      // the transcript once it's answered or no longer waiting.
+      ...answeredQuestions.map((question) => ({
+        id: question.id,
+        question,
+        time: question.createdAt,
+      })),
+    ].sort((a, b) => a.time - b.time);
+    return groupEntries(settled);
+  }, [activity, answeredQuestions]);
+
+  const liveEntries: TranscriptEntry[] = [
+    ...running.map(([id, item]) => ({ id, item, live: true, time: Number.MAX_SAFE_INTEGER })),
+    ...(chat ? [] : streaming).map(({ itemId, item, completedAt }) => ({
+      id: itemId,
+      item,
+      live: true,
+      time: completedAt,
+    })),
+  ];
+
+  // Keep settled group array references intact whenever live entries do not extend them.
+  let groups: readonly (readonly TranscriptEntry[])[] = settledGroups;
+  if (liveEntries.length > 0) {
+    const merged: (readonly TranscriptEntry[])[] = [...settledGroups];
+    for (const entry of liveEntries) {
+      const last = merged.at(-1);
+      if (isToolEntry(entry) && last?.[0] && isToolEntry(last[0])) {
+        merged[merged.length - 1] = [...last, entry];
+      } else {
+        merged.push([entry]);
+      }
+    }
+    groups = merged;
+  }
+
+  const hasEntries = settledGroups.length > 0 || liveEntries.length > 0;
+
+  return (
+    <ol className="transcript">
+      {groups.map((group) => {
+        const first = group[0];
+        if (first && isToolEntry(first)) {
+          return (
+            <ActivityGroupDisclosure
+              key={first.id}
+              group={group}
+              disclosureKey={disclosureKey}
+              agent={agent}
+            />
+          );
+        }
+        return group.map((entry) => (
+          <li
+            key={entry.id}
+            className={"item" in entry && entry.live ? "transcript-live" : undefined}
+          >
+            {"question" in entry ? (
+              <div className="approval">
+                <strong>{agent} asked</strong>
+                <p>
+                  {entry.question.request.questions
+                    .map((question) => question.question)
+                    .join(" · ")}
+                </p>
+                <span>
+                  {entry.question.status === "accepted"
+                    ? "Answered"
+                    : "No longer waiting for an answer"}
+                </span>
+              </div>
+            ) : (
+              <TranscriptItem
+                item={entry.item}
+                agent={agent}
+                live={entry.live}
+                openStorageKey={`${disclosureKey}.item.${entry.id}`}
+              />
+            )}
+          </li>
+        ));
+      })}
+      {!chat && active && !hasEntries && (
+        <li className="transcript-pending" aria-live="polite">
+          {state === "starting" ? `Starting ${agent}…` : "Thinking…"}
+        </li>
+      )}
+    </ol>
+  );
 });
 
 /** Keep the answer in view and the work that led to it one click away. */
@@ -1235,6 +1611,7 @@ const ConversationTurn = memo(function ConversationTurn({
   streamId,
   readable,
   unread,
+  onMarkRead,
   scroller,
   records,
   questions,
@@ -1264,6 +1641,7 @@ const ConversationTurn = memo(function ConversationTurn({
   streamId: StreamId;
   readable: boolean;
   unread: boolean;
+  onMarkRead: (streamId: StreamId, turnId: string) => void;
   scroller: RefObject<HTMLDivElement | null>;
   records: SessionItemRecord[];
   questions: Approval[];
@@ -1274,13 +1652,83 @@ const ConversationTurn = memo(function ConversationTurn({
   hideError: boolean;
   provider: SessionProvider;
 }) {
-  const read = useDispatch(undefined, { quiet: true });
   const outputEnd = useRef<HTMLDivElement>(null);
   // One automatic acknowledgment per mount. An explicit Mark unread stays unread.
   const acknowledged = useRef(false);
-  const hasOutput = records.some(
-    (record) => record.item.type === "agent_message" && record.item.finalAnswer,
-  );
+  const settled = useMemo(() => {
+    const prompts: SessionItemRecord[] = [];
+    const images: SessionItemRecord[] = [];
+    const output: SessionItemRecord[] = [];
+    const warnings: SessionItemRecord[] = [];
+    const changes: SessionItemRecord[] = [];
+    const activity: SessionItemRecord[] = [];
+    // In a chat: what was said after the prompt, in order.
+    const baseSaid: (SessionItemRecord & { live?: true })[] = [];
+    const questionItems = new Set(questions.map((question) => question.request.itemId));
+    const recorded = new Set<string>();
+    let hasOutput = false;
+    let fileChanges = 0;
+    let observed = false;
+    for (const record of records) {
+      recorded.add(record.itemId);
+      const { item } = record;
+      if (item.type === "agent_message" && item.finalAnswer) hasOutput = true;
+      if (questionItems.has(record.itemId)) continue;
+      // An agent can finish a message with nothing in it, which would look like it's still typing.
+      if (chat && item.type === "agent_message" && item.text.trim() === "") continue;
+      if (item.type === "user_message") {
+        if (prompts.length === 0) prompts.push(record);
+        else (chat ? baseSaid : activity).push(record);
+      } else if (item.type === "warning") warnings.push(record);
+      // Images sit above the work so live activity streams below them.
+      else if (item.type === "tool_image") images.push(record);
+      else if (item.type === "agent_message" && (item.finalAnswer || chat)) {
+        if (item.finalAnswer) output.push(record);
+        if (chat) baseSaid.push(record);
+      } else if (item.type === "file_change" || item.type === "turn_diff") {
+        changes.push(record);
+        if (item.type === "file_change") fileChanges += 1;
+        else observed = true;
+      } else activity.push(record);
+    }
+    const answeredQuestions = questions.filter((question) => question.status !== "pending");
+    const hasPendingQuestion = answeredQuestions.length < questions.length;
+    const settledTotals = changeTotals(changes.map((record) => record.item));
+    return {
+      prompts,
+      images,
+      output,
+      warnings,
+      changes,
+      activity,
+      baseSaid,
+      questionItems,
+      recorded,
+      hasOutput,
+      answeredQuestions,
+      hasPendingQuestion,
+      settledTotals,
+      steps: activity.length + fileChanges,
+      observed,
+    };
+  }, [records, questions, chat]);
+  const {
+    prompts,
+    images,
+    output,
+    warnings,
+    changes,
+    activity,
+    baseSaid,
+    questionItems,
+    recorded,
+    hasOutput,
+    answeredQuestions,
+    hasPendingQuestion,
+    settledTotals,
+    steps,
+    observed,
+  } = settled;
   useEffect(() => {
     if (readable && !unread) acknowledged.current = true;
     const end = outputEnd.current;
@@ -1290,11 +1738,11 @@ const ConversationTurn = memo(function ConversationTurn({
     const view = windowOf(root);
     const doc = view.document;
     const acknowledge = () => {
-      const output = end.getBoundingClientRect();
+      const outputRect = end.getBoundingClientRect();
       const viewport = root.getBoundingClientRect();
       if (
-        output.bottom <= Math.max(viewport.top, 0) ||
-        output.top >= Math.min(viewport.bottom, view.innerHeight) ||
+        outputRect.bottom <= Math.max(viewport.top, 0) ||
+        outputRect.top >= Math.min(viewport.bottom, view.innerHeight) ||
         !doc.hasFocus() ||
         doc.visibilityState !== "visible" ||
         closestDialog(doc.activeElement) ||
@@ -1302,12 +1750,7 @@ const ConversationTurn = memo(function ConversationTurn({
       )
         return;
       acknowledged.current = true;
-      read.mutate({
-        type: "set_sources_read",
-        streamId,
-        sources: [{ type: "session_output", sessionId, turnId: turn.turnId }],
-        read: true,
-      });
+      onMarkRead(streamId, turn.turnId);
     };
     const observer = new view.IntersectionObserver(acknowledge, {
       root,
@@ -1325,86 +1768,38 @@ const ConversationTurn = memo(function ConversationTurn({
       doc.removeEventListener("visibilitychange", acknowledge);
       doc.removeEventListener("focusin", acknowledge);
     };
-  }, [readable, unread, hasOutput, scroller, streamId, sessionId, turn.turnId, read]);
-  const prompts: SessionItemRecord[] = [];
-  const images: SessionItemRecord[] = [];
-  const output: SessionItemRecord[] = [];
-  const warnings: SessionItemRecord[] = [];
-  const changes: SessionItemRecord[] = [];
-  const activity: SessionItemRecord[] = [];
-  // In a chat: what was said after the prompt, in order.
-  const said: (SessionItemRecord & { live?: true })[] = [];
-  const questionItems = new Set(questions.map((question) => question.request.itemId));
-  for (const record of records) {
-    if (questionItems.has(record.itemId)) continue;
-    const { item } = record;
-    // An agent can finish a message with nothing in it, which would look like it's still typing.
-    if (chat && item.type === "agent_message" && item.text.trim() === "") continue;
-    if (item.type === "user_message") {
-      if (prompts.length === 0) prompts.push(record);
-      else (chat ? said : activity).push(record);
-    } else if (item.type === "warning") warnings.push(record);
-    // Images sit above the work so live activity streams below them.
-    else if (item.type === "tool_image") images.push(record);
-    else if (item.type === "agent_message" && (item.finalAnswer || chat)) {
-      if (item.finalAnswer) output.push(record);
-      if (chat) said.push(record);
-    } else if (item.type === "file_change" || item.type === "turn_diff") changes.push(record);
-    else activity.push(record);
-  }
+  }, [readable, unread, hasOutput, scroller, streamId, turn.turnId, onMarkRead]);
   // A finished message is recorded a moment before its live text goes.
-  const recorded = new Set(records.map((record) => record.itemId));
-  const streaming = active
-    ? [...live.streaming.entries()]
-        .filter(([id, text]) => text !== "" && !questionItems.has(id) && !recorded.has(id))
-        .map(([itemId, text]) => ({
-          itemId,
-          turnId: turn.turnId,
-          item: { type: "agent_message", text, finalAnswer: false } as const,
-          completedAt: Number.MAX_SAFE_INTEGER,
-          live: true as const,
-        }))
-    : [];
-  if (chat) said.push(...streaming);
-  const running = active
-    ? [...live.running.entries()].filter(([id]) => !questionItems.has(id) && !recorded.has(id))
-    : [];
-  const entries = [
-    ...activity.map((record) => ({
-      id: record.itemId,
-      item: record.item,
-      live: false,
-      time: record.completedAt,
-    })),
-    // An open question is answered in the form below the transcript; it joins
-    // the transcript once it's answered or no longer waiting.
-    ...questions
-      .filter((question) => question.status !== "pending")
-      .map((question) => ({ id: question.id, question, time: question.createdAt })),
-    ...running.map(([id, item]) => ({ id, item, live: true, time: Number.MAX_SAFE_INTEGER })),
-    ...(chat ? [] : streaming).map(({ itemId, item, completedAt }) => ({
-      id: itemId,
-      item,
-      live: true,
-      time: completedAt,
-    })),
-  ].sort((a, b) => a.time - b.time);
+  const streaming: StreamingRecord[] =
+    active && live.streaming.size > 0
+      ? [...live.streaming.entries()]
+          .filter(([id, text]) => text !== "" && !questionItems.has(id) && !recorded.has(id))
+          .map(([itemId, text]) => ({
+            itemId,
+            turnId: turn.turnId,
+            item: { type: "agent_message", text, finalAnswer: false } as const,
+            completedAt: Number.MAX_SAFE_INTEGER,
+            live: true as const,
+          }))
+      : [];
+  const running =
+    active && live.running.size > 0
+      ? [...live.running.entries()].filter(([id]) => !questionItems.has(id) && !recorded.has(id))
+      : [];
+  const hasEntries =
+    activity.length > 0 ||
+    answeredQuestions.length > 0 ||
+    running.length > 0 ||
+    (!chat && streaming.length > 0);
   // Waiting on a person before any activity: an open list would be empty
   // space, since the question or approval shows below the transcript.
-  const nothingYet = entries.length === 0 && state === "waiting_for_input";
-  const groups: (typeof entries)[] = [];
-  for (const entry of entries) {
-    const last = groups.at(-1);
-    if (isToolEntry(entry) && last?.[0] && isToolEntry(last[0])) last.push(entry);
-    else groups.push([entry]);
-  }
-  const totals = changeTotals([
-    ...changes.map((record) => record.item),
-    ...running.map(([, item]) => item),
-  ]);
-  const steps =
-    activity.length + changes.filter((record) => record.item.type === "file_change").length;
-  const observed = changes.some((record) => record.item.type === "turn_diff");
+  const nothingYet = !hasEntries && state === "waiting_for_input";
+  const hasRunningChanges = running.some(
+    ([, item]) => item.type === "file_change" || item.type === "turn_diff",
+  );
+  const totals = hasRunningChanges
+    ? changeTotals([...changes.map((record) => record.item), ...running.map(([, item]) => item)])
+    : settledTotals;
   const duration = formatDuration((turn.completedAt ?? turn.startedAt) - turn.startedAt);
   const writing = streaming.length > 0;
   const latest = running.at(-1)?.[1];
@@ -1430,16 +1825,13 @@ const ConversationTurn = memo(function ConversationTurn({
   const hasCounts = totals.additions > 0 || totals.deletions > 0;
   // A chat's dots say it's thinking, so its steps show once there are some.
   const hasWork =
-    !chat ||
-    entries.length > 0 ||
-    meta.length > 0 ||
-    hasCounts ||
-    (!active && turn.status !== "completed");
+    !chat || hasEntries || meta.length > 0 || hasCounts || (!active && turn.status !== "completed");
   const disclosureKey = `mergetray.sessionDisclosure.${sessionId}.${turn.turnId}`;
   // Keyed by order, not by item: the dots become the reply, and a sent message
   // becomes its record, without leaving the screen.
   const chatBubbles: ReactNode[] = [];
   if (chat) {
+    const said = streaming.length > 0 ? [...baseSaid, ...streaming] : baseSaid;
     let prompted = 0;
     let replied = 0;
     const bubble = (text: string | null, more: boolean, actions?: ReactNode) => (
@@ -1532,89 +1924,22 @@ const ConversationTurn = memo(function ConversationTurn({
             !nothingYet &&
             // The website's demo keeps a finished turn's steps open, so the
             // conversation doesn't jump as the turn ends.
-            (WEBSITE_DEMO ||
-              active ||
-              !hasOutput ||
-              questions.some((question) => question.status === "pending"))
+            (WEBSITE_DEMO || active || !hasOutput || hasPendingQuestion)
           }
         >
-          <ol className="transcript">
-            {groups.map((group) => {
-              const first = group[0];
-              if (first && isToolEntry(first)) {
-                const items = group.flatMap((entry) => ("item" in entry ? [entry.item] : []));
-                const anyLive = group.some((entry) => "item" in entry && entry.live);
-                return (
-                  <li key={first.id}>
-                    <Disclosure
-                      title={
-                        <span
-                          className={anyFailed(items) ? "activity-title failed" : "activity-title"}
-                        >
-                          {describeActivity(items)}
-                        </span>
-                      }
-                      defaultOpen={anyLive || anyFailed(items)}
-                      openStorageKey={`${disclosureKey}.group.${first.id}`}
-                      className="activity-group"
-                    >
-                      <ol className="transcript transcript-tool-calls">
-                        {group.map(
-                          (entry) =>
-                            "item" in entry && (
-                              <li
-                                key={entry.id}
-                                className={entry.live ? "transcript-live" : undefined}
-                              >
-                                <TranscriptItem
-                                  item={entry.item}
-                                  agent={agent}
-                                  openStorageKey={`${disclosureKey}.item.${entry.id}`}
-                                />
-                              </li>
-                            ),
-                        )}
-                      </ol>
-                    </Disclosure>
-                  </li>
-                );
-              }
-              return group.map((entry) => (
-                <li
-                  key={entry.id}
-                  className={"item" in entry && entry.live ? "transcript-live" : undefined}
-                >
-                  {"question" in entry ? (
-                    <div className="approval">
-                      <strong>{agent} asked</strong>
-                      <p>
-                        {entry.question.request.questions
-                          .map((question) => question.question)
-                          .join(" · ")}
-                      </p>
-                      <span>
-                        {entry.question.status === "accepted"
-                          ? "Answered"
-                          : "No longer waiting for an answer"}
-                      </span>
-                    </div>
-                  ) : (
-                    <TranscriptItem
-                      item={entry.item}
-                      agent={agent}
-                      live={entry.live}
-                      openStorageKey={`${disclosureKey}.item.${entry.id}`}
-                    />
-                  )}
-                </li>
-              ));
-            })}
-            {!chat && active && entries.length === 0 && (
-              <li className="transcript-pending" aria-live="polite">
-                {state === "starting" ? `Starting ${agent}…` : "Thinking…"}
-              </li>
-            )}
-          </ol>
+          {() => (
+            <TurnWorkBody
+              activity={activity}
+              answeredQuestions={answeredQuestions}
+              running={running}
+              streaming={streaming}
+              chat={chat}
+              active={active}
+              state={state}
+              agent={agent}
+              disclosureKey={disclosureKey}
+            />
+          )}
         </Disclosure>
       )}
       {chat
