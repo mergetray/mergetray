@@ -886,3 +886,107 @@ it("clears a stale Connect error when the host recovers to connected", async () 
     cleanup();
   }
 });
+
+it("disables pairing code generate and cancel buttons while either operation is pending", async () => {
+  const now = Date.now();
+  let state: RemoteAccessState = baseAccessState({
+    config: { enabled: true, port: 47323, updatedAt: now },
+    hostStatus: { state: "listening", address: "100.64.0.1:47323" },
+    activePairingCode: { createdAt: now - 10_000, expiresAt: now + 290_000 },
+  });
+  let resolveCancel: (() => void) | undefined;
+  let resolveCreate: (() => void) | undefined;
+
+  vi.spyOn(backend, "deviceIdentity").mockResolvedValue(baseDevice());
+  vi.spyOn(backend, "remoteAccessState").mockImplementation(() =>
+    Promise.resolve(structuredClone(state)),
+  );
+  vi.spyOn(backend, "remoteConnections").mockResolvedValue([]);
+  vi.spyOn(backend, "tailscaleDiscovery").mockResolvedValue(baseDiscovery());
+  vi.spyOn(backend, "dispatch").mockImplementation((action) => {
+    if (action.type === "cancel_pairing_code") {
+      return new Promise((resolve) => {
+        resolveCancel = () => {
+          state = { ...state, activePairingCode: null };
+          resolve({ type: "pairing_code_cancelled" });
+        };
+      });
+    }
+    if (action.type === "create_pairing_code") {
+      return new Promise((resolve) => {
+        resolveCreate = () => {
+          const createdAt = Date.now();
+          const expiresAt = createdAt + 5 * 60_000;
+          state = { ...state, activePairingCode: { createdAt, expiresAt } };
+          resolve({
+            type: "pairing_code_created",
+            code: "NEXT-CODE",
+            createdAt,
+            expiresAt,
+          });
+        };
+      });
+    }
+    throw new Error(`unexpected action ${action.type}`);
+  });
+
+  const { host, cleanup } = await mountPanel();
+  try {
+    // Hidden active code: cancelling disables "Generate new code" too.
+    const hiddenGenerate = buttonByText("Generate new code", host);
+    const hiddenCancel = buttonByText("Cancel code", host);
+    if (!hiddenGenerate || !hiddenCancel) throw new Error("missing hidden pairing code controls");
+
+    act(() => {
+      hiddenCancel.click();
+    });
+    await flush();
+    expect(hiddenCancel.disabled).toBe(true);
+    expect(hiddenGenerate.disabled).toBe(true);
+
+    resolveCancel?.();
+    await flush();
+
+    // Generate a visible code.
+    const generate = buttonByText("Generate pairing code", host);
+    if (!generate) throw new Error("missing Generate pairing code button");
+    act(() => {
+      generate.click();
+    });
+    await flush();
+    resolveCreate?.();
+    await flush();
+
+    // Visible active code: starting "New code" disables "Cancel code" too.
+    const newCode = buttonByText("New code", host);
+    const cancelVisible = buttonByText("Cancel code", host);
+    if (!newCode || !cancelVisible) throw new Error("missing visible pairing code controls");
+
+    act(() => {
+      newCode.click();
+    });
+    await flush();
+    expect(newCode.disabled).toBe(true);
+    expect(cancelVisible.disabled).toBe(true);
+
+    resolveCreate?.();
+    await flush();
+
+    // Starting "Cancel code" disables "New code" too.
+    const newCodeAfter = buttonByText("New code", host);
+    const cancelAfter = buttonByText("Cancel code", host);
+    if (!newCodeAfter || !cancelAfter) throw new Error("missing visible pairing code controls");
+
+    act(() => {
+      cancelAfter.click();
+    });
+    await flush();
+    expect(cancelAfter.disabled).toBe(true);
+    expect(newCodeAfter.disabled).toBe(true);
+
+    resolveCancel?.();
+    await flush();
+  } finally {
+    cleanup();
+  }
+});

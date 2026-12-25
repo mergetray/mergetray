@@ -228,7 +228,10 @@ export function RemoteAccessSettings() {
     );
   };
 
+  const pairingCodeBusy = createCode.isPending || cancelCode.isPending;
+
   const handleGenerateCode = () => {
+    if (pairingCodeBusy) return;
     createCode.mutate(
       { type: "create_pairing_code" },
       {
@@ -247,6 +250,7 @@ export function RemoteAccessSettings() {
   };
 
   const handleCancelCode = () => {
+    if (pairingCodeBusy) return;
     cancelCode.mutate(
       { type: "cancel_pairing_code" },
       {
@@ -413,6 +417,7 @@ export function RemoteAccessSettings() {
                       variant="outline"
                       size="standard"
                       loading={createCode.isPending}
+                      disabled={pairingCodeBusy}
                       onClick={handleGenerateCode}
                     >
                       Generate pairing code
@@ -442,6 +447,7 @@ export function RemoteAccessSettings() {
                         variant="outline"
                         size="compact"
                         loading={createCode.isPending}
+                        disabled={pairingCodeBusy}
                         onClick={handleGenerateCode}
                       >
                         New code
@@ -450,6 +456,7 @@ export function RemoteAccessSettings() {
                         variant="ghost"
                         size="compact"
                         loading={cancelCode.isPending}
+                        disabled={pairingCodeBusy}
                         onClick={handleCancelCode}
                       >
                         Cancel code
@@ -470,6 +477,7 @@ export function RemoteAccessSettings() {
                         variant="outline"
                         size="compact"
                         loading={createCode.isPending}
+                        disabled={pairingCodeBusy}
                         onClick={handleGenerateCode}
                       >
                         Generate new code
@@ -478,6 +486,7 @@ export function RemoteAccessSettings() {
                         variant="ghost"
                         size="compact"
                         loading={cancelCode.isPending}
+                        disabled={pairingCodeBusy}
                         onClick={handleCancelCode}
                       >
                         Cancel code
