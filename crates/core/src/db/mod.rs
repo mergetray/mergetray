@@ -58,6 +58,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0027_pull_request_comment_states.sql"),
     include_str!("migrations/0028_reviewed_read_answers.sql"),
     include_str!("migrations/0029_preview_simulator.sql"),
+    include_str!("migrations/0030_pull_request_event_projections.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -2610,5 +2611,276 @@ mod tests {
             .execute("DELETE FROM pull_requests WHERE id = 'pr-open'", [])
             .unwrap();
         assert_eq!(summary_ids(&conn), vec!["pr-merged"]);
+    }
+
+    fn insert_pr_changed_event(conn: &Connection, id: &str, stream: &str, changes: &str, seq: i64) {
+        let payload = format!(
+            r#"{{"type":"pull_request_changed","pullRequestId":"pr-1","number":1,"changes":{changes}}}"#
+        );
+        let _rows = conn
+            .execute(
+                "INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+                 VALUES (?1, ?2, 'pull_request_changed', ?3, ?4, ?4)",
+                params![id, stream, payload, seq],
+            )
+            .unwrap();
+    }
+
+    fn seed_migration_0030_fixture(conn: &Connection) {
+        for stream in ["stream-a", "stream-b"] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                    [stream],
+                )
+                .unwrap();
+        }
+        insert_pr_changed_event(conn, "ev-pushed", "stream-a", r#"[{"type":"pushed"}]"#, 1);
+        insert_pr_changed_event(
+            conn,
+            "ev-read",
+            "stream-a",
+            r#"[{"type":"checks_passed"}]"#,
+            2,
+        );
+        insert_pr_changed_event(
+            conn,
+            "ev-unread",
+            "stream-a",
+            r#"[{"type":"checks_failed","checks":["ci"]},{"type":"changes_requested","by":"bob"}]"#,
+            3,
+        );
+        insert_pr_changed_event(
+            conn,
+            "ev-conflict",
+            "stream-a",
+            r#"[{"type":"conflicts_appeared"}]"#,
+            4,
+        );
+        insert_pr_changed_event(
+            conn,
+            "ev-older-fail",
+            "stream-b",
+            r#"[{"type":"checks_failed","checks":["lint"]}]"#,
+            5,
+        );
+        insert_pr_changed_event(
+            conn,
+            "ev-newer-fail",
+            "stream-b",
+            r#"[{"type":"checks_failed","checks":["test"]}]"#,
+            10,
+        );
+        let _rows = conn
+            .execute(
+                "INSERT INTO read_marks (stream_id, source)
+                 VALUES ('stream-a', json_object('type', 'pull_request_update', 'eventId', 'ev-read'))",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn migration_0030_backfills_pull_request_event_projections() {
+        let mut conn = connection_at_version(29);
+        seed_migration_0030_fixture(&conn);
+        migrate(&mut conn).unwrap();
+
+        let read_sources: Vec<(String, String, i64, bool)> = conn
+            .prepare(
+                "SELECT event_id, stream_id, recorded_sequence, is_read
+                 FROM pull_request_read_sources ORDER BY recorded_sequence",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let status_rows: Vec<(String, String, i64)> = conn
+            .prepare(
+                "SELECT stream_id, change_type, recorded_sequence
+                 FROM pull_request_status_occurrences ORDER BY stream_id, change_type",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(
+            read_sources,
+            vec![
+                ("ev-read".to_owned(), "stream-a".to_owned(), 2, true),
+                ("ev-unread".to_owned(), "stream-a".to_owned(), 3, false),
+                ("ev-older-fail".to_owned(), "stream-b".to_owned(), 5, false),
+                ("ev-newer-fail".to_owned(), "stream-b".to_owned(), 10, false),
+            ]
+        );
+        assert_eq!(
+            status_rows,
+            vec![
+                ("stream-a".to_owned(), "changes_requested".to_owned(), 3),
+                ("stream-a".to_owned(), "checks_failed".to_owned(), 3),
+                ("stream-a".to_owned(), "conflicts_appeared".to_owned(), 4),
+                ("stream-b".to_owned(), "checks_failed".to_owned(), 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_0030_triggers_track_marks_deletes_and_updates() {
+        let mut conn = connection_at_version(29);
+        seed_migration_0030_fixture(&conn);
+        migrate(&mut conn).unwrap();
+
+        let is_read = |conn: &Connection, id: &str| -> Option<bool> {
+            conn.query_row(
+                "SELECT is_read FROM pull_request_read_sources WHERE event_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        let occurrence = |conn: &Connection, stream: &str, kind: &str| -> Option<i64> {
+            conn.query_row(
+                "SELECT recorded_sequence FROM pull_request_status_occurrences
+                 WHERE stream_id = ?1 AND change_type = ?2",
+                params![stream, kind],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+
+        // Live read_marks insert & delete toggle is_read.
+        let _rows = conn
+            .execute(
+                "INSERT INTO read_marks (stream_id, source)
+                 VALUES ('stream-a', json_object('type', 'pull_request_update', 'eventId', 'ev-unread'))",
+                [],
+            )
+            .unwrap();
+        assert_eq!(is_read(&conn, "ev-unread"), Some(true));
+        let _rows = conn
+            .execute(
+                "DELETE FROM read_marks WHERE stream_id = 'stream-a'
+                 AND source = json_object('type', 'pull_request_update', 'eventId', 'ev-unread')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(is_read(&conn, "ev-unread"), Some(false));
+
+        // Pre-existing read mark before event insert initializes is_read = 1.
+        let _rows = conn
+            .execute(
+                "INSERT INTO read_marks (stream_id, source)
+                 VALUES ('stream-b', json_object('type', 'pull_request_update', 'eventId', 'ev-premarked'))",
+                [],
+            )
+            .unwrap();
+        insert_pr_changed_event(
+            &conn,
+            "ev-premarked",
+            "stream-b",
+            r#"[{"type":"viewer_review_requested"}]"#,
+            12,
+        );
+        assert_eq!(is_read(&conn, "ev-premarked"), Some(true));
+        assert_eq!(
+            occurrence(&conn, "stream-b", "viewer_review_requested"),
+            Some(12)
+        );
+
+        // Deleting latest occurrence recomputes previous max; deleting last removes it (even with FK OFF).
+        let _rows = conn
+            .execute("DELETE FROM events WHERE id = 'ev-newer-fail'", [])
+            .unwrap();
+        assert_eq!(occurrence(&conn, "stream-b", "checks_failed"), Some(5));
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let _rows = conn
+            .execute("DELETE FROM events WHERE id = 'ev-older-fail'", [])
+            .unwrap();
+        assert_eq!(occurrence(&conn, "stream-b", "checks_failed"), None);
+        assert_eq!(is_read(&conn, "ev-older-fail"), None);
+
+        // Updating an event refreshes both projections.
+        let _rows = conn
+            .execute(
+                "UPDATE events SET payload_json = ?1, recorded_sequence = 20 WHERE id = 'ev-pushed'",
+                [r#"{"type":"pull_request_changed","pullRequestId":"pr-1","number":1,"changes":[{"type":"checks_failed","checks":["build"]}]}"#],
+            )
+            .unwrap();
+        assert_eq!(is_read(&conn, "ev-pushed"), Some(false));
+        assert_eq!(occurrence(&conn, "stream-a", "checks_failed"), Some(20));
+    }
+
+    #[test]
+    fn migration_0030_meaningful_change_filter_matches_rust() {
+        let conn = open(None).unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES ('stream-a', 'stream-a', '', 'user', 'active', 0, 0)",
+                [],
+            )
+            .unwrap();
+        let all_changes = [
+            crate::pulls::PullRequestChange::Merged,
+            crate::pulls::PullRequestChange::MergeQueueRejected {
+                reason: "checks".to_owned(),
+            },
+            crate::pulls::PullRequestChange::Closed,
+            crate::pulls::PullRequestChange::Reopened,
+            crate::pulls::PullRequestChange::ReadyForReview,
+            crate::pulls::PullRequestChange::ConvertedToDraft,
+            crate::pulls::PullRequestChange::ReviewRequested {
+                from: "bob".to_owned(),
+            },
+            crate::pulls::PullRequestChange::ViewerReviewRequested,
+            crate::pulls::PullRequestChange::ViewerMentioned,
+            crate::pulls::PullRequestChange::ReviewUpdated,
+            crate::pulls::PullRequestChange::Approved {
+                by: "alice".to_owned(),
+            },
+            crate::pulls::PullRequestChange::ChangesRequested {
+                by: "bob".to_owned(),
+            },
+            crate::pulls::PullRequestChange::ChecksFailed {
+                checks: vec!["ci".to_owned()],
+            },
+            crate::pulls::PullRequestChange::ChecksPassed,
+            crate::pulls::PullRequestChange::ChecksSettled,
+            crate::pulls::PullRequestChange::ConflictsAppeared,
+            crate::pulls::PullRequestChange::ConflictsResolved,
+            crate::pulls::PullRequestChange::Pushed,
+            crate::pulls::PullRequestChange::Updated,
+        ];
+        for (idx, change) in all_changes.iter().enumerate() {
+            let ev_id = format!("ev-variant-{idx}");
+            let changes_json = serde_json::to_string(&[change]).unwrap();
+            insert_pr_changed_event(
+                &conn,
+                &ev_id,
+                "stream-a",
+                &changes_json,
+                100 + i64::try_from(idx).unwrap(),
+            );
+            let projected: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pull_request_read_sources WHERE event_id = ?1)",
+                    [&ev_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                projected,
+                crate::reading::meaningful_change(change),
+                "SQL projection disagreed with reading::meaningful_change for {change:?}"
+            );
+        }
     }
 }

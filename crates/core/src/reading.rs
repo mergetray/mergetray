@@ -8,8 +8,9 @@ use ts_rs::TS;
 use crate::actions::ActionOutcome;
 use crate::db;
 use crate::error::CoreError;
-use crate::events::{Event, EventPayload};
+use crate::events::EventPayload;
 use crate::ids::{ActionId, EventId, SessionId, StreamId};
+#[cfg(test)]
 use crate::pulls::PullRequestChange;
 use crate::service::Core;
 
@@ -130,41 +131,46 @@ pub(crate) fn sources_by_stream(
         let (stream, source) = row?;
         sources.entry(stream).or_default().push(source);
     }
-    // Without the hint, SQLite walks every pull request event in recording order.
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT {} FROM events {} WHERE kind = 'pull_request_changed' AND stream_id IS NOT NULL {}
-         AND (?2 = 0 OR NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.stream_id = events.stream_id
-           AND m.source = json_object('type', 'pull_request_update', 'eventId', events.id)))
-         ORDER BY recorded_sequence",
-        db::EVENT_COLUMNS,
-        if scope.is_some() {
-            "INDEXED BY events_stream_kind_recorded"
-        } else {
-            ""
-        },
-        only("stream_id")
-    ))?;
-    for event in statement.query_map(params![scope, unread_only], db::event_from_row)? {
-        let Event {
-            id,
-            stream_id,
-            payload,
-            ..
-        } = event?;
-        if let (Some(stream), EventPayload::PullRequestChanged { changes, .. }) =
-            (stream_id, payload)
-            && changes.iter().any(meaningful_change)
-        {
-            sources
-                .entry(stream)
-                .or_default()
-                .push(ReadSource::PullRequestUpdate { event_id: id });
+    // Literal `is_read = 0` allows SQLite to serve the hot unscoped unread pass
+    // directly from the partial covering index `pull_request_read_sources_unread`.
+    let sql = match (scope.is_some(), unread_only) {
+        (false, true) => {
+            "SELECT stream_id, event_id FROM pull_request_read_sources
+             WHERE is_read = 0
+             ORDER BY recorded_sequence"
         }
+        (false, false) => {
+            "SELECT stream_id, event_id FROM pull_request_read_sources
+             ORDER BY recorded_sequence"
+        }
+        (true, true) => {
+            "SELECT stream_id, event_id FROM pull_request_read_sources
+             WHERE stream_id IN (SELECT value FROM json_each(?1)) AND is_read = 0
+             ORDER BY recorded_sequence"
+        }
+        (true, false) => {
+            "SELECT stream_id, event_id FROM pull_request_read_sources
+             WHERE stream_id IN (SELECT value FROM json_each(?1))
+             ORDER BY recorded_sequence"
+        }
+    };
+    let mut statement = conn.prepare_cached(sql)?;
+    for row in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            ReadSource::PullRequestUpdate {
+                event_id: row.get(1)?,
+            },
+        ))
+    })? {
+        let (stream, source) = row?;
+        sources.entry(stream).or_default().push(source);
     }
     Ok(sources)
 }
 
-fn meaningful_change(change: &PullRequestChange) -> bool {
+#[cfg(test)]
+pub(crate) fn meaningful_change(change: &PullRequestChange) -> bool {
     matches!(
         change,
         PullRequestChange::Merged
