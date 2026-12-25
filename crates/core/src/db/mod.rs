@@ -931,6 +931,16 @@ pub(crate) fn load_oracle_stream(conn: &Connection) -> Result<Option<Stream>, Co
         .optional()?)
 }
 
+pub(crate) fn oracle_stream_id(conn: &Connection) -> Result<Option<StreamId>, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM streams WHERE origin = 'oracle' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 pub(crate) fn is_oracle_stream(conn: &Connection, id: StreamId) -> Result<bool, CoreError> {
     Ok(conn
         .query_row(

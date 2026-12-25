@@ -205,32 +205,40 @@ impl crate::sessions::runtime::SessionRuntime {
     }
 }
 
+fn session_tool_scope_on(
+    conn: &rusqlite::Connection,
+    session: &crate::sessions::Session,
+    preview_setup: bool,
+) -> Result<SessionToolScope, CoreError> {
+    let active_review = matches!(
+        session.task,
+        Some(crate::prompts::AgentTask::LocalReview { .. })
+    );
+    let ordinary = session.execution_policy.is_ordinary();
+    let workflow_memory =
+        ordinary && crate::workflows::memory::session_supports_memory(conn, session.id)?;
+    let permissions = crate::policy::agent_mcp_permissions_on(conn, session.stream_id)?;
+    Ok(SessionToolScope {
+        ordinary,
+        preview_setup,
+        active_review,
+        workflow_memory,
+        cross_stream_reads: ordinary && permissions.cross_stream_reads,
+        cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
+        workflow_runs: ordinary && permissions.workflow_runs,
+        workflow_configuration: ordinary && permissions.workflow_configuration,
+        window_navigation: ordinary && permissions.window_navigation,
+    })
+}
+
 impl Core {
     pub(crate) fn session_tool_scope(
         &self,
         session: &crate::sessions::Session,
     ) -> Result<SessionToolScope, CoreError> {
         let preview_setup = self.is_preview_setup(session.id)?;
-        let active_review = matches!(
-            session.task,
-            Some(crate::prompts::AgentTask::LocalReview { .. })
-        );
         let conn = self.lock()?;
-        let ordinary = session.execution_policy.is_ordinary();
-        let workflow_memory =
-            ordinary && crate::workflows::memory::session_supports_memory(&conn, session.id)?;
-        let permissions = crate::policy::agent_mcp_permissions_on(&conn, session.stream_id)?;
-        Ok(SessionToolScope {
-            ordinary,
-            preview_setup,
-            active_review,
-            workflow_memory,
-            cross_stream_reads: ordinary && permissions.cross_stream_reads,
-            cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
-            workflow_runs: ordinary && permissions.workflow_runs,
-            workflow_configuration: ordinary && permissions.workflow_configuration,
-            window_navigation: ordinary && permissions.window_navigation,
-        })
+        session_tool_scope_on(&conn, session, preview_setup)
     }
 
     fn live_session_scope(
@@ -242,25 +250,7 @@ impl Core {
         let Some(session) = store::load_session(&conn, session_id)? else {
             return Ok(None);
         };
-        let active_review = matches!(
-            session.task,
-            Some(crate::prompts::AgentTask::LocalReview { .. })
-        );
-        let ordinary = session.execution_policy.is_ordinary();
-        let workflow_memory =
-            ordinary && crate::workflows::memory::session_supports_memory(&conn, session_id)?;
-        let permissions = crate::policy::agent_mcp_permissions_on(&conn, session.stream_id)?;
-        Ok(Some(SessionToolScope {
-            ordinary,
-            preview_setup,
-            active_review,
-            workflow_memory,
-            cross_stream_reads: ordinary && permissions.cross_stream_reads,
-            cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
-            workflow_runs: ordinary && permissions.workflow_runs,
-            workflow_configuration: ordinary && permissions.workflow_configuration,
-            window_navigation: ordinary && permissions.window_navigation,
-        }))
+        Ok(Some(session_tool_scope_on(&conn, &session, preview_setup)?))
     }
 
     pub(crate) fn control_server(
@@ -328,29 +318,8 @@ impl Core {
         if session.ended_at.is_some() {
             return Err(CoreError::invalid("This session has ended."));
         }
-        let active_review = matches!(
-            session.task,
-            Some(crate::prompts::AgentTask::LocalReview { .. })
-        );
-        let ordinary = session.execution_policy.is_ordinary();
-        let workflow_memory =
-            ordinary && crate::workflows::memory::session_supports_memory(&conn, session_id)?;
-        let permissions = crate::policy::agent_mcp_permissions_on(&conn, session.stream_id)?;
-        Ok((
-            session_id,
-            session.stream_id,
-            SessionToolScope {
-                ordinary,
-                preview_setup,
-                active_review,
-                workflow_memory,
-                cross_stream_reads: ordinary && permissions.cross_stream_reads,
-                cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
-                workflow_runs: ordinary && permissions.workflow_runs,
-                workflow_configuration: ordinary && permissions.workflow_configuration,
-                window_navigation: ordinary && permissions.window_navigation,
-            },
-        ))
+        let scope = session_tool_scope_on(&conn, &session, preview_setup)?;
+        Ok((session_id, session.stream_id, scope))
     }
 
     fn resolve_caller(&self, token: &str) -> Result<ControlCaller, CoreError> {
@@ -410,9 +379,7 @@ impl Core {
             }
             catalog::Group::Streams => streams::call(self, session_id, root_id, scope, name, args),
             catalog::Group::Reviews => reviews::call(self, session_id, root_id, scope, name, args),
-            catalog::Group::History => {
-                history::call(self, root_id, scope.cross_stream_reads, name, args)
-            }
+            catalog::Group::History => history::call(self, root_id, scope, name, args),
             catalog::Group::Events => {
                 events::call(self, session_id, root_id, scope, name, args, stopping)
             }
@@ -489,19 +456,13 @@ impl Core {
                 reference,
             } => {
                 let target_id = stream_id.unwrap_or(root_id);
-                let stream = if scope.cross_stream_orchestration {
-                    db::require_stream(&*self.lock()?, target_id)?
-                } else {
-                    self.control_parent(root_id, target_id).map_err(|error| {
-                        if matches!(error, CoreError::Invalid(_)) {
-                            CoreError::invalid(
-                                "The target stream must be in this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to act on other streams.",
-                            )
-                        } else {
-                            error
-                        }
-                    })?
-                };
+                let stream = crate::policy::require_orchestration_stream(
+                    &*self.lock()?,
+                    root_id,
+                    target_id,
+                    scope.cross_stream_orchestration,
+                    "The target stream must be in this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to act on other streams.",
+                )?;
                 let issue = self.parse_source_reference(&reference, stream.repository_id)?;
                 let outcome = self.dispatch(
                     Actor::Agent { session_id },
@@ -519,7 +480,7 @@ impl Core {
                 self.create_child_stream(session_id, root_id, request)
             }
             SessionRequest::ListChildStreams { parent_stream_id } => {
-                self.list_child_streams_tool(root_id, scope.cross_stream_reads, parent_stream_id)
+                self.list_child_streams_tool(root_id, scope, parent_stream_id)
             }
             SessionRequest::SaveWorkflowMemory {
                 did,
@@ -618,15 +579,10 @@ impl Core {
     fn list_child_streams_tool(
         &self,
         root_id: StreamId,
-        cross_stream: bool,
+        scope: SessionToolScope,
         parent_stream_id: Option<StreamId>,
     ) -> Result<Value, CoreError> {
-        let parent_id = parent_stream_id.unwrap_or(root_id);
-        if cross_stream {
-            let _parent = db::require_stream(&*self.lock()?, parent_id)?;
-        } else {
-            let _parent = self.control_parent(root_id, parent_id)?;
-        }
+        let parent_id = resolve_read_stream(self, root_id, scope, parent_stream_id)?;
         let streams: Vec<Value> = self
             .list_streams()?
             .into_iter()
@@ -738,28 +694,6 @@ impl Core {
         }
         *count += 1;
         Ok(())
-    }
-
-    pub(crate) fn control_parent(
-        &self,
-        root_id: StreamId,
-        parent_id: StreamId,
-    ) -> Result<crate::domain::Stream, CoreError> {
-        let conn = self.lock()?;
-        let parent = db::require_stream(&conn, parent_id)?;
-        let mut cursor = Some(parent.clone());
-        while let Some(stream) = cursor {
-            if stream.id == root_id {
-                return Ok(parent);
-            }
-            cursor = stream
-                .parent_id
-                .map(|id| db::require_stream(&conn, id))
-                .transpose()?;
-        }
-        Err(CoreError::invalid(
-            "The parent must be in this session's stream tree.",
-        ))
     }
 }
 
@@ -1088,10 +1022,11 @@ pub fn forward_mcp_from_env() -> std::io::Result<()> {
 ///
 /// - The caller's own stream is always readable.
 /// - Restricted (`WorktreeOnly`) sessions can only read their own stream.
+/// - The hidden Oracle system stream cannot be read by another session.
 /// - Ordinary sessions can read their own stream tree by default, or any existing
-///   stream when cross-stream MCP access is enabled in Settings → Agents.
-pub(super) fn resolve_read_stream(
-    core: &Core,
+///   non-Oracle stream when cross-stream MCP access is enabled in Settings → Agents.
+pub(super) fn resolve_read_stream_on(
+    conn: &rusqlite::Connection,
     root_id: StreamId,
     scope: SessionToolScope,
     stream_id: Option<StreamId>,
@@ -1105,25 +1040,52 @@ pub(super) fn resolve_read_stream(
             "An automatic step can only read its own stream.",
         ));
     }
-    if scope.cross_stream_reads {
-        let stream = db::require_stream(&*core.lock()?, target_id)?;
-        if stream.origin == crate::domain::StreamOrigin::Oracle {
-            return Err(CoreError::invalid(
-                "The Oracle system stream cannot be read by another session.",
-            ));
-        }
+    let stream = db::require_stream(conn, target_id)?;
+    if stream.origin == crate::domain::StreamOrigin::Oracle {
+        return Err(CoreError::invalid(
+            "The Oracle system stream cannot be read by another session.",
+        ));
+    }
+    if scope.cross_stream_reads || crate::policy::stream_in_tree(conn, root_id, &stream)? {
         return Ok(target_id);
     }
-    let _stream = core.control_parent(root_id, target_id).map_err(|error| {
-        if matches!(error, CoreError::Invalid(_)) {
-            CoreError::invalid(
-                "This session can only read streams in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
-            )
-        } else {
-            error
-        }
-    })?;
-    Ok(target_id)
+    Err(CoreError::invalid(
+        "This session can only read streams in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
+    ))
+}
+
+pub(super) fn resolve_read_stream(
+    core: &Core,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    stream_id: Option<StreamId>,
+) -> Result<StreamId, CoreError> {
+    let conn = core.lock()?;
+    resolve_read_stream_on(&conn, root_id, scope, stream_id)
+}
+
+/// Non-throwing counterpart to `resolve_read_stream_on` for filtering lists of records
+/// bound to an existing stream.
+pub(super) fn can_read_stream_on(
+    conn: &rusqlite::Connection,
+    root_id: StreamId,
+    scope: SessionToolScope,
+    target_id: StreamId,
+) -> Result<bool, CoreError> {
+    if target_id == root_id {
+        return Ok(true);
+    }
+    if !scope.ordinary {
+        return Ok(false);
+    }
+    let stream = db::require_stream(conn, target_id)?;
+    if stream.origin == crate::domain::StreamOrigin::Oracle {
+        return Ok(false);
+    }
+    if scope.cross_stream_reads {
+        return Ok(true);
+    }
+    crate::policy::stream_in_tree(conn, root_id, &stream)
 }
 
 /// Parse a tool call into its typed request. The schema has already passed, so a
