@@ -271,6 +271,7 @@ pub(super) fn wait_for_events(
                     && permissions.cross_stream_orchestration,
                 workflow_runs: scope.ordinary && permissions.workflow_runs,
                 workflow_configuration: scope.ordinary && permissions.workflow_configuration,
+                window_navigation: scope.ordinary && permissions.window_navigation,
                 ..scope
             };
             if filter.scope == Some(EventScope::All) && !live_scope.cross_stream_reads {

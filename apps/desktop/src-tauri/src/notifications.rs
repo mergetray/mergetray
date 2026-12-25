@@ -180,7 +180,7 @@ fn reserve_wait() -> bool {
 
 fn open(handle: &AppHandle, stream: Option<StreamId>) {
     match stream {
-        Some(stream_id) => crate::links::open(handle, OpenTarget::Stream { stream_id }),
+        Some(stream_id) => crate::links::open(handle, OpenTarget::stream(stream_id)),
         None => bring_forward(handle),
     }
 }

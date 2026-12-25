@@ -1231,6 +1231,7 @@ pub(crate) fn agent_mcp_permissions_on(
             cross_stream_orchestration: true,
             workflow_runs: true,
             workflow_configuration: true,
+            window_navigation: true,
         });
     }
     crate::settings::mcp_permissions(conn)

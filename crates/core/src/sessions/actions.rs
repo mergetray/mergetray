@@ -1762,6 +1762,7 @@ impl SessionLaunch<'_> {
             cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
             workflow_runs: ordinary && permissions.workflow_runs,
             workflow_configuration: ordinary && permissions.workflow_configuration,
+            window_navigation: ordinary && permissions.window_navigation,
         }
     }
 }

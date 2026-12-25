@@ -26,6 +26,7 @@ mod configuration;
 mod context;
 mod events;
 pub(crate) mod history;
+mod navigation;
 mod orchestration;
 mod reviews;
 mod streams;
@@ -228,6 +229,7 @@ impl Core {
             cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
             workflow_runs: ordinary && permissions.workflow_runs,
             workflow_configuration: ordinary && permissions.workflow_configuration,
+            window_navigation: ordinary && permissions.window_navigation,
         })
     }
 
@@ -257,6 +259,7 @@ impl Core {
             cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
             workflow_runs: ordinary && permissions.workflow_runs,
             workflow_configuration: ordinary && permissions.workflow_configuration,
+            window_navigation: ordinary && permissions.window_navigation,
         }))
     }
 
@@ -345,6 +348,7 @@ impl Core {
                 cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
                 workflow_runs: ordinary && permissions.workflow_runs,
                 workflow_configuration: ordinary && permissions.workflow_configuration,
+                window_navigation: ordinary && permissions.window_navigation,
             },
         ))
     }
@@ -416,6 +420,7 @@ impl Core {
                 workflow_runs::call(self, session_id, root_id, scope, name, args)
             }
             catalog::Group::Context => context::call(self, session_id, root_id, scope, name, args),
+            catalog::Group::Navigation => navigation::call(self, name, args),
             catalog::Group::Configuration => configuration::call(
                 self,
                 Actor::Agent { session_id },

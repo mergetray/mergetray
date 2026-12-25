@@ -20,6 +20,7 @@ pub(crate) struct SessionToolScope {
     pub(crate) cross_stream_orchestration: bool,
     pub(crate) workflow_runs: bool,
     pub(crate) workflow_configuration: bool,
+    pub(crate) window_navigation: bool,
 }
 
 impl SessionToolScope {
@@ -33,6 +34,7 @@ impl SessionToolScope {
         cross_stream_orchestration: true,
         workflow_runs: true,
         workflow_configuration: true,
+        window_navigation: true,
     };
 }
 
@@ -48,6 +50,7 @@ enum ToolScope {
     WorkflowInspect,
     WorkflowRuns,
     WorkflowConfiguration,
+    WindowNavigation,
 }
 
 impl ToolScope {
@@ -63,6 +66,7 @@ impl ToolScope {
             Self::WorkflowInspect => scope.workflow_runs || scope.workflow_configuration,
             Self::WorkflowRuns => scope.workflow_runs,
             Self::WorkflowConfiguration => scope.workflow_configuration,
+            Self::WindowNavigation => scope.window_navigation,
         }
     }
 }
@@ -78,6 +82,7 @@ pub(super) enum Group {
     History,
     Reviews,
     Context,
+    Navigation,
 }
 
 impl Group {
@@ -93,6 +98,7 @@ impl Group {
             Self::History => "History",
             Self::Reviews => "Reviews",
             Self::Context => "Context",
+            Self::Navigation => "Navigation",
         }
     }
 
@@ -108,6 +114,7 @@ impl Group {
             Self::History => "history",
             Self::Reviews => "reviews",
             Self::Context => "context",
+            Self::Navigation => "navigation",
         }
     }
 }
@@ -158,6 +165,7 @@ impl Catalog {
             (Group::History, include_str!("history.json")),
             (Group::Reviews, include_str!("reviews.json")),
             (Group::Context, include_str!("context.json")),
+            (Group::Navigation, include_str!("navigation.json")),
         ];
         for &(group, source) in groups {
             let source: Source = serde_json::from_str(source).map_err(|error| error.to_string())?;
@@ -241,6 +249,7 @@ fn session_tool_scope(group: Group, name: &str) -> ToolScope {
             ToolScope::WorkflowInspect
         }
         (Group::Configuration, _) => ToolScope::WorkflowConfiguration,
+        (Group::Navigation, _) => ToolScope::WindowNavigation,
         (Group::WorkflowRuns, _) => ToolScope::WorkflowRuns,
         (Group::Orchestration | Group::Events | Group::History | Group::Streams, _) => {
             ToolScope::Ordinary

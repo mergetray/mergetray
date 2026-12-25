@@ -94,6 +94,8 @@ import { WEBSITE_DEMO } from "./lib/websiteDemo";
 import { readStored, writeStored } from "./lib/storage";
 import { archivedElsewhere } from "./lib/archivedElsewhere";
 import { handleSubmitShortcut } from "./lib/submitShortcut";
+import { openedView } from "./lib/openTarget";
+import type { StreamOpening } from "./components/StreamView";
 import type { AutomateTab } from "./lib/workflow/automate";
 import {
   buildForest,
@@ -443,8 +445,13 @@ export function App() {
   });
   useGlobalKeydown(handleSubmitShortcut);
 
-  // Links, `mergetray open`, notifications, and the app menu open a view; a
-  // delivery or a bad link reports how it went.
+  // Links, `mergetray open`, notifications, the app menu, and the Oracle open
+  // a view; a delivery or a bad link reports how it went.
+  const [streamOpening, setStreamOpening] = useState<StreamOpening | null>(null);
+  const openingSeq = useRef(0);
+  const clearStreamOpening = useCallback(() => {
+    setStreamOpening(null);
+  }, [setStreamOpening]);
   const [linkReport, setLinkReport] = useState<{ ok: boolean; message: string } | null>(null);
   useEffect(() => {
     let unsubscribe: (() => void) | null = null;
@@ -455,16 +462,20 @@ export function App() {
           setLinkReport(event);
           return;
         }
-        const { target } = event;
-        const entry: View =
-          target.kind === "stream"
-            ? { kind: "stream", id: target.streamId }
-            : target.section === "triggers"
-              ? { kind: "automations", tab: "nodes" }
-              : target.section === "completed"
-                ? { kind: "home", mode: "done" }
-                : { kind: "settings", tab: target.section ?? "general" };
+        const opened = openedView(event.target);
         leaveWorkflow(() => {
+          let entry: View = opened;
+          let opening: StreamOpening | null = null;
+          if (opened.kind === "stream") {
+            entry = { kind: "stream", id: opened.id };
+            const { tab, sessionId } = opened;
+            // A tab or session applies once the stream shows, even the one already open.
+            if (tab !== null || sessionId !== null) {
+              openingSeq.current += 1;
+              opening = { streamId: opened.id, tab, sessionId, seq: openingSeq.current };
+            }
+          }
+          setStreamOpening(opening);
           setHistory((current) => pushEntry(current, entry, historyKey));
         });
       })
@@ -512,6 +523,12 @@ export function App() {
       ...history,
       entries: history.entries.map((entry, index) => (index === history.index ? view : entry)),
     });
+  }
+  // A tab or session a link asked for applies only while its stream shows.
+  // Leaving before it applies (the sidebar, ⌘J, back, say while the stream
+  // is still loading or failed to) drops it, so a later visit doesn't land there.
+  if (streamOpening !== null && (view.kind !== "stream" || view.id !== streamOpening.streamId)) {
+    setStreamOpening(null);
   }
 
   // A stream archived while you're in it (a workflow closing a merged pull
@@ -678,6 +695,8 @@ export function App() {
         key={view.id}
         streamId={view.id}
         destination={view.destination}
+        opening={streamOpening?.streamId === view.id ? streamOpening : undefined}
+        onOpened={clearStreamOpening}
         chrome={mainChrome}
         onOpenWorkflow={(id) => {
           navigate({ kind: "workflow", id });

@@ -34,6 +34,7 @@ mod mcp_stream_inspection;
 mod mcp_workflow_runs;
 mod merge_methods;
 mod metrics;
+mod navigation;
 mod needs_you;
 mod next_step_buttons;
 mod notifications;
