@@ -31,6 +31,12 @@ Snoozing or marking a stream Done also takes it out. A Done stream stays out of 
 
 MergeTray derives readiness from facts such as session state, approvals, pull request reviews, and checks. For example, the same stream might be working while an agent investigates, need you when it asks for approval, and wait for a reviewer after the fix is submitted. **⌘J** returns to Overview when you reach the end of the queue.
 
+## See it happening
+
+**Happening now**, at the top of Overview's Inbox, draws the same groups as orbits around you: **Needs you** closest, then **Working**, then **Waiting**, with idle streams as faint dots at the edge. A stream glides in or out when its readiness changes. A running agent turns inside its stream; when two or more run at once, each one splits off and orbits it. An Issue is a hollow ring with its Delivery sub-streams beside it. A sub-stream that's more urgent than its Issue, such as one that needs you, moves to its own closer orbit. A ring around a stream fills as its pull request's checks pass, and agent reviews travel around that ring.
+
+Point at a stream to see its next action and mark its row in the list. Click it to open it. Use the arrow to collapse the graph to a line of counts, or **Expand** (or double-click empty space) to fill the window. **Esc** goes back. Snoozed, Done and Team streams aren't on the graph.
+
 ## Choose a wake condition
 
 - **For 1 hour**, **For 3 hours**, **Until tomorrow morning**, or **Until next week** sets a time to revisit the stream. Next week means Monday morning.

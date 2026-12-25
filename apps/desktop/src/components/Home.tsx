@@ -53,6 +53,7 @@ import { ErrorNotice } from "./ErrorNotice";
 import { StatusDot } from "./StatusDot";
 import { Menu } from "./Menu";
 import { OverviewPulls } from "./OverviewPulls";
+import { LiveGraph } from "./LiveGraph";
 import { snoozeItems } from "./AttentionMenu";
 import { useTopLayerPopover } from "./useTopLayerPopover";
 
@@ -152,6 +153,8 @@ export function Home({
     };
   const [recentSince] = useState(() => Date.now() - 30 * 86400000);
   const [retained, setRetained] = useState<AttentionPlacement[]>([]);
+  /** The stream under the pointer, in the graph or the list, marked in both. */
+  const [linked, setLinked] = useState<string | null>(null);
   const overviewRef = useRef<HTMLDivElement>(null);
   useSharedNextMoveWidth(overviewRef);
   const liveRetained = retained.filter((placement) =>
@@ -178,12 +181,18 @@ export function Home({
       .sort((a, b) => a[1].localeCompare(b[1]))
       .map(([value, label]) => ({ value, label }));
   }, [repositories]);
-  const scoped = streams.filter((s) => {
-    if (repository === "all") return true;
-    const id = s.stream.repositoryId;
-    if (id === null) return false;
-    return id === repository || repoKeyById.get(id) === repository;
-  });
+  // Memoized so Happening now relayouts only when the data or scope changes,
+  // not on every hover that re-renders Home.
+  const scoped = useMemo(
+    () =>
+      streams.filter((s) => {
+        if (repository === "all") return true;
+        const id = s.stream.repositoryId;
+        if (id === null) return false;
+        return id === repository || repoKeyById.get(id) === repository;
+      }),
+    [streams, repository, repoKeyById],
+  );
   const query = search.trim().toLowerCase();
   const commonMatching = scoped.filter((s) => {
     const pr = s.status.pullRequest;
@@ -437,6 +446,14 @@ export function Home({
           }}
         />
       </div>
+      {mode === "inbox" && (
+        <LiveGraph
+          streams={scoped}
+          onSelectStream={onSelectStream}
+          highlightId={linked}
+          onHoverStream={setLinked}
+        />
+      )}
       <div className="overview-toolbar">
         <div className="overview-toolbar-filters">
           {mode === "pr" && (
@@ -589,6 +606,8 @@ export function Home({
                   remoteConnections={remoteConnections}
                   onSelectStream={onSelectStream}
                   onOpenSource={onOpenSource}
+                  linkedId={mode === "inbox" ? linked : null}
+                  onLink={mode === "inbox" ? setLinked : undefined}
                   onRead={(summary) => {
                     if (mode !== "inbox") return;
                     const placement = {
@@ -681,10 +700,15 @@ function OverviewTable({
   remoteConnections,
   onSelectStream,
   onOpenSource,
+  linkedId = null,
+  onLink,
   onRead,
 }: Pick<HomeProps, "streams" | "repositories" | "onSelectStream" | "onOpenSource"> & {
   mode: Mode;
   rows: StreamSummary[];
+  /** The stream marked on Happening now, and where row hovers report to it. */
+  linkedId?: string | null;
+  onLink?: ((id: string | null) => void) | undefined;
   localDeviceId: DeviceId | undefined;
   remoteConnections: readonly RemoteHostConnectionStatus[];
   onRead: (summary: StreamSummary) => void;
@@ -774,9 +798,22 @@ function OverviewTable({
               return (
                 <tr
                   key={stream.id}
+                  onMouseEnter={
+                    onLink &&
+                    (() => {
+                      onLink(stream.id);
+                    })
+                  }
+                  onMouseLeave={
+                    onLink &&
+                    (() => {
+                      onLink(null);
+                    })
+                  }
                   className={[
                     unread ? "overview-unread" : "overview-read",
                     offline && "overview-offline",
+                    linkedId === stream.id && "overview-linked",
                   ]
                     .filter(Boolean)
                     .join(" ")}
