@@ -188,7 +188,7 @@ pub struct OracleVoiceConfig {
     pub voice: Option<String>,
 }
 
-/// Agent and voice configuration for the alpha Oracle orchestrator.
+/// Agent and voice configuration for the Oracle orchestrator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -213,8 +213,6 @@ pub enum AlphaFeature {
     ExpandBuildPreview,
     /// Split sidebar streams into Planning and Delivery sections.
     SplitAttentionByPhase,
-    /// Workspace-wide Oracle agent orchestrator overlay.
-    Oracle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -554,6 +552,9 @@ pub(crate) struct McpPermissions {
     pub(crate) cross_stream_orchestration: bool,
     pub(crate) workflow_runs: bool,
     pub(crate) workflow_configuration: bool,
+    /// Showing places in the person's window (`open_stream`, `open_view`):
+    /// the Oracle only, never a setting.
+    pub(crate) window_navigation: bool,
 }
 
 pub(crate) fn mcp_permissions(conn: &rusqlite::Connection) -> Result<McpPermissions, CoreError> {
@@ -568,6 +569,7 @@ pub(crate) fn mcp_permissions(conn: &rusqlite::Connection) -> Result<McpPermissi
                 cross_stream_orchestration: row.get(1)?,
                 workflow_runs: row.get(2)?,
                 workflow_configuration: row.get(3)?,
+                window_navigation: false,
             })
         },
     )?)
@@ -579,13 +581,4 @@ pub(crate) fn allow_automatic_full_access(conn: &rusqlite::Connection) -> Result
         [],
         |row| row.get(0),
     )?)
-}
-
-pub(crate) fn oracle_enabled(conn: &rusqlite::Connection) -> Result<bool, CoreError> {
-    let alpha_features: Vec<AlphaFeature> = conn.query_row(
-        "SELECT alpha_features FROM settings WHERE id = 1",
-        [],
-        |row| crate::db::json_column(row, 0),
-    )?;
-    Ok(alpha_features.contains(&AlphaFeature::Oracle))
 }

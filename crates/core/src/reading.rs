@@ -12,7 +12,6 @@ use crate::events::{Event, EventPayload};
 use crate::ids::{ActionId, EventId, SessionId, StreamId};
 use crate::pulls::PullRequestChange;
 use crate::service::Core;
-use crate::time::Timestamp;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(
@@ -101,30 +100,6 @@ pub(crate) fn sources_by_stream(
     streams: Option<&[StreamId]>,
     unread_only: bool,
 ) -> Result<HashMap<StreamId, Vec<ReadSource>>, CoreError> {
-    Ok(timed_sources_by_stream(conn, streams, unread_only)?
-        .into_iter()
-        .map(|(stream, sources)| {
-            (
-                stream,
-                sources.into_iter().map(|timed| timed.source).collect(),
-            )
-        })
-        .collect())
-}
-
-/// A source and when it happened: a turn's completion or a PR update's
-/// observation. A turn without a completion time has none.
-pub(crate) struct TimedSource {
-    pub source: ReadSource,
-    pub at: Option<Timestamp>,
-}
-
-/// [`sources_by_stream`], with when each source happened.
-pub(crate) fn timed_sources_by_stream(
-    conn: &Connection,
-    streams: Option<&[StreamId]>,
-    unread_only: bool,
-) -> Result<HashMap<StreamId, Vec<TimedSource>>, CoreError> {
     let scope = streams.map(serde_json::to_string).transpose()?;
     let only = |column: &str| {
         scope.as_ref().map_or_else(String::new, |_scope| {
@@ -132,7 +107,7 @@ pub(crate) fn timed_sources_by_stream(
         })
     };
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT s.stream_id, t.session_id, t.turn_id, t.completed_at FROM session_turns t JOIN sessions s ON s.id = t.session_id
+        "SELECT s.stream_id, t.session_id, t.turn_id FROM session_turns t JOIN sessions s ON s.id = t.session_id
          WHERE t.status != 'in_progress' {}
          AND (?2 = 0 OR NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.stream_id = s.stream_id
            AND m.source = json_object('type', 'session_output', 'sessionId', t.session_id, 'turnId', t.turn_id)))
@@ -142,16 +117,13 @@ pub(crate) fn timed_sources_by_stream(
          ORDER BY t.completed_at, t.rowid",
         only("s.stream_id")
     ))?;
-    let mut sources: HashMap<StreamId, Vec<TimedSource>> = HashMap::new();
+    let mut sources: HashMap<StreamId, Vec<ReadSource>> = HashMap::new();
     for row in statement.query_map(params![scope, unread_only], |row| {
         Ok((
             row.get::<_, StreamId>(0)?,
-            TimedSource {
-                source: ReadSource::SessionOutput {
-                    session_id: row.get(1)?,
-                    turn_id: row.get(2)?,
-                },
-                at: row.get(3)?,
+            ReadSource::SessionOutput {
+                session_id: row.get(1)?,
+                turn_id: row.get(2)?,
             },
         ))
     })? {
@@ -177,17 +149,16 @@ pub(crate) fn timed_sources_by_stream(
             id,
             stream_id,
             payload,
-            occurred_at,
             ..
         } = event?;
         if let (Some(stream), EventPayload::PullRequestChanged { changes, .. }) =
             (stream_id, payload)
             && changes.iter().any(meaningful_change)
         {
-            sources.entry(stream).or_default().push(TimedSource {
-                source: ReadSource::PullRequestUpdate { event_id: id },
-                at: Some(occurred_at),
-            });
+            sources
+                .entry(stream)
+                .or_default()
+                .push(ReadSource::PullRequestUpdate { event_id: id });
         }
     }
     Ok(sources)

@@ -190,8 +190,6 @@ impl Action {
             | Action::MarkPullRequestReady { stream_id, .. }
             | Action::ClosePullRequest { stream_id, .. }
             | Action::ReopenPullRequest { stream_id, .. }
-            | Action::PushPullRequest { stream_id, .. }
-            | Action::UpdatePullRequest { stream_id, .. }
             | Action::CommitChanges { stream_id, .. }
             | Action::StageFiles { stream_id, .. }
             | Action::EditPageStyles { stream_id, .. }
@@ -203,6 +201,7 @@ impl Action {
             | Action::CheckContextCommentTasks { stream_id, .. }
             | Action::DeleteContextComment { stream_id, .. }
             | Action::SetCommentState { stream_id, .. }
+            | Action::SetPullRequestCommentState { stream_id, .. }
             | Action::EnsureEnvironment { stream_id, .. }
             | Action::UseLocalCheckout { stream_id, .. }
             | Action::ReleaseEnvironment { stream_id, .. }
@@ -220,8 +219,16 @@ impl Action {
             | Action::DismissReviewThreads { stream_id, .. }
             | Action::ResolveReviewThreads { stream_id, .. }
             | Action::AddressPullRequestComments { stream_id, .. }
-            | Action::StartPlanning { stream_id, .. } => Policy {
+            | Action::StartPlanning { stream_id, .. }
+            | Action::StartDelivery { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
+                ..HUMAN
+            },
+            // A workflow may be waiting for the push.
+            Action::PushPullRequest { stream_id, .. }
+            | Action::UpdatePullRequest { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                wakes_runner: true,
                 ..HUMAN
             },
             Action::StartLocalReview { stream_id, .. } => Policy {
@@ -319,6 +326,7 @@ impl Action {
             | Action::SetInvolvement { stream_id, .. }
             | Action::SetNote { stream_id, .. }
             | Action::SetWorkType { stream_id, .. }
+            | Action::SetStreamKind { stream_id, .. }
             | Action::LinkSource { stream_id, .. }
             | Action::UnlinkSource { stream_id, .. }
             | Action::SetSourcesRead { stream_id, .. } => Policy {
@@ -393,7 +401,7 @@ impl Action {
             },
             Action::SyncReviewCommentsToGithub { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
-                denial: "Only a person can sync review comments to GitHub.",
+                denial: "Only a person can post review replies to GitHub.",
                 ..HUMAN
             },
             Action::AgentEditContext { stream_id, .. } => Policy {
@@ -416,6 +424,12 @@ impl Action {
                 stream_id: Some(*stream_id),
                 automation: true,
                 sync: true,
+                ..HUMAN
+            },
+            // An agent drives only its own stream's simulator, to check native UI.
+            Action::SimulatorInput { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::ReviewStream(*stream_id),
                 ..HUMAN
             },
             Action::StopPreview { stream_id, .. } | Action::SavePreviewSetup { stream_id, .. } => {
@@ -543,29 +557,13 @@ impl Core {
         ))
     }
 
-    fn require_enabled_agent_session(
-        &self,
-        session_id: SessionId,
-    ) -> Result<crate::sessions::Session, CoreError> {
-        let conn = self.lock()?;
-        let session = session_store::require_session(&conn, session_id)?;
-        if crate::db::is_oracle_stream(&conn, session.stream_id)?
-            && !crate::settings::oracle_enabled(&conn)?
-        {
-            return Err(CoreError::invalid(
-                "Dingus the Oracle is turned off. Turn it back on in Settings → General → Alpha to use Oracle sessions.",
-            ));
-        }
-        Ok(session)
-    }
-
     fn allows_agent(
         &self,
         session_id: SessionId,
         action: &Action,
         scope: AgentScope,
     ) -> Result<bool, CoreError> {
-        let session = self.require_enabled_agent_session(session_id)?;
+        let session = session_store::require_session(&*self.lock()?, session_id)?;
         check_agent_execution_policy(&session.execution_policy, action)?;
         if session.ended_at.is_some()
             && !matches!(scope, AgentScope::No | AgentScope::WorkflowMemory(_))
@@ -1228,16 +1226,12 @@ pub(crate) fn agent_mcp_permissions_on(
     caller_stream_id: StreamId,
 ) -> Result<crate::settings::McpPermissions, CoreError> {
     if crate::db::is_oracle_stream(conn, caller_stream_id)? {
-        if !crate::settings::oracle_enabled(conn)? {
-            return Err(CoreError::invalid(
-                "Dingus the Oracle is turned off. Turn it back on in Settings → General → Alpha to use Oracle sessions.",
-            ));
-        }
         return Ok(crate::settings::McpPermissions {
             cross_stream_reads: true,
             cross_stream_orchestration: true,
             workflow_runs: true,
             workflow_configuration: true,
+            window_navigation: true,
         });
     }
     crate::settings::mcp_permissions(conn)
@@ -1357,6 +1351,7 @@ fn check_agent_execution_policy(
 
 pub(crate) fn require_workflow_edit_access(
     conn: &rusqlite::Connection,
+    id: crate::ids::ActionId,
     actor: Actor,
     current: &crate::workflows::WorkflowDefinition,
     definition: &crate::workflows::WorkflowDefinition,
@@ -1364,6 +1359,9 @@ pub(crate) fn require_workflow_edit_access(
     if actor != Actor::Human
         && (current.uses_full_access(conn)? || definition.uses_full_access(conn)?)
     {
+        if matches!(actor, Actor::Agent { .. }) {
+            return crate::workflows::person::require(conn, id, "edit a workflow with Full access");
+        }
         return Err(CoreError::invalid(
             "Only a person can edit a workflow with Full access.",
         ));
@@ -1373,6 +1371,7 @@ pub(crate) fn require_workflow_edit_access(
 
 pub(crate) fn require_workflow_enable_access(
     conn: &rusqlite::Connection,
+    id: crate::ids::ActionId,
     actor: Actor,
     workflow: &crate::workflows::Workflow,
 ) -> Result<(), CoreError> {
@@ -1380,6 +1379,13 @@ pub(crate) fn require_workflow_enable_access(
         return Ok(());
     }
     if actor != Actor::Human && workflow.definition.uses_full_access(conn)? {
+        if matches!(actor, Actor::Agent { .. }) {
+            return crate::workflows::person::require(
+                conn,
+                id,
+                "enable a workflow with Full access",
+            );
+        }
         return Err(CoreError::invalid(
             "Only a person can enable a workflow with Full access.",
         ));

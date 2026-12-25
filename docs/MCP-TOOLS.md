@@ -8,7 +8,19 @@ Generated from the runtime catalog. See [MCP](MCP.md) for scopes, authorization 
 
 **PreviewSetup** · `(command?, servers?, teardownCommand?, unavailableReason?)`
 
-Preview setup sessions only. Propose the repository's servers (every independently runnable web page, such as a web app and its docs) for explicit human approval without running them (a response with status approval_required means nothing is saved yet). Give servers, or command for a single server, or unavailableReason if it can't be served as a web page.
+Preview setup sessions only. Propose the repository's servers (every independently runnable web page, such as a web app and its docs, or an iOS app run in a simulator) for explicit human approval without running them (a response with status approval_required means nothing is saved yet). Give servers, or command for a single server, or unavailableReason if it can't be served as a web page or run in a simulator.
+
+### `simulator_screenshot`
+
+**Session** · read-only · `(serverId?)`
+
+Screenshot the iOS Simulator one of this stream's servers runs in (a server that printed MERGETRAY_PREVIEW_SIMULATOR=<udid>), to check native UI. Returns the screen as a JPEG and the screen's size in points, the units simulator_input uses.
+
+### `simulator_input`
+
+**Session** · `(input, serverId?)`
+
+Tap, swipe, long-press, type, press a key, or press a hardware button in this stream's iOS Simulator, through AXe, as a person does in Design. Positions are in points from the screen's top left (see simulator_screenshot). Needs AXe installed (brew install cameroncooke/axe/axe).
 
 ### `resolve_stream`
 
@@ -20,7 +32,7 @@ Mark this session's stream Done when nothing remains needing attention. Requires
 
 **StartBuilding** · `()`
 
-Call before your first edit to repository files when the person wants a change built, not a plan. Moves this session's stream from Planning to Build; does nothing once it has left Planning. Not for Plan's own session.
+Call before your first edit to repository files when the person wants a change built, not a plan. Moves this session's stream from Planning to Build; does nothing once it has left Planning. Not for Plan's own session. Refused in an Issue stream, which plans; Delivery sub-streams build it.
 
 ### `rename_stream`
 
@@ -32,13 +44,13 @@ Change a stream's title (defaults to this session's stream). Leaves intent, bran
 
 **Session** · open world · `(reference, streamId?)`
 
-Attach a GitHub issue to a stream (defaults to this session's stream). Accepts a URL, owner/repo#number, or #number in a repository stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+Attach a GitHub issue to a stream (defaults to this session's stream). Accepts a URL, owner/repo#number, or #number in a repository stream. An Issue stream becomes a Delivery, since the linked issue is already written. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
 
 ### `create_child_stream`
 
-**Session** · `(approvalLevel?, effort?, intent, model?, parentStreamId?, provider?, repositoryId?, startWork?, title)`
+**Session** · `(approvalLevel?, effort?, intent, kind?, model?, parentStreamId?, provider?, repositoryId?, startWork?, title)`
 
-Create a child stream under this session's stream tree (or under any stream when cross-stream orchestration MCP access is enabled in Settings → Agents). Omit repositoryId to inherit the parent stream's repository, or pass a repository ID from list_repositories. Set startWork to true to start a session for the child's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). If starting fails, the child is still created and startError explains why.
+Create a child stream under this session's stream tree (or under any stream when cross-stream orchestration MCP access is enabled in Settings → Agents). Omit repositoryId to inherit the parent stream's repository, or pass a repository ID from list_repositories. Set startWork to true to start a session for the child's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). The stream is a Delivery, which builds, unless kind is issue, which only plans. If starting fails, the child is still created and startError explains why.
 
 ### `list_child_streams`
 
@@ -110,9 +122,9 @@ List registered repositories with their IDs, GitHub owner/name (if any), clone p
 
 ### `create_stream`
 
-**CrossStreamOrchestration** · `(approvalLevel?, effort?, intent, model?, provider?, repositoryId?, startWork?, title)`
+**CrossStreamOrchestration** · `(approvalLevel?, effort?, intent, kind?, model?, provider?, repositoryId?, startWork?, title)`
 
-Create a new top-level stream in a registered repository or without a repository for cross-repo work. Requires cross-stream orchestration MCP access in Settings → Agents. Set startWork to true to start a session for the stream's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). If starting fails, the stream is still created and startError explains why.
+Create a new top-level stream in a registered repository or without a repository for cross-repo work. Requires cross-stream orchestration MCP access in Settings → Agents. Set startWork to true to start a session for the stream's intent (defaults to false; provider/model/effort/approvalLevel apply only when startWork is true). The stream is a Delivery, which builds, unless kind is issue, which only plans. If starting fails, the stream is still created and startError explains why.
 
 ### `set_stream_note`
 
@@ -124,7 +136,13 @@ Write or clear (empty string) a stream's reminder note. streamId defaults to thi
 
 **Ordinary** · `(streamId?, workType)`
 
-Set or clear (empty string) a stream's one-line work type label, such as Epic or Issue. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+Set or clear (empty string) a stream's one-line work type label, such as Epic or Project. A label only; see set_stream_kind for the stream's kind. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
+
+### `set_stream_kind`
+
+**Ordinary** · `(kind, streamId?)`
+
+Make a stream an Issue (plans: documents a problem or writes a plan; Delivery sub-streams build it) or a Delivery (builds and ships a change). Streams agents create are Deliveries unless they ask for an Issue; linking an issue or attaching a pull request makes a stream a Delivery. Delivery to Issue is refused once the stream has commits ahead of its base, uncommitted changes or a pull request, or while it's building. streamId defaults to this session's stream. Scoped to this session's stream tree by default (expands to any stream when cross-stream orchestration MCP access is enabled in Settings → Agents).
 
 ### `set_stream_involvement`
 
@@ -236,7 +254,7 @@ Save a starter routine draft (a triggered workflow with a trigger and an end; do
 
 **WorkflowConfiguration** · `(definition, expectedRevision)`
 
-Replace the full definition of any workflow (stream workflow or routine). Pass its current revision as expectedRevision; stale edits are refused. Draft and paused workflows may be incomplete. Editing an enabled workflow requests human approval in an agent session. Changing provider, model, effort, or approval level on a step linked to a shared node automatically records per-workflow overrides.
+Replace the full definition of any workflow (stream workflow or routine). Pass its current revision as expectedRevision; stale edits are refused. Draft and paused workflows may be incomplete. Editing an enabled workflow or any workflow using Full access requests human approval in an agent session (a response with status approval_required means nothing has been applied until the person approves). Changing provider, model, effort, or approval level on a step linked to a shared node automatically records per-workflow overrides.
 
 ### `enable_workflow`
 
@@ -278,7 +296,7 @@ Create a new shared agent node that workflows can link to.
 
 **WorkflowConfiguration** · `(dryRun?, expectedRevision, nodeId, settings)`
 
-Update a shared agent node and propagate changes to referencing workflows. Pass its current revision as expectedRevision; stale edits are refused. Set dryRun: true to preview the diff, affected workflows, and whether human approval is required without applying changes. Editing a node used by an enabled workflow requests human approval in an agent session.
+Update a shared agent node and propagate changes to referencing workflows. Pass its current revision as expectedRevision; stale edits are refused. Set dryRun: true to preview the diff, affected workflows, and whether human approval is required without applying changes. Editing a node used by an enabled workflow or a workflow using Full access requests human approval in an agent session.
 
 ### `archive_shared_node`
 
@@ -290,7 +308,7 @@ Archive an unused shared agent node permanently. Refused while any unarchived wo
 
 **WorkflowConfiguration** · `(expectedRevision, preserveOverrides?, sharedNodeId, stepId, workflowId)`
 
-Replace a standalone agent step in a workflow with an existing shared node while preserving all workflow connections, step ID, and session continuation settings. Optionally retain existing agent, model, effort, or approval settings as per-workflow overrides. Editing an enabled workflow requests human approval in an agent session.
+Replace a standalone agent step in a workflow with an existing shared node while preserving all workflow connections, step ID, and session continuation settings. Optionally retain existing agent, model, effort, or approval settings as per-workflow overrides. Editing an enabled workflow or any workflow using Full access requests human approval in an agent session.
 
 ### `list_workflow_targets`
 
@@ -529,3 +547,17 @@ React to a comment on a stream's context doc with one of 👍 👎 👀 ✅ 🎉
 **Session** · `(reopen?, streamId?, threadId)`
 
 Resolve a comment thread on a stream's context doc once its question is answered or its request is done; it folds away in the Context tab. Set reopen to open it again. Defaults to this session's stream; ordinary sessions can pass streamId within scope.
+
+## [Navigation](../crates/core/src/external_actions/navigation.json)
+
+### `open_stream`
+
+**WindowNavigation** · `(sessionId?, streamId, tab?)`
+
+Show a stream in the person's MergeTray window, optionally at one of its tools or at a session in Sessions. Use when the person asks to see or go to a stream. This only changes what the window shows; it changes no stream, session, or read marker. The Oracle's own stream can't be shown.
+
+### `open_view`
+
+**WindowNavigation** · `(destination, workflowId?)`
+
+Show a section of the person's MergeTray window: the Overview (inbox, pull requests, team, snoozed, done), Metrics, Automations (workflows, routines, triggers and shared nodes), a saved workflow, or a Settings pane. Use open_stream for a stream. This only changes what the window shows.

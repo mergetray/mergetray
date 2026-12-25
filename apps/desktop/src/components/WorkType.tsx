@@ -10,14 +10,14 @@ import { ChevronIcon } from "./Icons";
 import { TextInput } from "./TextInput";
 
 /**
- * What the person calls this stream's kind of work, such as Epic or Issue.
- * A label only: it changes nothing about how the stream works.
+ * The person's label for this work, such as Epic or Project. A label only:
+ * unlike the stream's Type, it changes nothing about how the stream works.
  */
 export function WorkType({ stream }: { stream: Stream }) {
   const [editing, setEditing] = useState(false);
   return (
     <span className="doc-prop">
-      <span className="doc-prop-key">Type</span>
+      <span className="doc-prop-key">Label</span>
       {editing ? (
         <WorkTypeEditor
           stream={stream}
@@ -36,7 +36,7 @@ export function WorkType({ stream }: { stream: Stream }) {
           <Button
             variant="ghost"
             size="compact"
-            title={stream.workType === null ? "Say what kind of work this is" : "Change type"}
+            title={stream.workType === null ? "Label this work" : "Change label"}
             iconRight={<ChevronIcon className="size-3 rotate-90 text-[var(--text-muted)]" />}
             onClick={() => {
               setEditing(true);
@@ -69,11 +69,11 @@ function WorkTypeEditor({ stream, onDone }: { stream: Stream; onDone: () => void
       {/* One line: the type, then saving it. Errors go below. */}
       <div className="stream-work-type-line">
         <TextInput
-          label="Type"
+          label="Label"
           size="compact"
           value={draft}
           autoFocus
-          placeholder="Epic, Issue, Project…"
+          placeholder="Epic, Project…"
           list={suggestions}
           onChange={setDraft}
           onEscape={onDone}

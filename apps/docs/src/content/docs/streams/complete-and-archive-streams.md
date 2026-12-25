@@ -11,7 +11,7 @@ When the stream’s outcome is settled, choose **Archive** in the stream view or
 
 Read the acceptance criteria in **Context**. For a sign-in fix, merging the PR may be one milestone. If the goal also includes checking failures after release, keep the stream open until you have that result. Archiving records the state of the work in MergeTray. Merging a pull request is a separate action.
 
-Check **Sub-streams** before archiving a parent. If open descendants exist, MergeTray warns you and lists them before **Archive** closes them, starting with the deepest, and then the parent. If a child still has work you want to keep active, use its **Parent** menu to move it before archiving.
+Check **Sub-streams** before archiving a parent. If open descendants exist, MergeTray warns you and lists them before **Archive** closes them, starting with the deepest, and then the parent. If a child still has work you want to keep active, use the pencil beside its **Parent** to move it before archiving.
 
 ## If archiving stops
 

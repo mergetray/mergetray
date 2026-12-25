@@ -417,7 +417,7 @@ pub struct SessionSuggestion {
 }
 
 /// Text of an agent message still being written.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StreamingText {
@@ -426,7 +426,7 @@ pub struct StreamingText {
 }
 
 /// What an attached session viewer receives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",

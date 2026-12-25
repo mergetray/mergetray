@@ -59,6 +59,7 @@ also have ordinary tools.
 | PreviewSetup | The session registered for repository preview setup. |
 | ActiveReview | The session carries a `LocalReview` task. Listing and updating existing comments and listing review rounds remain session tools. |
 | WorkflowMemory | An ordinary session associated with a memory-enabled run or eligible follow-up. Saving requires a running task or active follow-up in the same session. |
+| WindowNavigation | Oracle sessions only (`McpPermissions.window_navigation`, never a setting). Covers `open_stream` and `open_view`, which show a place in the person's window through `Core::open_target`, the opener `mergetray://` links use. They validate the target (a missing stream, session or workflow, a session from another stream, or the Oracle's own stream is an error), never dispatch, and fail when no window is attached. |
 
 Read handlers enforce their own target boundaries. For example,
 [history](../crates/core/src/external_actions/history.rs) checks the transcript's
@@ -85,8 +86,8 @@ workflow run control targets outside the caller's stream tree (including
 `NewStream` runs started elsewhere once they own an out-of-tree stream), while
 direct review comment writes stay on the caller's own stream. Sessions belonging
 to the hidden singleton Oracle system stream (`StreamOrigin::Oracle`) receive
-full cross-stream reads, cross-stream orchestration, workflow runs, and workflow
-configuration scopes automatically without loosening global toggles for regular
+full cross-stream reads, cross-stream orchestration, workflow runs, workflow
+configuration, and window navigation scopes automatically without loosening global toggles for regular
 coding sessions; the Oracle stream itself cannot be targeted by other agents.
 
 Writes go through `Core::dispatch` as `Actor::Agent { session_id }`.
@@ -98,6 +99,14 @@ destructive and open-world hints describe tools to clients and grant no rights.
 - Worktree-only sessions can submit review changes, edit context, add images
   and add or edit context comments. Dispatch refuses other writes, including
   reactions, thread resolution and `resolve_stream`, even when listed.
+- `simulator_screenshot` and `simulator_input` act on the caller's own stream's
+  iOS Simulator: the server given by `serverId`, or else the first whose output
+  named one (`MERGETRAY_PREVIEW_SIMULATOR=<udid>`). The screenshot is a read: a
+  tool result's `mcpImage` (`data`, `mimeType`) becomes MCP image content in the
+  [bridge](../crates/core/src/external_actions.rs), followed by the rest as text,
+  including the screen size in points. Input dispatches `Action::SimulatorInput`
+  (agents may target only their own stream), which runs AXe; the action log keeps
+  typed text as its length only.
 - `resolve_stream` requests Done on the caller's stream. Pending input, other
   active sessions and required open children can block it. It leaves the
   session and workflow running. `set_stream_attention` exposes active/reopen,
@@ -120,13 +129,25 @@ destructive and open-world hints describe tools to clients and grant no rights.
   control observation sessions, resolve approvals or answer questions, or
   request Full access explicitly.
 - Stream metadata and organization (`rename_stream`, `set_stream_note`,
-  `set_stream_work_type`, `set_stream_involvement`, `attach_issue`,
+  `set_stream_work_type`, `set_stream_kind`, `set_stream_involvement`, `attach_issue`,
   `unlink_issue`, `move_stream`, `set_stream_parent`, `set_stream_attention`,
   `mark_stream_read`, `discard_stream`) route through core actions with the same
   subtree-by-default scoping. Reparenting to top-level requires
   `allow_cross_stream_orchestration_mcp`, a session cannot discard its own
   stream, and `Action::EditStream { intent: Some(_) }` remains human-only so
-  context edits stay on `edit_context`.
+  context edits stay on `edit_context`. `set_stream_kind` refuses Delivery →
+  Issue once the stream has commits ahead of its base, uncommitted changes
+  or a pull request, or while a workflow step or non-Plan session is working;
+  `get_stream` and `list_streams` report `kind` beside the free-text
+  `workType` label. An Issue stream never builds: `start_building` (and
+  `StartStreamWork`/`StartIssueWork` from any actor) is refused with "Issue
+  streams plan; create a Delivery sub-stream to build", and a chat or Plan session's
+  brief tells it to plan and use `create_child_stream` instead. A new stream
+  is an Issue unless it comes from a linked GitHub issue or sits under an
+  Issue; `create_stream`/`create_child_stream` create a Delivery stream unless
+  given `kind: "issue"`, so `start_session` can build it later, and refuse
+  `startWork` with `kind: "issue"`. Linking an issue (`attach_issue`) or
+  attaching a pull request turns an Issue stream into a Delivery.
 - Workflow runs via MCP require `allow_workflow_runs_mcp`. Agents can start
   only enabled/approved routines and stream workflows, cannot start, retry, or
   cancel workflows that use Full access, and cannot answer human review gates
@@ -149,13 +170,17 @@ change is pending. A person resolves the individual request in MergeTray.
 Provider permission to invoke a tool cannot approve the proposed change.
 
 - [Workflow changes](../crates/core/src/workflows/person.rs) require approval
-  to enable or resume a workflow, edit an enabled workflow, archive a stream
-  workflow, or change what starts an enabled workflow. That last case covers
+  to enable or resume a workflow, edit an enabled workflow, edit any workflow
+  that uses Full access (before or after the change), edit a shared node used
+  by an enabled or Full-access workflow, archive a stream workflow, or change
+  what starts an enabled workflow. That last case covers
   editing its trigger and adding, editing or resuming a trigger source.
   Saving preview setup (a list of named servers, a single command, or an
   unavailable reason) uses the same path; the card shows the servers before
   and after. The handler turns `WorkflowApprovalRequired` into a
-  proposal during an active turn. Acceptance checks the saved prior state
+  proposal during an active turn, including a plain-language summary of what
+  changes and whether Full access applies. Acceptance checks the saved prior
+  state (including whether Full access applied when the request was created)
   and applies the action as a human. If stale, decline and request a fresh
   proposal. Saving setup does not start any server.
 - [Context images](../crates/core/src/context_images.rs) inside the session's
@@ -165,10 +190,8 @@ Provider permission to invoke a tool cannot approve the proposed change.
   when targeting another stream) to collect the Markdown link. Insert it with
   `edit_context`.
 - Some operations are refused outright. Agents cannot change workflow kind,
-  edit a workflow whose current or proposed definition uses Full access,
-  or enable one with Full access. The edit restriction also applies to every
-  workflow affected by a shared node edit. Create HTTP and link source secrets in
-  the app. MCP reads omit stored secrets.
+  or start, retry, or cancel a workflow that uses Full access. Create HTTP and
+  link source secrets in the app. MCP reads omit stored secrets.
 
 ## Add or change a tool
 

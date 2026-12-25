@@ -163,14 +163,15 @@ describe("withTrains", () => {
 });
 
 describe("buildAttentionGroups", () => {
-  it("splits stacks by own core status and counts each source once, including unread Done", () => {
+  it("splits stacks by own core status and counts each source once, leaving unread Done out", () => {
     const parent = stream("parent");
     const child = stream("child", { parent: "parent" });
     const done = stream("done", { attention: "done" });
-    parent.status.descendants.needsYouStreams = 2;
+    parent.status.descendants.needsYouStreams = 1;
     child.status.group = "needs_you";
-    done.status.inInbox = true;
-    done.status.group = "needs_you";
+    // Unread only makes a Done stream bold: the core keeps it out of the inbox.
+    done.status.inInbox = false;
+    done.status.group = "idle";
     done.status.unreadSources = [{ type: "session_output", sessionId: "session", turnId: "turn" }];
     done.status.lifecycle.state = "done";
     const snoozed = stream("snoozed");
@@ -188,7 +189,7 @@ describe("buildAttentionGroups", () => {
     closed.status.group = "needs_you";
     const groups = buildAttentionGroups([parent, child, done, snoozed, closed]);
     expect(groups.map((g) => [g.label, sidebarOrder([g])])).toEqual([
-      ["Needs you", ["done", "child"]],
+      ["Needs you", ["child"]],
       ["Working", []],
       ["Waiting", []],
       ["Idle", ["parent"]],

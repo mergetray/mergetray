@@ -26,6 +26,7 @@ mod configuration;
 mod context;
 mod events;
 pub(crate) mod history;
+mod navigation;
 mod orchestration;
 mod reviews;
 mod streams;
@@ -46,6 +47,25 @@ const BUSY_REPLY: &[u8] = br#"{"error":"MergeTray is busy handling other request
 const SOCKET_ENV: &str = "MERGETRAY_CONTROL_SOCKET";
 const TOKEN_FILE_ENV: &str = "MERGETRAY_CONTROL_TOKEN_FILE";
 const MAX_CHILDREN_PER_TURN: u32 = 25;
+/// A tool result with this key holds an image (`data`, base64, and
+/// `mimeType`), which the bridge sends as MCP image content beside the rest.
+const IMAGE_KEY: &str = "mcpImage";
+
+/// The kind of a stream an agent creates. Delivery unless it asks, so
+/// `start_session` can build it later; an Issue can't start building.
+fn agent_stream_kind(
+    kind: Option<crate::domain::StreamKind>,
+    start_work: bool,
+) -> Result<crate::domain::StreamKind, CoreError> {
+    use crate::domain::StreamKind;
+    let kind = kind.unwrap_or(StreamKind::Delivery);
+    if start_work && kind == StreamKind::Issue {
+        return Err(CoreError::invalid(
+            "startWork builds, and an Issue stream only plans. Omit startWork, or use kind delivery.",
+        ));
+    }
+    Ok(kind)
+}
 
 struct ControlCaller {
     session_id: SessionId,
@@ -61,6 +81,7 @@ struct CreateChildRequest {
     repository_id: Option<RepositoryId>,
     #[serde(default)]
     start_work: bool,
+    kind: Option<crate::domain::StreamKind>,
     provider: Option<SessionProvider>,
     model: Option<String>,
     effort: Option<String>,
@@ -127,12 +148,49 @@ enum SessionRequest {
     },
 }
 
+/// The session tools that look at and drive the stream's simulator.
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "tool",
+    content = "arguments",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum SimulatorRequest {
+    SimulatorScreenshot {
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
+    },
+    SimulatorInput {
+        input: crate::simulator::SimulatorInput,
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
+    },
+}
+
 pub(crate) struct ControlToken {
     session_id: SessionId,
     provider: SessionProvider,
     generation: u64,
     scope: SessionToolScope,
     _file: tempfile::TempPath,
+}
+
+/// A tool's result as MCP content: its image, when it has one, then the rest as text.
+fn tool_content(result: &Value) -> Value {
+    let mut rest = result.clone();
+    let image = rest
+        .as_object_mut()
+        .and_then(|object| object.remove(IMAGE_KEY))
+        .filter(|image| image.get("data").is_some_and(Value::is_string));
+    match image {
+        Some(image) => json!({"content":[
+            {"type":"image","data":image.get("data"),"mimeType":image.get("mimeType").cloned().unwrap_or_else(|| json!("image/png"))},
+            {"type":"text","text":rest.to_string()},
+        ]}),
+        None => json!({"content":[{"type":"text","text":result.to_string()}]}),
+    }
 }
 
 pub(crate) fn is_session_tool(name: &str, scope: SessionToolScope) -> bool {
@@ -171,6 +229,7 @@ impl Core {
             cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
             workflow_runs: ordinary && permissions.workflow_runs,
             workflow_configuration: ordinary && permissions.workflow_configuration,
+            window_navigation: ordinary && permissions.window_navigation,
         })
     }
 
@@ -200,6 +259,7 @@ impl Core {
             cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
             workflow_runs: ordinary && permissions.workflow_runs,
             workflow_configuration: ordinary && permissions.workflow_configuration,
+            window_navigation: ordinary && permissions.window_navigation,
         }))
     }
 
@@ -288,6 +348,7 @@ impl Core {
                 cross_stream_orchestration: ordinary && permissions.cross_stream_orchestration,
                 workflow_runs: ordinary && permissions.workflow_runs,
                 workflow_configuration: ordinary && permissions.workflow_configuration,
+                window_navigation: ordinary && permissions.window_navigation,
             },
         ))
     }
@@ -359,6 +420,7 @@ impl Core {
                 workflow_runs::call(self, session_id, root_id, scope, name, args)
             }
             catalog::Group::Context => context::call(self, session_id, root_id, scope, name, args),
+            catalog::Group::Navigation => navigation::call(self, name, args),
             catalog::Group::Configuration => configuration::call(
                 self,
                 Actor::Agent { session_id },
@@ -378,6 +440,9 @@ impl Core {
         name: &str,
         args: &Value,
     ) -> Result<Value, CoreError> {
+        if name.starts_with("simulator_") {
+            return self.simulator_tool(session_id, root_id, name, args);
+        }
         let request: SessionRequest = parse_request(name, args)?;
         match request {
             SessionRequest::ResolveStream {} => {
@@ -477,6 +542,57 @@ impl Core {
         }
     }
 
+    /// `simulator_screenshot` and `simulator_input`, on the session's own stream.
+    fn simulator_tool(
+        &self,
+        session_id: SessionId,
+        root_id: StreamId,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, CoreError> {
+        match parse_request(name, args)? {
+            SimulatorRequest::SimulatorScreenshot { server_id } => {
+                let server_id = self.simulator_server(root_id, server_id)?;
+                let device = self.simulator_device(root_id, server_id)?;
+                let jpeg = self.simulator_screenshot(root_id, server_id)?;
+                Ok(json!({
+                    IMAGE_KEY: {
+                        "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpeg),
+                        "mimeType": "image/jpeg",
+                    },
+                    "serverId": server_id,
+                    "device": device.name,
+                    "screen": device.screen,
+                    "inputAvailable": device.input_available,
+                }))
+            }
+            SimulatorRequest::SimulatorInput { input, server_id } => {
+                let server_id = self.simulator_server(root_id, server_id)?;
+                let _outcome = self.dispatch(
+                    Actor::Agent { session_id },
+                    Action::SimulatorInput {
+                        stream_id: root_id,
+                        server_id,
+                        input,
+                    },
+                )?;
+                Ok(json!({ "sent": true, "serverId": server_id }))
+            }
+        }
+    }
+
+    /// The server given, or else the stream's first one running in a simulator.
+    fn simulator_server(
+        &self,
+        stream_id: StreamId,
+        server_id: Option<crate::ids::ServerId>,
+    ) -> Result<crate::ids::ServerId, CoreError> {
+        match server_id {
+            Some(server_id) => Ok(server_id),
+            None => Ok(self.stream_simulator(stream_id)?.0),
+        }
+    }
+
     fn start_building_tool(
         &self,
         session_id: SessionId,
@@ -541,6 +657,7 @@ impl Core {
             intent,
             repository_id,
             start_work,
+            kind,
             provider,
             model,
             effort,
@@ -548,6 +665,7 @@ impl Core {
             parent_stream_id,
         } = request;
         let parent_id = parent_stream_id.unwrap_or(root_id);
+        let kind = agent_stream_kind(kind, start_work)?;
         let provider = match provider {
             Some(provider) => provider,
             None => store::require_session(&*self.lock()?, session_id)?.provider,
@@ -567,6 +685,7 @@ impl Core {
             parent_id: Some(parent_id),
             source: None,
             local_checkout: false,
+            kind: Some(kind),
         };
         let outcome = self.dispatch(Actor::Agent { session_id }, action)?;
         let ActionOutcome::StreamCreated { stream } = outcome else {
@@ -595,6 +714,7 @@ impl Core {
         Ok(json!({
             "id": stream.id,
             "title": stream.title,
+            "kind": stream.kind,
             "parentStreamId": parent_id,
             "repositoryId": stream.repository_id,
             "sessionId": started_session_id,
@@ -934,9 +1054,7 @@ pub fn forward_mcp_from_env() -> std::io::Result<()> {
                 let response = crate::links::call(Path::new(&socket), &message, TIMEOUT);
                 match response {
                     Ok(value) => match value.get("result") {
-                        Some(result) => {
-                            json!({"content":[{"type":"text","text":result.to_string()}]})
-                        }
+                        Some(result) => tool_content(result),
                         None => {
                             json!({"isError":true,"content":[{"type":"text","text":value.get("error").and_then(Value::as_str).unwrap_or("MergeTray request failed") }]})
                         }

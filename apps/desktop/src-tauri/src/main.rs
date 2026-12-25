@@ -381,6 +381,17 @@ fn on_run_event(handle: &tauri::AppHandle, event: &RunEvent) {
     }
 }
 
+fn run(app: tauri::Result<tauri::App>) {
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(%error, "MergeTray could not start");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| on_run_event(handle, &event));
+}
+
 fn main() {
     let context = tauri::generate_context!();
     if forwarder_command(&context.config().identifier) {
@@ -388,7 +399,12 @@ fn main() {
     }
     init_process();
 
-    let app = tauri::Builder::default()
+    run(app_builder().build(context));
+}
+
+/// The app's plugins, window and menu handlers, and commands.
+fn app_builder() -> tauri::Builder<tauri::Wry> {
+    tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // Registers `mergetray://` (CFBundleURLTypes, from tauri.conf.json).
@@ -440,12 +456,16 @@ fn main() {
             commands::stream_previews,
             commands::attach_terminal,
             commands::detach_terminal,
+            commands::simulator_device,
+            commands::attach_simulator,
+            commands::detach_simulator,
             commands::write_terminal,
             commands::resize_terminal,
             commands::session_detail,
             commands::session_image,
             commands::pull_request_avatar,
             commands::comment_image,
+            commands::attached_image,
             commands::session_file_path,
             commands::reveal_path,
             commands::context_image,
@@ -477,14 +497,8 @@ fn main() {
             zoom::interface_zoom,
             zoom::zoom_step,
         ])
-        .build(context);
-
-    let app = app.unwrap_or_else(|error| {
-        tracing::error!(%error, "MergeTray could not start");
-        std::process::exit(1);
-    });
-    app.run(|handle, event| on_run_event(handle, &event));
 }
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

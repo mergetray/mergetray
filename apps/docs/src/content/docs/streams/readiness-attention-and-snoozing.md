@@ -7,20 +7,35 @@ sidebar:
 
 Use the **Attention** grouping in the sidebar to decide where to spend time. Your snoozed streams wait in a **Snoozed** group (in each section when **Split attention by phase** is on under **Settings → General → Alpha**); open it to see them. Open a stream to see its next action, or press **⌘J** to move through streams that need you. If the work can wait, use **Snooze** to choose when it comes back. You can also right-click its sidebar row and choose a time under **Snooze**.
 
-New streams start in Planning. Choose **Build it** to start implementation, or **Plan** to have an agent work out the plan and write it into the stream's context doc without changing any files. After a plan, **Build it** is still the main button, and you can choose **Plan** again to redo it. To drop a stream, mark it **Done**; for "not now", **Snooze** it. A new stream says **Start planning** until you write context or start a session, then **Continue planning or build it**.
+New streams start in Planning. Until a stream has a title, context or a session, the session composer asks whether it's an **Issue** or a **Delivery** stream, and the header has nothing to do yet. Once it has one, the choice folds away and the stream reads **Continue planning or build it**: keep planning from the session composer, where an agent writes the plan into the context doc without changing files, or choose **Build it**. Clear the title and context of a new stream and it's back where it started. To drop a stream, mark it **Done**; for "not now", **Snooze** it.
+
+An **Issue** stream stays in Planning: it never builds itself. Once it has a title, context or a session, it **Needs you**: **Continue planning or build**. Keep planning in its sessions, or choose **Build it now**, the main button. **Build it now** adds a Delivery sub-stream titled "BUILD: " plus the Issue's title, with its plan, starts building it there, and opens it; the Issue keeps planning. While that sub-stream is open, the button is **Open build** and takes you to it instead of starting another. Agents in an Issue stream write to the context doc and leave your files alone.
 
 ## Read the status
 
 | Group | What it tells you |
 | --- | --- |
-| Needs you | There’s an action for you or something unread to look at. Open the stream to see which. |
+| Needs you | There’s a next step for you, such as an agent’s answer to review, a comment to answer, or a failing check. Open the stream to see which. |
 | Working | Work is running. You can check progress or move on to another stream. |
-| Waiting | The next step belongs elsewhere, such as a requested review. |
+| Waiting | The next step belongs elsewhere, such as running checks or a requested review. |
 | Idle | There’s no current action or running work driving the stream. You can still start another session. |
 
-A Done stream leaves the inbox, even when something in it is still unread. It comes back to **Needs you** only if something new happens after you mark it Done, or after a workflow archives it.
+A bold title means something in the stream is unread. Opening the stream marks it read, but reading never moves a stream out of **Needs you**. It leaves when you act or the reason goes away:
+
+- **An agent’s answer:** send a follow-up, create or update the pull request, choose **Mark reviewed**, or end the session.
+- **A comment on your pull request:** reply on GitHub, start a session after it, or choose **Dismiss**.
+- **Requested changes:** push a fix or reply to the reviewer.
+- **Checks, approvals, and questions:** the checks pass, or you approve or answer.
+
+Snoozing or marking a stream Done also takes it out. A Done stream stays out of the inbox, even when new output arrives; it stays bold until you read it.
 
 MergeTray derives readiness from facts such as session state, approvals, pull request reviews, and checks. For example, the same stream might be working while an agent investigates, need you when it asks for approval, and wait for a reviewer after the fix is submitted. **⌘J** returns to Overview when you reach the end of the queue.
+
+## See it happening
+
+**Happening now**, at the top of Overview's Inbox, draws the same groups as orbits around you: **Needs you** closest, then **Working**, then **Waiting**, with idle streams as faint dots at the edge. A stream glides in or out when its readiness changes. A running agent turns inside its stream; when two or more run at once, each one splits off and orbits it. An Issue is a hollow ring with its Delivery sub-streams beside it. A sub-stream that's more urgent than its Issue, such as one that needs you, moves to its own closer orbit. A ring around a stream fills as its pull request's checks pass, and agent reviews travel around that ring.
+
+Point at a stream to see its next action and mark its row in the list. Click it to open it. Use the arrow to collapse the graph to a line of counts, or **Expand** (or double-click empty space) to fill the window. **Esc** goes back. Snoozed, Done and Team streams aren't on the graph.
 
 ## Choose a wake condition
 

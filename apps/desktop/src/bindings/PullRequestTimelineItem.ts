@@ -7,7 +7,7 @@ import type { TimelineKind } from "./TimelineKind";
  */
 export type PullRequestTimelineItem = { kind: TimelineKind, 
 /**
- * GitHub's node id, for reviews: their threads point back to it.
+ * GitHub's node id, for comments and reviews (review threads point back to it).
  */
 id: string | null, isReview: boolean, text: string, occurredAt: string, url: string | null, 
 /**
@@ -33,4 +33,9 @@ sha: string | null,
 /**
  * Where a deployment went.
  */
-environment: string | null, mergeQueueRemovalReason?: string, };
+environment: string | null, mergeQueueRemovalReason?: string, 
+/**
+ * For a comment or review: whether the signed-in user wrote it. Unknown
+ * in snapshots recorded before it was fetched.
+ */
+viewerDidAuthor?: boolean, };

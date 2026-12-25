@@ -12,4 +12,9 @@ lastMessage: string | null, changedFiles: Array<string>, commandsRun: number, tu
 /**
  * A person marked the latest finished turn as reviewed.
  */
-reviewed: boolean, };
+reviewed: boolean, 
+/**
+ * Plan's session: it writes the plan, so its work isn't a build. Missing
+ * from a device running an earlier version.
+ */
+planning: boolean, };

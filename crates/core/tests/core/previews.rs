@@ -560,7 +560,11 @@ fn named_server(port: u16) -> String {
 fn wait_for_url(h: &Harness, stream: StreamId, server: ServerId) -> String {
     let mut url = String::new();
     wait_until("the server to print its address", || {
-        if let ServerState::Running { url: printed, .. } = h.server_state(stream, server) {
+        if let ServerState::Running {
+            target: mergetray_core::previews::PreviewTarget::Url { url: printed },
+            ..
+        } = h.server_state(stream, server)
+        {
             url = printed;
             true
         } else {
@@ -852,6 +856,8 @@ fn rediscovering_servers_starts_setup_in_a_new_stream_listing_the_current_ones()
         panic!("expected a setup session");
     };
     assert_eq!(stream.repository_id, Some(fixture.repository));
+    // The setup session does the work, so the stream isn't an Issue.
+    assert_eq!(stream.kind, mergetray_core::domain::StreamKind::Delivery);
     assert!(
         stream.title.starts_with("Discover servers"),
         "{}",
@@ -1015,6 +1021,8 @@ fn a_database_from_before_servers_moves_its_preview_and_running_preview_to_one_s
         conn.execute_batch(&format!(
             "DROP TABLE stream_previews;
              DROP TABLE repository_servers;
+             DROP TABLE pull_request_comment_states;
+             ALTER TABLE streams DROP COLUMN kind;
              ALTER TABLE session_queued_messages DROP COLUMN sending;
              ALTER TABLE session_queued_messages DROP COLUMN send_error;
              ALTER TABLE settings DROP COLUMN update_channel;

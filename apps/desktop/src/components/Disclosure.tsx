@@ -12,7 +12,7 @@ type DisclosureSize = "compact" | "large";
 
 interface DisclosureProps {
   title: ReactNode;
-  children: ReactNode;
+  children: ReactNode | (() => ReactNode);
   defaultOpen?: boolean;
   openStorageKey?: string;
   size?: DisclosureSize;
@@ -83,7 +83,7 @@ export function Disclosure({
               .filter(Boolean)
               .join(" ")}
           >
-            {children}
+            {open ? (typeof children === "function" ? children() : children) : null}
           </DisclosurePanel>
         </>
       )}

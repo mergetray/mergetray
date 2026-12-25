@@ -740,6 +740,25 @@ fn orchestration_mcp_manages_stream_metadata_organization_lifecycle_and_scope() 
         Some("Epic")
     );
 
+    let kind = body(&tool(
+        &socket,
+        &token,
+        "set_stream_kind",
+        &json!({"streamId": child, "kind": "issue"}),
+    ));
+    assert_eq!(kind["kind"], "issue");
+    assert_eq!(
+        h.detail(child).summary.stream.kind,
+        mergetray_core::domain::StreamKind::Issue
+    );
+    let fetched = body(&tool(
+        &socket,
+        &token,
+        "get_stream",
+        &json!({"streamId": child}),
+    ));
+    assert_eq!(fetched["stream"]["kind"], "issue", "{fetched}");
+
     let _inv = body(&tool(
         &socket,
         &token,
@@ -1086,6 +1105,7 @@ fn orchestration_mcp_manages_stream_metadata_organization_lifecycle_and_scope() 
         "create_stream",
         "set_stream_note",
         "set_stream_work_type",
+        "set_stream_kind",
         "set_stream_involvement",
         "unlink_issue",
         "move_stream",

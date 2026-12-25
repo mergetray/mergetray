@@ -17,6 +17,8 @@
 //! - `outside <path>`: asks, then writes the absolute path if allowed
 //! - `deny <command>`: a command another extension blocks without asking
 //! - `fail`: the provider fails the turn
+//! - `signed_out`: refuses the prompt because no provider is signed in
+//! - `expired`: refuses the prompt because the provider's sign-in expired
 //! - `retry`: the provider fails once, Pi retries, and the turn succeeds
 //! - `steer`: waits for a `steer` command and answers with its message
 //! - `hang`: starts reading a file and never finishes
@@ -236,12 +238,26 @@ impl Pi {
                 ] }),
             ),
             "prompt" => {
-                response(command, "prompt", &json!({ "disposition": "started" }));
                 let text = command
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                let refusal = match text.as_str() {
+                    "signed_out" => Some(
+                        "No API key found for the selected model.\n\nUse /login to log into a provider via OAuth or API key. See:\n  /pi/docs/providers.md",
+                    ),
+                    "expired" => Some(
+                        "Authentication failed for \"fake\". Credentials may have expired or network is unavailable. Run '/login fake' to re-authenticate.",
+                    ),
+                    _ => None,
+                };
+                if let Some(error) = refusal {
+                    emit(&json!({ "id": command.get("id"), "type": "response",
+                        "command": "prompt", "success": false, "error": error }));
+                    return;
+                }
+                response(command, "prompt", &json!({ "disposition": "started" }));
                 self.turn(&text, lines);
             }
             "steer" => emit(

@@ -78,6 +78,7 @@ const onAction = vi.fn<(action: Action) => void>();
 const onCreatePullRequest = vi.fn();
 const onUpdatePullRequest = vi.fn();
 const onOpenSession = vi.fn();
+const onOpenStream = vi.fn();
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -116,6 +117,7 @@ function show(shown: AttachedWorkflowView, merge: MergeStep | null = null) {
           onCreatePullRequest={onCreatePullRequest}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
+          onOpenStream={onOpenStream}
         />
       </QueryClientProvider>,
     );
@@ -283,6 +285,7 @@ it("uses the workflow name as the heading for a state-action-only workflow", () 
           onCreatePullRequest={onCreatePullRequest}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
+          onOpenStream={onOpenStream}
         />
       </QueryClientProvider>,
     );
@@ -342,6 +345,7 @@ it("demotes panel primary actions to outline when the header already owns the pr
           onCreatePullRequest={onCreatePullRequest}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
+          onOpenStream={onOpenStream}
         />
       </QueryClientProvider>,
     );
@@ -351,4 +355,44 @@ it("demotes panel primary actions to outline when the header already owns the pr
     (button) => button.textContent.trim() === "Build it",
   );
   expect(buildButton?.getAttribute("data-variant")).toBe("outline");
+});
+
+it("points to the session composer for planning, since there's no Plan button", () => {
+  const show = (buildAction: Action | null) => {
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AttachedWorkflowPanel
+            streamId="stream"
+            view={{ ...view(run({ kind: "planning" })), buildAction }}
+            buildUnavailable={null}
+            busy={false}
+            merge={null}
+            demotePrimary
+            sessionActivityError={null}
+            pending={false}
+            onAction={onAction}
+            onCreatePullRequest={onCreatePullRequest}
+            onUpdatePullRequest={onUpdatePullRequest}
+            onOpenSession={onOpenSession}
+            onOpenStream={onOpenStream}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    return host.querySelector(".stream-workflow-mover")?.textContent;
+  };
+  expect(
+    show({
+      type: "start_stream_work",
+      streamId: "stream",
+      provider: "codex",
+      rows: 0,
+      cols: 0,
+      model: null,
+      effort: null,
+    }),
+  ).toBe("Keep planning in a session, or build it.");
+  // An Issue has no build of its own.
+  expect(show(null)).toBe("Keep planning in a session, or build it in a Delivery sub-stream.");
 });

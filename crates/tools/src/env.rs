@@ -36,9 +36,9 @@ const PARENT_AGENT_MARKERS: &[&str] = &[
 ];
 
 /// Explicit environment for children running in a stream's worktree.
-pub(crate) fn child_env(
+pub fn child_env(
     path: &str,
-    stream_id: crate::ids::StreamId,
+    stream_id: mergetray_types::ids::StreamId,
     branch: &str,
 ) -> Vec<(&'static str, String)> {
     vec![
@@ -54,7 +54,7 @@ pub(crate) fn child_env(
 /// or work in a worktree writes its TypeScript bindings into that checkout.
 /// The person's own Cargo settings (`CARGO_HOME`, `CARGO_TARGET_DIR`,
 /// `CARGO_BUILD_*`, registry tokens, and so on) stay.
-pub(crate) fn child_env_removals() -> impl Iterator<Item = std::ffi::OsString> {
+pub fn child_env_removals() -> impl Iterator<Item = std::ffi::OsString> {
     std::env::vars_os()
         .map(|(key, _)| key)
         .filter(|key| key.to_str().is_some_and(is_build_variable))
@@ -146,6 +146,10 @@ pub struct ToolPaths {
     pub path_note: Option<String>,
     pub agy: Option<PathBuf>,
     pub tailscale: Option<PathBuf>,
+    /// Runs Xcode's tools, chiefly `simctl` for iOS Simulator previews.
+    pub xcrun: Option<PathBuf>,
+    /// `AXe`, which taps, swipes, and types in a simulator for Design.
+    pub axe: Option<PathBuf>,
 }
 
 impl ToolPaths {
@@ -187,6 +191,8 @@ impl ToolPaths {
             pi: find_executable(&path_env, "pi"),
             agy: find_executable(&path_env, "agy"),
             tailscale: find_executable(&path_env, "tailscale"),
+            xcrun: find_executable(&path_env, "xcrun"),
+            axe: find_executable(&path_env, "axe"),
             path_env,
             path_source,
             path_note,
@@ -195,7 +201,7 @@ impl ToolPaths {
 
     /// Allows `git()` to query `shell` for a refreshed `PATH` when Git was
     /// missing at startup or its executable was removed.
-    pub(crate) fn enable_git_discovery(&mut self, shell: PathBuf) {
+    pub fn enable_git_discovery(&mut self, shell: PathBuf) {
         self.discover_shell = Some(shell);
     }
 
@@ -261,7 +267,7 @@ impl ToolPaths {
         Some((found, fresh_path))
     }
 
-    pub(crate) fn cached_git_path(&self) -> Option<PathBuf> {
+    pub fn cached_git_path(&self) -> Option<PathBuf> {
         self.git_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -269,7 +275,7 @@ impl ToolPaths {
             .map(|resolved| resolved.exe.clone())
     }
 
-    pub(crate) fn cache_git(&self, exe: PathBuf, path_env: String) {
+    pub fn cache_git(&self, exe: PathBuf, path_env: String) {
         *self
             .git_cache
             .lock()
@@ -277,7 +283,7 @@ impl ToolPaths {
             Some(ResolvedGit { exe, path_env });
     }
 
-    pub(crate) fn clear_cached_git(&self) {
+    pub fn clear_cached_git(&self) {
         *self
             .git_cache
             .lock()
@@ -286,7 +292,7 @@ impl ToolPaths {
 
     /// A clone reflecting any dynamically discovered Git path (for diagnostics).
     #[must_use]
-    pub(crate) fn snapshot(&self) -> Self {
+    pub fn snapshot(&self) -> Self {
         let mut copy = self.clone();
         let cached = self
             .git_cache
@@ -334,6 +340,21 @@ impl ToolPaths {
         locate(self.pi.as_deref(), "pi", &self.path_env)
     }
 
+    pub fn xcrun(&self) -> Result<PathBuf, ToolError> {
+        locate(self.xcrun.as_deref(), "xcrun", &self.path_env)
+    }
+
+    /// `AXe`, found again on `PATH` if it was installed after startup. Design
+    /// asks often, so unlike `locate` this never starts a login shell.
+    pub fn axe(&self) -> Result<PathBuf, ToolError> {
+        self.axe
+            .as_deref()
+            .filter(|path| is_executable(path))
+            .map(Path::to_path_buf)
+            .or_else(|| find_executable(&self.path_env, "axe"))
+            .ok_or(ToolError::Missing { tool: "axe" })
+    }
+
     pub fn tailscale(&self) -> Result<super::tailscale::Tailscale<'_>, ToolError> {
         self.tailscale
             .as_deref()
@@ -367,11 +388,11 @@ pub fn locate(
         .ok_or(ToolError::Missing { tool: name })
 }
 
-pub(crate) fn login_shell_path(inherited: &str) -> Result<String, ToolError> {
+pub fn login_shell_path(inherited: &str) -> Result<String, ToolError> {
     login_shell_path_for(Path::new(&user_shell()), inherited)
 }
 
-pub(crate) fn login_shell_path_for(shell: &Path, inherited: &str) -> Result<String, ToolError> {
+pub fn login_shell_path_for(shell: &Path, inherited: &str) -> Result<String, ToolError> {
     login_shell_print(shell, inherited)?
         .filter(|path| absolute_path_dirs(path).next().is_some())
         .ok_or_else(|| ToolError::Output {
@@ -385,7 +406,7 @@ const DEFAULT_SHELL: &str = "/bin/zsh";
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_SHELL: &str = "/bin/sh";
 
-pub(crate) fn user_shell() -> String {
+pub fn user_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .filter(|shell| !shell.is_empty())
@@ -461,7 +482,7 @@ fn absolute_path_dirs(path_env: &str) -> impl Iterator<Item = &str> {
 /// A usable Git binary: resolves the macOS `/usr/bin/git` stub through the
 /// selected developer tools folder and returns `None` when only the unresolved
 /// stub exists (no Xcode or Command Line Tools installed).
-pub(crate) fn usable_git(
+pub fn usable_git(
     candidate: Option<PathBuf>,
     developer_dir: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
@@ -516,7 +537,7 @@ fn find_usable_git_for_stub(
 /// The folder `xcode-select` points at (Xcode or the Command Line Tools).
 /// `xcode-select` is not itself a stub, so this never prompts to install them.
 #[cfg(target_os = "macos")]
-pub(crate) fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
+pub fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
     let output = Invocation::new(Path::new("/usr/bin/xcode-select"), path_env)
         .arg("-p")
         .timeout(Duration::from_secs(5))
@@ -528,11 +549,11 @@ pub(crate) fn xcode_developer_dir(path_env: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn xcode_developer_dir(_path_env: &str) -> Option<PathBuf> {
+pub fn xcode_developer_dir(_path_env: &str) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
+pub fn find_executable(path_env: &str, name: &str) -> Option<PathBuf> {
     absolute_path_dirs(path_env)
         .map(|dir| Path::new(dir).join(name))
         .find(|candidate| is_executable(candidate))
@@ -551,7 +572,7 @@ fn tailscale_with_app_fallback(
     })
 }
 
-pub(crate) fn is_executable(path: &Path) -> bool {
+pub fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }

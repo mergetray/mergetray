@@ -401,6 +401,33 @@ pub(super) fn uses_of(workflows: &[Workflow], node_id: SharedNodeId) -> Vec<Shar
         .collect()
 }
 
+pub(super) fn affects_full_access(
+    conn: &Connection,
+    workflows: &[Workflow],
+    node_id: SharedNodeId,
+    proposed: &SharedNode,
+) -> Result<bool, CoreError> {
+    let linked = |step: &WorkflowNode| {
+        step.shared
+            .as_ref()
+            .is_some_and(|link| link.node_id == node_id)
+    };
+    for workflow in workflows {
+        let current = &workflow.definition;
+        if !current.all_nodes().any(linked) {
+            continue;
+        }
+        let mut next = current.clone();
+        for step in next.all_nodes_mut().filter(|step| linked(step)) {
+            fill(step, proposed);
+        }
+        if current.uses_full_access(conn)? || next.uses_full_access(conn)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Core {
     /// Every non-archived shared node once, with the workflows that use it.
     pub fn shared_nodes(&self) -> Result<Vec<SharedNodeView>, CoreError> {
@@ -449,9 +476,16 @@ impl Core {
         }
         let workflows = store::all(&conn)?;
         let used_by = uses_of(&workflows, node.id);
-        let requires_approval = used_by
-            .iter()
-            .any(|usage| usage.state == WorkflowState::Enabled);
+        let proposed = SharedNode {
+            revision: node.revision.saturating_add(1),
+            settings: settings.clone(),
+            ..node.clone()
+        };
+        let uses_full_access = affects_full_access(&conn, &workflows, node.id, &proposed)?;
+        let requires_approval = uses_full_access
+            || used_by
+                .iter()
+                .any(|usage| usage.state == WorkflowState::Enabled);
         let diff = super::person::changes(
             &serde_json::to_value(&node.settings)?,
             &serde_json::to_value(&settings)?,
@@ -462,6 +496,7 @@ impl Core {
             "currentRevision": node.revision,
             "nextRevision": node.revision.saturating_add(1),
             "requiresApproval": requires_approval,
+            "usesFullAccess": uses_full_access,
             "changes": diff,
             "affectedWorkflows": used_by,
         }))
@@ -525,7 +560,9 @@ impl Core {
                         for step in next.all_nodes_mut().filter(|step| linked(step)) {
                             fill(step, &proposed);
                         }
-                        crate::policy::require_workflow_edit_access(tx, actor, &current, &next)?;
+                        crate::policy::require_workflow_edit_access(
+                            tx, id, actor, &current, &next,
+                        )?;
                     }
                 }
                 if used_by_enabled {

@@ -238,6 +238,11 @@ pub enum EventPayload {
         from: Option<String>,
         to: Option<String>,
     },
+    /// The stream became an Issue, which plans, or a Delivery, which builds.
+    StreamKindChanged {
+        from: crate::domain::StreamKind,
+        to: crate::domain::StreamKind,
+    },
     SourceLinked {
         external_id: String,
         url: String,
@@ -296,6 +301,10 @@ pub enum EventPayload {
     PreviewStopped,
     PreviewUrlDiscovered {
         url: String,
+    },
+    /// A running server said which iOS Simulator it runs in.
+    PreviewSimulatorDiscovered {
+        udid: String,
     },
     PreviewTeardownUpdated,
     PreviewCleanupFailed {
@@ -356,7 +365,14 @@ pub enum EventPayload {
         session_id: SessionId,
         message: String,
     },
-    /// A person looked at the session's latest result.
+    /// A person dismissed a comment on the pull request without answering
+    /// it, or brought it back.
+    PullRequestCommentStateChanged {
+        number: u32,
+        comment_id: String,
+        dismissed: bool,
+    },
+    /// A person handled the session's latest result.
     SessionReviewed {
         session_id: SessionId,
         turn_id: String,
@@ -498,6 +514,7 @@ impl EventPayload {
             Self::NoteWritten { .. } => "note_written",
             Self::NoteCleared { .. } => "note_cleared",
             Self::WorkTypeChanged { .. } => "work_type_changed",
+            Self::StreamKindChanged { .. } => "stream_kind_changed",
             Self::SourceLinked { .. } => "source_linked",
             Self::SourceUnlinked { .. } => "source_unlinked",
             Self::EnvironmentCreated { .. } => "environment_created",
@@ -513,6 +530,7 @@ impl EventPayload {
             Self::PreviewStarted { .. } => "preview_started",
             Self::PreviewStopped => "preview_stopped",
             Self::PreviewUrlDiscovered { .. } => "preview_url_discovered",
+            Self::PreviewSimulatorDiscovered { .. } => "preview_simulator_discovered",
             Self::PreviewTeardownUpdated => "preview_teardown_updated",
             Self::PreviewCleanupFailed { .. } => "preview_cleanup_failed",
             Self::TerminalExited { .. } => "terminal_exited",
@@ -527,6 +545,7 @@ impl EventPayload {
             Self::SessionRefillScheduled { .. } => "session_refill_scheduled",
             Self::SessionFailed { .. } => "session_failed",
             Self::SourcesReadChanged { .. } => "sources_read_changed",
+            Self::PullRequestCommentStateChanged { .. } => "pull_request_comment_state_changed",
             Self::SessionReviewed { .. } => "session_reviewed",
             Self::SessionEnded { .. } => "session_ended",
             Self::SessionReopened { .. } => "session_reopened",

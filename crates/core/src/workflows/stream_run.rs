@@ -13,6 +13,7 @@ use super::attached::{
     ApprovedWorkflow, LaunchAccess, RunOrigin, StepAgent, StreamStep, StreamStepStatus, place,
     starting_node, state_action_rule,
 };
+use super::validate::CLOSED_PORT;
 use super::{NodeBody, PersonTask, StateActionRule, WorkflowDefinition, WorkflowNode};
 use crate::domain::text_enum;
 use crate::error::CoreError;
@@ -26,6 +27,9 @@ const DEFAULT_TIME_LIMIT_MINUTES: u32 = 120;
 
 /// How a run that its stream's closing ended says so.
 const CLOSED: &str = "The stream was closed.";
+
+/// How a run that left through a Closed port says so.
+const CLOSED_WITHOUT_MERGING: &str = "The pull request was closed without merging.";
 
 pub(super) const STOPPED: &str = "Stopped. Nothing else starts until you continue.";
 
@@ -341,6 +345,9 @@ pub(super) enum Destination {
     Stay,
     Move(String),
     Finish,
+    /// The pull request closed without merging, and the run leaves through a
+    /// Closed port to this end step.
+    LeaveClosed(String),
     AskAboutClose,
     /// The pull request it asked about was reopened, so the step starts over.
     Reopened,
@@ -492,13 +499,24 @@ impl StreamRun {
             .to_owned()
     }
 
-    const fn asked_about_close(&self) -> bool {
+    pub(super) const fn asked_about_close(&self) -> bool {
         matches!(
             self.status,
             RunStatus::Waiting {
                 reason: WaitReason::PullRequestClosed(_),
                 ..
             }
+        )
+    }
+
+    /// Whether it ended by leaving through a Closed port.
+    pub(super) fn ended_at_closed_exit(&self) -> bool {
+        matches!(
+            &self.status,
+            RunStatus::Ended {
+                outcome: Outcome::Finished(Some(detail)),
+                ..
+            } if detail == CLOSED_WITHOUT_MERGING
         )
     }
 
@@ -706,12 +724,46 @@ impl StreamRun {
     }
 
     pub(super) fn ask_about_close(&mut self, now: Timestamp) {
-        let detail = "The pull request was closed without merging.";
+        let detail = CLOSED_WITHOUT_MERGING;
         self.end_step(StreamStepStatus::Interrupted, Some(detail.to_owned()), now);
         self.set_status(RunStatus::Waiting {
             held: self.held(),
             reason: WaitReason::PullRequestClosed(Some(format!("{detail} Reopen it to continue."))),
         });
+    }
+
+    /// The end step a closed pull request leads to: the current step's
+    /// Closed port or, elsewhere in the Pull request stage, the Closed port of
+    /// the stage's starting step. `None` asks the person instead.
+    fn closed_exit(&self) -> Option<String> {
+        let exit = |from: &str| {
+            self.definition
+                .edges
+                .iter()
+                .find(|edge| edge.from == from && edge.port == CLOSED_PORT)
+                .map(|edge| edge.to.as_str())
+        };
+        let cursor = self.cursor.as_deref()?;
+        let to = exit(cursor).or_else(|| {
+            (self.stage() == Some(WorkflowStage::PullRequest))
+                .then(|| starting_node(&self.definition, WorkflowStage::PullRequest))
+                .flatten()
+                .and_then(exit)
+        })?;
+        self.definition
+            .nodes
+            .iter()
+            .any(|node| node.id == to && matches!(node.body, NodeBody::End { .. }))
+            .then(|| to.to_owned())
+    }
+
+    /// Ends the run at `end` because its pull request closed without merging.
+    pub(super) fn leave_closed(&mut self, end: &str, now: Timestamp) {
+        let detail = CLOSED_WITHOUT_MERGING.to_owned();
+        self.end_step(StreamStepStatus::Interrupted, Some(detail.clone()), now);
+        self.cursor = Some(end.to_owned());
+        self.visit = self.visit.saturating_add(1);
+        self.end(Outcome::Finished(Some(detail)), now);
     }
 
     /// Waits for a person at the same step after its pull request is
@@ -729,7 +781,7 @@ impl StreamRun {
                 .active_node()?
                 .map_or("this step", |node| node.label.as_str());
             self.needs_you(format!(
-                "The pull request was reopened during “{label}”. Check what it did, then run it again or move on."
+                "The pull request was reopened during “{label}”. Check what it did, then run it again."
             ));
         }
         Ok(())
@@ -1065,9 +1117,9 @@ impl StreamRun {
         };
         Ok(match tracking.pull {
             Some(PullRequestState::Merged) => Destination::Finish,
-            Some(PullRequestState::Closed) if !self.asked_about_close() => {
-                Destination::AskAboutClose
-            }
+            Some(PullRequestState::Closed) if !self.asked_about_close() => self
+                .closed_exit()
+                .map_or(Destination::AskAboutClose, Destination::LeaveClosed),
             // A running step finishes first.
             Some(PullRequestState::Open)
                 if self.state() != StreamRunState::Running

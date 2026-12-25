@@ -164,6 +164,10 @@ pub struct SessionSummary {
     pub pending_approvals: u32,
     /// A person marked the latest finished turn as reviewed.
     pub reviewed: bool,
+    /// Plan's session: it writes the plan, so its work isn't a build. Missing
+    /// from a device running an earlier version.
+    #[serde(default)]
+    pub planning: bool,
 }
 
 /// Everything the session view shows.
@@ -507,6 +511,7 @@ impl Core {
                         dirty: probed.dirty,
                         review,
                         unpushed,
+                        waiting_for_github: self.waiting_for_github(id, &inputs)?,
                     };
                     let readiness = (!active_session).then_some(Ok(facts));
                     (
@@ -1385,7 +1390,7 @@ pub(crate) fn supplemental_rule_holds(
 }
 
 /// The rule is the stream's own next step, or one of its pending actions.
-fn readiness_holds(summary: &StreamSummary, rule: readiness::RuleId) -> bool {
+pub(crate) fn readiness_holds(summary: &StreamSummary, rule: readiness::RuleId) -> bool {
     summary
         .status
         .pending_actions
@@ -1454,14 +1459,18 @@ impl StreamRuleContext {
     /// Whether an automatic State → Action rule may fire. Agent review on your
     /// pull request is offered whenever no agent has reviewed it, but starts on
     /// its own only when it's the stream's next step: not on a draft, while
-    /// checks run, or with threads open.
+    /// checks run, or with threads open. A re-review likewise waits until the
+    /// pull request has moved past the agent's review.
     pub(crate) fn automatic_rule_holds(
         &self,
         conn: &Connection,
         rule: readiness::RuleId,
     ) -> Result<bool, CoreError> {
         let holds = supplemental_rule_holds(conn, &self.summary, self.pull.as_ref(), rule)?;
-        if rule == readiness::RuleId::PrAgentReviewNeeded {
+        if matches!(
+            rule,
+            readiness::RuleId::PrAgentReviewNeeded | readiness::RuleId::PrAgentReReviewNeeded
+        ) {
             Ok(readiness_holds(&self.summary, rule) && holds)
         } else {
             Ok(holds)
@@ -1490,6 +1499,11 @@ fn summarize_session(conn: &Connection, session: Session) -> Result<SessionSumma
     let latest_turn = session_store::latest_finished_turn(conn, session.id)?;
     Ok(SessionSummary {
         reviewed: latest_turn.is_some() && latest_turn == session.reviewed_turn_id,
+        planning: crate::workflows::attached::is_planning_session(
+            conn,
+            session.stream_id,
+            session.id,
+        )?,
         pending_approvals: session_store::pending_approval_count(conn, session.id)?,
         session,
         last_message: outline.last_message,
@@ -1514,6 +1528,11 @@ fn summarize_session_from_loaded(
         .count();
     Ok(SessionSummary {
         reviewed: latest_turn.is_some() && latest_turn == session.reviewed_turn_id,
+        planning: crate::workflows::attached::is_planning_session(
+            conn,
+            session.stream_id,
+            session.id,
+        )?,
         pending_approvals: u32::try_from(pending_approvals).unwrap_or(u32::MAX),
         session,
         last_message: outline.last_message,
@@ -1716,7 +1735,6 @@ fn populate_summary(
         None
     };
     facts.base_pull_request = base.map(|b| (b.snapshot.number, b.snapshot.state));
-    facts.unread_sources.clone_from(&summary.unread_sources);
     let mut status = crate::status::project(&facts, Some(catalog));
     status.lifecycle = crate::status::LifecycleStatus::of(&summary.stream);
     status.recently_finished = status
@@ -1731,7 +1749,13 @@ fn populate_summary(
         );
     }
     if let Some(pull) = primary_pull {
-        crate::status::attach_pull_request(&mut status, pull, base, facts.fixed_review_threads);
+        crate::status::attach_pull_request(
+            &mut status,
+            pull,
+            base,
+            facts.fixed_review_threads,
+            facts.waiting_for_github(),
+        );
     }
     for action in &mut status.pending_actions {
         if let Some(occurrence) = occurrences.get(&(summary.stream.id, action.rule)) {
@@ -1762,7 +1786,6 @@ fn populate_summary(
         }
     }
     status.snooze = std::mem::take(&mut summary.status.snooze);
-    status.latest_unread_at = summary.status.latest_unread_at;
     status.set_read_sources(summary.unread_sources.clone());
     summary.status = status;
     summary.readiness = readiness;
@@ -1933,7 +1956,7 @@ fn base_summaries(
 ) -> Result<Vec<StreamSummary>, CoreError> {
     let local_device = crate::device::require_identity(conn)?;
     let origin_references = origin_references(conn, scope)?;
-    let mut unread_sources = crate::reading::timed_sources_by_stream(conn, scope, true)?;
+    let mut unread_sources = crate::reading::sources_by_stream(conn, scope, true)?;
     let scope = scope.map(serde_json::to_string).transpose()?;
     // Start the approval count at the partial pending index instead of probing it for every session.
     let mut statement = conn.prepare_cached(&format!(
@@ -1986,24 +2009,23 @@ fn base_summaries(
             pull_requests: Vec::new(),
             awaiting_comments: Vec::new(),
             open_work: 0,
+            open_delivery: None,
             local_changes: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
             rereview_threads: 0,
-            github_resolution_pending: false,
+            waiting_to_post: readiness::WaitingToPost::default(),
             agent_review: None,
             base_pull_request: None,
-            unread_sources: Vec::new(),
+            awaiting_pr_comments: Vec::new(),
         };
         let unread = unread_sources.remove(&stream.id).unwrap_or_default();
-        let latest_unread_at = unread.iter().filter_map(|timed| timed.at).max();
         summaries.push(StreamSummary {
             device_id: stream.device_id.unwrap_or(local_device.id),
             device_name: local_device.name.clone(),
-            unread_sources: unread.into_iter().map(|timed| timed.source).collect(),
+            unread_sources: unread,
             status: crate::status::StreamStatus {
                 snooze: snooze.cloned().unwrap_or_default(),
-                latest_unread_at,
                 ..crate::status::project(&facts, None)
             },
             comment_wakes_at,
@@ -2028,6 +2050,48 @@ fn base_summaries(
     Ok(summaries)
 }
 
+/// Replies and resolutions each stream has for GitHub's review threads.
+fn waiting_to_post_by_stream(
+    conn: &Connection,
+    scope_json: Option<&str>,
+) -> Result<HashMap<StreamId, readiness::WaitingToPost>, CoreError> {
+    let pending_filter = if scope_json.is_some() {
+        "AND c.stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut waiting_to_post: HashMap<StreamId, readiness::WaitingToPost> = HashMap::new();
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT c.stream_id, COUNT(*) FROM review_comments c
+         WHERE c.github_resolved = 0 AND c.status != 'open' AND c.github_defer_resolution = 0
+           {pending_filter}
+           AND ({})
+         GROUP BY c.stream_id",
+        crate::review_comments::HAS_REQUIRED_EXPLANATION
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(scope_json), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })? {
+        let (stream, count) = row?;
+        waiting_to_post.entry(stream).or_default().resolutions = count;
+    }
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT c.stream_id, COUNT(*) FROM review_comment_replies r
+         JOIN review_comments c ON c.id = r.comment_id
+         WHERE c.github_thread_id IS NOT NULL
+           AND r.github_comment_id IS NULL AND NOT r.local_only
+           {pending_filter}
+         GROUP BY c.stream_id"
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(scope_json), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })? {
+        let (stream, count) = row?;
+        waiting_to_post.entry(stream).or_default().replies = count;
+    }
+    Ok(waiting_to_post)
+}
+
 /// Stored readiness inputs, loaded once per summary pass. `facts` adds effective
 /// attention from each summary and checks its environment's current paths.
 struct ReadinessInputs {
@@ -2036,7 +2100,7 @@ struct ReadinessInputs {
     open_local_comments: HashMap<StreamId, u32>,
     /// Open threads on each stream's pull request for comments closed here.
     fixed_review_threads: HashMap<StreamId, crate::pulls::agent_review::FixedHere>,
-    github_resolutions_pending: HashSet<StreamId>,
+    waiting_to_post: HashMap<StreamId, readiness::WaitingToPost>,
     involvement_facts: HashMap<StreamId, crate::status::InvolvementFacts>,
     repositories: HashMap<RepositoryId, Repository>,
     environments: HashMap<StreamId, Environment>,
@@ -2045,12 +2109,15 @@ struct ReadinessInputs {
     workflow_results: HashMap<StreamId, Vec<readiness::WorkflowResultFact>>,
     attached_runs: HashMap<StreamId, crate::workflows::attached::RunActivity>,
     awaiting_comments: HashMap<StreamId, Vec<readiness::AwaitingComment>>,
+    awaiting_pr_comments: HashMap<StreamId, Vec<readiness::AwaitingPrComment>>,
     /// The agent's latest review posted to each stream's pull request.
     agent_reviews: HashMap<StreamId, readiness::AgentReviewFact>,
     /// Streams whose Workflow is at Planning.
     planning: HashSet<StreamId>,
     /// Filled in once the stream tree is known.
     progress: HashMap<StreamId, crate::lifecycle::TreeProgress>,
+    /// Each Issue's newest Delivery sub-stream that isn't done.
+    open_deliveries: HashMap<StreamId, StreamId>,
 }
 
 /// When work last started in each stream or anywhere under it: a session
@@ -2307,6 +2374,60 @@ fn awaiting_comments_by_stream(
     Ok(awaiting_comments)
 }
 
+/// Comments on each stream's open pull requests that are waiting for the person.
+fn awaiting_pr_comments_by_stream(
+    conn: &Connection,
+    pull_requests: &HashMap<StreamId, Vec<PullRequest>>,
+    scope: Option<&[StreamId]>,
+) -> Result<HashMap<StreamId, Vec<readiness::AwaitingPrComment>>, CoreError> {
+    if !pull_requests
+        .values()
+        .flatten()
+        .any(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Open)
+    {
+        return Ok(HashMap::new());
+    }
+    let scope_json = scope.map(serde_json::to_string).transpose()?;
+    let filter = if scope_json.is_some() {
+        "AND stream_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut dismissed: HashMap<(StreamId, u32), Vec<String>> = HashMap::new();
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT stream_id, number, comment_id FROM pull_request_comment_states
+         WHERE dismissed_at IS NOT NULL {filter}"
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(&scope_json), |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })? {
+        let (stream, number, comment) = row?;
+        dismissed.entry((stream, number)).or_default().push(comment);
+    }
+    let work_started = work_started_by_stream(conn, scope_json.as_deref())?;
+    let mut awaiting: HashMap<StreamId, Vec<readiness::AwaitingPrComment>> = HashMap::new();
+    for (stream, pulls) in pull_requests {
+        for pull in pulls {
+            let waiting = readiness::awaiting_pr_comments(
+                &pull.snapshot,
+                pull.created_at,
+                dismissed
+                    .get(&(*stream, pull.snapshot.number))
+                    .map_or(&[][..], Vec::as_slice),
+                work_started.get(stream).copied(),
+            );
+            if !waiting.is_empty() {
+                awaiting.entry(*stream).or_default().extend(waiting);
+            }
+        }
+    }
+    Ok(awaiting)
+}
+
 fn sessions_by_stream(
     conn: &Connection,
     scope: Option<&[StreamId]>,
@@ -2327,8 +2448,8 @@ fn sessions_by_stream(
                 AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
                     AND json_extract(i.item_json, '$.type') = 'agent_message' AND json_extract(i.item_json, '$.finalAnswer') = 1
                     AND NOT {workflow_owned_turn})
-                AND NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.stream_id = s.stream_id
-                    AND m.source = json_object('type', 'session_output', 'sessionId', s.id, 'turnId', t.turn_id))),
+                AND t.rowid > COALESCE((SELECT r.rowid FROM session_turns r
+                    WHERE r.session_id = s.id AND r.turn_id = s.reviewed_turn_id), 0)),
             EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = s.id
                 AND json_extract(i.item_json, '$.type') = 'file_change'),
             s.task, s.current_turn_id,
@@ -2427,6 +2548,7 @@ impl ReadinessInputs {
                 .push(pull_request);
         }
         let awaiting_comments = awaiting_comments_by_stream(conn, now, scope)?;
+        let awaiting_pr_comments = awaiting_pr_comments_by_stream(conn, &pull_requests, scope)?;
         let mut open_local_comments = HashMap::new();
         let comment_filter = if scope_json.is_some() {
             "AND stream_id IN (SELECT value FROM json_each(?1))"
@@ -2445,21 +2567,7 @@ impl ReadinessInputs {
             let (stream, count) = row?;
             let _previous = open_local_comments.insert(stream, count);
         }
-        let pending_filter = if scope_json.is_some() {
-            "AND c.stream_id IN (SELECT value FROM json_each(?1))"
-        } else {
-            ""
-        };
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT DISTINCT c.stream_id FROM review_comments c
-             WHERE c.github_resolved = 0 AND c.status != 'open' AND c.github_defer_resolution = 0
-               {pending_filter}
-               AND ({})",
-            crate::review_comments::HAS_REQUIRED_EXPLANATION
-        ))?;
-        let github_resolutions_pending = statement
-            .query_map(rusqlite::params_from_iter(&scope_json), |row| row.get(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
+        let waiting_to_post = waiting_to_post_by_stream(conn, scope_json.as_deref())?;
         Ok(Self {
             default_agent: crate::settings::default_agent(conn)?,
             local_changes: HashMap::new(),
@@ -2470,14 +2578,16 @@ impl ReadinessInputs {
                 &pull_requests,
                 scope,
             )?,
-            github_resolutions_pending,
+            waiting_to_post,
             involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
+            open_deliveries: HashMap::new(),
             repositories,
             environments,
             sessions,
             pull_requests,
             awaiting_comments,
+            awaiting_pr_comments,
             workflow_results: pending_workflow_results(conn, scope)?,
             attached_runs: crate::workflows::attached::activity(conn, scope)?,
             planning: crate::stream_workflow::planning(conn, scope)?,
@@ -2508,7 +2618,9 @@ impl ReadinessInputs {
             has_repository: repository.is_some(),
             has_title: !stream.title.trim().is_empty()
                 && stream.title != crate::domain::UNTITLED_STREAM,
-            planning: if self.planning.contains(&stream.id)
+            planning: if stream.kind == crate::domain::StreamKind::Issue {
+                readiness::Planning::Issue
+            } else if self.planning.contains(&stream.id)
                 && self.pull_requests.get(&stream.id).is_none_or(Vec::is_empty)
             {
                 readiness::Planning::Open
@@ -2541,13 +2653,22 @@ impl ReadinessInputs {
                 .fixed_review_threads
                 .get(&stream.id)
                 .map_or(0, |fixed| fixed.by_rereview),
-            github_resolution_pending: self.github_resolutions_pending.contains(&stream.id),
+            waiting_to_post: self
+                .waiting_to_post
+                .get(&stream.id)
+                .copied()
+                .unwrap_or_default(),
             base_pull_request: None,
-            unread_sources: Vec::new(),
+            awaiting_pr_comments: self
+                .awaiting_pr_comments
+                .get(&stream.id)
+                .cloned()
+                .unwrap_or_default(),
             open_work: self
                 .progress
                 .get(&stream.id)
                 .map_or(0, |progress| progress.work.total - progress.work.done),
+            open_delivery: self.open_deliveries.get(&stream.id).copied(),
         }
     }
 
@@ -2567,7 +2688,40 @@ impl ReadinessInputs {
             })
             .collect();
         self.progress = crate::lifecycle::tree_progress(&nodes);
+        self.open_deliveries = open_deliveries(summaries);
     }
+}
+
+/// Each Issue's newest Delivery sub-stream that isn't done. Scopes are whole
+/// trees, so an Issue's children are always among `summaries`.
+fn open_deliveries(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
+    use crate::domain::StreamKind;
+    let issues: HashSet<StreamId> = summaries
+        .iter()
+        .filter(|summary| summary.stream.kind == StreamKind::Issue)
+        .map(|summary| summary.stream.id)
+        .collect();
+    let mut newest: HashMap<StreamId, &Stream> = HashMap::new();
+    for summary in summaries {
+        let child = &summary.stream;
+        let Some(parent) = child.parent_id else {
+            continue;
+        };
+        if child.kind != StreamKind::Delivery
+            || child.attention == Attention::Done
+            || !issues.contains(&parent)
+        {
+            continue;
+        }
+        let entry = newest.entry(parent).or_insert(child);
+        if (child.created_at, child.id) > (entry.created_at, entry.id) {
+            *entry = child;
+        }
+    }
+    newest
+        .into_iter()
+        .map(|(issue, child)| (issue, child.id))
+        .collect()
 }
 
 /// The streams under `root`, depth first in creation order, with their pull requests.

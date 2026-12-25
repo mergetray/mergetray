@@ -11,6 +11,7 @@
 //! - `fail`: the turn fails
 //! - `reject_turn`: rejects turn/start without starting a turn
 //! - `unauthorized`: the turn fails because the sign-in was rejected
+//! - `signed_out`: the turn fails because nobody has signed in
 //! - `crash`: the process exits
 //! - `crash_with_child`: the process exits while its child holds stdout open
 //!
@@ -252,6 +253,22 @@ impl Server {
         let error = error.map(|(message, info)| json!({ "message": message, "codexErrorInfo": info, "additionalDetails": null }));
         self.notify("turn/completed", &json!({ "threadId": thread, "turn": { "id": turn, "items": [], "status": status, "error": error } }),
         );
+    }
+
+    /// Fails the turn as the real Codex does with a rejected or missing sign-in.
+    fn refuse_sign_in(&mut self, thread: &str, turn: &str, verb: &str) {
+        let error = if verb == "signed_out" {
+            (
+                "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses",
+                json!({ "httpConnectionFailed": { "httpStatusCode": 401 } }),
+            )
+        } else {
+            (
+                "unexpected status 401 Unauthorized: Incorrect API key provided",
+                json!("unauthorized"),
+            )
+        };
+        self.finish_with(thread, turn, "failed", Some(error));
     }
 
     fn inventory(&mut self, id: &Value, params: &Value, thread: &str) {
@@ -741,15 +758,7 @@ impl Server {
                 );
             }
             "fail" => self.finish(thread, turn, "failed", Some("model exploded")),
-            "unauthorized" => self.finish_with(
-                thread,
-                turn,
-                "failed",
-                Some((
-                    "unexpected status 401 Unauthorized: Incorrect API key provided",
-                    json!("unauthorized"),
-                )),
-            ),
+            "unauthorized" | "signed_out" => self.refuse_sign_in(thread, turn, verb),
             "crash" => std::process::exit(3),
             "crash_with_child" => crash_with_child(),
             _ => {

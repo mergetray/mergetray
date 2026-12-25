@@ -3152,7 +3152,7 @@ export function createBlockEditor(
         }
         return;
       }
-      if (key === "d") {
+      if (key === "d" && !e.shiftKey) {
         e.preventDefault();
         duplicate(new Set([b.id]));
         return;
@@ -3278,7 +3278,7 @@ export function createBlockEditor(
       else if (b?.type === "image" && !b.src) openImgPicker(b.id);
       return;
     }
-    if (isMod(e) && key === "d") {
+    if (isMod(e) && !e.shiftKey && key === "d") {
       e.preventDefault();
       duplicate(new Set(selected));
       return;

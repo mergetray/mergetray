@@ -40,17 +40,17 @@ fn panel(h: &Harness, stream: StreamId) -> Vec<String> {
         .collect()
 }
 
-/// The Workflow panel's Plan button.
-fn plan(h: &Harness, stream: StreamId) -> Action {
-    h.detail(stream)
-        .attached_workflow
-        .actions
-        .into_iter()
-        .find_map(|action| match action.action {
-            CallToAction::RunAction { name, action } if name == "Plan" => Some(*action),
-            _ => None,
-        })
-        .unwrap()
+/// Planning from the session composer, as an Issue's first message does.
+fn plan(_h: &Harness, stream: StreamId) -> Action {
+    Action::StartPlanning {
+        approval_level: None,
+        stream_id: stream,
+        provider: SessionProvider::Codex,
+        model: None,
+        effort: None,
+        prompt: String::new(),
+        files: Vec::new(),
+    }
 }
 
 fn cursor(h: &Harness, stream: StreamId) -> Option<String> {
@@ -58,14 +58,15 @@ fn cursor(h: &Harness, stream: StreamId) -> Option<String> {
 }
 
 #[test]
-fn planning_offers_build_it_and_plan_and_plan_stays_at_planning() {
+fn planning_offers_build_it_and_planning_stays_at_planning() {
     let h = harness();
     let fixture = h.register_clone("planning-buttons");
     let stream = h.create("Planned", Some(fixture.repository), None);
     assert_eq!(cursor(&h, stream).as_deref(), Some("planning"));
     assert_eq!(h.detail(stream).summary.readiness.rule, RuleId::Planning);
-    assert_eq!(header(&h, stream), ["*Build it", "Plan"]);
-    assert_eq!(panel(&h, stream), ["*Build it", "Plan"]);
+    // A title is context: Build it, and planning goes on in the composer.
+    assert_eq!(header(&h, stream), ["*Build it"]);
+    assert_eq!(panel(&h, stream), ["*Build it"]);
 
     let action = plan(&h, stream);
     assert!(matches!(action, Action::StartPlanning { .. }));
@@ -85,7 +86,8 @@ fn planning_offers_build_it_and_plan_and_plan_stays_at_planning() {
     assert!(prompt.contains("edit_context"), "{prompt}");
     assert!(prompt.contains("Don't edit"), "{prompt}");
 
-    // The plan is in; the run waits at Planning, and Build it leads.
+    // The plan is in; the run waits at Planning, and Build it leads. Planning
+    // goes on in the composer, so there's no Plan button.
     let _read = h
         .dispatch(Action::MarkSessionReviewed {
             session_id: session.id,
@@ -97,8 +99,8 @@ fn planning_offers_build_it_and_plan_and_plan_stays_at_planning() {
         h.detail(stream).stream_workflow.current,
         Some(StreamWorkflowStage::Planning)
     );
-    assert_eq!(header(&h, stream), ["*Build it", "Plan"]);
-    assert_eq!(panel(&h, stream), ["*Build it", "Plan"]);
+    assert_eq!(header(&h, stream), ["*Build it"]);
+    assert_eq!(panel(&h, stream), ["*Build it"]);
 
     // Even if the planning agent edits a file, it's still Planning.
     let _edited = h.follow_up(session.id, "edit plan.txt").unwrap();
@@ -186,7 +188,7 @@ fn planning_with_findings_offers_only_implement_as_a_decision() {
         h.detail(stream).stream_workflow.current,
         Some(StreamWorkflowStage::Planning)
     );
-    assert_eq!(header(&h, stream), ["*Build it", "Plan"]);
+    assert_eq!(header(&h, stream), ["*Build it"]);
 }
 
 #[test]
@@ -276,6 +278,6 @@ fn reattached_at_planning(h: &Harness, stream: StreamId, manual: WorkflowId) {
         h.detail(stream).stream_workflow.instance.unwrap().stage,
         StreamWorkflowStage::Planning
     );
-    assert_eq!(header(h, stream), ["*Build it", "Plan"]);
-    assert_eq!(panel(h, stream), ["*Build it", "Plan"]);
+    assert_eq!(header(h, stream), ["*Build it"]);
+    assert_eq!(panel(h, stream), ["*Build it"]);
 }

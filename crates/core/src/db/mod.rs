@@ -52,6 +52,12 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_update_channel.sql"),
     include_str!("migrations/0022_prepare_pr_only_drafts.sql"),
     include_str!("migrations/0023_queued_message_send_state.sql"),
+    include_str!("migrations/0024_stream_kind.sql"),
+    include_str!("migrations/0025_pull_request_agent_re_review_action.sql"),
+    include_str!("migrations/0026_promote_oracle.sql"),
+    include_str!("migrations/0027_pull_request_comment_states.sql"),
+    include_str!("migrations/0028_reviewed_read_answers.sql"),
+    include_str!("migrations/0029_preview_simulator.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -600,6 +606,7 @@ pub(crate) fn purge_archived_streams(
         "workflow_conditions",
         "stream_previews",
         "review_comments",
+        "pull_request_comment_states",
     ] {
         let _deleted = conn.execute(
             &format!("DELETE FROM {table} WHERE stream_id IN (SELECT value FROM json_each(?1))"),
@@ -793,7 +800,7 @@ pub(crate) fn delete_repository(
 
 // ---- streams -----------------------------------------------------------------
 
-pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id";
+pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id, kind";
 
 pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
     let attention: Attention = row.get(6)?;
@@ -832,14 +839,15 @@ pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
         woken_at: row.get(18)?,
         work_type: row.get(19)?,
         device_id: row.get(20)?,
+        kind: row.get(21)?,
     })
 }
 
 pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), CoreError> {
     let _rows = conn.execute(
         "INSERT INTO streams (id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at,
-             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             stream.id,
             stream.repository_id,
@@ -859,7 +867,8 @@ pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.snooze_scope,
             stream.woken_at,
             stream.work_type,
-            stream.device_id
+            stream.device_id,
+            stream.kind
         ],
     )?;
     Ok(())
@@ -870,7 +879,7 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
         "UPDATE streams SET title = ?2, intent = ?3, attention = ?4, snoozed_until = ?5, updated_at = ?6,
              snoozed_at = ?7, note = ?8, noted_at = ?9, repository_id = ?10, parent_id = ?11,
              parent_relation = ?12, closure_reason = ?13, closed_at = ?14, closed_by = ?15,
-             snooze_scope = ?16, woken_at = ?17, work_type = ?18
+             snooze_scope = ?16, woken_at = ?17, work_type = ?18, kind = ?19
          WHERE id = ?1",
         params![
             stream.id,
@@ -890,7 +899,8 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.closure.as_ref().and_then(|c| c.closed_by),
             stream.snooze_scope,
             stream.woken_at,
-            stream.work_type
+            stream.work_type,
+            stream.kind
         ],
     )?;
     Ok(())
@@ -2072,6 +2082,134 @@ mod tests {
     }
 
     #[test]
+    fn migration_0026_drops_only_the_oracle_alpha_feature() {
+        for (before, after) in [
+            (
+                r#"["expand_build_preview","oracle","split_attention_by_phase"]"#,
+                r#"["expand_build_preview","split_attention_by_phase"]"#,
+            ),
+            // The column is NOT NULL, so dropping the last feature must leave an empty list.
+            (r#"["oracle"]"#, "[]"),
+            ("[]", "[]"),
+        ] {
+            let mut conn = connection_at_version(25);
+            let _changed = conn
+                .execute("UPDATE settings SET alpha_features = ?1", [before])
+                .unwrap();
+            migrate(&mut conn).unwrap();
+            let features: String = conn
+                .query_row("SELECT alpha_features FROM settings", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(features, after, "migrating {before}");
+        }
+    }
+
+    #[test]
+    fn migration_0028_marks_read_answers_reviewed() {
+        /// A turn: its id, whether it gave a final answer, and whether that was read.
+        type Turn = (&'static str, bool, bool);
+        let mut conn = connection_at_version(27);
+        // (session, ended, reviewed cursor, turns)
+        let sessions: [(&str, bool, Option<&str>, &[Turn]); 5] = [
+            (
+                "read",
+                false,
+                None,
+                &[("t1", true, true), ("t2", true, true)],
+            ),
+            (
+                "unread",
+                false,
+                None,
+                &[("t1", true, true), ("t2", true, false)],
+            ),
+            (
+                "cursor",
+                false,
+                Some("t1"),
+                &[("t1", true, false), ("t2", true, true)],
+            ),
+            ("ended", true, None, &[("t1", true, true)]),
+            (
+                "working",
+                false,
+                None,
+                &[("t1", true, true), ("t2", false, false)],
+            ),
+        ];
+        for (session, ended, cursor, turns) in sessions {
+            let _stream = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                    [session],
+                )
+                .unwrap();
+            let _environment = conn
+                .execute(
+                    "INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                     VALUES (?1, ?1, NULL, 'standalone', ?1, '', '', '', 'active', 0)",
+                    [session],
+                )
+                .unwrap();
+            let _session = conn
+                .execute(
+                    "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                         title, brief, state, created_at, updated_at, reviewed_turn_id, ended_at)
+                     VALUES (?1, ?1, ?1, 'codex', ?1, '', '', 'idle', 0, 0, ?2, ?3)",
+                    params![session, cursor, ended.then_some(1_i64)],
+                )
+                .unwrap();
+            for (at, (turn, answer, read)) in (1_i64..).zip(turns.iter()) {
+                // The last turn of "working" is still running.
+                let status = if session == "working" && !answer {
+                    "in_progress"
+                } else {
+                    "completed"
+                };
+                let _turn = conn
+                    .execute(
+                        "INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?4)",
+                        params![session, turn, status, at],
+                    )
+                    .unwrap();
+                let item = serde_json::json!({ "type": "agent_message", "finalAnswer": answer });
+                let _item = conn
+                    .execute(
+                        "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                         VALUES (?1, ?2, ?2, ?3, ?4, ?3)",
+                        params![session, turn, at, item.to_string()],
+                    )
+                    .unwrap();
+                if *read {
+                    let _mark = conn
+                        .execute(
+                            "INSERT INTO read_marks (stream_id, source)
+                             VALUES (?1, json_object('type', 'session_output', 'sessionId', ?1, 'turnId', ?2))",
+                            params![session, turn],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        migrate(&mut conn).unwrap();
+        let reviewed = |session: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT reviewed_turn_id FROM sessions WHERE id = ?1",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(reviewed("read").as_deref(), Some("t2"));
+        assert_eq!(reviewed("unread"), None, "unread answers still need review");
+        assert_eq!(reviewed("cursor").as_deref(), Some("t2"));
+        assert_eq!(reviewed("ended"), None);
+        assert_eq!(reviewed("working").as_deref(), Some("t1"));
+    }
+
+    #[test]
     fn migration_0022_makes_prepare_pr_only_draft() {
         const SEMI: &str = PREPARE_SEMI;
         const NODE: &str = "00000000-0000-7003-8000-000000000012";
@@ -2079,7 +2217,7 @@ mod tests {
         const APPROVED: &str = PREPARE_APPROVED;
         const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
         const RUN: &str = PREPARE_RUN;
-        let mut conn = connection_at_version(21);
+        let conn = connection_at_version(21);
         let semi = json_row(&conn, SAVED, SEMI);
         let old = prepare_step(&semi)["body"]["instructions"].clone();
         assert!(old.as_str().unwrap().contains("run any required checks"));
@@ -2092,7 +2230,8 @@ mod tests {
         });
         insert_stream_run(&conn, "switching", SEMI, true, &switching);
 
-        migrate(&mut conn).unwrap();
+        // Only 0022; later migrations change the definitions too.
+        conn.execute_batch(MIGRATIONS.get(21).unwrap()).unwrap();
 
         let revision: u32 = conn
             .query_row(
@@ -2197,7 +2336,7 @@ mod tests {
     fn migration_0022_keeps_an_edited_prepare_pr_node() {
         const SEMI: &str = "00000000-0000-7002-8000-000000000002";
         const NODE: &str = "00000000-0000-7003-8000-000000000012";
-        let mut conn = connection_at_version(21);
+        let conn = connection_at_version(21);
         let semi = "SELECT definition_json FROM workflows WHERE id = ?1";
         let approved = "SELECT definition_json FROM workflow_approvals WHERE workflow_id = ?1";
         let before = [json_row(&conn, semi, SEMI), json_row(&conn, approved, SEMI)];
@@ -2211,7 +2350,8 @@ mod tests {
             )
             .unwrap();
 
-        migrate(&mut conn).unwrap();
+        // Only 0022; later migrations change the definitions too.
+        conn.execute_batch(MIGRATIONS.get(21).unwrap()).unwrap();
 
         let (revision, settings): (u32, String) = conn
             .query_row(
@@ -2237,6 +2377,127 @@ mod tests {
             assert_eq!(step["shared"]["revision"], 1);
         }
         assert_eq!(after, before);
+    }
+
+    const RE_REVIEW: &str = "00000000-0000-7003-8000-000000000013";
+
+    /// The definition with Re-review added after its other state actions.
+    fn with_re_review(definition: &serde_json::Value) -> serde_json::Value {
+        let mut upgraded = definition.clone();
+        let actions = upgraded["attached"]["stateActions"].as_array_mut().unwrap();
+        let mut rule = actions
+            .iter()
+            .find(|rule| rule["id"] == "pr-agent-review")
+            .unwrap()
+            .clone();
+        rule["id"] = "pr-agent-re-review".into();
+        rule["state"] = "pr_agent_re_review_needed".into();
+        rule["automatic"] = false.into();
+        rule["node"]["id"] = "pr-agent-re-review".into();
+        rule["node"]["label"] = "Re-review".into();
+        if rule["node"]["shared"].is_object() {
+            rule["node"]["shared"]["nodeId"] = RE_REVIEW.into();
+            rule["node"]["shared"]["revision"] = 1.into();
+        }
+        actions.push(rule);
+        upgraded
+    }
+
+    #[test]
+    fn migration_0025_adds_re_review_to_shipped_own_stream_workflows() {
+        const MANUAL: &str = "00000000-0000-7002-8000-000000000001";
+        const SEMI: &str = PREPARE_SEMI;
+        const TEAMMATE: &str = "00000000-0000-7002-8000-000000000003";
+        const AGENT_REVIEW: &str = "00000000-0000-7003-8000-000000000006";
+        const SHARED: &str = "SELECT settings_json FROM shared_nodes WHERE id = ?1";
+        const SAVED: &str = PREPARE_SAVED;
+        const APPROVED: &str = PREPARE_APPROVED;
+        const RUN: &str = PREPARE_RUN;
+        let mut conn = connection_at_version(24);
+        let semi = json_row(&conn, SAVED, SEMI);
+        let manual = json_row(&conn, SAVED, MANUAL);
+        let teammate = json_row(&conn, SAVED, TEAMMATE);
+        // An edited copy: its Agent review runs on its own with other instructions.
+        let mut edited = semi.clone();
+        // One with a workflow-only Agent review.
+        let mut unlinked = semi.clone();
+        for rule in unlinked["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-agent-review" {
+                let _shared = rule["node"].as_object_mut().unwrap().remove("shared");
+            }
+        }
+        // A copy whose Agent review was removed, and one that handles re-reviews.
+        let mut removed = semi.clone();
+        let mut handled = semi.clone();
+        for rule in edited["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-agent-review" {
+                rule["automatic"] = true.into();
+                rule["node"]["body"]["instructions"] = "Mine.".into();
+            }
+        }
+        removed["attached"]["stateActions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule["id"] != "pr-agent-review");
+        for rule in handled["attached"]["stateActions"].as_array_mut().unwrap() {
+            if rule["id"] == "pr-merge-base" {
+                rule["state"] = "pr_agent_re_review_needed".into();
+            }
+        }
+        let run = |definition: &serde_json::Value| serde_json::json!({ "revision": 1, "definition": definition });
+        let switching = serde_json::json!({
+            "revision": 1,
+            "definition": manual,
+            "switchTo": { "revision": 1, "definition": semi },
+        });
+        for (id, workflow, active, json) in [
+            ("active", SEMI, true, run(&semi)),
+            ("ended", SEMI, false, run(&semi)),
+            ("edited", SEMI, true, run(&edited)),
+            ("unlinked", SEMI, true, run(&unlinked)),
+            ("removed", SEMI, true, run(&removed)),
+            ("handled", SEMI, true, run(&handled)),
+            ("teammate", TEAMMATE, true, run(&teammate)),
+            ("switching", MANUAL, true, switching),
+        ] {
+            insert_stream_run(&conn, id, workflow, active, &json);
+        }
+
+        migrate(&mut conn).unwrap();
+
+        for (id, before) in [(SEMI, &semi), (MANUAL, &manual)] {
+            assert_eq!(json_row(&conn, SAVED, id), with_re_review(before));
+            assert_eq!(json_row(&conn, APPROVED, id), with_re_review(before));
+        }
+        assert_eq!(json_row(&conn, SAVED, TEAMMATE), teammate);
+        assert_eq!(json_row(&conn, RUN, "active"), run(&with_re_review(&semi)));
+        assert_eq!(
+            json_row(&conn, RUN, "edited"),
+            run(&with_re_review(&edited))
+        );
+        assert_eq!(
+            json_row(&conn, RUN, "unlinked"),
+            run(&with_re_review(&unlinked))
+        );
+        let mut shared = json_row(&conn, SHARED, AGENT_REVIEW);
+        shared["name"] = "Re-review".into();
+        assert_eq!(json_row(&conn, SHARED, RE_REVIEW), shared);
+        assert_eq!(
+            json_row(&conn, RUN, "switching"),
+            serde_json::json!({
+                "revision": 1,
+                "definition": with_re_review(&manual),
+                "switchTo": { "revision": 1, "definition": with_re_review(&semi) },
+            })
+        );
+        for (id, before) in [
+            ("ended", &semi),
+            ("removed", &removed),
+            ("handled", &handled),
+            ("teammate", &teammate),
+        ] {
+            assert_eq!(json_row(&conn, RUN, id), run(before), "{id}");
+        }
     }
 
     #[test]

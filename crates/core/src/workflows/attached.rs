@@ -431,18 +431,45 @@ pub(super) fn follow_repository_default(
 
 /// Attaches the repository's default workflow to a pull request stream that
 /// doesn't have an active run yet (own PR → own-stream default at `PullRequest`;
-/// teammate PR → teammate-PR default).
+/// teammate PR → teammate-PR default). After a run that a Closed port
+/// ended, a pull request that `just_opened` (reopened, or newly attached to
+/// the stream) brings back that run's workflow, or the default if that
+/// workflow is off or no longer fits. Returns whether it did, attached
+/// again or not, so the caller brings back the stream that run may have
+/// archived. An open pull request refreshed later attaches nothing to such a
+/// stream, so a stream archived since then gets no run behind its back.
 pub(crate) fn attach_for_pull_request(
     conn: &Connection,
     action_id: Option<ActionId>,
     stream: &Stream,
     pull: &PullRequestSnapshot,
+    just_opened: bool,
     now: Timestamp,
-) -> Result<(), CoreError> {
+) -> Result<bool, CoreError> {
     if stream.repository_id.is_none() || pull.state != PullRequestState::Open {
-        return Ok(());
+        return Ok(false);
     }
     let existing = active(conn, stream.id)?;
+    let after_closed_exit = existing.is_none()
+        && last_run(conn, stream.id)?.is_some_and(|last| last.ended_at_closed_exit());
+    if after_closed_exit && !just_opened {
+        return Ok(false);
+    }
+    if after_closed_exit && resume_last(conn, action_id, stream, true, now)? {
+        return Ok(true);
+    }
+    attach_default_for_pull_request(conn, action_id, stream, pull, existing, now)?;
+    Ok(after_closed_exit)
+}
+
+fn attach_default_for_pull_request(
+    conn: &Connection,
+    action_id: Option<ActionId>,
+    stream: &Stream,
+    pull: &PullRequestSnapshot,
+    existing: Option<StreamRun>,
+    now: Timestamp,
+) -> Result<(), CoreError> {
     let workflow_id = if pull.is_yours() {
         if existing.is_some() {
             return Ok(());
@@ -595,10 +622,42 @@ pub(crate) fn observe_session_code_change(
     start_building(conn, session.stream_id, session_id, None, now)
 }
 
+/// The person updated the pull request: a run waiting for that moves on now
+/// instead of on the runner's next pass.
+pub(crate) fn leave_update_step(
+    conn: &Connection,
+    action_id: ActionId,
+    stream_id: StreamId,
+    now: Timestamp,
+) -> Result<(), CoreError> {
+    let Some(mut run) = active(conn, stream_id)? else {
+        return Ok(());
+    };
+    let waiting = run.state() == StreamRunState::NeedsYou
+        && !run.asked_about_close()
+        && run.active_state_action().is_none()
+        && run.cursor_node().is_some_and(|node| {
+            matches!(
+                node.body,
+                NodeBody::YourTurn {
+                    task: PersonTask::UpdatePullRequest
+                }
+            )
+        });
+    let Some(next) = run.target("next").filter(|_| waiting) else {
+        return Ok(());
+    };
+    // The pull request was updated, which is where the person checks
+    // automatic fixes.
+    run.unchecked_fixes = None;
+    run.enter(&next);
+    settle(conn, &mut run, Some(action_id), now)
+}
+
 /// A session in the stream is building: the stream leaves Planning, and an
 /// attached run waiting at Planning moves to Build with this session on it.
-/// Plan's own session and a stream with a pull request change nothing.
-/// Returns whether anything moved.
+/// Plan's own session, an Issue stream, and a stream with a pull request
+/// change nothing. Returns whether anything moved.
 pub(crate) fn start_building(
     conn: &Connection,
     stream_id: StreamId,
@@ -606,7 +665,8 @@ pub(crate) fn start_building(
     action_id: Option<ActionId>,
     now: Timestamp,
 ) -> Result<bool, CoreError> {
-    if is_planning_session(conn, stream_id, session_id)?
+    if db::require_stream(conn, stream_id)?.kind == crate::domain::StreamKind::Issue
+        || is_planning_session(conn, stream_id, session_id)?
         || crate::pulls::store::for_stream(conn, stream_id)?.is_some()
     {
         return Ok(false);
@@ -619,6 +679,34 @@ pub(crate) fn start_building(
     let was_planning = crate::stream_workflow::is_planning(conn, stream_id)?;
     crate::stream_workflow::observe_build_started(conn, stream_id, action_id, now)?;
     Ok(moved_run || was_planning)
+}
+
+/// A stream that became an Issue plans again: its run goes back to the
+/// workflow's Planning step, unless a step is running. Returns whether it
+/// moved.
+pub(crate) fn return_to_planning(
+    conn: &Connection,
+    stream_id: StreamId,
+    action_id: Option<ActionId>,
+    now: Timestamp,
+) -> Result<bool, CoreError> {
+    let Some(mut run) = active(conn, stream_id)? else {
+        return Ok(false);
+    };
+    if run.state() != StreamRunState::NeedsYou
+        || run
+            .cursor_node()
+            .is_some_and(|node| matches!(node.body, NodeBody::Planning))
+    {
+        return Ok(false);
+    }
+    let Some(planning) = starting_node(&run.definition, WorkflowStage::Planning).map(str::to_owned)
+    else {
+        return Ok(false);
+    };
+    run.move_to(&planning, None, false)?;
+    save(conn, &run, action_id, now)?;
+    Ok(true)
 }
 
 /// Moves a run waiting at Planning into its Build step, recording `session_id`
@@ -651,7 +739,8 @@ fn enter_build_from_planning(
 }
 
 /// Automatically moves a Planning or manually-entered Build run into Agent review
-/// once Workflow suggestions observes a completed build.
+/// once Workflow suggestions observes a completed build. An Issue stays at
+/// Planning whatever its sessions do.
 pub(crate) fn advance_from_completed_build(
     conn: &Connection,
     stream_id: StreamId,
@@ -661,7 +750,10 @@ pub(crate) fn advance_from_completed_build(
     let Some(mut run) = active(conn, stream_id)? else {
         return Ok(AutoAdvance::Unchanged);
     };
-    if run.state() != StreamRunState::NeedsYou || run.held() {
+    if run.state() != StreamRunState::NeedsYou
+        || run.held()
+        || db::require_stream(conn, stream_id)?.kind == crate::domain::StreamKind::Issue
+    {
         return Ok(AutoAdvance::Unchanged);
     }
     let working: bool = conn.query_row(
@@ -1234,41 +1326,53 @@ pub(crate) fn resume_after_reopen(
     stream: &Stream,
     now: Timestamp,
 ) -> Result<(), CoreError> {
+    let _resumed = resume_last(conn, action_id, stream, false, now)?;
+    Ok(())
+}
+
+/// Attaches the workflow of the stream's last run again, if that run ended
+/// with the stream (unless `closed_exit_only`) or at a Closed port whose pull
+/// request is open again. The second goes back to the start of the Pull
+/// request stage; while the pull request is closed it stays finished, as
+/// after a merge. Returns whether it attached one.
+fn resume_last(
+    conn: &Connection,
+    action_id: Option<ActionId>,
+    stream: &Stream,
+    closed_exit_only: bool,
+    now: Timestamp,
+) -> Result<bool, CoreError> {
     if active(conn, stream.id)?.is_some() {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(last) = conn
-        .query_row(
-            "SELECT run_json FROM stream_runs WHERE stream_id = ?1
-             ORDER BY started_at DESC, rowid DESC LIMIT 1",
-            [stream.id],
-            |row| db::json_column::<StreamRun>(row, 0),
-        )
-        .optional()?
-        .filter(StreamRun::ended_with_stream)
-    else {
-        return Ok(());
+    let Some(last) = last_run(conn, stream.id)? else {
+        return Ok(false);
     };
+    let reopened_pull = last.ended_at_closed_exit()
+        && crate::pulls::store::state_for_stream(conn, stream.id)? == Some(PullRequestState::Open);
+    if !reopened_pull && (closed_exit_only || !last.ended_with_stream()) {
+        return Ok(false);
+    }
     if store::require(conn, last.workflow_id)?.state != WorkflowState::Enabled {
-        return Ok(());
+        return Ok(false);
     }
     let Some(approved) = approved(conn, last.workflow_id)?
         .filter(|approved| approved.definition.matches_repository(stream.repository_id))
     else {
-        return Ok(());
+        return Ok(false);
     };
     let node = if has_flow(&approved.definition) {
         let same = last
             .cursor
             .as_deref()
-            .filter(|cursor| place(&approved.definition, cursor).is_some());
-        let Some(node) = same.or_else(|| {
-            starting_node(
-                &approved.definition,
-                last.stage().unwrap_or(WorkflowStage::Planning),
-            )
-        }) else {
-            return Ok(());
+            .filter(|cursor| !reopened_pull && place(&approved.definition, cursor).is_some());
+        let stage = if reopened_pull {
+            WorkflowStage::PullRequest
+        } else {
+            last.stage().unwrap_or(WorkflowStage::Planning)
+        };
+        let Some(node) = same.or_else(|| starting_node(&approved.definition, stage)) else {
+            return Ok(false);
         };
         Some(node.to_owned())
     } else {
@@ -1279,7 +1383,20 @@ pub(crate) fn resume_after_reopen(
     fresh.origin = last.origin;
     fresh.unchecked_fixes = last.unchecked_fixes;
     fresh.planning_session_id = last.planning_session_id;
-    insert(conn, &fresh, action_id, now)
+    insert(conn, &fresh, action_id, now)?;
+    Ok(true)
+}
+
+/// The stream's most recent run, active or ended.
+fn last_run(conn: &Connection, stream_id: StreamId) -> Result<Option<StreamRun>, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT run_json FROM stream_runs WHERE stream_id = ?1
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            [stream_id],
+            |row| db::json_column::<StreamRun>(row, 0),
+        )
+        .optional()?)
 }
 
 /// After a restart, a step that was running may have done its work, so it's
@@ -1298,9 +1415,8 @@ pub(crate) fn recover(conn: &mut Connection, now: Timestamp) -> Result<(), CoreE
         let label = run
             .active_node()?
             .map_or_else(|| run.definition.name.clone(), |node| node.label.clone());
-        let detail = format!(
-            "MergeTray stopped during “{label}”. Check what it did, then run it again or move on."
-        );
+        let detail =
+            format!("MergeTray stopped during “{label}”. Check what it did, then run it again.");
         run.complete(StreamStepStatus::Interrupted, Some(detail), now)?;
         settle(&transaction, &mut run, None, now)?;
     }
@@ -1374,9 +1490,22 @@ pub(super) fn save_approval(
 struct Advanced {
     /// The session of a step the facts interrupted, to stop.
     stopped: Option<SessionId>,
-    /// The pull request merged and the run ended at an end step that marks
-    /// the stream Done.
+    /// The pull request merged or closed, and the run ended at an end step
+    /// that marks the stream Done.
     resolve_stream: bool,
+}
+
+/// Whether the run ended at an end step that marks the stream Done.
+fn ends_resolving(run: &StreamRun) -> bool {
+    run.cursor_node().is_some_and(|node| {
+        matches!(
+            node.body,
+            NodeBody::End {
+                resolve_stream: true,
+                ..
+            }
+        )
+    })
 }
 
 fn apply_advance_destination(
@@ -1400,15 +1529,12 @@ fn apply_advance_destination(
         }
         Destination::Finish => {
             run.merged(now);
-            resolve_stream = run.cursor_node().is_some_and(|node| {
-                matches!(
-                    node.body,
-                    NodeBody::End {
-                        resolve_stream: true,
-                        ..
-                    }
-                )
-            });
+            resolve_stream = ends_resolving(run);
+            stopped = session;
+        }
+        Destination::LeaveClosed(end) => {
+            run.leave_closed(&end, now);
+            resolve_stream = ends_resolving(run);
             stopped = session;
         }
         Destination::AskAboutClose => {
@@ -1822,6 +1948,17 @@ impl Core {
                     "This stream's pull request changed. Check where it is, then try again.",
                 ));
             }
+            // An Issue never builds, so its run waits at Planning. From
+            // anywhere else, the only way on is back to Planning.
+            if !matches!(&choice, StreamRunChoice::Move { node_id, .. }
+            if run.definition.nodes.iter().any(|node| {
+                node.id == *node_id && matches!(node.body, NodeBody::Planning)
+            })) {
+                crate::stream_workflow::refuse_building_an_issue(
+                    &db::require_stream(tx, run.stream_id)?,
+                    StreamWorkflowStage::Implement,
+                )?;
+            }
             run.release();
             run.launch_access = LaunchAccess::from_forbid(forbid_full_access);
             match choice {
@@ -2120,8 +2257,8 @@ impl Core {
             let stopped_session = advanced
                 .stopped
                 .filter(|_| matches!(stop_result, Some(Ok(()))));
-            if let Err(error) = self.resolve_merged_stream(run.stream_id, stopped_session) {
-                tracing::info!(stream_id = %run.stream_id, %error, "merged stream left open");
+            if let Err(error) = self.resolve_finished_stream(run.stream_id, stopped_session) {
+                tracing::info!(stream_id = %run.stream_id, %error, "finished stream left open");
             }
         }
         if let Some(result) = stop_result {
@@ -2148,10 +2285,10 @@ impl Core {
         result
     }
 
-    /// Marks a merged stream Done. The step session the merge just stopped
-    /// may still be ending its turn: it doesn't hold the stream open, and the
-    /// worktree is retired once it has ended.
-    fn resolve_merged_stream(
+    /// Marks a stream whose pull request merged or closed Done. The step
+    /// session that just stopped may still be ending its turn: it doesn't hold
+    /// the stream open, and the worktree is retired once it has ended.
+    fn resolve_finished_stream(
         &self,
         stream_id: StreamId,
         stopped: Option<SessionId>,
@@ -2391,6 +2528,11 @@ impl Core {
             {
                 return Ok(None);
             }
+            // The Type may have changed since the caller checked it.
+            crate::stream_workflow::refuse_building_an_issue(
+                &db::require_stream(&tx, stream_id)?,
+                StreamWorkflowStage::Implement,
+            )?;
             let mut run = before.clone();
             run.release();
             if human_started {
@@ -2944,6 +3086,10 @@ fn next_automatic_state_action_with_context(
         return Ok(None);
     }
     let stream = db::require_stream(conn, run.stream_id)?;
+    // An Issue only plans: nothing builds, reviews or ships it on its own.
+    if stream.kind == crate::domain::StreamKind::Issue {
+        return Ok(None);
+    }
     let snoozes = crate::snooze::load_tree(conn, now, run.stream_id)?;
     let attention = crate::snooze::effective_attention(&stream, snoozes.get(&run.stream_id));
     if attention != Attention::Active {

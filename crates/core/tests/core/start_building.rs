@@ -131,6 +131,8 @@ fn start_building_is_refused_from_a_person_another_stream_and_planning() {
             provider: SessionProvider::Codex,
             model: None,
             effort: None,
+            prompt: String::new(),
+            files: Vec::new(),
         })
         .unwrap()
     else {
@@ -181,6 +183,8 @@ fn start_planning(h: &Harness, stream_id: StreamId) -> mergetray_core::sessions:
             provider: SessionProvider::Codex,
             model: None,
             effort: None,
+            prompt: String::new(),
+            files: Vec::new(),
         })
         .unwrap()
     else {
@@ -233,6 +237,8 @@ fn a_chat_plan_continued_can_still_build_without_a_run() {
             provider: SessionProvider::Codex,
             model: None,
             effort: None,
+            prompt: String::new(),
+            files: Vec::new(),
         })
         .unwrap();
     assert!(
@@ -432,6 +438,8 @@ fn ordinary_sessions_decide_and_keep_the_context_current() {
             provider: SessionProvider::Codex,
             model: None,
             effort: None,
+            prompt: String::new(),
+            files: Vec::new(),
         })
         .unwrap()
     else {

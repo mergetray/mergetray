@@ -34,6 +34,9 @@ mod mcp_stream_inspection;
 mod mcp_workflow_runs;
 mod merge_methods;
 mod metrics;
+mod navigation;
+mod needs_you;
+mod next_step_buttons;
 mod notifications;
 mod observation;
 mod oracle;
@@ -57,10 +60,12 @@ mod sessions;
 mod settings;
 mod setup;
 mod shared_nodes;
+mod simulator;
 mod snoozes;
 mod sources;
 mod start_building;
 mod stream_code;
+mod stream_kind;
 mod streams;
 mod suggestions;
 mod tasks;
@@ -475,6 +480,7 @@ impl GitHub for FakeGitHub {
                         url: None,
                         created_at: "2026-09-24T00:00:00Z".to_owned(),
                         updated_at: None,
+                        viewer_did_author: None,
                     }],
                     review_id: None,
                     diff_hunk: String::new(),
@@ -547,6 +553,7 @@ impl GitHub for FakeGitHub {
                             url: thread.url.clone(),
                             created_at: "2026-09-25T00:00:00Z".to_owned(),
                             updated_at: None,
+                            viewer_did_author: None,
                         });
                     if std::mem::take(&mut *self.review_reply_response_lost.lock().unwrap()) {
                         return Err(SourceError::Parse {
@@ -949,6 +956,9 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
     tools.claude = Some(env!("CARGO_BIN_EXE_fake-claude").into());
     tools.agy = Some(env!("CARGO_BIN_EXE_fake-agy").into());
     tools.pi = Some(env!("CARGO_BIN_EXE_fake-pi").into());
+    // Never a real simulator either.
+    tools.xcrun = Some(env!("CARGO_BIN_EXE_fake-xcrun").into());
+    tools.axe = Some(env!("CARGO_BIN_EXE_fake-axe").into());
     tools.tailscale = None;
     CoreDeps {
         tools,
@@ -994,12 +1004,17 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
 }
 
 fn harness() -> Harness {
+    harness_with_tools(|_tools| {})
+}
+
+/// A harness whose tools `edit` changes first, such as to take one away.
+fn harness_with_tools(edit: impl FnOnce(&mut ToolPaths)) -> Harness {
     let github = Arc::new(FakeGitHub::default());
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
     let worktrees = tempfile::tempdir().unwrap();
-    let core = Arc::new(
-        Core::open_in_memory(deps(github.clone(), clock.clone(), worktrees.path())).unwrap(),
-    );
+    let mut deps = deps(github.clone(), clock.clone(), worktrees.path());
+    edit(&mut deps.tools);
+    let core = Arc::new(Core::open_in_memory(deps).unwrap());
     Harness {
         core,
         github,
@@ -1279,6 +1294,8 @@ impl Harness {
                 parent_id,
                 source: None,
                 local_checkout: false,
+                // Most tests build; `stream_kind` covers the default.
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
             })
             .unwrap()
         {

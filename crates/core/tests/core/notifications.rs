@@ -22,7 +22,7 @@ fn request_review(h: &Harness, stream: StreamId) -> u32 {
 }
 
 #[test]
-fn a_closed_pr_update_notifies_until_read() {
+fn a_closed_pr_update_is_unread_without_needing_you() {
     let h = harness();
     let fixture = h.register_clone("closed-pr");
     let stream = h.create("PR", Some(fixture.repository), None);
@@ -32,21 +32,8 @@ fn a_closed_pr_update_notifies_until_read() {
     h.github
         .update_pull_request(pr.snapshot.number, |pr| pr.state = PullRequestState::Closed);
     let _report = h.core.sync_pull_requests();
-    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 1);
-    assert_eq!(
-        look(&h, &mut watch)
-            .iter()
-            .map(|a| a.stream_id)
-            .collect::<Vec<_>>(),
-        vec![stream]
-    );
-    let _read = h
-        .dispatch(Action::SetSourcesRead {
-            stream_id: stream,
-            sources: h.detail(stream).summary.unread_sources,
-            read: true,
-        })
-        .unwrap();
+    // News marks it bold; with nothing to do, it neither needs you nor notifies.
+    assert_eq!(h.detail(stream).summary.unread_sources.len(), 1);
     assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 0);
     assert!(look(&h, &mut watch).is_empty());
 }
@@ -86,4 +73,59 @@ fn dock_count_excludes_working_and_idle_merged_streams() {
         Some(InboxGroup::Idle)
     );
     assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 0);
+}
+
+#[test]
+fn an_agent_answer_on_a_pr_waiting_for_checks_needs_you_until_handled() {
+    use mergetray_core::status::InboxGroup;
+
+    let h = harness();
+    let fixture = h.register_clone("waiting");
+    let stream = h.create("PR", Some(fixture.repository), None);
+    let number = h.open_pr(stream, "PR").unwrap().snapshot.number;
+    h.github
+        .update_pull_request(number, |pr| pr.checks.state = ChecksState::Pending);
+    let _report = h.core.sync_pull_requests();
+    let mut watch = NeedsYouWatch::default();
+    let _baseline = look(&h, &mut watch);
+
+    let (session, _) = h.start_session(stream, "reply I opened the PR").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let summary = h.detail(stream).summary;
+    assert_eq!(summary.status.group, Some(InboxGroup::NeedsYou));
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 1);
+    assert_eq!(look(&h, &mut watch).len(), 1);
+
+    // Reading it changes nothing but bold, and doesn't notify again.
+    let _read = h
+        .dispatch(Action::SetSourcesRead {
+            stream_id: stream,
+            sources: summary.unread_sources,
+            read: true,
+        })
+        .unwrap();
+    assert_eq!(
+        h.detail(stream).summary.status.group,
+        Some(InboxGroup::NeedsYou)
+    );
+    assert!(look(&h, &mut watch).is_empty());
+
+    // Handled, the stream waits on its checks.
+    let _reviewed = h
+        .dispatch(Action::MarkSessionReviewed {
+            session_id: session.id,
+        })
+        .unwrap();
+    assert_eq!(
+        h.detail(stream).summary.status.group,
+        Some(InboxGroup::Waiting)
+    );
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 0);
+
+    // Checks settle, so it's your turn again.
+    h.github
+        .update_pull_request(number, |pr| pr.checks.state = ChecksState::Passing);
+    let _report = h.core.sync_pull_requests();
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 1);
+    assert_eq!(look(&h, &mut watch).len(), 1);
 }

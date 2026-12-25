@@ -20,6 +20,9 @@ import type { SetupStatus } from "../bindings/SetupStatus";
 import type { Diagnostics } from "../bindings/Diagnostics";
 import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
 import type { StreamPreviews } from "../bindings/StreamPreviews";
+import type { ServerId } from "../bindings/ServerId";
+import type { SimulatorDevice } from "../bindings/SimulatorDevice";
+import type { SimulatorFeed } from "../bindings/SimulatorFeed";
 import type { Metrics } from "../bindings/Metrics";
 import type { MetricsQuery } from "../bindings/MetricsQuery";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
@@ -219,6 +222,18 @@ export interface Backend {
   ): Promise<EnvironmentInspection | null>;
   /** The stream's preview server, for the Design tab. */
   streamPreviews(streamId: StreamId, deviceId?: DeviceId): Promise<StreamPreviews>;
+  /** The simulator a server runs in: its screen and bezel. On this Mac only. */
+  simulatorDevice(streamId: StreamId, serverId: ServerId): Promise<SimulatorDevice>;
+  /**
+   * Streams a simulator's screen to `onFeed` while it changes, then a
+   * `stopped` feed if the screen stops coming on its own. Returns a detach token.
+   */
+  attachSimulator(
+    streamId: StreamId,
+    serverId: ServerId,
+    onFeed: (feed: SimulatorFeed) => void,
+  ): Promise<number>;
+  detachSimulator(token: number): Promise<void>;
   /**
    * Streams a terminal to `onEvent`: its scrollback first, then live output
    * (or the saved output and exit, if it has ended).
@@ -242,6 +257,8 @@ export interface Backend {
   pullRequestAvatar(url: string, deviceId?: DeviceId): Promise<string>;
   /** An https image in a pull request comment, fetched by the core, as a data URL. */
   commentImage(url: string, deviceId?: DeviceId): Promise<string>;
+  /** An image attached to an unsent message, by its absolute path, as a data URL. */
+  attachedImage(path: string, deviceId?: DeviceId): Promise<string>;
   /** Resolves a Markdown file link inside a session to a verified path in its worktree. */
   sessionFilePath(sessionId: SessionId, path: string, deviceId?: DeviceId): Promise<string>;
   /** One of the stream's context images (from `add_context_image`) as a data URL. */

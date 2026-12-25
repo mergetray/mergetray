@@ -72,6 +72,7 @@ const workingSession: SessionSummary = {
   turns: 1,
   pendingApprovals: 0,
   reviewed: false,
+  planning: false,
   session: {
     id: "session-1",
     streamId: "stream-1",

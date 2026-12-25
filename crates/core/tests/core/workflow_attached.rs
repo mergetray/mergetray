@@ -330,6 +330,35 @@ fn a_person_can_start_a_different_step_from_the_workflow_graph() {
     assert!(!run(&h, stream).steps.last().unwrap().automatic);
 }
 
+/// The header asks to reopen the pull request, so its one primary button opens
+/// it, not a workflow step that's refused while it's closed.
+fn leads_with_the_closed_pull_request(
+    h: &Harness,
+    stream: StreamId,
+    pull: &mergetray_core::pulls::PullRequest,
+) {
+    let detail = h.detail(stream);
+    assert_eq!(detail.summary.readiness.rule, RuleId::WorkflowStopped);
+    let actions = detail.attached_workflow.actions;
+    let primary: Vec<_> = actions
+        .iter()
+        .filter(|action| action.primary)
+        .map(|action| action.action.clone())
+        .collect();
+    assert_eq!(
+        primary,
+        [mergetray_core::readiness::CallToAction::OpenPullRequest {
+            number: pull.snapshot.number,
+            url: pull.snapshot.url.clone(),
+        }],
+        "{actions:#?}"
+    );
+    assert!(
+        actions.first().is_some_and(|action| action.primary),
+        "{actions:#?}"
+    );
+}
+
 #[test]
 fn a_close_outside_mergetray_stops_the_step_and_asks() {
     let h = harness();
@@ -359,6 +388,7 @@ fn a_close_outside_mergetray_stops_the_step_and_asks() {
     assert_eq!(asking.state(), State::NeedsYou);
     assert!(asking.detail().unwrap().contains("closed"));
     assert_eq!(asking.steps.len(), 2, "Planning and one build step");
+    leads_with_the_closed_pull_request(&h, stream, &pull);
 
     // Continuing can't restart work on a closed PR.
     assert!(choose(&h, &asking, start()).is_err());
@@ -375,10 +405,7 @@ fn a_close_outside_mergetray_stops_the_step_and_asks() {
     let asking = run(&h, stream);
     assert_eq!(asking.state(), State::NeedsYou);
     assert!(asking.detail().unwrap().contains("closed"));
-    assert_eq!(
-        h.detail(stream).summary.readiness.rule,
-        RuleId::WorkflowStopped
-    );
+    leads_with_the_closed_pull_request(&h, stream, &pull);
 
     // Stopping it while it asks doesn't make it ask again.
     let _stopped = h
@@ -398,6 +425,338 @@ fn a_close_outside_mergetray_stops_the_step_and_asks() {
         h.detail(stream).summary.readiness.rule,
         RuleId::WorkflowStopped
     );
+}
+
+/// Planning, Build, then a pull request stage whose “Comments, checks and
+/// merging” step leads a closed pull request to an end that archives.
+fn with_closed_exit(h: &Harness, repo: RepositoryId) -> WorkflowId {
+    let end = |id: &str, resolve_stream, starts_stage| {
+        let body = NodeBody::End {
+            outcome: EndOutcome::Succeeded,
+            resolve_stream,
+            handoff: None,
+        };
+        placed(plain(id, body), Stage::Done, starts_stage, true)
+    };
+    let respond = NodeBody::YourTurn {
+        task: PersonTask::RespondToPullRequest,
+    };
+    let steps = vec![
+        planning(),
+        agent("build", "reply built", Stage::Build, true, false),
+        agent("pr-fix", "hang", Stage::PullRequest, false, false),
+        placed(plain("respond", respond), Stage::PullRequest, true, false),
+        end("end", false, true),
+        end("archived", true, false),
+    ];
+    let edges = vec![
+        edge("planning", "build", "build"),
+        edge("build", "next", "pr-fix"),
+        edge("pr-fix", "next", "respond"),
+        edge("respond", "merged", "end"),
+        edge("respond", "closed", "archived"),
+    ];
+    approved(h, repo, (steps, edges))
+}
+
+#[test]
+fn a_connected_closed_port_ends_the_run_and_a_reopen_brings_it_back() {
+    let h = harness();
+    let fixture = h.register_clone("attached-closed-exit");
+    let repo = fixture.repository;
+    let workflow = with_closed_exit(&h, repo);
+    let attention = |stream| h.detail(stream).summary.stream.attention;
+    let archived = |run: &StreamRun| {
+        run.state() == State::Finished
+            && run.cursor.as_deref() == Some("archived")
+            && run.detail() == Some("The pull request was closed without merging.")
+    };
+
+    let stream = h.create("Closed at the pull request", Some(repo), None);
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let pull = h.open_pr(stream, "Closed at the pull request").unwrap();
+    pass(&h);
+    assert_eq!(run(&h, stream).cursor.as_deref(), Some("respond"));
+
+    // Closing follows Closed to the end, which archives the stream.
+    set_pr(&h, &pull, PullRequestState::Closed);
+    until(&h, stream, "the closed exit", archived);
+    let ended = run(&h, stream);
+    assert_eq!(attention(stream), Attention::Done);
+
+    // Reopening the pull request brings the stream and its workflow back.
+    set_pr(&h, &pull, PullRequestState::Open);
+    pass(&h);
+    assert_eq!(attention(stream), Attention::Active);
+    let resumed = run(&h, stream);
+    assert_ne!(resumed.id, ended.id);
+    assert_eq!(resumed.workflow_id, workflow);
+    assert_eq!(
+        (resumed.cursor.as_deref(), resumed.state(), resumed.detail()),
+        (Some("respond"), State::NeedsYou, None)
+    );
+
+    // Reactivating the stream while the pull request is still closed
+    // doesn't attach the workflow again, as after a merge.
+    set_pr(&h, &pull, PullRequestState::Closed);
+    until(&h, stream, "the closed exit again", archived);
+    let ended = run(&h, stream);
+    set_attention(&h, stream, AttentionChange::Active);
+    pass(&h);
+    assert_eq!(run(&h, stream).id, ended.id);
+
+    // A step running elsewhere in the Pull request stage is stopped, and the
+    // run leaves through the stage's Closed port.
+    let stream = h.create("Closed during a fix", Some(repo), None);
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let pull = h.open_pr(stream, "Closed during a fix").unwrap();
+    pass(&h);
+    let at_respond = run(&h, stream);
+    let fix = Choice::Move {
+        node_id: "pr-fix".to_owned(),
+        agent: Some(StepAgent::default()),
+        start: true,
+    };
+    choose(&h, &at_respond, fix).unwrap();
+    let session = working(&h, stream, "pr-fix");
+    set_pr(&h, &pull, PullRequestState::Closed);
+    until(&h, stream, "the closed exit during a fix", archived);
+    let _stopped = h.wait_for_state(session, SessionState::Interrupted);
+    let fixing = run(&h, stream);
+    let step = fixing
+        .steps
+        .iter()
+        .rfind(|step| step.node_id == "pr-fix")
+        .unwrap();
+    assert_eq!(step.status, Step::Interrupted);
+    assert_eq!(attention(stream), Attention::Done);
+}
+
+/// A run its pull request's Closed port ended, at `end`.
+fn closed_at(end: &'static str) -> impl Fn(&StreamRun) -> bool {
+    move |run| {
+        run.state() == State::Finished
+            && run.cursor.as_deref() == Some(end)
+            && run.detail() == Some("The pull request was closed without merging.")
+    }
+}
+
+/// Planning, Build, then a pull request stage that starts at “Update the
+/// pull request”, whose Closed port leads to an end that leaves the stream
+/// open.
+fn with_update_closed_exit(h: &Harness, repo: RepositoryId) -> WorkflowId {
+    let end = |id: &str, starts_stage| {
+        let body = NodeBody::End {
+            outcome: EndOutcome::Succeeded,
+            resolve_stream: false,
+            handoff: None,
+        };
+        placed(plain(id, body), Stage::Done, starts_stage, true)
+    };
+    let update = NodeBody::YourTurn {
+        task: PersonTask::UpdatePullRequest,
+    };
+    let respond = NodeBody::YourTurn {
+        task: PersonTask::RespondToPullRequest,
+    };
+    let steps = vec![
+        planning(),
+        agent("build", "reply built", Stage::Build, true, false),
+        placed(plain("update", update), Stage::PullRequest, true, false),
+        placed(plain("respond", respond), Stage::PullRequest, false, false),
+        end("end", true),
+        end("abandoned", false),
+    ];
+    let edges = vec![
+        edge("planning", "build", "build"),
+        edge("build", "next", "update"),
+        edge("update", "next", "respond"),
+        edge("respond", "merged", "end"),
+        edge("update", "closed", "abandoned"),
+    ];
+    approved(h, repo, (steps, edges))
+}
+
+#[test]
+fn update_the_pull_request_can_leave_through_closed_without_archiving() {
+    let h = harness();
+    let fixture = h.register_clone("attached-update-closed-exit");
+    let repo = fixture.repository;
+    let workflow = with_update_closed_exit(&h, repo);
+    let attention = |stream| h.detail(stream).summary.stream.attention;
+    let attention_changes = |stream| {
+        pulls::event_kinds(&h, stream)
+            .iter()
+            .filter(|kind| *kind == "attention_changed")
+            .count()
+    };
+
+    let stream = h.create("Closed while updating", Some(repo), None);
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let pull = h.open_pr(stream, "Closed while updating").unwrap();
+    pass(&h);
+    assert_eq!(run(&h, stream).cursor.as_deref(), Some("update"));
+
+    // Closing follows the update step's Closed port to an end that doesn't
+    // resolve the stream, so the run finishes and the stream stays active.
+    set_pr(&h, &pull, PullRequestState::Closed);
+    until(
+        &h,
+        stream,
+        "the update step's closed exit",
+        closed_at("abandoned"),
+    );
+    let ended = run(&h, stream);
+    assert_eq!(attention(stream), Attention::Active);
+    let changes = attention_changes(stream);
+
+    // Reopening brings the workflow back without touching the stream.
+    set_pr(&h, &pull, PullRequestState::Open);
+    pass(&h);
+    assert_eq!(attention(stream), Attention::Active);
+    assert_eq!(attention_changes(stream), changes);
+    let resumed = run(&h, stream);
+    assert_ne!(resumed.id, ended.id);
+    assert_eq!(resumed.workflow_id, workflow);
+    assert_eq!(
+        (resumed.cursor.as_deref(), resumed.state(), resumed.detail()),
+        (Some("update"), State::NeedsYou, None)
+    );
+}
+
+#[test]
+fn a_stream_archived_by_a_closed_exit_comes_back_for_a_new_pull_request() {
+    let h = harness();
+    let fixture = h.register_clone("attached-closed-exit-new-pr");
+    let repo = fixture.repository;
+    let workflow = with_closed_exit(&h, repo);
+    let attention = |stream| h.detail(stream).summary.stream.attention;
+
+    let stream = h.create("Closed, then tried again", Some(repo), None);
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let branch = h.environment(stream).branch;
+    let first = h.open_pr(stream, "First try").unwrap();
+    pass(&h);
+    set_pr(&h, &first, PullRequestState::Closed);
+    until(&h, stream, "the closed exit", closed_at("archived"));
+    let ended = run(&h, stream);
+    assert_eq!(attention(stream), Attention::Done);
+
+    // A second pull request from the same branch replaces the closed one,
+    // and brings back the stream with its workflow, not just the run.
+    let second = h
+        .github
+        .add_pull_request(&branch, "main", "Second try", false);
+    let _attached = h
+        .dispatch(Action::AttachPullRequest {
+            stream_id: stream,
+            number: Some(second),
+        })
+        .unwrap();
+    assert_eq!(attention(stream), Attention::Active);
+    let resumed = run(&h, stream);
+    assert_ne!(resumed.id, ended.id);
+    assert_eq!(resumed.workflow_id, workflow);
+    assert_eq!(
+        (resumed.cursor.as_deref(), resumed.state()),
+        (Some("respond"), State::NeedsYou)
+    );
+}
+
+#[test]
+fn a_reopened_pull_request_brings_the_stream_back_even_if_its_workflow_is_gone() {
+    let h = harness();
+    let fixture = h.register_clone("attached-closed-exit-archived-workflow");
+    let repo = fixture.repository;
+    let workflow = with_closed_exit(&h, repo);
+    let attention = |stream| h.detail(stream).summary.stream.attention;
+
+    let stream = h.create("Closed, workflow archived", Some(repo), None);
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let pull = h.open_pr(stream, "Closed, workflow archived").unwrap();
+    pass(&h);
+    set_pr(&h, &pull, PullRequestState::Closed);
+    until(&h, stream, "the closed exit", closed_at("archived"));
+    let ended = run(&h, stream);
+    assert_eq!(attention(stream), Attention::Done);
+
+    // With its workflow archived, the repository's default takes its place,
+    // and the stream still comes back for the reopened pull request.
+    let _archived = h
+        .dispatch(Action::ArchiveWorkflow {
+            workflow_id: workflow,
+        })
+        .unwrap();
+    set_pr(&h, &pull, PullRequestState::Open);
+    pass(&h);
+    assert_eq!(attention(stream), Attention::Active);
+    let attached = run(&h, stream);
+    assert_ne!(attached.id, ended.id);
+    assert_ne!(attached.workflow_id, workflow);
+    assert_ne!(attached.state(), State::Finished);
+}
+
+#[test]
+fn a_stream_archived_again_after_its_pull_request_reopened_stays_archived() {
+    let h = harness();
+    let fixture = h.register_clone("attached-closed-exit-archived-again");
+    let repo = fixture.repository;
+    let workflow = with_closed_exit(&h, repo);
+    // A default with no Pull request stage, so the reopened pull request
+    // gets no run at all.
+    let no_pull_request_stage = approved(
+        &h,
+        repo,
+        line(vec![agent(
+            "my-build",
+            "reply built",
+            Stage::Build,
+            true,
+            false,
+        )]),
+    );
+    let _default = h
+        .dispatch(Action::SetRepositoryWorkflow {
+            repository_id: repo,
+            workflow_id: no_pull_request_stage,
+            kind: mergetray_core::workflows::RepositoryWorkflowKind::OwnStreams,
+        })
+        .unwrap();
+    let attention = |stream| h.detail(stream).summary.stream.attention;
+
+    let stream = h.create("Archived again", Some(repo), None);
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let pull = h.open_pr(stream, "Archived again").unwrap();
+    pass(&h);
+    set_pr(&h, &pull, PullRequestState::Closed);
+    until(&h, stream, "the closed exit", closed_at("archived"));
+    let ended = run(&h, stream);
+    let _archived = h
+        .dispatch(Action::ArchiveWorkflow {
+            workflow_id: workflow,
+        })
+        .unwrap();
+
+    // The reopening brings the stream back, though no run comes with it.
+    set_pr(&h, &pull, PullRequestState::Open);
+    pass(&h);
+    assert_eq!(attention(stream), Attention::Active);
+    assert_eq!(run(&h, stream).id, ended.id);
+
+    // Archived again while the pull request is open, it stays archived
+    // however often the pull request is refreshed, and gets no run.
+    set_attention(&h, stream, AttentionChange::Done);
+    set_pr(&h, &pull, PullRequestState::Open);
+    let _report = h.core.sync_pull_requests();
+    pass(&h);
+    assert_eq!(attention(stream), Attention::Done);
+    assert_eq!(run(&h, stream).id, ended.id);
 }
 
 #[test]
@@ -432,6 +791,92 @@ fn a_restart_never_repeats_an_agent_step_on_its_own() {
     assert_eq!(run(&h, stream).id, interrupted.id);
     assert!(choose(&h, &interrupted, start()).is_err());
     assert_eq!(visits(&run(&h, stream), "build"), 2);
+}
+
+/// A step MergeTray stopped offers to run it again, never to skip past it:
+/// a person who's done with the work archives the stream.
+#[test]
+fn a_stopped_step_offers_only_to_run_it_again() {
+    let mut h = harness();
+    let database = h.worktrees.path().join("attached-no-move-on.sqlite");
+    tasks::reopen(&mut h, &database);
+    let fixture = h.register_clone("attached-no-move-on");
+    let repo = fixture.repository;
+    let stream = h.create("Restart mid-build", Some(repo), None);
+    let workflow = approved(
+        &h,
+        repo,
+        line(vec![
+            agent("build", "hang", Stage::Build, true, true),
+            agent("respond", "reply fixed", Stage::PullRequest, true, false),
+        ]),
+    );
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    let session = working(&h, stream, "build");
+
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    let interrupted = run(&h, stream);
+    assert_eq!(interrupted.steps.last().unwrap().status, Step::Interrupted);
+    let detail = interrupted.detail().unwrap();
+    assert!(detail.ends_with("then run it again."), "{detail}");
+
+    let actions = h.detail(stream).attached_workflow.actions;
+    let labels: Vec<_> = actions.iter().map(|action| action.label.as_str()).collect();
+    assert!(
+        labels.iter().any(|label| label.ends_with(" again")),
+        "{labels:?}"
+    );
+    assert!(!labels.contains(&"Move on"), "{labels:?}");
+    assert!(
+        !actions.iter().any(|action| action.id.ends_with(":skip")),
+        "{labels:?}"
+    );
+
+    // The agent left changes behind. The stopped step still speaks for the
+    // stream, not "Review changes before creating a pull request", even
+    // after another restart.
+    let (environment, _) = h.ensure(stream).unwrap();
+    std::fs::write(
+        Path::new(&environment.path).join("partial.txt"),
+        "half done",
+    )
+    .unwrap();
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::WorkflowStopped
+    );
+
+    // Continuing the stopped step's session hands it to the person. When
+    // that session is stopped too, its work isn't ready for review: the
+    // interrupted session is next, not "Review changes before creating a
+    // pull request".
+    let _sent = h.follow_up(session, "hang").unwrap();
+    tasks::reopen(&mut h, &database);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    let readiness = h.detail(stream).summary.readiness;
+    assert_eq!(readiness.rule, RuleId::SessionInterrupted, "{readiness:#?}");
+    assert!(
+        !readiness
+            .explanation
+            .candidates
+            .iter()
+            .any(|candidate| candidate.rule == RuleId::LocalReviewAvailable),
+        "{readiness:#?}"
+    );
 }
 
 #[test]
@@ -675,6 +1120,7 @@ fn automatic_steps_cannot_reach_past_their_worktree() {
             parent_id: Some(stream),
             source: None,
             local_checkout: false,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
         },
         Action::StartStreamWork {
             approval_level: None,
@@ -1299,6 +1745,8 @@ fn step_session_from_reuses_planning_and_earlier_step_sessions() {
             model: None,
             effort: None,
             approval_level: None,
+            prompt: String::new(),
+            files: Vec::new(),
         })
         .unwrap()
     else {

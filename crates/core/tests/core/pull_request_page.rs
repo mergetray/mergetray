@@ -141,6 +141,7 @@ fn updating_commits_what_is_here_and_pushes_it_to_the_pull_request() {
             stream_id: stream,
             title: " ".to_owned(),
             body: String::new(),
+            reply_comment_ids: Vec::new(),
         })
         .unwrap_err(),
     );
@@ -151,6 +152,7 @@ fn updating_commits_what_is_here_and_pushes_it_to_the_pull_request() {
             stream_id: stream,
             title: "Address review".to_owned(),
             body: "Trim saved carts.".to_owned(),
+            reply_comment_ids: Vec::new(),
         })
         .unwrap();
     assert_eq!(git_output(worktree, &["status", "--porcelain"]), "");
@@ -186,6 +188,7 @@ fn updating_commits_what_is_here_and_pushes_it_to_the_pull_request() {
             stream_id: stream,
             title: String::new(),
             body: String::new(),
+            reply_comment_ids: Vec::new(),
         })
         .unwrap();
     let remote = git_output(worktree, &["ls-remote", "origin", &environment.branch]);
@@ -204,6 +207,7 @@ fn updating_commits_what_is_here_and_pushes_it_to_the_pull_request() {
             stream_id: stream,
             title: "Nothing".to_owned(),
             body: String::new(),
+            reply_comment_ids: Vec::new(),
         })
         .unwrap_err(),
     );

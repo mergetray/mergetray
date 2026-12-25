@@ -37,6 +37,8 @@ import type { RemotePairTarget } from "../bindings/RemotePairTarget";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { ReviewCommentId } from "../bindings/ReviewCommentId";
+import type { ServerId } from "../bindings/ServerId";
+import type { SimulatorInput } from "../bindings/SimulatorInput";
 import type { SessionDetail } from "../bindings/SessionDetail";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionProvider } from "../bindings/SessionProvider";
@@ -275,7 +277,7 @@ function recordActionOutcome(
   } else if (outcome.type === "terminal_opened" || outcome.type === "terminal_closed") {
     if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
     if (setMapEntry(registry.terminals, outcome.terminal.id, deviceId)) changed = true;
-  } else if (outcome.type === "pull_request_recorded") {
+  } else if (outcome.type === "pull_request_recorded" || outcome.type === "pull_request_updated") {
     if (setMapEntry(registry.streams, outcome.stream.id, deviceId)) changed = true;
     if (setMapEntry(registry.pullRequests, outcome.pullRequest.id, deviceId)) changed = true;
   } else if (outcome.type === "review_comments_changed") {
@@ -470,6 +472,8 @@ export const queryKeys = {
     withDeviceKey(["session-image", id, href] as const, deviceId),
   pullRequestAvatar: (url: string | null, deviceId?: DeviceId) =>
     withDeviceKey(["pull-request-avatar", url] as const, deviceId),
+  attachedImage: (path: string, deviceId?: DeviceId) =>
+    withDeviceKey(["attached-image", path] as const, deviceId),
   commentImage: (url: string, deviceId?: DeviceId) =>
     withDeviceKey(["comment-image", url] as const, deviceId),
   appUpdateStatus: ["app-update-status"] as const,
@@ -499,6 +503,8 @@ export const queryKeys = {
   environment: (id: StreamId, deviceId?: DeviceId) =>
     withDeviceKey(["environment", id] as const, deviceId),
   preview: (id: StreamId, deviceId?: DeviceId) => withDeviceKey(["preview", id] as const, deviceId),
+  simulatorDevice: (id: StreamId, serverId: ServerId, udid: string) =>
+    ["simulator-device", id, serverId, udid] as const,
   session: (id: SessionId, deviceId?: DeviceId) =>
     withDeviceKey(["session", id] as const, deviceId),
   models: (provider: SessionProvider, deviceId?: DeviceId) =>
@@ -692,6 +698,16 @@ function usePendingActions() {
   return useSyncExternalStore(pendingActions.subscribe, pendingActions.snapshot);
 }
 
+/**
+ * Whether a new Type is still saving for this stream, from any control. Saves
+ * can finish out of order, so only one runs at a time.
+ */
+export function useStreamKindSaving(streamId: StreamId): boolean {
+  return usePendingActions().some(
+    (action) => action.type === "set_stream_kind" && action.streamId === streamId,
+  );
+}
+
 /** Local-only stream list for local surfaces (Settings, Workflows, Action Log). */
 export function useLocalStreams() {
   const client = useQueryClient();
@@ -779,11 +795,10 @@ export function usePullRequests() {
   });
 }
 
-export function useOracleStream(enabled = true) {
+export function useOracleStream() {
   return useQuery({
     queryKey: queryKeys.oracleStream,
     queryFn: () => backend.oracleStream(),
-    enabled,
     refetchOnWindowFocus: "always",
   });
 }
@@ -951,6 +966,32 @@ export function useStreamPreviews(streamId: StreamId) {
   });
 }
 
+/**
+ * The simulator a stream's server runs in. Asked again when the window comes
+ * back, so installing AXe in a terminal turns tapping on.
+ */
+export function useSimulatorDevice(streamId: StreamId, serverId: ServerId, udid: string) {
+  return useQuery({
+    queryKey: queryKeys.simulatorDevice(streamId, serverId, udid),
+    queryFn: () => backend.simulatorDevice(streamId, serverId),
+    refetchOnWindowFocus: "always",
+  });
+}
+
+/**
+ * Taps and types in a stream's simulator. Each is an action like any other,
+ * but changes nothing views show, so it refreshes none of them and shows no
+ * progress; its caller shows failures. Inputs to one server go one at a
+ * time, in order, so Return can't land before the text typed ahead of it.
+ */
+export function useSimulatorInput(streamId: StreamId, serverId: ServerId) {
+  return useMutation({
+    scope: { id: `simulator-input:${streamId}:${serverId}` },
+    mutationFn: (input: SimulatorInput) =>
+      backend.dispatch({ type: "simulator_input", streamId, serverId, input }),
+  });
+}
+
 /** How often git-backed views re-read the worktree while they're open. */
 export const GIT_REFRESH_MS = 15_000;
 
@@ -987,20 +1028,52 @@ export function useStreamCode(streamId: StreamId, scope: CodeScope) {
   });
 }
 
-export function useSessionDetail(sessionId: SessionId) {
-  const client = useQueryClient();
-  const deviceId = useSessionDevice(sessionId);
-  return useQuery({
+/**
+ * A session's items are only ever added. One the cache has but a fetch lacks was
+ * heard live after the fetch read the transcript, so it stays: dropping it would
+ * take a reply off the screen until the next refresh.
+ */
+function withItemsHeardMeanwhile(
+  detail: SessionDetail,
+  cached: SessionDetail | undefined,
+): SessionDetail {
+  if (cached === undefined) return detail;
+  const read = new Set(detail.items.map((record) => record.itemId));
+  const heard = cached.items.filter((record) => !read.has(record.itemId));
+  return heard.length === 0 ? detail : { ...detail, items: [...detail.items, ...heard] };
+}
+
+function sessionDetailQuery(client: QueryClient, sessionId: SessionId, deviceId?: DeviceId) {
+  return {
     queryKey: queryKeys.session(sessionId, deviceId),
     queryFn: async () => {
-      const detail =
+      const read =
         deviceId === undefined
           ? await backend.sessionDetail(sessionId)
           : await backend.sessionDetail(sessionId, deviceId);
+      const detail = withItemsHeardMeanwhile(
+        read,
+        client.getQueryData<SessionDetail>(queryKeys.session(sessionId, deviceId)),
+      );
       recordSessionDetail(client, detail, deviceId);
       return detail;
     },
-  });
+  };
+}
+
+export function useSessionDetail(sessionId: SessionId) {
+  const client = useQueryClient();
+  const deviceId = useSessionDevice(sessionId);
+  return useQuery(sessionDetailQuery(client, sessionId, deviceId));
+}
+
+/** Loads a session on this device ahead of showing it, so its view opens complete. */
+export function useLoadSession(): (sessionId: SessionId) => Promise<void> {
+  const client = useQueryClient();
+  return async (sessionId) => {
+    // The view reports a failed load itself.
+    await client.query(sessionDetailQuery(client, sessionId)).catch(() => undefined);
+  };
 }
 
 /** Agents update themselves while the app runs, and their models change with them. */
@@ -1298,6 +1371,20 @@ export function useSessionImage(sessionId: SessionId | null, href: string, enabl
   });
 }
 
+/** An image attached to an unsent message, read from the stream's device. Read
+ * again each time it's attached, since the file can change on disk. */
+export function useAttachedImage(streamId: StreamId, path: string, enabled: boolean) {
+  const deviceId = useStreamDevice(streamId);
+  return useQuery({
+    queryKey: queryKeys.attachedImage(path, deviceId),
+    queryFn: () =>
+      deviceId === undefined ? backend.attachedImage(path) : backend.attachedImage(path, deviceId),
+    enabled,
+    retry: false,
+    staleTime: 0,
+  });
+}
+
 /** An image in a pull request comment, loaded by the core, as a data URL. */
 export const useCommentImage = (url: string, enabled: boolean, deviceId?: DeviceId) =>
   useQuery({
@@ -1385,6 +1472,7 @@ const NEVER_INVALIDATE_QUERIES = new Set<string>([
   queryKeys.sessionImage(null, "")[0],
   queryKeys.pullRequestAvatar(null)[0],
   queryKeys.commentImage("")[0],
+  queryKeys.attachedImage("")[0],
   "mermaid",
   queryKeys.sessionSuggestion("", undefined)[0],
   queryKeys.pullRequestDraft("")[0],
@@ -1511,6 +1599,7 @@ const WORKFLOW_VALIDATION_ACTIONS = new Set<Action["type"]>([
   "approve_workflow",
   "save_shared_node",
   "archive_shared_node",
+  "resolve_approval",
   "set_settings",
 ]);
 

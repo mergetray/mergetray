@@ -3,7 +3,7 @@
 
 use crate::time::Timestamp;
 
-use super::{ChecksState, Mergeability, PullRequestSnapshot};
+use super::{ChecksState, Mergeability};
 
 const SECOND: i64 = 1_000;
 const MINUTE: i64 = 60 * SECOND;
@@ -47,7 +47,8 @@ fn by_recency(heat: Heat, now: Timestamp) -> i64 {
 
 /// Milliseconds until an open pull request should be checked again.
 pub(crate) fn pull_request_interval(
-    snapshot: &PullRequestSnapshot,
+    checks_state: ChecksState,
+    mergeable: Mergeability,
     heat: Heat,
     now: Timestamp,
 ) -> i64 {
@@ -55,8 +56,7 @@ pub(crate) fn pull_request_interval(
         return FOCUSED;
     }
     // Things GitHub is still working out settle soon; watch them closely.
-    if snapshot.checks.state == ChecksState::Pending || snapshot.mergeable == Mergeability::Unknown
-    {
+    if checks_state == ChecksState::Pending || mergeable == Mergeability::Unknown {
         return HOT;
     }
     by_recency(heat, now)

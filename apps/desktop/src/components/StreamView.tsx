@@ -49,7 +49,10 @@ import type { ActionRecord } from "../bindings/ActionRecord";
 import type { Readiness } from "../bindings/Readiness";
 import type { RepositoryCommand } from "../bindings/RepositoryCommand";
 import type { StreamDetail } from "../bindings/StreamDetail";
+import type { SessionId } from "../bindings/SessionId";
 import type { StreamId } from "../bindings/StreamId";
+import type { StreamTab } from "../bindings/StreamTab";
+import type { StreamPlace } from "../bindings/StreamPlace";
 import type { StreamLink } from "../bindings/StreamLink";
 import { absoluteDate, actionLabel, relativeTime } from "../lib/format";
 import type { ReadSource } from "../bindings/ReadSource";
@@ -105,6 +108,13 @@ import { useLiveEdits } from "./useLiveEdits";
 import { WorkflowPicker } from "./WorkflowPicker";
 import { TextInput } from "./TextInput";
 
+export interface StreamOpening {
+  streamId: StreamId;
+  tab: StreamTab | null;
+  sessionId: SessionId | null;
+  seq: number;
+}
+
 interface StreamViewProps {
   /** The app's navigation controls, drawn at the left of the toolbar while the sidebar is hidden. */
   chrome: ReactNode;
@@ -112,6 +122,10 @@ interface StreamViewProps {
   onOpenWorkflowRun: (id: WorkflowId, runId: WorkflowRunId) => void;
   streamId: StreamId;
   destination?: ReadSource | ReadinessTarget | undefined;
+  /** A tool or session to show, asked for by a link or the Oracle; each `seq` applies once. */
+  opening?: StreamOpening | undefined;
+  /** The opening has been shown. */
+  onOpened?: () => void;
   onSelectStream: (id: StreamId) => void;
   /** Leaves immediately when attention hides the selection; returns a failure handler. */
   onLeaving: (
@@ -137,6 +151,16 @@ const TABS = [
   "activity",
 ] as const;
 const SESSIONS_TOOL = { value: "sessions", label: "Sessions" } as const;
+/** Tool names for opening one by request, before the stream's tools are drawn. */
+const TOOL_LABELS: Record<StreamTab, string> = {
+  sessions: "Sessions",
+  context: "Context",
+  design: "Design",
+  code: "Code",
+  "pull-request": "Pull Request",
+  workflow: "Workflow",
+  activity: "Activity",
+};
 const SOURCE_REFRESH_AFTER_MS = 60_000;
 const sessionSelections = new Map<StreamId, SessionSelection>();
 const terminalSelections = new Map<StreamId, DockedTerminal>();
@@ -163,6 +187,8 @@ export function StreamView(props: StreamViewProps) {
 function StreamViewContent({
   chrome,
   destination,
+  opening,
+  onOpened,
   streamId,
   onSelectStream,
   onLeaving,
@@ -430,6 +456,25 @@ function StreamViewContent({
     if (dock) revealToolTemporarily(dock, { value: "code", label: "Code" });
     selectTab("code");
   };
+  // A link or the Oracle asked for a tool or session: show it once the dock is ready.
+  const openRequested = useEffectEvent((request: StreamOpening) => {
+    if (request.sessionId !== null) {
+      showSessions();
+      setSelectedSession({ kind: "session", id: request.sessionId });
+    } else if (request.tab === "sessions") showSessions();
+    else if (request.tab === "code") showCode();
+    else if (request.tab !== null) {
+      if (dock) revealTool(dock, { value: request.tab, label: TOOL_LABELS[request.tab] });
+      selectTab(request.tab);
+    }
+  });
+  const openedSeq = useRef<number | null>(null);
+  useEffect(() => {
+    if (!dock || !opening || openedSeq.current === opening.seq) return;
+    openedSeq.current = opening.seq;
+    openRequested(opening);
+    onOpened?.();
+  }, [dock, opening, onOpened]);
   // The first edit while agents work brings up the Code tab to watch the code
   // being written, once: leaving it stays your choice until they've stopped
   // and their edits are shown. A stream opened at a destination keeps it
@@ -618,6 +663,7 @@ function StreamViewContent({
         setSelectedSession({ kind: "latest" });
         break;
       case "pull_request":
+      case "pull_request_comment":
         showSection(`pr-${target.number}`, "pull-request");
         break;
       case "pull_requests":
@@ -634,6 +680,20 @@ function StreamViewContent({
         setTargetEvent({ id: `comment-${target.linkId}-${target.commentId}` });
         break;
       case "nothing":
+        break;
+    }
+  };
+  const openPlace = (place: StreamPlace) => {
+    switch (place) {
+      case "code":
+        showCode();
+        break;
+      case "workflow":
+      case "activity":
+        setTab(place);
+        break;
+      case "worktree":
+        setWorktreeOpen(true);
         break;
     }
   };
@@ -1060,6 +1120,7 @@ function StreamViewContent({
               counts={data.summary.descendantCounts}
               actions={data.attachedWorkflow.actions}
               visibleSessionId={visibleApprovalSessionId}
+              onOpenPlace={openPlace}
             />
           </div>
         </div>

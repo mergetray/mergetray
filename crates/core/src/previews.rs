@@ -1,7 +1,8 @@
 //! A repository's servers, and running them in a stream for Design.
 //!
 //! A repository has a list of named servers: shell commands that serve a web
-//! page from a worktree. A person starts any of them in a stream terminal, and
+//! page from a worktree, or run an app in an iOS Simulator and say which one
+//! (`MERGETRAY_PREVIEW_SIMULATOR=<udid>`; see `crate::simulator`). A person starts any of them in a stream terminal, and
 //! several can run in one stream at once. Resource ownership and the
 //! discovered URL survive launcher exit and app restart until teardown
 //! succeeds. Browser navigation is independent of these resources.
@@ -144,8 +145,23 @@ pub enum ServerState {
     Starting { terminal_id: TerminalId },
     Running {
         terminal_id: TerminalId,
-        url: String,
+        target: PreviewTarget,
     },
+}
+
+/// What a running server shows in Design.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum PreviewTarget {
+    /// A web page, at the address the command printed.
+    Url { url: String },
+    /// An app in the iOS Simulator with this device id.
+    Simulator { udid: String },
 }
 
 /// A server and its state in one stream.
@@ -171,7 +187,7 @@ pub struct StreamPreviews {
 #[derive(Debug)]
 struct Served {
     terminal_id: TerminalId,
-    url: Option<String>,
+    target: Option<PreviewTarget>,
 }
 
 #[derive(Debug)]
@@ -183,6 +199,7 @@ struct OwnedPreview {
     teardown_command: String,
     cleanup_error: String,
     url: String,
+    simulator: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -224,7 +241,7 @@ impl PreviewClaim<'_> {
                 (stream_id, server_id),
                 Served {
                     terminal_id,
-                    url: None,
+                    target: None,
                 },
             );
         }
@@ -339,29 +356,35 @@ impl Core {
             return self.cleanup_required(owned);
         }
         let running = self.terminals.is_running(owned.terminal_id)?;
-        let (url, claimed) = {
+        let (target, claimed) = {
             let mut registry = self.previews.lock()?;
             let served = registry.served.entry(key).or_insert(Served {
                 terminal_id: owned.terminal_id,
-                url: None,
+                target: None,
             });
-            if !owned.url.is_empty() {
-                served.url = Some(owned.url.clone());
-            } else if served.url.is_none()
+            if !owned.simulator.is_empty() {
+                served.target = Some(PreviewTarget::Simulator {
+                    udid: owned.simulator.clone(),
+                });
+            } else if !owned.url.is_empty() {
+                served.target = Some(PreviewTarget::Url {
+                    url: owned.url.clone(),
+                });
+            } else if served.target.is_none()
                 && let Some(output) = self.terminals.scrollback(owned.terminal_id)?
             {
-                served.url = local_url(&output);
+                served.target = printed_target(&output).map(|(target, _explicit)| target);
             }
-            let url = served.url.clone();
+            let target = served.target.clone();
             (
-                url,
+                target,
                 registry.claimed.contains(&(stream_id, Some(server_id))),
             )
         };
-        if let Some(url) = url {
+        if let Some(target) = target {
             return Ok(ServerState::Running {
                 terminal_id: owned.terminal_id,
-                url,
+                target,
             });
         }
         if running || claimed {
@@ -735,10 +758,10 @@ impl Core {
         let action = Action::SavePreviewSetup { stream_id, setup };
         match self.dispatch(actor, action.clone()) {
             Err(CoreError::WorkflowApprovalRequired(_)) => {
-                let approval_id = self.request_workflow_change(session_id, &action)?;
+                let proposal = self.request_workflow_change(session_id, &action)?;
                 Ok(json!({
                     "status": "approval_required",
-                    "approvalId": approval_id,
+                    "approvalId": proposal.approval_id,
                     "saved": false,
                     "running": false,
                 }))
@@ -864,6 +887,53 @@ impl Core {
         Ok(claimed || !self.owned_previews(stream_id, None)?.is_empty())
     }
 
+    /// The simulator one of the stream's servers runs in, once it said so.
+    pub(crate) fn preview_simulator(
+        &self,
+        stream_id: StreamId,
+        server_id: ServerId,
+    ) -> Result<String, CoreError> {
+        let owned = self.owned_previews(stream_id, Some(server_id))?;
+        for preview in &owned {
+            if let Some(udid) = self.owned_simulator(preview)? {
+                return Ok(udid);
+            }
+        }
+        Err(CoreError::invalid(
+            "This server isn't running in a simulator.",
+        ))
+    }
+
+    /// The simulator a preview runs in: as saved, or as its output says
+    /// before the output is saved.
+    fn owned_simulator(&self, owned: &OwnedPreview) -> Result<Option<String>, CoreError> {
+        if !owned.cleanup_error.is_empty() {
+            return Ok(None);
+        }
+        if !owned.simulator.is_empty() {
+            return Ok(Some(owned.simulator.clone()));
+        }
+        Ok(self
+            .terminals
+            .scrollback(owned.terminal_id)?
+            .and_then(|output| printed_simulator(&output)))
+    }
+
+    /// The first of the stream's servers that runs in a simulator, and its device.
+    pub(crate) fn stream_simulator(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(ServerId, String), CoreError> {
+        for owned in self.owned_previews(stream_id, None)? {
+            if let Some(udid) = self.owned_simulator(&owned)? {
+                return Ok((owned.server_id, udid));
+            }
+        }
+        Err(CoreError::invalid(
+            "No server is running in a simulator in this stream. Start the app's server in Design first.",
+        ))
+    }
+
     /// What the stream owns: one server's preview, or with `None` all of them.
     fn owned_previews(
         &self,
@@ -872,7 +942,7 @@ impl Core {
     ) -> Result<Vec<OwnedPreview>, CoreError> {
         let conn = self.lock()?;
         let mut statement = conn.prepare_cached(
-            "SELECT p.server_id, p.terminal_id, p.cwd, p.branch, p.teardown_command, p.cleanup_error, p.url
+            "SELECT p.server_id, p.terminal_id, p.cwd, p.branch, p.teardown_command, p.cleanup_error, p.url, p.simulator
              FROM stream_previews p
              LEFT JOIN repository_servers s ON s.id = p.server_id
              WHERE p.stream_id = ?1 AND (?2 IS NULL OR p.server_id = ?2)
@@ -887,6 +957,7 @@ impl Core {
                 teardown_command: row.get(4)?,
                 cleanup_error: row.get(5)?,
                 url: row.get(6)?,
+                simulator: row.get(7)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1211,13 +1282,25 @@ fn setup_prompt(repository: &Repository, servers: &[RepositoryServer]) -> String
         "Set up the Design tab servers for {repository}\n\n\
 Work out how to serve this repository as local web previews from a fresh worktree. Don't edit tracked files, commit, push, or run the servers.\n\n\
 List every independently runnable web page it has (for example a web app and a docs site), each as a server with a short name a person would recognize (\"Web app\", \"Docs\"). For each, choose one shell command (run from the worktree root) that installs missing dependencies, prefers a web-only mode over desktop/native, avoids fixed-port collisions across worktrees and with the other servers, and prints a localhost URL (or `MERGETRAY_PREVIEW_URL=<url>`). If it starts containers or background resources, also provide an idempotent `teardownCommand` scoped with `MERGETRAY_STREAM_ID`. Commands and teardowns receive `MERGETRAY_STREAM_ID`, `MERGETRAY_BRANCH`, and `MERGETRAY_SERVER` (the server's name).{current}\n\n\
-Call `save_preview_command` with `servers` to submit them for the person's approval (or `unavailableReason` if this repo has no web page), then summarize your choice in one line."
+{IOS_SERVERS}\n\n\
+Call `save_preview_command` with `servers` to submit them for the person's approval (or `unavailableReason` if it has neither a web page nor an iOS app), then summarize your choice in one line."
     )
 }
 
+/// How the setup agent writes a server for an iOS app, which Design shows in
+/// a simulator of the stream's own.
+const IOS_SERVERS: &str = "If the repository is an iOS app (an Xcode project or workspace, or a Swift package with an iOS app target) and has no web mode, its server runs it in an iOS Simulator instead. Its command, in order:\n\
+1. Picks a base device type (the newest available iPhone from `xcrun simctl list devicetypes`) and reuses the device named `MergeTray $MERGETRAY_STREAM_ID` (`xcrun simctl list devices -j`), or else makes it with `xcrun simctl create \"MergeTray $MERGETRAY_STREAM_ID\" <device type>`.\n\
+2. Boots it (`xcrun simctl bootstatus <udid> -b`), without opening Simulator.app.\n\
+3. Builds the scheme with `xcodebuild -scheme <scheme> -destination id=<udid> -derivedDataPath \"$HOME/Library/Developer/Xcode/DerivedData/MergeTray-$MERGETRAY_STREAM_ID\" CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build`, so streams don't share build products, nothing lands in the worktree, and no signing team is needed.\n\
+4. Installs and launches the built `.app` (`xcrun simctl install <udid> <app>`, then `xcrun simctl launch <udid> <bundle id>`).\n\
+5. Prints `MERGETRAY_PREVIEW_SIMULATOR=<udid>` on a line of its own, then stays running (for example `exec tail -f /dev/null`), so Stop ends it.\n\
+Its `teardownCommand` shuts down and deletes that stream's device and removes that derived data folder (`xcrun simctl shutdown <udid>; xcrun simctl delete <udid>; rm -rf <folder>`), finding the device by the same name and succeeding when it's already gone. Design shows the screen in a device frame, and a person taps and types on it with AXe.";
+
 /// Prefer an explicit `MERGETRAY_PREVIEW_URL` marker, then the first local
 /// web address. Remove terminal escapes before parsing colored server output.
-pub(crate) fn local_url(output: &[u8]) -> Option<String> {
+#[cfg(test)]
+fn local_url(output: &[u8]) -> Option<String> {
     printed_address(output).map(|(url, _explicit)| url)
 }
 
@@ -1258,9 +1341,93 @@ fn printed_web_address(text: &str, explicit: bool) -> Option<String> {
     Some(url.into())
 }
 
-/// Persist URL observations alongside terminal output, never from a query.
-/// Explicit markers can supersede an earlier best-effort localhost guess.
-pub(crate) fn observe_url(
+/// The simulator a server named with `MERGETRAY_PREVIEW_SIMULATOR=<udid>`,
+/// as an upper-case device id. Anything that isn't a device id is ignored.
+pub(crate) fn printed_simulator(output: &[u8]) -> Option<String> {
+    let text = strip_escapes(output);
+    text.match_indices(SIMULATOR_MARKER)
+        .filter_map(|(start, marker)| text.get(start + marker.len()..))
+        .find_map(|rest| {
+            let id = rest.get(..36)?;
+            let parsed = uuid::Uuid::try_parse(id).ok()?;
+            // Only the hyphenated form simctl prints, ended by a line break or space.
+            let ended = rest
+                .get(36..)
+                .and_then(|after| after.chars().next())
+                .is_none_or(|next| next.is_whitespace() || next.is_control());
+            (ended && parsed.hyphenated().to_string().eq_ignore_ascii_case(id))
+                .then(|| id.to_ascii_uppercase())
+        })
+}
+
+/// What the output says to show: a named simulator wins over any address.
+fn printed_target(output: &[u8]) -> Option<(PreviewTarget, bool)> {
+    printed_simulator(output)
+        .map(|udid| (PreviewTarget::Simulator { udid }, true))
+        .or_else(|| {
+            printed_address(output).map(|(url, explicit)| (PreviewTarget::Url { url }, explicit))
+        })
+}
+
+const SIMULATOR_MARKER: &str = "MERGETRAY_PREVIEW_SIMULATOR=";
+
+/// Persist what a server's output says to show alongside terminal output,
+/// never from a query: a simulator it names, or else its address. Explicit
+/// markers can supersede an earlier best-effort localhost guess.
+pub(crate) fn observe_target(
+    conn: &rusqlite::Connection,
+    terminal_id: TerminalId,
+    output: &[u8],
+    at: Timestamp,
+) -> Result<bool, CoreError> {
+    let simulator = match printed_simulator(output) {
+        Some(udid) => observe_simulator(conn, terminal_id, &udid, at)?,
+        None => false,
+    };
+    Ok(observe_url(conn, terminal_id, output, at)? || simulator)
+}
+
+fn observe_simulator(
+    conn: &rusqlite::Connection,
+    terminal_id: TerminalId,
+    udid: &str,
+    at: Timestamp,
+) -> Result<bool, CoreError> {
+    let Some(stream_id) = conn
+        .query_row(
+            "SELECT stream_id FROM stream_previews WHERE terminal_id = ?1 LIMIT 1",
+            [terminal_id],
+            |row| row.get::<_, StreamId>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let changed = conn.execute(
+        "UPDATE stream_previews SET simulator = ?2 WHERE terminal_id = ?1 AND simulator <> ?2",
+        params![terminal_id, udid],
+    )? > 0;
+    if changed {
+        let stream = crate::db::require_stream(conn, stream_id)?;
+        crate::db::insert_event(
+            conn,
+            &Event {
+                id: EventId::generate(),
+                stream_id: Some(stream_id),
+                repository_id: stream.repository_id,
+                action_id: None,
+                payload: EventPayload::PreviewSimulatorDiscovered {
+                    udid: udid.to_owned(),
+                },
+                occurred_at: at,
+            },
+        )?;
+    }
+    Ok(changed)
+}
+
+/// Persist URL observations alongside terminal output.
+fn observe_url(
     conn: &rusqlite::Connection,
     terminal_id: TerminalId,
     output: &[u8],
@@ -1335,7 +1502,7 @@ fn strip_escapes(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::local_url;
+    use super::{local_url, printed_simulator};
 
     fn url(output: &str) -> Option<String> {
         local_url(output.as_bytes())
@@ -1354,5 +1521,33 @@ mod tests {
             Some("http://branch-123.localhost:49173/app".to_owned())
         );
         assert_eq!(url("MERGETRAY_PREVIEW_URL=javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn a_simulator_marker_names_a_device_id_and_nothing_else() {
+        let simulator = |output: &str| printed_simulator(output.as_bytes());
+        let udid = "E1039FEF-E91E-4C49-B9CE-F97853ADC18D";
+        assert_eq!(
+            simulator(&format!(
+                "Booting…\n\x1b[1mMERGETRAY_PREVIEW_SIMULATOR={udid}\x1b[0m\n"
+            )),
+            Some(udid.to_owned())
+        );
+        assert_eq!(
+            simulator(&format!(
+                "MERGETRAY_PREVIEW_SIMULATOR={}",
+                udid.to_lowercase()
+            )),
+            Some(udid.to_owned())
+        );
+        assert_eq!(simulator("MERGETRAY_PREVIEW_SIMULATOR=booted"), None);
+        assert_eq!(
+            simulator(&format!("MERGETRAY_PREVIEW_SIMULATOR={udid}; rm -rf /")),
+            None
+        );
+        assert_eq!(
+            simulator("MERGETRAY_PREVIEW_SIMULATOR=E1039FEFE91E4C49B9CEF97853ADC18D0000"),
+            None
+        );
     }
 }

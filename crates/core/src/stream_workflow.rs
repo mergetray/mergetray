@@ -156,6 +156,17 @@ pub(crate) fn stored_decision(
     Ok(stored(conn, stream_id)?.map(|(instance, _)| instance.stage))
 }
 
+/// Why nothing builds an Issue stream.
+pub(crate) const ISSUES_PLAN: &str = "Issue streams plan; create a Delivery sub-stream to build";
+
+/// Refuses to move an Issue stream out of Planning: it never builds.
+pub(crate) fn refuse_building_an_issue(stream: &Stream, stage: Stage) -> Result<(), CoreError> {
+    if stream.kind == crate::domain::StreamKind::Issue && stage != Stage::Planning {
+        return Err(CoreError::invalid(ISSUES_PLAN));
+    }
+    Ok(())
+}
+
 /// Saves the stage an attached workflow is at, where the Workflow tab keeps
 /// its own. Steps that settle without a person's action pass no action.
 pub(crate) fn write_workflow_decision(
@@ -165,6 +176,7 @@ pub(crate) fn write_workflow_decision(
     stage: Stage,
     now: Timestamp,
 ) -> Result<(), CoreError> {
+    refuse_building_an_issue(stream, stage)?;
     let attached = stored(tx, stream.id)?.is_none();
     let _rows = tx.execute(
         "INSERT INTO stream_workflows (stream_id, template, stage, head) VALUES (?1, ?2, ?3, NULL)
@@ -249,6 +261,10 @@ pub(crate) fn observe_build_started(
         return Ok(());
     }
     let stream = db::require_stream(conn, stream_id)?;
+    // An Issue stays in Planning whatever its sessions do.
+    if stream.kind == crate::domain::StreamKind::Issue {
+        return Ok(());
+    }
     let _rows = conn.execute(
         "UPDATE stream_workflows SET template = ?2, stage = ?3, head = NULL
          WHERE stream_id = ?1",
@@ -805,6 +821,7 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         let now = self.now();
         self.commit(id, |tx| {
+            refuse_building_an_issue(&db::require_stream(tx, stream_id)?, Stage::Implement)?;
             let started = crate::workflows::attached::start_building(
                 tx,
                 stream_id,
@@ -848,6 +865,7 @@ impl Core {
                 .is_some_and(|code| code.has_commits || code.dirty);
         self.commit(id, |tx| {
             let stream = db::require_stream(tx, stream_id)?;
+            refuse_building_an_issue(&stream, stage)?;
             let previous = stored(tx, stream_id)?;
             let pull = crate::pulls::store::for_stream(tx, stream_id)?;
             let pr = pull.as_ref().map(|pull| &pull.snapshot);

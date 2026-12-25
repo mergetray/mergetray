@@ -19,6 +19,10 @@ const empty: SessionDraft = { draft: "", files: [], choice: null };
 // Editing state survives navigation for the lifetime of this app window.
 const drafts = new Map<string, SessionDraft>();
 
+export function readSessionDraft(key: string): SessionDraft {
+  return drafts.get(key) ?? empty;
+}
+
 export function hasSessionDraft(sessionId: SessionId | null): boolean {
   const value = sessionId === null ? undefined : drafts.get(sessionId);
   return value !== undefined && (value.draft !== "" || value.files.length > 0);

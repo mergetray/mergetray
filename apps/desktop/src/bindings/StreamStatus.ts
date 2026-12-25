@@ -31,16 +31,21 @@ group: InboxGroup | null,
  */
 planning: boolean, 
 /**
- * Personal, unsnoozed work that is open, or done with unread results
- * from after it closed.
+ * Personal, unsnoozed work that is open.
  */
 inInbox: boolean, 
 /**
  * Deferral, apart from lifecycle and from every other signal.
  */
-snooze: SnoozeStatus, execution: Array<SessionActivity>, unreadSources: Array<ReadSource>, 
+snooze: SnoozeStatus, execution: Array<SessionActivity>, 
 /**
- * Compatibility session IDs derived from exact unread outputs.
+ * What hasn't been seen yet, for drawing the stream bold. Never decides
+ * where it's placed or whether it needs you.
+ */
+unreadSources: Array<ReadSource>, 
+/**
+ * Compatibility session IDs derived from exact unread outputs; like
+ * `unread_sources`, only for bold.
  */
 unreadSessions: Array<SessionId>, pendingActions: Array<PendingAction>, 
 /**

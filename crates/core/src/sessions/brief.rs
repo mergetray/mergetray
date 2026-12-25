@@ -14,6 +14,8 @@ const CONTEXT_DOC: &str = "This stream has a context doc (not a repo file) manag
 
 const PLAN_OR_BUILD: &str = "Decide from the person's message whether they want a plan or a change. If you're going to change code, call start_building before your first edit. If they asked for research or a plan, write it to the context doc and don't edit repository files.";
 
+const ISSUE_PLANS: &str = "This is an Issue stream: it documents an issue or writes a plan, and never builds. Write findings and the plan to the context doc and don't edit repository files. Delivery sub-streams build it; create them with create_child_stream when the plan is ready.";
+
 const KEEP_CONTEXT_CURRENT: &str = "Keep the context doc current with edit_context as scope, decisions, or the plan change; keep it short, not a log.";
 
 /// What a session was started for, which decides what the brief asks of it.
@@ -71,10 +73,21 @@ pub(crate) fn build(
     out.push(CONTEXT_DOC.to_owned());
     match kind {
         BriefKind::Chat => {
-            out.push(PLAN_OR_BUILD.to_owned());
+            out.push(
+                if stream.kind == crate::domain::StreamKind::Issue {
+                    ISSUE_PLANS
+                } else {
+                    PLAN_OR_BUILD
+                }
+                .to_owned(),
+            );
             out.push(KEEP_CONTEXT_CURRENT.to_owned());
         }
         BriefKind::Build => out.push(KEEP_CONTEXT_CURRENT.to_owned()),
+        // Plan's prompt says what to write; an Issue also hears how it hands off.
+        BriefKind::Planning if stream.kind == crate::domain::StreamKind::Issue => {
+            out.push(ISSUE_PLANS.to_owned());
+        }
         BriefKind::Planning | BriefKind::Task => {}
     }
     if !intent.is_empty() {
@@ -150,7 +163,8 @@ pub(crate) fn build_oracle(
         "- Inspect workspace state with list_streams, list_pending_approvals, get_stream, list_stream_sessions, read_session, list_workflows, and list_events.".to_owned(),
         "- Use `gh` directly for GitHub administration — managing issues, inspecting pull requests and CI, and performing authorized review actions — without creating a stream, worktree, or workflow. Always target an explicit `--repo OWNER/REPO` or a repository-scoped `gh api` endpoint, and respect existing authorization and approval rules.".to_owned(),
         "- Delegate code edits, local Git operations, and worktree commands to stream coding sessions (create_stream, start_session, send_follow_up, steer_session, start_stream_workflow) rather than modifying repositories directly.".to_owned(),
-        "- Surface any pending human approvals, agent questions, or workflow review gates clearly — humans approve those in MergeTray.".to_owned(),
+        "- When the user asks to see or go somewhere, take their MergeTray window there: open_stream shows a stream (optionally a tab — context, sessions, design, code, pull-request, workflow, activity — or a session), and open_view shows the Overview, Metrics, Automations, a workflow, or a Settings pane. These only move the window; they change nothing.".to_owned(),
+        "- Surface any pending human approvals, agent questions, or workflow review gates clearly — humans approve those in MergeTray. When a workflow or shared-node edit returns status approval_required, clearly list the specific changes you proposed and ask the user to approve the pending request.".to_owned(),
         "- Keep replies concise, direct, and easy to scan or listen to (this interface is designed for quick aside check-ins and upcoming two-way voice).".to_owned(),
         "- Your own Context Doc (read_context / edit_context without streamId) is your persistent Oracle memory across conversations for the user's standing preferences and conventions.".to_owned(),
         "- MergeTray docs: https://mergetray.com/docs/guides.txt".to_owned(),

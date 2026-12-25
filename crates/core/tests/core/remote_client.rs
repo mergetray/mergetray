@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::mpsc;
 
 use mergetray_core::device::DeviceIdentity;
-use mergetray_core::ids::DeviceId;
+use mergetray_core::ids::{DeviceId, SessionId, TerminalId};
 use mergetray_core::remote::client::{
     ClientOptions, RemoteClient, RemoteClientError, RemoteClientIdentity, RemoteClientNotice,
     RemoteDisconnect,
@@ -18,6 +18,7 @@ use mergetray_core::remote::manager::{
 };
 use mergetray_core::remote::protocol::{DisconnectCode, HelloErrorCode};
 use mergetray_core::request::{Request, Response};
+use mergetray_core::sessions::{SessionEvent, SessionState};
 
 use super::*;
 
@@ -117,6 +118,7 @@ fn create_stream_action(title: &str) -> Action {
         repository_id: None,
         parent_id: None,
         source: None,
+        kind: None,
         local_checkout: false,
     }
 }
@@ -1708,4 +1710,415 @@ fn manager_orders_focus_clear_after_reconnect_without_stale_replay() {
     drop(host);
     client_core.shutdown();
     host_core.shutdown();
+}
+
+/// A laptop connected to `h`'s core, as the desktop app connects to another machine.
+struct Laptop {
+    _dir: TempDir,
+    core: Arc<Core>,
+    manager: RemoteClientManager,
+}
+
+impl Laptop {
+    fn connect(h: &Harness, addr: SocketAddr) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(dir.path(), "Laptop", None);
+        let manager = RemoteClientManager::start(
+            Arc::clone(&core),
+            fast_manager_options(addr.port()),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        pair_by_address(&manager, &h.core, addr);
+        Self {
+            _dir: dir,
+            core,
+            manager,
+        }
+    }
+
+    fn write(&self, host_id: DeviceId, terminal_id: TerminalId, data: &str) {
+        let _sent = self
+            .manager
+            .request(
+                host_id,
+                Request::WriteTerminal {
+                    terminal_id,
+                    data: data.to_owned(),
+                },
+            )
+            .unwrap();
+    }
+
+    fn close(self) {
+        self.manager.shutdown();
+        self.core.shutdown();
+    }
+}
+
+#[test]
+fn manager_streams_a_remote_terminal_in_order_until_detached() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Remote terminal", Some(fixture.repository), None);
+    let (terminal, _) = h.open_terminal(stream);
+    let host = start_host(&h.core);
+    let host_id = h.core.device_id();
+    let laptop = Laptop::connect(&h, host.address());
+
+    let viewer = Arc::new(environments::Viewer::default());
+    let token = laptop
+        .manager
+        .attach_terminal(host_id, terminal.id, viewer.sink())
+        .unwrap()
+        .expect("a running terminal");
+    for chunk in ["echo ", "in-", "order\n"] {
+        laptop.write(host_id, terminal.id, chunk);
+    }
+    assert!(wait_until(Duration::from_secs(5), || {
+        viewer.text().contains("\nin-order")
+    }));
+
+    let _resized = laptop
+        .manager
+        .request(
+            host_id,
+            Request::ResizeTerminal {
+                terminal_id: terminal.id,
+                rows: 37,
+                cols: 111,
+            },
+        )
+        .unwrap();
+    laptop.write(host_id, terminal.id, "stty size\n");
+    assert!(wait_until(Duration::from_secs(5), || {
+        viewer.text().contains("37 111")
+    }));
+
+    // Once detached, output no longer reaches the viewer.
+    let _detached = laptop
+        .manager
+        .request(
+            host_id,
+            Request::DetachTerminal {
+                terminal_id: terminal.id,
+                token,
+            },
+        )
+        .unwrap();
+    laptop.write(host_id, terminal.id, "echo nobody-watching\n");
+    assert!(wait_until(Duration::from_secs(5), || {
+        h.terminal(stream, terminal.id)
+            .tail
+            .iter()
+            .any(|line| line.starts_with("nobody-watching"))
+    }));
+    assert!(!viewer.text().contains("nobody-watching"));
+
+    // A terminal that has ended replays its output and exit.
+    let _closed = h
+        .dispatch(Action::CloseTerminal {
+            terminal_id: terminal.id,
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        h.terminal(stream, terminal.id).session.ended_at.is_some()
+    }));
+    let ended = Arc::new(environments::Viewer::default());
+    let ended_token = laptop
+        .manager
+        .attach_terminal(host_id, terminal.id, ended.sink())
+        .unwrap();
+    assert_eq!(ended_token, None);
+    assert!(ended.exited.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(ended.text().contains("nobody-watching"));
+
+    let missing = laptop
+        .manager
+        .attach_terminal(host_id, TerminalId::generate(), ended.sink())
+        .unwrap_err();
+    assert_eq!(missing.kind, ApiErrorKind::NotFound);
+
+    laptop.close();
+    drop(host);
+}
+
+#[test]
+fn manager_reattaches_a_remote_terminal_and_hands_it_over() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Remote terminal", Some(fixture.repository), None);
+    let (terminal, _) = h.open_terminal(stream);
+    let host = start_host(&h.core);
+    let addr = host.address();
+    let host_id = h.core.device_id();
+    let laptop = Laptop::connect(&h, addr);
+    let laptop_id = laptop.core.device_id();
+
+    let viewer = Arc::new(environments::Viewer::default());
+    let first = laptop
+        .manager
+        .attach_terminal(host_id, terminal.id, viewer.sink())
+        .unwrap()
+        .expect("a running terminal");
+    // The connection drops and returns: the same viewer starts over and carries on.
+    drop(host);
+    let host = start_host_on(&h.core, addr);
+    assert!(
+        wait_until(Duration::from_secs(5), || viewer.text().contains("\x1bc")),
+        "the viewer should be attached again"
+    );
+    assert!(wait_for_state(&laptop.manager, host_id, |state| matches!(
+        state,
+        RemoteConnectionState::Connected { .. }
+    )));
+    laptop.write(host_id, terminal.id, "echo after-reconnect\n");
+    assert!(wait_until(Duration::from_secs(5), || {
+        viewer.text().contains("after-reconnect")
+    }));
+    assert!(viewer.takeovers().is_empty());
+
+    // The host takes the terminal while the laptop is away, and keeps it.
+    drop(host);
+    let at_host = Arc::new(environments::Viewer::default());
+    let _host_token = h
+        .core
+        .attach_terminal(terminal.id, &at_host.sink())
+        .unwrap()
+        .unwrap();
+    let host = start_host_on(&h.core, addr);
+    assert!(wait_until(Duration::from_secs(5), || {
+        !viewer.takeovers().is_empty()
+    }));
+    let host_identity = h.core.device_identity().unwrap();
+    assert_eq!(viewer.takeovers(), vec![(host_id, host_identity.name)]);
+    assert!(at_host.takeovers().is_empty());
+
+    // Taking it back names the laptop on the host.
+    let viewer_back = Arc::new(environments::Viewer::default());
+    let back = laptop
+        .manager
+        .attach_terminal(host_id, terminal.id, viewer_back.sink())
+        .unwrap()
+        .expect("a running terminal");
+    assert_ne!(first, back);
+    assert_eq!(at_host.takeovers(), vec![(laptop_id, "Laptop".to_owned())]);
+
+    laptop.close();
+    drop(host);
+}
+
+#[test]
+fn manager_streams_a_remote_session_and_reattaches_after_reconnect() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Remote session", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "reply first turn").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let host = start_host(&h.core);
+    let addr = host.address();
+    let host_id = h.core.device_id();
+    let laptop = Laptop::connect(&h, addr);
+
+    let events = Arc::new(Mutex::new(Vec::<SessionEvent>::new()));
+    let sink_events = Arc::clone(&events);
+    let token = laptop
+        .manager
+        .attach_session(
+            host_id,
+            session.id,
+            Arc::new(move |event| {
+                sink_events.lock().unwrap().push(event);
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let count = |matches: fn(&SessionEvent) -> bool| {
+        events.lock().unwrap().iter().filter(|e| matches(e)).count()
+    };
+    let snapshots = || count(|event| matches!(event, SessionEvent::Snapshot { .. }));
+    let completed = || count(|event| matches!(event, SessionEvent::ItemCompleted { .. }));
+    assert_eq!(snapshots(), 1);
+
+    drop(host);
+    let host = start_host_on(&h.core, addr);
+    assert!(wait_until(Duration::from_secs(5), || snapshots() == 2));
+
+    let before = completed();
+    let _turn = h.follow_up(session.id, "reply over the wire").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || completed() > before));
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+
+    let _detached = laptop
+        .manager
+        .request(
+            host_id,
+            Request::DetachSession {
+                session_id: session.id,
+                token,
+            },
+        )
+        .unwrap();
+    let missing = laptop
+        .manager
+        .attach_session(host_id, SessionId::generate(), Arc::new(|_| Ok(())))
+        .unwrap_err();
+    assert_eq!(missing.kind, ApiErrorKind::NotFound);
+    let seen = events.lock().unwrap().len();
+    let _turn = h.follow_up(session.id, "reply unseen").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(events.lock().unwrap().len(), seen);
+
+    laptop.close();
+    drop(host);
+}
+
+#[test]
+fn manager_takes_over_terminal_opened_while_reconnecting() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create(
+        "Takeover while reconnecting",
+        Some(fixture.repository),
+        None,
+    );
+    let (terminal, _) = h.open_terminal(stream);
+    let host = start_host(&h.core);
+    let addr = host.address();
+    let host_id = h.core.device_id();
+    let laptop = Laptop::connect(&h, addr);
+    let laptop_id = laptop.core.device_id();
+
+    // Drop the host so the laptop is reconnecting, and open the terminal locally on the host.
+    drop(host);
+    assert!(wait_for_state(&laptop.manager, host_id, |state| matches!(
+        state,
+        RemoteConnectionState::Reconnecting { .. } | RemoteConnectionState::Offline { .. }
+    )));
+    let at_host = Arc::new(environments::Viewer::default());
+    let _host_token = h
+        .core
+        .attach_terminal(terminal.id, &at_host.sink())
+        .unwrap()
+        .unwrap();
+
+    // Opening the terminal on the laptop while reconnecting has never attached yet,
+    // so once the host comes back it should take over rather than politely yielding.
+    let viewer = Arc::new(environments::Viewer::default());
+    let _token = laptop
+        .manager
+        .attach_terminal(host_id, terminal.id, viewer.sink())
+        .unwrap()
+        .expect("a pending live terminal");
+
+    let host = start_host_on(&h.core, addr);
+    assert!(wait_for_state(&laptop.manager, host_id, |state| matches!(
+        state,
+        RemoteConnectionState::Connected { .. }
+    )));
+    assert!(
+        wait_until(Duration::from_secs(5), || !at_host.takeovers().is_empty()),
+        "a first-time attach queued while reconnecting should take over the terminal"
+    );
+    assert_eq!(at_host.takeovers(), vec![(laptop_id, "Laptop".to_owned())]);
+    assert!(viewer.takeovers().is_empty());
+
+    laptop.close();
+    drop(host);
+}
+
+#[test]
+fn manager_drops_session_live_view_when_sink_returns_viewer_gone() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Remote session viewer gone", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "reply first turn").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let host = start_host(&h.core);
+    let addr = host.address();
+    let host_id = h.core.device_id();
+    let laptop = Laptop::connect(&h, addr);
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink_calls = Arc::clone(&calls);
+    let sink_gone = Arc::clone(&gone);
+    let _token = laptop
+        .manager
+        .attach_session(
+            host_id,
+            session.id,
+            Arc::new(move |_event| {
+                let _previous = sink_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if sink_gone.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err(mergetray_core::sessions::ViewerGone)
+                } else {
+                    Ok(())
+                }
+            }),
+        )
+        .unwrap();
+    let initial_calls = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(initial_calls >= 1);
+
+    // Next live event causes the sink to return ViewerGone.
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _turn = h.follow_up(session.id, "reply trigger gone").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) > initial_calls
+    }));
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let calls_before_reconnect = calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Reconnecting should NOT reattach the dead session view (which would deliver a Snapshot).
+    drop(host);
+    let host = start_host_on(&h.core, addr);
+    assert!(wait_for_state(&laptop.manager, host_id, |state| matches!(
+        state,
+        RemoteConnectionState::Connected { .. }
+    )));
+    let _turn = h.follow_up(session.id, "reply after reconnect").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_reconnect
+    );
+
+    laptop.close();
+    drop(host);
+}
+
+#[test]
+fn closing_a_connection_does_not_wait_for_blocked_terminal_input() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Blocked input", Some(fixture.repository), None);
+    let (terminal, _) = h.open_terminal(stream);
+    let mut host = start_host(&h.core);
+    let laptop = Laptop::connect(&h, host.address());
+    let host_id = h.core.device_id();
+
+    laptop.write(host_id, terminal.id, "sleep 30\n");
+    // Nothing reads this, so the write can fill the terminal's input buffer and block.
+    let manager = &laptop.manager;
+    std::thread::scope(|scope| {
+        let _blocked = scope.spawn(|| {
+            let _result = manager.request(
+                host_id,
+                Request::WriteTerminal {
+                    terminal_id: terminal.id,
+                    data: "0123456789\n".repeat(20_000),
+                },
+            );
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        host.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        manager.shutdown();
+    });
+    let _closed = h.dispatch(Action::CloseTerminal {
+        terminal_id: terminal.id,
+    });
+    laptop.close();
 }
