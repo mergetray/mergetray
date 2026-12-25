@@ -7,23 +7,29 @@ import type { Action } from "../bindings/Action";
 import type { SessionDetail } from "../bindings/SessionDetail";
 import type { SessionEvent } from "../bindings/SessionEvent";
 import type { SessionComposer } from "./SessionComposer";
+import * as format from "../lib/format";
 import { handOff } from "../lib/chatMotion";
 import { pendingMessages } from "../lib/pendingMessages";
+import * as transcript from "../lib/transcript";
 import { queryKeys } from "../api/queries";
 import { SessionView } from "./SessionView";
 
 const mutate = vi.fn<(action: Action) => void>();
 const mutateAsync = vi.fn<(action: Action) => Promise<unknown>>();
 let onSessionEvent: ((event: SessionEvent) => void) | undefined;
-vi.mock("../api", () => ({
-  backend: {
-    attachSession: vi.fn((_id: string, listener: (event: SessionEvent) => void) => {
-      onSessionEvent = listener;
-      return Promise.resolve(1);
-    }),
-    detachSession: vi.fn(),
-  },
-}));
+vi.mock("../api", async (original) => {
+  const api = await original<typeof import("../api")>();
+  return {
+    ...api,
+    backend: {
+      attachSession: vi.fn((_id: string, listener: (event: SessionEvent) => void) => {
+        onSessionEvent = listener;
+        return Promise.resolve(1);
+      }),
+      detachSession: vi.fn(),
+    },
+  };
+});
 /** Read the session from the query cache, as the app does, rather than from `detail`. */
 let fromCache = false;
 vi.mock("../api/queries", async (original) => {
@@ -1008,4 +1014,233 @@ it("keeps a finished message on screen as its record replaces its live text", as
   expect(host.querySelector(".message-streaming")).toBeNull();
   expect(shown()).toHaveLength(1);
   client.clear();
+});
+
+it("does not re-render settled turns when an item completes in the active turn", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  fromCache = true;
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  const multiTurn: SessionDetail = {
+    ...detail,
+    turns: [
+      { turnId: "turn-1", status: "completed", startedAt: 1, completedAt: 10, error: null },
+      { turnId: "turn-2", status: "completed", startedAt: 20, completedAt: 30, error: null },
+      { turnId: "turn-3", status: "in_progress", startedAt: 40, completedAt: null, error: null },
+    ],
+    items: [
+      {
+        itemId: "p1",
+        turnId: "turn-1",
+        completedAt: 2,
+        item: { type: "user_message", text: "One" },
+      },
+      {
+        itemId: "a1",
+        turnId: "turn-1",
+        completedAt: 9,
+        item: { type: "agent_message", text: "Done 1", finalAnswer: true },
+      },
+      {
+        itemId: "p2",
+        turnId: "turn-2",
+        completedAt: 21,
+        item: { type: "user_message", text: "Two" },
+      },
+      {
+        itemId: "a2",
+        turnId: "turn-2",
+        completedAt: 29,
+        item: { type: "agent_message", text: "Done 2", finalAnswer: true },
+      },
+      {
+        itemId: "p3",
+        turnId: "turn-3",
+        completedAt: 41,
+        item: { type: "user_message", text: "Three" },
+      },
+      {
+        itemId: "t3-early",
+        turnId: "turn-3",
+        completedAt: 42,
+        item: { type: "tool_call", name: "read_file", detail: "src/early.ts", status: "completed" },
+      },
+      {
+        itemId: "t3-reason",
+        turnId: "turn-3",
+        completedAt: 43,
+        item: { type: "reasoning", summary: "Checking next file." },
+      },
+    ],
+    summary: {
+      ...detail.summary,
+      session: { ...detail.summary.session, state: "working", currentTurnId: "turn-3" },
+    },
+  };
+  client.setQueryData(queryKeys.session("session"), multiTurn);
+  const changeTotalsSpy = vi.spyOn(transcript, "changeTotals");
+  const describeSpy = vi.spyOn(transcript, "describeActivity");
+  try {
+    await mountSession([multiTurn.summary.session], client);
+    changeTotalsSpy.mockClear();
+    describeSpy.mockClear();
+    composerRender.mockClear();
+
+    await update(() => {
+      onSessionEvent?.({
+        type: "item_completed",
+        record: {
+          itemId: "t3-call",
+          turnId: "turn-3",
+          completedAt: 44,
+          item: { type: "tool_call", name: "read_file", detail: "src/app.ts", status: "completed" },
+        },
+      });
+    });
+
+    // Only the active turn (turn-3) and its new tool group should render; settled turns, earlier groups, and composer stay skipped.
+    expect(changeTotalsSpy).toHaveBeenCalledTimes(1);
+    expect(describeSpy).toHaveBeenCalledTimes(1);
+    expect(composerRender).not.toHaveBeenCalled();
+  } finally {
+    changeTotalsSpy.mockRestore();
+    describeSpy.mockRestore();
+    client.clear();
+  }
+});
+
+it("defers building collapsed turn activity groups until opened", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn-1", status: "completed", startedAt: 1, completedAt: 10, error: null },
+  ];
+  detail.items = [
+    {
+      itemId: "p1",
+      turnId: "turn-1",
+      completedAt: 2,
+      item: { type: "user_message", text: "Check" },
+    },
+    {
+      itemId: "c1",
+      turnId: "turn-1",
+      completedAt: 4,
+      item: { type: "tool_call", name: "read_file", detail: "src/a.ts", status: "completed" },
+    },
+    {
+      itemId: "c2",
+      turnId: "turn-1",
+      completedAt: 5,
+      item: { type: "tool_call", name: "read_file", detail: "src/b.ts", status: "completed" },
+    },
+    {
+      itemId: "a1",
+      turnId: "turn-1",
+      completedAt: 9,
+      item: { type: "agent_message", text: "Checked.", finalAnswer: true },
+    },
+  ];
+  detail.summary.session.state = "idle";
+  detail.summary.session.currentTurnId = null;
+  const describeSpy = vi.spyOn(transcript, "describeActivity");
+  try {
+    await mountSession();
+    expect(describeSpy).not.toHaveBeenCalled();
+
+    const toggle = host.querySelector<HTMLButtonElement>(".turn-work button");
+    expect(toggle).not.toBeNull();
+    await update(() => {
+      toggle?.click();
+    });
+    expect(describeSpy).toHaveBeenCalledTimes(1);
+    expect(host.querySelector(".activity-group")?.textContent).toContain("Used 2 tools");
+  } finally {
+    describeSpy.mockRestore();
+  }
+});
+
+it("does not re-evaluate settled tool groups on streaming frames", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn-1", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.items = [
+    {
+      itemId: "p1",
+      turnId: "turn-1",
+      completedAt: 2,
+      item: { type: "user_message", text: "Work" },
+    },
+    {
+      itemId: "c1",
+      turnId: "turn-1",
+      completedAt: 4,
+      item: { type: "tool_call", name: "read_file", detail: "src/a.ts", status: "completed" },
+    },
+  ];
+  detail.summary.session.state = "working";
+  detail.summary.session.currentTurnId = "turn-1";
+  const play = stubFrames();
+  const describeSpy = vi.spyOn(transcript, "describeActivity");
+  try {
+    await mountSession();
+    expect(describeSpy).toHaveBeenCalledTimes(1);
+    describeSpy.mockClear();
+
+    for (const chunk of ["Hello ", "from ", "streaming ", "agent."]) {
+      await update(() => onSessionEvent?.({ type: "agent_delta", itemId: "msg", delta: chunk }));
+      await play(16);
+    }
+
+    expect(host.querySelector(".message-streaming")?.textContent).toContain(
+      "Hello from streaming agent.",
+    );
+    expect(describeSpy).not.toHaveBeenCalled();
+  } finally {
+    describeSpy.mockRestore();
+  }
+});
+
+it("does not re-render the transcript when typing in the composer", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn-1", status: "completed", startedAt: 1, completedAt: 10, error: null },
+  ];
+  detail.items = [
+    { itemId: "p1", turnId: "turn-1", completedAt: 2, item: { type: "user_message", text: "Hi" } },
+    {
+      itemId: "a1",
+      turnId: "turn-1",
+      completedAt: 9,
+      item: { type: "agent_message", text: "Hello", finalAnswer: true },
+    },
+  ];
+  detail.summary.session.state = "idle";
+  detail.summary.session.currentTurnId = null;
+  const startsNewSittingSpy = vi.spyOn(format, "startsNewSitting");
+  try {
+    await mountSession();
+    startsNewSittingSpy.mockClear();
+
+    for (const text of ["a", "ab", "abc"]) {
+      await update(() => {
+        composer.onTextChange(text);
+      });
+    }
+
+    expect(composer.text).toBe("abc");
+    expect(startsNewSittingSpy).not.toHaveBeenCalled();
+  } finally {
+    await update(() => {
+      composer.onTextChange("");
+    });
+    startsNewSittingSpy.mockRestore();
+  }
 });
