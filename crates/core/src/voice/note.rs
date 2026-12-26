@@ -49,6 +49,19 @@ pub fn strip(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(words.strip_prefix('\n').unwrap_or(words))
 }
 
+/// `item` without the note, if it's a message the person sent. Codex echoes
+/// a spoken turn with its note, so its items pass through here.
+#[must_use]
+pub(crate) fn strip_item(mut item: crate::sessions::SessionItem) -> crate::sessions::SessionItem {
+    if let crate::sessions::SessionItem::UserMessage { text } = &mut item
+        && let Cow::Borrowed(words) = strip(text)
+        && words.len() != text.len()
+    {
+        *text = words.to_owned();
+    }
+    item
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

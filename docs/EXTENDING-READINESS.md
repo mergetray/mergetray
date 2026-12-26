@@ -129,9 +129,10 @@ merge yet. While a person or team is still asked to review, it waits on them
 GitHub's eligibility don't make Merge primary, put the stream in Needs you, or
 mark it Ready to merge.
 The first agent review waits for checks and is not primary; a re-review
-of pushed fixes is. Lifecycle steps outrank `session_finished`, and an open pull
-request's state replaces it, so a completed workflow's result never stands in for
-the next step. Agent buttons still come from workflows: the seeded attached
+of pushed fixes is. Pull request waits, `pr_merged`, and `pr_closed` suppress
+`session_finished` in the header and inbox. The answer stays in `pending_actions`
+for workflows. Explicit agent reviews keep their own priority.
+Agent buttons still come from workflows: the seeded attached
 workflows define `StateActionRule`s (such as `pr_agent_review_needed`,
 `pr_agent_re_review_needed` and
 teammate PR review/re-review rules) and Flow review/fix loops, and standalone

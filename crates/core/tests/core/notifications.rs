@@ -76,7 +76,7 @@ fn dock_count_excludes_working_and_idle_merged_streams() {
 }
 
 #[test]
-fn an_agent_answer_on_a_pr_waiting_for_checks_needs_you_until_handled() {
+fn an_agent_answer_does_not_notify_while_checks_run() {
     use mergetray_core::status::InboxGroup;
 
     let h = harness();
@@ -92,11 +92,11 @@ fn an_agent_answer_on_a_pr_waiting_for_checks_needs_you_until_handled() {
     let (session, _) = h.start_session(stream, "reply I opened the PR").unwrap();
     let _idle = h.wait_for_state(session.id, SessionState::Idle);
     let summary = h.detail(stream).summary;
-    assert_eq!(summary.status.group, Some(InboxGroup::NeedsYou));
-    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 1);
-    assert_eq!(look(&h, &mut watch).len(), 1);
+    assert_eq!(summary.status.group, Some(InboxGroup::Waiting));
+    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 0);
+    assert!(look(&h, &mut watch).is_empty());
 
-    // Reading it changes nothing but bold, and doesn't notify again.
+    // Reading it changes only the bold title.
     let _read = h
         .dispatch(Action::SetSourcesRead {
             stream_id: stream,
@@ -106,21 +106,9 @@ fn an_agent_answer_on_a_pr_waiting_for_checks_needs_you_until_handled() {
         .unwrap();
     assert_eq!(
         h.detail(stream).summary.status.group,
-        Some(InboxGroup::NeedsYou)
-    );
-    assert!(look(&h, &mut watch).is_empty());
-
-    // Handled, the stream waits on its checks.
-    let _reviewed = h
-        .dispatch(Action::MarkSessionReviewed {
-            session_id: session.id,
-        })
-        .unwrap();
-    assert_eq!(
-        h.detail(stream).summary.status.group,
         Some(InboxGroup::Waiting)
     );
-    assert_eq!(needs_you_count(&h.core.list_streams().unwrap()), 0);
+    assert!(look(&h, &mut watch).is_empty());
 
     // Checks settle, so it's your turn again.
     h.github

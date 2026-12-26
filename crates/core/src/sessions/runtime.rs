@@ -892,7 +892,9 @@ impl SessionRuntime {
         let Some(item) = params.get("item") else {
             return;
         };
-        let Some((item_id, normalized)) = items::normalize(item) else {
+        let Some((item_id, normalized)) =
+            items::normalize(item).map(|(id, item)| (id, crate::voice::note::strip_item(item)))
+        else {
             return;
         };
         if let super::SessionItem::AgentMessage { text, .. } = &normalized
@@ -967,7 +969,9 @@ impl SessionRuntime {
         ) else {
             return Ok(());
         };
-        let Some((item_id, normalized)) = items::normalize(item) else {
+        let Some((item_id, normalized)) =
+            items::normalize(item).map(|(id, item)| (id, crate::voice::note::strip_item(item)))
+        else {
             return Ok(());
         };
         let mut record = SessionItemRecord {

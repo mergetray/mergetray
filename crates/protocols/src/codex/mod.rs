@@ -1,8 +1,8 @@
 //! Codex App Server: one supervised `codex app-server` process shared by all
 //! sessions, started on first use and restarted on demand after it exits.
 
-pub(crate) mod items;
-pub(crate) mod rpc;
+pub mod items;
+pub mod rpc;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,10 +16,10 @@ use serde_json::{Value, json};
 
 use self::rpc::{IncomingHandler, RpcConnection, RpcError};
 
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CodexError {
+pub enum CodexError {
     #[error(transparent)]
     Rpc(#[from] RpcError),
     #[error(transparent)]
@@ -132,7 +132,7 @@ impl Drop for AttemptGuard<'_> {
     }
 }
 
-pub(crate) struct CodexServer {
+pub struct CodexServer {
     exe: Option<PathBuf>,
     path_env: String,
     handler: IncomingHandler,
@@ -149,7 +149,7 @@ impl std::fmt::Debug for CodexServer {
 }
 
 impl CodexServer {
-    pub(crate) fn new(exe: Option<PathBuf>, path_env: String, handler: IncomingHandler) -> Self {
+    pub fn new(exe: Option<PathBuf>, path_env: String, handler: IncomingHandler) -> Self {
         Self {
             exe,
             path_env,
@@ -163,7 +163,7 @@ impl CodexServer {
     /// `self.current` across `wait_for_close()`, process spawn, or the
     /// 30-second RPC `initialize` handshake so `running()` and `shutdown()`
     /// remain non-blocking.
-    pub(crate) fn connection(&self) -> Result<Arc<RpcConnection>, CodexError> {
+    pub fn connection(&self) -> Result<Arc<RpcConnection>, CodexError> {
         let (attempt, previous) = {
             let mut current = self
                 .current
@@ -266,7 +266,7 @@ impl CodexServer {
     }
 
     /// The running connection, without starting one.
-    pub(crate) fn running(&self) -> Option<Arc<RpcConnection>> {
+    pub fn running(&self) -> Option<Arc<RpcConnection>> {
         self.current
             .lock()
             .ok()
@@ -278,7 +278,7 @@ impl CodexServer {
             })
     }
 
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         let state = self
             .current
             .lock()
@@ -294,7 +294,7 @@ impl CodexServer {
 
 /// Thread settings MergeTray uses for every session: work inside the
 /// worktree, with boundary-crossing requests reviewed by Codex.
-pub(crate) fn thread_settings(cwd: &str, writable_roots: &[String], brief: &str) -> Value {
+pub fn thread_settings(cwd: &str, writable_roots: &[String], brief: &str) -> Value {
     json!({
         "cwd": cwd,
         "sandbox": "workspace-write",
@@ -309,12 +309,12 @@ pub(crate) fn thread_settings(cwd: &str, writable_roots: &[String], brief: &str)
     })
 }
 
-pub(crate) fn text_input(text: &str) -> Value {
+pub fn text_input(text: &str) -> Value {
     json!([{ "type": "text", "text": text, "text_elements": [] }])
 }
 
 /// The model and effort in a `thread/settings/updated` notification.
-pub(crate) fn updated_settings(params: &Value) -> (Option<&str>, Option<&str>) {
+pub fn updated_settings(params: &Value) -> (Option<&str>, Option<&str>) {
     let settings = params.get("threadSettings");
     let setting = |key: &str| {
         settings
@@ -325,7 +325,7 @@ pub(crate) fn updated_settings(params: &Value) -> (Option<&str>, Option<&str>) {
 }
 
 /// The message of an `error` notification, noting when Codex will retry.
-pub(crate) fn error_detail(params: &Value) -> Option<String> {
+pub fn error_detail(params: &Value) -> Option<String> {
     let message = params.pointer("/error/message").and_then(Value::as_str)?;
     let will_retry = params
         .get("willRetry")
@@ -339,7 +339,7 @@ pub(crate) fn error_detail(params: &Value) -> Option<String> {
 }
 
 /// Reads a string at a JSON pointer, or fails with a protocol error.
-pub(crate) fn required_str(value: &Value, pointer: &str) -> Result<String, RpcError> {
+pub fn required_str(value: &Value, pointer: &str) -> Result<String, RpcError> {
     value
         .pointer(pointer)
         .and_then(Value::as_str)
@@ -348,7 +348,7 @@ pub(crate) fn required_str(value: &Value, pointer: &str) -> Result<String, RpcEr
 }
 
 /// The user's Codex home directory (`$CODEX_HOME`, or `~/.codex`).
-pub(crate) fn default_codex_home() -> Option<PathBuf> {
+pub fn default_codex_home() -> Option<PathBuf> {
     if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(codex_home));
     }
@@ -373,7 +373,7 @@ fn normalized_path_variants(path: &Path) -> Vec<PathBuf> {
 
 /// Whether Codex's own user config (`<codex_home>/config.toml`) already marks
 /// any of `paths` as `trust_level = "trusted"`.
-pub(crate) fn user_config_trusts_paths(codex_home: Option<&Path>, paths: &[&Path]) -> bool {
+pub fn user_config_trusts_paths(codex_home: Option<&Path>, paths: &[&Path]) -> bool {
     let Some(codex_home) = codex_home else {
         return false;
     };
@@ -403,7 +403,7 @@ pub(crate) fn user_config_trusts_paths(codex_home: Option<&Path>, paths: &[&Path
 
 /// Enforces MergeTray's repository trust decision on a Codex thread's `config`
 /// overrides by setting `projects.<path>.trust_level` to `"trusted"` or `"untrusted"`.
-pub(crate) fn apply_project_trust(
+pub fn apply_project_trust(
     config: &mut serde_json::Map<String, Value>,
     cwd: &str,
     repository_clone_path: Option<&str>,

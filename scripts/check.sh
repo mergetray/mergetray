@@ -9,7 +9,7 @@
 #
 # CI runs parts of the gate on their own (see .github/workflows/ci.yml):
 #   --lane rustfmt       rustfmt (runs anywhere)
-#   --lane rust-core     rustfmt, clippy, mergetray-types + mergetray-tools + mergetray-core tests, bindings are current (Linux or macOS)
+#   --lane rust-core     rustfmt, clippy, mergetray-types + mergetray-tools + mergetray-protocols + mergetray-core tests, bindings are current (Linux or macOS)
 #   --lane rust-desktop  rustfmt, clippy, mergetray-desktop tests (macOS only)
 #   --lane rust          rustfmt, clippy, workspace Rust tests, bindings are current (macOS only)
 #   --lane desktop       typecheck, desktop build, eslint, prettier, frontend tests
@@ -452,7 +452,7 @@ rust_core_lane() {
 
 core_clippy() {
   check "clippy (rust-core, warnings are errors)" \
-    cargo clippy -p mergetray-types -p mergetray-tools -p mergetray-core --all-targets --locked -- -D warnings
+    cargo clippy -p mergetray-types -p mergetray-tools -p mergetray-protocols -p mergetray-core --all-targets --locked -- -D warnings
 }
 
 core_tests() {
@@ -462,7 +462,7 @@ core_tests() {
   fi
   check "rust-core tests (also regenerates TypeScript bindings, $test_threads threads)" \
     env RUST_TEST_THREADS="$test_threads" \
-    cargo test -p mergetray-types -p mergetray-tools -p mergetray-core --locked --quiet \
+    cargo test -p mergetray-types -p mergetray-tools -p mergetray-protocols -p mergetray-core --locked --quiet \
     --config "env.TS_RS_EXPORT_DIR.value=\"$bindings\"" \
     --config 'env.TS_RS_EXPORT_DIR.force=true'
 }
