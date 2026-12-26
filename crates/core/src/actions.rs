@@ -999,6 +999,20 @@ pub enum Action {
         from_title: String,
         from_body: String,
     },
+    /// Tick or untick a task box (`- [ ]`) in the stream's pull request
+    /// description, or in one of its comments, reviews, or review comments
+    /// (`comment_id`, GitHub's node id), on GitHub, as ticking it there does.
+    /// `index` counts the boxes in `from_body`, the text the person saw; it's
+    /// refused if that box has changed on GitHub since.
+    SetPullRequestTask {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        comment_id: Option<String>,
+        index: u32,
+        checked: bool,
+        from_body: String,
+    },
     /// Take the stream's draft pull request out of draft, so reviewers are asked.
     MarkPullRequestReady {
         stream_id: StreamId,
@@ -1474,6 +1488,7 @@ impl Action {
             | Self::CommentOnPullRequest { .. }
             | Self::RequestReview { .. }
             | Self::EditPullRequest { .. }
+            | Self::SetPullRequestTask { .. }
             | Self::MarkPullRequestReady { .. }
             | Self::ClosePullRequest { .. }
             | Self::ReopenPullRequest { .. }

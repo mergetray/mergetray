@@ -11,10 +11,11 @@ import {
 import type { PullRequest } from "../bindings/PullRequest";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { createBlockEditor, type BlockEditor } from "../lib/blockEditor";
+import { setTask, tickedTask } from "../lib/markdownTasks";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { MergeIcon, PullRequestIcon } from "./Icons";
-import { GitHubProse } from "./GitHubProse";
+import { GitHubProse, TaskPullRequest } from "./GitHubProse";
 import { submitOnEnter } from "../lib/submitShortcut";
 import { Avatar } from "./PullRequestTimeline";
 
@@ -54,20 +55,70 @@ export function PullRequestDocument({
   });
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<BlockEditor | null>(null);
+  // While you haven't changed anything: the editor's copy of GitHub's description, and the
+  // description it copies (as it will be once your ticks are saved).
+  const shown = useRef<{ github: string; editor: string } | null>(null);
+  // The description each of your ticks still on its way leaves on GitHub, in order. While
+  // they save, GitHub's text passes through each of them before reaching `shown`'s.
+  const ticking = useRef<string[]>([]);
   const deviceId = useStreamDeviceContext();
   const save = useDispatch();
   const refresh = useDispatch();
   const loadImage = useLoadCommentImage(deviceId);
+  const showGitHub = (instance: BlockEditor, body: string) => {
+    instance.load(body);
+    shown.current = { github: body, editor: instance.markdown() };
+    ticking.current = [];
+  };
+  const draftRef = useRef(draft);
+  useEffect(() => {
+    draftRef.current = draft;
+  });
+  // Ticks save one at a time, each from the text the one before it left.
+  const tick = useDispatch(
+    () => {
+      // Refused, perhaps because GitHub's text changed: undo it and fetch GitHub's latest.
+      if (editor.current !== null && draftRef.current === null)
+        showGitHub(editor.current, latest.current.body);
+      refresh.mutate({ type: "refresh_pull_request", pullRequestId: pr.id });
+    },
+    { scope: { id: `pull-request-description-tasks:${pr.id}` } },
+  );
 
   const change = (next: Partial<Text>) => {
+    shown.current = null;
     setFrom((started) => started ?? latest.current);
     setDraft((current) => ({ ...(current ?? latest.current), ...next }));
   };
+  // With nothing else changed, ticking a box in the editor ticks it on GitHub, as GitHub does.
+  const changeBody = (body: string) => {
+    const base = shown.current;
+    const ticked = base === null ? null : tickedTask(base.github, base.editor, body);
+    if (base === null || ticked === null || !s.viewerEdit?.allowed) {
+      change({ body });
+      return;
+    }
+    const saving = setTask(base.github, ticked.index, ticked.checked) ?? base.github;
+    shown.current = { github: saving, editor: body };
+    ticking.current = [...ticking.current, saving];
+    tick.mutate({
+      type: "set_pull_request_task",
+      streamId: pr.streamId,
+      commentId: null,
+      index: ticked.index,
+      checked: ticked.checked,
+      fromBody: base.github,
+    });
+  };
+  const onBody = useRef(changeBody);
+  useEffect(() => {
+    onBody.current = changeBody;
+  });
   const discard = () => {
     setDraft(null);
     setFrom(null);
     save.reset();
-    editor.current?.load(latest.current.body);
+    if (editor.current !== null) showGitHub(editor.current, latest.current.body);
   };
 
   useEffect(() => {
@@ -79,13 +130,15 @@ export function PullRequestDocument({
       scrollArea: element.closest<HTMLElement>(".stream-tab-scroll"),
       remoteImages: loadImage,
       onChange: (body) => {
-        change({ body });
+        onBody.current(body);
       },
     });
     editor.current = instance;
+    shown.current = { github: latest.current.body, editor: instance.markdown() };
     return () => {
       instance.destroy();
       editor.current = null;
+      shown.current = null;
     };
     // The editor is made once per pull request; GitHub's later text loads below.
   }, [pr.id, editable, loadImage]);
@@ -93,8 +146,27 @@ export function PullRequestDocument({
   // GitHub's description changed and you aren't editing: show it.
   useEffect(() => {
     const instance = editor.current;
-    if (!instance || draft !== null || instance.hasFocus()) return;
-    if (instance.markdown() !== s.body) instance.load(s.body);
+    if (!instance || draft !== null) return;
+    // Your ticks saved: the editor already shows them.
+    if (shown.current?.github === s.body) {
+      ticking.current = [];
+      return;
+    }
+    // Some of your ticks saved and the rest are on their way: leave the editor showing them all.
+    const saved = ticking.current.indexOf(s.body);
+    if (saved >= 0) {
+      ticking.current = ticking.current.slice(saved + 1);
+      return;
+    }
+    // Changed some other way, as by a bot.
+    ticking.current = [];
+    if (instance.hasFocus()) {
+      // Not reloaded under your cursor, so its boxes may no longer be GitHub's.
+      shown.current = null;
+      return;
+    }
+    if (instance.markdown() !== s.body) showGitHub(instance, s.body);
+    else shown.current = { github: s.body, editor: s.body };
   }, [s.body, draft]);
 
   const changed =
@@ -199,7 +271,9 @@ export function PullRequestDocument({
               ) : s.body.trim() === "" ? (
                 <p className="detail-empty">No description.</p>
               ) : (
-                <GitHubProse body={s.body} />
+                <TaskPullRequest value={pr}>
+                  <GitHubProse body={s.body} tasks={{ commentId: null, access: s.viewerEdit }} />
+                </TaskPullRequest>
               )}
               {conflict && (
                 <div className="pr-text-conflict" role="status">

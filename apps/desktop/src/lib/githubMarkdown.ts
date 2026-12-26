@@ -223,6 +223,10 @@ const HEADING_DETAILS = tag(
   String.raw`<h[1-6]\bATTRS>\s*(<details\b(?:(?!<h[1-6]\bATTRS>\s*<details\b)[\s\S])*?<\/details>)\s*<\/h[1-6]>`,
 );
 const HEADING_OPEN = tag(String.raw`<h([1-6])\bATTRS>`);
+const DETAILS_OPEN = tag(String.raw`<details\bATTRS>`);
+const DETAILS_CLOSE = /<\/details\s*>/gi;
+// CodeRabbit indents a collapsible's content with a blockquote around it.
+const BLOCKQUOTE_TAG = tag(String.raw`<\/?blockquote\bATTRS>`);
 const LIST_TAG = tag(String.raw`<\/?(?:dl|dt|dd)\bATTRS>`);
 const IMAGE_TAG = tag(String.raw`<img\bATTRS>`);
 // A picture's content stops at the next picture tag, like CODE_SEGMENT's elements.
@@ -243,10 +247,11 @@ const BOLD_TAG = tag(String.raw`<\/?(?:b|strong)\bATTRS>`);
 const ITALIC_TAG = tag(String.raw`<\/?(?:i|em)\bATTRS>`);
 
 function clean(text: string, scheme: ColorScheme): string {
-  return stripComments(text.replace(/^.*\|.*$/gm, cleanTableRow))
+  const parts = stripComments(text.replace(/^.*\|.*$/gm, cleanTableRow))
     .replace(/^ {0,3}\[[^\]\n]+\]:[ \t]*\S[^\n]*(?:\n|$)/gm, "")
     .replace(ALERT, (_match, quote: string, kind: string) => `${quote}**${alertLabel(kind)}**`)
-    .split(LINK_OR_CODE)
+    .split(LINK_OR_CODE);
+  return parts
     .map((part, index) =>
       index % 2 === 1
         ? part
@@ -261,31 +266,75 @@ function clean(text: string, scheme: ColorScheme): string {
                 return content.trim() === "" ? "" : `[${text}](${href})`;
               },
             )
-        : inlineHtml(part, scheme),
+        : inlineHtml(part, scheme, { start: index === 0, end: index === parts.length - 1 }),
     )
     .join("");
 }
 
-function inlineHtml(text: string, scheme: ColorScheme): string {
+/**
+ * Whether a prose part's start and end are a line's start and end. Every prose part but
+ * the first follows a code span or link, and every one but the last is followed by one.
+ */
+type Edges = { start: boolean; end: boolean };
+
+function inlineHtml(text: string, scheme: ColorScheme, edges: Edges): string {
   // See CODE_SEGMENT: every pattern stops at the next tag, so unclosed ones stay linear.
   // A heading that wraps a collapsible is unwrapped. Its content may hold other headings, and
   // stops only at the next heading that wraps a collapsible.
-  return text
-    .replace(HEADING_DETAILS, "$1")
-    .replace(HEADING_OPEN, (_match, level: string) => `\n\n${"#".repeat(Number(level))} `)
-    .replace(/<\/h[1-6]>/gi, "\n\n")
-    .replace(/<\/(?:dt|dd)>/gi, "\n\n")
-    .replace(LIST_TAG, "")
-    .replace(MARKDOWN_BOLD_OPEN_ICON, "$1**")
-    .replace(MARKDOWN_BOLD_CLOSE_ICON, "**")
-    .replace(PICTURE, (_match, content: string) => pictureImage(content, scheme))
-    .replace(IMAGE_TAG, (img) => markdownImage(attribute(img, "alt"), attribute(img, "src")))
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(RELATIVE_TIME, "$1")
-    .replace(DROPPED_TAG, "")
-    .replace(EMPHASIS, emphasis)
-    .replace(BOLD_TAG, "**")
-    .replace(ITALIC_TAG, "*");
+  const lineStart = (whole: string, offset: number) => onlySpacesBefore(whole, offset, edges.start);
+  const lineEnd = (whole: string, offset: number) => onlySpacesAfter(whole, offset, edges.end);
+  return (
+    text
+      .replace(HEADING_DETAILS, "$1")
+      .replace(HEADING_OPEN, (_match, level: string) => `\n\n${"#".repeat(Number(level))} `)
+      .replace(/<\/h[1-6]>/gi, "\n\n")
+      .replace(BLOCKQUOTE_TAG, "")
+      // Collapsibles start and end on lines of their own, as the renderer reads them.
+      .replace(DETAILS_OPEN, (open, offset: number, whole: string) => {
+        const plain = /\sopen\b/i.test(open) ? "<details open>" : "<details>";
+        return lineStart(whole, offset) ? plain : `\n${plain}`;
+      })
+      .replace(DETAILS_CLOSE, (close, offset: number, whole: string) => {
+        const before = lineStart(whole, offset) ? "" : "\n";
+        const after = lineEnd(whole, offset + close.length) ? "" : "\n";
+        return `${before}</details>${after}`;
+      })
+      .replace(/<\/(?:dt|dd)>/gi, "\n\n")
+      .replace(LIST_TAG, "")
+      .replace(MARKDOWN_BOLD_OPEN_ICON, "$1**")
+      .replace(MARKDOWN_BOLD_CLOSE_ICON, "**")
+      .replace(PICTURE, (_match, content: string) => pictureImage(content, scheme))
+      .replace(IMAGE_TAG, (img) => markdownImage(attribute(img, "alt"), attribute(img, "src")))
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(RELATIVE_TIME, "$1")
+      .replace(DROPPED_TAG, "")
+      .replace(EMPHASIS, emphasis)
+      .replace(BOLD_TAG, "**")
+      .replace(ITALIC_TAG, "*")
+  );
+}
+
+/**
+ * Whether only spaces come before `offset` on its line. Reads back no further than that;
+ * `atStart` answers for the text's own start.
+ */
+function onlySpacesBefore(text: string, offset: number, atStart: boolean): boolean {
+  for (let at = offset - 1; at >= 0; at--) {
+    const ch = text[at];
+    if (ch === "\n") return true;
+    if (ch !== " " && ch !== "\t") return false;
+  }
+  return atStart;
+}
+
+/** Whether only spaces come after `offset` on its line; `atEnd` answers for the text's end. */
+function onlySpacesAfter(text: string, offset: number, atEnd: boolean): boolean {
+  for (let at = offset; at < text.length; at++) {
+    const ch = text[at];
+    if (ch === "\n") return true;
+    if (ch !== " " && ch !== "\t") return false;
+  }
+  return atEnd;
 }
 
 /**

@@ -1636,6 +1636,20 @@ impl Core {
             Action::CommentOnPullRequest { stream_id, body } => {
                 self.comment_on_pull_request(id, stream_id, &body)
             }
+            Action::SetPullRequestTask {
+                stream_id,
+                comment_id,
+                index,
+                checked,
+                from_body,
+            } => self.set_pull_request_task(
+                id,
+                stream_id,
+                comment_id.as_deref(),
+                index,
+                checked,
+                &from_body,
+            ),
             Action::EditPullRequest {
                 stream_id,
                 number,

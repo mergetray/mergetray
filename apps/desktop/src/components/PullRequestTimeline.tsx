@@ -27,7 +27,7 @@ import {
   PullRequestIcon,
 } from "./Icons";
 import { Menu } from "./Menu";
-import { GitHubProse } from "./GitHubProse";
+import { GitHubProse, TaskPullRequest, type TaskTarget } from "./GitHubProse";
 import { StatusSpinner } from "./StatusDot";
 
 /** Which open review threads a person kept for an agent to address. */
@@ -220,6 +220,19 @@ const ThreadLinksContext = createContext<ThreadLinks>({
   onShowComment: undefined,
 });
 
+/** Task boxes in a comment or review tick that comment on GitHub. */
+function itemTasks(item: PullRequestTimelineItem): { tasks?: TaskTarget } {
+  return item.id === null ? {} : { tasks: { commentId: item.id, access: item.viewerEdit } };
+}
+
+/** A thread shows its first comment, so its boxes tick that comment. */
+function threadTasks(thread: ReviewThread): { tasks?: TaskTarget } {
+  const first = thread.threadComments[0];
+  return first?.body === thread.body
+    ? { tasks: { commentId: first.id, access: first.viewerEdit } }
+    : {};
+}
+
 function Thread({ thread }: { thread: ReviewThread }) {
   const links = useContext(ThreadLinksContext);
   const linked = thread.id === null ? undefined : links.comments.get(thread.id);
@@ -282,7 +295,7 @@ function Thread({ thread }: { thread: ReviewThread }) {
           )}
           <div className="prc-body">
             <b>{thread.author ?? "Someone"}</b>
-            <GitHubProse body={thread.body} />
+            <GitHubProse body={thread.body} {...threadTasks(thread)} />
             {thread.comments > 1 && (
               <span className="prp-time">
                 {thread.comments - 1} {thread.comments === 2 ? "reply" : "replies"}
@@ -382,7 +395,7 @@ function TimelineEntry({
         <Card item={item} verb="commented">
           {item.body !== "" && (
             <div className="prp-card-b">
-              <GitHubProse body={item.body} />
+              <GitHubProse body={item.body} {...itemTasks(item)} />
             </div>
           )}
         </Card>
@@ -407,7 +420,7 @@ function TimelineEntry({
         >
           {item.body !== "" && (
             <div className="prp-card-b">
-              <GitHubProse body={item.body} />
+              <GitHubProse body={item.body} {...itemTasks(item)} />
             </div>
           )}
           {threads.length > 0 && (
@@ -521,51 +534,53 @@ export function PullRequestTimeline({
   );
   return (
     <ThreadLinksContext value={{ comments: localComments ?? new Map(), onShowComment }}>
-      <AvatarUrls.Provider value={s.avatars}>
-        {entries(s.timeline).map((entry, index) =>
-          entry.kind === "commits" ? (
-            <Event key={`commits-${String(index)}`} icon={<CommitIcon />}>
-              <span>
-                <b>{entry.items[0]?.actor ?? "Someone"}</b> added{" "}
-                {entry.items.length === 1 ? "1 commit" : `${String(entry.items.length)} commits`}{" "}
-                <When at={entry.items.at(-1)?.occurredAt ?? ""} />
+      <TaskPullRequest value={pr}>
+        <AvatarUrls.Provider value={s.avatars}>
+          {entries(s.timeline).map((entry, index) =>
+            entry.kind === "commits" ? (
+              <Event key={`commits-${String(index)}`} icon={<CommitIcon />}>
+                <span>
+                  <b>{entry.items[0]?.actor ?? "Someone"}</b> added{" "}
+                  {entry.items.length === 1 ? "1 commit" : `${String(entry.items.length)} commits`}{" "}
+                  <When at={entry.items.at(-1)?.occurredAt ?? ""} />
+                </span>
+                <ul className="prp-commits">
+                  {entry.items.map((commit, at) => (
+                    <li key={`${commit.occurredAt}-${String(at)}`}>
+                      {commit.sha !== null && <code className="prp-sha">{commit.sha}</code>}
+                      <span>{commit.text.replace(/^Commit: /, "")}</span>
+                    </li>
+                  ))}
+                </ul>
+              </Event>
+            ) : (
+              <TimelineEntry
+                key={`${entry.item.occurredAt}-${String(index)}`}
+                item={entry.item}
+                threads={threadsOf(entry.item.id)}
+                base={s.baseBranch}
+              />
+            ),
+          )}
+          {loose.length > 0 && (
+            <li className="prp-item">
+              <span className="prp-av" aria-hidden="true">
+                <ChatIcon />
               </span>
-              <ul className="prp-commits">
-                {entry.items.map((commit, at) => (
-                  <li key={`${commit.occurredAt}-${String(at)}`}>
-                    {commit.sha !== null && <code className="prp-sha">{commit.sha}</code>}
-                    <span>{commit.text.replace(/^Commit: /, "")}</span>
-                  </li>
-                ))}
-              </ul>
-            </Event>
-          ) : (
-            <TimelineEntry
-              key={`${entry.item.occurredAt}-${String(index)}`}
-              item={entry.item}
-              threads={threadsOf(entry.item.id)}
-              base={s.baseBranch}
-            />
-          ),
-        )}
-        {loose.length > 0 && (
-          <li className="prp-item">
-            <span className="prp-av" aria-hidden="true">
-              <ChatIcon />
-            </span>
-            <div className="prp-card">
-              <div className="prp-card-h">
-                <b>Review comments</b>
+              <div className="prp-card">
+                <div className="prp-card-h">
+                  <b>Review comments</b>
+                </div>
+                <div className="prp-threads prp-threads-only">
+                  {loose.map((thread) => (
+                    <Thread key={thread.id ?? thread.createdAt} thread={thread} />
+                  ))}
+                </div>
               </div>
-              <div className="prp-threads prp-threads-only">
-                {loose.map((thread) => (
-                  <Thread key={thread.id ?? thread.createdAt} thread={thread} />
-                ))}
-              </div>
-            </div>
-          </li>
-        )}
-      </AvatarUrls.Provider>
+            </li>
+          )}
+        </AvatarUrls.Provider>
+      </TaskPullRequest>
     </ThreadLinksContext>
   );
 }

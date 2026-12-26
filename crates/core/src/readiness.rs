@@ -3386,6 +3386,7 @@ mod tests {
             base_branch: "main".to_owned(),
             author: Some("me".to_owned()),
             viewer_is_author: true,
+            viewer_edit: None,
             viewer_mentioned: false,
             review_requested_from_viewer: false,
             viewer_review: None,
@@ -5422,6 +5423,7 @@ mod tests {
                 created_at: at.to_owned(),
                 updated_at: None,
                 viewer_did_author: Some(viewer),
+                viewer_edit: None,
             };
         pull.timeline
             .retain(|item| item.id.as_deref() != Some("PRR_1"));
