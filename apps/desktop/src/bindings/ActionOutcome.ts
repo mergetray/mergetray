@@ -36,13 +36,14 @@ import type { Trigger } from "./Trigger";
 import type { TriggerId } from "./TriggerId";
 import type { TriggerSource } from "./TriggerSource";
 import type { UpdateStatus } from "./UpdateStatus";
+import type { VoiceStatus } from "./VoiceStatus";
 import type { Workflow } from "./Workflow";
 import type { WorkflowRun } from "./WorkflowRun";
 
 /**
  * The result of a successful action.
  */
-export type ActionOutcome = { "type": "review_history_changed", stream: Stream, } | { "type": "review_comments_changed", stream: Stream, commentId: ReviewCommentId, } | { "type": "sources_read_changed", stream: Stream, updated: number, } | { "type": "update_status_changed", status: UpdateStatus, } | { "type": "task_definition_saved", definition: TaskDefinition, } | { "type": "task_mapping_saved", mapping: TaskMapping, } | { "type": "settings_saved", settings: Settings, } | { "type": "device_renamed", device: DeviceIdentity, } | { "type": "remote_access_config_saved", config: RemoteAccessConfig, } | { "type": "pairing_code_created", code: string, createdAt: Timestamp, expiresAt: Timestamp, } | { "type": "pairing_code_cancelled" } | { "type": "paired_device_revoked", device: PairedDevice, } | { "type": "remote_host_saved", host: RemoteHost, } | { "type": "remote_host_removed", deviceId: DeviceId, } | { "type": "repository_registered", repository: Repository, } | { "type": "repository_removed", repository: Repository, archivedStreamsRemoved: number, 
+export type ActionOutcome = { "type": "review_history_changed", stream: Stream, } | { "type": "review_comments_changed", stream: Stream, commentId: ReviewCommentId, } | { "type": "sources_read_changed", stream: Stream, updated: number, } | { "type": "update_status_changed", status: UpdateStatus, } | { "type": "task_definition_saved", definition: TaskDefinition, } | { "type": "task_mapping_saved", mapping: TaskMapping, } | { "type": "settings_saved", settings: Settings, } | { "type": "device_renamed", device: DeviceIdentity, } | { "type": "voice_key_changed", status: VoiceStatus, } | { "type": "remote_access_config_saved", config: RemoteAccessConfig, } | { "type": "pairing_code_created", code: string, createdAt: Timestamp, expiresAt: Timestamp, } | { "type": "pairing_code_cancelled" } | { "type": "paired_device_revoked", device: PairedDevice, } | { "type": "remote_host_saved", host: RemoteHost, } | { "type": "remote_host_removed", deviceId: DeviceId, } | { "type": "repository_registered", repository: Repository, } | { "type": "repository_removed", repository: Repository, archivedStreamsRemoved: number, 
 /**
  * Worktree folders deleted from MergeTray's folder.
  */

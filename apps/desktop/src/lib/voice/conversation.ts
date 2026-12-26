@@ -1,0 +1,631 @@
+/**
+ * A hands-free conversation with Dingus: the mic, turn-taking, and his voice.
+ * It holds no stored state; turns go through actions like typed ones, marked
+ * as spoken. Its view of the world is what the panel tells it (`update`).
+ */
+import type { Action } from "../../bindings/Action";
+import type { ActionOutcome } from "../../bindings/ActionOutcome";
+import type { SessionId } from "../../bindings/SessionId";
+import type { SessionProvider } from "../../bindings/SessionProvider";
+import type { VoiceEvent } from "../../bindings/VoiceEvent";
+import { decide } from "./interruption";
+import { VoicePlayer } from "./player";
+import {
+  TurnDetector,
+  isPhantom,
+  levelOf,
+  looksFinished,
+  type DetectorEvent,
+} from "./turnDetection";
+import { TurnStream, type HearingDependencies } from "./turnStream";
+
+/** What the voice bar says. */
+export type VoicePhase =
+  | "off"
+  | "starting"
+  /** Waiting for the person to talk. */
+  | "listening"
+  /** They are talking. */
+  | "hearing"
+  /** They paused; their words are on the way. */
+  | "heard"
+  | "thinking"
+  | "speaking";
+
+/** Why voice stopped, if it didn't just end. */
+export type VoiceProblem =
+  | { kind: "no_key" }
+  | { kind: "microphone"; message: string }
+  | { kind: "service"; message: string };
+
+/** Changes with the phase, a problem, or their live words; levels are read each frame instead. */
+export interface VoiceSnapshot {
+  phase: VoicePhase;
+  problem: VoiceProblem | null;
+  /** What they're saying, while they say it. */
+  words: string;
+  /** Their last words, on their way to Dingus: shown as their message until the chat has it. */
+  sending: string | null;
+  /** Something optional that failed, in the service's words (the quick acknowledgement). */
+  notice: string | null;
+}
+
+/** The conversation's session, as the panel sees it. */
+export interface VoiceSessionView {
+  id: SessionId;
+  provider: SessionProvider;
+  working: boolean;
+}
+
+export interface VoiceDependencies extends HearingDependencies {
+  attachVoice(sessionId: SessionId, onEvent: (event: VoiceEvent) => void): Promise<number>;
+  detachVoice(sessionId: SessionId, token: number): Promise<void>;
+  cancelVoice(sessionId: SessionId): Promise<void>;
+  dispatch(action: Action): Promise<ActionOutcome>;
+  /** Starts a new Dingus session with a spoken first message. */
+  startSession(text: string): Promise<SessionId | null>;
+  /** Whether an OpenAI key is saved. */
+  hasKey(): Promise<boolean>;
+  /** Opens the connection to the speech service ahead of the first reply. */
+  warm(): Promise<void>;
+  /** They paused at the end of a turn: start the quick reaction on their live words. */
+  prepareAck(words: string): Promise<void>;
+  /** They went on talking: drop the early reaction. */
+  cancelAck(): Promise<void>;
+}
+
+/** No speech for this long ends the conversation. */
+export const IDLE_LIMIT_MS = 120_000;
+/** Typing pauses listening for this long after each key press. */
+const TYPING_PAUSE_MS = 1500;
+/** Audio kept from just before speech starts, so its first sound isn't clipped. */
+const PREROLL_FRAMES = 25;
+/** How long a notice (a failed acknowledgement) stays in the voice bar. */
+const NOTICE_MS = 8000;
+/** A pause this long ends the turn when the words so far sound finished. */
+const FINISHED_PAUSE_MS = 1000;
+/** This far into a pause, the quick reaction starts on the live words, so its latency
+ *  overlaps the rest of the pause before the turn ends. */
+const EARLY_ACK_QUIET_MS = 300;
+/** Audio kept going out after a turn ends, so its last word isn't clipped. */
+const TAIL_MS = 300;
+const WORKLET_URL = "/voice-capture-worklet.js";
+
+interface CaptureFrame {
+  rms: number;
+  samples: Float32Array;
+}
+
+/** An error's own message: a backend error's, or the system's. */
+function messageOf(error: unknown): string {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof error.message === "string" &&
+    error.message !== ""
+  ) {
+    return error.message;
+  }
+  return typeof error === "string" ? error : "Something went wrong with voice.";
+}
+
+/** Why the mic couldn't open, in the system's words. */
+function microphoneMessage(error: unknown): string {
+  if (error instanceof DOMException && error.name === "NotAllowedError") {
+    return "MergeTray isn't allowed to use the microphone. Turn it on in System Settings → Privacy & Security → Microphone.";
+  }
+  if (error instanceof DOMException && error.name === "NotFoundError") {
+    return "No microphone was found.";
+  }
+  return messageOf(error);
+}
+
+export class VoiceConversation {
+  private readonly deps: VoiceDependencies;
+  private readonly listeners = new Set<() => void>();
+  private snapshot: VoiceSnapshot = {
+    phase: "off",
+    problem: null,
+    words: "",
+    sending: null,
+    notice: null,
+  };
+  /** Whether the quick reaction was started early in this pause. */
+  private ackStarted = false;
+  /** A turn that ended, still sending its last moment of audio before it's committed. */
+  private ending: { turn: TurnStream; until: number; durationMs: number } | null = null;
+  private noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  private session: VoiceSessionView | null = null;
+  private level = 0;
+
+  private stream: MediaStream | null = null;
+  private capture: AudioContext | null = null;
+  /** The mic's spectrum, for the line in the voice bar. */
+  private analyser: AnalyserNode | null = null;
+  private spectrum = new Uint8Array(0);
+  private player: VoicePlayer | null = null;
+  private detector = new TurnDetector();
+  private preroll: Float32Array[] = [];
+  /** The turn being heard, streaming to OpenAI. */
+  private turn: TurnStream | null = null;
+  private voiceToken: { sessionId: SessionId; token: number } | null = null;
+  private pausedUntil = 0;
+  private lastSpeech = 0;
+  private idleTimer: ReturnType<typeof setInterval> | null = null;
+  /** Transcriptions go one at a time, in order. */
+  private queue: Promise<void> = Promise.resolve();
+  /** Bumped on every start and end, so late work from an old run does nothing. */
+  private run = 0;
+
+  constructor(deps: VoiceDependencies) {
+    this.deps = deps;
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  getSnapshot = (): VoiceSnapshot => this.snapshot;
+
+  /** Whether the mic is on. */
+  get active(): boolean {
+    return this.snapshot.phase !== "off";
+  }
+
+  /** How loud Dingus is right now, 0…1, for his glow. */
+  speakingLevel(): number {
+    return this.player?.level() ?? 0;
+  }
+
+  /** How loud the mic is right now, 0…1, for the ring. */
+  micLevel(): number {
+    return this.active ? this.level : 0;
+  }
+
+  /** Dingus's voice's frequency bands right now, 0…255 each, low to high; empty when silent. */
+  speakingSpectrum(): Uint8Array {
+    return this.player?.spectrum() ?? new Uint8Array(0);
+  }
+
+  /** The mic's frequency bands right now, 0…255 each, low to high; empty while it's off. */
+  micSpectrum(): Uint8Array {
+    if (!this.active || this.analyser === null) return new Uint8Array(0);
+    this.analyser.getByteFrequencyData(this.spectrum);
+    return this.spectrum;
+  }
+
+  private set(patch: Partial<VoiceSnapshot>) {
+    const next = { ...this.snapshot, ...patch };
+    if (
+      next.phase === this.snapshot.phase &&
+      next.problem === this.snapshot.problem &&
+      next.words === this.snapshot.words &&
+      next.sending === this.snapshot.sending &&
+      next.notice === this.snapshot.notice
+    ) {
+      return;
+    }
+    this.snapshot = next;
+    for (const listener of this.listeners) listener();
+  }
+
+  /** The panel's conversation and whether Dingus is working in it. */
+  update(session: VoiceSessionView | null): void {
+    const previous = this.session;
+    this.session = session;
+    if (!this.active) return;
+    if (session?.id !== previous?.id) void this.attach();
+    if (session?.working === false && this.snapshot.phase === "thinking" && !this.speaking()) {
+      this.set({ phase: "listening", sending: null });
+    }
+  }
+
+  private speaking(): boolean {
+    return this.player?.speaking ?? false;
+  }
+
+  /** Clears a problem shown after voice stopped. */
+  dismiss(): void {
+    this.set({ problem: null });
+  }
+
+  async start(): Promise<void> {
+    if (this.active) return;
+    const run = ++this.run;
+    this.level = 0;
+    this.set({ phase: "starting", problem: null });
+    // The player first, before anything waits, while this is still the click: WebKit only
+    // lets audio start from one.
+    const player = new VoicePlayer();
+    this.player = player;
+    const resumed = player.resume();
+    // Awaited below; this only keeps an early return from leaving it unhandled.
+    void resumed.catch(() => undefined);
+    player.onIdle = () => {
+      if (run !== this.run) return;
+      if (this.snapshot.phase === "speaking") {
+        this.set({ phase: this.session?.working === true ? "thinking" : "listening" });
+      }
+    };
+    try {
+      if (!(await this.deps.hasKey())) {
+        if (run === this.run) this.stop({ kind: "no_key" });
+        return;
+      }
+      // So the first acknowledgement isn't spent connecting.
+      void this.deps.warm().catch(() => undefined);
+    } catch (error) {
+      if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
+      return;
+    }
+    if (run !== this.run) return;
+    let stream: MediaStream;
+    try {
+      await resumed;
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (error) {
+      if (run === this.run) this.stop({ kind: "microphone", message: microphoneMessage(error) });
+      return;
+    }
+    if (run !== this.run) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
+    this.stream = stream;
+    try {
+      const context = new AudioContext();
+      this.capture = context;
+      await context.audioWorklet.addModule(WORKLET_URL);
+      const source = context.createMediaStreamSource(stream);
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.4;
+      // Sensitive: even quiet speech reads well up the scale (the line scales to the voice).
+      analyser.minDecibels = -90;
+      analyser.maxDecibels = -40;
+      source.connect(analyser);
+      this.analyser = analyser;
+      this.spectrum = new Uint8Array(analyser.frequencyBinCount);
+      const node = new AudioWorkletNode(context, "voice-capture");
+      // Silent, but connected, so the browser keeps pulling audio through it.
+      const mute = context.createGain();
+      mute.gain.value = 0;
+      source.connect(node);
+      node.connect(mute);
+      mute.connect(context.destination);
+      node.port.onmessage = (message: MessageEvent<CaptureFrame>) => {
+        if (run === this.run) this.onFrame(message.data);
+      };
+      if (context.state === "suspended") await context.resume();
+    } catch (error) {
+      if (run === this.run) this.stop({ kind: "microphone", message: microphoneMessage(error) });
+      return;
+    }
+    if (run !== this.run) return;
+    this.detector = new TurnDetector();
+    this.lastSpeech = performance.now();
+    this.idleTimer = setInterval(() => {
+      if (performance.now() - this.lastSpeech >= IDLE_LIMIT_MS) this.stop(null);
+    }, 5000);
+    window.addEventListener("keydown", this.onKey, true);
+    this.set({ phase: this.session?.working === true ? "thinking" : "listening" });
+    await this.attach();
+  }
+
+  /** Turns everything off: the mic, his voice, and listening. */
+  stop(problem: VoiceProblem | null = null): void {
+    this.run++;
+    window.removeEventListener("keydown", this.onKey, true);
+    if (this.idleTimer !== null) clearInterval(this.idleTimer);
+    this.idleTimer = null;
+    for (const track of this.stream?.getTracks() ?? []) track.stop();
+    this.stream = null;
+    void this.capture?.close();
+    this.capture = null;
+    this.analyser = null;
+    this.player?.close();
+    this.player = null;
+    this.turn?.drop();
+    this.turn = null;
+    this.preroll = [];
+    const attached = this.voiceToken;
+    this.voiceToken = null;
+    if (attached !== null) {
+      void this.deps.detachVoice(attached.sessionId, attached.token).catch(() => undefined);
+    }
+    this.level = 0;
+    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer);
+    this.noticeTimer = null;
+    this.ending?.turn.drop();
+    this.ending = null;
+    this.dropAck();
+    this.set({ phase: "off", problem, words: "", sending: null, notice: null });
+  }
+
+  /** Listens to what Dingus says in the current session. */
+  private async attach(): Promise<void> {
+    const run = this.run;
+    const session = this.session;
+    const previous = this.voiceToken;
+    if (previous?.sessionId === session?.id) return;
+    this.voiceToken = null;
+    if (previous !== null) {
+      void this.deps.detachVoice(previous.sessionId, previous.token).catch(() => undefined);
+    }
+    if (session === null) return;
+    try {
+      const token = await this.deps.attachVoice(session.id, (event) => {
+        if (run === this.run) this.onVoice(event);
+      });
+      if (run !== this.run || this.session?.id !== session.id) {
+        void this.deps.detachVoice(session.id, token).catch(() => undefined);
+        return;
+      }
+      this.voiceToken = { sessionId: session.id, token };
+    } catch (error) {
+      if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
+    }
+  }
+
+  private onVoice(event: VoiceEvent) {
+    switch (event.type) {
+      case "audio":
+        this.player?.enqueue(event.pcm);
+        if (this.snapshot.phase !== "hearing" && this.snapshot.phase !== "heard") {
+          // He's answering, so the chat has their message by now.
+          this.set({ phase: "speaking", sending: null });
+        }
+        return;
+      case "line_done":
+        return;
+      case "error":
+        // His reply still appears in the chat; only listening stops.
+        this.stop({ kind: "service", message: event.detail });
+        return;
+      case "warning":
+        // Something optional failed: say so for a moment, and keep going.
+        this.showNotice(event.detail);
+        return;
+    }
+  }
+
+  private showNotice(notice: string) {
+    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer);
+    this.set({ notice });
+    const run = this.run;
+    this.noticeTimer = setTimeout(() => {
+      this.noticeTimer = null;
+      if (run === this.run) this.set({ notice: null });
+    }, NOTICE_MS);
+  }
+
+  private onKey = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.stop(null);
+      return;
+    }
+    // Typing, not talking: drop what's being heard and pause for a moment.
+    this.pausedUntil = performance.now() + TYPING_PAUSE_MS;
+    if (this.detector.drop()) {
+      this.dropAck();
+      this.turn?.drop();
+      this.turn = null;
+      this.player?.duck(false);
+      this.set({ phase: this.restingPhase(), words: "" });
+    }
+  };
+
+  private restingPhase(): VoicePhase {
+    if (this.speaking()) return "speaking";
+    return this.session?.working === true ? "thinking" : "listening";
+  }
+
+  private onFrame(frame: CaptureFrame) {
+    const now = performance.now();
+    const level = levelOf(frame.rms);
+    this.level = level;
+    if (now < this.pausedUntil) return;
+    if (this.turn === null) {
+      this.preroll.push(frame.samples);
+      if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
+    }
+    const event = this.detector.push(level, now, this.speaking() ? "speaking" : "listening");
+    // Everything goes out while a turn is open, pauses too, so no soft last word is lost.
+    this.turn?.push(frame.samples);
+    const ending = this.ending;
+    if (ending !== null) {
+      ending.turn.push(frame.samples);
+      if (now >= ending.until) {
+        this.ending = null;
+        this.commit(ending.turn, ending.durationMs);
+      }
+    }
+    this.earlyAck(now);
+    if (event !== null) {
+      this.onDetected(event, now);
+      return;
+    }
+    // A short pause after a finished sentence ends the turn; trailing off waits longer.
+    if (
+      this.turn !== null &&
+      this.detector.quietMs(now) >= FINISHED_PAUSE_MS &&
+      looksFinished(this.turn.words)
+    ) {
+      const ended = this.detector.end(now);
+      if (ended !== null) this.onDetected(ended, now);
+    }
+  }
+
+  /** Starts the quick reaction a moment into a pause; drops it if they go on talking. */
+  private earlyAck(now: number) {
+    const quiet = this.turn !== null ? this.detector.quietMs(now) : 0;
+    if (!this.ackStarted && this.turn !== null && quiet >= EARLY_ACK_QUIET_MS) {
+      const words = this.turn.words.trim();
+      if (words === "") return;
+      this.ackStarted = true;
+      void this.deps.prepareAck(words).catch(() => undefined);
+    } else if (this.ackStarted && this.turn !== null && quiet === 0) {
+      this.dropAck();
+    }
+  }
+
+  private dropAck() {
+    if (!this.ackStarted) return;
+    this.ackStarted = false;
+    void this.deps.cancelAck().catch(() => undefined);
+  }
+
+  private onDetected(event: DetectorEvent, now: number) {
+    switch (event.type) {
+      case "speech_start": {
+        this.lastSpeech = now;
+        const run = this.run;
+        const turn = new TurnStream(this.deps, (words) => {
+          if (run === this.run && (this.turn === turn || this.ending?.turn === turn)) {
+            this.set({ words });
+          }
+        });
+        for (const samples of this.preroll) turn.push(samples);
+        this.preroll = [];
+        this.turn = turn;
+        if (event.interrupting) this.player?.duck(true);
+        this.set({ phase: "hearing", words: "" });
+        return;
+      }
+      case "dropped":
+        this.dropAck();
+        this.turn?.drop();
+        this.turn = null;
+        this.player?.duck(false);
+        this.set({ phase: this.restingPhase(), words: "" });
+        return;
+      case "speech_end": {
+        const turn = this.turn;
+        this.turn = null;
+        if (turn === null) return;
+        this.lastSpeech = now;
+        // The early reaction (if any) is the core's now, waiting for this turn.
+        this.ackStarted = false;
+        this.set({ phase: "heard" });
+        // A moment more of audio first (see onFrame), then it's committed.
+        if (this.ending !== null) this.commit(this.ending.turn, this.ending.durationMs);
+        this.ending = { turn, until: now + TAIL_MS, durationMs: event.durationMs };
+        return;
+      }
+    }
+  }
+
+  /** The turn is over: hear its words, then act on them, one turn at a time. */
+  private commit(turn: TurnStream, durationMs: number) {
+    turn.commit();
+    const run = this.run;
+    this.queue = this.queue.then(() => this.handle(turn, durationMs, run)).catch(() => undefined);
+  }
+
+  /** Turns what the person said into what Dingus should do. */
+  private async handle(turn: TurnStream, durationMs: number, run: number): Promise<void> {
+    if (run !== this.run) return;
+    let words: string;
+    try {
+      words = await turn.heard;
+    } catch (error) {
+      if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
+      return;
+    }
+    if (run !== this.run) return;
+    // Their words stay on screen as their message until the chat shows it.
+    this.set({ words: "", sending: words.trim() === "" ? null : words });
+    const session = this.session;
+    if (isPhantom(words, durationMs)) {
+      void this.deps.cancelAck().catch(() => undefined);
+      this.player?.duck(false);
+      this.set({ phase: this.restingPhase(), sending: null });
+      return;
+    }
+    const decision = decide(words, {
+      working: session?.working ?? false,
+      speaking: this.speaking(),
+      provider: session?.provider ?? "codex",
+    });
+    // Only a spoken follow-up or steer reacts; anything else drops an early reaction.
+    if (decision.kind !== "follow_up" && decision.kind !== "steer") {
+      void this.deps.cancelAck().catch(() => undefined);
+    }
+    const hush = () => {
+      this.player?.cancel();
+      if (session !== null) void this.deps.cancelVoice(session.id).catch(() => undefined);
+    };
+    try {
+      switch (decision.kind) {
+        case "ignore":
+          this.player?.duck(false);
+          this.set({ phase: this.restingPhase(), sending: null });
+          return;
+        case "hush":
+          hush();
+          this.set({ phase: this.restingPhase(), sending: null });
+          return;
+        case "interrupt":
+          hush();
+          this.set({ sending: null });
+          if (session !== null) {
+            await this.deps.dispatch({ type: "interrupt_session", sessionId: session.id });
+          }
+          this.set({ phase: "listening" });
+          return;
+        case "steer":
+          hush();
+          if (session === null) return;
+          await this.deps.dispatch({
+            type: "steer_session",
+            sessionId: session.id,
+            text: decision.text,
+            files: [],
+            spoken: true,
+          });
+          this.set({ phase: "thinking" });
+          return;
+        case "queue":
+          hush();
+          // Queued, it shows in the queue rather than the chat.
+          this.set({ sending: null });
+          if (session === null) return;
+          await this.deps.dispatch({
+            type: "queue_session_message",
+            sessionId: session.id,
+            text: decision.text,
+            files: [],
+          });
+          this.set({ phase: "thinking" });
+          return;
+        case "follow_up":
+          hush();
+          this.set({ phase: "thinking" });
+          if (session === null) {
+            await this.deps.startSession(decision.text);
+          } else {
+            await this.deps.dispatch({
+              type: "send_follow_up",
+              sessionId: session.id,
+              text: decision.text,
+              files: [],
+              model: null,
+              effort: null,
+              spoken: true,
+            });
+          }
+          return;
+      }
+    } catch (error) {
+      if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
+    }
+  }
+}

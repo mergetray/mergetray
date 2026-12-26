@@ -93,6 +93,8 @@ const ACTION_LABELS: Record<string, string> = {
   set_settings: "Updated settings",
   set_agent_preference: "Saved agent preferences",
   rename_device: "Renamed device",
+  set_open_ai_key: "Saved the OpenAI key",
+  clear_open_ai_key: "Removed the OpenAI key",
   set_remote_access_config: "Updated remote access settings",
   create_pairing_code: "Generated pairing code",
   cancel_pairing_code: "Cancelled pairing code",

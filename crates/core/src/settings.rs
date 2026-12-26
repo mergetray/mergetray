@@ -213,6 +213,8 @@ pub enum AlphaFeature {
     ExpandBuildPreview,
     /// Split sidebar streams into Planning and Delivery sections.
     SplitAttentionByPhase,
+    /// Talk to Dingus by voice: the mic button, and voice settings.
+    VoiceForDingus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -2,7 +2,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
-doc-valid-idents = ["MergeTray", "UUIDv7", "GitHub", "SQLite", "..", "TypeScript"]
+doc-valid-idents = ["MergeTray", "UUIDv7", "GitHub", "SQLite", "..", "TypeScript", "OpenAI"]
 disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "Use Invocation or the supervised JSONL transport" },
     { path = "std::process::Command::output", reason = "Use Invocation for captured subprocess output" },

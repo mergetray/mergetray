@@ -37,6 +37,9 @@ import type { WorktreesView } from "../bindings/WorktreesView";
 import type { SessionDetail } from "../bindings/SessionDetail";
 import type { SessionEvent } from "../bindings/SessionEvent";
 import type { SessionId } from "../bindings/SessionId";
+import type { HearingEvent } from "../bindings/HearingEvent";
+import type { VoiceEvent } from "../bindings/VoiceEvent";
+import type { VoiceStatus } from "../bindings/VoiceStatus";
 import type { Settings } from "../bindings/Settings";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import type { TerminalEvent } from "../bindings/TerminalEvent";
@@ -267,6 +270,29 @@ export interface Backend {
     deviceId?: DeviceId,
   ): Promise<number>;
   detachSession(sessionId: SessionId, token: number, deviceId?: DeviceId): Promise<void>;
+  /** Whether Dingus's voice is set up. Never the key itself. Local only. */
+  voiceStatus(): Promise<VoiceStatus>;
+  /** They paused at the end of a turn: start Dingus's quick reaction on their live words. */
+  voicePrepareAck(words: string): Promise<void>;
+  /** They went on talking: drop the early reaction. */
+  voiceCancelAck(): Promise<void>;
+  /** Opens the connection to OpenAI ahead of the first reply (the mic just came on). */
+  voiceWarm(): Promise<void>;
+  /** Starts hearing one turn live; its words come as events. Returns its token. Local only. */
+  voiceListen(onEvent: (event: HearingEvent) => void): Promise<number>;
+  /** More of what the person is saying: 24 kHz mono 16-bit PCM, base64. Nothing is kept. */
+  voiceHear(token: number, pcm: string): Promise<void>;
+  /** The turn is over: `commit` to hear its words, or drop it. */
+  voiceEndListening(token: number, commit: boolean): Promise<void>;
+  /** Plays what Dingus says in `sessionId` as audio events, in order. Returns a detach token. */
+  attachVoice(sessionId: SessionId, onEvent: (event: VoiceEvent) => void): Promise<number>;
+  detachVoice(sessionId: SessionId, token: number): Promise<void>;
+  /** Stops what Dingus is saying (the person talked over him). */
+  cancelVoice(sessionId: SessionId): Promise<void>;
+  /** Plays the sample line in `voice`. Resolves once it has all been sent. */
+  voiceSample(voice: string, onEvent: (event: VoiceEvent) => void): Promise<void>;
+  /** Opens System Settings at Privacy → Microphone. */
+  openMicrophoneSettings(): Promise<void>;
   /** Says which stream is on screen so its pull requests are polled most often. */
   focusStream(streamId: StreamId | null, deviceId?: DeviceId): Promise<void>;
   /** Models an agent offers. Starts Codex if needed. */

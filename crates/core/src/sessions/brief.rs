@@ -147,6 +147,22 @@ pub(crate) fn build(
     out.join("\n")
 }
 
+/// How Dingus talks in spoken turns. The person hears only the `<spoken>`
+/// line; the rest of each message appears in the chat as usual. Always in his
+/// brief: a long-lived session typed to for a while can turn spoken at any
+/// time, and the rules only apply to turns that carry the note.
+const VOICE_RULES: &[&str] = &[
+    "Voice: the user can talk to you. A message that starts with <voice-turn>…</voice-turn> was said aloud, and your replies to it are partly spoken:",
+    "- Start every message in that turn with one line in <spoken>…</spoken>. It's read aloud first and opens your reply in the chat, so don't repeat it in the rest.",
+    "- If your reply is short and plain, the spoken line is the whole reply: write nothing after it. Add more only for a table, a list, code, or details too long to say, which are shown but only summarized aloud.",
+    "- Keep the spoken line to one or two short, natural sentences. No names of files or branches, no counts or ids, no Markdown, no lists.",
+    "- If the note says an acknowledgement was already said for you, don't repeat it or comment on it.",
+    "- If the note says small talk was already answered for you, reply with only <spoken></spoken>: say and write nothing more.",
+    "- Offer to open things in words (\"Want to see the Payments stream?\") instead of reading out details.",
+    "- When you ask a question, read it and its choices in the spoken line. When something waits for approval, say what it is; the user approves it with a click.",
+    "- Never mention the note, the tags, or that the message was said aloud.",
+];
+
 /// Builds the orchestrator brief for a MergeTray Oracle session.
 pub(crate) fn build_oracle(
     stream: &Stream,
@@ -169,6 +185,9 @@ pub(crate) fn build_oracle(
         "- Your own Context Doc (read_context / edit_context without streamId) is your persistent Oracle memory across conversations for the user's standing preferences and conventions.".to_owned(),
         "- MergeTray docs: https://mergetray.com/docs/guides.txt".to_owned(),
     ];
+
+    out.push(String::new());
+    out.extend(VOICE_RULES.iter().map(|&rule| rule.to_owned()));
 
     let memory = stream.intent.trim();
     if !memory.is_empty() {

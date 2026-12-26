@@ -179,6 +179,9 @@ pub(crate) struct TurnOptions<'a> {
     pub(crate) effort: Option<&'a str>,
     pub(crate) approval_level: Option<ApprovalLevel>,
     pub(crate) purpose: TurnPurpose,
+    /// A person said this message to Dingus: his replies in the turn are
+    /// split and spoken. Marked only once the turn is admitted.
+    pub(crate) spoken: bool,
 }
 
 /// An agent session.
@@ -261,6 +264,11 @@ pub struct FileChangeSummary {
 pub enum SessionItem {
     /// A provider or runtime warning, kept apart from the agent's messages.
     Warning {
+        text: String,
+    },
+    /// Dingus's quick spoken reaction to something said to him by voice
+    /// ("On it, checking that now."), said before his reply.
+    Acknowledgement {
         text: String,
     },
     UserMessage {
@@ -449,6 +457,13 @@ pub enum SessionEvent {
     },
     ItemCompleted {
         record: SessionItemRecord,
+    },
+    /// A line for Dingus to say aloud in a spoken turn: the `<spoken>` line an
+    /// agent message opened with, kept out of its text, or the message's
+    /// first sentences when it had none.
+    Speech {
+        item_id: String,
+        text: String,
     },
     /// State, turns, or approvals changed; reload the session.
     Changed,

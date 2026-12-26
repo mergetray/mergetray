@@ -358,6 +358,7 @@ fn hang_setup_and_token(h: &Harness, setup: &Session) -> String {
         .dispatch(Action::SendFollowUp {
             session_id: setup.id,
             text: "hang".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

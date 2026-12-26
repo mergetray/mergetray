@@ -15,7 +15,8 @@ import { AttachedFile } from "./AttachedFile";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
-import { PlusIcon, StopIcon } from "./Icons";
+import { useComposerVoice } from "./composerVoice";
+import { MicrophoneIcon, PlusIcon, StopIcon } from "./Icons";
 import { SessionOptions } from "./ApprovalPicker";
 import type { SessionChoice } from "./useSessionDraft";
 import { PromptInput } from "./PromptInput";
@@ -80,6 +81,8 @@ export function SessionComposer({
   interruptDisabled = false,
 }: SessionComposerProps) {
   const formRef = useRef<HTMLFormElement>(null);
+  const voice = useComposerVoice();
+  const empty = text.trim() === "" && files.length === 0;
   const setFilesRef = useRef(setFiles);
   useEffect(() => {
     setFilesRef.current = setFiles;
@@ -218,18 +221,37 @@ export function SessionComposer({
                 <StopIcon />
               </IconButton>
             )}
-            <Button
-              type="submit"
-              className="composer-send"
-              title={`${action} (Enter)`}
-              loading={submitting}
-              variant="solid"
-              size="standard"
-              disabled={disabled || (text.trim() === "" && files.length === 0)}
-            >
-              {!submitting && <span aria-hidden="true">↑</span>}
-              <span className="sr-only">{action}</span>
-            </Button>
+            {voice !== null && empty && !submitting ? (
+              // With nothing typed, the mic is the main button; once there's text, Send is.
+              <Button
+                type="button"
+                className="composer-send composer-mic"
+                title="Talk to Dingus"
+                variant="solid"
+                size="standard"
+                loading={voice.active}
+                disabled={voice.active}
+                onClick={() => {
+                  voice.onVoice(formRef.current?.getBoundingClientRect().height ?? null);
+                }}
+              >
+                {!voice.active && <MicrophoneIcon aria-hidden="true" />}
+                <span className="sr-only">Talk to Dingus</span>
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                className="composer-send"
+                title={`${action} (Enter)`}
+                loading={submitting}
+                variant="solid"
+                size="standard"
+                disabled={disabled || empty}
+              >
+                {!submitting && <span aria-hidden="true">↑</span>}
+                <span className="sr-only">{action}</span>
+              </Button>
+            )}
           </div>
         </div>
       </form>

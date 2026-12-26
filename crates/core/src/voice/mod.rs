@@ -1,0 +1,493 @@
+//! Talking to Dingus by voice. Spoken turns are ordinary Oracle turns: the
+//! person's words carry a short note ([`note`]), and Dingus opens each message
+//! with one `<spoken>…</spoken>` line that is said aloud and kept out of the
+//! chat ([`spoken`]).
+//!
+//! Audio never touches stored state. While the person talks, the interface
+//! streams their audio to a live hearing ([`Core::listen`]) and gets their
+//! words back, then sends them as a spoken turn. A listener ([`Core::attach_voice`]) hears each line Dingus
+//! says, as audio, in order ([`queue`]). The OpenAI key stays in the Keychain
+//! ([`key`]); the speech service sits behind [`provider::VoiceProvider`].
+
+pub mod ack;
+mod hearing;
+pub mod key;
+pub mod note;
+pub mod provider;
+mod queue;
+pub mod spoken;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::Core;
+use crate::actions::ActionOutcome;
+use crate::error::CoreError;
+use crate::ids::{ActionId, SessionId};
+use crate::sessions::{SessionEvent, SessionSink, ViewerGone};
+
+pub use self::hearing::{HearingEvent, HearingSink};
+use self::provider::VoiceProvider;
+use self::queue::SpeechQueue;
+
+/// OpenAI's voices, in the order Settings offers them.
+pub const VOICES: &[&str] = &[
+    "ballad", "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse",
+];
+/// The voice used until the person picks one.
+pub const DEFAULT_VOICE: &str = "ballad";
+/// What a voice sample says.
+pub const SAMPLE_LINE: &str = "Hi, I'm Dingus. Ask me what needs you, and I'll tell you.";
+
+/// Whether an OpenAI key is saved. The key itself never leaves the core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum VoiceKey {
+    Missing,
+    Saved,
+}
+
+/// What Settings and the mic button need to know about Dingus's voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct VoiceStatus {
+    pub key: VoiceKey,
+    /// Whether this build can speak and listen at all.
+    pub available: bool,
+    /// The voice he speaks in.
+    pub voice: String,
+    pub voices: Vec<String>,
+}
+
+/// What a voice listener receives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum VoiceEvent {
+    /// Mono 16-bit little-endian PCM at 24 kHz, base64, for line `seq`.
+    Audio { seq: u32, pcm: String },
+    /// Line `seq` has been said in full.
+    LineDone { seq: u32 },
+    /// The speech service's own message. Nothing more of that line is said.
+    Error { detail: String },
+    /// The speech service's own message about something optional (the quick
+    /// acknowledgement). Shown, but the conversation goes on.
+    Warning { detail: String },
+}
+
+/// Receives voice events for one listener. Must not block.
+pub type VoiceSink = Arc<dyn Fn(VoiceEvent) -> Result<(), ViewerGone> + Send + Sync>;
+
+struct Listener {
+    token: u64,
+    queue: Arc<SpeechQueue>,
+    sink: VoiceSink,
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Listener")
+            .field("token", &self.token)
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Who is listening to each Dingus session.
+#[derive(Debug, Default)]
+pub(crate) struct Voices {
+    listeners: Mutex<HashMap<SessionId, Vec<Listener>>>,
+    hearings: hearing::Hearings,
+    /// The last few quick reactions, so the next starts differently.
+    acks: Mutex<Vec<String>>,
+    /// A quick reaction started early, on the live words, while the person
+    /// paused at the end of their turn. The turn uses it if its words match.
+    early: Mutex<Option<ack::Asking>>,
+}
+
+impl Voices {
+    fn each(&self, session_id: SessionId, mut act: impl FnMut(&Listener)) {
+        if let Ok(listeners) = self.listeners.lock()
+            && let Some(listeners) = listeners.get(&session_id)
+        {
+            for listener in listeners {
+                act(listener);
+            }
+        }
+    }
+
+    /// Says `text` to everyone listening to `session_id`.
+    pub(crate) fn say(&self, session_id: SessionId, text: &str) {
+        self.each(session_id, |listener| listener.queue.say(text));
+    }
+
+    /// The last few acknowledgements said in `session_id`, oldest first.
+    fn recent_acks(&self) -> Vec<String> {
+        self.acks.lock().map_or_default(|acks| acks.clone())
+    }
+
+    fn remember_ack(&self, line: &str) {
+        const KEPT: usize = 3;
+        if let Ok(mut recent) = self.acks.lock() {
+            recent.push(line.to_owned());
+            if recent.len() > KEPT {
+                let _oldest = recent.remove(0);
+            }
+        }
+    }
+
+    /// The quick reaction started early, if any, taking it out.
+    fn take_early(&self) -> Option<ack::Asking> {
+        self.early.lock().ok().and_then(|mut early| early.take())
+    }
+
+    /// Tells everyone listening to `session_id` about something optional that failed.
+    fn warn(&self, session_id: SessionId, detail: &str) {
+        self.each(session_id, |listener| {
+            let _gone = (listener.sink)(VoiceEvent::Warning {
+                detail: detail.to_owned(),
+            });
+        });
+    }
+
+    /// Stops what's being said to `session_id`.
+    pub(crate) fn cancel(&self, session_id: SessionId) {
+        self.each(session_id, |listener| listener.queue.cancel());
+    }
+
+    fn add(&self, session_id: SessionId, listener: Listener) -> Result<(), CoreError> {
+        self.listeners
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?
+            .entry(session_id)
+            .or_default()
+            .push(listener);
+        Ok(())
+    }
+
+    fn remove(&self, session_id: SessionId, token: u64) -> Option<Listener> {
+        let mut listeners = self.listeners.lock().ok()?;
+        let list = listeners.get_mut(&session_id)?;
+        let index = list.iter().position(|listener| listener.token == token)?;
+        let removed = list.remove(index);
+        if list.is_empty() {
+            let _empty = listeners.remove(&session_id);
+        }
+        Some(removed)
+    }
+
+    /// Stops everyone, when the app quits.
+    pub(crate) fn stop_all(&self) {
+        if let Ok(mut listeners) = self.listeners.lock() {
+            for listener in listeners.values().flatten() {
+                listener.queue.stop();
+            }
+            listeners.clear();
+        }
+        self.hearings.close_all();
+    }
+}
+
+impl Core {
+    fn voice_provider(&self) -> Result<&Arc<dyn VoiceProvider>, CoreError> {
+        self.deps
+            .voice
+            .as_ref()
+            .ok_or_else(|| CoreError::invalid("Voice isn't available in this build."))
+    }
+
+    fn openai_key(&self) -> Result<String, CoreError> {
+        self.deps
+            .secrets
+            .read()?
+            .ok_or_else(|| CoreError::invalid("Add an OpenAI API key to talk to Dingus."))
+    }
+
+    /// The voice Dingus speaks in: the one picked in Settings, if it's offered.
+    fn chosen_voice(&self) -> Result<String, CoreError> {
+        let picked = self
+            .settings()?
+            .oracle
+            .and_then(|oracle| oracle.voice)
+            .and_then(|voice| voice.voice)
+            .filter(|voice| VOICES.contains(&voice.as_str()));
+        Ok(picked.unwrap_or_else(|| DEFAULT_VOICE.to_owned()))
+    }
+
+    pub fn voice_status(&self) -> Result<VoiceStatus, CoreError> {
+        let saved = self.deps.secrets.read()?.is_some();
+        Ok(VoiceStatus {
+            key: if saved {
+                VoiceKey::Saved
+            } else {
+                VoiceKey::Missing
+            },
+            available: self.deps.voice.is_some(),
+            voice: self.chosen_voice()?,
+            voices: VOICES.iter().map(|&voice| voice.to_owned()).collect(),
+        })
+    }
+
+    /// Checks `key` with the speech service, then keeps it in the Keychain.
+    pub(crate) fn set_openai_key(
+        &self,
+        id: ActionId,
+        key: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(CoreError::invalid("Paste an OpenAI API key."));
+        }
+        self.voice_provider()?
+            .check_key(key)
+            .map_err(CoreError::Invalid)?;
+        self.deps.secrets.write(key)?;
+        let status = self.voice_status()?;
+        self.commit(id, move |_tx| Ok(ActionOutcome::VoiceKeyChanged { status }))
+    }
+
+    pub(crate) fn clear_openai_key(&self, id: ActionId) -> Result<ActionOutcome, CoreError> {
+        self.deps.secrets.delete()?;
+        self.voices.stop_all();
+        let status = self.voice_status()?;
+        self.commit(id, move |_tx| Ok(ActionOutcome::VoiceKeyChanged { status }))
+    }
+
+    /// Starts saying what Dingus says in `session_id` to `sink`, until
+    /// [`Core::detach_voice`]. Returns the token for detaching.
+    pub fn attach_voice(&self, session_id: SessionId, sink: VoiceSink) -> Result<u64, CoreError> {
+        let session = crate::sessions::store::require_session(&*self.lock()?, session_id)?;
+        if !crate::db::is_oracle_stream(&*self.lock()?, session.stream_id)? {
+            return Err(CoreError::invalid("Only Dingus talks back."));
+        }
+        let provider = Arc::clone(self.voice_provider()?);
+        let key = self.openai_key()?;
+        let queue = Arc::new(SpeechQueue::start(
+            provider,
+            key,
+            self.chosen_voice()?,
+            Arc::clone(&sink),
+        ));
+        let heard = Arc::downgrade(&queue);
+        let lines: SessionSink = Arc::new(move |event: SessionEvent| {
+            let queue = heard.upgrade().ok_or(ViewerGone)?;
+            if let SessionEvent::Speech { text, .. } = event {
+                queue.say(&text);
+            }
+            Ok(())
+        });
+        let token = self.sessions.attach(session_id, lines)?;
+        tracing::info!(%session_id, token, "listening to Dingus");
+        self.voices
+            .add(session_id, Listener { token, queue, sink })?;
+        Ok(token)
+    }
+
+    pub fn detach_voice(&self, session_id: SessionId, token: u64) -> Result<(), CoreError> {
+        if let Some(listener) = self.voices.remove(session_id, token) {
+            listener.queue.stop();
+        }
+        self.sessions.detach(session_id, token)
+    }
+
+    /// Stops what Dingus is saying in `session_id` (the person talked over
+    /// him). Nothing stored changes.
+    pub fn cancel_voice(&self, session_id: SessionId) {
+        self.voices.cancel(session_id);
+    }
+
+    /// Says [`SAMPLE_LINE`] in `voice` to `sink`, then returns.
+    pub fn voice_sample(&self, voice: &str, sink: &VoiceSink) -> Result<(), CoreError> {
+        if !VOICES.contains(&voice) {
+            return Err(CoreError::invalid(format!(
+                "{voice} isn't one of the voices."
+            )));
+        }
+        let provider = self.voice_provider()?;
+        let key = self.openai_key()?;
+        let mut listening = true;
+        provider
+            .speak(
+                &key,
+                voice,
+                queue::STYLE,
+                SAMPLE_LINE,
+                &mut |pcm: &[u8]| {
+                    listening = sink(VoiceEvent::Audio {
+                        seq: 0,
+                        pcm: BASE64.encode(pcm),
+                    })
+                    .is_ok();
+                    listening
+                },
+            )
+            .map_err(CoreError::Invalid)?;
+        if listening {
+            let _gone = sink(VoiceEvent::LineDone { seq: 0 });
+        }
+        Ok(())
+    }
+
+    /// Keeps an acknowledgement in the chat, in the turn it acknowledged (the
+    /// one `id` just started or steered). The chat shows it after the person's
+    /// words. Failing to keep it doesn't fail the turn, which already started.
+    pub(crate) fn keep_acknowledgement(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        ack: Option<String>,
+    ) {
+        let Some(text) = ack else {
+            return;
+        };
+        let kept = (|| -> Result<(), CoreError> {
+            let conn = self.lock()?;
+            let session = crate::sessions::store::require_session(&conn, session_id)?;
+            let Some(turn_id) = session.current_turn_id else {
+                return Ok(());
+            };
+            let record = crate::sessions::SessionItemRecord {
+                item_id: format!("ack-{id}"),
+                turn_id,
+                item: crate::sessions::SessionItem::Acknowledgement { text },
+                completed_at: self.now(),
+            };
+            crate::sessions::store::upsert_item(&conn, session_id, &record)?;
+            drop(conn);
+            self.sessions.item_done(session_id, record);
+            Ok(())
+        })();
+        if let Err(error) = kept {
+            tracing::warn!(%error, %session_id, "couldn't keep Dingus's acknowledgement");
+        }
+    }
+
+    /// The mic just came on: open the connection to the speech service in the
+    /// background, so the first acknowledgement isn't spent connecting. Does
+    /// nothing without a key or a speech service.
+    pub fn warm_voice(&self) {
+        let Some(provider) = self.deps.voice.clone() else {
+            return;
+        };
+        let Some(key) = self.deps.secrets.read().ok().flatten() else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("dingus-voice-warm".to_owned())
+            .spawn(move || provider.warm(&key));
+        if let Err(error) = spawned {
+            tracing::debug!(%error, "couldn't warm Dingus's voice");
+        }
+    }
+
+    /// The person paused at the end of a turn: start the quick reaction on
+    /// their live words now, so its latency overlaps the pause. The turn uses
+    /// it if its final words match. Nothing for a bare stop, wait, or no.
+    pub fn prepare_ack(&self, words: &str) {
+        let replaced = self.voices.take_early();
+        drop(replaced);
+        if ack::holds(words) {
+            return;
+        }
+        let Some(provider) = self.deps.voice.as_ref() else {
+            return;
+        };
+        let Some(key) = self.deps.secrets.read().ok().flatten() else {
+            return;
+        };
+        let asking = ack::ask(provider, &key, words, &self.voices.recent_acks());
+        if let Ok(mut early) = self.voices.early.lock() {
+            *early = asking;
+        }
+    }
+
+    /// The person went on talking: the early reaction no longer fits.
+    pub fn cancel_ack(&self) {
+        if let Some(early) = self.voices.take_early() {
+            tracing::debug!(
+                after_ms = ack::millis(early.started.elapsed()),
+                "quick reaction cancelled: they went on talking"
+            );
+        }
+    }
+
+    /// A spoken turn arrived in `session_id`: stops what he was saying, and
+    /// says a quick reaction if one comes in time, using the one started on
+    /// the live words when they match. Returns what was said, for the note.
+    /// Late or failed, a greeting or mic check still gets a canned line.
+    pub(crate) fn acknowledge(
+        &self,
+        session_id: SessionId,
+        words: &str,
+    ) -> Option<(String, ack::Kind)> {
+        self.voices.cancel(session_id);
+        let early = self.voices.take_early();
+        if ack::holds(words) {
+            return None;
+        }
+        let provider = self.deps.voice.as_ref()?;
+        let key = self.deps.secrets.read().ok().flatten()?;
+        let arrived = std::time::Instant::now();
+        let later = |budget| arrived.checked_add(budget).unwrap_or(arrived);
+        let (asking, until, head_start) = match early {
+            Some(early) if ack::close_enough(&early.words, words) => {
+                let head_start = arrived.saturating_duration_since(early.started);
+                let until = early
+                    .started
+                    .checked_add(ack::EARLY_BUDGET)
+                    .unwrap_or(arrived)
+                    .min(later(ack::ACK_TIMEOUT));
+                (early, until, Some(head_start))
+            }
+            stale => {
+                if stale.is_some() {
+                    tracing::debug!("quick reaction was for other words; asking again");
+                }
+                (
+                    ack::ask(provider, &key, words, &self.voices.recent_acks())?,
+                    later(ack::ACK_TIMEOUT),
+                    None,
+                )
+            }
+        };
+        let outcome = asking.wait(until);
+        tracing::debug!(
+            early = head_start.is_some(),
+            head_start_ms = head_start.map(ack::millis),
+            waited_ms = ack::millis(arrived.elapsed()),
+            outcome = match &outcome {
+                ack::Ack::Replied(_) => "replied",
+                ack::Ack::Late => "late",
+                ack::Ack::Failed(_) => "failed",
+            },
+            "quick reaction"
+        );
+        let reply = match outcome {
+            ack::Ack::Replied(reply) => Some(reply),
+            ack::Ack::Late => ack::fallback(words),
+            // Only a nicety: his reply still comes and is still said, so a failed
+            // reaction mustn't end the conversation the way a failed line does.
+            ack::Ack::Failed(detail) => {
+                tracing::warn!(%session_id, %detail, "Dingus couldn't react to a spoken turn");
+                self.voices.warn(session_id, &detail);
+                ack::fallback(words)
+            }
+        }?;
+        let line = reply.line?;
+        self.voices.remember_ack(&line);
+        self.voices.say(session_id, &line);
+        Some((line, reply.kind))
+    }
+}

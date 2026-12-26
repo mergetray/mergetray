@@ -480,6 +480,7 @@ impl Core {
                 preview_setup: true,
                 workflow_memory: false,
                 purpose: crate::sessions::LaunchPurpose::Chat,
+                spoken: false,
             },
         )
     }

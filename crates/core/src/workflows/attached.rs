@@ -2710,6 +2710,7 @@ impl Core {
             preview_setup: false,
             workflow_memory: false,
             purpose: crate::sessions::LaunchPurpose::Chat,
+            spoken: false,
         };
         let reusable = match session_from.as_deref() {
             Some(source_id) => session_for_source_node(&*self.lock()?, run, source_id, &launch)?,
@@ -2899,6 +2900,7 @@ impl Core {
                 model,
                 effort,
                 purpose: crate::sessions::TurnPurpose::Task,
+                spoken: false,
             },
         )?;
         self.commit(id, |tx| {

@@ -15753,6 +15753,266 @@ button.cc-quote:hover:not(:disabled) {
   }
 }
 
+/* Talking to Dingus: a soft brand-orange glow behind him while the mic is on, even with the
+   chat closed. Two small blurred blobs drift around each other off-centre, so its outline keeps
+   changing instead of reading as a circle; sparks flicker now and then. It swells a little with
+   his voice as he speaks, and gives way to his own glow while he thinks. */
+.oracle-fab-listening {
+  --voice-glow: 0;
+  position: absolute;
+  inset: -3px;
+  z-index: 0;
+  pointer-events: none;
+  transform: scale(calc(1 + 0.06 * var(--voice-glow)));
+  transition: opacity 400ms ease;
+}
+
+.oracle-fab-listening::before,
+.oracle-fab-listening::after {
+  content: "";
+  position: absolute;
+  border-radius: 46% 54% 60% 40% / 44% 48% 52% 56%;
+  filter: blur(10px);
+}
+
+.oracle-fab-listening::before {
+  inset: 4px 16px 14px 4px;
+  background: radial-gradient(
+    circle at 50% 50%,
+    color-mix(in srgb, var(--accent) 55%, transparent) 0%,
+    color-mix(in srgb, var(--accent) 0%, transparent) 70%
+  );
+  animation:
+    oracle-fab-aura-drift 9s ease-in-out infinite,
+    oracle-fab-aura-flow 7s ease-in-out infinite;
+}
+
+.oracle-fab-listening::after {
+  inset: 14px 4px 4px 16px;
+  background: radial-gradient(
+    circle at 50% 50%,
+    color-mix(in srgb, var(--accent) 45%, #ffd2b8 10%) 0%,
+    color-mix(in srgb, var(--accent) 0%, transparent) 70%
+  );
+  animation:
+    oracle-fab-aura-drift 11s ease-in-out -5s infinite reverse,
+    oracle-fab-aura-flow 8.5s ease-in-out -3s infinite reverse;
+}
+
+/* His own glow shows while he thinks; two glows at once is too much. */
+.oracle-fab-listening[data-phase="thinking"] {
+  opacity: 0;
+}
+
+/* Each blob wanders a little way round the middle and back. */
+@keyframes oracle-fab-aura-drift {
+  0%,
+  100% {
+    translate: 0 0;
+  }
+  25% {
+    translate: 4px -3px;
+  }
+  50% {
+    translate: 2px 4px;
+  }
+  75% {
+    translate: -4px 1px;
+  }
+}
+
+@keyframes oracle-fab-aura-flow {
+  0%,
+  100% {
+    border-radius: 46% 54% 60% 40% / 44% 48% 52% 56%;
+    scale: 1;
+  }
+  33% {
+    border-radius: 62% 38% 44% 56% / 56% 60% 40% 44%;
+    scale: 1.08 0.94;
+  }
+  66% {
+    border-radius: 38% 62% 56% 44% / 60% 40% 60% 40%;
+    scale: 0.94 1.06;
+  }
+}
+
+.oracle-fab-spark {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  animation: oracle-fab-spark 3s ease-out infinite both;
+  opacity: 0;
+}
+
+/* The spark itself, at the glow's edge; its parent turns it to its place. */
+.oracle-fab-spark::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  width: 3px;
+  height: 3px;
+  margin-left: -1.5px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--accent) 40%, #fff);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--accent) 70%, #fff);
+  opacity: 0.8;
+}
+
+.oracle-fab-listening[data-phase="thinking"] .oracle-fab-spark,
+.oracle-fab-listening[data-phase="speaking"] .oracle-fab-spark {
+  display: none;
+}
+
+/* Mostly dark, then a quick flicker outward. */
+@keyframes oracle-fab-spark {
+  0%,
+  78% {
+    opacity: 0;
+    scale: 0.6;
+    translate: 0 0;
+  }
+  82% {
+    opacity: 1;
+    scale: 1;
+  }
+  86% {
+    opacity: 0.3;
+  }
+  90% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    scale: 0.4;
+    translate: 0 -5px;
+  }
+}
+
+/* The voice bar takes the composer's place while the mic is on. Approvals and questions
+   above it stay, so they can still be read and clicked. */
+.oracle-flyout-content[data-voice] .session-footer .composer {
+  display: none;
+}
+
+.oracle-flyout-content[data-voice] .session-footer:not(:has(> :not(.composer))) {
+  display: none;
+}
+
+.oracle-voice-bar,
+.oracle-voice-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 12px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.oracle-voice-notice {
+  flex-wrap: wrap;
+}
+
+/* In the panel the bar is the composer's glass pill, corners and all, in the composer's place. */
+.oracle-flyout .oracle-voice-bar,
+.oracle-flyout .oracle-voice-notice {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  margin: 0 10px 10px;
+  overflow: hidden;
+  border-color: var(--oracle-edge);
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  box-shadow: var(--oracle-shine), var(--oracle-shadow);
+  -webkit-backdrop-filter: blur(14px) saturate(1.6);
+  backdrop-filter: blur(14px) saturate(1.6);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .oracle-flyout .oracle-voice-bar,
+  .oracle-flyout .oracle-voice-notice {
+    background: var(--surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+.oracle-voice-notice-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.oracle-voice-notice-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.oracle-voice-level {
+  --voice-level: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 9999px;
+  color: var(--voice-you, #8433f5);
+  box-shadow: 0 0 0 calc(1px + 5px * var(--voice-level))
+    color-mix(in srgb, var(--voice-you, #8433f5) 35%, transparent);
+}
+
+/* End sits evenly inside the bar's rounded corners: their radius less the bar's padding. */
+.oracle-flyout .oracle-voice-bar button {
+  border-radius: 14px;
+}
+
+/* Listening: a brand-orange line across the bar that moves with their voice. */
+/* The meter: the person's bars in their purple (border colour), Dingus's in orange (text
+   colour), and "Thinking" in muted text (caret colour). The canvas reads all three. */
+.oracle-voice-meter {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  border: 0 solid var(--voice-you, #8433f5);
+  color: var(--accent);
+  caret-color: var(--text-muted);
+}
+
+/* A failed acknowledgement, in OpenAI's words, for a few seconds; voice goes on. */
+.oracle-voice-warning {
+  color: var(--needs-you);
+}
+
+.oracle-voice-bar[data-phase="thinking"] .oracle-voice-level,
+.oracle-voice-bar[data-phase="speaking"] .oracle-voice-level {
+  color: var(--text-muted);
+}
+
+.oracle-voice-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oracle-fab-listening,
+  .oracle-fab-listening::before,
+  .oracle-fab-listening::after {
+    transform: none;
+    animation: none;
+  }
+
+  .oracle-fab-spark {
+    display: none;
+  }
+}
+
 /* Full screen: the app blurs away behind the chat, and takes no clicks. */
 .oracle-scrim {
   position: fixed;
@@ -15812,6 +16072,8 @@ button.cc-quote:hover:not(:disabled) {
 .oracle-flyout {
   --oracle-bubble: var(--surface);
   --oracle-mine: color-mix(in srgb, #8433f5 13%, var(--surface));
+  /* The person's voice: their bubbles' purple, bright enough for thin bars and the mic. */
+  --voice-you: #8433f5;
   --oracle-edge: color-mix(in srgb, var(--text) 11%, transparent);
   --oracle-shadow: 0 1px 2px rgb(0 0 0 / 0.07), 0 4px 12px rgb(0 0 0 / 0.1);
   --oracle-shade: rgb(0 0 0 / 0.26);
@@ -15832,6 +16094,7 @@ button.cc-quote:hover:not(:disabled) {
 :root[data-theme="dark"] .oracle-flyout {
   --oracle-bubble: var(--surface-muted);
   --oracle-mine: color-mix(in srgb, #8433f5 36%, var(--surface));
+  --voice-you: #a26cfa;
   --oracle-edge: color-mix(in srgb, var(--text) 15%, transparent);
   --oracle-shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 14px rgb(0 0 0 / 0.38);
   --oracle-shade: rgb(0 0 0 / 0.6);
@@ -16177,6 +16440,28 @@ button.cc-quote:hover:not(:disabled) {
   border: 1px solid var(--oracle-edge);
   border-radius: 20px 20px 6px;
   background: var(--oracle-mine);
+}
+
+/* Talking: the voice bar says he's thinking, so the chat's typing dots would be a second
+   sign of the same thing. */
+.oracle-flyout-content[data-voice] .chat-reply[data-waiting] {
+  display: none;
+}
+
+/* Dingus's quick spoken reaction: a small bubble of his, before the work. */
+.message-acknowledgement {
+  color: var(--text-muted);
+}
+
+.oracle-session-host .conversation-turn > .message-acknowledgement {
+  align-self: flex-start;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 7px 14px;
+  border: 1px solid var(--oracle-edge);
+  border-radius: 20px 20px 20px 6px;
+  background: var(--oracle-bubble);
+  box-shadow: var(--oracle-shadow);
 }
 
 /* Keeps the copy button at the bubble's right edge. */

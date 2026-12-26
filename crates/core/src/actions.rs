@@ -220,6 +220,13 @@ pub enum Action {
     RenameDevice {
         name: String,
     },
+    /// Checks an OpenAI API key for Dingus's voice and keeps it in the
+    /// Keychain. The action log never records it.
+    SetOpenAiKey {
+        key: String,
+    },
+    /// Forgets the OpenAI API key, which turns Dingus's voice off.
+    ClearOpenAiKey,
     /// Enable or disable host remote access and optionally update its listen port.
     SetRemoteAccessConfig {
         enabled: bool,
@@ -712,6 +719,11 @@ pub enum Action {
         model: Option<String>,
         /// A reasoning effort the model supports; `None` uses its default.
         effort: Option<String>,
+        /// Said aloud to Dingus: the core adds the voice note for him and keeps
+        /// his spoken line out of the chat. Only a person talking to Dingus sets it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        spoken: bool,
     },
     /// Replace the first-line title of a session a person started by typing
     /// with a generated one. Skipped if the title is no longer `replacing`.
@@ -734,6 +746,11 @@ pub enum Action {
         model: Option<String>,
         /// Switch effort from this turn on; `None` keeps the current one.
         effort: Option<String>,
+        /// Said aloud to Dingus: the core adds the voice note for him and keeps
+        /// his spoken line out of the chat. Only a person talking to Dingus sets it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        spoken: bool,
     },
     /// Continue a session after a failed turn.
     RetrySession {
@@ -763,6 +780,11 @@ pub enum Action {
         text: String,
         #[serde(default)]
         files: Vec<String>,
+        /// Said aloud to Dingus: the core adds the voice note for him and keeps
+        /// his spoken line out of the chat. Only a person talking to Dingus sets it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        spoken: bool,
     },
     /// Queue a message to run as the next follow-up turn once the current turn finishes.
     QueueSessionMessage {
@@ -1341,6 +1363,11 @@ impl Action {
                 "token": token.as_ref().filter(|token| !token.trim().is_empty()).map(|_| "[redacted]"),
             })
             .to_string(),
+            Self::SetOpenAiKey { .. } => serde_json::json!({
+                "type": "set_open_ai_key",
+                "key": "[redacted]",
+            })
+            .to_string(),
             // Typed text can be a password, so the log keeps only its length.
             Self::SimulatorInput {
                 stream_id,
@@ -1357,6 +1384,7 @@ impl Action {
             | Self::SaveTaskDefinition { .. }
             | Self::DeleteTaskDefinition { .. }
             | Self::SetTaskMapping { .. }
+            | Self::ClearOpenAiKey
             | Self::CheckForUpdates
             | Self::UpdateAndRestart { .. }
             | Self::SetSettings { .. }
@@ -1555,6 +1583,10 @@ pub enum ActionOutcome {
     },
     DeviceRenamed {
         device: crate::device::DeviceIdentity,
+    },
+    /// The OpenAI key was saved or forgotten. Only whether one is saved.
+    VoiceKeyChanged {
+        status: crate::voice::VoiceStatus,
     },
     RemoteAccessConfigSaved {
         config: crate::remote_access::RemoteAccessConfig,
@@ -1870,6 +1902,7 @@ impl ActionOutcome {
             | Self::SetupTerminalClosed { .. }
             | Self::SettingsSaved { .. }
             | Self::DeviceRenamed { .. }
+            | Self::VoiceKeyChanged { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCreated { .. }
             | Self::PairingCodeCancelled
@@ -1928,6 +1961,7 @@ impl ActionOutcome {
             | Self::TaskMappingSaved { .. }
             | Self::SettingsSaved { .. }
             | Self::DeviceRenamed { .. }
+            | Self::VoiceKeyChanged { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCancelled
             | Self::PairedDeviceRevoked { .. }

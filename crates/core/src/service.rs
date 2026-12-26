@@ -100,6 +100,10 @@ pub struct CoreDeps {
     pub default_device_name: Option<String>,
     /// Application version advertised in remote handshakes.
     pub app_version: String,
+    /// Where the OpenAI key for Dingus's voice is kept.
+    pub secrets: Arc<dyn crate::voice::key::SecretStore>,
+    /// The speech service behind Dingus's voice. `None` turns voice off.
+    pub voice: Option<Arc<dyn crate::voice::provider::VoiceProvider>>,
 }
 
 impl CoreDeps {
@@ -127,6 +131,10 @@ impl CoreDeps {
             codex_home: crate::codex::default_codex_home(),
             default_device_name: None,
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            secrets: Arc::new(crate::voice::key::CachedSecretStore::new(Arc::new(
+                crate::voice::key::KeychainStore::openai(),
+            ))),
+            voice: None,
         }
     }
 }
@@ -218,6 +226,8 @@ pub struct Core {
     pub(crate) comment_images: Mutex<crate::pulls::CommentImageCache>,
     /// What Claude Code's model aliases last meant, for when it can't say.
     pub(crate) claude_models: crate::sessions::claude::KnownModels,
+    /// Who is listening to Dingus right now.
+    pub(crate) voices: crate::voice::Voices,
     stopping: AtomicBool,
     terminal_events: Sender<TerminalMessage>,
     terminal_persister: Mutex<Option<thread::JoinHandle<()>>>,
@@ -457,6 +467,7 @@ impl Core {
             avatars: Mutex::new(crate::pulls::AvatarCache::default()),
             comment_images: Mutex::new(crate::pulls::CommentImageCache::default()),
             claude_models: crate::sessions::claude::KnownModels::default(),
+            voices: crate::voice::Voices::default(),
             runner_signal,
             sync_signal,
             event_signal,
@@ -477,6 +488,7 @@ impl Core {
     /// Ends running terminals and saves their scrollback. Call when the app quits;
     /// shells and processes belong to the app and do not outlive it.
     pub fn shutdown(&self) {
+        self.voices.stop_all();
         self.stop_processes();
         let _sent = self.terminal_events.send(TerminalMessage::Shutdown);
         if let Ok(mut thread) = self.terminal_persister.lock()
@@ -764,6 +776,8 @@ impl Core {
             Action::SetSettings { settings } => self.set_settings(id, &settings),
             Action::SetAgentPreference { preference } => self.set_agent_preference(id, preference),
             Action::RenameDevice { name } => self.rename_device(id, &name),
+            Action::SetOpenAiKey { key } => self.set_openai_key(id, &key),
+            Action::ClearOpenAiKey => self.clear_openai_key(id),
             Action::SetRemoteAccessConfig { enabled, port } => {
                 self.set_remote_access_config(id, enabled, port)
             }
@@ -1177,10 +1191,22 @@ impl Core {
                 files,
                 model,
                 effort,
+                spoken,
             } => {
                 if matches!(actor, Actor::Agent { .. }) {
                     self.validate_agent_model(provider, model.as_deref())?;
                 }
+                if spoken {
+                    self.require_spoken_to_dingus(actor, stream_id)?;
+                    // A new chat has no reaction (nobody's listening to it yet), so an
+                    // early one mustn't wait around for a later turn.
+                    self.cancel_ack();
+                }
+                let sent = if spoken {
+                    crate::voice::note::wrap(&prompt, None)
+                } else {
+                    prompt.clone()
+                };
                 let approval_level =
                     self.resolve_agent_approval_level(actor, provider, approval_level)?;
                 let outcome = self.start_session(
@@ -1188,7 +1214,7 @@ impl Core {
                     &crate::sessions::SessionLaunch {
                         provider,
                         stream_id,
-                        prompt: &prompt,
+                        prompt: &sent,
                         files: &files,
                         model: model.as_deref(),
                         effort: effort.as_deref(),
@@ -1198,6 +1224,7 @@ impl Core {
                         preview_setup: false,
                         workflow_memory: false,
                         purpose: crate::sessions::LaunchPurpose::Chat,
+                        spoken,
                     },
                 )?;
                 // A person typed this prompt; a short generated title replaces
@@ -1228,6 +1255,7 @@ impl Core {
                 files,
                 model,
                 effort,
+                spoken,
             } => {
                 if matches!(actor, Actor::Agent { .. }) && model.is_some() {
                     let provider =
@@ -1235,7 +1263,8 @@ impl Core {
                             .provider;
                     self.validate_agent_model(provider, model.as_deref())?;
                 }
-                self.send_follow_up(
+                let (text, ack) = self.voice_turn(actor, session_id, text, spoken)?;
+                let outcome = self.send_follow_up(
                     id,
                     session_id,
                     &text,
@@ -1245,8 +1274,11 @@ impl Core {
                         effort: effort.as_deref(),
                         purpose: crate::sessions::TurnPurpose::Message,
                         approval_level,
+                        spoken,
                     },
-                )
+                )?;
+                self.keep_acknowledgement(id, session_id, ack);
+                Ok(outcome)
             }
             Action::RetrySession {
                 approval_level,
@@ -1270,6 +1302,7 @@ impl Core {
                         effort: effort.as_deref(),
                         purpose: crate::sessions::TurnPurpose::Message,
                         approval_level,
+                        spoken: false,
                     },
                 )
             }
@@ -1279,7 +1312,13 @@ impl Core {
                 session_id,
                 text,
                 files,
-            } => self.steer_session(id, session_id, &text, &files),
+                spoken,
+            } => {
+                let (text, ack) = self.voice_turn(actor, session_id, text, spoken)?;
+                let outcome = self.steer_session(id, session_id, &text, &files, spoken)?;
+                self.keep_acknowledgement(id, session_id, ack);
+                Ok(outcome)
+            }
             Action::QueueSessionMessage {
                 session_id,
                 text,
@@ -2242,6 +2281,43 @@ impl Core {
         } else {
             crate::domain::StreamKind::Issue
         })
+    }
+
+    /// Spoken turns are a person talking to Dingus, and nothing else.
+    fn require_spoken_to_dingus(&self, actor: Actor, stream_id: StreamId) -> Result<(), CoreError> {
+        if actor != Actor::Human || !db::is_oracle_stream(&*self.lock()?, stream_id)? {
+            return Err(CoreError::invalid(
+                "Only a person talking to Dingus can send a spoken message.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The text to send for a turn in `session_id`: with the voice note when
+    /// it was said aloud, after a quick spoken acknowledgement if one comes
+    /// back in time. Also returns the acknowledgement, to keep in the chat.
+    fn voice_turn(
+        &self,
+        actor: Actor,
+        session_id: SessionId,
+        text: String,
+        spoken: bool,
+    ) -> Result<(String, Option<String>), CoreError> {
+        if !spoken {
+            return Ok((text, None));
+        }
+        let stream_id =
+            crate::sessions::store::require_session(&*self.lock()?, session_id)?.stream_id;
+        self.require_spoken_to_dingus(actor, stream_id)?;
+        let ack = self.acknowledge(session_id, &text);
+        let said = ack.as_ref().map(|(line, kind)| match kind {
+            crate::voice::ack::Kind::SmallTalk => crate::voice::note::Said::SmallTalk(line),
+            crate::voice::ack::Kind::Request
+            | crate::voice::ack::Kind::Navigation
+            | crate::voice::ack::Kind::Stop => crate::voice::note::Said::Reaction(line),
+        });
+        let text = crate::voice::note::wrap(&text, said);
+        Ok((text, ack.map(|(line, _kind)| line)))
     }
 
     fn ensure_oracle_stream(&self, id: ActionId, actor: Actor) -> Result<ActionOutcome, CoreError> {

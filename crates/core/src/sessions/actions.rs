@@ -126,6 +126,7 @@ pub(super) fn session_title(prompt: &str, task: Option<&AgentTask>) -> String {
         .and_then(AgentTask::snapshot)
         .map(|snapshot| snapshot.definition.name.trim())
         .filter(|name| !name.is_empty());
+    let prompt = crate::voice::note::strip(prompt);
     let line = step.unwrap_or_else(|| {
         prompt
             .lines()
@@ -148,6 +149,7 @@ impl Core {
         session_id: SessionId,
         text: &str,
         files: &[String],
+        spoken: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let (text, files) = prompt_with_files(text, files)?;
         let session = store::require_session(&*self.lock()?, session_id)?;
@@ -156,12 +158,48 @@ impl Core {
             .as_deref()
             .filter(|_| session.state.is_active())
             .ok_or_else(|| CoreError::invalid("This session has no active turn to steer."))?;
+        // A spoken steer makes the rest of the running turn spoken; a typed
+        // one leaves it as it was. Marked once the turn is known to take a
+        // steer, so a refused one doesn't touch it.
+        let marked = (spoken && session.provider != SessionProvider::Antigravity)
+            .then(|| self.sessions.set_spoken(session_id, true));
+        let outcome = self.steer_turn(id, &session, turn_id, &text, &files);
+        if let Some(was) = marked
+            && outcome.is_err()
+        {
+            self.unmark_spoken_steer(session_id, turn_id, was);
+        }
+        outcome
+    }
+
+    /// A spoken steer failed to send: its turn goes back to how it was, or to
+    /// typed if the turn ended meanwhile (never spoken again once cleared).
+    fn unmark_spoken_steer(&self, session_id: SessionId, turn_id: &str, was: bool) {
+        let running = self
+            .lock()
+            .ok()
+            .and_then(|conn| store::require_session(&conn, session_id).ok())
+            .is_some_and(|session| session.current_turn_id.as_deref() == Some(turn_id));
+        if !was || !running {
+            let _typed = self.sessions.set_spoken(session_id, false);
+        }
+    }
+
+    fn steer_turn(
+        &self,
+        id: ActionId,
+        session: &Session,
+        turn_id: &str,
+        text: &str,
+        files: &[String],
+    ) -> Result<ActionOutcome, CoreError> {
+        let session_id = session.id;
         match session.provider {
             SessionProvider::ClaudeCode => {
-                return self.steer_headless::<ClaudeProcess>(id, &session, turn_id, &text);
+                return self.steer_headless::<ClaudeProcess>(id, session, turn_id, text);
             }
             SessionProvider::Pi => {
-                return self.steer_headless::<PiProcess>(id, &session, turn_id, &text);
+                return self.steer_headless::<PiProcess>(id, session, turn_id, text);
             }
             SessionProvider::Antigravity => {
                 return Err(CoreError::invalid(
@@ -170,7 +208,7 @@ impl Core {
             }
             SessionProvider::Codex => {}
         }
-        let input = input_with_images(&text, &files);
+        let input = input_with_images(text, files);
         let rpc = self
             .codex
             .running()
@@ -325,6 +363,7 @@ impl Core {
                 model: None,
                 effort: None,
                 purpose: TurnPurpose::Message,
+                spoken: false,
             },
         );
         {
@@ -699,6 +738,7 @@ impl Core {
         let brief = self.brief_for(&stream, &environment, launch.brief_kind())?;
         let rpc = self.codex.connection()?;
         let session_id = SessionId::generate();
+        let _was = self.sessions.set_spoken(session_id, launch.spoken);
         let (thread_id, started) =
             self.start_codex_thread(&rpc, launch, &environment, session_id, &brief)?;
         let now = self.now();
@@ -752,6 +792,7 @@ impl Core {
                 effort,
                 approval_level: None,
                 purpose: TurnPurpose::Task,
+                spoken: launch.spoken,
             },
             None,
             true,
@@ -960,34 +1001,59 @@ impl Core {
         options: TurnOptions<'_>,
     ) -> Result<ActionOutcome, CoreError> {
         let (text, files) = prompt_with_files(text, files)?;
+        let session = store::require_session(&*self.lock()?, session_id)?;
+        validate_follow_up(&session)?;
+        super::ApprovalLevel::validate(
+            options.approval_level,
+            session.provider,
+            &session.execution_policy,
+        )?;
+        // Admitted (the caller holds the admission lock) and idle, so no turn
+        // is running whose spoken mark this could change. A turn that fails to
+        // start leaves the session typed again.
+        let _was = self.sessions.set_spoken(session_id, options.spoken);
+        let outcome = self.start_follow_up(id, &session, &text, &files, options);
+        if outcome.is_err() {
+            let _typed = self.sessions.set_spoken(session_id, false);
+        }
+        outcome
+    }
+
+    /// Starts an admitted follow-up turn.
+    fn start_follow_up(
+        &self,
+        id: ActionId,
+        session: &Session,
+        text: &str,
+        files: &[String],
+        options: TurnOptions<'_>,
+    ) -> Result<ActionOutcome, CoreError> {
         let TurnOptions {
             model,
             effort,
             purpose,
             approval_level,
+            spoken: _,
         } = options;
-        let session = store::require_session(&*self.lock()?, session_id)?;
-        let execution_policy = &session.execution_policy;
-        validate_follow_up(&session)?;
-        super::ApprovalLevel::validate(approval_level, session.provider, execution_policy)?;
-        self.reopen_if_ended(id, &session)?;
-        let environment = self.usable_environment(&session)?;
+        let session_id = session.id;
+        self.reopen_if_ended(id, session)?;
+        let environment = self.usable_environment(session)?;
         match session.provider {
             SessionProvider::ClaudeCode => {
                 return self.headless_follow_up::<ClaudeProcess>(
                     id,
-                    &session,
+                    session,
                     &environment,
-                    &text,
+                    text,
                     options,
                 );
             }
             SessionProvider::Pi => {
                 return self.headless_follow_up::<PiProcess>(
                     id,
-                    &session,
+                    session,
                     &environment,
-                    &text,
+                    text,
                     options,
                 );
             }
@@ -995,9 +1061,9 @@ impl Core {
                 antigravity::require_repository_trust(&*self.lock()?, environment.repository_id)?;
                 return self.headless_follow_up::<Antigravity>(
                     id,
-                    &session,
+                    session,
                     &environment,
-                    &text,
+                    text,
                     options,
                 );
             }
@@ -1005,7 +1071,7 @@ impl Core {
         }
 
         let rpc = self.codex.connection()?;
-        self.resume_codex_session(id, &rpc, &session, &environment)?;
+        self.resume_codex_session(id, &rpc, session, &environment)?;
         let approval = approval_level
             .or(session.approval_level)
             .map(|level| -> Result<_, CoreError> {
@@ -1019,8 +1085,8 @@ impl Core {
             .transpose()?;
         self.mark_starting(session_id)?;
         self.sessions
-            .begin_turn_diff(&session, &environment, purpose)?;
-        let turn_id = match start_turn(&rpc, &session, &text, &files, options, approval, false) {
+            .begin_turn_diff(session, &environment, purpose)?;
+        let turn_id = match start_turn(&rpc, session, text, files, options, approval, false) {
             Ok(turn_id) => turn_id,
             Err(error) => {
                 let conn = self.lock()?;
@@ -1255,7 +1321,7 @@ impl Core {
             .collect::<Vec<_>>()
             .join("\n\n");
         if session.current_turn_id.is_some() {
-            let _steered = self.steer_session(id, session.id, &text, &[])?;
+            let _steered = self.steer_session(id, session.id, &text, &[], false)?;
         } else {
             let _started = self.send_follow_up(
                 id,
@@ -1267,6 +1333,7 @@ impl Core {
                     effort: None,
                     purpose: TurnPurpose::Task,
                     approval_level: None,
+                    spoken: false,
                 },
             )?;
         }
@@ -1712,6 +1779,8 @@ pub(crate) struct SessionLaunch<'a> {
     /// What the session is for, when it has no task: a person's message,
     /// Plan, or Build it.
     pub purpose: LaunchPurpose,
+    /// Its first message was said aloud to Dingus.
+    pub spoken: bool,
 }
 
 /// Why a session without an agent task was started.
@@ -2014,6 +2083,7 @@ mod tests {
             preview_setup: false,
             workflow_memory: false,
             purpose,
+            spoken: false,
         }
     }
 

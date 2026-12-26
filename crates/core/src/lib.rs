@@ -71,3 +71,4 @@ pub use service::{ChangeNotifier, Core, CoreDeps};
 pub mod tasks;
 
 pub mod updates;
+pub mod voice;

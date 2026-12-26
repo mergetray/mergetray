@@ -10,7 +10,8 @@ function swell(time: number, start: number, length: number) {
 
 /**
  * Dingus waiting for you to say something: slow breaths, a sigh, a raised brow, a
- * sniff, and his moustache shuffling side to side. Lifts and shifts are in scene
+ * sniff, and his moustache shuffling side to side. His body barely moves: it rises and
+ * settles with each breath, sways slowly, and shifts its weight now and then. Lifts and shifts are in scene
  * units, tilts in radians, and `blink` is 1 with his eyes shut.
  */
 export function idlePose(seconds: number) {
@@ -24,6 +25,8 @@ export function idlePose(seconds: number) {
   const sniff = swell(time, 13, 0.4) + swell(time, 13.5, 0.4);
   const shuffle = swell(time, 16, 4) * Math.sin(TAU * 0.75 * (time - 16));
   const slump = swell(time, 20.5, 4.5);
+  // One way, then later the other, like settling from foot to foot.
+  const shift = swell(time, 9.5, 3.5) - swell(time, 22, 3);
   const blink = Math.max(
     ...[2.2, 7, 11.6, 12, 18.5, 23].map((start) => swell(time, start, 0.24)),
     // Heavy lids as he slumps.
@@ -45,9 +48,9 @@ export function idlePose(seconds: number) {
     rightCurl: 0.014 * wave(5, 0.6) + 0.06 * sigh - 0.05 * shuffle - 0.04 * slump,
     blink,
     hop: 0,
-    lean: 0,
+    lean: 0.012 * wave(2, 0.4) + 0.014 * shift,
     /** Squashes him down (positive) or stretches him up. */
-    squash: 0,
+    squash: 0.005 * breath - 0.006 * sigh + 0.006 * slump,
   };
 }
 

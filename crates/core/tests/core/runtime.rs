@@ -486,6 +486,23 @@ fn wait_for_completed_turns(
     core.session_detail(session_id).unwrap()
 }
 
+fn send_follow_up(core: &Core, session_id: mergetray_core::ids::SessionId, text: &str) {
+    let _sent = core
+        .dispatch(
+            Actor::Human,
+            Action::SendFollowUp {
+                approval_level: None,
+                session_id,
+                text: text.to_owned(),
+                spoken: false,
+                files: Vec::new(),
+                model: None,
+                effort: None,
+            },
+        )
+        .unwrap();
+}
+
 #[test]
 fn runtime_reaps_idle_headless_agent_processes_in_the_background() {
     use mergetray_core::sessions::{
@@ -532,6 +549,7 @@ fn runtime_reaps_idle_headless_agent_processes_in_the_background() {
                 provider: SessionProvider::Antigravity,
                 stream_id: stream.id,
                 prompt: "pid".to_owned(),
+                spoken: false,
                 files: Vec::new(),
                 model: Some("fake-gemini".to_owned()),
                 effort: Some("low".to_owned()),
@@ -563,19 +581,7 @@ fn runtime_reaps_idle_headless_agent_processes_in_the_background() {
     });
 
     // Follow-up transparently resumes the conversation in a new process.
-    let _sent = core
-        .dispatch(
-            Actor::Human,
-            Action::SendFollowUp {
-                approval_level: None,
-                session_id: session.id,
-                text: "whoami".to_owned(),
-                files: Vec::new(),
-                model: None,
-                effort: None,
-            },
-        )
-        .unwrap();
+    send_follow_up(&core, session.id, "whoami");
     let detail = wait_for_completed_turns(&core, session.id, 2);
     assert_eq!(detail.summary.session.state, SessionState::Idle);
     assert!(detail.summary.session.ended_at.is_none());

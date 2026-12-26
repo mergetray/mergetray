@@ -144,6 +144,7 @@ fn codex_repository_trust_enforces_thread_config_and_skill_discovery() {
             provider: SessionProvider::Codex,
             stream_id: stream,
             prompt: "reply auto".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

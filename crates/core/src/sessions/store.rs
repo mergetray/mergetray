@@ -396,6 +396,16 @@ pub(crate) fn upsert_item(
     session_id: SessionId,
     record: &SessionItemRecord,
 ) -> Result<(), CoreError> {
+    // A spoken turn's note is for the agent; only the person's words are kept.
+    let stripped = if let SessionItem::UserMessage { text } = &record.item {
+        let words = crate::voice::note::strip(text);
+        (words.len() != text.len()).then(|| SessionItem::UserMessage {
+            text: words.into_owned(),
+        })
+    } else {
+        None
+    };
+    let item = stripped.as_ref().unwrap_or(&record.item);
     let _rows = conn.execute(
         "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at, image_data_url)
          VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_items WHERE session_id = ?1), ?4, ?5, ?6)
@@ -405,9 +415,9 @@ pub(crate) fn upsert_item(
             session_id,
             record.item_id,
             record.turn_id,
-            serde_json::to_string(&record.item)?,
+            serde_json::to_string(item)?,
             record.completed_at,
-            if let SessionItem::ToolImage { data_url, .. } = &record.item {
+            if let SessionItem::ToolImage { data_url, .. } = item {
                 Some(data_url)
             } else {
                 None
@@ -809,6 +819,7 @@ pub(crate) fn outline_from_loaded(items: &[SessionItemRecord], turns: &[SessionT
                 }
             }
             SessionItem::Warning { .. }
+            | SessionItem::Acknowledgement { .. }
             | SessionItem::UserMessage { .. }
             | SessionItem::AgentMessage { .. }
             | SessionItem::Reasoning { .. }

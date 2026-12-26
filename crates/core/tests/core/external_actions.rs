@@ -463,6 +463,7 @@ fn start_antigravity_session(
             provider: SessionProvider::Antigravity,
             stream_id,
             prompt: "echo".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: Some("fake-gemini".into()),
             effort: Some("low".into()),
@@ -1198,6 +1199,7 @@ fn cross_stream_and_automation_mcp_can_be_turned_off_and_never_reaches_restricte
             provider: SessionProvider::Codex,
             stream_id: root,
             prompt: "reply Auto".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,
@@ -1244,6 +1246,7 @@ fn cross_stream_and_automation_mcp_can_be_turned_off_and_never_reaches_restricte
             files: Vec::new(),
             model: None,
             effort: None,
+            spoken: false,
         })
         .unwrap()
     else {
@@ -1279,6 +1282,7 @@ fn worktree_only_sessions_hide_and_refuse_history_and_configuration_mcp_tools() 
             execution_policy: mergetray_core::sessions::ExecutionPolicy::WorktreeOnly,
             stream_id: stream,
             prompt: "reply done".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

@@ -1406,6 +1406,7 @@ fn assert_workflow_result_survives_follow_up(
             approval_level: None,
             session_id,
             text: "reply Later conversation".to_owned(),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,

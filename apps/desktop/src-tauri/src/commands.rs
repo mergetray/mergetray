@@ -39,6 +39,7 @@ use mergetray_core::simulator::{FrameSink, SimulatorDevice, SimulatorFeed};
 use mergetray_core::stream_code::{CodeScope, StreamCode};
 use mergetray_core::terminals::{TerminalEvent, TerminalSink};
 use mergetray_core::triggers::{TriggerDelivery, TriggerSummary};
+use mergetray_core::voice::{HearingEvent, HearingSink, VoiceEvent, VoiceSink, VoiceStatus};
 use mergetray_core::workflows::{
     AttachedWorkflowSummary, SharedNodeView, WorkflowDefinition, WorkflowProblem, WorkflowRun,
     WorkflowView,
@@ -955,6 +956,146 @@ pub(crate) async fn detach_session(
         |response| expect_response!(response, Response::Unit => ()),
     )
     .await
+}
+
+/// Whether Dingus's voice is set up. Never the key itself.
+#[tauri::command]
+pub(crate) async fn voice_status(core: State<'_, SharedCore>) -> Result<VoiceStatus, ApiError> {
+    blocking(&core, Core::voice_status).await
+}
+
+/// The mic just came on: open the connection to OpenAI ahead of the first reply.
+#[tauri::command]
+pub(crate) async fn voice_warm(core: State<'_, SharedCore>) -> Result<(), ApiError> {
+    blocking(&core, |core| {
+        core.warm_voice();
+        Ok(())
+    })
+    .await
+}
+
+/// They paused at the end of a turn: start Dingus's quick reaction on their live words.
+#[tauri::command]
+pub(crate) async fn voice_prepare_ack(
+    core: State<'_, SharedCore>,
+    words: String,
+) -> Result<(), ApiError> {
+    blocking(&core, move |core| {
+        core.prepare_ack(&words);
+        Ok(())
+    })
+    .await
+}
+
+/// They went on talking: the early reaction no longer fits.
+#[tauri::command]
+pub(crate) async fn voice_cancel_ack(core: State<'_, SharedCore>) -> Result<(), ApiError> {
+    blocking(&core, |core| {
+        core.cancel_ack();
+        Ok(())
+    })
+    .await
+}
+
+/// Starts hearing one turn; its words come over the channel. Returns a token.
+#[tauri::command]
+pub(crate) async fn voice_listen(
+    core: State<'_, SharedCore>,
+    channel: Channel<HearingEvent>,
+) -> Result<u64, ApiError> {
+    let sink: HearingSink = Arc::new(move |event| {
+        channel.send(event).map_err(|error| {
+            tracing::debug!(%error, "hearing listener went away");
+            ViewerGone
+        })
+    });
+    blocking(&core, move |core| core.listen(sink)).await
+}
+
+/// More of what the person is saying (24 kHz mono 16-bit PCM, base64).
+#[tauri::command]
+pub(crate) async fn voice_hear(
+    core: State<'_, SharedCore>,
+    token: u64,
+    pcm: String,
+) -> Result<(), ApiError> {
+    blocking(&core, move |core| core.hear_audio(token, &pcm)).await
+}
+
+/// The turn is over: `commit` to hear the words, or drop it.
+#[tauri::command]
+pub(crate) async fn voice_end_listening(
+    core: State<'_, SharedCore>,
+    token: u64,
+    commit: bool,
+) -> Result<(), ApiError> {
+    blocking(&core, move |core| core.end_listening(token, commit)).await
+}
+
+fn voice_sink(channel: Channel<VoiceEvent>) -> VoiceSink {
+    Arc::new(move |event| {
+        channel.send(event).map_err(|error| {
+            tracing::debug!(%error, "voice listener went away");
+            ViewerGone
+        })
+    })
+}
+
+/// Says what Dingus says in `session_id` over a channel, as audio, in order.
+/// Returns a token for detaching.
+#[tauri::command]
+pub(crate) async fn attach_voice(
+    core: State<'_, SharedCore>,
+    session_id: SessionId,
+    channel: Channel<VoiceEvent>,
+) -> Result<u64, ApiError> {
+    let sink = voice_sink(channel);
+    blocking(&core, move |core| core.attach_voice(session_id, sink)).await
+}
+
+#[tauri::command]
+pub(crate) async fn detach_voice(
+    core: State<'_, SharedCore>,
+    session_id: SessionId,
+    token: u64,
+) -> Result<(), ApiError> {
+    blocking(&core, move |core| core.detach_voice(session_id, token)).await
+}
+
+/// Stops what Dingus is saying (the person talked over him).
+#[tauri::command]
+pub(crate) async fn cancel_voice(
+    core: State<'_, SharedCore>,
+    session_id: SessionId,
+) -> Result<(), ApiError> {
+    blocking(&core, move |core| {
+        core.cancel_voice(session_id);
+        Ok(())
+    })
+    .await
+}
+
+/// Plays the sample line in `voice` over a channel.
+#[tauri::command]
+pub(crate) async fn voice_sample(
+    core: State<'_, SharedCore>,
+    voice: String,
+    channel: Channel<VoiceEvent>,
+) -> Result<(), ApiError> {
+    let sink = voice_sink(channel);
+    blocking(&core, move |core| core.voice_sample(&voice, &sink)).await
+}
+
+/// Opens System Settings at Privacy → Microphone.
+#[tauri::command]
+pub(crate) async fn open_microphone_settings(app: AppHandle) -> Result<(), ApiError> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+            None::<&str>,
+        )
+        .map_err(|error| ApiError::internal(format!("Couldn't open System Settings: {error}")))
 }
 
 #[tauri::command]

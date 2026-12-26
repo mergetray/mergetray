@@ -115,6 +115,7 @@ fn start_session(
             provider: SessionProvider::Antigravity,
             stream_id,
             prompt: prompt.to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: std::env::var("MERGETRAY_LIVE_ANTIGRAVITY_MODEL").ok(),
             effort: None,
@@ -159,6 +160,7 @@ fn follow_up(core: &Core, session_id: SessionId, text: &str) {
                 approval_level: None,
                 session_id,
                 text: text.to_owned(),
+                spoken: false,
                 files: Vec::new(),
                 model: None,
                 effort: None,
@@ -426,6 +428,7 @@ fn antigravity_worktree_only_allows_mergetray_mcp_tools() {
                 stream_id,
                 prompt: "Call the MergeTray list_review_comments MCP tool, then reply with exactly: mcp ok"
                     .to_owned(),
+                spoken: false,
                 files: Vec::new(),
                 model: std::env::var("MERGETRAY_LIVE_ANTIGRAVITY_MODEL").ok(),
                 effort: None,

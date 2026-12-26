@@ -260,6 +260,9 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
             });
           }, 0);
           break;
+        case "speech":
+          // Said aloud by Dingus's voice; never shown in the chat.
+          break;
         case "changed":
           // Session state also drives the sidebar and the stream's next step.
           requestStateRefresh(client);
@@ -350,6 +353,8 @@ function watchSize(element: HTMLElement, onChange: () => void): () => void {
   };
 }
 
+/** A scroll this soon after the reader's own wheel, touch, or key counts as theirs. */
+const HAND_SCROLL_MS = 400;
 /** How long "Latest" takes to slide to the bottom. */
 const SLIDE_MS = 420;
 
@@ -366,6 +371,8 @@ export function SessionView({
   configuredChoice,
   agentLabel,
   chat = false,
+  liveWords = null,
+  sendingWords = null,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
@@ -384,6 +391,10 @@ export function SessionView({
   agentLabel?: string;
   /** Read like a messaging app: a bubble per message, typing dots, and motion between them. */
   chat?: boolean;
+  /** What the person is saying to Dingus right now, shown as their bubble as they say it. */
+  liveWords?: string | null;
+  /** What they just said, on its way: shown as their message until the chat has it. */
+  sendingWords?: string | null;
 }) {
   return (
     <ImageSession value={sessionId}>
@@ -399,6 +410,8 @@ export function SessionView({
         configuredChoice={configuredChoice}
         agentLabel={agentLabel}
         chat={chat}
+        liveWords={liveWords}
+        sendingWords={sendingWords}
       />
     </ImageSession>
   );
@@ -416,6 +429,8 @@ function SessionContent({
   configuredChoice,
   agentLabel,
   chat,
+  liveWords,
+  sendingWords,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
@@ -428,6 +443,8 @@ function SessionContent({
   configuredChoice: SessionChoice | undefined;
   agentLabel: string | undefined;
   chat: boolean;
+  liveWords: string | null;
+  sendingWords: string | null;
 }) {
   const detail = useSessionDetail(sessionId);
   const [replyToSend, setReplyToSend] = useState<string | null>(null);
@@ -529,6 +546,12 @@ function SessionContent({
   }, [detail.data?.turns, detail.data?.items]);
   const scroller = useRef<HTMLDivElement>(null);
   const lastTop = useRef(0);
+  /** When the reader last scrolled by hand (wheel, touch, scrollbar, keys). Only that
+   *  stops following: content shrinking moves the scroll too, and isn't the reader. */
+  const scrolledByHand = useRef(Number.NEGATIVE_INFINITY);
+  const byHand = () => {
+    scrolledByHand.current = performance.now();
+  };
   const windowRef = useRef<HTMLDivElement>(null);
   useFillRemainingHeight(windowRef, detail.isSuccess);
   const positionKey = `mergetray.sessionPosition.${sessionId}`;
@@ -728,6 +751,18 @@ function SessionContent({
     setFollowing(true);
   }, [positionKey]);
 
+  // Talking to Dingus is adding to the conversation, like sending a message: back to the
+  // bottom, following again, wherever the reader had scrolled.
+  const talking = liveWords !== null && liveWords.trim() !== "";
+  const wasTalking = useRef(false);
+  useEffect(() => {
+    if (talking && !wasTalking.current) {
+      followLatest();
+      pinToBottom();
+    }
+    wasTalking.current = talking;
+  }, [talking, followLatest, pinToBottom]);
+
   /** The next step of the slide, in the window whose frames it uses. */
   const slide = useRef<{ view: Window; frame: number } | undefined>(undefined);
   useEffect(
@@ -779,8 +814,13 @@ function SessionContent({
     if (top === lastTop.current) return;
     // Content growing below the viewport must not cancel following.
     const bottom = chat ? bottomOf(element) : element.scrollHeight - element.clientHeight;
+    // Moved by content changing (a bubble going, the composer shrinking), not the reader.
+    const handMade = performance.now() - scrolledByHand.current < HAND_SCROLL_MS;
     if (bottom - top <= 2) {
       if (!following) followLatest();
+    } else if (following && !handMade) {
+      pinToBottom();
+      return;
     } else if (!following || top < lastTop.current - 1) {
       restored.current = true;
       if (following) setFollowing(false);
@@ -816,6 +856,10 @@ function SessionContent({
           }
           ref={scroller}
           onScroll={onScroll}
+          onWheel={byHand}
+          onTouchMove={byHand}
+          onPointerDown={byHand}
+          onKeyDown={byHand}
         >
           {session.endedAt !== null && (
             <Notice>
@@ -930,6 +974,16 @@ function SessionContent({
                     provider={session.provider}
                     hideError={false}
                   />
+                </li>
+              ),
+              sendingWords !== null && !saidLately(detail.data.items, sendingWords) && (
+                <li key="sending-words">
+                  <LiveWords words={sendingWords} />
+                </li>
+              ),
+              liveWords !== null && liveWords.trim() !== "" && (
+                <li key="live-words">
+                  <LiveWords words={liveWords} />
                 </li>
               ),
             ]}
@@ -1660,6 +1714,8 @@ const ConversationTurn = memo(function ConversationTurn({
     const images: SessionItemRecord[] = [];
     const output: SessionItemRecord[] = [];
     const warnings: SessionItemRecord[] = [];
+    // Dingus's quick spoken reaction: right after the prompt, before the work.
+    const acknowledgements: SessionItemRecord[] = [];
     const changes: SessionItemRecord[] = [];
     const activity: SessionItemRecord[] = [];
     // In a chat: what was said after the prompt, in order.
@@ -1680,6 +1736,7 @@ const ConversationTurn = memo(function ConversationTurn({
         if (prompts.length === 0) prompts.push(record);
         else (chat ? baseSaid : activity).push(record);
       } else if (item.type === "warning") warnings.push(record);
+      else if (item.type === "acknowledgement") acknowledgements.push(record);
       // Images sit above the work so live activity streams below them.
       else if (item.type === "tool_image") images.push(record);
       else if (item.type === "agent_message" && (item.finalAnswer || chat)) {
@@ -1699,6 +1756,7 @@ const ConversationTurn = memo(function ConversationTurn({
       images,
       output,
       warnings,
+      acknowledgements,
       changes,
       activity,
       baseSaid,
@@ -1717,6 +1775,7 @@ const ConversationTurn = memo(function ConversationTurn({
     images,
     output,
     warnings,
+    acknowledgements,
     changes,
     activity,
     baseSaid,
@@ -1889,6 +1948,9 @@ const ConversationTurn = memo(function ConversationTurn({
       {prompts.map((record) => (
         <TranscriptItem key={chat ? "prompt" : record.itemId} item={record.item} agent={agent} />
       ))}
+      {acknowledgements.map((record) => (
+        <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
+      ))}
       {attached}
       {warnings.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
@@ -1968,6 +2030,34 @@ const ConversationTurn = memo(function ConversationTurn({
   );
 });
 
+/** Whether one of the person's last few messages is `words`, so it needn't show twice. */
+function saidLately(records: readonly SessionItemRecord[], words: string): boolean {
+  const plain = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
+  const wanted = plain(words);
+  let checked = 0;
+  for (let i = records.length - 1; i >= 0 && checked < 3; i--) {
+    const item = records[i]?.item;
+    if (item?.type !== "user_message") continue;
+    checked += 1;
+    if (plain(item.text) === wanted) return true;
+  }
+  return false;
+}
+
+/** What the person is saying right now, as their bubble, before it's sent. */
+export function LiveWords({ words }: { words: string }) {
+  return (
+    <section className="conversation-turn" aria-live="polite">
+      <div className="message message-user message-live">
+        <span className="message-author">You</span>
+        <div className="prompt-content">
+          <Prose text={words} />
+        </div>
+      </div>
+    </section>
+  );
+}
+
 /** When a turn started, dated unless it's today. */
 function StartTime({ at }: { at: number }) {
   // Re-renders at midnight, so yesterday's stamps gain their date.
@@ -2019,6 +2109,7 @@ function activityHint(item: SessionItem): string | null {
       return "Writing";
     case "plan":
     case "warning":
+    case "acknowledgement":
     case "user_message":
     case "tool_image":
     case "turn_diff":
@@ -2375,6 +2466,13 @@ const TranscriptItem = memo(function TranscriptItem({
   switch (item.type) {
     case "warning":
       return <Notice tone="warning">{item.text}</Notice>;
+    case "acknowledgement":
+      // Dingus's quick spoken reaction, before he gets to work.
+      return (
+        <div className="message message-acknowledgement">
+          <Prose text={item.text} />
+        </div>
+      );
     case "user_message":
       return (
         <div className="message message-user">

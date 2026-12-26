@@ -79,7 +79,10 @@ pub(crate) fn normalize(item: &Value) -> Option<(String, SessionItem)> {
                 .filter_map(|part| part.get("text").and_then(Value::as_str))
                 .collect::<Vec<_>>()
                 .join("\n");
-            SessionItem::UserMessage { text }
+            // Codex echoes a spoken turn with its note; keep only the words.
+            SessionItem::UserMessage {
+                text: crate::voice::note::strip(&text).into_owned(),
+            }
         }
         "agentMessage" => SessionItem::AgentMessage {
             text: text(item, "text"),
