@@ -16,6 +16,7 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
   type SetStateAction,
@@ -552,6 +553,21 @@ function SessionContent({
   const byHand = () => {
     scrolledByHand.current = performance.now();
   };
+  /** The pointer is down in the transcript: dragging the scrollbar, or selecting text. */
+  const held = useRef(false);
+  const hold = (event: ReactPointerEvent) => {
+    held.current = true;
+    const view = windowOf(event.currentTarget);
+    // It can be let go anywhere.
+    const release = () => {
+      held.current = false;
+      byHand();
+      view.removeEventListener("pointerup", release, true);
+      view.removeEventListener("pointercancel", release, true);
+    };
+    view.addEventListener("pointerup", release, true);
+    view.addEventListener("pointercancel", release, true);
+  };
   const windowRef = useRef<HTMLDivElement>(null);
   useFillRemainingHeight(windowRef, detail.isSuccess);
   const positionKey = `mergetray.sessionPosition.${sessionId}`;
@@ -815,7 +831,7 @@ function SessionContent({
     // Content growing below the viewport must not cancel following.
     const bottom = chat ? bottomOf(element) : element.scrollHeight - element.clientHeight;
     // Moved by content changing (a bubble going, the composer shrinking), not the reader.
-    const handMade = performance.now() - scrolledByHand.current < HAND_SCROLL_MS;
+    const handMade = held.current || performance.now() - scrolledByHand.current < HAND_SCROLL_MS;
     if (bottom - top <= 2) {
       if (!following) followLatest();
     } else if (following && !handMade) {
@@ -858,7 +874,7 @@ function SessionContent({
           onScroll={onScroll}
           onWheel={byHand}
           onTouchMove={byHand}
-          onPointerDown={byHand}
+          onPointerDown={hold}
           onKeyDown={byHand}
         >
           {session.endedAt !== null && (

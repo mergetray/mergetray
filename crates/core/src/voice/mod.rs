@@ -483,6 +483,11 @@ impl Core {
         let key = self.deps.secrets.read().ok().flatten()?;
         let arrived = std::time::Instant::now();
         let later = |budget| arrived.checked_add(budget).unwrap_or(arrived);
+        // Small talk keeps Dingus quiet, so a small-talk reply to words that
+        // aren't exactly these can't stand in for his answer.
+        let other_words = early
+            .as_ref()
+            .is_some_and(|early| !ack::same_words(&early.words, words));
         let (asking, until, head_start) = match early {
             Some(early) if ack::close_enough(&early.words, words) => {
                 let head_start = arrived.saturating_duration_since(early.started);
@@ -504,7 +509,15 @@ impl Core {
                 )
             }
         };
-        let outcome = asking.wait(until);
+        let mut outcome = asking.wait(until);
+        if head_start.is_some()
+            && other_words
+            && matches!(&outcome, ack::Ack::Replied(reply) if reply.kind == ack::Kind::SmallTalk)
+        {
+            tracing::debug!("early small talk was for other words; asking again");
+            outcome = ack::ask(provider, &key, words, &self.voices.recent_acks())?
+                .wait(later(ack::ACK_TIMEOUT));
+        }
         tracing::debug!(
             early = head_start.is_some(),
             head_start_ms = head_start.map(ack::millis),

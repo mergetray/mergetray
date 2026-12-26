@@ -158,30 +158,62 @@ pub fn split_message(text: &str) -> (Option<String>, String) {
     (first.spoken, first.chat + &last.chat)
 }
 
+/// Where the first sentence of `text` ends: after its `.`, `!`, or `?`, or its line.
+fn sentence_end(text: &str) -> usize {
+    text.char_indices()
+        .find(|&(index, c)| {
+            c == '\n'
+                || (matches!(c, '.' | '!' | '?')
+                    && text
+                        .get(index.saturating_add(1)..)
+                        .and_then(|after| after.chars().next())
+                        .is_none_or(char::is_whitespace))
+        })
+        .map_or(text.len(), |(index, c)| index.saturating_add(c.len_utf8()))
+}
+
+/// Whether the spoken `line` said `sentence`: as a sentence of its own, or,
+/// for three words or more, in the same words in a row.
+fn says(line: &str, sentence: &str) -> bool {
+    let sentence = words(sentence);
+    if sentence.is_empty() {
+        return false;
+    }
+    let mut left = line.trim_start();
+    while !left.is_empty() {
+        let (first, after) = left
+            .split_at_checked(sentence_end(left))
+            .unwrap_or((left, ""));
+        if words(first) == sentence {
+            return true;
+        }
+        left = after.trim_start();
+    }
+    sentence.split(' ').count() >= 3
+        && format!(" {} ", words(line)).contains(&format!(" {sentence} "))
+}
+
+/// Whether `text` opens with a heading, list item, table, quote, or code.
+fn opens_structured(text: &str) -> bool {
+    STRUCTURE.iter().any(|marker| text.starts_with(marker))
+}
+
+/// How a line of Markdown that isn't prose starts (numbered lists aside).
+const STRUCTURE: &[&str] = &["```", "~~~", "#", "|", ">", "- ", "* ", "+ "];
+
 /// `rest` without the sentences at its start that the spoken `line` already
 /// said, so a reply that repeats itself shows and is read once.
 #[must_use]
 pub fn without_repeats(line: &str, rest: &str) -> String {
-    let said = words(line);
     let mut rest = rest.trim_start();
     loop {
-        let end = rest
-            .char_indices()
-            .find(|&(index, c)| {
-                c == '\n'
-                    || (matches!(c, '.' | '!' | '?')
-                        && rest
-                            .get(index.saturating_add(1)..)
-                            .and_then(|after| after.chars().next())
-                            .is_none_or(char::is_whitespace))
-            })
-            .map_or(rest.len(), |(index, c)| index.saturating_add(c.len_utf8()));
-        let sentence = rest.get(..end).unwrap_or(rest);
-        let spoken = words(sentence);
-        if spoken.is_empty() || !said.contains(&spoken) {
+        let (sentence, after) = rest
+            .split_at_checked(sentence_end(rest))
+            .unwrap_or((rest, ""));
+        if opens_structured(rest) || !says(line, sentence) {
             return rest.to_owned();
         }
-        rest = rest.get(end..).unwrap_or_default().trim_start();
+        rest = after.trim_start();
     }
 }
 
@@ -243,10 +275,7 @@ pub fn readable(text: &str) -> Option<String> {
                 && number.chars().all(|c| c.is_ascii_digit())
                 && rest.starts_with(' ')
         });
-        let structured = ["```", "~~~", "#", "|", ">", "- ", "* ", "+ "]
-            .iter()
-            .any(|marker| line.starts_with(marker));
-        if structured || numbered {
+        if opens_structured(line) || numbered {
             return None;
         }
         lines.push(plain(line));
@@ -476,6 +505,41 @@ mod tests {
         );
         // Only a repeat at the start: the same words later are part of the details.
         assert_eq!(without_repeats("Done.", "Next:\n- Done."), "Next:\n- Done.");
+    }
+
+    #[test]
+    fn only_whole_repeated_sentences_are_dropped() {
+        for (line, rest) in [
+            // A list's number isn't a sentence, even when the line has that digit.
+            ("You have 12 streams waiting.", "1. Payments\n2. Docs"),
+            ("Payments is ready.", "## Payments\nAll checks pass."),
+            (
+                "Here's what needs you today.",
+                "# What needs you\n- Payments",
+            ),
+            (
+                "Payments and docs are ready.",
+                "- Payments and docs\n- Search",
+            ),
+            // A short sentence that happens to be inside what he said.
+            ("I know the cause.", "No. The build is still red."),
+            (
+                "The payments stream is ready.",
+                "Payments. It merged today.",
+            ),
+        ] {
+            assert_eq!(without_repeats(line, rest), rest, "{line:?}");
+        }
+        // The same sentence, however short, is still a repeat.
+        assert_eq!(without_repeats("Done. Anything else?", "Done."), "");
+        // So is a longer run of the same words inside a sentence he said.
+        assert_eq!(
+            without_repeats(
+                "Good news, payments is ready now.",
+                "Payments is ready now. Docs isn't."
+            ),
+            "Docs isn't."
+        );
     }
 
     #[test]

@@ -55,6 +55,8 @@ export interface VoiceSessionView {
   id: SessionId;
   provider: SessionProvider;
   working: boolean;
+  /** His turn waits for the person to approve something. */
+  waitingForYou: boolean;
 }
 
 export interface VoiceDependencies extends HearingDependencies {
@@ -62,8 +64,9 @@ export interface VoiceDependencies extends HearingDependencies {
   detachVoice(sessionId: SessionId, token: number): Promise<void>;
   cancelVoice(sessionId: SessionId): Promise<void>;
   dispatch(action: Action): Promise<ActionOutcome>;
-  /** Starts a new Dingus session with a spoken first message. */
-  startSession(text: string): Promise<SessionId | null>;
+  /** Starts a new Dingus session with a spoken first message. `onStarted` gets it at once;
+   *  the promise settles when the chat has loaded. */
+  startSession(text: string, onStarted: (id: SessionId) => void): Promise<void>;
   /** Whether an OpenAI key is saved. */
   hasKey(): Promise<boolean>;
   /** Opens the connection to the speech service ahead of the first reply. */
@@ -74,10 +77,14 @@ export interface VoiceDependencies extends HearingDependencies {
   cancelAck(): Promise<void>;
 }
 
-/** No speech for this long ends the conversation. */
+/** No speech for this long ends the conversation, not counting while he works or talks. */
 export const IDLE_LIMIT_MS = 120_000;
 /** Typing pauses listening for this long after each key press. */
 const TYPING_PAUSE_MS = 1500;
+/** Pressed on their own, these aren't typing. */
+const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Fn"]);
+/** How long after the core takes a turn the panel may still show him idle. */
+const TURN_SHOWS_MS = 2000;
 /** Audio kept from just before speech starts, so its first sound isn't clipped. */
 const PREROLL_FRAMES = 25;
 /** How long a notice (a failed acknowledgement) stays in the voice bar. */
@@ -150,6 +157,14 @@ export class VoiceConversation {
   /** The turn being heard, streaming to OpenAI. */
   private turn: TurnStream | null = null;
   private voiceToken: { sessionId: SessionId; token: number } | null = null;
+  /** The session he's heard in, or about to be, and which attempt that is. */
+  private attachedTo: SessionId | null = null;
+  private attachment = 0;
+  /** What they said is on its way to the core: he isn't idle, whatever the panel shows. */
+  private sendingTurn = false;
+  /** The latest line of his that arrived, and the last one they talked over. */
+  private lastLine = -1;
+  private mutedThrough = -1;
   private pausedUntil = 0;
   private lastSpeech = 0;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
@@ -218,10 +233,26 @@ export class VoiceConversation {
     const previous = this.session;
     this.session = session;
     if (!this.active) return;
-    if (session?.id !== previous?.id) void this.attach();
-    if (session?.working === false && this.snapshot.phase === "thinking" && !this.speaking()) {
+    if (session?.id !== previous?.id) void this.attach(session?.id ?? null);
+    if (session?.working === true) {
+      if (previous?.working !== true && this.snapshot.phase === "listening") {
+        this.set({ phase: "thinking" });
+      }
+    } else if (session !== null) {
+      this.settle();
+    }
+  }
+
+  /** Back to listening from thinking, once nothing is on its way and he isn't working. */
+  private settle() {
+    if (this.snapshot.phase === "thinking" && !this.busy() && !this.speaking()) {
       this.set({ phase: "listening", sending: null });
     }
+  }
+
+  /** Whether he's working, or about to be. */
+  private busy(): boolean {
+    return this.sendingTurn || this.session?.working === true;
   }
 
   private speaking(): boolean {
@@ -248,7 +279,7 @@ export class VoiceConversation {
     player.onIdle = () => {
       if (run !== this.run) return;
       if (this.snapshot.phase === "speaking") {
-        this.set({ phase: this.session?.working === true ? "thinking" : "listening" });
+        this.set({ phase: this.busy() ? "thinking" : "listening" });
       }
     };
     try {
@@ -311,11 +342,14 @@ export class VoiceConversation {
     this.detector = new TurnDetector();
     this.lastSpeech = performance.now();
     this.idleTimer = setInterval(() => {
+      // Waiting for his answer isn't quiet time; an approval waiting for them is.
+      const answering = this.busy() && this.session?.waitingForYou !== true;
+      if (answering || this.speaking()) this.lastSpeech = performance.now();
       if (performance.now() - this.lastSpeech >= IDLE_LIMIT_MS) this.stop(null);
     }, 5000);
     window.addEventListener("keydown", this.onKey, true);
     this.set({ phase: this.session?.working === true ? "thinking" : "listening" });
-    await this.attach();
+    await this.attach(this.session?.id ?? null);
   }
 
   /** Turns everything off: the mic, his voice, and listening. */
@@ -336,6 +370,9 @@ export class VoiceConversation {
     this.preroll = [];
     const attached = this.voiceToken;
     this.voiceToken = null;
+    this.attachedTo = null;
+    this.attachment++;
+    this.sendingTurn = false;
     if (attached !== null) {
       void this.deps.detachVoice(attached.sessionId, attached.token).catch(() => undefined);
     }
@@ -348,34 +385,42 @@ export class VoiceConversation {
     this.set({ phase: "off", problem, words: "", sending: null, notice: null });
   }
 
-  /** Listens to what Dingus says in the current session. */
-  private async attach(): Promise<void> {
-    const run = this.run;
-    const session = this.session;
+  /** Listens to what Dingus says in one session, or none. */
+  private async attach(sessionId: SessionId | null): Promise<void> {
+    if (this.attachedTo === sessionId) return;
+    this.attachedTo = sessionId;
+    const attempt = ++this.attachment;
     const previous = this.voiceToken;
-    if (previous?.sessionId === session?.id) return;
     this.voiceToken = null;
+    // Each listener numbers his lines from the start.
+    this.lastLine = -1;
+    this.mutedThrough = -1;
     if (previous !== null) {
       void this.deps.detachVoice(previous.sessionId, previous.token).catch(() => undefined);
     }
-    if (session === null) return;
+    if (sessionId === null) return;
     try {
-      const token = await this.deps.attachVoice(session.id, (event) => {
-        if (run === this.run) this.onVoice(event);
+      const token = await this.deps.attachVoice(sessionId, (event) => {
+        if (attempt === this.attachment) this.onVoice(event);
       });
-      if (run !== this.run || this.session?.id !== session.id) {
-        void this.deps.detachVoice(session.id, token).catch(() => undefined);
+      if (attempt !== this.attachment) {
+        void this.deps.detachVoice(sessionId, token).catch(() => undefined);
         return;
       }
-      this.voiceToken = { sessionId: session.id, token };
+      this.voiceToken = { sessionId, token };
     } catch (error) {
-      if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
+      if (attempt === this.attachment) {
+        this.stop({ kind: "service", message: messageOf(error) });
+      }
     }
   }
 
   private onVoice(event: VoiceEvent) {
     switch (event.type) {
       case "audio":
+        // The rest of a line they talked over was already on its way.
+        if (event.seq <= this.mutedThrough) return;
+        this.lastLine = event.seq;
         this.player?.enqueue(event.pcm);
         if (this.snapshot.phase !== "hearing" && this.snapshot.phase !== "heard") {
           // He's answering, so the chat has their message by now.
@@ -412,6 +457,7 @@ export class VoiceConversation {
       this.stop(null);
       return;
     }
+    if (MODIFIER_KEYS.has(event.key)) return;
     // Typing, not talking: drop what's being heard and pause for a moment.
     this.pausedUntil = performance.now() + TYPING_PAUSE_MS;
     if (this.detector.drop()) {
@@ -425,21 +471,14 @@ export class VoiceConversation {
 
   private restingPhase(): VoicePhase {
     if (this.speaking()) return "speaking";
-    return this.session?.working === true ? "thinking" : "listening";
+    return this.busy() ? "thinking" : "listening";
   }
 
   private onFrame(frame: CaptureFrame) {
     const now = performance.now();
     const level = levelOf(frame.rms);
     this.level = level;
-    if (now < this.pausedUntil) return;
-    if (this.turn === null) {
-      this.preroll.push(frame.samples);
-      if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
-    }
-    const event = this.detector.push(level, now, this.speaking() ? "speaking" : "listening");
-    // Everything goes out while a turn is open, pauses too, so no soft last word is lost.
-    this.turn?.push(frame.samples);
+    // A turn that already ended is sent even if they start typing.
     const ending = this.ending;
     if (ending !== null) {
       ending.turn.push(frame.samples);
@@ -448,6 +487,14 @@ export class VoiceConversation {
         this.commit(ending.turn, ending.durationMs);
       }
     }
+    if (now < this.pausedUntil) return;
+    if (this.turn === null) {
+      this.preroll.push(frame.samples);
+      if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
+    }
+    const event = this.detector.push(level, now, this.speaking() ? "speaking" : "listening");
+    // Everything goes out while a turn is open, pauses too, so no soft last word is lost.
+    this.turn?.push(frame.samples);
     this.earlyAck(now);
     if (event !== null) {
       this.onDetected(event, now);
@@ -560,6 +607,7 @@ export class VoiceConversation {
       void this.deps.cancelAck().catch(() => undefined);
     }
     const hush = () => {
+      this.mutedThrough = this.lastLine;
       this.player?.cancel();
       if (session !== null) void this.deps.cancelVoice(session.id).catch(() => undefined);
     };
@@ -582,52 +630,59 @@ export class VoiceConversation {
           this.set({ phase: "listening" });
           return;
         case "steer":
-          hush();
-          if (session === null) return;
-          await this.deps.dispatch({
-            type: "steer_session",
-            sessionId: session.id,
-            text: decision.text,
-            files: [],
-            spoken: true,
-          });
-          this.set({ phase: "thinking" });
-          return;
         case "queue":
           hush();
           // Queued, it shows in the queue rather than the chat.
-          this.set({ sending: null });
+          if (decision.kind === "queue") this.set({ sending: null });
           if (session === null) return;
-          // A spoken steer: the core queues it for his next turn, which then answers aloud.
-          await this.deps.dispatch({
-            type: "steer_session",
-            sessionId: session.id,
-            text: decision.text,
-            files: [],
-            spoken: true,
-          });
-          this.set({ phase: "thinking" });
-          return;
-        case "follow_up":
-          hush();
-          this.set({ phase: "thinking" });
-          if (session === null) {
-            await this.deps.startSession(decision.text);
-          } else {
-            await this.deps.dispatch({
-              type: "send_follow_up",
+          // The core queues a spoken steer he can't take for his next turn, which then
+          // answers aloud.
+          await this.send(run, () =>
+            this.deps.dispatch({
+              type: "steer_session",
               sessionId: session.id,
               text: decision.text,
               files: [],
-              model: null,
-              effort: null,
               spoken: true,
-            });
-          }
+            }),
+          );
+          return;
+        case "follow_up":
+          hush();
+          await this.send(run, () =>
+            session === null
+              ? this.deps.startSession(decision.text, (id) => {
+                  // At once, not when the chat shows, so his first line isn't missed.
+                  if (run === this.run) void this.attach(id);
+                })
+              : this.deps.dispatch({
+                  type: "send_follow_up",
+                  sessionId: session.id,
+                  text: decision.text,
+                  files: [],
+                  model: null,
+                  effort: null,
+                  spoken: true,
+                }),
+          );
           return;
       }
     } catch (error) {
       if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
     }
+  }
+
+  /** Sends a turn to the core, thinking until he answers or turns out to be done. */
+  private async send(run: number, turn: () => Promise<unknown>): Promise<void> {
+    this.sendingTurn = true;
+    this.set({ phase: "thinking" });
+    await turn();
+    if (run !== this.run) return;
+    this.sendingTurn = false;
+    // The panel shows him working a moment after the core does. If it still doesn't, his
+    // turn is already over.
+    setTimeout(() => {
+      if (run === this.run) this.settle();
+    }, TURN_SHOWS_MS);
   }
 }

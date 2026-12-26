@@ -131,7 +131,7 @@ pub fn holds(words: &str) -> bool {
     matches!(plain(words).as_str(), "stop" | "wait" | "no" | "")
 }
 
-/// Words that open a greeting or thanks. Only for the fallback.
+/// Greetings and thanks, as [`plain`] gives them. Only for the fallback.
 const GREETINGS: &[&str] = &[
     "hey",
     "hi",
@@ -154,49 +154,67 @@ const GREETINGS: &[&str] = &[
     "sup",
 ];
 /// Phrases of someone checking the mic. Only for the fallback.
-const MIC_CHECKS: &[&str] = &["testing", "can you hear me", "mic check", "microphone"];
-/// Words that turn a greeting into a request. Only for the fallback.
-const ASKING: &[&str] = &[
-    "check",
-    "open",
-    "show",
-    "find",
-    "make",
-    "start",
-    "run",
-    "fix",
-    "look",
-    "take",
-    "why",
-    "what's failing",
-    "can you",
-    "could you",
+const MIC_CHECKS: &[&str] = &[
+    "testing",
+    "test",
+    "can you hear me",
+    "mic check",
+    "i'm just testing the mic",
+    "just testing the mic",
+    "testing the mic",
+    "testing the microphone",
 ];
-/// Longer than this, a greeting usually leads into something more.
-const GREETING_WORDS: usize = 6;
+/// Words that add nothing to a greeting or mic check. Only for the fallback.
+const PADDING: &[&str] = &[
+    "dingus",
+    "there",
+    "again",
+    "one two",
+    "one two three",
+    "1 2",
+    "1 2 3",
+];
 
-/// What to say when the model is late or fails: a hello for a plain
-/// greeting, "Loud and clear." for a mic check, and nothing otherwise.
+/// What to say when the model is late or fails: a hello for a greeting,
+/// "Loud and clear." for a mic check, and nothing otherwise. Small talk keeps
+/// Dingus quiet, so every word has to be part of one: "Thanks, merge it" is
+/// his to answer.
 #[must_use]
 pub fn fallback(words: &str) -> Option<Reply> {
     let plain = plain(words);
-    let small_talk = |line: &str| {
-        Some(Reply {
-            kind: Kind::SmallTalk,
-            line: Some(line.to_owned()),
-        })
+    let mut rest = plain.as_str();
+    let (mut greeting, mut mic_check) = (false, false);
+    while !rest.is_empty() {
+        // The longest phrase that comes next, in whole words.
+        let (phrase, after) = GREETINGS
+            .iter()
+            .chain(MIC_CHECKS)
+            .chain(PADDING)
+            .filter_map(|&phrase| {
+                let after = rest.strip_prefix(phrase)?;
+                (after.is_empty() || after.starts_with(' ')).then_some((phrase, after))
+            })
+            .max_by_key(|(phrase, _after)| phrase.len())?;
+        greeting |= GREETINGS.contains(&phrase);
+        mic_check |= MIC_CHECKS.contains(&phrase);
+        rest = after.trim_start();
+    }
+    let line = if mic_check {
+        "Loud and clear."
+    } else if greeting {
+        "Hey!"
+    } else {
+        return None;
     };
-    if MIC_CHECKS.iter().any(|check| plain.contains(check)) {
-        return small_talk("Loud and clear.");
-    }
-    let greeting = GREETINGS
-        .iter()
-        .any(|greeting| plain == *greeting || plain.starts_with(&format!("{greeting} ")));
-    let asking = ASKING.iter().any(|word| plain.contains(word));
-    if greeting && !asking && plain.split(' ').count() <= GREETING_WORDS {
-        return small_talk("Hey!");
-    }
-    None
+    Some(Reply {
+        kind: Kind::SmallTalk,
+        line: Some(line.to_owned()),
+    })
+}
+
+/// Whether live words and the final ones are the same, but for case and punctuation.
+pub(crate) fn same_words(live: &str, last: &str) -> bool {
+    plain(live) == plain(last)
 }
 
 /// Whether live words and the final ones are close enough that a reaction to
@@ -427,6 +445,34 @@ mod tests {
         );
         assert_eq!(fallback("Hey, check the payments stream."), None);
         assert_eq!(fallback("Why is the build slow?"), None);
+    }
+
+    #[test]
+    fn the_fallback_never_answers_for_a_request() {
+        // Small talk keeps Dingus quiet, so anything more than it must reach him.
+        for words in [
+            "Run the testing workflow.",
+            "Is the microphone stream done?",
+            "Thanks, merge it.",
+            "Hey Dingus, deploy payments.",
+            "Hey, status?",
+            "What's up with payments?",
+            "Can you hear me? Open the PR.",
+        ] {
+            assert_eq!(fallback(words), None, "{words:?}");
+        }
+        for words in [
+            "Hey Dingus!",
+            "Hi there, how are you?",
+            "Good morning, Dingus.",
+        ] {
+            let line = fallback(words).and_then(|reply| reply.line);
+            assert_eq!(line.as_deref(), Some("Hey!"), "{words:?}");
+        }
+        for words in ["Testing, testing, one two three.", "Hey, can you hear me?"] {
+            let line = fallback(words).and_then(|reply| reply.line);
+            assert_eq!(line.as_deref(), Some("Loud and clear."), "{words:?}");
+        }
     }
 
     #[test]

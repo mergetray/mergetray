@@ -1265,6 +1265,44 @@ fn talking_again_cancels_the_early_acknowledgement() {
 }
 
 #[test]
+fn an_early_small_talk_reply_is_not_used_for_words_that_went_on() {
+    // "Thanks" is small talk, but one more word can make it a request, and small talk
+    // keeps Dingus quiet: only a reply to exactly those words will do.
+    let (h, voice) = voiced();
+    voice.replies("small_talk", Some("Anytime!"), Duration::ZERO);
+    let _note = echoed(&h, "Thanks\necho", || {
+        h.core.prepare_ack("Thanks");
+        wait_until("the early reaction to be asked for", || {
+            !voice.acks_asked.lock().unwrap().is_empty()
+        });
+        voice.acknowledges("Hmm, okay.", Duration::ZERO);
+    });
+    assert_eq!(
+        *voice.acks_asked.lock().unwrap(),
+        ["Thanks", "Thanks\necho"]
+    );
+}
+
+/// The quick reactions kept in the chat after `words` are said to him.
+fn reactions(h: &Harness, words: &str) -> Vec<String> {
+    save_key(h);
+    let oracle = h.oracle();
+    let session = h
+        .start_with(oracle, SessionProvider::Codex, "reply ready", false)
+        .unwrap();
+    let _first = h.after_turns(session.id, 1);
+    h.tell(session.id, words, true).unwrap();
+    h.after_turns(session.id, 2)
+        .items
+        .iter()
+        .filter_map(|record| match &record.item {
+            SessionItem::Acknowledgement { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
 fn when_the_model_is_late_a_greeting_still_gets_a_hello() {
     let (h, voice) = voiced();
     voice.replies(
@@ -1272,22 +1310,23 @@ fn when_the_model_is_late_a_greeting_still_gets_a_hello() {
         Some("Hey there!"),
         Duration::from_millis(2500),
     );
-    let note = echoed(&h, "Hey there.\necho", || {});
-    assert!(
-        note.contains("already said aloud for you: \"Hey!\""),
-        "{note}"
-    );
+    assert_eq!(reactions(&h, "Hey there."), ["Hey!"]);
 }
 
 #[test]
 fn when_the_model_fails_a_mic_check_still_gets_an_answer() {
     let (h, voice) = voiced();
     *voice.ack_error.lock().unwrap() = Some("Rate limit reached.".to_owned());
-    let note = echoed(&h, "Can you hear me?\necho", || {});
-    assert!(
-        note.contains("already said aloud for you: \"Loud and clear.\""),
-        "{note}"
-    );
+    assert_eq!(reactions(&h, "Can you hear me?"), ["Loud and clear."]);
+}
+
+#[test]
+fn when_the_model_fails_a_request_still_reaches_dingus() {
+    let (h, voice) = voiced();
+    *voice.ack_error.lock().unwrap() = Some("Rate limit reached.".to_owned());
+    let note = echoed(&h, "Thanks, run the testing workflow.\necho", || {});
+    assert!(note.contains("<voice-turn>"), "{note}");
+    assert!(!note.contains("already said aloud"), "{note}");
 }
 
 #[test]

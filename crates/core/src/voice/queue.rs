@@ -3,9 +3,10 @@
 //! out strictly in order. Cancelling drops everything at once.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -16,6 +17,9 @@ use super::{VoiceEvent, VoiceSink};
 /// How Dingus sounds.
 pub(crate) const STYLE: &str =
     "Warm, natural, and relaxed, like a helpful colleague talking at an easy pace.";
+
+/// How often a line whose audio is slow to come checks whether it was cancelled.
+const RECHECK: Duration = Duration::from_millis(50);
 
 enum Piece {
     Audio(Vec<u8>),
@@ -161,7 +165,12 @@ fn play(shared: &Shared, lines: &Receiver<Line>, sink: &VoiceSink) {
         }
         let mut failed = false;
         let mut chunks = 0_u32;
-        for piece in &line.audio {
+        while current() {
+            let piece = match line.audio.recv_timeout(RECHECK) {
+                Ok(piece) => piece,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             if !current() {
                 break;
             }
@@ -192,5 +201,89 @@ fn play(shared: &Shared, lines: &Receiver<Line>, sink: &VoiceSink) {
         if current() && !failed && sink(VoiceEvent::LineDone { seq: line.seq }).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::voice::provider::{Heard, Hearing};
+
+    /// Never answers for "stuck" until it's let go; says any other line at once.
+    #[derive(Debug)]
+    struct Stalling(Mutex<Receiver<()>>);
+
+    impl VoiceProvider for Stalling {
+        fn check_key(&self, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn listen(
+            &self,
+            _key: &str,
+            _heard: Box<dyn FnMut(Heard) + Send>,
+        ) -> Result<Box<dyn Hearing>, String> {
+            Err("not used".to_owned())
+        }
+
+        fn respond(
+            &self,
+            _key: &str,
+            _instructions: &str,
+            _input: &str,
+            _schema: &serde_json::Value,
+        ) -> Result<String, String> {
+            Err("not used".to_owned())
+        }
+
+        fn speak(
+            &self,
+            _key: &str,
+            _voice: &str,
+            _style: &str,
+            text: &str,
+            audio: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<(), String> {
+            if text == "stuck" {
+                let _let_go = self.0.lock().unwrap().recv();
+            }
+            let _listening = audio(text.as_bytes());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cancelled_line_that_never_answers_does_not_hold_up_the_next() {
+        let (let_go, stuck) = mpsc::channel();
+        let (heard, events) = mpsc::channel();
+        let queue = SpeechQueue::start(
+            Arc::new(Stalling(Mutex::new(stuck))),
+            "key".to_owned(),
+            "ballad".to_owned(),
+            Arc::new(move |event| {
+                heard
+                    .send(event)
+                    .map_err(|_gone| crate::sessions::ViewerGone)
+            }),
+        );
+        queue.say("stuck");
+        // Long enough that the player is waiting on it.
+        thread::sleep(Duration::from_millis(50));
+        queue.cancel();
+        queue.say("next");
+        let asked = Instant::now();
+        let event = events.recv_timeout(Duration::from_secs(2));
+        let _sent = let_go.send(());
+        assert_eq!(
+            event,
+            Ok(VoiceEvent::Audio {
+                seq: 1,
+                pcm: BASE64.encode("next")
+            }),
+            "after {:?}",
+            asked.elapsed()
+        );
     }
 }

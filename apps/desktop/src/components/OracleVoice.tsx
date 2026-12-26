@@ -114,9 +114,9 @@ function createConversation(
     cancelVoice: (id) => backend.cancelVoice(id),
     dispatch: (action) => latest.get().dispatch.mutateAsync(action),
     hasKey: () => latest.get().checkKey(),
-    startSession: async (text) => {
+    startSession: async (text, onStarted) => {
       const { dispatch: run, config: chosen, detail: oracle, loadSession: load } = latest.get();
-      if (oracle === null) return null;
+      if (oracle === null) return;
       const outcome = await run.mutateAsync({
         type: "start_session",
         streamId: oracle.summary.stream.id,
@@ -129,10 +129,10 @@ function createConversation(
         executionPolicy: { kind: "ordinary" },
         spoken: true,
       });
-      if (outcome.type !== "session_started") return null;
+      if (outcome.type !== "session_started") return;
+      onStarted(outcome.session.id);
       setStarted(outcome.session.id);
       await load(outcome.session.id);
-      return outcome.session.id;
     },
   });
 }
@@ -180,7 +180,12 @@ export function OracleVoiceProvider({
     conversation.update(
       session === null
         ? null
-        : { id: session.id, provider: session.provider, working: WORKING.includes(session.state) },
+        : {
+            id: session.id,
+            provider: session.provider,
+            working: WORKING.includes(session.state),
+            waitingForYou: session.state === "waiting_for_approval",
+          },
     );
   }, [conversation, session]);
 
