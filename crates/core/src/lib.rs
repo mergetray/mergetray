@@ -11,7 +11,7 @@ pub mod actions;
 pub mod code_reviews;
 pub mod context;
 pub mod context_comments;
-mod context_images;
+pub mod context_images;
 mod db;
 pub mod device;
 pub mod environments;

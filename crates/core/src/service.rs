@@ -336,6 +336,7 @@ fn prepare_private_folders(deps: &CoreDeps, owned: bool) {
         deps.worktrees_root.clone(),
         deps.chats_root.clone(),
         deps.chats_root.with_file_name("context-images"),
+        deps.chats_root.with_file_name("stream-files"),
         deps.chats_root.with_file_name("pi"),
         launch_dir.clone(),
     ];
@@ -879,6 +880,16 @@ impl Core {
             Action::AddContextImage { stream_id, path } => {
                 self.add_context_image(id, actor, stream_id, &path)
             }
+            Action::UploadContextImage {
+                stream_id,
+                file_name,
+                data_base64,
+            } => self.upload_context_image(id, stream_id, &file_name, &data_base64),
+            Action::UploadStreamFile {
+                stream_id,
+                file_name,
+                data_base64,
+            } => self.upload_stream_file(id, stream_id, &file_name, &data_base64),
             Action::NameStream {
                 stream_id,
                 title,
@@ -1974,6 +1985,7 @@ impl Core {
             let archived_streams_removed = if remove_archived_streams {
                 for &stream_id in &archived_stream_ids {
                     self.try_remove_context_images_dir(stream_id)?;
+                    self.try_remove_stream_files_dir(stream_id)?;
                 }
                 db::purge_archived_streams(tx, &archived_stream_ids, id, now)?;
                 u32::try_from(archived_stream_ids.len()).unwrap_or(u32::MAX)
@@ -2692,6 +2704,7 @@ impl Core {
         })?;
         self.evict_git_observation(stream_id);
         self.remove_context_images_dir(stream_id);
+        self.remove_stream_files_dir(stream_id);
         Ok(outcome)
     }
 

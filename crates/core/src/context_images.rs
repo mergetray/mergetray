@@ -6,7 +6,7 @@
 //! interface reads it back as a data URL.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use rusqlite::params;
@@ -24,8 +24,18 @@ use crate::service::Core;
 use crate::sessions::store::{self as sessions, NewApproval, StoredApproval};
 use crate::sessions::{ApprovalDecision, ApprovalKind, ApprovalStatus};
 
-/// The largest image a stream's context takes.
+/// The largest image a stream's context takes from local disk.
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// The largest byte-uploaded image or file attachment (10 MB raw ≈ 13.3 MB base64,
+/// fitting cleanly within the 16 MiB remote WebSocket frame limit on both upload and read-back).
+pub const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Maximum sanitized filename length stored under `stream-files/<stream>/<action>/`.
+const MAX_UPLOAD_FILE_NAME_CHARS: usize = 120;
+
+const UPLOAD_IMAGE_TOO_LARGE: &str = "Uploaded images can be at most 10 MB.";
+const UPLOAD_FILE_TOO_LARGE: &str = "Uploaded files can be at most 10 MB.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,16 +57,139 @@ fn validate_image_extension(source: &Path) -> Result<String, CoreError> {
         .ok_or_else(|| CoreError::invalid("Choose a PNG, JPEG, GIF, or WebP image."))
 }
 
-pub(crate) fn open_source_nofollow(source: &Path) -> Result<File, CoreError> {
+fn open_upload_source_nofollow(
+    source: &Path,
+    symlink_message: &'static str,
+) -> Result<File, CoreError> {
     fs_security::open_nofollow_ancestors_read(source).map_err(|error| {
         if fs_security::is_symlink_error(&error) {
-            CoreError::invalid("Images cannot be symbolic links.")
+            CoreError::invalid(symlink_message)
         } else if error.kind() == std::io::ErrorKind::InvalidInput {
             CoreError::invalid(error.to_string())
         } else {
             error.into()
         }
     })
+}
+
+pub(crate) fn open_source_nofollow(source: &Path) -> Result<File, CoreError> {
+    open_upload_source_nofollow(source, "Images cannot be symbolic links.")
+}
+
+fn sanitize_upload_file_name(file_name: &str) -> Result<String, CoreError> {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::invalid("File name cannot be blank."));
+    }
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(trimmed);
+    let cleaned: String = base
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '\0')
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(CoreError::invalid("Invalid file name."));
+    }
+    let safe = if cleaned.chars().count() <= MAX_UPLOAD_FILE_NAME_CHARS {
+        cleaned.to_owned()
+    } else {
+        let path = Path::new(cleaned);
+        let ext = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty() && value.chars().count() <= 16);
+        if let Some(ext) = ext {
+            let keep = MAX_UPLOAD_FILE_NAME_CHARS.saturating_sub(ext.chars().count() + 1);
+            let stem: String = path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("file")
+                .chars()
+                .take(keep.max(1))
+                .collect();
+            format!("{stem}.{ext}")
+        } else {
+            cleaned.chars().take(MAX_UPLOAD_FILE_NAME_CHARS).collect()
+        }
+    };
+    let mut components = Path::new(&safe).components();
+    if !matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(CoreError::invalid("Invalid file name."));
+    }
+    Ok(safe)
+}
+
+fn decode_upload_base64(
+    data_base64: &str,
+    max_bytes: u64,
+    too_large_message: &'static str,
+) -> Result<Vec<u8>, CoreError> {
+    use base64::Engine as _;
+
+    let max_encoded = max_bytes.div_ceil(3).saturating_mul(4);
+    if u64::try_from(data_base64.len()).is_ok_and(|len| len > max_encoded) {
+        return Err(CoreError::invalid(too_large_message));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64)
+        .map_err(|_error| CoreError::invalid("Uploaded file data is not valid base64."))?;
+    if u64::try_from(bytes.len()).is_ok_and(|len| len > max_bytes) {
+        return Err(CoreError::invalid(too_large_message));
+    }
+    Ok(bytes)
+}
+
+fn read_file_as_upload_base64(
+    source: &Path,
+    file: File,
+    max_bytes: u64,
+    too_large_message: &'static str,
+) -> Result<(String, String), CoreError> {
+    use base64::Engine as _;
+
+    let file_name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| CoreError::invalid("File name is not valid UTF-8."))?;
+    let safe_name = sanitize_upload_file_name(file_name)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(CoreError::invalid(too_large_message));
+    }
+    let mut bytes = Vec::new();
+    let _read = file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).is_ok_and(|len| len > max_bytes) {
+        return Err(CoreError::invalid(too_large_message));
+    }
+    Ok((
+        safe_name,
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+    ))
+}
+
+/// Reads a local image file on this computer for uploading to a remote stream's
+/// context, refusing symlinks, unsupported formats, empty files, and files over 10 MB.
+pub fn read_local_image_upload(path: &str) -> Result<(String, String), CoreError> {
+    let source = Path::new(path);
+    let _extension = validate_image_extension(source)?;
+    let file = open_source_nofollow(source)?;
+    if file.metadata()?.len() == 0 {
+        return Err(CoreError::invalid("Image file is empty."));
+    }
+    read_file_as_upload_base64(source, file, MAX_UPLOAD_BYTES, UPLOAD_IMAGE_TOO_LARGE)
+}
+
+/// Reads a local file on this computer for uploading as a remote stream
+/// attachment, refusing symlinks, non-regular files, and files over 10 MB.
+pub fn read_local_file_upload(path: &str) -> Result<(String, String), CoreError> {
+    let source = Path::new(path);
+    let file = open_upload_source_nofollow(source, "Attached files cannot be symbolic links.")?;
+    read_file_as_upload_base64(source, file, MAX_UPLOAD_BYTES, UPLOAD_FILE_TOO_LARGE)
 }
 
 /// Checks whether `source` is a symlink-free regular file inside `worktree`.
@@ -177,6 +310,119 @@ impl Core {
 
     fn context_images_dir(&self, stream_id: StreamId) -> PathBuf {
         self.context_images_root().join(stream_id.to_string())
+    }
+
+    fn stream_files_root(&self) -> PathBuf {
+        self.deps.chats_root.with_file_name("stream-files")
+    }
+
+    fn stream_files_dir(&self, stream_id: StreamId) -> PathBuf {
+        self.stream_files_root().join(stream_id.to_string())
+    }
+
+    fn write_image_bytes(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        bytes: &[u8],
+        extension: &str,
+    ) -> Result<(PathBuf, String), CoreError> {
+        let images_root = self.context_images_root();
+        fs_security::ensure_private_dir(&images_root)?;
+        let dir = self.context_images_dir(stream_id);
+        fs_security::ensure_private_dir(&dir)?;
+        let target = dir.canonicalize()?.join(format!("{id}.{extension}"));
+        let mut dest = fs_security::create_private_file_nofollow(&target)?;
+        let written = dest.write_all(bytes).and_then(|()| dest.flush());
+        drop(dest);
+        if let Err(error) = written {
+            let _removed = std::fs::remove_file(&target);
+            return Err(error.into());
+        }
+        let stored = target
+            .to_str()
+            .ok_or_else(|| {
+                let _removed = std::fs::remove_file(&target);
+                CoreError::invalid("The image folder's path isn't valid UTF-8.")
+            })?
+            .to_owned();
+        Ok((target, stored))
+    }
+
+    /// Store uploaded image bytes in the stream's context images without following symlinks.
+    pub(crate) fn upload_context_image(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        file_name: &str,
+        data_base64: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        let _stream = db::require_stream(&*self.lock()?, stream_id)?;
+        let safe_name = sanitize_upload_file_name(file_name)?;
+        let extension = validate_image_extension(Path::new(&safe_name))?;
+        let bytes = decode_upload_base64(data_base64, MAX_UPLOAD_BYTES, UPLOAD_IMAGE_TOO_LARGE)?;
+        if bytes.is_empty() {
+            return Err(CoreError::invalid("Image file is empty."));
+        }
+        let (target, stored) = self.write_image_bytes(id, stream_id, &bytes, &extension)?;
+        let committed = self.commit(id, |tx| {
+            let stream = db::require_stream(tx, stream_id)?;
+            Ok(ActionOutcome::ContextImageAdded {
+                stream,
+                path: stored,
+            })
+        });
+        if committed.is_err() {
+            let _removed = std::fs::remove_file(&target);
+        }
+        committed
+    }
+
+    /// Store uploaded attachment bytes for a stream under
+    /// `stream-files/<stream_id>/<action_id>/<sanitized_file_name>`.
+    pub(crate) fn upload_stream_file(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        file_name: &str,
+        data_base64: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        let _stream = db::require_stream(&*self.lock()?, stream_id)?;
+        let safe_name = sanitize_upload_file_name(file_name)?;
+        let bytes = decode_upload_base64(data_base64, MAX_UPLOAD_BYTES, UPLOAD_FILE_TOO_LARGE)?;
+        let files_root = self.stream_files_root();
+        fs_security::ensure_private_dir(&files_root)?;
+        let stream_dir = self.stream_files_dir(stream_id);
+        fs_security::ensure_private_dir(&stream_dir)?;
+        let entry_dir = stream_dir.canonicalize()?.join(id.to_string());
+        fs_security::create_private_dir(&entry_dir)?;
+        let target = entry_dir.join(&safe_name);
+        let written = fs_security::create_private_file_nofollow(&target).and_then(|mut dest| {
+            dest.write_all(&bytes)?;
+            dest.flush()
+        });
+        if let Err(error) = written {
+            let _removed = std::fs::remove_dir_all(&entry_dir);
+            return Err(error.into());
+        }
+        let stored = target
+            .to_str()
+            .ok_or_else(|| {
+                let _removed = std::fs::remove_dir_all(&entry_dir);
+                CoreError::invalid("The stream files folder's path isn't valid UTF-8.")
+            })?
+            .to_owned();
+        let committed = self.commit(id, |tx| {
+            let stream = db::require_stream(tx, stream_id)?;
+            Ok(ActionOutcome::StreamFileUploaded {
+                stream,
+                path: stored,
+            })
+        });
+        if committed.is_err() {
+            let _removed = std::fs::remove_dir_all(&entry_dir);
+        }
+        committed
     }
 
     fn copy_image_file(
@@ -551,70 +797,105 @@ impl Core {
         &self,
         stream_id: StreamId,
     ) -> Result<(), CoreError> {
-        let images_root = self.context_images_root();
-        let root_meta = match std::fs::symlink_metadata(&images_root) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        if !root_meta.file_type().is_dir() {
-            return Err(CoreError::invalid(
-                "Context image storage cannot be a symbolic link.",
-            ));
-        }
-        let dir = self.context_images_dir(stream_id);
-        match std::fs::symlink_metadata(&dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-            Ok(meta) if meta.file_type().is_symlink() => {
-                std::fs::remove_file(&dir)?;
-                Ok(())
-            }
-            Ok(meta) if meta.file_type().is_dir() => {
-                std::fs::remove_dir_all(&dir)?;
-                Ok(())
-            }
-            Ok(_) => Err(CoreError::invalid(format!(
-                "Could not remove unexpected non-directory at {}.",
-                dir.display()
-            ))),
-        }
+        try_remove_stream_storage_dir(
+            &self.context_images_root(),
+            &self.context_images_dir(stream_id),
+            "Context image storage cannot be a symbolic link.",
+        )
+    }
+
+    /// Remove a stream's uploaded stream-files folder without following symlinks,
+    /// returning an error if the entry exists and cannot be removed.
+    pub(crate) fn try_remove_stream_files_dir(&self, stream_id: StreamId) -> Result<(), CoreError> {
+        try_remove_stream_storage_dir(
+            &self.stream_files_root(),
+            &self.stream_files_dir(stream_id),
+            "Stream file storage cannot be a symbolic link.",
+        )
     }
 
     /// Remove a discarded stream's context-images folder without following symlinks.
     pub(crate) fn remove_context_images_dir(&self, stream_id: StreamId) {
-        let images_root = self.context_images_root();
-        let Ok(root_meta) = std::fs::symlink_metadata(&images_root) else {
-            return;
-        };
-        if !root_meta.file_type().is_dir() {
-            tracing::warn!(
-                path = %images_root.display(),
-                "skipping context-images cleanup because root is not a regular directory"
-            );
-            return;
+        remove_stream_storage_dir(
+            &self.context_images_root(),
+            &self.context_images_dir(stream_id),
+            "context-images",
+        );
+    }
+
+    /// Remove a discarded stream's uploaded stream-files folder without following symlinks.
+    pub(crate) fn remove_stream_files_dir(&self, stream_id: StreamId) {
+        remove_stream_storage_dir(
+            &self.stream_files_root(),
+            &self.stream_files_dir(stream_id),
+            "stream-files",
+        );
+    }
+}
+
+fn try_remove_stream_storage_dir(
+    root: &Path,
+    dir: &Path,
+    symlink_root_message: &'static str,
+) -> Result<(), CoreError> {
+    let root_meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !root_meta.file_type().is_dir() {
+        return Err(CoreError::invalid(symlink_root_message));
+    }
+    match std::fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::remove_file(dir)?;
+            Ok(())
         }
-        let dir = self.context_images_dir(stream_id);
-        match std::fs::symlink_metadata(&dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(path = %dir.display(), %error, "could not inspect context images folder for cleanup");
+        Ok(meta) if meta.file_type().is_dir() => {
+            std::fs::remove_dir_all(dir)?;
+            Ok(())
+        }
+        Ok(_) => Err(CoreError::invalid(format!(
+            "Could not remove unexpected non-directory at {}.",
+            dir.display()
+        ))),
+    }
+}
+
+fn remove_stream_storage_dir(root: &Path, dir: &Path, label: &'static str) {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !root_meta.file_type().is_dir() {
+        tracing::warn!(
+            path = %root.display(),
+            label,
+            "skipping storage cleanup because root is not a regular directory"
+        );
+        return;
+    }
+    match std::fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %dir.display(), label, %error, "could not inspect stream folder for cleanup");
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            tracing::warn!(
+                path = %dir.display(),
+                label,
+                "removing symlinked stream storage entry without following its target"
+            );
+            let _removed = std::fs::remove_file(dir);
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            if let Err(error) = std::fs::remove_dir_all(dir) {
+                tracing::warn!(path = %dir.display(), label, %error, "could not remove discarded stream storage");
             }
-            Ok(meta) if meta.file_type().is_symlink() => {
-                tracing::warn!(
-                    path = %dir.display(),
-                    "removing symlinked context-images entry without following its target"
-                );
-                let _removed = std::fs::remove_file(&dir);
-            }
-            Ok(meta) if meta.file_type().is_dir() => {
-                if let Err(error) = std::fs::remove_dir_all(&dir) {
-                    tracing::warn!(path = %dir.display(), %error, "could not remove discarded stream context images");
-                }
-            }
-            Ok(_) => {
-                tracing::warn!(path = %dir.display(), "skipping unexpected non-directory in context-images");
-            }
+        }
+        Ok(_) => {
+            tracing::warn!(path = %dir.display(), label, "skipping unexpected non-directory in stream storage");
         }
     }
 }
