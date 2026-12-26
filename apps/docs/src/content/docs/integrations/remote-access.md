@@ -10,7 +10,7 @@ Remote access lets you open a stream that lives on another Mac and work in it fr
 ## What you need
 
 - MergeTray running on both Macs with the same app version. If the versions differ, the connection is refused until both Macs match.
-- [Tailscale](https://tailscale.com) installed and signed in on both Macs for automatic discovery and encrypted transport, or an SSH tunnel or other VPN if you pair by `host:port`.
+- [Tailscale](https://tailscale.com) installed and signed in on the host Mac (required so the host listener can bind to its Tailscale IP). Installing Tailscale on the client Mac enables automatic peer discovery and encrypted transport; clients without Tailscale can still pair by `host:port` over an SSH tunnel or another VPN.
 
 MergeTray uses your installed `tailscale` CLI and never bundles it.
 
@@ -36,7 +36,7 @@ On the host Mac, paired clients appear under **Paired computers**. Choose **Revo
 
 - **Woven sidebar and inbox:** Streams from connected Macs appear alongside your local streams. The same GitHub repository (`owner/repo`) registered on two Macs weaves into one group, and streams on another Mac show a device label.
 - **Create a stream on another Mac:** In **New stream** or **Quick stream** (**⌘⇧N**), use **New stream on** to pick **This Mac** or any connected Mac that has the selected repository. Sub-streams stay locked to their parent’s machine. [Create and organize streams](/docs/streams/create-and-organize-streams/)
-- **Host setup applies:** Agent sessions, workflows, model lists, and approval defaults for a remote stream run on the Mac where that stream lives. The action log on the host Mac records which device requested each remote action.
+- **Host setup applies:** Agent sessions, workflows, and model lists for a remote stream run on the Mac where that stream lives. New sessions use the approval level remembered on this Mac when one is set, falling back to the host Mac’s configured default when none is sent. The action log on the host Mac records which device requested each remote action.
 - **Terminals:** Terminals are takeover. If you open a terminal that’s already open on another Mac, the other view shows **Open on `<device>`** with **Take it back** to reclaim it. [Terminals](/docs/code/terminals/)
 - **Offline hosts:** If the host Mac sleeps, quits MergeTray, or loses network, MergeTray briefly tries to reconnect. Once offline, its last known streams stay visible dimmed with an offline notice; actions on them report the offline error until the host comes back.
 
