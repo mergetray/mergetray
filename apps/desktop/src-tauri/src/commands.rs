@@ -141,19 +141,29 @@ pub(crate) async fn dispatch(
     device_id: Option<DeviceId>,
 ) -> Result<ActionOutcome, ApiError> {
     let is_local = router.is_local(device_id);
-    let outcome = routed(
-        &router,
-        device_id,
-        Request::Dispatch {
-            action: Box::new(action),
-        },
-        |response| expect_response!(response, Response::ActionOutcome(outcome) => *outcome),
-    )
+    let outcome = remote_op(&router, move |router| {
+        router.dispatch_action(device_id, action)
+    })
     .await;
     if is_local && let Err(error) = app.emit(ACTION_DISPATCHED, ()) {
         tracing::warn!(%error, "could not report a dispatched action");
     }
     outcome
+}
+
+/// Reads a local file on this computer and uploads its bytes to a remote
+/// stream so sessions and terminals on that host can inspect it by path.
+#[tauri::command]
+pub(crate) async fn upload_stream_file(
+    router: State<'_, RemoteRouter>,
+    stream_id: StreamId,
+    path: String,
+    device_id: Option<DeviceId>,
+) -> Result<String, ApiError> {
+    remote_op(&router, move |router| {
+        router.upload_stream_file(device_id, stream_id, &path)
+    })
+    .await
 }
 
 #[tauri::command]

@@ -326,6 +326,22 @@ pub enum Action {
         stream_id: StreamId,
         path: String,
     },
+    /// Store uploaded image bytes in the stream's context images, so its
+    /// context can show it and agents can open it by path.
+    UploadContextImage {
+        stream_id: StreamId,
+        file_name: String,
+        /// Standard base64-encoded image bytes.
+        data_base64: String,
+    },
+    /// Store uploaded file bytes for a stream so its sessions and terminals on
+    /// this machine can inspect the file by path.
+    UploadStreamFile {
+        stream_id: StreamId,
+        file_name: String,
+        /// Standard base64-encoded file bytes.
+        data_base64: String,
+    },
     /// Replace the title MergeTray gave an unnamed stream with a generated
     /// one. Skipped if the title is no longer `replacing`, so a person's edit
     /// wins. Only MergeTray's own naming takes this action.
@@ -1359,6 +1375,29 @@ impl Action {
                 "input": {"kind": "type", "text": format!("[{} characters]", text.chars().count())},
             })
             .to_string(),
+            // Uploaded file payloads stay out of the SQLite action log.
+            Self::UploadContextImage {
+                stream_id,
+                file_name,
+                data_base64,
+            } => serde_json::json!({
+                "type": "upload_context_image",
+                "streamId": stream_id,
+                "fileName": file_name,
+                "dataBase64Bytes": data_base64.len(),
+            })
+            .to_string(),
+            Self::UploadStreamFile {
+                stream_id,
+                file_name,
+                data_base64,
+            } => serde_json::json!({
+                "type": "upload_stream_file",
+                "streamId": stream_id,
+                "fileName": file_name,
+                "dataBase64Bytes": data_base64.len(),
+            })
+            .to_string(),
             Self::SimulatorInput { .. }
             | Self::SaveTaskDefinition { .. }
             | Self::DeleteTaskDefinition { .. }
@@ -1619,6 +1658,11 @@ pub enum ActionOutcome {
         stream: Stream,
         path: String,
     },
+    /// Where an uploaded stream attachment is kept on this machine.
+    StreamFileUploaded {
+        stream: Stream,
+        path: String,
+    },
     StreamMoved {
         stream: Stream,
     },
@@ -1838,6 +1882,7 @@ impl ActionOutcome {
             | Self::OracleStreamReady { stream, .. }
             | Self::StreamEdited { stream }
             | Self::ContextImageAdded { stream, .. }
+            | Self::StreamFileUploaded { stream, .. }
             | Self::StreamMoved { stream }
             | Self::StreamWorkflowSet { stream }
             | Self::BuildingStarted { stream, .. }
@@ -1955,6 +2000,7 @@ impl ActionOutcome {
             | Self::OracleStreamReady { .. }
             | Self::StreamEdited { .. }
             | Self::ContextImageAdded { .. }
+            | Self::StreamFileUploaded { .. }
             | Self::StreamMoved { .. }
             | Self::ParentSet { .. }
             | Self::StreamWorkflowSet { .. }

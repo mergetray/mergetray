@@ -6,14 +6,22 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { TerminalEvent } from "../bindings/TerminalEvent";
 import { TerminalView } from "./TerminalView";
 
-const { backend, screens } = vi.hoisted(() => {
+const { backend, dragListeners, screens } = vi.hoisted(() => {
   const listeners: ((event: TerminalEvent) => void)[] = [];
+  const dragListeners: ((
+    event:
+      | { type: "over"; x: number; y: number }
+      | { type: "drop"; paths: string[]; x: number; y: number }
+      | { type: "leave" },
+  ) => void)[] = [];
   const screens: {
     written: string;
+    pasted: string[];
     type: (data: string) => void;
     focus: ReturnType<typeof vi.fn>;
   }[] = [];
   return {
+    dragListeners,
     backend: {
       listeners,
       attachTerminal: vi.fn((_id: string, listener: (event: TerminalEvent) => void) => {
@@ -23,7 +31,26 @@ const { backend, screens } = vi.hoisted(() => {
       detachTerminal: vi.fn(() => Promise.resolve()),
       writeTerminal: vi.fn(() => Promise.resolve()),
       resizeTerminal: vi.fn(() => Promise.resolve()),
-      onFileDrag: vi.fn(() => Promise.resolve(() => undefined)),
+      onFileDrag: vi.fn(
+        (
+          listener: (
+            event:
+              | { type: "over"; x: number; y: number }
+              | { type: "drop"; paths: string[]; x: number; y: number }
+              | { type: "leave" },
+          ) => void,
+        ) => {
+          dragListeners.push(listener);
+          return Promise.resolve(() => {
+            const index = dragListeners.indexOf(listener);
+            if (index >= 0) dragListeners.splice(index, 1);
+          });
+        },
+      ),
+      clipboardFilePaths: vi.fn(() => Promise.resolve<string[]>([])),
+      uploadStreamFile: vi.fn((_streamId: string, path: string) =>
+        Promise.resolve(`/remote/stream-files/${path.split("/").at(-1) ?? "file"}`),
+      ),
       deviceIdentity: vi.fn(() => Promise.resolve({ id: "laptop", name: "Laptop" })),
     },
     screens,
@@ -41,11 +68,15 @@ vi.mock("@xterm/xterm", () => ({
     cols = 80;
     options = {};
     written = "";
+    pasted: string[] = [];
     type: (data: string) => void = () => undefined;
     loadAddon = vi.fn();
     open = vi.fn();
     focus = vi.fn();
     dispose = vi.fn();
+    paste(text: string) {
+      this.pasted.push(text);
+    }
     constructor() {
       screens.push(this);
     }
@@ -91,6 +122,7 @@ afterEach(async () => {
   });
   host.remove();
   backend.listeners.length = 0;
+  dragListeners.length = 0;
   screens.length = 0;
   vi.clearAllMocks();
   vi.unstubAllGlobals();
@@ -150,4 +182,61 @@ it("sets up resize, focus, and file drag when switching terminals from a takeove
   expect(backend.resizeTerminal).toHaveBeenCalledWith("other", 24, 80);
   expect(screens.at(-1)?.focus).toHaveBeenCalled();
   expect(backend.onFileDrag).toHaveBeenCalledTimes(1);
+});
+
+it("uploads dropped and pasted Finder files before pasting paths into a remote terminal", async () => {
+  await update(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TerminalView
+          terminalId="remote-term"
+          streamId="stream-remote"
+          deviceId="studio"
+          interactive
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  const terminalHost = host.querySelector<HTMLDivElement>(".terminal-host");
+  expect(terminalHost).not.toBeNull();
+  if (terminalHost) {
+    vi.spyOn(terminalHost, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 300,
+      bottom: 200,
+      width: 300,
+      height: 200,
+      x: 0,
+      y: 0,
+      toJSON: () => undefined,
+    });
+  }
+
+  // Drop file on remote terminal.
+  await update(() => {
+    dragListeners.at(-1)?.({ type: "drop", paths: ["/Users/laptop/shot.png"], x: 50, y: 50 });
+  });
+  expect(backend.uploadStreamFile).toHaveBeenCalledWith(
+    "stream-remote",
+    "/Users/laptop/shot.png",
+    "studio",
+  );
+  expect(screens.at(-1)?.pasted).toEqual(["/remote/stream-files/shot.png "]);
+
+  // Paste Finder file into remote terminal.
+  backend.clipboardFilePaths.mockResolvedValueOnce(["/Users/laptop/log file.txt"]);
+  const clipboardData = new DataTransfer();
+  await update(() => {
+    terminalHost?.dispatchEvent(
+      new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }),
+    );
+  });
+  expect(backend.uploadStreamFile).toHaveBeenCalledWith(
+    "stream-remote",
+    "/Users/laptop/log file.txt",
+    "studio",
+  );
+  expect(screens.at(-1)?.pasted.at(-1)).toBe("/remote/stream-files/log\\ file.txt ");
 });

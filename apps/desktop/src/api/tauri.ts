@@ -88,7 +88,7 @@ export const tauriBackend: Backend = {
   workflow: (workflowId, deviceId) => call("workflow", deviceArgs({ workflowId }, deviceId)),
   actionLog: (limit) => call("action_log", { limit }),
   metrics: (query) => call("metrics", { query }),
-  inspectRepository: (path) => call("inspect_repository", { path }),
+  inspectRepository: (path, deviceId) => call("inspect_repository", deviceArgs({ path }, deviceId)),
   resolveSource: (input, repositoryId, deviceId) =>
     call("resolve_source", deviceArgs({ input, repositoryId }, deviceId)),
   inspectEnvironment: (streamId, deviceId) =>
@@ -118,6 +118,8 @@ export const tauriBackend: Backend = {
   pullRequestAvatar: (url, deviceId) => call("pull_request_avatar", deviceArgs({ url }, deviceId)),
   commentImage: (url, deviceId) => call("comment_image", deviceArgs({ url }, deviceId)),
   attachedImage: (path, deviceId) => call("attached_image", deviceArgs({ path }, deviceId)),
+  uploadStreamFile: (streamId, path, deviceId) =>
+    call("upload_stream_file", deviceArgs({ streamId, path }, deviceId)),
   sessionFilePath: (sessionId, path, deviceId) =>
     call("session_file_path", deviceArgs({ sessionId, path }, deviceId)),
   contextImage: (streamId, path, deviceId) =>

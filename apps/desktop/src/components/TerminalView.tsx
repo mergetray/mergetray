@@ -7,14 +7,19 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { backend } from "../api";
 import { apiErrorOf } from "../api/backend";
 import { useDeviceIdentity, useTerminalDevice } from "../api/queries";
+import type { ApiError } from "../bindings/ApiError";
 import type { DeviceId } from "../bindings/DeviceId";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
+import type { StreamId } from "../bindings/StreamId";
 import type { TerminalId } from "../bindings/TerminalId";
 import { droppedPathsText } from "../lib/droppedPaths";
 import { windowOf } from "../lib/realms";
+import { ErrorNotice } from "./ErrorNotice";
 
 interface TerminalViewProps {
   terminalId: TerminalId;
+  /** Owning stream ID, used to upload dropped/pasted files to a remote host. */
+  streamId?: StreamId;
   /** False for an ended session: output only, no input. */
   interactive: boolean;
   /** Explicit remote device override; defaults to the terminal's owning stream device. */
@@ -101,11 +106,18 @@ function themeFromCss(): ITheme {
  * An xterm.js view of a terminal owned by the Rust core. The shell keeps
  * running when this view unmounts; remounting reattaches and replays scrollback.
  */
-export function TerminalView({ terminalId, interactive, deviceId, onExit }: TerminalViewProps) {
+export function TerminalView({
+  terminalId,
+  streamId,
+  interactive,
+  deviceId,
+  onExit,
+}: TerminalViewProps) {
   const resolvedDeviceId = useTerminalDevice(terminalId);
   const targetDevice = deviceId ?? resolvedDeviceId;
   const container = useRef<HTMLDivElement>(null);
   const [dropTarget, setDropTarget] = useState(false);
+  const [uploadError, setUploadError] = useState<ApiError | null>(null);
   const localDevice = useDeviceIdentity().data;
   // The device whose viewer replaced this one; a terminal has one at a time.
   const [holder, setHolder] = useState<{
@@ -220,7 +232,23 @@ export function TerminalView({ terminalId, interactive, deviceId, onExit }: Term
     }
 
     // Files dropped on the terminal paste their escaped paths, as Ghostty
-    // does. Claude Code attaches a pasted image path as an image.
+    // does. Claude Code attaches a pasted image path as an image. For remote
+    // terminals, upload local files to the stream first so the host can read them.
+    const resolveDroppedPaths = async (paths: readonly string[]): Promise<string[] | null> => {
+      if (targetDevice === undefined || streamId === undefined) return [...paths];
+      setUploadError(null);
+      const uploaded: string[] = [];
+      try {
+        for (const path of paths) {
+          uploaded.push(await backend.uploadStreamFile(streamId, path, targetDevice));
+          if (disposed) return null;
+        }
+        return uploaded;
+      } catch (error) {
+        if (!disposed) setUploadError(apiErrorOf(error));
+        return null;
+      }
+    };
     const within = (x: number, y: number) => {
       const box = element.getBoundingClientRect();
       return (
@@ -238,8 +266,17 @@ export function TerminalView({ terminalId, interactive, deviceId, onExit }: Term
             case "drop":
               setDropTarget(false);
               if (event.paths.length > 0 && within(event.x, event.y)) {
-                terminal.paste(droppedPathsText(event.paths));
-                terminal.focus();
+                if (targetDevice === undefined || streamId === undefined) {
+                  terminal.paste(droppedPathsText(event.paths));
+                  terminal.focus();
+                } else {
+                  void resolveDroppedPaths(event.paths).then((paths) => {
+                    if (!disposed && paths !== null && paths.length > 0) {
+                      terminal.paste(droppedPathsText(paths));
+                      terminal.focus();
+                    }
+                  });
+                }
               }
               break;
             case "leave":
@@ -265,8 +302,16 @@ export function TerminalView({ terminalId, interactive, deviceId, onExit }: Term
       void backend
         .clipboardFilePaths()
         .catch(() => [])
-        .then((paths) => {
-          if (!disposed) terminal.paste(paths.length > 0 ? droppedPathsText(paths) : text);
+        .then(async (paths) => {
+          if (disposed) return;
+          if (paths.length === 0) {
+            terminal.paste(text);
+            return;
+          }
+          const resolved = await resolveDroppedPaths(paths);
+          if (resolved !== null && resolved.length > 0) {
+            terminal.paste(droppedPathsText(resolved));
+          }
         });
     };
     if (inputEnabled.current) element.addEventListener("paste", onPaste, { capture: true });
@@ -291,6 +336,7 @@ export function TerminalView({ terminalId, interactive, deviceId, onExit }: Term
       stopFileDrag?.();
       element.removeEventListener("paste", onPaste, { capture: true });
       setDropTarget(false);
+      setUploadError(null);
       setHolder(null);
       if (token !== null) {
         void (targetDevice === undefined
@@ -300,12 +346,23 @@ export function TerminalView({ terminalId, interactive, deviceId, onExit }: Term
       view.current = null;
       terminal.dispose();
     };
-  }, [terminalId, targetDevice, attempt]);
+  }, [terminalId, streamId, targetDevice, attempt]);
 
   // xterm's fit measures its parent's box, padding included, so the padding
   // lives on the outer frame and xterm gets an unpadded host of its own.
   return (
     <div className={dropTarget ? "terminal-view drop-target" : "terminal-view"}>
+      {uploadError !== null && (
+        <ErrorNotice
+          error={uploadError}
+          action={{
+            label: "Dismiss",
+            onClick: () => {
+              setUploadError(null);
+            },
+          }}
+        />
+      )}
       <div ref={container} className="terminal-host" />
       {activeHolder && (
         <div className="terminal-taken" role="status">

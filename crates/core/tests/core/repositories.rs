@@ -1146,6 +1146,59 @@ fn removing_a_repository_aborts_purge_when_context_images_cleanup_fails() {
 }
 
 #[test]
+fn removing_a_repository_removes_and_guards_uploaded_stream_files() {
+    use base64::Engine as _;
+
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Attachment work", Some(fixture.repository), None);
+    archive(&h, stream);
+
+    let ActionOutcome::StreamFileUploaded { path: stored, .. } = h
+        .dispatch(Action::UploadStreamFile {
+            stream_id: stream,
+            file_name: "notes.txt".to_owned(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(b"hello"),
+        })
+        .unwrap()
+    else {
+        panic!("expected StreamFileUploaded");
+    };
+    let stream_dir = Path::new(&stored)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(stream_dir.exists());
+
+    // Replace the stream-files directory with a regular file so cleanup fails and aborts purge.
+    std::fs::remove_dir_all(&stream_dir).unwrap();
+    std::fs::write(&stream_dir, b"not a directory").unwrap();
+    let error = ApiError::from(remove_repository(&h, fixture.repository, true).unwrap_err());
+    assert_eq!(error.kind, ApiErrorKind::Invalid);
+    assert_eq!(h.core.list_repositories().unwrap().len(), 1);
+
+    // Restoring a clean directory lets removal succeed and delete the uploaded file.
+    std::fs::remove_file(&stream_dir).unwrap();
+    let ActionOutcome::StreamFileUploaded {
+        path: stored_two, ..
+    } = h
+        .dispatch(Action::UploadStreamFile {
+            stream_id: stream,
+            file_name: "notes.txt".to_owned(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(b"hello"),
+        })
+        .unwrap()
+    else {
+        panic!("expected StreamFileUploaded");
+    };
+    assert!(Path::new(&stored_two).exists());
+    let _removed = remove_repository(&h, fixture.repository, true).unwrap();
+    assert!(!stream_dir.exists());
+}
+
+#[test]
 fn purging_archived_streams_keeps_event_sequences_monotonic_for_workflows() {
     use mergetray_core::workflows::{NodeBody, WorkflowRunStatus, WorkflowTriggerSource};
 

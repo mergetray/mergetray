@@ -4177,6 +4177,27 @@ function execute(action: Action, notify = true): ActionOutcome {
           path: `/Users/demo/.mergetray/context-images/${stream.id}/${actionId}.${extension}`,
         };
       }
+      case "upload_context_image": {
+        const stream = findStream(action.streamId);
+        const extension = /\.(png|jpe?g|gif|webp)$/i.exec(action.fileName)?.[1]?.toLowerCase();
+        if (extension === undefined)
+          fail({ kind: "invalid", message: "Choose a PNG, JPEG, GIF, or WebP image." });
+        return {
+          type: "context_image_added",
+          stream,
+          path: `/Users/demo/.mergetray/context-images/${stream.id}/${actionId}.${extension}`,
+        };
+      }
+      case "upload_stream_file": {
+        const stream = findStream(action.streamId);
+        const name = action.fileName.trim().split(/[\\/]/).at(-1) ?? "";
+        if (name === "") fail({ kind: "invalid", message: "File name cannot be blank." });
+        return {
+          type: "stream_file_uploaded",
+          stream,
+          path: `/Users/demo/.mergetray/stream-files/${stream.id}/${actionId}/${name}`,
+        };
+      }
       case "edit_stream": {
         const stream = findStream(action.streamId);
         const fields: ("title" | "intent")[] = [];
@@ -8862,6 +8883,12 @@ export const mockBackend: Backend = {
     delay(() => {
       const name = path.split("/").pop() ?? path;
       return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="750"><rect width="1200" height="750" fill="#d8dee9"/><circle cx="600" cy="300" r="150" fill="#5e81ac"/><text x="600" y="560" font-family="sans-serif" font-size="48" text-anchor="middle" fill="#4c566a">${name.replace(/[<>&"]/g, "")}</text></svg>`)}`;
+    }),
+  uploadStreamFile: (streamId, path, deviceId) =>
+    delay(() => {
+      if (deviceId === undefined) return path;
+      const name = path.split(/[\\/]/).at(-1) ?? "attachment";
+      return `/Users/demo/.mergetray/stream-files/${streamId}/${crypto.randomUUID()}/${name}`;
     }),
   sessionImage: () =>
     Promise.resolve(

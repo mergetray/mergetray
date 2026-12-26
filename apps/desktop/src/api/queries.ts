@@ -288,6 +288,8 @@ function recordActionOutcome(
     if (setMapEntry(registry.streamRuns, outcome.run.id, deviceId)) changed = true;
   } else if (outcome.type === "workflow_run_updated") {
     if (setMapEntry(registry.workflowRuns, outcome.run.id, deviceId)) changed = true;
+  } else if (outcome.type === "repository_registered") {
+    if (setMapEntry(registry.repositories, outcome.repository.id, deviceId)) changed = true;
   }
   if (changed) notifyRegistry(registry);
 }

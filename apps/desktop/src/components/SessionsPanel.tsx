@@ -537,7 +537,11 @@ function TerminalDock({
         ) : terminal === null ? (
           <p className="terminal-dock-note">This terminal has closed.</p>
         ) : (
-          <TerminalView terminalId={terminal.session.id} interactive={terminal.running} />
+          <TerminalView
+            terminalId={terminal.session.id}
+            streamId={terminal.session.streamId}
+            interactive={terminal.running}
+          />
         )}
       </div>
     </section>
