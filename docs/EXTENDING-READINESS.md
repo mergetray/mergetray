@@ -157,10 +157,15 @@ An Issue stream never leaves Planning. Once its planning has started (a title, c
 or a session), a finished session doesn't take over with "Review the result": Planning
 stays next ("Continue planning or build"), offering only **Build it now**
 (`StartDelivery`, which creates a Delivery sub-stream titled "BUILD: " plus the Issue's title, from its
-repository and plan and starts building it) as the primary button, or **Open
-build** (`CallToAction::OpenStream`) while the newest Delivery sub-stream it
-started isn't done (`Facts::open_delivery`). Planning continues in the Issue's
-sessions. A Delivery stream works the same way: a finished turn leaves Planning
+repository and plan and starts building it) as the primary button. While the
+newest Delivery sub-stream it started isn't done (`Facts::open_delivery`), the
+Issue waits on that build instead: `RuleId::IssueBuilding` ("Waiting on its
+build", Waiting) offers **Open build** (`CallToAction::OpenStream`) as the primary
+button, and the Issue leaves Needs you. It sits where Planning does, so anything
+that needs the person still wins: an approval, a question, an unanswered issue
+comment, or a failed session. An agent working in the Issue itself shows Working.
+Once the build is done or archived, Planning and **Build it now** come back.
+Planning continues in the Issue's sessions. A Delivery stream works the same way: a finished turn leaves Planning
 next, and only **Build it** is offered. Planning has started once a stream has a
 title, context or a session; before that `RuleId::NoIntent` offers nothing and the
 session composer asks for the stream's type. There's no Plan button: the composer

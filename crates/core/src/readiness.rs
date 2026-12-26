@@ -144,6 +144,8 @@ text_enum!(
         WorkflowStopped => "workflow_stopped",
         /// The stream is still being planned, and nothing else is next.
         Planning => "planning",
+        /// An Issue whose Delivery sub-stream is open: it waits on that build.
+        IssueBuilding => "issue_building",
         /// The stream has neither a title of its own nor an intent.
         NoIntent => "no_intent",
         /// Retired with Hold, and never produced. Kept so saved workflows
@@ -206,7 +208,8 @@ impl RuleId {
             Self::PrChangedSinceYourReview => 24,
             Self::PrWaitingForChanges => 25,
             Self::PrYouApproved => 26,
-            Self::PrNotYours => 27,
+            // Waiting on its build: the build's own row shows its progress.
+            Self::PrNotYours | Self::IssueBuilding => 27,
             Self::SessionWorking => 28,
             Self::WorkflowWorking => 29,
             Self::SessionFailed => 30,
@@ -1124,6 +1127,7 @@ fn next_steps(
         RuleId::NoIntent
             | RuleId::NoSessions
             | RuleId::Planning
+            | RuleId::IssueBuilding
             | RuleId::ReadyToBuild
             | RuleId::Done
             | RuleId::Snoozed
@@ -1230,7 +1234,9 @@ fn rule_steps(
     };
     match rule {
         RuleId::NoIntent => Vec::new(),
-        RuleId::NoSessions | RuleId::Planning | RuleId::ReadyToBuild => planning_steps(facts),
+        RuleId::NoSessions | RuleId::Planning | RuleId::IssueBuilding | RuleId::ReadyToBuild => {
+            planning_steps(facts)
+        }
         RuleId::LocalReviewAvailable
         | RuleId::LocalReReviewAvailable
         | RuleId::LocalCommentsOpen
@@ -1396,6 +1402,7 @@ fn where_to_do_it(readiness: &Readiness) -> CallToAction {
         | RuleId::Done
         | RuleId::Snoozed
         | RuleId::Planning
+        | RuleId::IssueBuilding
         | RuleId::NoIntent
         | RuleId::ReadyToBuild
         | RuleId::NoSessions
@@ -3049,9 +3056,17 @@ pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
         && (facts.has_title || !facts.intent.trim().is_empty() || !facts.sessions.is_empty())
 }
 
-/// Planning always has a next step.
+/// Planning always has a next step. An Issue whose build is under way waits
+/// on that build instead.
 fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
-    if is_planning(facts) {
+    if is_planning(facts) && facts.planning == Planning::Issue && facts.open_delivery.is_some() {
+        out.push(result(
+            ReadinessCategory::Waiting,
+            "Waiting on its build".to_owned(),
+            RuleId::IssueBuilding,
+            ReadinessTarget::Nothing,
+        ));
+    } else if is_planning(facts) {
         // A title, context or a session: planning has started.
         out.push(result(
             ReadinessCategory::NeedsYou,
@@ -4963,16 +4978,41 @@ mod tests {
         f.sessions = vec![session(SessionState::Idle, 0)];
         assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
 
-        // While a delivery it started is open, the Issue opens that one
-        // instead of starting another.
+        // While a delivery it started is open, the Issue waits on that build
+        // and opens it instead of starting another.
         let child = StreamId::generate();
         f.open_delivery = Some(child);
-        assert_eq!(next(&f), (R::Planning, labels(["*Open build"])));
+        assert_eq!(next(&f), (R::IssueBuilding, labels(["*Open build"])));
+        assert_eq!(evaluate(&f).category, ReadinessCategory::Waiting);
+        assert_eq!(evaluate(&f).next_action, "Waiting on its build");
         assert!(matches!(
             evaluate(&f).actions.first().map(|step| &step.action),
             Some(CallToAction::OpenStream { stream_id, .. }) if *stream_id == child
         ));
+        let status = crate::status::project(&f, None);
+        assert_eq!(status.group, Some(crate::status::InboxGroup::Waiting));
+
+        // A real Needs you item on the Issue still wins over waiting.
+        f.awaiting_comments = vec![AwaitingComment {
+            link_id: crate::ids::LinkId::generate(),
+            comment_id: "c1".to_owned(),
+            number: 12,
+            author: "ana".to_owned(),
+            url: "https://github.com/o/r/issues/12#issuecomment-1".to_owned(),
+        }];
+        assert_eq!(evaluate(&f).rule, R::IssueCommentAwaitsYou);
+        assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
+        f.awaiting_comments = Vec::new();
+        f.sessions = vec![session(SessionState::WaitingForApproval, 1)];
+        assert_eq!(evaluate(&f).rule, R::ApprovalPending);
+        f.sessions = vec![session(SessionState::WaitingForInput, 0)];
+        assert_eq!(evaluate(&f).rule, R::SessionNeedsInput);
+        f.sessions = vec![session(SessionState::Idle, 0)];
+
+        // Once the build is archived, Build it now comes back.
         f.open_delivery = None;
+        assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
+        assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
 
         // Changed files don't bring Build it back: Build it now still leads.
         f.sessions = vec![SessionFact {
