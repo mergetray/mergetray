@@ -31,10 +31,14 @@ let preview: StreamPreviews | undefined = previews({
   target: { kind: "url", url: `${origin}/` },
 });
 let setupSession: SessionDetail | undefined;
+let streamDeviceId: string | undefined;
+const useStreamPreviewsMock = vi.hoisted(() => vi.fn());
 vi.mock("../api/queries", () => ({
-  useStreamPreviews: () => ({
-    data: preview,
-  }),
+  useStreamPreviews: (...args: unknown[]) => {
+    useStreamPreviewsMock(...args);
+    return { data: preview };
+  },
+  useStreamDeviceContext: () => streamDeviceId,
   useDispatch: () => ({ mutate, isPending: false, isError: false }),
   useSessionDetail: () => ({ data: setupSession }),
 }));
@@ -44,6 +48,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   mutate.mockClear();
+  useStreamPreviewsMock.mockClear();
+  streamDeviceId = undefined;
   preview = previews({
     state: "running",
     terminalId: "preview",
@@ -327,5 +333,54 @@ it("always shows the page on the canvas", async () => {
     });
     host.remove();
     vi.useRealTimers();
+  }
+});
+
+it("explains that localhost web and iOS Simulator previews are unavailable on remote streams", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  streamDeviceId = "dev-studio";
+  const view = {
+    open: vi.fn(() => Promise.resolve()),
+    place: vi.fn(() => Promise.resolve()),
+    veil: vi.fn(() => Promise.resolve()),
+    go: vi.fn(() => Promise.resolve()),
+    url: () => Promise.resolve(null),
+    close: vi.fn(() => Promise.resolve()),
+    canvasPort: () => Promise.resolve(4821),
+    onCursor: vi.fn(() => Promise.resolve(() => undefined)),
+  };
+  vi.spyOn(backend, "previewView", "get").mockReturnValue(view);
+  const attachSim = vi.spyOn(backend, "attachSimulator");
+  const simDevice = vi.spyOn(backend, "simulatorDevice");
+  const stream = (await mockBackend.listStreams())[0];
+  if (!stream) throw new Error("Expected a preview stream");
+  const base = await mockBackend.streamDetail(stream.stream.id);
+  const detail = {
+    ...base,
+    summary: { ...base.summary, deviceId: "dev-studio", deviceName: "Mac Studio" },
+  };
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() => {
+      root.render(
+        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
+      );
+    });
+    expect(host.textContent).toContain("Previews aren’t available for remote streams yet");
+    expect(host.textContent).toContain("localhost");
+    expect(host.textContent).toContain("iOS Simulator");
+    expect(host.textContent).toContain("Mac Studio");
+    expect(host.querySelector("iframe")).toBeNull();
+    expect(host.querySelector("input")).toBeNull();
+    expect(useStreamPreviewsMock).not.toHaveBeenCalled();
+    expect(view.open).not.toHaveBeenCalled();
+    expect(attachSim).not.toHaveBeenCalled();
+    expect(simDevice).not.toHaveBeenCalled();
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
   }
 });

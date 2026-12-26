@@ -33,3 +33,7 @@ In **Design**, choose **Show output**. If the server printed an address, enter i
 ## A webhook didn’t start a workflow
 
 Find the trigger in **Automate → Nodes** and check **Deliveries** for the event. If it’s missing, inspect the sender’s response and check the URL and authentication settings. If it arrived, compare its values with the trigger conditions and check that the workflow was enabled at delivery time. If a run started and stopped, open the run to find the failing step. [Monitor runs and troubleshoot failures](/docs/workflows/monitor-runs-and-troubleshoot-failures/)
+
+## A remote computer won’t connect
+
+Open **Settings → Remote access** on both Macs. Confirm **Allow remote access to this computer** is on and **Host listener** shows **Listening** on the host Mac, and check that both Macs are running the same version of MergeTray (version mismatches are refused). If the host shows **Revoked** or **Authentication failed**, generate a new pairing code on the host and choose **Re-pair**. [Remote access](/docs/integrations/remote-access/)

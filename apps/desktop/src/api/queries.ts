@@ -63,6 +63,7 @@ import {
   mergeWovenRepositories,
   remoteDeviceIdOf,
 } from "../lib/devices";
+import type { MachineRepositories } from "../lib/newStreamTarget";
 import { noteHandEdit } from "../lib/handEdits";
 import { findModel } from "../lib/modelOptions";
 import { utcOffsetMinutes } from "../lib/metrics";
@@ -485,6 +486,8 @@ export const queryKeys = {
     withDeviceKey(["stream-workflow-runs", id] as const, deviceId),
   repositories: ["repositories"] as const,
   wovenRepositories: ["repositories", "woven"] as const,
+  connectedMachineRepositories: (connectedKey: string) =>
+    ["repositories", "connected-machines", connectedKey] as const,
   deviceRepositories: (deviceId?: DeviceId) =>
     withDeviceKey(["repositories", "device"] as const, deviceId),
   settings: ["settings"] as const,
@@ -602,6 +605,54 @@ export function useWovenRepositories() {
     },
     select: ({ local, remoteBatches }) =>
       mergeWovenRepositories(local, remoteBatches, streams.data ?? []),
+  });
+}
+
+/**
+ * This Mac plus every currently connected remote host, each paired with its own
+ * registered repositories, for the "New stream on…" machine selector.
+ */
+export function useConnectedMachineRepositories() {
+  const client = useQueryClient();
+  const connections = useRemoteConnections();
+  const connected = (connections.data ?? []).filter((conn) => conn.state.state === "connected");
+  const connectedKey = connected.map((conn) => `${conn.deviceId}:${conn.name}`).join("|");
+  return useQuery({
+    queryKey: queryKeys.connectedMachineRepositories(connectedKey),
+    placeholderData: keepPreviousData,
+    queryFn: async (): Promise<MachineRepositories[]> => {
+      const [local, ...remoteResults] = await Promise.all([
+        backend.listRepositories(),
+        ...connected.map(async (conn) => ({
+          conn,
+          views: await backend.listRepositories(conn.deviceId).catch(() => null),
+        })),
+      ]);
+      const registry = registryOf(client);
+      let changed = false;
+      for (const view of local) {
+        if (setMapEntry(registry.repositories, view.repository.id, undefined)) changed = true;
+      }
+      const machines: MachineRepositories[] = [
+        { deviceId: undefined, name: "This Mac", repositories: local },
+      ];
+      for (const entry of remoteResults) {
+        if (entry.views === null) continue;
+        registry.remoteRepositoriesCache.set(entry.conn.deviceId, entry.views);
+        for (const view of entry.views) {
+          if (setMapEntry(registry.repositories, view.repository.id, entry.conn.deviceId)) {
+            changed = true;
+          }
+        }
+        machines.push({
+          deviceId: entry.conn.deviceId,
+          name: entry.conn.name,
+          repositories: entry.views,
+        });
+      }
+      if (changed) notifyRegistry(registry);
+      return machines;
+    },
   });
 }
 
