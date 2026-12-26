@@ -148,6 +148,7 @@ function loadView(): View {
   if (raw?.startsWith("automation:")) return { kind: "automations" };
   if (raw === "settings") return { kind: "settings", tab: "general" };
   if (raw === "settings:agents") return { kind: "settings", tab: "agents" };
+  if (raw === "settings:dingus") return { kind: "settings", tab: "dingus" };
   if (raw === "settings:repositories") return { kind: "settings", tab: "repositories" };
   if (raw === "settings:remote-access") return { kind: "settings", tab: "remote-access" };
   if (raw === "automations:tasks") return { kind: "automations" };
@@ -926,7 +927,7 @@ export function App() {
         sidebarWidth={sidebarOpen ? sidebarWidth : 0}
         onSidebarLimit={setSidebarLimit}
         onOpenSettings={() => {
-          navigate({ kind: "settings", tab: "general" });
+          navigate({ kind: "settings", tab: "dingus" });
         }}
       />
       <VimiumMode />

@@ -30,8 +30,8 @@ use mergetray_core::remote::{RemoteHostConnectionStatus, RemotePairTarget};
 use mergetray_core::remote_access::{RemoteAccessState, TailscaleDiscovery};
 use mergetray_core::request::{Request, Response};
 use mergetray_core::sessions::{
-    ModelOption, ObservationTool, PromptCommand, PromptFile, SessionEvent, SessionProvider,
-    SessionSink, ViewerGone,
+    DingusPrompt, ModelOption, ObservationTool, PromptCommand, PromptFile, SessionEvent,
+    SessionProvider, SessionSink, ViewerGone,
 };
 use mergetray_core::settings::Settings;
 use mergetray_core::setup::{AgentTools, SetupStatus};
@@ -335,6 +335,20 @@ pub(crate) async fn oracle_stream(
     routed(&router, device_id, Request::OracleStream, |response| {
         expect_response!(response, Response::OracleStream(stream) => stream.map(|detail| *detail))
     })
+    .await
+}
+
+/// Dingus's prompt is local: it describes this installation's Oracle.
+#[tauri::command]
+pub(crate) async fn dingus_prompt(
+    router: State<'_, RemoteRouter>,
+) -> Result<DingusPrompt, ApiError> {
+    routed(
+        &router,
+        None,
+        Request::DingusPrompt,
+        |response| expect_response!(response, Response::DingusPrompt(prompt) => *prompt),
+    )
     .await
 }
 

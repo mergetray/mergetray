@@ -220,6 +220,12 @@ pub enum Action {
     RenameDevice {
         name: String,
     },
+    /// Saves the person's own persona for Dingus's next conversations.
+    SetDingusPersona {
+        text: String,
+    },
+    /// Puts Dingus back on the bundled persona.
+    ResetDingusPersona,
     /// Enable or disable host remote access and optionally update its listen port.
     SetRemoteAccessConfig {
         enabled: bool,
@@ -1362,6 +1368,8 @@ impl Action {
             | Self::SetSettings { .. }
             | Self::SetAgentPreference { .. }
             | Self::RenameDevice { .. }
+            | Self::SetDingusPersona { .. }
+            | Self::ResetDingusPersona
             | Self::SetRemoteAccessConfig { .. }
             | Self::CreatePairingCode
             | Self::CancelPairingCode
@@ -1555,6 +1563,9 @@ pub enum ActionOutcome {
     },
     DeviceRenamed {
         device: crate::device::DeviceIdentity,
+    },
+    DingusPersonaSaved {
+        persona: crate::sessions::DingusPersona,
     },
     RemoteAccessConfigSaved {
         config: crate::remote_access::RemoteAccessConfig,
@@ -1870,6 +1881,7 @@ impl ActionOutcome {
             | Self::SetupTerminalClosed { .. }
             | Self::SettingsSaved { .. }
             | Self::DeviceRenamed { .. }
+            | Self::DingusPersonaSaved { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCreated { .. }
             | Self::PairingCodeCancelled
@@ -1928,6 +1940,7 @@ impl ActionOutcome {
             | Self::TaskMappingSaved { .. }
             | Self::SettingsSaved { .. }
             | Self::DeviceRenamed { .. }
+            | Self::DingusPersonaSaved { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCancelled
             | Self::PairedDeviceRevoked { .. }

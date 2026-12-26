@@ -764,6 +764,8 @@ impl Core {
             Action::SetSettings { settings } => self.set_settings(id, &settings),
             Action::SetAgentPreference { preference } => self.set_agent_preference(id, preference),
             Action::RenameDevice { name } => self.rename_device(id, &name),
+            Action::SetDingusPersona { text } => self.set_dingus_persona(id, &text),
+            Action::ResetDingusPersona => self.reset_dingus_persona(id),
             Action::SetRemoteAccessConfig { enabled, port } => {
                 self.set_remote_access_config(id, enabled, port)
             }
