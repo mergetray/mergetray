@@ -28,6 +28,20 @@ use crate::events::EventPayload;
 use crate::ids::{ApprovalId, SessionId};
 use crate::service::Core;
 
+fn claude_launch_options(session: &Session) -> claude::LaunchOptions<'_> {
+    claude::LaunchOptions {
+        provider_thread_id: &session.provider_thread_id,
+        model: session.model.as_deref(),
+        reasoning_effort: session.reasoning_effort.as_deref(),
+        approval_level: session.approval_level,
+        execution_policy: &session.execution_policy,
+        result_schema: session
+            .task
+            .as_ref()
+            .and_then(crate::prompts::AgentTask::result_schema),
+    }
+}
+
 impl Core {
     /// Starts the session's process in its worktree.
     fn spawn_claude(
@@ -60,7 +74,14 @@ impl Core {
             })
             .transpose()
             .inspect_err(|_| self.revoke_control_session(session.id))?;
-        let args = claude::arguments(session, launch, brief.as_deref(), mcp.as_deref(), trusted);
+        let launch_options = claude_launch_options(session);
+        let args = claude::arguments(
+            &launch_options,
+            launch,
+            brief.as_deref(),
+            mcp.as_deref(),
+            trusted,
+        );
         let normalizer = Mutex::new(Normalizer::new(&environment.path));
         let runtime = Arc::clone(&self.sessions);
         let (usage_ready, ready) = std::sync::mpsc::sync_channel(1);
@@ -184,8 +205,8 @@ impl HeadlessProvider for ClaudeProcess {
             .get("claude")
             .ok_or_else(|| CoreError::invalid("Claude Code permission request is missing."))?;
         match answers {
-            Some(answers) => claude::question_response(request, &answers),
-            None => claude::permission_response(request, decided()?),
+            Some(answers) => Ok(claude::question_response(request, &answers)?),
+            None => Ok(claude::permission_response(request, decided()?)?),
         }
     }
 
@@ -260,7 +281,10 @@ impl SessionRuntime {
             None => false,
         };
         if allowed {
-            claude::permission_response(request, super::ApprovalDecision::Accept)
+            Ok(claude::permission_response(
+                request,
+                super::ApprovalDecision::Accept,
+            )?)
         } else {
             Ok(json!({"behavior":"deny","message":super::policy::AUTOMATIC_APPROVAL_DENIED}))
         }

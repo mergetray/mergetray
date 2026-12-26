@@ -2665,7 +2665,7 @@ impl Core {
             effort.as_deref(),
             *approval_level,
         )?;
-        execution_policy.validate(agent.provider)?;
+        crate::sessions::policy::validate(execution_policy, agent.provider)?;
         let (default_approval, allow_automatic_full_access) = {
             let conn = self.lock()?;
             (
@@ -2871,7 +2871,7 @@ impl Core {
     where
         F: FnOnce(&rusqlite::Transaction<'_>, Session, bool) -> Result<ActionOutcome, CoreError>,
     {
-        crate::sessions::ApprovalLevel::validate(
+        crate::sessions::approval_level::validate(
             launch.approval_level,
             session.provider,
             &session.execution_policy,

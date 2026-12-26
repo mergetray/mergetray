@@ -1566,21 +1566,15 @@ fn status_occurrences(
     scope: Option<&[StreamId]>,
 ) -> Result<HashMap<(StreamId, readiness::RuleId), i64>, CoreError> {
     let scope = scope.map(serde_json::to_string).transpose()?;
-    let (index, only) = if scope.is_some() {
-        (
-            "INDEXED BY events_stream_kind_recorded",
-            "AND e.stream_id IN (SELECT value FROM json_each(?1))",
-        )
+    let sql = if scope.is_some() {
+        "SELECT stream_id, change_type, recorded_sequence
+         FROM pull_request_status_occurrences
+         WHERE stream_id IN (SELECT value FROM json_each(?1))"
     } else {
-        ("", "")
+        "SELECT stream_id, change_type, recorded_sequence
+         FROM pull_request_status_occurrences"
     };
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT e.stream_id, json_extract(c.value, '$.type'), MAX(e.recorded_sequence)
-        FROM events e {index}, json_each(e.payload_json, '$.changes') c
-        WHERE e.kind = 'pull_request_changed' {only} AND json_extract(c.value, '$.type') IN
-        ('conflicts_appeared', 'checks_failed', 'changes_requested', 'viewer_review_requested')
-        GROUP BY e.stream_id, json_extract(c.value, '$.type')",
-    ))?;
+    let mut statement = conn.prepare_cached(sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(&scope), |row| {
         let kind: String = row.get(1)?;
         let rule = match kind.as_str() {
@@ -4152,5 +4146,136 @@ mod tests {
                 "all_summaries diverged from full-snapshot tree_summaries for stream {i}"
             );
         }
+    }
+
+    fn seed_pull_request_change_history(conn: &Connection) {
+        conn.execute_batch(
+            r#"
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+            INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+            SELECT printf('00000000-0000-7000-8000-%012d', i),
+                   'Stream ' || i, 'ship it', 'pull_request_sync',
+                   CASE WHEN i <= 40 THEN 'active' ELSE 'done' END,
+                   i * 100, i * 100
+            FROM n;
+
+            INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state,
+                                       snapshot_json, fetched_at, created_at)
+            SELECT replace(id, '-8000-', '-c000-'), id, 'acme', 'widgets',
+                   created_at / 100,
+                   CASE WHEN created_at <= 3000 THEN 'open' ELSE 'merged' END,
+                   json_set('{"title":"PR","url":"https://github.com/acme/widgets/pull/1","isDraft":false,
+                              "viewerIsAuthor":true,"reviewRequestedFromViewer":false,
+                              "approvedBy":[],"changesRequestedBy":["bob"],"reviewRequestedFrom":[],
+                              "checks":{"state":"failing","passed":0,"failed":1,"pending":0,"failing":["ci"]},
+                              "mergeable":"conflicting","mergeState":"DIRTY","autoMerge":false,
+                              "additions":1,"deletions":0,"changedFiles":1,"updatedAt":""}',
+                            '$.number', created_at / 100,
+                            '$.state', CASE WHEN created_at <= 3000 THEN 'open' ELSE 'merged' END,
+                            '$.headBranch', 'branch-' || (created_at / 100),
+                            '$.baseBranch', 'main',
+                            '$.headSha', 'sha-' || (created_at / 100),
+                            '$.reviewRequestedFromViewer', json(CASE WHEN created_at = 100 THEN 'true' ELSE 'false' END)),
+                   1000, created_at
+            FROM streams;
+
+            -- 12,000 pull_request_changed events (30 per stream):
+            -- half non-meaningful (never in read_marks), half meaningful, plus multi-change payloads.
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 12000)
+            INSERT INTO events (id, stream_id, kind, payload_json, occurred_at, recorded_sequence)
+            SELECT printf('00000000-0000-7000-9000-%012d', i),
+                   printf('00000000-0000-7000-8000-%012d', (i - 1) % 400 + 1),
+                   'pull_request_changed',
+                   '{"type":"pull_request_changed","pullRequestId":"'
+                       || printf('00000000-0000-7000-c000-%012d', (i - 1) % 400 + 1)
+                       || '","number":' || ((i - 1) % 400 + 1) || ',"changes":'
+                       || CASE i % 10
+                            WHEN 0 THEN '[{"type":"pushed"}]'
+                            WHEN 1 THEN '[{"type":"updated"}]'
+                            WHEN 2 THEN '[{"type":"ready_for_review"}]'
+                            WHEN 3 THEN '[{"type":"conflicts_appeared"}]'
+                            WHEN 4 THEN '[{"type":"conflicts_resolved"}]'
+                            WHEN 5 THEN '[{"type":"checks_passed"}]'
+                            WHEN 6 THEN '[{"type":"checks_failed","checks":["ci"]},{"type":"changes_requested","by":"bob"}]'
+                            WHEN 7 THEN '[{"type":"changes_requested","by":"bob"}]'
+                            WHEN 8 THEN '[{"type":"approved","by":"alice"}]'
+                            ELSE '[{"type":"viewer_review_requested"}]'
+                          END || '}',
+                   i * 10, i
+            FROM n;
+
+            -- Mark 90% of meaningful PR events read (non-meaningful events are never read sources).
+            INSERT INTO read_marks (stream_id, source)
+            SELECT stream_id, json_object('type', 'pull_request_update', 'eventId', id)
+            FROM events
+            WHERE kind = 'pull_request_changed'
+              AND recorded_sequence % 10 >= 5
+              AND recorded_sequence <= 10800;
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn all_summaries_avoids_scanning_pull_request_change_event_history() {
+        let mut conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        seed_pull_request_change_history(&conn);
+
+        let now = Timestamp::from_millis(500_000);
+        let (unread, reading_steps) = thousands_of_steps(&mut conn, |conn| {
+            crate::reading::sources_by_stream(conn, None, true).unwrap()
+        });
+        let (occurrences, occurrence_steps) =
+            thousands_of_steps(&mut conn, |conn| status_occurrences(conn, None).unwrap());
+        let (all, total_steps) =
+            thousands_of_steps(&mut conn, |conn| all_summaries(conn, now).unwrap());
+
+        assert_eq!(all.len(), 400);
+        // 1,200 events in (10800, 12000]: half (600) are meaningful and unread.
+        let total_unread: usize = unread.values().map(Vec::len).sum();
+        assert_eq!(total_unread, 600);
+        assert_eq!(
+            occurrences.get(&(stream_id(3), readiness::RuleId::PrConflicts)),
+            Some(&11603)
+        );
+        assert_eq!(
+            occurrences.get(&(stream_id(6), readiness::RuleId::PrChecksFailing)),
+            Some(&11606)
+        );
+        assert_eq!(
+            occurrences.get(&(stream_id(6), readiness::RuleId::PrChangesRequested)),
+            Some(&11606)
+        );
+        assert_eq!(
+            occurrences.get(&(stream_id(9), readiness::RuleId::PrReviewRequestedFromYou)),
+            Some(&11609)
+        );
+        for check_stream in [3_u32, 6, 7, 9, 25] {
+            let sid = stream_id(check_stream);
+            let from_all = all.iter().find(|s| s.stream.id == sid).unwrap();
+            let from_tree = tree_summaries(&conn, now, sid)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.stream.id == sid)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(from_all).unwrap(),
+                serde_json::to_value(from_tree).unwrap(),
+                "all_summaries diverged from tree_summaries for stream {check_stream}"
+            );
+        }
+        assert!(
+            reading_steps < 10,
+            "reading::sources_by_stream took {reading_steps}k VM steps over 12,000 PR events"
+        );
+        assert!(
+            occurrence_steps < 5,
+            "status_occurrences took {occurrence_steps}k VM steps over 12,000 PR events"
+        );
+        assert!(
+            total_steps < 100,
+            "all_summaries took {total_steps}k VM steps over 400 streams and 12,000 PR events"
+        );
     }
 }

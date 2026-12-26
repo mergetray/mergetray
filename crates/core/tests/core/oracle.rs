@@ -830,3 +830,184 @@ fn oracle_brief_allows_direct_gh_admin_and_delegates_repo_edits() {
         oracle.brief
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test verifies Oracle stream isolation across every MCP read boundary"
+)]
+fn ordinary_agent_with_cross_stream_reads_cannot_read_oracle_stream_through_any_mcp_tool() {
+    let h = harness();
+    h.set_cross_stream_and_automation_mcp(true);
+    let fixture = h.register_clone("oracle-read-isolation");
+    let regular = h.create("Regular work", Some(fixture.repository), None);
+
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let (oracle_session, _) = h
+        .start_session(oracle_id, "reply private oracle response")
+        .unwrap();
+    let _oracle_idle = h.wait_for_state(oracle_session.id, SessionState::Idle);
+    let oracle_token = read_thread_token(&sessions::thread_start_params(&oracle_session));
+
+    // Create an Oracle-bound workflow run (same mechanism as list_pending_approvals_excludes_oracle_workflow_reviews).
+    let workflow = h.create_workflow(None);
+    let mut definition = connected(&workflow);
+    "Oracle private routine".clone_into(&mut definition.name);
+    definition.target = WorkflowTarget::TriggerStream;
+    definition.nodes.first_mut().unwrap().body = NodeBody::Trigger {
+        source: WorkflowTriggerSource::PersonStarted {
+            rule: mergetray_core::readiness::RuleId::SessionFinished,
+        },
+        bindings: vec![],
+    };
+    definition.nodes.push(WorkflowNode {
+        id: "gate".to_owned(),
+        label: "Private Oracle gate".to_owned(),
+        max_iterations: None,
+        shared: None,
+        body: NodeBody::HumanReview {
+            question: "Sensitive Oracle question?".to_owned(),
+            choices: vec![ReviewChoice {
+                id: "yes".to_owned(),
+                label: "Yes".to_owned(),
+            }],
+            answer_variable: None,
+        },
+    });
+    definition.edges = vec![edge("trigger", "next", "gate"), edge("gate", "yes", "end")];
+    let workflow_id = definition.id;
+    h.edit_current(definition);
+    let _enabled = h.dispatch(Action::EnableWorkflow { workflow_id }).unwrap();
+    let ActionOutcome::WorkflowRunUpdated { run: oracle_run } = h
+        .dispatch(Action::StartWorkflowInStream {
+            stream_id: oracle_id,
+            workflow_id,
+            provider: SessionProvider::Codex,
+            comment_ids: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected WorkflowRunUpdated");
+    };
+    let _pass = h.core.run_workflows();
+
+    let (worker, _) = h.start_session(regular, "reply worker ready").unwrap();
+    let _worker_idle = h.wait_for_state(worker.id, SessionState::Idle);
+    let worker_token = read_thread_token(&sessions::thread_start_params(&worker));
+
+    let socket = h
+        .worktrees
+        .path()
+        .join("oracle-read-isolation.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    // Direct Oracle-targeted reads must be refused across every MCP read boundary.
+    for (name, args) in [
+        ("list_stream_sessions", json!({"streamId": oracle_id})),
+        ("read_session", json!({"sessionId": oracle_session.id})),
+        ("list_child_streams", json!({"parentStreamId": oracle_id})),
+        ("list_workflow_runs", json!({"streamId": oracle_id})),
+        ("get_workflow_run", json!({"runId": oracle_run.id})),
+        ("list_events", json!({"streamIds": [oracle_id]})),
+        ("list_events", json!({"sessionIds": [oracle_session.id]})),
+        ("list_pending_approvals", json!({"streamId": oracle_id})),
+    ] {
+        let reply = tool(&socket, &worker_token, name, &args);
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "{name}({args}) should reject Oracle target: {reply}"
+        );
+        assert!(
+            reply.to_string().contains("Oracle system stream"),
+            "{name}({args}) should explain Oracle isolation: {reply}"
+        );
+    }
+
+    // Missing target streams must return NotFound even when cross-stream reads are enabled.
+    let missing = StreamId::generate();
+    for (name, args) in [
+        ("list_workflow_runs", json!({"streamId": missing})),
+        ("list_events", json!({"streamIds": [missing]})),
+    ] {
+        let reply = tool(&socket, &worker_token, name, &args);
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "{name}({args}) should reject missing stream: {reply}"
+        );
+    }
+
+    // Broad workspace queries must filter out Oracle-bound runs and events.
+    let all_runs = body(&tool(
+        &socket,
+        &worker_token,
+        "list_workflow_runs",
+        &json!({}),
+    ));
+    assert!(
+        all_runs["workflowRuns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["id"] != oracle_run.id.to_string()),
+        "list_workflow_runs must not expose Oracle-bound runs: {all_runs}"
+    );
+
+    let wf_detail = body(&tool(
+        &socket,
+        &worker_token,
+        "get_workflow",
+        &json!({"workflowId": workflow_id}),
+    ));
+    assert!(
+        wf_detail["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["id"] != oracle_run.id.to_string()),
+        "get_workflow must not expose Oracle-bound runs: {wf_detail}"
+    );
+
+    let all_events = body(&tool(
+        &socket,
+        &worker_token,
+        "list_events",
+        &json!({"scope": "all", "limit": 100}),
+    ));
+    let event_list = all_events["events"].as_array().unwrap();
+    assert!(!event_list.is_empty(), "expected regular stream events");
+    assert!(
+        event_list
+            .iter()
+            .all(|event| event["streamId"] != oracle_id.to_string()),
+        "list_events(scope: all) must not expose Oracle stream events: {all_events}"
+    );
+
+    // The Oracle session itself can still read its own sessions, transcript, and children.
+    let own_sessions = body(&tool(
+        &socket,
+        &oracle_token,
+        "list_stream_sessions",
+        &json!({}),
+    ));
+    assert_eq!(own_sessions["streamId"], oracle_id.to_string());
+    let own_transcript = body(&tool(
+        &socket,
+        &oracle_token,
+        "read_session",
+        &json!({"sessionId": oracle_session.id}),
+    ));
+    assert_eq!(
+        own_transcript["session"]["session"]["id"],
+        oracle_session.id.to_string()
+    );
+    let own_children = body(&tool(
+        &socket,
+        &oracle_token,
+        "list_child_streams",
+        &json!({}),
+    ));
+    assert_eq!(own_children["parentStreamId"], oracle_id.to_string());
+}

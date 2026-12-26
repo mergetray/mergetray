@@ -6,57 +6,13 @@
 use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub(crate) use mergetray_types::sessions::TokenCounts;
 
 use crate::error::CoreError;
 use crate::ids::SessionId;
 use crate::time::Timestamp;
-
-/// Token counts. Input includes cached input; output includes reasoning.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TokenCounts {
-    pub(crate) input: i64,
-    pub(crate) cached_input: i64,
-    pub(crate) output: i64,
-    pub(crate) reasoning: i64,
-}
-
-impl TokenCounts {
-    pub(crate) fn minus(self, other: Self) -> Self {
-        Self {
-            input: self.input.saturating_sub(other.input),
-            cached_input: self.cached_input.saturating_sub(other.cached_input),
-            output: self.output.saturating_sub(other.output),
-            reasoning: self.reasoning.saturating_sub(other.reasoning),
-        }
-    }
-
-    /// Growth since the previous report, or the last turn's usage after a reset.
-    pub(crate) fn increment(
-        self,
-        previous: Option<&(String, Self)>,
-        turn_id: &str,
-        last: Self,
-    ) -> Self {
-        let grown = self.minus(previous.map_or(Self::default(), |(_, counts)| *counts));
-        if grown.any_negative()
-            || (grown.is_zero() && previous.is_some_and(|(turn, _)| turn != turn_id))
-        {
-            last
-        } else {
-            grown
-        }
-    }
-
-    pub(crate) fn is_zero(self) -> bool {
-        self == Self::default()
-    }
-
-    pub(crate) fn any_negative(self) -> bool {
-        self.input < 0 || self.cached_input < 0 || self.output < 0 || self.reasoning < 0
-    }
-}
 
 /// Where a report's counts go. The model is given with the counts.
 pub(crate) struct UsageTarget<'a> {

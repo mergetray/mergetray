@@ -2459,6 +2459,7 @@ dependencies = [
  "libproc",
  "mergetray-tools",
  "mergetray-types",
+ "nix 0.32.0",
  "rlimit",
  "rustix",
  "serde",

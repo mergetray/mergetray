@@ -53,10 +53,16 @@ import type { SessionDetail } from "../bindings/SessionDetail";
 import type { Action } from "../bindings/Action";
 import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { HearingEvent } from "../bindings/HearingEvent";
 import type { VoiceStatus } from "../bindings/VoiceStatus";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
+import type { RemoteConnectionChange } from "../bindings/RemoteConnectionChange";
+import type { RemoteConnectionState } from "../bindings/RemoteConnectionState";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
+import type { RemotePairTarget } from "../bindings/RemotePairTarget";
+import type { TailscaleDiscovery } from "../bindings/TailscaleDiscovery";
 import type { Event } from "../bindings/Event";
 import type { EventPayload } from "../bindings/EventPayload";
 import type { GithubWatch } from "../bindings/GithubWatch";
@@ -214,9 +220,87 @@ let remoteAccessState: RemoteAccessState = {
   config: { enabled: false, port: 47323, updatedAt: 0 },
   hostStatus: { state: "disabled" },
   activePairingCode: null,
-  pairedDevices: [],
+  pairedDevices: [
+    {
+      deviceId: "00000000-0000-7000-8000-000000000099",
+      name: "MacBook Air",
+      pairedAt: Date.now() - 3 * 24 * 60 * 60 * 1000,
+      lastSeenAt: Date.now() - 25 * 60 * 1000,
+    },
+  ],
   remoteHosts: [],
 };
+const mockTailscaleDiscovery: Extract<TailscaleDiscovery, { state: "running" }> = {
+  state: "running",
+  tailnetName: "example.ts.net",
+  selfName: "this-mac",
+  selfIp: "100.64.0.1",
+  health: [],
+  peers: [
+    {
+      nodeId: "node-studio",
+      name: "mac-studio",
+      hostName: "Mac-Studio",
+      dnsName: "mac-studio.example.ts.net",
+      os: "macOS",
+      ip: "100.64.0.2",
+      online: true,
+      active: true,
+      lastSeen: null,
+    },
+    {
+      nodeId: "node-mini",
+      name: "mac-mini",
+      hostName: "Mac-Mini",
+      dnsName: "mac-mini.example.ts.net",
+      os: "macOS",
+      ip: "100.64.0.3",
+      online: false,
+      active: false,
+      lastSeen: "2026-12-20T18:30:00Z",
+    },
+  ],
+};
+const mockConnectionStates = new Map<DeviceId, RemoteConnectionState>();
+const remoteConnectionListeners = new Set<(change: RemoteConnectionChange) => void>();
+
+function notifyRemoteConnectionChanged(deviceId: DeviceId, state: RemoteConnectionState): void {
+  const change: RemoteConnectionChange = { deviceId, state };
+  for (const listener of remoteConnectionListeners) listener(change);
+}
+
+/** Mock remote hosts have no streams, pull requests, or repositories of their own. */
+function isMockRemote(deviceId: DeviceId | undefined): boolean {
+  return deviceId !== undefined && deviceId !== deviceIdentity.id;
+}
+
+function mockConnectionStatusOf(
+  host: RemoteAccessState["remoteHosts"][number],
+): RemoteHostConnectionStatus {
+  const fallbackAddress =
+    host.address ??
+    (host.tailscaleNodeId !== null
+      ? (() => {
+          const peer = mockTailscaleDiscovery.peers.find(
+            (candidate) => candidate.nodeId === host.tailscaleNodeId,
+          );
+          return peer?.ip ? `${peer.ip}:47323` : "100.64.0.2:47323";
+        })()
+      : "100.64.0.2:47323");
+  const state = mockConnectionStates.get(host.deviceId) ?? {
+    state: "connected" as const,
+    address: fallbackAddress,
+  };
+  return {
+    deviceId: host.deviceId,
+    name: host.name,
+    address: host.address,
+    tailscaleNodeId: host.tailscaleNodeId,
+    state,
+    lastConnectedAt: host.lastConnectedAt,
+    hasCachedStreams: false,
+  };
+}
 let settings: Settings = {
   defaultAgent: null,
   theme: "system",
@@ -3742,6 +3826,7 @@ function execute(action: Action, notify = true): ActionOutcome {
             (host) => host.deviceId !== action.deviceId,
           ),
         };
+        mockConnectionStates.delete(action.deviceId);
         return { type: "remote_host_removed", deviceId: action.deviceId };
       }
       case "register_repository": {
@@ -8200,17 +8285,110 @@ export const mockBackend: Backend = {
   deviceIdentity: () => delay(() => ({ ...deviceIdentity })),
   remoteAccessState: () => delay(() => structuredClone(remoteAccessState)),
   remoteConnections: () =>
-    delay(() =>
-      remoteAccessState.remoteHosts.map((host) => ({
-        deviceId: host.deviceId,
-        name: host.name,
-        address: host.address,
-        tailscaleNodeId: host.tailscaleNodeId,
-        state: { state: "disconnected" as const },
-        lastConnectedAt: host.lastConnectedAt,
-        hasCachedStreams: false,
-      })),
-    ),
+    delay(() => remoteAccessState.remoteHosts.map((host) => mockConnectionStatusOf(host))),
+  tailscaleDiscovery: () => delay(() => structuredClone(mockTailscaleDiscovery)),
+  pairRemoteHost: (target: RemotePairTarget, code: string) =>
+    delay(() => {
+      if (code.trim().length === 0) {
+        fail({ kind: "invalid", message: "Enter the pairing code shown on the host computer." });
+      }
+      const now = Date.now();
+      let name: string;
+      let address: string | null = null;
+      let tailscaleNodeId: string | null = null;
+      let connectedAddress: string;
+      if (target.kind === "tailscale_peer") {
+        const peer = mockTailscaleDiscovery.peers.find(
+          (candidate) => candidate.nodeId === target.nodeId,
+        );
+        if (!peer) {
+          fail({
+            kind: "invalid",
+            message: `Tailscale peer ${target.nodeId} was not found on your tailnet.`,
+          });
+        }
+        if (!peer.online) {
+          fail({ kind: "invalid", message: `${peer.name} is offline on Tailscale.` });
+        }
+        const port = target.port ?? 47323;
+        name = peer.hostName || peer.name;
+        tailscaleNodeId = peer.nodeId;
+        connectedAddress = `${peer.ip ?? "100.64.0.2"}:${String(port)}`;
+        address = target.port !== null && target.port !== 47323 ? connectedAddress : null;
+      } else {
+        const trimmed = target.address.trim();
+        if (!trimmed.includes(":")) {
+          fail({
+            kind: "invalid",
+            message: "Enter the address as host:port (for example, 100.64.0.1:47323).",
+          });
+        }
+        name = trimmed.split(":")[0] ?? trimmed;
+        address = trimmed;
+        connectedAddress = trimmed;
+      }
+      const existing = remoteAccessState.remoteHosts.find(
+        (host) =>
+          (tailscaleNodeId !== null && host.tailscaleNodeId === tailscaleNodeId) ||
+          (address !== null && host.address === address),
+      );
+      const id = existing?.deviceId ?? `mock-remote-${String(now)}`;
+      const saved = {
+        deviceId: id,
+        name: existing?.name ?? name,
+        address,
+        tailscaleNodeId,
+        pairedAt: now,
+        lastConnectedAt: now,
+        updatedAt: now,
+      };
+      remoteAccessState = {
+        ...remoteAccessState,
+        remoteHosts: [
+          saved,
+          ...remoteAccessState.remoteHosts.filter((host) => host.deviceId !== id),
+        ],
+      };
+      const connected: RemoteConnectionState = { state: "connected", address: connectedAddress };
+      mockConnectionStates.set(id, connected);
+      notifyRemoteConnectionChanged(id, connected);
+      return mockConnectionStatusOf(saved);
+    }),
+  connectRemoteHost: (deviceId: DeviceId) =>
+    delay(() => {
+      const host = remoteAccessState.remoteHosts.find((entry) => entry.deviceId === deviceId);
+      if (!host) {
+        fail({ kind: "not_found", message: `Remote host ${deviceId} does not exist` });
+      }
+      const now = Date.now();
+      const updated = { ...host, lastConnectedAt: now, updatedAt: now };
+      remoteAccessState = {
+        ...remoteAccessState,
+        remoteHosts: remoteAccessState.remoteHosts.map((entry) =>
+          entry.deviceId === deviceId ? updated : entry,
+        ),
+      };
+      const statusBefore = mockConnectionStatusOf(updated);
+      const addr =
+        statusBefore.state.state === "connected"
+          ? statusBefore.state.address
+          : (updated.address ?? "100.64.0.2:47323");
+      const connected: RemoteConnectionState = { state: "connected", address: addr };
+      mockConnectionStates.set(deviceId, connected);
+      notifyRemoteConnectionChanged(deviceId, connected);
+      return mockConnectionStatusOf(updated);
+    }),
+  disconnectRemoteHost: (deviceId: DeviceId) =>
+    delay(() => {
+      const host = remoteAccessState.remoteHosts.find((entry) => entry.deviceId === deviceId);
+      if (!host) {
+        fail({ kind: "not_found", message: `Remote host ${deviceId} does not exist` });
+      }
+      const disconnected: RemoteConnectionState = { state: "disconnected" };
+      mockConnectionStates.set(deviceId, disconnected);
+      notifyRemoteConnectionChanged(deviceId, disconnected);
+      return mockConnectionStatusOf(host);
+    }),
   launchTelemetryStatus: () =>
     delay(() => ({
       state: { type: "local_build" as const },
@@ -8223,7 +8401,8 @@ export const mockBackend: Backend = {
       },
     })),
   updateStatus: () => delay(() => structuredClone(updateStatus)),
-  listRepositories: () => delay(() => repositories.map((view) => ({ ...view }))),
+  listRepositories: (deviceId) =>
+    delay(() => (isMockRemote(deviceId) ? [] : repositories.map((view) => ({ ...view })))),
   listMergeMethods: () =>
     delay(() => ({
       allowed: MOCK_MERGE_METHODS,
@@ -8241,8 +8420,12 @@ export const mockBackend: Backend = {
       }, 1500);
     }),
   listReviewers: () => delay(() => ["hubot", "mona", "octocat"]),
-  listPullRequests: () => delay(() => mockPulls.map((pr) => ({ ...pr }))),
-  listStreams: () => delay(() => streams.filter((s) => s.origin !== "oracle").map(summarize)),
+  listPullRequests: (deviceId) =>
+    delay(() => (isMockRemote(deviceId) ? [] : mockPulls.map((pr) => ({ ...pr })))),
+  listStreams: (deviceId) =>
+    delay(() =>
+      isMockRemote(deviceId) ? [] : streams.filter((s) => s.origin !== "oracle").map(summarize),
+    ),
   oracleStream: () => {
     const oracle = streams.find((s) => s.origin === "oracle");
     return oracle === undefined ? delay(() => null) : mockBackend.streamDetail(oracle.id);
@@ -9009,6 +9192,13 @@ export const mockBackend: Backend = {
   },
   onStreamGitChanged: () => Promise.resolve(() => undefined),
   onStreamFilesChanged: () => Promise.resolve(() => undefined),
+  onRemoteConnectionChanged: async (listener) => {
+    remoteConnectionListeners.add(listener);
+    await Promise.resolve();
+    return () => {
+      remoteConnectionListeners.delete(listener);
+    };
+  },
   // The browser preview has no URL scheme, command line, notifications, or app menu.
   onLink: () => Promise.resolve(() => undefined),
 

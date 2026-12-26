@@ -17,11 +17,36 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use mergetray_types::sessions::{ApprovalDecision, ApprovalLevel, ExecutionPolicy};
 use serde_json::{Value, json};
 
 use self::process::{PiError, PiProcess};
-use crate::error::CoreError;
-use crate::sessions::{ApprovalDecision, Session};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PiProtocolError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("file system error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("could not encode data: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl PiProtocolError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid(message.into())
+    }
+}
+
+/// Session fields needed to launch and configure a `pi` CLI process.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LaunchOptions<'a> {
+    pub(crate) provider_thread_id: &'a str,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) reasoning_effort: Option<&'a str>,
+    pub(crate) approval_level: Option<ApprovalLevel>,
+    pub(crate) execution_policy: &'a ExecutionPolicy,
+}
 
 /// MergeTray's Pi extension, written to disk before each launch.
 const EXTENSION: &str = include_str!("extension.ts");
@@ -42,18 +67,18 @@ pub(crate) type PiProcesses = crate::sessions::processes::Processes<PiProcess>;
 /// Arguments for `pi` in RPC mode. Pi builds its system prompt per process, so
 /// every launch carries the brief; the same `--session-id` resumes the session.
 pub(crate) fn arguments(
-    session: &Session,
+    options: &LaunchOptions<'_>,
     extension: &Path,
     brief: &Path,
     trusted: bool,
 ) -> Vec<String> {
-    let automatic = session.execution_policy == crate::sessions::ExecutionPolicy::WorktreeOnly;
+    let automatic = *options.execution_policy == ExecutionPolicy::WorktreeOnly;
     let mut args: Vec<String> = [
         "--mode",
         "rpc",
         project_config_flag(trusted && !automatic),
         "--session-id",
-        &session.provider_thread_id,
+        options.provider_thread_id,
         "--append-system-prompt",
         &brief.to_string_lossy(),
         "-e",
@@ -78,13 +103,13 @@ pub(crate) fn arguments(
         );
     }
     // Chosen at start, then what Pi reported, so a resume keeps them.
-    if let Some(model) = &session.model {
+    if let Some(model) = options.model {
         args.push("--model".to_owned());
-        args.push(model.clone());
+        args.push(model.to_owned());
     }
-    if let Some(effort) = &session.reasoning_effort {
+    if let Some(effort) = options.reasoning_effort {
         args.push("--thinking".to_owned());
-        args.push(effort.clone());
+        args.push(effort.to_owned());
     }
     args
 }
@@ -114,7 +139,7 @@ pub(crate) fn prompt_error(error: PiError) -> PiError {
 /// The extension's settings.
 pub(crate) fn configure_env(
     env: &mut Vec<(&'static str, String)>,
-    session: &Session,
+    options: &LaunchOptions<'_>,
     mcp: Option<&Path>,
 ) {
     if let Some(file) = mcp {
@@ -123,13 +148,11 @@ pub(crate) fn configure_env(
     env.extend([
         (
             "MERGETRAY_PI_ASK_COMMANDS",
-            u8::from(session.approval_level == Some(crate::sessions::ApprovalLevel::PiAskCommands))
-                .to_string(),
+            u8::from(options.approval_level == Some(ApprovalLevel::PiAskCommands)).to_string(),
         ),
         (
             "MERGETRAY_PI_WORKTREE_ONLY",
-            u8::from(session.execution_policy == crate::sessions::ExecutionPolicy::WorktreeOnly)
-                .to_string(),
+            u8::from(*options.execution_policy == ExecutionPolicy::WorktreeOnly).to_string(),
         ),
     ]);
 }
@@ -137,7 +160,7 @@ pub(crate) fn configure_env(
 /// Writes the extension into `dir` and returns its path. Written whole and
 /// renamed into place, so a process starting at the same time never reads
 /// half of it.
-pub(crate) fn write_extension(dir: &Path) -> Result<PathBuf, CoreError> {
+pub(crate) fn write_extension(dir: &Path) -> Result<PathBuf, PiProtocolError> {
     let path = dir.join("mergetray.ts");
     if std::fs::symlink_metadata(&path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o777 == 0o600)
@@ -164,7 +187,7 @@ pub(crate) fn automatic_config(
     user_config: Option<&Path>,
     worktree: &Path,
     parent_dir: &Path,
-) -> Result<tempfile::TempDir, CoreError> {
+) -> Result<tempfile::TempDir, PiProtocolError> {
     let config = crate::fs_security::private_tempdir_in(parent_dir)?;
     let Some(user_config) = user_config else {
         return Ok(config);
@@ -173,7 +196,7 @@ pub(crate) fn automatic_config(
     if auth.try_exists()? {
         let auth = auth.canonicalize()?;
         if auth.starts_with(worktree.canonicalize()?) {
-            return Err(CoreError::invalid(
+            return Err(PiProtocolError::invalid(
                 "Automatic Pi steps require auth.json outside the worktree.",
             ));
         }
@@ -238,10 +261,10 @@ fn default_model_settings(settings: &Value) -> serde_json::Map<String, Value> {
     selected
 }
 
-fn read_config(path: &Path) -> Result<Value, CoreError> {
+fn read_config(path: &Path) -> Result<Value, PiProtocolError> {
     let data = std::fs::read_to_string(path)?;
     serde_json::from_str(data.trim_start_matches('\u{feff}')).map_err(|error| {
-        CoreError::invalid(format!(
+        PiProtocolError::invalid(format!(
             "Couldn't read Pi configuration at {}: {error}",
             path.display()
         ))
@@ -268,30 +291,30 @@ fn model_config_uses_shell(value: &Value) -> bool {
     }
 }
 
-fn shell_config_error(file: &str) -> CoreError {
-    CoreError::invalid(format!(
+fn shell_config_error(file: &str) -> PiProtocolError {
+    PiProtocolError::invalid(format!(
         "Automatic Pi steps can't run shell commands from {file}. Use an environment variable for credentials or choose Agent on click."
     ))
 }
 
 /// The MCP server the extension registers, as the environment variable it reads.
 /// The answer to the extension's `confirm` request.
-pub(crate) fn approval_response(decision: ApprovalDecision) -> Result<Value, CoreError> {
+pub(crate) fn approval_response(decision: ApprovalDecision) -> Result<Value, PiProtocolError> {
     match decision {
         ApprovalDecision::Accept => Ok(json!({ "confirmed": true })),
         ApprovalDecision::Decline => Ok(json!({ "confirmed": false })),
-        ApprovalDecision::AcceptForSession => Err(CoreError::invalid(
+        ApprovalDecision::AcceptForSession => Err(PiProtocolError::invalid(
             "Pi supports approval for one request at a time.",
         )),
     }
 }
 
 /// Checks a chosen thinking level; Pi would refuse to start with another.
-pub(crate) fn check_thinking(level: &str) -> Result<(), CoreError> {
+pub(crate) fn check_thinking(level: &str) -> Result<(), PiProtocolError> {
     if THINKING_LEVELS.contains(&level) {
         Ok(())
     } else {
-        Err(CoreError::invalid(format!(
+        Err(PiProtocolError::invalid(format!(
             "Pi's thinking levels are {}; \u{201c}{level}\u{201d} isn't one of them.",
             THINKING_LEVELS.join(", ")
         )))
@@ -559,8 +582,8 @@ if (failures.length > 0) {
         .unwrap();
 
         let path_env = std::env::var("PATH").unwrap_or_default();
-        let node = crate::tools::env::locate(None, "node", &path_env).unwrap();
-        let output = crate::tools::process::Invocation::new(&node, &path_env)
+        let node = mergetray_tools::env::locate(None, "node", &path_env).unwrap();
+        let output = mergetray_tools::process::Invocation::new(&node, &path_env)
             .args([
                 &harness.display().to_string(),
                 &extension_path.display().to_string(),
@@ -777,8 +800,8 @@ if (failures.length > 0) {
         std::fs::write(&harness, WORKTREE_ONLY_EXTENSION_HARNESS).unwrap();
 
         let path_env = std::env::var("PATH").unwrap_or_default();
-        let node = crate::tools::env::locate(None, "node", &path_env).unwrap();
-        let output = crate::tools::process::Invocation::new(&node, &path_env)
+        let node = mergetray_tools::env::locate(None, "node", &path_env).unwrap();
+        let output = mergetray_tools::process::Invocation::new(&node, &path_env)
             .args([
                 &harness.display().to_string(),
                 &extension_path.display().to_string(),

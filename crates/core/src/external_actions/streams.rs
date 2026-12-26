@@ -692,37 +692,9 @@ fn list_pending_approvals(
         false
     };
 
-    let target_filter = match stream_id {
-        Some(target_id) if target_id == root_id => Some(target_id),
-        Some(_) if !scope.ordinary => {
-            return Err(CoreError::invalid(
-                "An automatic step can only read its own stream.",
-            ));
-        }
-        Some(target_id) if scope.cross_stream_reads => {
-            if !parents.contains_key(&target_id) {
-                return Err(CoreError::not_found("Stream", &target_id));
-            }
-            if oracle_streams.contains(&target_id) {
-                return Err(CoreError::invalid(
-                    "The Oracle system stream cannot be read by another session.",
-                ));
-            }
-            Some(target_id)
-        }
-        Some(target_id) => {
-            if !parents.contains_key(&target_id) {
-                return Err(CoreError::not_found("Stream", &target_id));
-            }
-            if !in_caller_tree(target_id) {
-                return Err(CoreError::invalid(
-                    "This session can only read streams in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
-                ));
-            }
-            Some(target_id)
-        }
-        None => None,
-    };
+    let target_filter = stream_id
+        .map(|id| super::resolve_read_stream_on(&conn, root_id, scope, Some(id)))
+        .transpose()?;
 
     let allowed_tree = (!scope.cross_stream_reads).then(|| {
         parents

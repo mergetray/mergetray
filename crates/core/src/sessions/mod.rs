@@ -5,12 +5,10 @@
 mod actions;
 pub(crate) mod answer;
 pub(crate) mod antigravity;
-mod approval_level;
+pub(crate) mod approval_level;
 pub mod policy;
-pub use approval_level::ApprovalLevel;
 
 pub(crate) mod refill;
-pub use policy::{ExecutionPolicy, ObservationTool};
 pub(crate) mod results;
 pub use results::{TaskResult, TaskResultStatus};
 pub(crate) mod brief;
@@ -41,79 +39,17 @@ use crate::time::Timestamp;
 
 pub(crate) use actions::{LaunchPurpose, SessionLaunch};
 pub use headless_provider::HEADLESS_IDLE_TIMEOUT_MILLIS;
+pub use mergetray_types::sessions::{
+    ApprovalDecision, ApprovalLevel, ExecutionPolicy, FileChangeKind, FileChangeSummary,
+    ItemStatus, ObservationTool, SessionItem, SessionProvider, SessionState, TokenCounts,
+    TurnStatus,
+};
 pub use runtime::{SessionSink, ViewerGone};
 
 /// The provider `StartSession` meant before it took one.
 pub(crate) const fn codex_provider() -> SessionProvider {
     SessionProvider::Codex
 }
-
-impl SessionProvider {
-    /// The agent's name, for the interface.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Codex => "Codex",
-            Self::ClaudeCode => "Claude Code",
-            Self::Pi => "Pi",
-            Self::Antigravity => "Antigravity",
-        }
-    }
-}
-
-text_enum!(
-    /// Which coding agent runs the session.
-    SessionProvider {
-        Codex => "codex",
-        /// Claude Code inside MergeTray (`claude -p` speaking stream-json).
-        ClaudeCode => "claude_code",
-        /// Pi inside MergeTray (`pi --mode rpc` speaking JSONL).
-        Pi => "pi",
-        /// Google Antigravity CLI speaking ACP.
-        Antigravity => "antigravity",
-    }
-);
-
-text_enum!(
-    /// What a session is doing, as far as MergeTray can observe.
-    SessionState {
-        Starting => "starting",
-        Working => "working",
-        WaitingForApproval => "waiting_for_approval",
-        WaitingForInput => "waiting_for_input",
-        /// The last turn finished. Not proof the stream's work is done.
-        Idle => "idle",
-        Interrupted => "interrupted",
-        Failed => "failed",
-    }
-);
-
-impl SessionState {
-    /// Whether the agent may be changing the worktree right now.
-    pub const fn is_active(self) -> bool {
-        matches!(
-            self,
-            Self::Starting | Self::Working | Self::WaitingForApproval | Self::WaitingForInput
-        )
-    }
-
-    /// The session's state once a turn ends with `status`.
-    pub const fn after_turn(status: TurnStatus) -> Self {
-        match status {
-            TurnStatus::Completed | TurnStatus::InProgress => Self::Idle,
-            TurnStatus::Interrupted => Self::Interrupted,
-            TurnStatus::Failed => Self::Failed,
-        }
-    }
-}
-
-text_enum!(
-    TurnStatus {
-        InProgress => "in_progress",
-        Completed => "completed",
-        Interrupted => "interrupted",
-        Failed => "failed",
-    }
-);
 
 text_enum!(
     ApprovalKind {
@@ -133,33 +69,6 @@ text_enum!(
         Declined => "declined",
         /// The request went away before anyone answered (turn ended, Codex restarted).
         Expired => "expired",
-    }
-);
-
-text_enum!(
-    /// A person's answer to an approval request.
-    ApprovalDecision {
-        Accept => "accept",
-        /// Accept, and don't ask again for similar requests in this session.
-        AcceptForSession => "accept_for_session",
-        Decline => "decline",
-    }
-);
-
-text_enum!(
-    ItemStatus {
-        InProgress => "in_progress",
-        Completed => "completed",
-        Failed => "failed",
-        Declined => "declined",
-    }
-);
-
-text_enum!(
-    FileChangeKind {
-        Add => "add",
-        Delete => "delete",
-        Update => "update",
     }
 );
 
@@ -234,90 +143,6 @@ pub struct ModelOption {
     pub is_default: bool,
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct FileChangeSummary {
-    pub path: String,
-    pub kind: FileChangeKind,
-    /// Lines added, from Git or the provider's diff.
-    #[serde(default)]
-    pub additions: u32,
-    /// Lines removed, from Git or the provider's diff.
-    #[serde(default)]
-    pub deletions: u32,
-    /// The unified diff, when available (cut when long).
-    #[serde(default)]
-    pub diff: Option<String>,
-}
-
-/// One transcript entry, normalized from the provider's format.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export)]
-pub enum SessionItem {
-    /// A provider or runtime warning, kept apart from the agent's messages.
-    Warning {
-        text: String,
-    },
-    /// Dingus's quick spoken reaction to something said to him by voice
-    /// ("On it, checking that now."), said before his reply.
-    Acknowledgement {
-        text: String,
-    },
-    UserMessage {
-        text: String,
-    },
-    AgentMessage {
-        text: String,
-        /// The turn's final answer, as opposed to commentary along the way.
-        final_answer: bool,
-    },
-    Reasoning {
-        summary: String,
-    },
-    Command {
-        command: String,
-        cwd: String,
-        status: ItemStatus,
-        exit_code: Option<i32>,
-        /// Combined output, truncated to the last part when long.
-        output: String,
-        output_truncated: bool,
-    },
-    FileChange {
-        changes: Vec<FileChangeSummary>,
-        status: ItemStatus,
-    },
-    /// Net Git changes during a turn, including commands and generated files.
-    TurnDiff {
-        changes: Vec<FileChangeSummary>,
-    },
-    Plan {
-        text: String,
-    },
-    ToolImage {
-        source: String,
-        // Stored separately so transcript refreshes never carry image bytes.
-        #[serde(skip)]
-        data_url: String,
-    },
-    ToolCall {
-        name: String,
-        status: ItemStatus,
-        /// What the tool was pointed at: a path, a pattern, a URL, or a short description.
-        #[serde(default)]
-        detail: Option<String>,
-    },
-    WebSearch {
-        query: String,
-    },
 }
 
 /// A stored transcript item.

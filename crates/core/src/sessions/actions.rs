@@ -477,7 +477,7 @@ impl Core {
             scope,
         )?;
         if let Some(level) = session.approval_level {
-            level.apply_codex_thread(&mut settings);
+            super::approval_level::apply_codex_thread(level, &mut settings);
         }
         if let Value::Object(map) = &mut settings {
             let _id = map.insert("threadId".to_owned(), json!(session.provider_thread_id));
@@ -648,7 +648,7 @@ impl Core {
             );
         }
         let launch = &resolved;
-        super::ApprovalLevel::validate(
+        super::approval_level::validate(
             launch.approval_level,
             launch.provider,
             &launch.execution_policy,
@@ -691,7 +691,7 @@ impl Core {
             launch.tool_scope(permissions),
         )?;
         if let Some(level) = launch.approval_level {
-            level.apply_codex_thread(&mut settings);
+            super::approval_level::apply_codex_thread(level, &mut settings);
         }
         if let (Value::Object(map), Some(model)) = (&mut settings, launch.model) {
             let _previous = map.insert("model".to_owned(), Value::String(model.to_owned()));
@@ -1003,7 +1003,7 @@ impl Core {
         let (text, files) = prompt_with_files(text, files)?;
         let session = store::require_session(&*self.lock()?, session_id)?;
         validate_follow_up(&session)?;
-        super::ApprovalLevel::validate(
+        super::approval_level::validate(
             options.approval_level,
             session.provider,
             &session.execution_policy,
@@ -1075,12 +1075,14 @@ impl Core {
         let approval = approval_level
             .or(session.approval_level)
             .map(|level| -> Result<_, CoreError> {
-                let roots = if level.codex_workspace() && environment.repository_id.is_some() {
+                let roots = if super::approval_level::codex_workspace(level)
+                    && environment.repository_id.is_some()
+                {
                     self.codex_git_writable_roots(&environment)?
                 } else {
                     Vec::new()
                 };
-                Ok(level.codex_turn(&roots))
+                Ok(super::approval_level::codex_turn(level, &roots))
             })
             .transpose()?;
         self.mark_starting(session_id)?;
@@ -1886,7 +1888,7 @@ fn start_turn(
         }
     }
     let turn = rpc.request("turn/start", &params, REQUEST_TIMEOUT)?;
-    codex::required_str(&turn, "/turn/id")
+    Ok(codex::required_str(&turn, "/turn/id")?)
 }
 
 fn model_option(model: &Value) -> Option<ModelOption> {

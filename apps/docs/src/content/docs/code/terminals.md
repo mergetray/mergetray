@@ -13,6 +13,8 @@ Choose **New** (**+**) in the terminal header if you need a prompt while a comma
 
 **Hide terminal** puts the dock away and leaves the shell running. Choose **Terminal** in the footer to bring it back. If you’ve switched streams, open **Settings → Terminals** and choose **Open terminal** beside the shell you want to go to its stream, then choose **Terminal** in the footer.
 
+On a stream hosted on another Mac, opening a terminal takes it over from any other view; the previous view shows **Open on `<device>`** with **Take it back** to reclaim it. [Remote access](/docs/integrations/remote-access/)
+
 ## Stop a command or end a shell
 
 Press **Ctrl+C** in the shell to interrupt a foreground command and return to its prompt. Choose **End terminal** on the tab to end the shell itself. If worktree cleanup reports a running terminal, return to it and finish any work before closing it.

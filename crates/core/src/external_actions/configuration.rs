@@ -336,16 +336,11 @@ fn get_workflow(
     workflow_id: WorkflowId,
 ) -> Result<Value, CoreError> {
     let mut view = core.workflow(workflow_id)?;
-    if !scope.cross_stream_reads {
+    {
         let conn = core.lock()?;
         let mut visible_runs = Vec::with_capacity(view.runs.len());
         for run in view.runs {
-            if super::workflow_runs::can_read_workflow_run(
-                &conn,
-                root_id,
-                &run,
-                scope.cross_stream_reads,
-            )? {
+            if super::workflow_runs::can_read_workflow_run(&conn, root_id, scope, &run)? {
                 visible_runs.push(run);
             }
         }
@@ -353,12 +348,9 @@ fn get_workflow(
         let mut visible_memory = Vec::with_capacity(view.memory.len());
         for note in view.memory {
             let visible = match crate::workflows::runs::load(&conn, note.run_id) {
-                Ok(run) => super::workflow_runs::can_read_workflow_run(
-                    &conn,
-                    root_id,
-                    &run,
-                    scope.cross_stream_reads,
-                )?,
+                Ok(run) => {
+                    super::workflow_runs::can_read_workflow_run(&conn, root_id, scope, &run)?
+                }
                 Err(CoreError::NotFound { .. }) => false,
                 Err(error) => return Err(error),
             };

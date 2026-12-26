@@ -1,18 +1,37 @@
-import { repositoryLabel } from "../lib/repository";
+import { repositoryWeaveKey } from "../lib/repository";
 import { Eyebrow } from "./Eyebrow";
 import { Box } from "./Box";
 import { useMutation } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, useRepositories, useStreamDevice, useStreams } from "../api/queries";
+import {
+  useConnectedMachineRepositories,
+  useDeviceIdentity,
+  useDispatch,
+  useRemoteConnections,
+  useStreamDevice,
+  useStreams,
+} from "../api/queries";
 import type { ApiError } from "../bindings/ApiError";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
 import type { SourceResolution } from "../bindings/SourceResolution";
 import type { StreamId } from "../bindings/StreamId";
 import type { StreamSummary } from "../bindings/StreamSummary";
+import { remoteDeviceIdOf, streamDeviceLabel } from "../lib/devices";
 import { handoffIntent, matchHandoffRepository } from "../lib/handoff";
+import {
+  buildRepositoryChoices,
+  eligibleMachinesForRepository,
+  findRepositoryKeyById,
+  LOCAL_MACHINE_VALUE,
+  resolveRepositoryOnDevice,
+  resolveTargetDevice,
+  type MachineOption,
+  type MachineRepositories,
+} from "../lib/newStreamTarget";
 import { sourceFacts } from "../lib/sources";
 import { rememberTab } from "../lib/streamTabs";
 import { buildForest, type StreamNode } from "../lib/tree";
@@ -57,6 +76,21 @@ interface NewStreamDialogProps {
 type Mode = "idea" | "issue" | "handoff";
 
 const NONE = "";
+const LOADING_REPO = "__loading__";
+const FALLBACK_MACHINES: readonly MachineRepositories[] = [
+  { deviceId: undefined, name: "This Mac", repositories: [] },
+];
+
+interface RepoSelection {
+  key: string | null;
+  label?: string;
+}
+
+interface CreatedStream {
+  id: StreamId;
+  deviceId: DeviceId | undefined;
+  deviceName: string;
+}
 
 export function NewStreamDialog({
   defaults,
@@ -66,7 +100,9 @@ export function NewStreamDialog({
   onCreated,
 }: NewStreamDialogProps) {
   const streams = useStreams();
-  const dispatch = useDispatch();
+  const localDeviceId = useDeviceIdentity().data?.id;
+  const remoteConnectionsData = useRemoteConnections().data;
+  const connectedMachines = useConnectedMachineRepositories();
   const [agent] = useState(() => rememberedAgent());
   const [choice, setChoice] = useState<SessionChoice>(() => rememberedChoice(agent));
 
@@ -74,37 +110,119 @@ export function NewStreamDialog({
   const [reference, setReference] = useState("");
   const [title, setTitle] = useState(handoff?.identifier ?? "");
   const [intent, setIntent] = useState(handoff ? handoffIntent(handoff) : "");
-  const [repositoryId, setRepositoryId] = useState<RepositoryId | null | undefined>(
-    handoff ? undefined : defaults.repositoryId,
-  );
+  const [repoSelection, setRepoSelection] = useState<RepoSelection | undefined>(undefined);
   const [parentId, setParentId] = useState<StreamId | null>(defaults.parentId);
+  const [chosenMachine, setChosenMachine] = useState<MachineOption | null>(null);
+  const parentSummary =
+    parentId === null ? undefined : streams.data?.find((s) => s.stream.id === parentId);
   const parentDeviceId = useStreamDevice(parentId);
-  const repositories = useRepositories(parentDeviceId);
+  const lockedDevice: MachineOption | null = useMemo(() => {
+    if (parentId === null) return null;
+    if (parentDeviceId === undefined) return { deviceId: undefined, name: "This Mac" };
+    const connections = remoteConnectionsData ?? [];
+    const name =
+      (parentSummary !== undefined
+        ? (streamDeviceLabel(parentSummary, localDeviceId, connections) ?? parentSummary.deviceName)
+        : connections.find((conn) => conn.deviceId === parentDeviceId)?.name) ?? "Remote computer";
+    return { deviceId: parentDeviceId, name };
+  }, [parentId, parentDeviceId, parentSummary, localDeviceId, remoteConnectionsData]);
+  const machines = connectedMachines.data ?? FALLBACK_MACHINES;
+  const choices = useMemo(
+    () => buildRepositoryChoices(machines, lockedDevice),
+    [machines, lockedDevice],
+  );
   const [localCheckout, setLocalCheckout] = useState(false);
   const [startWork, setStartWork] = useState(false);
-  const [createdId, setCreatedId] = useState<StreamId | null>(null);
+  const [created, setCreated] = useState<CreatedStream | null>(null);
 
+  const localRepositories = machines.find(
+    (machine) => machine.deviceId === undefined,
+  )?.repositories;
   const matchedRepository = matchHandoffRepository(
     handoff?.workDir ?? null,
-    repositories.data?.map(({ repository }) => repository) ?? [],
+    localRepositories?.map(({ repository }) => repository) ?? [],
   );
-  const selectedRepositoryId =
-    repositoryId === undefined ? (matchedRepository?.id ?? null) : repositoryId;
-  const selectedRepository = repositories.data?.find(
-    ({ repository }) => repository.id === selectedRepositoryId,
+  const hasDefaultRepo =
+    repoSelection === undefined &&
+    ((handoff === undefined && defaults.repositoryId !== null) ||
+      (handoff?.workDir !== undefined && handoff.workDir !== null && handoff.workDir !== ""));
+  const unresolvedDefaultRepo =
+    created === null &&
+    hasDefaultRepo &&
+    (connectedMachines.isPending || connectedMachines.isError);
+  const selectedRepoKey =
+    repoSelection !== undefined
+      ? repoSelection.key
+      : handoff !== undefined
+        ? matchedRepository !== undefined
+          ? repositoryWeaveKey(matchedRepository)
+          : null
+        : findRepositoryKeyById(choices, defaults.repositoryId);
+  const selectedRepoUnavailable =
+    created === null &&
+    repoSelection !== undefined &&
+    repoSelection.key !== null &&
+    !choices.some((entry) => entry.key === repoSelection.key);
+  const eligibleMachines = useMemo(
+    () => eligibleMachinesForRepository(machines, choices, selectedRepoKey, lockedDevice),
+    [machines, choices, selectedRepoKey, lockedDevice],
+  );
+  const chosenMachineUnavailable =
+    created === null &&
+    lockedDevice === null &&
+    chosenMachine !== null &&
+    !eligibleMachines.some((machine) => machine.deviceId === chosenMachine.deviceId);
+  const targetDeviceId =
+    lockedDevice !== null
+      ? lockedDevice.deviceId
+      : chosenMachineUnavailable
+        ? chosenMachine.deviceId
+        : resolveTargetDevice(chosenMachine?.deviceId, eligibleMachines);
+  const targetMachineName =
+    lockedDevice !== null
+      ? lockedDevice.name
+      : chosenMachineUnavailable
+        ? chosenMachine.name
+        : (eligibleMachines.find((machine) => machine.deviceId === targetDeviceId)?.name ??
+          "This Mac");
+  const activeDeviceId = created !== null ? created.deviceId : targetDeviceId;
+  const selectedRepository = resolveRepositoryOnDevice(choices, selectedRepoKey, targetDeviceId);
+  const selectedRepositoryId = selectedRepository?.repository.id ?? null;
+  const showMachinePicker =
+    machines.length > 1 ||
+    lockedDevice?.deviceId !== undefined ||
+    chosenMachine !== null ||
+    created?.deviceId !== undefined;
+  const dispatch = useDispatch(
+    undefined,
+    activeDeviceId === undefined ? {} : { deviceId: activeDeviceId },
   );
 
   const resolve = useMutation({
     mutationFn: (input: string) =>
-      parentDeviceId === undefined
+      activeDeviceId === undefined
         ? backend.resolveSource(input, selectedRepositoryId)
-        : backend.resolveSource(input, selectedRepositoryId, parentDeviceId),
+        : backend.resolveSource(input, selectedRepositoryId, activeDeviceId),
     onSuccess: (resolution: SourceResolution) => {
       const facts = sourceFacts(resolution.source);
       setTitle(facts.title);
       setIntent(facts.body);
       if (resolution.source.kind === "github_issue") {
-        setRepositoryId(resolution.matchedRepositoryId);
+        const matchedKey = findRepositoryKeyById(choices, resolution.matchedRepositoryId);
+        if (matchedKey !== null) {
+          const match = choices.find((entry) => entry.key === matchedKey);
+          setRepoSelection(
+            match !== undefined ? { key: matchedKey, label: match.label } : { key: matchedKey },
+          );
+        } else if (lockedDevice === null) {
+          const githubKey = `github:${resolution.source.issue.repo.owner.toLowerCase()}/${resolution.source.issue.repo.name.toLowerCase()}`;
+          const match = choices.find((entry) => entry.key === githubKey);
+          setRepoSelection(
+            match !== undefined ? { key: match.key, label: match.label } : { key: null },
+          );
+        } else {
+          setRepoSelection({ key: null });
+        }
       }
     },
   });
@@ -128,12 +246,17 @@ export function NewStreamDialog({
   // A blank title takes the issue's title or the context's first line (and
   // later a generated one), or "Untitled stream" in a repository.
   const titleOptional = facts !== null || intent.trim() !== "" || selectedRepositoryId !== null;
+  const selectionBlocked =
+    unresolvedDefaultRepo || selectedRepoUnavailable || chosenMachineUnavailable;
   const canCreate =
-    showForm && (createdId !== null || title.trim() !== "" || titleOptional) && !dispatch.isPending;
+    showForm &&
+    (created !== null || (!selectionBlocked && (title.trim() !== "" || titleOptional))) &&
+    !dispatch.isPending;
 
   const create = async () => {
+    if (created === null && selectionBlocked) return;
     try {
-      let streamId = createdId;
+      let streamId = created?.id ?? null;
       if (streamId === null) {
         const outcome = await dispatch.mutateAsync({
           type: "create_stream",
@@ -148,9 +271,13 @@ export function NewStreamDialog({
         });
         if (outcome.type !== "stream_created") return;
         streamId = outcome.stream.id;
-        setCreatedId(streamId);
+        setCreated({
+          id: streamId,
+          deviceId: targetDeviceId,
+          deviceName: targetMachineName,
+        });
       }
-      if (createdId !== null || startWork) {
+      if (created !== null || startWork) {
         await dispatch.mutateAsync({
           type:
             resolution?.source.kind === "github_issue" ? "start_issue_work" : "start_stream_work",
@@ -178,12 +305,27 @@ export function NewStreamDialog({
       ? (failed ?? null)
       : null;
   const unmatchedRepo =
-    resolution?.matchedRepositoryId === null && resolution.source.kind === "github_issue"
+    resolution?.source.kind === "github_issue" && selectedRepository === undefined
       ? `${resolution.source.issue.repo.owner}/${resolution.source.issue.repo.name}`
       : null;
+  const onlyMachine = eligibleMachines.length === 1 ? eligibleMachines[0] : undefined;
+  const machineError = chosenMachineUnavailable
+    ? `${chosenMachine.name} is no longer available. Choose another machine or wait for it to reconnect.`
+    : undefined;
+  const machineHelp =
+    machineError !== undefined
+      ? undefined
+      : lockedDevice !== null
+        ? "Sub-streams stay on their parent’s machine."
+        : selectedRepoKey !== null && onlyMachine !== undefined && !selectedRepoUnavailable
+          ? `Only ${onlyMachine.name} has this repository.`
+          : undefined;
+  const repoError = selectedRepoUnavailable
+    ? "This repository is no longer available. Choose another repository or No repository."
+    : undefined;
   const dismiss = () => {
-    if (createdId === null) onClose();
-    else onCreated(createdId);
+    if (created === null) onClose();
+    else onCreated(created.id);
   };
 
   return (
@@ -196,7 +338,7 @@ export function NewStreamDialog({
       footer={
         <>
           <Button variant="outline" size="large" disabled={dispatch.isPending} onClick={dismiss}>
-            {createdId === null ? "Cancel" : "Open stream"}
+            {created === null ? "Cancel" : "Open stream"}
           </Button>
           <Button
             loading={dispatch.isPending}
@@ -205,7 +347,7 @@ export function NewStreamDialog({
             disabled={!canCreate}
             onClick={() => void create()}
           >
-            {dispatch.isPending ? "Working…" : createdId === null ? "Create stream" : "Retry start"}
+            {dispatch.isPending ? "Working…" : created === null ? "Create stream" : "Retry start"}
           </Button>
         </>
       }
@@ -305,20 +447,44 @@ export function NewStreamDialog({
             />
           </Field>
           <FieldRow>
-            <Field label="Repository">
+            <Field label="Repository" {...(repoError === undefined ? {} : { error: repoError })}>
               <Select
                 label="Repository"
                 size="large"
                 fill
-                value={selectedRepositoryId ?? NONE}
+                disabled={created !== null}
+                value={unresolvedDefaultRepo ? LOADING_REPO : (selectedRepoKey ?? NONE)}
+                valueLabel={
+                  unresolvedDefaultRepo
+                    ? "Loading repositories…"
+                    : selectedRepoUnavailable
+                      ? (repoSelection.label ?? repoSelection.key ?? undefined)
+                      : undefined
+                }
                 onChange={(next) => {
-                  setRepositoryId(next === NONE ? null : next);
+                  const nextKey = next === NONE ? null : next;
+                  const match =
+                    nextKey === null ? undefined : choices.find((entry) => entry.key === nextKey);
+                  setRepoSelection(
+                    match !== undefined ? { key: nextKey, label: match.label } : { key: nextKey },
+                  );
+                  if (chosenMachine !== null && lockedDevice === null) {
+                    const nextEligible = eligibleMachinesForRepository(
+                      machines,
+                      choices,
+                      nextKey,
+                      null,
+                    );
+                    if (!nextEligible.some((m) => m.deviceId === chosenMachine.deviceId)) {
+                      setChosenMachine(null);
+                    }
+                  }
                 }}
                 options={[
                   { value: NONE, label: "No repository (idea or cross-repository)" },
-                  ...(repositories.data ?? []).map((view) => ({
-                    value: view.repository.id,
-                    label: repositoryLabel(view.repository),
+                  ...choices.map((entry) => ({
+                    value: entry.key,
+                    label: entry.label,
                   })),
                 ]}
               />
@@ -328,20 +494,41 @@ export function NewStreamDialog({
                 label="Inside"
                 size="large"
                 fill
+                disabled={created !== null}
                 value={parentId ?? NONE}
                 onChange={(next) => {
                   const nextParentId = next === NONE ? null : next;
-                  const previousParent =
-                    parentId === null
-                      ? undefined
-                      : streams.data?.find((s) => s.stream.id === parentId);
                   const nextParent =
                     nextParentId === null
                       ? undefined
                       : streams.data?.find((s) => s.stream.id === nextParentId);
                   setParentId(nextParentId);
-                  if (previousParent?.deviceId !== nextParent?.deviceId) {
-                    setRepositoryId(nextParent?.stream.repositoryId ?? null);
+                  if (nextParentId !== null) {
+                    setChosenMachine(null);
+                    const nextParentDeviceId =
+                      nextParent === undefined
+                        ? undefined
+                        : remoteDeviceIdOf(nextParent.deviceId, localDeviceId);
+                    if (nextParentDeviceId !== targetDeviceId) {
+                      const nextLocked: MachineOption = {
+                        deviceId: nextParentDeviceId,
+                        name: nextParent?.deviceName ?? "This Mac",
+                      };
+                      const nextChoices = buildRepositoryChoices(machines, nextLocked);
+                      const nextKey = findRepositoryKeyById(
+                        nextChoices,
+                        nextParent?.stream.repositoryId ?? null,
+                      );
+                      const match =
+                        nextKey === null
+                          ? undefined
+                          : nextChoices.find((entry) => entry.key === nextKey);
+                      setRepoSelection(
+                        match !== undefined
+                          ? { key: nextKey, label: match.label }
+                          : { key: nextKey },
+                      );
+                    }
                   }
                 }}
                 options={[
@@ -354,6 +541,42 @@ export function NewStreamDialog({
               />
             </Field>
           </FieldRow>
+          {showMachinePicker && (
+            <Field
+              label="New stream on"
+              {...(machineHelp === undefined ? {} : { help: machineHelp })}
+              {...(machineError === undefined ? {} : { error: machineError })}
+            >
+              <Select
+                label="New stream on"
+                size="large"
+                fill
+                disabled={
+                  lockedDevice !== null ||
+                  created !== null ||
+                  (!chosenMachineUnavailable && eligibleMachines.length <= 1)
+                }
+                value={activeDeviceId ?? LOCAL_MACHINE_VALUE}
+                valueLabel={
+                  created !== null
+                    ? created.deviceName
+                    : chosenMachineUnavailable
+                      ? chosenMachine.name
+                      : undefined
+                }
+                onChange={(next) => {
+                  const picked = eligibleMachines.find(
+                    (machine) => (machine.deviceId ?? LOCAL_MACHINE_VALUE) === next,
+                  );
+                  setChosenMachine(picked ?? null);
+                }}
+                options={eligibleMachines.map((machine) => ({
+                  value: machine.deviceId ?? LOCAL_MACHINE_VALUE,
+                  label: machine.name,
+                }))}
+              />
+            </Field>
+          )}
           {selectedRepository && (
             <Checkbox
               checked={localCheckout}
@@ -363,14 +586,14 @@ export function NewStreamDialog({
             />
           )}
           <Checkbox checked={startWork} onChange={setStartWork} label="Start work immediately" />
-          {(startWork || createdId !== null) && (
+          {(startWork || created !== null) && (
             <div className="flex flex-wrap items-center gap-2">
               <SessionOptions
                 size="large"
                 provider={agent}
                 choice={choice}
                 allowDefault
-                {...(parentDeviceId === undefined ? {} : { deviceId: parentDeviceId })}
+                {...(activeDeviceId === undefined ? {} : { deviceId: activeDeviceId })}
                 onChange={setChoice}
                 disabled={dispatch.isPending}
               />
@@ -385,8 +608,9 @@ export function NewStreamDialog({
         </Form>
       )}
 
+      {connectedMachines.isError && <ErrorNotice error={apiErrorOf(connectedMachines.error)} />}
       {createError && <ErrorNotice error={createError} />}
-      {createdId !== null && createError && (
+      {created !== null && createError && (
         <p className="text-[var(--text-muted)]">
           The stream was created. Retry starting work, or open it to start a session yourself.
         </p>

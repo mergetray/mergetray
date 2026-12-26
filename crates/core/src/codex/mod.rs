@@ -10,13 +10,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use mergetray_tools::env;
+use mergetray_tools::process::ToolError;
 use serde_json::{Value, json};
 
 use self::rpc::{IncomingHandler, RpcConnection, RpcError};
-use crate::error::CoreError;
-use crate::tools::env;
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CodexError {
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    #[error(transparent)]
+    Tool(#[from] ToolError),
+    #[error("internal state lock was poisoned by an earlier failure")]
+    LockPoisoned,
+}
 
 enum ServerState {
     Idle,
@@ -72,21 +82,21 @@ impl StartAttempt {
         }
     }
 
-    fn wait(&self) -> Result<Arc<RpcConnection>, CoreError> {
+    fn wait(&self) -> Result<Arc<RpcConnection>, CodexError> {
         let mut outcome = self
             .outcome
             .lock()
-            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+            .map_err(|_poisoned| CodexError::LockPoisoned)?;
         while outcome.is_none() {
             outcome = self
                 .done
                 .wait(outcome)
-                .map_err(|_poisoned| CoreError::LockPoisoned)?;
+                .map_err(|_poisoned| CodexError::LockPoisoned)?;
         }
         match outcome.as_ref() {
             Some(Ok(connection)) => Ok(Arc::clone(connection)),
             Some(Err(error)) => Err(error.clone().into()),
-            None => Err(CoreError::LockPoisoned),
+            None => Err(CodexError::LockPoisoned),
         }
     }
 }
@@ -153,12 +163,12 @@ impl CodexServer {
     /// `self.current` across `wait_for_close()`, process spawn, or the
     /// 30-second RPC `initialize` handshake so `running()` and `shutdown()`
     /// remain non-blocking.
-    pub(crate) fn connection(&self) -> Result<Arc<RpcConnection>, CoreError> {
+    pub(crate) fn connection(&self) -> Result<Arc<RpcConnection>, CodexError> {
         let (attempt, previous) = {
             let mut current = self
                 .current
                 .lock()
-                .map_err(|_poisoned| CoreError::LockPoisoned)?;
+                .map_err(|_poisoned| CodexError::LockPoisoned)?;
             match &*current {
                 ServerState::Ready(connection) if connection.is_alive() => {
                     return Ok(Arc::clone(connection));
@@ -193,7 +203,7 @@ impl CodexServer {
                     let mut current = self
                         .current
                         .lock()
-                        .map_err(|_poisoned| CoreError::LockPoisoned)?;
+                        .map_err(|_poisoned| CodexError::LockPoisoned)?;
                     if !attempt.cancelled.load(Ordering::SeqCst)
                         && matches!(&*current, ServerState::Starting(active) if Arc::ptr_eq(active, &attempt))
                     {
@@ -224,7 +234,7 @@ impl CodexServer {
         &self,
         attempt: &StartAttempt,
         previous: Option<&RpcConnection>,
-    ) -> Result<(u64, Arc<RpcConnection>), (CoreError, RpcError)> {
+    ) -> Result<(u64, Arc<RpcConnection>), (CodexError, RpcError)> {
         if let Some(dead) = previous {
             // Closing settles active sessions before a replacement starts.
             if let Err(error) = dead.wait_for_close() {
@@ -237,7 +247,7 @@ impl CodexServer {
         }
         let exe = env::locate(self.exe.as_deref(), "codex", &self.path_env).map_err(|error| {
             let waiter = RpcError::Io(error.to_string());
-            (CoreError::from(error), waiter)
+            (CodexError::from(error), waiter)
         })?;
         let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
         let connection =
@@ -329,12 +339,12 @@ pub(crate) fn error_detail(params: &Value) -> Option<String> {
 }
 
 /// Reads a string at a JSON pointer, or fails with a protocol error.
-pub(crate) fn required_str(value: &Value, pointer: &str) -> Result<String, CoreError> {
+pub(crate) fn required_str(value: &Value, pointer: &str) -> Result<String, RpcError> {
     value
         .pointer(pointer)
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .ok_or_else(|| CoreError::from(RpcError::Protocol(format!("missing {pointer}"))))
+        .ok_or_else(|| RpcError::Protocol(format!("missing {pointer}")))
 }
 
 /// The user's Codex home directory (`$CODEX_HOME`, or `~/.codex`).
@@ -433,7 +443,7 @@ pub(crate) fn apply_project_trust(
 
 #[cfg(test)]
 mod tests {
-    use crate::test_support::write_executable;
+    use mergetray_tools::test_support::write_executable;
     use std::time::Instant;
 
     use super::*;

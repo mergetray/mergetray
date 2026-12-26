@@ -369,8 +369,8 @@ fn check_agent_task_reference(
         .find(|task| Some(task.id) == *task_definition_id);
     let policy = selected.map_or(execution_policy, |task| &task.execution_policy);
     let provider = provider.unwrap_or(default_agent);
-    policy.validate(provider)?;
-    crate::sessions::ApprovalLevel::validate(*approval_level, provider, policy)?;
+    crate::sessions::policy::validate(policy, provider)?;
+    crate::sessions::approval_level::validate(*approval_level, provider, policy)?;
     let schema: Option<serde_json::Value> = result_schema
         .as_deref()
         .map(|text| {

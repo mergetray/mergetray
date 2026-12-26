@@ -32,6 +32,8 @@ import type { AttentionChange } from "../bindings/AttentionChange";
 import type { CodeScope } from "../bindings/CodeScope";
 import type { DeviceId } from "../bindings/DeviceId";
 import type { PullRequestId } from "../bindings/PullRequestId";
+import type { RemoteAccessState } from "../bindings/RemoteAccessState";
+import type { RemotePairTarget } from "../bindings/RemotePairTarget";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { ReviewCommentId } from "../bindings/ReviewCommentId";
@@ -61,6 +63,7 @@ import {
   mergeWovenRepositories,
   remoteDeviceIdOf,
 } from "../lib/devices";
+import type { MachineRepositories } from "../lib/newStreamTarget";
 import { noteHandEdit } from "../lib/handEdits";
 import { findModel } from "../lib/modelOptions";
 import { utcOffsetMinutes } from "../lib/metrics";
@@ -483,6 +486,8 @@ export const queryKeys = {
     withDeviceKey(["stream-workflow-runs", id] as const, deviceId),
   repositories: ["repositories"] as const,
   wovenRepositories: ["repositories", "woven"] as const,
+  connectedMachineRepositories: (connectedKey: string) =>
+    ["repositories", "connected-machines", connectedKey] as const,
   deviceRepositories: (deviceId?: DeviceId) =>
     withDeviceKey(["repositories", "device"] as const, deviceId),
   settings: ["settings"] as const,
@@ -490,6 +495,7 @@ export const queryKeys = {
   deviceIdentity: ["device-identity"] as const,
   remoteAccessState: ["remote-access-state"] as const,
   remoteConnections: ["remote-connections"] as const,
+  tailscaleDiscovery: ["tailscale-discovery"] as const,
   streams: ["streams"] as const,
   localStreams: ["streams", "local"] as const,
   pullRequests: ["pull-requests"] as const,
@@ -625,6 +631,54 @@ export function useWovenRepositories() {
   });
 }
 
+/**
+ * This Mac plus every currently connected remote host, each paired with its own
+ * registered repositories, for the "New stream on…" machine selector.
+ */
+export function useConnectedMachineRepositories() {
+  const client = useQueryClient();
+  const connections = useRemoteConnections();
+  const connected = (connections.data ?? []).filter((conn) => conn.state.state === "connected");
+  const connectedKey = connected.map((conn) => `${conn.deviceId}:${conn.name}`).join("|");
+  return useQuery({
+    queryKey: queryKeys.connectedMachineRepositories(connectedKey),
+    placeholderData: keepPreviousData,
+    queryFn: async (): Promise<MachineRepositories[]> => {
+      const [local, ...remoteResults] = await Promise.all([
+        backend.listRepositories(),
+        ...connected.map(async (conn) => ({
+          conn,
+          views: await backend.listRepositories(conn.deviceId).catch(() => null),
+        })),
+      ]);
+      const registry = registryOf(client);
+      let changed = false;
+      for (const view of local) {
+        if (setMapEntry(registry.repositories, view.repository.id, undefined)) changed = true;
+      }
+      const machines: MachineRepositories[] = [
+        { deviceId: undefined, name: "This Mac", repositories: local },
+      ];
+      for (const entry of remoteResults) {
+        if (entry.views === null) continue;
+        registry.remoteRepositoriesCache.set(entry.conn.deviceId, entry.views);
+        for (const view of entry.views) {
+          if (setMapEntry(registry.repositories, view.repository.id, entry.conn.deviceId)) {
+            changed = true;
+          }
+        }
+        machines.push({
+          deviceId: entry.conn.deviceId,
+          name: entry.conn.name,
+          repositories: entry.views,
+        });
+      }
+      if (changed) notifyRegistry(registry);
+      return machines;
+    },
+  });
+}
+
 export function useSettings(deviceId?: DeviceId) {
   const actions = usePendingActions();
   return useQuery({
@@ -670,6 +724,49 @@ export const useRemoteConnections = () =>
     queryKey: queryKeys.remoteConnections,
     queryFn: () => backend.remoteConnections(),
   });
+
+/** Live Tailscale status and discovered tailnet peers. Rechecked on focus or manual refresh. */
+export const useTailscaleDiscovery = (enabled = true) =>
+  useQuery({
+    queryKey: queryKeys.tailscaleDiscovery,
+    queryFn: () => backend.tailscaleDiscovery(),
+    refetchOnWindowFocus: "always",
+    enabled,
+  });
+
+export function usePairRemoteHost() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ target, code }: { target: RemotePairTarget; code: string }) =>
+      backend.pairRemoteHost(target, code),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.remoteConnections });
+      void client.invalidateQueries({ queryKey: queryKeys.remoteAccessState });
+    },
+  });
+}
+
+export function useConnectRemoteHost() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (deviceId: DeviceId) => backend.connectRemoteHost(deviceId),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.remoteConnections });
+      void client.invalidateQueries({ queryKey: queryKeys.remoteAccessState });
+    },
+  });
+}
+
+export function useDisconnectRemoteHost() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (deviceId: DeviceId) => backend.disconnectRemoteHost(deviceId),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.remoteConnections });
+      void client.invalidateQueries({ queryKey: queryKeys.remoteAccessState });
+    },
+  });
+}
 
 function usePendingActions() {
   return useSyncExternalStore(pendingActions.subscribe, pendingActions.snapshot);
@@ -1483,6 +1580,13 @@ const APP_UPDATE_ACTIONS = new Set<Action["type"]>([
 const LAUNCH_TELEMETRY_ACTIONS = new Set<Action["type"]>(["set_settings"]);
 /** Actions that can change discovered local agent CLIs. */
 const AGENT_TOOLS_ACTIONS = new Set<Action["type"]>(["close_setup_terminal"]);
+/** Actions that can change Tailscale host/client status. */
+const TAILSCALE_DISCOVERY_ACTIONS = new Set<Action["type"]>(["set_remote_access_config"]);
+/** Actions that can change the saved remote hosts list. */
+const REMOTE_CONNECTIONS_ACTIONS = new Set<Action["type"]>([
+  "save_remote_host",
+  "remove_remote_host",
+]);
 /** Actions that can change git worktree or environment inspection state. */
 const ENVIRONMENT_ACTIONS = new Set<Action["type"]>([
   "create_stream",
@@ -1596,6 +1700,8 @@ function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Actio
   if (head === queryKeys.launchTelemetryStatus[0]) return LAUNCH_TELEMETRY_ACTIONS.has(action.type);
   if (head === queryKeys.agentTools[0] || head === queryKeys.setupStatus[0])
     return AGENT_TOOLS_ACTIONS.has(action.type);
+  if (head === queryKeys.tailscaleDiscovery[0]) return TAILSCALE_DISCOVERY_ACTIONS.has(action.type);
+  if (head === queryKeys.remoteConnections[0]) return REMOTE_CONNECTIONS_ACTIONS.has(action.type);
   if (head === "workflow-validation") return WORKFLOW_VALIDATION_ACTIONS.has(action.type);
   if (head === queryKeys.environment("")[0]) {
     return ENVIRONMENT_ACTIONS.has(action.type) && matchesActionStream(queryKey, action);
@@ -1724,6 +1830,27 @@ export function dispatchOptions(
               : undefined,
           ),
     }),
+    onSuccess: (outcome) => {
+      if (outcome.type === "device_renamed") {
+        client.setQueryData(queryKeys.deviceIdentity, outcome.device);
+      } else if (outcome.type === "pairing_code_created") {
+        client.setQueryData<RemoteAccessState>(queryKeys.remoteAccessState, (current) =>
+          current === undefined
+            ? current
+            : {
+                ...current,
+                activePairingCode: {
+                  createdAt: outcome.createdAt,
+                  expiresAt: outcome.expiresAt,
+                },
+              },
+        );
+      } else if (outcome.type === "pairing_code_cancelled") {
+        client.setQueryData<RemoteAccessState>(queryKeys.remoteAccessState, (current) =>
+          current === undefined ? current : { ...current, activePairingCode: null },
+        );
+      }
+    },
     onError: (_error, _action, token) => {
       if (token?.optimistic !== undefined) pendingActions.remove(token.optimistic);
     },
@@ -1902,6 +2029,7 @@ const STATE_REFRESH_SKIP = new Set<string>([
   queryKeys.models("codex")[0],
   queryKeys.agentTools[0],
   queryKeys.setupStatus[0],
+  queryKeys.tailscaleDiscovery[0],
   queryKeys.appUpdateStatus[0],
   queryKeys.launchTelemetryStatus[0],
   queryKeys.observationTools[0],
@@ -1963,6 +2091,7 @@ export function useStateChangeSubscription() {
     let unsubscribeState: (() => void) | null = null;
     let unsubscribeGit: (() => void) | null = null;
     let unsubscribeFiles: (() => void) | null = null;
+    let unsubscribeRemoteConnection: (() => void) | null = null;
     let cancelled = false;
     void backend
       .onStateChanged(() => {
@@ -1992,11 +2121,21 @@ export function useStateChangeSubscription() {
         if (cancelled) stop();
         else unsubscribeFiles = stop;
       });
+    void backend
+      .onRemoteConnectionChanged(() => {
+        void client.invalidateQueries({ queryKey: queryKeys.remoteConnections });
+        void client.invalidateQueries({ queryKey: queryKeys.remoteAccessState });
+      })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unsubscribeRemoteConnection = stop;
+      });
     return () => {
       cancelled = true;
       unsubscribeState?.();
       unsubscribeGit?.();
       unsubscribeFiles?.();
+      unsubscribeRemoteConnection?.();
     };
   }, [client]);
 }

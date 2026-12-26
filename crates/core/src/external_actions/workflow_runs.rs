@@ -89,14 +89,7 @@ pub(super) fn call(
         Request::RunWorkflow {
             workflow_id,
             request_id,
-        } => run_workflow(
-            core,
-            actor,
-            root_id,
-            scope.cross_stream_reads,
-            workflow_id,
-            request_id,
-        ),
+        } => run_workflow(core, actor, root_id, scope, workflow_id, request_id),
         Request::StartStreamWorkflow {
             workflow_id,
             stream_id,
@@ -125,7 +118,7 @@ fn run_workflow(
     core: &Core,
     actor: Actor,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
     workflow_id: WorkflowId,
     request_id: Option<String>,
 ) -> Result<Value, CoreError> {
@@ -157,12 +150,7 @@ fn run_workflow(
     let run_ids: Vec<WorkflowRunId> = batch.iter().map(|item| item.id).collect();
     let mut rendered = Vec::with_capacity(batch.len());
     for item in &batch {
-        rendered.push(workflow_run_mutation_response(
-            &conn,
-            root_id,
-            cross_stream_reads,
-            item,
-        )?);
+        rendered.push(workflow_run_mutation_response(&conn, root_id, scope, item)?);
     }
     let Some(mut primary) = rendered.first().cloned() else {
         return Err(CoreError::invalid("Unexpected empty workflow run batch."));
@@ -232,7 +220,7 @@ fn start_stream_workflow(
             return Err(CoreError::invalid("Unexpected workflow run result."));
         };
         let conn = core.lock()?;
-        workflow_run_mutation_response(&conn, root_id, scope.cross_stream_reads, &run)
+        workflow_run_mutation_response(&conn, root_id, scope, &run)
     }
 }
 
@@ -262,7 +250,7 @@ fn retry_workflow_run(
                 return Err(CoreError::invalid("Unexpected workflow run result."));
             };
             let conn = core.lock()?;
-            workflow_run_mutation_response(&conn, root_id, scope.cross_stream_reads, &run)
+            workflow_run_mutation_response(&conn, root_id, scope, &run)
         }
         LocatedRun::Stream(run) => {
             let outcome = core.dispatch(
@@ -300,7 +288,7 @@ fn cancel_workflow_run(
                 return Err(CoreError::invalid("Unexpected workflow run result."));
             };
             let conn = core.lock()?;
-            workflow_run_mutation_response(&conn, root_id, scope.cross_stream_reads, &run)
+            workflow_run_mutation_response(&conn, root_id, scope, &run)
         }
         LocatedRun::Stream(run) => {
             let outcome = core.dispatch(actor, Action::StopStreamRun { run_id: run.id })?;
@@ -356,7 +344,7 @@ fn list_workflow_runs(
 ) -> Result<Value, CoreError> {
     let conn = core.lock()?;
     if let Some(target_stream) = stream_id {
-        ensure_read_stream(&conn, root_id, target_stream, scope.cross_stream_reads)?;
+        let _target = super::resolve_read_stream_on(&conn, root_id, scope, Some(target_stream))?;
     }
     let max = usize::try_from(limit).unwrap_or(20);
 
@@ -376,7 +364,7 @@ fn list_workflow_runs(
         if active_only && !is_workflow_run_active(run.status) {
             continue;
         }
-        if !can_read_workflow_run(&conn, root_id, &run, scope.cross_stream_reads)? {
+        if !can_read_workflow_run(&conn, root_id, scope, &run)? {
             continue;
         }
         workflow_runs.push(workflow_run_summary(&run));
@@ -401,7 +389,7 @@ fn list_workflow_runs(
         if active_only && !run.is_active() {
             continue;
         }
-        if !can_read_stream_run(&conn, root_id, run.stream_id, scope.cross_stream_reads)? {
+        if !super::can_read_stream_on(&conn, root_id, scope, run.stream_id)? {
             continue;
         }
         stream_runs.push(stream_run_summary(&conn, root_id, scope, &run)?);
@@ -426,40 +414,31 @@ fn get_workflow_run(
     match locate_run(&conn, run_id)? {
         LocatedRun::Workflow(id) => {
             let run = crate::workflows::runs::load(&conn, id)?;
-            if !can_read_workflow_run(&conn, root_id, &run, scope.cross_stream_reads)? {
-                return Err(CoreError::invalid(
-                    "This session can only inspect runs in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
-                ));
-            }
+            ensure_read_workflow_run(&conn, root_id, scope, &run)?;
             Ok(workflow_run_detail(&run))
         }
         LocatedRun::Stream(run) => {
-            ensure_read_stream(&conn, root_id, run.stream_id, scope.cross_stream_reads)?;
+            let _target =
+                super::resolve_read_stream_on(&conn, root_id, scope, Some(run.stream_id))?;
             stream_run_detail(&conn, root_id, scope, &run)
         }
     }
 }
 
-fn can_read_stream_run(
+fn ensure_read_workflow_run(
     conn: &Connection,
     root_id: StreamId,
-    target_id: StreamId,
-    cross_stream_reads: bool,
-) -> Result<bool, CoreError> {
-    if cross_stream_reads {
-        return Ok(true);
-    }
-    let stream = db::require_stream(conn, target_id)?;
-    stream_in_tree(conn, root_id, &stream)
-}
-
-fn ensure_read_stream(
-    conn: &Connection,
-    root_id: StreamId,
-    target_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
+    run: &WorkflowRun,
 ) -> Result<(), CoreError> {
-    if can_read_stream_run(conn, root_id, target_id, cross_stream_reads)? {
+    if run.definition.target == WorkflowTarget::NewStream {
+        return Ok(());
+    }
+    if let Some(stream_id) = run.stream_id {
+        let _target = super::resolve_read_stream_on(conn, root_id, scope, Some(stream_id))?;
+        return Ok(());
+    }
+    if scope.cross_stream_reads {
         return Ok(());
     }
     Err(CoreError::invalid(
@@ -470,10 +449,10 @@ fn ensure_read_stream(
 fn workflow_run_mutation_response(
     conn: &Connection,
     root_id: StreamId,
-    cross_stream_reads: bool,
+    scope: SessionToolScope,
     run: &WorkflowRun,
 ) -> Result<Value, CoreError> {
-    if can_read_workflow_run(conn, root_id, run, cross_stream_reads)? {
+    if can_read_workflow_run(conn, root_id, scope, run)? {
         return Ok(workflow_run_detail(run));
     }
     Ok(json!({
@@ -501,25 +480,24 @@ fn stream_run_mutation_response(
         run.switch_to()
             .is_some_and(|next| next.definition.id == requested)
     });
-    let mut response =
-        if can_read_stream_run(conn, root_id, run.stream_id, scope.cross_stream_reads)? {
-            stream_run_detail(conn, root_id, scope, run)?
-        } else {
-            json!({
-                "kind": "stream_run",
-                "run": {
-                    "id": run.id,
-                    "streamId": run.stream_id,
-                    "workflowId": run.workflow_id,
-                    "state": run.state(),
-                    "switchToWorkflowId": run.switch_to().map(|next| next.definition.id),
-                    "detailsRedacted": true,
-                },
-                "pendingHumanReview": Value::Null,
-                "pendingHumanGate": Value::Null,
+    let mut response = if super::can_read_stream_on(conn, root_id, scope, run.stream_id)? {
+        stream_run_detail(conn, root_id, scope, run)?
+    } else {
+        json!({
+            "kind": "stream_run",
+            "run": {
+                "id": run.id,
+                "streamId": run.stream_id,
+                "workflowId": run.workflow_id,
+                "state": run.state(),
+                "switchToWorkflowId": run.switch_to().map(|next| next.definition.id),
                 "detailsRedacted": true,
-            })
-        };
+            },
+            "pendingHumanReview": Value::Null,
+            "pendingHumanGate": Value::Null,
+            "detailsRedacted": true,
+        })
+    };
     if queued_switch && let Some(map) = response.as_object_mut() {
         let _prev = map.insert("queuedSwitch".to_owned(), Value::Bool(true));
         let _prev = map.insert(
@@ -533,17 +511,16 @@ fn stream_run_mutation_response(
 pub(super) fn can_read_workflow_run(
     conn: &Connection,
     root_id: StreamId,
+    scope: SessionToolScope,
     run: &WorkflowRun,
-    cross_stream_reads: bool,
 ) -> Result<bool, CoreError> {
-    if cross_stream_reads || run.definition.target == WorkflowTarget::NewStream {
+    if run.definition.target == WorkflowTarget::NewStream {
         return Ok(true);
     }
-    let Some(stream_id) = run.stream_id else {
-        return Ok(false);
-    };
-    let stream = db::require_stream(conn, stream_id)?;
-    stream_in_tree(conn, root_id, &stream)
+    if let Some(stream_id) = run.stream_id {
+        return super::can_read_stream_on(conn, root_id, scope, stream_id);
+    }
+    Ok(scope.cross_stream_reads)
 }
 
 const fn is_workflow_run_active(status: WorkflowRunStatus) -> bool {

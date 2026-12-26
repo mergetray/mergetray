@@ -650,3 +650,146 @@ fn remote_access_actions_enforce_human_only_policy() {
         }
     }
 }
+
+fn open_core_with_fake_tailscale(script: Option<&str>) -> (TempDir, Core) {
+    use mergetray_core::test_support::write_executable;
+    use mergetray_core::tools::env::{PathSource, ToolPaths};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path_env = if let Some(body) = script {
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_executable(&bin.join("tailscale"), body).unwrap();
+        format!("{}:/usr/bin:/bin", bin.display())
+    } else {
+        let empty = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&empty).unwrap();
+        empty.display().to_string()
+    };
+    let tools = ToolPaths::from_path_env(&path_env, PathSource::Fallback, None);
+    let core = Core::open_in_memory(CoreDeps::system(tools, dir.path().join("wt"))).unwrap();
+    (dir, core)
+}
+
+#[test]
+fn tailscale_discovery_reports_running_peers() {
+    use mergetray_core::remote_access::{DiscoveredTailscalePeer, TailscaleDiscovery};
+
+    let (_dir, core) = open_core_with_fake_tailscale(Some(
+        r#"#!/bin/sh
+cat <<'EOF'
+{
+  "Version": "1.104.7",
+  "BackendState": "Running",
+  "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+  "Health": ["Some warning"],
+  "CurrentTailnet": {
+    "Name": "example.com",
+    "MagicDNSSuffix": "tail1234.ts.net",
+    "MagicDNSEnabled": true
+  },
+  "Self": {
+    "ID": "node-self",
+    "PublicKey": "nodekey:self",
+    "HostName": "MacBook-Pro",
+    "DNSName": "macbook.tail1234.ts.net.",
+    "OS": "macOS",
+    "TailscaleIPs": ["100.64.0.1"],
+    "Online": true,
+    "Active": false
+  },
+  "Peer": {
+    "nodekey:offline": {
+      "ID": "node-off",
+      "PublicKey": "nodekey:offline",
+      "HostName": "Alpha-Box",
+      "DNSName": "alpha.tail1234.ts.net.",
+      "OS": "linux",
+      "TailscaleIPs": ["100.64.0.3"],
+      "Online": false,
+      "Active": false,
+      "LastSeen": "2026-12-18T20:00:00Z"
+    },
+    "nodekey:studio": {
+      "ID": "node-studio",
+      "PublicKey": "nodekey:studio",
+      "HostName": "Mac-Studio",
+      "DNSName": "studio.tail1234.ts.net.",
+      "OS": "macOS",
+      "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"],
+      "Online": true,
+      "Active": true,
+      "LastSeen": "0001-01-01T00:00:00Z"
+    }
+  }
+}
+EOF
+"#,
+    ));
+    assert_eq!(
+        core.tailscale_discovery(),
+        TailscaleDiscovery::Running {
+            tailnet_name: Some("example.com".to_owned()),
+            self_name: Some("macbook".to_owned()),
+            self_ip: Some("100.64.0.1".to_owned()),
+            health: vec!["Some warning".to_owned()],
+            peers: vec![
+                DiscoveredTailscalePeer {
+                    node_id: "node-studio".to_owned(),
+                    name: "studio".to_owned(),
+                    host_name: "Mac-Studio".to_owned(),
+                    dns_name: Some("studio.tail1234.ts.net".to_owned()),
+                    os: Some("macOS".to_owned()),
+                    ip: Some("100.64.0.2".to_owned()),
+                    online: true,
+                    active: true,
+                    last_seen: None,
+                },
+                DiscoveredTailscalePeer {
+                    node_id: "node-off".to_owned(),
+                    name: "alpha".to_owned(),
+                    host_name: "Alpha-Box".to_owned(),
+                    dns_name: Some("alpha.tail1234.ts.net".to_owned()),
+                    os: Some("linux".to_owned()),
+                    ip: Some("100.64.0.3".to_owned()),
+                    online: false,
+                    active: false,
+                    last_seen: Some("2026-12-18T20:00:00Z".to_owned()),
+                },
+            ],
+        }
+    );
+    core.shutdown();
+}
+
+#[test]
+fn tailscale_discovery_reports_missing_not_running_and_errors() {
+    use mergetray_core::remote_access::TailscaleDiscovery;
+
+    let (_dir_missing, core_missing) = open_core_with_fake_tailscale(None);
+    assert_eq!(
+        core_missing.tailscale_discovery(),
+        TailscaleDiscovery::NotInstalled
+    );
+    core_missing.shutdown();
+
+    let (_dir_login, core_login) = open_core_with_fake_tailscale(Some(
+        r#"#!/bin/sh
+echo '{"BackendState":"NeedsLogin","Health":[],"TailscaleIPs":[],"Peer":{}}'
+"#,
+    ));
+    assert!(matches!(
+        core_login.tailscale_discovery(),
+        TailscaleDiscovery::NotRunning { backend_state, .. } if backend_state == "NeedsLogin"
+    ));
+    core_login.shutdown();
+
+    let (_dir_err, core_err) = open_core_with_fake_tailscale(Some(
+        "#!/bin/sh\necho 'tailscaled is not running' >&2\nexit 1\n",
+    ));
+    assert!(matches!(
+        core_err.tailscale_discovery(),
+        TailscaleDiscovery::Error { message } if message.contains("tailscaled is not running")
+    ));
+    core_err.shutdown();
+}

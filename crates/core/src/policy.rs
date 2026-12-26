@@ -726,25 +726,17 @@ impl Core {
         root_stream_id: StreamId,
         pull_request_id: PullRequestId,
     ) -> Result<bool, CoreError> {
-        let (target_stream, cross_stream) = {
-            let conn = self.lock()?;
-            let pull = crate::pulls::store::load(&conn, pull_request_id)?
-                .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
-            let cross_stream = agent_mcp_permissions_on(&conn, root_stream_id)?.cross_stream_reads;
-            (pull.stream_id, cross_stream)
-        };
-        if target_stream != root_stream_id && !cross_stream {
-            let _target = self
-                .control_parent(root_stream_id, target_stream)
-                .map_err(|error| {
-                    if matches!(error, CoreError::Invalid(_)) {
-                        CoreError::invalid(
-                            "This session can only refresh pull requests in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to access other streams.",
-                        )
-                    } else {
-                        error
-                    }
-                })?;
+        let conn = self.lock()?;
+        let pull = crate::pulls::store::load(&conn, pull_request_id)?
+            .ok_or_else(|| CoreError::not_found("Pull request", &pull_request_id))?;
+        let cross_stream = agent_mcp_permissions_on(&conn, root_stream_id)?.cross_stream_reads;
+        if pull.stream_id != root_stream_id && !cross_stream {
+            let target = crate::db::require_stream(&conn, pull.stream_id)?;
+            if !stream_in_tree(&conn, root_stream_id, &target)? {
+                return Err(CoreError::invalid(
+                    "This session can only refresh pull requests in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to access other streams.",
+                ));
+            }
         }
         Ok(true)
     }
@@ -801,26 +793,14 @@ impl Core {
         target_id: StreamId,
     ) -> Result<(), CoreError> {
         let conn = self.lock()?;
-        let target = crate::db::require_stream(&conn, target_id)?;
-        if target.origin == crate::domain::StreamOrigin::Oracle {
-            return Err(CoreError::invalid(
-                "The Oracle system stream cannot be targeted by this action.",
-            ));
-        }
         let cross_stream = agent_mcp_permissions_on(&conn, root_id)?.cross_stream_orchestration;
-        if cross_stream {
-            return Ok(());
-        }
-        drop(conn);
-        let _stream = self.control_parent(root_id, target_id).map_err(|error| {
-            if matches!(error, CoreError::Invalid(_)) {
-                CoreError::invalid(
-                    "The target stream must be in this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to act on other streams.",
-                )
-            } else {
-                error
-            }
-        })?;
+        let _target = require_orchestration_stream(
+            &conn,
+            root_id,
+            target_id,
+            cross_stream,
+            "The target stream must be in this session's stream tree. Turn on cross-stream orchestration MCP access in Settings → Agents to act on other streams.",
+        )?;
         Ok(())
     }
 
@@ -839,17 +819,19 @@ impl Core {
         ) {
             return Ok(false);
         }
-        let cross_stream =
-            agent_mcp_permissions_on(&*self.lock()?, root_id)?.cross_stream_orchestration;
+        let conn = self.lock()?;
+        let cross_stream = agent_mcp_permissions_on(&conn, root_id)?.cross_stream_orchestration;
         if let Some(parent_id) = parent_id {
-            let parent = crate::db::require_stream(&*self.lock()?, parent_id)?;
+            let parent = crate::db::require_stream(&conn, parent_id)?;
             if parent.origin == crate::domain::StreamOrigin::Oracle {
                 return Err(CoreError::invalid(
                     "The Oracle system stream cannot have sub-streams.",
                 ));
             }
-            if !cross_stream {
-                let _parent = self.control_parent(root_id, parent_id)?;
+            if !cross_stream && !stream_in_tree(&conn, root_id, &parent)? {
+                return Err(CoreError::invalid(
+                    "The parent must be in this session's stream tree.",
+                ));
             }
         } else if !cross_stream {
             return Err(CoreError::invalid(
@@ -1252,13 +1234,13 @@ fn require_workflow_runs_mcp(
     Ok(permissions)
 }
 
-fn require_orchestration_stream_tx(
+pub(crate) fn require_orchestration_stream(
     conn: &rusqlite::Connection,
     root_id: StreamId,
     target_id: StreamId,
     allow_cross_stream: bool,
     message: &'static str,
-) -> Result<(), CoreError> {
+) -> Result<crate::domain::Stream, CoreError> {
     let target = crate::db::require_stream(conn, target_id)?;
     if target.origin == crate::domain::StreamOrigin::Oracle {
         return Err(CoreError::invalid(
@@ -1266,9 +1248,21 @@ fn require_orchestration_stream_tx(
         ));
     }
     if allow_cross_stream || stream_in_tree(conn, root_id, &target)? {
-        return Ok(());
+        return Ok(target);
     }
     Err(CoreError::invalid(message))
+}
+
+fn require_orchestration_stream_tx(
+    conn: &rusqlite::Connection,
+    root_id: StreamId,
+    target_id: StreamId,
+    allow_cross_stream: bool,
+    message: &'static str,
+) -> Result<(), CoreError> {
+    let _target =
+        require_orchestration_stream(conn, root_id, target_id, allow_cross_stream, message)?;
+    Ok(())
 }
 
 pub(crate) fn stream_in_tree(

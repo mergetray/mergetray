@@ -7,7 +7,12 @@ import { windowLabelOf } from "../lib/panelWindows";
 import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "../lib/previewCanvas";
 import { FADE_MS, fadingEdges, overlapsAny, rgbOf } from "../lib/previewBounds";
 import { readStored, writeStored } from "../lib/storage";
-import { useDispatch, useSessionDetail, useStreamPreviews } from "../api/queries";
+import {
+  useDispatch,
+  useSessionDetail,
+  useStreamDeviceContext,
+  useStreamPreviews,
+} from "../api/queries";
 import { rememberedAddressKey, selectedServer } from "../lib/servers";
 import type { ServerId } from "../bindings/ServerId";
 import type { ServerPreview } from "../bindings/ServerPreview";
@@ -50,7 +55,25 @@ interface BuildPreviewTabProps {
 }
 
 /** Browser navigation and this stream's servers, each with its own start and teardown. */
-export function BuildPreviewTab({
+export function BuildPreviewTab(props: BuildPreviewTabProps) {
+  const remoteDeviceId = useStreamDeviceContext();
+  if (remoteDeviceId !== undefined) {
+    const host = props.detail.summary.deviceName.trim() || "the remote computer";
+    return (
+      <div className="design-tab">
+        <div className="design-stage">
+          <PreviewEmpty title="Previews aren’t available for remote streams yet">
+            Web previews (localhost) and iOS Simulator previews run on {host} and can’t be viewed
+            from this Mac yet.
+          </PreviewEmpty>
+        </div>
+      </div>
+    );
+  }
+  return <LocalBuildPreviewTab {...props} />;
+}
+
+function LocalBuildPreviewTab({
   detail,
   toolbar,
   onShowOutput,

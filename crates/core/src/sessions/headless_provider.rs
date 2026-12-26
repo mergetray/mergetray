@@ -91,7 +91,7 @@ impl Core {
             preview_setup,
             ..
         } = *launch;
-        execution_policy.validate(P::PROVIDER)?;
+        super::policy::validate(execution_policy, P::PROVIDER)?;
         P::validate_task(task.as_ref())?;
         let model = chosen(model);
         let effort = chosen(effort);
@@ -199,7 +199,7 @@ impl Core {
         text: &str,
         options: super::TurnOptions<'_>,
     ) -> Result<ActionOutcome, CoreError> {
-        session.execution_policy.validate(P::PROVIDER)?;
+        super::policy::validate(&session.execution_policy, P::PROVIDER)?;
         let model = chosen(options.model);
         let effort = chosen(options.effort);
         if let Some(effort) = effort {
