@@ -146,7 +146,8 @@ pub fn open_nofollow_ancestors_read(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub(crate) fn normalize_system_prefix(path: &Path) -> PathBuf {
+/// Normalizes macOS root `/tmp` and `/var` symlink aliases to `/private/{tmp,var}`.
+pub fn normalize_system_prefix(path: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         for (alias, target, expected_link) in [

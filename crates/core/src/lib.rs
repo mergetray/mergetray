@@ -20,7 +20,6 @@ pub mod environments;
 pub mod error;
 pub mod events;
 pub mod external_actions;
-pub mod fs_security;
 pub mod handoff;
 mod lifecycle;
 pub mod links;
@@ -61,6 +60,7 @@ pub mod worktrees;
 
 pub use db::legacy::{LegacyDataMigration, migrate_legacy_data_dir};
 pub use mergetray_tools as tools;
+pub use mergetray_tools::fs_security;
 #[cfg(any(test, feature = "test-fakes"))]
 pub use mergetray_tools::test_support;
 pub use mergetray_types::{domain, ids, time};
