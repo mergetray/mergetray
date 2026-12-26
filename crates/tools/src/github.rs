@@ -3289,11 +3289,32 @@ esac
     }
 
     /// A fake `gh` for editable bodies: it records its arguments and stdin, and
-    /// answers the body queries. Returns it, its arguments and its stdin.
+    /// answers the body queries.
+    struct EditableBodyGh {
+        gh: GhCli,
+        args_path: PathBuf,
+        stdin_path: PathBuf,
+    }
+
+    impl EditableBodyGh {
+        /// The arguments of the last invocation.
+        fn args(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.args_path)
+                .unwrap_or_default()
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect()
+        }
+
+        /// The stdin of the last invocation that read it.
+        fn stdin(&self) -> String {
+            std::fs::read_to_string(&self.stdin_path).unwrap_or_default()
+        }
+    }
+
     fn editable_body_gh(
         dir: &std::path::Path,
-    ) -> Result<(GhCli, impl Fn() -> Vec<String>, impl Fn() -> String), Box<dyn std::error::Error>>
-    {
+    ) -> Result<EditableBodyGh, Box<dyn std::error::Error>> {
         let program = dir.join("gh");
         let args_path = dir.join("gh.args");
         let stdin_path = dir.join("gh.stdin");
@@ -3319,23 +3340,19 @@ case "$*" in
 esac
 "#,
         )?;
-        let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
-        let args = move || -> Vec<String> {
-            std::fs::read_to_string(&args_path)
-                .unwrap_or_default()
-                .lines()
-                .map(ToOwned::to_owned)
-                .collect()
-        };
-        let stdin = move || std::fs::read_to_string(&stdin_path).unwrap_or_default();
-        Ok((gh, args, stdin))
+        Ok(EditableBodyGh {
+            gh: GhCli::new(Some(program), "/usr/bin:/bin".to_owned()),
+            args_path,
+            stdin_path,
+        })
     }
 
     #[test]
     fn editable_bodies_are_read_with_whether_you_may_edit_them()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let (gh, args, _stdin) = editable_body_gh(dir.path())?;
+        let fake = editable_body_gh(dir.path())?;
+        let gh = &fake.gh;
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
 
         let description =
@@ -3345,7 +3362,7 @@ esac
             description.access,
             EditAccess::from_github(false, &["LOCKED"])
         );
-        let sent = args();
+        let sent = fake.args();
         assert!(
             sent.windows(6)
                 .any(|six| six == ["-f", "owner=acme", "-f", "name=widgets", "-F", "number=12"]),
@@ -3355,7 +3372,7 @@ esac
         let comment = gh.fetch_editable_body(&repo, EditableText::Comment { id: "IC_1" })?;
         assert_eq!(comment.body, "- [ ] Autofix");
         assert!(comment.access.allowed);
-        let sent = args();
+        let sent = fake.args();
         assert!(
             sent.windows(2).any(|pair| pair == ["-f", "id=IC_1"]),
             "{sent:?}"
@@ -3366,14 +3383,15 @@ esac
     #[test]
     fn editable_bodies_are_written_through_stdin() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let (gh, args, stdin) = editable_body_gh(dir.path())?;
+        let fake = editable_body_gh(dir.path())?;
+        let gh = &fake.gh;
         let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
 
         // The description is patched through REST, with the body on stdin.
         let body = "- [x] Autofix\n@/etc/passwd";
         gh.update_body(&repo, EditableText::Description { number: 12 }, body)?;
         assert_eq!(
-            args(),
+            fake.args(),
             [
                 "api",
                 "--method",
@@ -3383,7 +3401,7 @@ esac
                 "-"
             ]
         );
-        let payload: serde_json::Value = serde_json::from_str(&stdin())?;
+        let payload: serde_json::Value = serde_json::from_str(&fake.stdin())?;
         assert_eq!(payload, json!({ "body": body }));
 
         // Comments, reviews and review comments each use their own mutation.
@@ -3405,8 +3423,8 @@ esac
             ),
         ] {
             gh.update_body(&repo, text, body)?;
-            assert_eq!(args(), ["api", "graphql", "--input", "-"]);
-            let payload: serde_json::Value = serde_json::from_str(&stdin())?;
+            assert_eq!(fake.args(), ["api", "graphql", "--input", "-"]);
+            let payload: serde_json::Value = serde_json::from_str(&fake.stdin())?;
             let query = payload["query"].as_str().unwrap_or_default();
             assert!(query.contains(field), "{query}");
             assert_eq!(payload["variables"], json!({ "id": id, "body": body }));

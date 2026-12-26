@@ -275,7 +275,10 @@ function clean(text: string, scheme: ColorScheme): string {
  * Whether a prose part's start and end are a line's start and end. Every prose part but
  * the first follows a code span or link, and every one but the last is followed by one.
  */
-type Edges = { start: boolean; end: boolean };
+interface Edges {
+  start: boolean;
+  end: boolean;
+}
 
 function inlineHtml(text: string, scheme: ColorScheme, edges: Edges): string {
   // See CODE_SEGMENT: every pattern stops at the next tag, so unclosed ones stay linear.

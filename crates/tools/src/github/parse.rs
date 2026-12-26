@@ -1577,7 +1577,9 @@ mod tests {
                     "viewerCanUpdate": false,
                     "viewerCannotUpdateReasons": ["INSUFFICIENT_ACCESS", "LOCKED"]
                 }),
-                Some(refused("You need write access to the repository to edit it.")),
+                Some(refused(
+                    "You need write access to the repository to edit it.",
+                )),
             ),
             (
                 json!({ "viewerCanUpdate": false, "viewerCannotUpdateReasons": [] }),
@@ -1647,7 +1649,10 @@ mod tests {
         }]);
 
         let parsed = snapshot(&value, &repo(), None).unwrap();
-        assert_eq!(parsed.viewer_edit, Some(refused("The conversation is locked.")));
+        assert_eq!(
+            parsed.viewer_edit,
+            Some(refused("The conversation is locked."))
+        );
         let timeline: Vec<_> = parsed
             .timeline
             .iter()
