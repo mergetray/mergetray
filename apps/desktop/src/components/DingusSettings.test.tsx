@@ -33,9 +33,7 @@ function mount(node: ReactNode) {
 }
 
 function button(scope: Element | null, label: string): HTMLButtonElement | undefined {
-  return [...(scope?.querySelectorAll("button") ?? [])].find(
-    (b) => b.textContent?.trim() === label,
-  );
+  return [...(scope?.querySelectorAll("button") ?? [])].find((b) => b.textContent.trim() === label);
 }
 
 async function click(target: HTMLButtonElement | undefined) {

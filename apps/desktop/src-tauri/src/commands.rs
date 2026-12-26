@@ -30,8 +30,8 @@ use mergetray_core::remote::{RemoteHostConnectionStatus, RemotePairTarget};
 use mergetray_core::remote_access::{RemoteAccessState, TailscaleDiscovery};
 use mergetray_core::request::{Request, Response};
 use mergetray_core::sessions::{
-    DingusPrompt, ModelOption, ObservationTool, PromptCommand, PromptFile, SessionEvent, SessionProvider,
-    SessionSink, ViewerGone,
+    DingusPrompt, ModelOption, ObservationTool, PromptCommand, PromptFile, SessionEvent,
+    SessionProvider, SessionSink, ViewerGone,
 };
 use mergetray_core::settings::Settings;
 use mergetray_core::setup::{AgentTools, SetupStatus};
@@ -343,9 +343,12 @@ pub(crate) async fn oracle_stream(
 pub(crate) async fn dingus_prompt(
     router: State<'_, RemoteRouter>,
 ) -> Result<DingusPrompt, ApiError> {
-    routed(&router, None, Request::DingusPrompt, |response| {
-        expect_response!(response, Response::DingusPrompt(prompt) => *prompt)
-    })
+    routed(
+        &router,
+        None,
+        Request::DingusPrompt,
+        |response| expect_response!(response, Response::DingusPrompt(prompt) => *prompt),
+    )
     .await
 }
 
