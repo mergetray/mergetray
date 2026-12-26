@@ -298,3 +298,33 @@ export function nextMonday(hour: number, now: Date = new Date()): number {
   target.setHours(hour, 0, 0, 0);
   return target.getTime();
 }
+
+/**
+ * The epoch ms of `hour`:00 local time on a `YYYY-MM-DD` date, or null when
+ * the date isn't a real one. Built from local fields, so DST is handled.
+ */
+export function localWake(date: string, hour: number): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (match === null) return null;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const target = new Date(year, month - 1, day, hour, 0, 0, 0);
+  if (target.getFullYear() !== year || target.getMonth() !== month - 1 || target.getDate() !== day)
+    return null;
+  return target.getTime();
+}
+
+/** `timestamp`'s local date as `YYYY-MM-DD`, the value a date input takes. */
+export function dateInputValue(timestamp: number): string {
+  const date = new Date(timestamp);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${String(date.getFullYear())}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/** One choice per hour of the day, valued 0–23 and labeled "12 AM" … "11 PM". */
+export const hourOptions: readonly { value: string; label: string }[] = Array.from(
+  { length: 24 },
+  (_, hour) => ({
+    value: String(hour),
+    label: `${String(hour % 12 === 0 ? 12 : hour % 12)} ${hour < 12 ? "AM" : "PM"}`,
+  }),
+);

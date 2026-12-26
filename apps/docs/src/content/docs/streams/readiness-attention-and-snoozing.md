@@ -40,6 +40,7 @@ Point at a stream to see its next action and mark its row in the list. Click it 
 ## Choose a wake condition
 
 - **For 1 hour**, **For 3 hours**, **Until tomorrow morning**, or **Until next week** sets a time to revisit the stream. Next week means Monday morning.
+- **Custom…**, in the sidebar's stream menu, snoozes until a date and hour you pick in your computer's local time. It starts at 9 AM tomorrow.
 - **Until new activity** is useful when you’re waiting for an event. A changed pull request, a finished session turn, or an approval request can wake it. Another pull request merging into its base branch doesn’t count. If nothing happens, MergeTray brings it back after the interval in **Settings → General → Snoozed streams**. You can also set the morning hour there.
 - **Snooze with a note…** lets you leave a reminder such as “Check whether the reviewer could reproduce the sign-out.” Snoozing changes when the work needs your attention. An agent that’s already running can continue.
 
