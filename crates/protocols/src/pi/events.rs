@@ -25,7 +25,7 @@ use mergetray_types::sessions::{
 use serde_json::Value;
 
 use crate::claude::stream::{Observation, tail};
-use crate::sessions::{diffs, tools};
+use crate::{diffs, tools};
 
 /// Command output kept in the transcript, from the end.
 const OUTPUT_LIMIT: usize = 4000;
@@ -38,7 +38,7 @@ struct PendingTool {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Normalizer {
+pub struct Normalizer {
     /// The session's worktree; Pi's tools resolve relative paths against it.
     cwd: String,
     /// The assistant message being written now: the prefix of its item ids.
@@ -62,7 +62,7 @@ fn number(value: &Value, key: &str) -> i64 {
 }
 
 /// The `provider/model` an assistant message names, as `--model` takes it.
-pub(crate) fn model_id(provider: Option<&str>, model: Option<&str>) -> Option<String> {
+pub fn model_id(provider: Option<&str>, model: Option<&str>) -> Option<String> {
     let model = model.filter(|model| !model.is_empty())?;
     Some(match provider.filter(|provider| !provider.is_empty()) {
         Some(provider) => format!("{provider}/{model}"),
@@ -83,14 +83,14 @@ fn result_text(result: &Value) -> String {
 }
 
 impl Normalizer {
-    pub(crate) fn new(cwd: &str) -> Self {
+    pub fn new(cwd: &str) -> Self {
         Self {
             cwd: cwd.to_owned(),
             ..Self::default()
         }
     }
 
-    pub(crate) fn observe(&mut self, event: &Value) -> Vec<Observation> {
+    pub fn observe(&mut self, event: &Value) -> Vec<Observation> {
         // A call another tool made (a codemode script): its caller stands for it.
         if event
             .get("parentToolCallId")
@@ -331,7 +331,7 @@ impl Normalizer {
     }
 
     /// A process exit or the end of a turn ends tools that never reported a result.
-    pub(crate) fn finish_pending_tools(&mut self) -> Vec<Observation> {
+    pub fn finish_pending_tools(&mut self) -> Vec<Observation> {
         let unfinished: Vec<(String, PendingTool)> = self.tools.drain().collect();
         unfinished
             .into_iter()

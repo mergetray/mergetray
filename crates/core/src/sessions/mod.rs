@@ -18,17 +18,15 @@ mod completion;
 mod suggestions;
 pub use completion::{PromptCommand, PromptFile};
 pub(crate) mod claude;
-pub(crate) mod diffs;
 mod headless;
 mod headless_pi;
 mod headless_provider;
 pub(crate) mod pi;
-pub(crate) mod processes;
 pub(crate) mod runtime;
 pub(crate) mod store;
-pub(crate) mod tools;
 pub(crate) mod usage;
 mod worktree_diff;
+pub use mergetray_protocols::{diffs, processes, tools};
 pub(crate) use worktree_diff::working_tree;
 
 use serde::{Deserialize, Serialize};
