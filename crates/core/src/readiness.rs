@@ -2637,11 +2637,17 @@ pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
     session_rules(facts, set_aside, &mut session_and_run);
     attached_run_rule(facts, &mut session_and_run);
     for candidate in session_and_run {
-        let suppressed = agent_working
-            && !matches!(
-                candidate.rule,
-                RuleId::SessionWorking | RuleId::WorkflowWorking
-            );
+        // Keep the answer pending, but let running checks lead the stream.
+        let defer_result = candidate.rule == RuleId::SessionFinished
+            && out
+                .iter()
+                .any(|c| c.readiness.rule == RuleId::PrChecksPending);
+        let suppressed = defer_result
+            || agent_working
+                && !matches!(
+                    candidate.rule,
+                    RuleId::SessionWorking | RuleId::WorkflowWorking
+                );
         out.push(Candidate::with_suppression(candidate, suppressed));
     }
 
@@ -5220,19 +5226,29 @@ mod tests {
     }
 
     #[test]
-    fn an_unhandled_agent_answer_needs_you_even_with_a_pull_request_open() {
+    fn running_checks_take_precedence_over_an_unhandled_agent_answer() {
         use crate::status::InboxGroup;
 
-        let pending = PullRequestSnapshot {
-            checks: ChecksSummary {
-                state: ChecksState::Pending,
-                ..pr(40).checks
-            },
+        let passing = PullRequestSnapshot {
+            review_requested_from: vec!["ana".to_owned()],
             ..pr(40)
         };
+        let mut pending = passing.clone();
+        pending.checks.state = ChecksState::Pending;
         let mut f = facts();
         f.sessions = vec![session(SessionState::Idle, 0)];
         f.pull_requests = vec![&pending];
+        assert_eq!(evaluate(&f).rule, RuleId::PrChecksPending);
+        let status = crate::status::project(&f, None);
+        assert_eq!(status.group, Some(InboxGroup::Waiting));
+        assert!(
+            status
+                .pending_actions
+                .iter()
+                .any(|a| a.rule == RuleId::SessionFinished)
+        );
+
+        f.pull_requests = vec![&passing];
         let r = evaluate(&f);
         assert_eq!(r.category, ReadinessCategory::NeedsYou);
         assert_eq!(r.rule, RuleId::SessionFinished);
@@ -5256,11 +5272,11 @@ mod tests {
         f.pull_requests = vec![&conflicting];
         assert_eq!(evaluate(&f).rule, RuleId::PrConflicts);
 
-        // Once handled, the stream waits on its checks again.
-        f.pull_requests = vec![&pending];
+        // Once handled, the stream waits on the reviewer.
+        f.pull_requests = vec![&passing];
         f.sessions[0].reviewed = true;
         let r = evaluate(&f);
-        assert_eq!(r.rule, RuleId::PrChecksPending);
+        assert_eq!(r.rule, RuleId::PrAwaitingReview);
         assert_eq!(
             crate::status::project(&f, None).group,
             Some(InboxGroup::Waiting)
