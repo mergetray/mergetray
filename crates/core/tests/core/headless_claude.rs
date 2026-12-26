@@ -142,7 +142,12 @@ fn claude_runs_inside_mergetray_and_records_its_turn() {
         ]
     );
     let worktree = h.detail(stream).environment.unwrap().environment.path;
-    let Some(SessionItem::Command { output, cwd, .. }) = detail
+    let Some(SessionItem::Command {
+        output,
+        cwd,
+        description,
+        ..
+    }) = detail
         .items
         .iter()
         .map(|record| &record.item)
@@ -151,6 +156,7 @@ fn claude_runs_inside_mergetray_and_records_its_turn() {
         panic!("expected a command");
     };
     assert_eq!(output, "ran cargo test");
+    assert_eq!(description.as_deref(), Some("Run cargo test"));
     assert_eq!(cwd, &worktree);
     assert_eq!(detail.turns.first().unwrap().status, TurnStatus::Completed);
     // Claude reports the model the alias meant when the turn starts.

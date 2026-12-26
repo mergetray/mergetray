@@ -585,6 +585,7 @@ it("forgets commands that were running before the session was attached again", a
       item: {
         type: "command",
         command: "make widgets",
+        description: null,
         cwd: "/",
         status: "in_progress",
         exitCode: null,
@@ -596,6 +597,45 @@ it("forgets commands that were running before the session was attached again", a
   expect(host.textContent).toContain("make widgets");
   await update(() => onSessionEvent?.({ type: "snapshot", streaming: [] }));
   expect(host.textContent).not.toContain("make widgets");
+});
+
+it("leads a command with the agent's description and keeps the command one click away", async () => {
+  detail.turns = [
+    { turnId: "turn", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+  ];
+  detail.summary.session.currentTurnId = "turn";
+  await update(() => {
+    root.unmount();
+  });
+  await mountSession();
+  await update(() =>
+    onSessionEvent?.({
+      type: "item_started",
+      itemId: "command",
+      item: {
+        type: "command",
+        command: "cd /long/worktree && make widgets",
+        description: "Build the widgets",
+        cwd: "/",
+        status: "in_progress",
+        exitCode: null,
+        output: "",
+        outputTruncated: false,
+      },
+    }),
+  );
+  expect(host.textContent).toContain("Running: Build the widgets");
+  expect(host.textContent).not.toContain("make widgets");
+  const row = [...host.querySelectorAll<HTMLButtonElement>(".command-line")].find((button) =>
+    button.textContent.includes("Build the widgets"),
+  );
+  expect(row).toBeDefined();
+  await update(() => {
+    row?.click();
+  });
+  expect(host.querySelector(".command-text")?.textContent).toBe(
+    "$ cd /long/worktree && make widgets",
+  );
 });
 
 /** Types and sends a message whose dispatch settles when the test says so. */
@@ -892,6 +932,7 @@ it("keeps a chat's messages out of its steps, which stay closed", async () => {
       item: {
         type: "command",
         command: "ls",
+        description: null,
         cwd: "",
         status: "completed",
         exitCode: 0,

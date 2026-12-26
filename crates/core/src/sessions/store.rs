@@ -1028,6 +1028,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stored_commands_without_a_description_still_load() {
+        use super::super::ItemStatus;
+
+        let conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let session = SessionId::generate();
+        let _inserted = conn
+            .execute(
+                "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                 VALUES (?1, 'old', 't', 1, ?2, 0)",
+                params![
+                    session,
+                    r#"{"type":"command","command":"ls","cwd":"/w","status":"completed","exitCode":0,"output":"","outputTruncated":false}"#
+                ],
+            )
+            .unwrap();
+        let described = SessionItem::Command {
+            command: "cargo test".to_owned(),
+            description: Some("Run the tests".to_owned()),
+            cwd: "/w".to_owned(),
+            status: ItemStatus::Completed,
+            exit_code: Some(0),
+            output: String::new(),
+            output_truncated: false,
+        };
+        upsert_item(
+            &conn,
+            session,
+            &SessionItemRecord {
+                item_id: "new".to_owned(),
+                turn_id: "t".to_owned(),
+                item: described.clone(),
+                completed_at: Timestamp::from_millis(1),
+            },
+        )
+        .unwrap();
+        let items: Vec<SessionItem> = items_for_session(&conn, session)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.item)
+            .collect();
+        assert_eq!(
+            items,
+            [
+                SessionItem::Command {
+                    command: "ls".to_owned(),
+                    description: None,
+                    cwd: "/w".to_owned(),
+                    status: ItemStatus::Completed,
+                    exit_code: Some(0),
+                    output: String::new(),
+                    output_truncated: false,
+                },
+                described,
+            ]
+        );
+    }
+
     fn test_change(path: &str, diff: &str) -> super::super::FileChangeSummary {
         super::super::FileChangeSummary {
             path: path.to_owned(),
@@ -1066,6 +1125,7 @@ mod tests {
                 "c1",
                 SessionItem::Command {
                     command: "cargo test".to_owned(),
+                    description: None,
                     cwd: "/tmp".to_owned(),
                     status: ItemStatus::Completed,
                     exit_code: Some(0),

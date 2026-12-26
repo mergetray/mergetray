@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { ItemStatus } from "../bindings/ItemStatus";
 import type { SessionItem } from "../bindings/SessionItem";
-import { turnActivity } from "./transcript";
+import {
+  describeActivity,
+  describeTool,
+  describeToolInProgress,
+  turnActivity,
+} from "./transcript";
 
 const read = (path: string): SessionItem => ({
   type: "tool_call",
@@ -12,17 +17,18 @@ const read = (path: string): SessionItem => ({
 const command = (text: string): SessionItem => ({
   type: "command",
   command: text,
+  description: null,
   cwd: "/repo",
   status: "completed",
   exitCode: 0,
   output: "",
   outputTruncated: false,
 });
-const tool = (name: string): SessionItem => ({
+const tool = (name: string, detail: string | null = null): SessionItem => ({
   type: "tool_call",
   name,
   status: "completed",
-  detail: null,
+  detail,
 });
 const edit = (path: string, status: ItemStatus = "completed"): SessionItem => ({
   type: "file_change",
@@ -121,5 +127,160 @@ describe("turnActivity", () => {
       kind: "investigating",
       summary: "Read 1 file",
     });
+  });
+});
+
+describe("describeTool", () => {
+  it("reads MergeTray's own tools as sentences, from Claude Code and Codex names", () => {
+    expect(describeTool("mcp__mergetray__update_review_comment", null)).toEqual({
+      verb: "Updated a review comment",
+      subject: null,
+      tag: null,
+      quiet: false,
+    });
+    expect(describeTool("mergetray.edit_context", null)).toEqual({
+      verb: "Edited the context doc",
+      subject: null,
+      tag: null,
+      quiet: false,
+    });
+  });
+
+  it("names an unknown MergeTray tool plainly", () => {
+    expect(describeTool("mcp__mergetray__frobnicate_widgets", null)).toEqual({
+      verb: "Frobnicate widgets",
+      subject: null,
+      tag: "mergetray",
+      quiet: false,
+    });
+  });
+
+  it("reads loading tools as quiet bookkeeping, listing the tools by name", () => {
+    expect(
+      describeTool(
+        "ToolSearch",
+        "select:mcp__mergetray__update_review_comment,Read,mergetray.read_context",
+      ),
+    ).toEqual({
+      verb: "Loaded tools",
+      subject: "update_review_comment, Read, read_context",
+      tag: null,
+      quiet: true,
+    });
+    expect(describeTool("ToolSearch", "notebook jupyter")).toEqual({
+      verb: "Searched for tools",
+      subject: "notebook jupyter",
+      tag: null,
+      quiet: true,
+    });
+  });
+
+  it("cleans up other servers' tool names and tags them with the server", () => {
+    expect(describeTool("mcp__browser__screenshot", null)).toEqual({
+      verb: "Screenshot",
+      subject: null,
+      tag: "browser",
+      quiet: false,
+    });
+    expect(describeTool("mcp__claude_ai_Gmail__send_message", "hello")).toEqual({
+      verb: "Send message",
+      subject: "hello",
+      tag: "claude_ai_Gmail",
+      quiet: false,
+    });
+    expect(describeTool("github.get_issue", null)).toEqual({
+      verb: "Get issue",
+      subject: null,
+      tag: "github",
+      quiet: false,
+    });
+  });
+
+  it("keeps built-in tools as a verb and what they touched", () => {
+    expect(describeTool("Read", "src/a.ts")).toEqual({
+      verb: "Read",
+      subject: "src/a.ts",
+      tag: null,
+      quiet: false,
+    });
+    expect(describeTool("TodoWrite", null)).toEqual({
+      verb: "Used",
+      subject: "TodoWrite",
+      tag: null,
+      quiet: false,
+    });
+    expect(describeTool("Bash", "ls")).toEqual({
+      verb: "Used",
+      subject: "ls",
+      tag: "Bash",
+      quiet: false,
+    });
+  });
+});
+
+describe("describeToolInProgress", () => {
+  it("reads a running tool in the present tense", () => {
+    expect(describeToolInProgress("mcp__mergetray__update_review_comment", null)).toBe(
+      "Updating a review comment",
+    );
+    expect(describeToolInProgress("mergetray.add_context_comment", null)).toBe(
+      "Commenting on the context doc",
+    );
+    expect(describeToolInProgress("ToolSearch", "select:mcp__mergetray__edit_context")).toBe(
+      "Loading tools edit_context",
+    );
+    expect(describeToolInProgress("ToolSearch", "notebook")).toBe("Searching for tools notebook");
+    expect(describeToolInProgress("Read", "src/a.ts")).toBe("Reading src/a.ts");
+    expect(describeToolInProgress("Bash", "ls")).toBe("Using ls");
+    expect(describeToolInProgress("TodoWrite", null)).toBe("Using TodoWrite");
+  });
+
+  it("keeps the server for other tools", () => {
+    expect(describeToolInProgress("mcp__browser__screenshot", null)).toBe(
+      "Using browser screenshot",
+    );
+    expect(describeToolInProgress("mcp__claude_ai_Gmail__send_message", "hello")).toBe(
+      "Using claude_ai_Gmail send message hello",
+    );
+    expect(describeToolInProgress("mcp__mergetray__frobnicate_widgets", null)).toBe(
+      "Using mergetray frobnicate widgets",
+    );
+  });
+});
+
+describe("describeActivity", () => {
+  it("counts MergeTray actions by what they did and leaves out loading tools", () => {
+    expect(
+      describeActivity([
+        tool("ToolSearch", "select:mcp__mergetray__update_review_comment"),
+        command("cat a"),
+        tool("mcp__mergetray__update_review_comment"),
+        tool("mcp__mergetray__update_review_comment"),
+        command("ls"),
+      ]),
+    ).toBe("Ran 2 commands, updated 2 review comments");
+    expect(describeActivity([tool("mergetray.edit_context"), tool("mergetray.edit_context")])).toBe(
+      "Edited the context doc",
+    );
+  });
+
+  it("falls back to a count when many different MergeTray tools ran", () => {
+    expect(
+      describeActivity([
+        tool("mergetray.edit_context"),
+        tool("mergetray.read_context"),
+        tool("mergetray.get_pull_request"),
+      ]),
+    ).toBe("Used 3 MergeTray tools");
+  });
+
+  it("names a group that only loaded tools", () => {
+    expect(describeActivity([tool("ToolSearch", "select:Read")])).toBe("Loaded tools");
+  });
+
+  it("still counts other tools", () => {
+    expect(describeActivity([read("a"), tool("mcp__browser__screenshot")])).toBe(
+      "Read 1 file, used 1 tool",
+    );
   });
 });

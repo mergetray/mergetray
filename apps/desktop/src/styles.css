@@ -6977,6 +6977,17 @@ button.action-summary:hover .action-chevron {
   font-size: 11px;
 }
 
+/* A verb that is the whole sentence, like "Updated a review comment". */
+.tool-verb-only {
+  color: var(--text);
+}
+
+/* Loading tools is the agent's own bookkeeping. */
+.tool-call-quiet .tool-verb,
+.tool-call-quiet .tool-detail {
+  color: var(--text-faint);
+}
+
 .tool-call-failed .tool-detail,
 .tool-call-declined .tool-detail {
   color: var(--danger);
@@ -7006,6 +7017,19 @@ button.action-summary:hover .action-chevron {
 
 .command-detail .command-output {
   border-top: 0;
+}
+
+/* The exact command, above its output, when the row leads with its description. */
+.command-text {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
 }
 
 .command-empty {

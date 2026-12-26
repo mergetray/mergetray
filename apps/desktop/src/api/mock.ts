@@ -1402,6 +1402,7 @@ function previewLocalReview(streamId: StreamId, provider: SessionProvider): Acti
         addItem(m, turnId, {
           type: "command",
           command: "pnpm test",
+          description: null,
           cwd: "/Users/demo/.mergetray/worktrees/…",
           status: "completed",
           exitCode: 0,
@@ -1513,6 +1514,7 @@ function previewAddress(
           addItem(m, turnId, {
             type: "command",
             command: "pnpm test",
+            description: null,
             cwd: "/Users/demo/.mergetray/worktrees/…",
             status: "completed",
             exitCode: 0,
@@ -1730,8 +1732,27 @@ function runTurn(m: MockSession, text: string) {
       detail: "checkout(",
     });
     addItem(m, turnId, {
+      type: "tool_call",
+      name: "ToolSearch",
+      status: "completed",
+      detail: "select:mcp__mergetray__read_context,mcp__browser__screenshot",
+    });
+    addItem(m, turnId, {
+      type: "tool_call",
+      name: "mcp__mergetray__read_context",
+      status: "completed",
+      detail: null,
+    });
+    addItem(m, turnId, {
+      type: "tool_call",
+      name: "mcp__browser__screenshot",
+      status: "completed",
+      detail: null,
+    });
+    addItem(m, turnId, {
       type: "command",
       command: "rg -n checkout src",
+      description: "Find where checkout is called",
       cwd: "/Users/demo/.mergetray/worktrees/…",
       status: "completed",
       exitCode: 0,
@@ -1806,6 +1827,7 @@ function finishEditedTurn(
   addItem(m, turnId, {
     type: "command",
     command: "pnpm test",
+    description: "Run the tests",
     cwd: "/Users/demo/.mergetray/worktrees/…",
     status: "completed",
     exitCode: 0,
@@ -5751,6 +5773,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         addItem(m, approval.turnId, {
           type: "command",
           command: approval.request.command ?? "",
+          description: null,
           cwd: approval.request.cwd ?? "",
           status: accepted ? "completed" : "declined",
           exitCode: accepted ? 0 : null,
@@ -7101,6 +7124,7 @@ function seedHomepagePullRequest(
             addItem(m, turnId, {
               type: "command",
               command: "./scripts/check.sh --lane desktop",
+              description: null,
               cwd: "/Users/demo/.mergetray/worktrees/mergetray-mergetray/homepage-updates",
               status: "completed",
               exitCode: 0,
@@ -7512,6 +7536,7 @@ function seedHomepage(create: (title: string, intent: string, parentId: string |
           addItem(m, turnId, {
             type: "command",
             command: "./scripts/check.sh --lane website",
+            description: null,
             cwd,
             status: "completed",
             exitCode: 0,
@@ -7533,6 +7558,7 @@ function seedHomepage(create: (title: string, intent: string, parentId: string |
             item: {
               type: "command",
               command: "./scripts/check.sh --lane desktop",
+              description: null,
               cwd,
               status: "in_progress",
               exitCode: null,
