@@ -19,14 +19,14 @@ use mergetray_types::sessions::{
 use mergetray_types::time::Timestamp;
 use serde_json::Value;
 
-use crate::sessions::{diffs, tools};
+use crate::{diffs, tools};
 
 /// Command output kept in the transcript, from the end.
 const OUTPUT_LIMIT: usize = 4000;
 
 /// What one line means for the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Observation {
+pub enum Observation {
     /// Claude is running a turn in this conversation, with this model.
     Started {
         conversation_id: String,
@@ -74,7 +74,7 @@ struct PendingTool {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Normalizer {
+pub struct Normalizer {
     /// The session's worktree, so changed paths read relative to it.
     cwd: String,
     usage: HashMap<String, TokenCounts>,
@@ -98,18 +98,18 @@ fn number(value: &Value, key: &str) -> i64 {
 }
 
 impl Normalizer {
-    pub(crate) fn new(cwd: &str) -> Self {
+    pub fn new(cwd: &str) -> Self {
         Self {
             cwd: cwd.to_owned(),
             ..Self::default()
         }
     }
 
-    pub(crate) fn baseline(&mut self, model_usage: &Value) {
+    pub fn baseline(&mut self, model_usage: &Value) {
         self.usage = Self::model_usage(Some(model_usage));
     }
 
-    pub(crate) fn observe(&mut self, message: &Value) -> Vec<Observation> {
+    pub fn observe(&mut self, message: &Value) -> Vec<Observation> {
         // Keep child transcripts out of the parent answer, but show their tool activity.
         if let Some(parent) = text(message, "/parent_tool_use_id") {
             return self.child_activity(parent, message).into_iter().collect();
@@ -441,7 +441,7 @@ impl Normalizer {
     }
 
     /// A process exit or turn result ends tools that never reported a result.
-    pub(crate) fn finish_pending_tools(&mut self) -> Vec<Observation> {
+    pub fn finish_pending_tools(&mut self) -> Vec<Observation> {
         let mut observations = Vec::new();
         // Tools that never got a result didn't finish.
         let unfinished: Vec<(String, PendingTool)> = self.tools.drain().collect();
@@ -690,7 +690,7 @@ fn edit_diff(name: &str, input: &Value) -> String {
 }
 
 /// The last `limit` bytes of `text`, cut at a character boundary.
-pub(crate) fn tail(text: &str, limit: usize) -> (String, bool) {
+pub fn tail(text: &str, limit: usize) -> (String, bool) {
     if text.len() <= limit {
         return (text.to_owned(), false);
     }

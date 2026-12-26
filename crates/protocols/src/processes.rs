@@ -24,7 +24,7 @@ use mergetray_tools::process::{kill_group, spawn_group};
 use mergetray_types::ids::SessionId;
 
 /// What the registry needs to know about a supervised process.
-pub(crate) trait Supervised {
+pub trait Supervised {
     fn session_id(&self) -> SessionId;
     /// Distinguishes this process from later ones for the same session.
     fn generation(&self) -> u64;
@@ -36,7 +36,7 @@ pub(crate) trait Supervised {
 }
 
 #[derive(Debug)]
-pub(crate) struct Processes<P> {
+pub struct Processes<P> {
     running: Mutex<HashMap<SessionId, Arc<P>>>,
     generations: AtomicU64,
 }
@@ -51,14 +51,14 @@ impl<P> Default for Processes<P> {
 }
 
 impl<P: Supervised> Processes<P> {
-    pub(crate) fn next_generation(&self) -> u64 {
+    pub fn next_generation(&self) -> u64 {
         self.generations
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1)
     }
 
     /// The session's process, if it's still running and wasn't told to stop.
-    pub(crate) fn running(&self, session_id: SessionId) -> Option<Arc<P>> {
+    pub fn running(&self, session_id: SessionId) -> Option<Arc<P>> {
         self.running.lock().ok().and_then(|running| {
             running
                 .get(&session_id)
@@ -68,7 +68,7 @@ impl<P: Supervised> Processes<P> {
     }
 
     /// Currently alive, unstopped sessions and their process generation.
-    pub(crate) fn running_entries(&self) -> Vec<(SessionId, u64)> {
+    pub fn running_entries(&self) -> Vec<(SessionId, u64)> {
         self.running.lock().map_or_default(|running| {
             running
                 .values()
@@ -79,7 +79,7 @@ impl<P: Supervised> Processes<P> {
     }
 
     /// The reader can still have output to deliver after the leader exits.
-    pub(crate) fn accepts_output(&self, process: &P) -> bool {
+    pub fn accepts_output(&self, process: &P) -> bool {
         self.running.lock().is_ok_and(|running| {
             running.get(&process.session_id()).is_some_and(|current| {
                 current.generation() == process.generation() && !current.was_stopped()
@@ -87,7 +87,7 @@ impl<P: Supervised> Processes<P> {
         })
     }
 
-    pub(crate) fn insert(&self, process: Arc<P>) {
+    pub fn insert(&self, process: Arc<P>) {
         if let Ok(mut running) = self.running.lock() {
             let _previous = running.insert(process.session_id(), process);
         }
@@ -95,7 +95,7 @@ impl<P: Supervised> Processes<P> {
 
     /// Forgets a process that exited, unless a newer one replaced it.
     /// Returns whether it was the session's current process.
-    pub(crate) fn exited(&self, process: &P) -> bool {
+    pub fn exited(&self, process: &P) -> bool {
         let Ok(mut running) = self.running.lock() else {
             return false;
         };
@@ -109,7 +109,7 @@ impl<P: Supervised> Processes<P> {
     }
 
     /// Removes ownership before stopping, so its late exit cannot affect a replacement.
-    pub(crate) fn remove(&self, session_id: SessionId) {
+    pub fn remove(&self, session_id: SessionId) {
         let process = self
             .running
             .lock()
@@ -121,7 +121,7 @@ impl<P: Supervised> Processes<P> {
     }
 
     /// Removes ownership before stopping, only if `generation` is still the session's process.
-    pub(crate) fn remove_if_generation(&self, session_id: SessionId, generation: u64) -> bool {
+    pub fn remove_if_generation(&self, session_id: SessionId, generation: u64) -> bool {
         let process = self.running.lock().ok().and_then(|mut running| {
             let matches = running
                 .get(&session_id)
@@ -137,7 +137,7 @@ impl<P: Supervised> Processes<P> {
     }
 
     /// Stops the session's process, if one runs; false if none was running.
-    pub(crate) fn stop(&self, session_id: SessionId) -> bool {
+    pub fn stop(&self, session_id: SessionId) -> bool {
         match self.running(session_id) {
             Some(process) => {
                 process.stop();
@@ -147,7 +147,7 @@ impl<P: Supervised> Processes<P> {
         }
     }
 
-    pub(crate) fn stop_all(&self) {
+    pub fn stop_all(&self) {
         let all: Vec<Arc<P>> = self
             .running
             .lock()
@@ -159,20 +159,21 @@ impl<P: Supervised> Processes<P> {
 }
 
 /// Launch settings shared by the headless JSONL providers.
-pub(crate) struct Spawn<'a> {
-    pub(crate) exe: &'a Path,
-    pub(crate) args: Vec<String>,
-    pub(crate) cwd: Option<&'a Path>,
-    pub(crate) env: Vec<(&'static str, String)>,
+#[derive(Debug)]
+pub struct Spawn<'a> {
+    pub exe: &'a Path,
+    pub args: Vec<String>,
+    pub cwd: Option<&'a Path>,
+    pub env: Vec<(&'static str, String)>,
 }
 
 #[derive(Debug)]
-pub(crate) enum Incoming {
+pub enum Incoming {
     Message(Value),
     Closed { reason: String },
 }
 
-pub(crate) struct JsonlChild {
+pub struct JsonlChild {
     stdin: Mutex<ChildStdin>,
     pid: Pid,
     child: Mutex<Option<Child>>,
@@ -184,11 +185,17 @@ pub(crate) struct JsonlChild {
     name: &'static str,
 }
 
+impl std::fmt::Debug for JsonlChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonlChild")
+            .field("name", &self.name)
+            .field("alive", &self.is_alive())
+            .finish_non_exhaustive()
+    }
+}
+
 impl JsonlChild {
-    pub(crate) fn spawn(
-        spawn: &Spawn<'_>,
-        name: &'static str,
-    ) -> Result<(Self, ChildStdout), String> {
+    pub fn spawn(spawn: &Spawn<'_>, name: &'static str) -> Result<(Self, ChildStdout), String> {
         let mut command = Command::new(spawn.exe);
         let _command = command
             .args(&spawn.args)
@@ -240,7 +247,7 @@ impl JsonlChild {
         ))
     }
 
-    pub(crate) fn listen<P: Send + Sync + 'static>(
+    pub fn listen<P: Send + Sync + 'static>(
         process: &Arc<P>,
         stdout: ChildStdout,
         child: fn(&P) -> &Self,
@@ -270,23 +277,23 @@ impl JsonlChild {
         Ok(())
     }
 
-    pub(crate) fn pid(&self) -> Option<u32> {
+    pub fn pid(&self) -> Option<u32> {
         (!self.reaped.load(Ordering::SeqCst)).then_some(self.pid.as_raw_pid().cast_unsigned())
     }
 
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn was_stopped(&self) -> bool {
+    pub fn was_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn stderr(&self) -> String {
+    pub fn stderr(&self) -> String {
         stderr_summary(&self.stderr_tail)
     }
 
-    pub(crate) fn write<E>(
+    pub fn write<E>(
         &self,
         message: &Value,
         io: fn(String) -> E,
@@ -304,7 +311,7 @@ impl JsonlChild {
             .map_err(|error| io(error.to_string()))
     }
 
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         if let Ok(mut child) = self.child.lock()
             && let Some(child) = child.as_mut()
             && !self.stopped.swap(true, Ordering::SeqCst)
@@ -387,7 +394,7 @@ impl JsonlChild {
 /// Freeze each parent before discovering its children, so no command can spawn
 /// more work while we stop the tree. Agents' shells can have their own process
 /// groups, so killing only Claude's group would leave those commands running.
-pub(crate) fn stop_tree(pid: u32) -> std::io::Result<()> {
+pub fn stop_tree(pid: u32) -> std::io::Result<()> {
     let Some(target) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return Ok(());
     };
@@ -460,10 +467,7 @@ fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
 const STDERR_TAIL_BYTES: usize = 4096;
 
 /// Locks a mutex, reporting a poisoned one as `poisoned("internal lock poisoned")`.
-pub(crate) fn lock<T, E>(
-    mutex: &Mutex<T>,
-    poisoned: fn(String) -> E,
-) -> Result<MutexGuard<'_, T>, E> {
+pub fn lock<T, E>(mutex: &Mutex<T>, poisoned: fn(String) -> E) -> Result<MutexGuard<'_, T>, E> {
     mutex
         .lock()
         .map_err(|_poisoned| poisoned("internal lock poisoned".to_owned()))

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::sessions::processes::{Incoming as ChildEvent, JsonlChild, Spawn, lock};
+use crate::processes::{Incoming as ChildEvent, JsonlChild, Spawn, lock};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum RpcError {
@@ -32,7 +32,7 @@ pub enum RpcError {
 
 /// A message the server sent that isn't a response.
 #[derive(Debug)]
-pub(crate) enum Incoming {
+pub enum Incoming {
     Notification {
         method: String,
         params: Value,
@@ -48,14 +48,14 @@ pub(crate) enum Incoming {
     },
 }
 
-pub(crate) type IncomingHandler = Arc<dyn Fn(&RpcConnection, Incoming) + Send + Sync>;
+pub type IncomingHandler = Arc<dyn Fn(&RpcConnection, Incoming) + Send + Sync>;
 
 type Waiter = Sender<Result<Value, RpcError>>;
 
-pub(crate) struct RpcConnection {
+pub struct RpcConnection {
     /// Distinguishes this connection from later ones after a restart; server
     /// request ids are only meaningful on the connection that sent them.
-    pub(crate) generation: u64,
+    pub generation: u64,
     user_agent: Mutex<String>,
     child: JsonlChild,
     closed: Mutex<bool>,
@@ -69,8 +69,9 @@ pub(crate) struct RpcConnection {
 }
 
 /// A request written to Codex whose reply hasn't been read yet.
-pub(crate) struct Sent {
-    pub(crate) id: i64,
+#[derive(Debug)]
+pub struct Sent {
+    pub id: i64,
     method: String,
     reply: Receiver<Result<Value, RpcError>>,
 }
@@ -87,7 +88,7 @@ impl fmt::Debug for RpcConnection {
 impl RpcConnection {
     /// Starts `<exe> app-server --stdio` and the reader threads. Does not
     /// perform the `initialize` handshake; see [`RpcConnection::initialize`].
-    pub(crate) fn spawn(
+    pub fn spawn(
         exe: &Path,
         path_env: &str,
         generation: u64,
@@ -130,7 +131,7 @@ impl RpcConnection {
     }
 
     /// The protocol handshake: `initialize`, then the `initialized` notification.
-    pub(crate) fn initialize(&self, version: &str) -> Result<(), RpcError> {
+    pub fn initialize(&self, version: &str) -> Result<(), RpcError> {
         let result = self.request(
             "initialize",
             &json!({
@@ -147,18 +148,18 @@ impl RpcConnection {
         self.notify("initialized")
     }
 
-    pub(crate) fn supports_observation(&self) -> Result<bool, RpcError> {
+    pub fn supports_observation(&self) -> Result<bool, RpcError> {
         Ok(user_agent_supports_observation(&lock(
             &self.user_agent,
             RpcError::Io,
         )?))
     }
 
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.child.is_alive() && !self.child.was_stopped()
     }
 
-    pub(crate) fn wait_for_close(&self) -> Result<(), RpcError> {
+    pub fn wait_for_close(&self) -> Result<(), RpcError> {
         let closed = lock(&self.closed, RpcError::Io)?;
         let (closed, _) = self
             .close_done
@@ -173,7 +174,7 @@ impl RpcConnection {
         }
     }
 
-    pub(crate) fn request(
+    pub fn request(
         &self,
         method: &str,
         params: &Value,
@@ -183,7 +184,7 @@ impl RpcConnection {
         self.wait(sent, timeout)
     }
 
-    pub(crate) fn send(&self, method: &str, params: &Value) -> Result<Sent, RpcError> {
+    pub fn send(&self, method: &str, params: &Value) -> Result<Sent, RpcError> {
         if !self.is_alive() {
             return Err(RpcError::Closed(self.child.stderr()));
         }
@@ -201,7 +202,7 @@ impl RpcConnection {
         })
     }
 
-    pub(crate) fn wait(&self, sent: Sent, timeout: Duration) -> Result<Value, RpcError> {
+    pub fn wait(&self, sent: Sent, timeout: Duration) -> Result<Value, RpcError> {
         match sent.reply.recv_timeout(timeout) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => {
@@ -215,37 +216,32 @@ impl RpcConnection {
         }
     }
 
-    pub(crate) fn notify(&self, method: &str) -> Result<(), RpcError> {
+    pub fn notify(&self, method: &str) -> Result<(), RpcError> {
         self.write(&json!({ "method": method }))
     }
 
-    pub(crate) fn respond(&self, id: &Value, result: &Value) -> Result<(), RpcError> {
+    pub fn respond(&self, id: &Value, result: &Value) -> Result<(), RpcError> {
         self.write(&json!({ "id": id, "result": result }))
     }
 
-    pub(crate) fn respond_error(
-        &self,
-        id: &Value,
-        code: i64,
-        message: &str,
-    ) -> Result<(), RpcError> {
+    pub fn respond_error(&self, id: &Value, code: i64, message: &str) -> Result<(), RpcError> {
         self.write(&json!({ "id": id, "error": { "code": code, "message": message } }))
     }
 
-    pub(crate) fn mark_loaded(&self, thread_id: &str) {
+    pub fn mark_loaded(&self, thread_id: &str) {
         if let Ok(mut loaded) = self.loaded_threads.lock() {
             let _new = loaded.insert(thread_id.to_owned());
         }
     }
 
-    pub(crate) fn is_loaded(&self, thread_id: &str) -> bool {
+    pub fn is_loaded(&self, thread_id: &str) -> bool {
         self.loaded_threads
             .lock()
             .is_ok_and(|loaded| loaded.contains(thread_id))
     }
 
     /// How many threads are loaded on this connection.
-    pub(crate) fn loaded_count(&self) -> usize {
+    pub fn loaded_count(&self) -> usize {
         self.loaded_threads
             .lock()
             .map_or_default(|loaded| loaded.len())
@@ -257,7 +253,7 @@ impl RpcConnection {
     /// with its own MCP servers; unloading keeps it under its open-file limit.
     /// The next turn resumes the thread. Doesn't wait for the reply, because
     /// this runs on the reader thread; see [`RpcConnection::settle_unload`].
-    pub(crate) fn unload(&self, thread_id: &str) {
+    pub fn unload(&self, thread_id: &str) {
         let Ok(mut loaded) = self.loaded_threads.lock() else {
             return;
         };
@@ -280,7 +276,7 @@ impl RpcConnection {
     }
 
     /// Waits for an unsubscribe still in flight, so a resume can't overtake it.
-    pub(crate) fn settle_unload(&self, thread_id: &str, timeout: Duration) {
+    pub fn settle_unload(&self, thread_id: &str, timeout: Duration) {
         let sent = self
             .unloading
             .lock()
@@ -294,7 +290,7 @@ impl RpcConnection {
     }
 
     /// Codex unloaded a thread; the next turn has to resume it.
-    pub(crate) fn forget(&self, thread_id: &str) {
+    pub fn forget(&self, thread_id: &str) {
         if let Ok(mut loaded) = self.loaded_threads.lock() {
             let _removed = loaded.remove(thread_id);
         }
@@ -305,12 +301,12 @@ impl RpcConnection {
     }
 
     /// The server's process id, while it runs.
-    pub(crate) fn pid(&self) -> Option<u32> {
+    pub fn pid(&self) -> Option<u32> {
         self.child.pid()
     }
 
     /// Stops the server process. The reader then reports `Closed`.
-    pub(crate) fn kill(&self) {
+    pub fn kill(&self) {
         self.child.stop();
     }
 

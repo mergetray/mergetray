@@ -5,7 +5,7 @@ use mergetray_types::sessions::{
 };
 use serde_json::Value;
 
-use crate::sessions::{diffs, tools};
+use crate::{diffs, tools};
 
 /// Keep at most this much command output per item (the end, where errors are).
 const MAX_OUTPUT_CHARS: usize = 8_000;
@@ -18,7 +18,7 @@ fn text(value: &Value, key: &str) -> String {
         .to_owned()
 }
 
-pub(crate) fn item_status(value: Option<&Value>) -> ItemStatus {
+pub fn item_status(value: Option<&Value>) -> ItemStatus {
     match value.and_then(Value::as_str) {
         Some("completed") => ItemStatus::Completed,
         Some("failed") => ItemStatus::Failed,
@@ -27,7 +27,7 @@ pub(crate) fn item_status(value: Option<&Value>) -> ItemStatus {
     }
 }
 
-pub(crate) fn turn_status(value: Option<&Value>) -> TurnStatus {
+pub fn turn_status(value: Option<&Value>) -> TurnStatus {
     match value.and_then(Value::as_str) {
         Some("completed") => TurnStatus::Completed,
         Some("interrupted") => TurnStatus::Interrupted,
@@ -40,7 +40,7 @@ pub(crate) fn turn_status(value: Option<&Value>) -> TurnStatus {
 /// reads like a bad API key even for a `ChatGPT` sign-in; it's usually a token
 /// that expired, or that another Codex app sharing `~/.codex/auth.json`
 /// renewed, and Codex renews it on its own.
-pub(crate) fn turn_error(turn: &Value) -> Option<String> {
+pub fn turn_error(turn: &Value) -> Option<String> {
     let error = turn.pointer("/turn/error")?;
     let message = error.get("message").and_then(Value::as_str)?;
     if error.get("codexErrorInfo").and_then(Value::as_str) == Some("unauthorized") {
@@ -70,7 +70,7 @@ fn tail(text: &str, max: usize) -> (String, bool) {
 
 /// Converts a Codex `ThreadItem` into a [`SessionItem`]. Returns the item id and
 /// the item, or `None` for kinds MergeTray doesn't keep.
-pub(crate) fn normalize(item: &Value) -> Option<(String, SessionItem)> {
+pub fn normalize(item: &Value) -> Option<(String, SessionItem)> {
     let id = item.get("id").and_then(Value::as_str)?.to_owned();
     let normalized = match item.get("type").and_then(Value::as_str)? {
         "userMessage" => {

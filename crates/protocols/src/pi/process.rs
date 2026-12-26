@@ -18,8 +18,8 @@ use std::time::Duration;
 use mergetray_types::ids::SessionId;
 use serde_json::{Value, json};
 
-pub(crate) use crate::sessions::processes::{Incoming, Spawn};
-use crate::sessions::processes::{JsonlChild, Supervised, lock};
+pub use crate::processes::{Incoming, Spawn};
+use crate::processes::{JsonlChild, Supervised, lock};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PiError {
@@ -34,14 +34,14 @@ pub enum PiError {
     Timeout(String),
 }
 
-pub(crate) type IncomingHandler = Arc<dyn Fn(&PiProcess, Incoming) + Send + Sync>;
+pub type IncomingHandler = Arc<dyn Fn(&PiProcess, Incoming) + Send + Sync>;
 
 type Waiters = HashMap<String, SyncSender<Result<Value, PiError>>>;
 
-pub(crate) struct PiProcess {
-    pub(crate) session_id: SessionId,
+pub struct PiProcess {
+    pub session_id: SessionId,
     /// Distinguishes this process from later ones for the same session.
-    pub(crate) generation: u64,
+    pub generation: u64,
     child: JsonlChild,
     /// Commands waiting for their response, by id.
     waiting: Mutex<Waiters>,
@@ -84,7 +84,7 @@ impl Supervised for PiProcess {
 
 impl PiProcess {
     /// Starts the process and its reader threads.
-    pub(crate) fn spawn(
+    pub fn spawn(
         spawn: &Spawn<'_>,
         session_id: SessionId,
         generation: u64,
@@ -119,23 +119,23 @@ impl PiProcess {
     }
 
     /// Returns the process's result schema on the first turn only.
-    pub(crate) fn take_result_schema(&self) -> Option<&str> {
+    pub fn take_result_schema(&self) -> Option<&str> {
         let first = !self.started_prompt.swap(true, Ordering::SeqCst);
         first.then_some(self.result_schema.as_deref()).flatten()
     }
 
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.child.is_alive()
     }
 
     /// Whether MergeTray stopped the process (rather than it exiting).
-    pub(crate) fn was_stopped(&self) -> bool {
+    pub fn was_stopped(&self) -> bool {
         self.child.was_stopped()
     }
 
     /// Sends a command and waits for its response's `data` (`null` if none).
     /// Pi's error, if it refuses, is returned as [`PiError::Refused`].
-    pub(crate) fn request(&self, mut command: Value, timeout: Duration) -> Result<Value, PiError> {
+    pub fn request(&self, mut command: Value, timeout: Duration) -> Result<Value, PiError> {
         let id = format!(
             "mergetray-{}",
             self.next_id
@@ -179,7 +179,7 @@ impl PiProcess {
     }
 
     /// Answers an extension UI request.
-    pub(crate) fn respond_ui(&self, request_id: &Value, answer: &Value) -> Result<(), PiError> {
+    pub fn respond_ui(&self, request_id: &Value, answer: &Value) -> Result<(), PiError> {
         let mut response = json!({ "type": "extension_ui_response", "id": request_id });
         if let (Value::Object(map), Value::Object(answer)) = (&mut response, answer) {
             map.extend(answer.clone());
@@ -188,7 +188,7 @@ impl PiProcess {
     }
 
     /// Stops the process on purpose. The reader then reports `Closed`.
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         self.child.stop();
     }
 

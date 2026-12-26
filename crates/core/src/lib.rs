@@ -8,9 +8,7 @@
 compile_error!("mergetray-core currently supports macOS and Linux only.");
 
 pub mod actions;
-mod claude;
 pub mod code_reviews;
-mod codex;
 pub mod context;
 pub mod context_comments;
 mod context_images;
@@ -28,7 +26,6 @@ pub mod metrics;
 mod naming;
 pub mod notifications;
 pub mod page_styles;
-mod pi;
 mod policy;
 pub mod previews;
 pub mod prompts;
@@ -59,6 +56,7 @@ mod workspace;
 pub mod worktrees;
 
 pub use db::legacy::{LegacyDataMigration, migrate_legacy_data_dir};
+pub use mergetray_protocols::{claude, codex, pi};
 pub use mergetray_tools as tools;
 pub use mergetray_tools::fs_security;
 #[cfg(any(test, feature = "test-fakes"))]

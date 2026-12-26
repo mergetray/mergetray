@@ -55,6 +55,7 @@ glob = "0.3.4"
 hmac = "0.13.0"
 jiff = "1.1.1"
 jsonschema = { version = "0.66.1", default-features = false }
+mergetray-protocols = { path = "../protocols" }
 mergetray-tools = { path = "../tools" }
 mergetray-types = { path = "../types" }
 portable-pty = "0.9.0"
@@ -71,7 +72,6 @@ thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional = true }
 tokio = { version = "1.54.1", features = ["rt", "signal", "sync", "macros"], optional = true }
-toml = "1.1.6"
 ts-rs = { version = "12.0.1", features = ["uuid-impl", "serde-json-impl", "no-serde-warnings"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 url = "2.5.9"
@@ -80,10 +80,6 @@ uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["socket", "user"] }
 rustix = { version = "1.1.6", features = ["event", "process", "system"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-errno = "0.3.15"
-libproc = "0.15.0"
 
 [dev-dependencies]
 # Tests build and exercise the headless executable and scripted fake providers.

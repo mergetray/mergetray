@@ -7,8 +7,8 @@
 //! Permission prompts go to MergeTray over stdio and wait for a person in
 //! the session's approval controls.
 
-pub(crate) mod process;
-pub(crate) mod stream;
+pub mod process;
+pub mod stream;
 
 use std::path::Path;
 
@@ -19,7 +19,7 @@ use self::process::ClaudeProcess;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct ClaudeProtocolError(pub(crate) String);
+pub struct ClaudeProtocolError(pub String);
 
 impl ClaudeProtocolError {
     fn invalid(message: impl Into<String>) -> Self {
@@ -29,17 +29,17 @@ impl ClaudeProtocolError {
 
 /// Session fields needed to construct a `claude` CLI invocation.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LaunchOptions<'a> {
-    pub(crate) provider_thread_id: &'a str,
-    pub(crate) model: Option<&'a str>,
-    pub(crate) reasoning_effort: Option<&'a str>,
-    pub(crate) approval_level: Option<ApprovalLevel>,
-    pub(crate) execution_policy: &'a ExecutionPolicy,
-    pub(crate) result_schema: Option<&'a Value>,
+pub struct LaunchOptions<'a> {
+    pub provider_thread_id: &'a str,
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub approval_level: Option<ApprovalLevel>,
+    pub execution_policy: &'a ExecutionPolicy,
+    pub result_schema: Option<&'a Value>,
 }
 
 /// Headless Claude does not ask whether to trust the working directory.
-pub(crate) fn project_config_flags(trusted: bool) -> &'static [&'static str] {
+pub fn project_config_flags(trusted: bool) -> &'static [&'static str] {
     if trusted {
         &[]
     } else {
@@ -75,7 +75,7 @@ fn permission_mode(options: &LaunchOptions<'_>) -> &'static str {
 
 /// How a process continues the session's conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Launch {
+pub enum Launch {
     /// A new conversation with MergeTray's id and the brief.
     Start,
     /// The same conversation again. Claude keeps the brief it started with.
@@ -83,7 +83,7 @@ pub(crate) enum Launch {
 }
 
 /// Arguments for `claude` in stream-json mode.
-pub(crate) fn arguments(
+pub fn arguments(
     options: &LaunchOptions<'_>,
     launch: Launch,
     brief: Option<&Path>,
@@ -162,7 +162,7 @@ pub(crate) fn arguments(
 }
 
 /// Claude's SDK control protocol uses the original input when allowing a tool.
-pub(crate) fn permission_response(
+pub fn permission_response(
     request: &Value,
     decision: ApprovalDecision,
 ) -> Result<Value, ClaudeProtocolError> {
@@ -184,7 +184,7 @@ pub(crate) fn permission_response(
 /// keys answers by question text, so the text is the id, and two questions
 /// with the same text can't both be answered; it always accepts a typed answer
 /// besides the options.
-pub(crate) fn questions(request: &Value) -> Result<Value, ClaudeProtocolError> {
+pub fn questions(request: &Value) -> Result<Value, ClaudeProtocolError> {
     let questions = request
         .pointer("/input/questions")
         .and_then(Value::as_array)
@@ -232,7 +232,7 @@ pub(crate) fn questions(request: &Value) -> Result<Value, ClaudeProtocolError> {
 /// Answers `AskUserQuestion`: allow it with the answers added to its input.
 /// Answers are strings, so several choices are joined with ", "; the
 /// `ask-user-question-multi-select` recording shows the model reads them.
-pub(crate) fn question_response(
+pub fn question_response(
     request: &Value,
     answers: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<Value, ClaudeProtocolError> {
@@ -250,7 +250,7 @@ pub(crate) fn question_response(
 }
 
 /// The running process of each headless Claude Code session.
-pub(crate) type ClaudeProcesses = crate::sessions::processes::Processes<ClaudeProcess>;
+pub type ClaudeProcesses = crate::processes::Processes<ClaudeProcess>;
 
 #[cfg(test)]
 mod tests {

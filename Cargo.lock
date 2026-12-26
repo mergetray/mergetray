@@ -2392,13 +2392,12 @@ name = "mergetray-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "errno",
  "glob",
  "hmac",
  "jiff",
  "jsonschema",
- "libproc",
  "mergetray-core",
+ "mergetray-protocols",
  "mergetray-tools",
  "mergetray-types",
  "nix 0.32.0",
@@ -2415,7 +2414,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml",
  "tracing",
  "tracing-subscriber",
  "ts-rs",
@@ -2446,6 +2444,23 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "mergetray-protocols"
+version = "0.1.0"
+dependencies = [
+ "errno",
+ "libproc",
+ "mergetray-tools",
+ "mergetray-types",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
  "uuid",
 ]
 

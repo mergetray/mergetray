@@ -10,7 +10,7 @@ const DIFF_LIMIT: usize = 20_000;
 
 /// Added and removed line counts from unified diff text. File headers
 /// (`---`/`+++` before the first hunk) and hunk markers are not counted.
-pub(crate) fn counts(diff: &str) -> (u32, u32) {
+pub fn counts(diff: &str) -> (u32, u32) {
     let mut additions = 0_u32;
     let mut deletions = 0_u32;
     let has_hunks = diff.lines().any(|line| line.starts_with("@@"));
@@ -33,7 +33,7 @@ pub(crate) fn counts(diff: &str) -> (u32, u32) {
 }
 
 /// The diff kept in the transcript: empty becomes none, long is cut on a line.
-pub(crate) fn keep(diff: &str) -> Option<String> {
+pub fn keep(diff: &str) -> Option<String> {
     if diff.trim().is_empty() {
         return None;
     }
@@ -52,7 +52,7 @@ pub(crate) fn keep(diff: &str) -> Option<String> {
 }
 
 /// A diff that replaces `old` with `new` (no hunk header: positions are unknown).
-pub(crate) fn replacement(old: &str, new: &str) -> String {
+pub fn replacement(old: &str, new: &str) -> String {
     let mut diff = String::new();
     for line in old.lines() {
         diff.push('-');
@@ -69,7 +69,7 @@ pub(crate) fn replacement(old: &str, new: &str) -> String {
 
 /// A diff from Claude Code's `structuredPatch`: hunks with `oldStart`,
 /// `oldLines`, `newStart`, `newLines`, and prefixed `lines`.
-pub(crate) fn from_hunks(patch: &Value) -> Option<String> {
+pub fn from_hunks(patch: &Value) -> Option<String> {
     let hunks = patch.as_array()?;
     if hunks.is_empty() {
         return None;

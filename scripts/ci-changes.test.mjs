@@ -56,6 +56,7 @@ test("pure core Rust sources run only the Linux rust-core lane", () => {
   for (const file of [
     "crates/types/src/lib.rs",
     "crates/tools/src/lib.rs",
+    "crates/protocols/src/lib.rs",
     "crates/core/src/lib.rs",
     "crates/core/tests/core/main.rs",
   ]) {
@@ -153,6 +154,7 @@ test("dependency manifests run the licenses lane and the notice tests with the l
     "Cargo.toml",
     "crates/types/Cargo.toml",
     "crates/tools/Cargo.toml",
+    "crates/protocols/Cargo.toml",
     "crates/core/Cargo.toml",
   ]) {
     assert.deepEqual(
