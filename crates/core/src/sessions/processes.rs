@@ -20,8 +20,8 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::ids::SessionId;
-use crate::tools::process::{kill_group, spawn_group};
+use mergetray_tools::process::{kill_group, spawn_group};
+use mergetray_types::ids::SessionId;
 
 /// What the registry needs to know about a supervised process.
 pub(crate) trait Supervised {
@@ -198,7 +198,7 @@ impl JsonlChild {
         if let Some(cwd) = spawn.cwd {
             let _command = command.current_dir(cwd);
         }
-        for key in crate::tools::env::child_env_removals() {
+        for key in mergetray_tools::env::child_env_removals() {
             let _command = command.env_remove(key);
         }
         let _command = command.envs(spawn.env.iter().map(|(key, value)| (key, value)));

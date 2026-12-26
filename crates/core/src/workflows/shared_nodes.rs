@@ -311,8 +311,8 @@ fn check_settings(settings: &mut SharedNodeSettings) -> Result<(), CoreError> {
         ));
     }
     let effective_provider = settings.provider.unwrap_or(SessionProvider::Codex);
-    settings.execution_policy.validate(effective_provider)?;
-    crate::sessions::ApprovalLevel::validate(
+    crate::sessions::policy::validate(&settings.execution_policy, effective_provider)?;
+    crate::sessions::approval_level::validate(
         settings.approval_level,
         effective_provider,
         &settings.execution_policy,

@@ -12,11 +12,31 @@ pub(crate) mod stream;
 
 use std::path::Path;
 
+use mergetray_types::sessions::{ApprovalDecision, ApprovalLevel, ExecutionPolicy};
 use serde_json::{Value, json};
 
 use self::process::ClaudeProcess;
-use crate::error::CoreError;
-use crate::sessions::{ApprovalDecision, ExecutionPolicy, Session};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ClaudeProtocolError(pub(crate) String);
+
+impl ClaudeProtocolError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Session fields needed to construct a `claude` CLI invocation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LaunchOptions<'a> {
+    pub(crate) provider_thread_id: &'a str,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) reasoning_effort: Option<&'a str>,
+    pub(crate) approval_level: Option<ApprovalLevel>,
+    pub(crate) execution_policy: &'a ExecutionPolicy,
+    pub(crate) result_schema: Option<&'a Value>,
+}
 
 /// Headless Claude does not ask whether to trust the working directory.
 pub(crate) fn project_config_flags(trusted: bool) -> &'static [&'static str] {
@@ -27,12 +47,11 @@ pub(crate) fn project_config_flags(trusted: bool) -> &'static [&'static str] {
     }
 }
 
-fn permission_mode(session: &Session) -> &'static str {
-    use crate::sessions::ApprovalLevel;
-    if session.execution_policy == ExecutionPolicy::WorktreeOnly {
+fn permission_mode(options: &LaunchOptions<'_>) -> &'static str {
+    if *options.execution_policy == ExecutionPolicy::WorktreeOnly {
         return "default";
     }
-    let Some(level) = session.approval_level else {
+    let Some(level) = options.approval_level else {
         return "auto";
     };
     match level {
@@ -65,13 +84,13 @@ pub(crate) enum Launch {
 
 /// Arguments for `claude` in stream-json mode.
 pub(crate) fn arguments(
-    session: &Session,
+    options: &LaunchOptions<'_>,
     launch: Launch,
     brief: Option<&Path>,
     mcp: Option<&Path>,
     trusted: bool,
 ) -> Vec<String> {
-    let automatic = session.execution_policy == ExecutionPolicy::WorktreeOnly;
+    let automatic = *options.execution_policy == ExecutionPolicy::WorktreeOnly;
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -81,7 +100,7 @@ pub(crate) fn arguments(
         "--verbose",
         "--include-partial-messages",
         "--permission-mode",
-        permission_mode(session),
+        permission_mode(options),
         // Not `--permission-prompts host`: it's the default where the flag
         // exists, and older Claude Code exits on the unknown option.
         "--permission-prompt-tool",
@@ -110,20 +129,16 @@ pub(crate) fn arguments(
     }
     match launch {
         Launch::Start => {
-            if let Some(schema) = session
-                .task
-                .as_ref()
-                .and_then(crate::prompts::AgentTask::result_schema)
-            {
+            if let Some(schema) = options.result_schema {
                 args.push("--json-schema".to_owned());
                 args.push(schema.to_string());
             }
             args.push("--session-id".to_owned());
-            args.push(session.provider_thread_id.clone());
+            args.push(options.provider_thread_id.to_owned());
         }
         Launch::Resume => {
             args.push("--resume".to_owned());
-            args.push(session.provider_thread_id.clone());
+            args.push(options.provider_thread_id.to_owned());
         }
     }
     if let Some(brief) = brief {
@@ -131,13 +146,13 @@ pub(crate) fn arguments(
         args.push(brief.display().to_string());
     }
     // Chosen at start, then what Claude reported, so a resume keeps the model.
-    if let Some(model) = &session.model {
+    if let Some(model) = options.model {
         args.push("--model".to_owned());
-        args.push(model.clone());
+        args.push(model.to_owned());
     }
-    if let Some(effort) = &session.reasoning_effort {
+    if let Some(effort) = options.reasoning_effort {
         args.push("--effort".to_owned());
-        args.push(effort.clone());
+        args.push(effort.to_owned());
     }
     if let Some(mcp) = mcp {
         args.push("--mcp-config".to_owned());
@@ -150,18 +165,18 @@ pub(crate) fn arguments(
 pub(crate) fn permission_response(
     request: &Value,
     decision: ApprovalDecision,
-) -> Result<Value, CoreError> {
+) -> Result<Value, ClaudeProtocolError> {
     if decision == ApprovalDecision::Decline {
         return Ok(json!({ "behavior": "deny", "message": "The person declined this request." }));
     }
     if decision == ApprovalDecision::AcceptForSession {
-        return Err(CoreError::invalid(
+        return Err(ClaudeProtocolError::invalid(
             "Claude Code supports approval for one request at a time.",
         ));
     }
     let input = request
         .get("input")
-        .ok_or_else(|| CoreError::invalid("Claude Code omitted the tool input."))?;
+        .ok_or_else(|| ClaudeProtocolError::invalid("Claude Code omitted the tool input."))?;
     Ok(json!({ "behavior": "allow", "updatedInput": input }))
 }
 
@@ -169,12 +184,14 @@ pub(crate) fn permission_response(
 /// keys answers by question text, so the text is the id, and two questions
 /// with the same text can't both be answered; it always accepts a typed answer
 /// besides the options.
-pub(crate) fn questions(request: &Value) -> Result<Value, CoreError> {
+pub(crate) fn questions(request: &Value) -> Result<Value, ClaudeProtocolError> {
     let questions = request
         .pointer("/input/questions")
         .and_then(Value::as_array)
         .filter(|questions| !questions.is_empty())
-        .ok_or_else(|| CoreError::invalid("Claude Code asked a question without questions."))?;
+        .ok_or_else(|| {
+            ClaudeProtocolError::invalid("Claude Code asked a question without questions.")
+        })?;
     let mut seen = std::collections::HashSet::new();
     questions
         .iter()
@@ -182,9 +199,11 @@ pub(crate) fn questions(request: &Value) -> Result<Value, CoreError> {
             let text = question
                 .get("question")
                 .and_then(Value::as_str)
-                .ok_or_else(|| CoreError::invalid("Claude Code asked a question without text."))?;
+                .ok_or_else(|| {
+                    ClaudeProtocolError::invalid("Claude Code asked a question without text.")
+                })?;
             if !seen.insert(text) {
-                return Err(CoreError::invalid(format!(
+                return Err(ClaudeProtocolError::invalid(format!(
                     "Claude Code asked the same question twice: \"{text}\". Ask each question once."
                 )));
             }
@@ -206,7 +225,7 @@ pub(crate) fn questions(request: &Value) -> Result<Value, CoreError> {
                 }),
             }))
         })
-        .collect::<Result<Vec<_>, CoreError>>()
+        .collect::<Result<Vec<_>, ClaudeProtocolError>>()
         .map(Value::from)
 }
 
@@ -216,12 +235,12 @@ pub(crate) fn questions(request: &Value) -> Result<Value, CoreError> {
 pub(crate) fn question_response(
     request: &Value,
     answers: &std::collections::BTreeMap<String, Vec<String>>,
-) -> Result<Value, CoreError> {
+) -> Result<Value, ClaudeProtocolError> {
     let mut input = request
         .get("input")
         .and_then(Value::as_object)
         .cloned()
-        .ok_or_else(|| CoreError::invalid("Claude Code omitted the tool input."))?;
+        .ok_or_else(|| ClaudeProtocolError::invalid("Claude Code omitted the tool input."))?;
     let answers = answers
         .iter()
         .map(|(question, answer)| (question.clone(), Value::from(answer.join(", "))))
@@ -236,35 +255,19 @@ pub(crate) type ClaudeProcesses = crate::sessions::processes::Processes<ClaudePr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::SessionId;
-    use crate::sessions::{SessionProvider, SessionState};
-    use crate::time::Timestamp;
 
     #[test]
     fn worktree_only_uses_strict_mcp_config_even_when_trusted() {
-        let session = Session {
-            approval_level: None,
-            execution_policy: ExecutionPolicy::WorktreeOnly,
-            id: SessionId::generate(),
-            stream_id: crate::ids::StreamId::generate(),
-            environment_id: crate::ids::EnvironmentId::generate(),
-            provider: SessionProvider::ClaudeCode,
-            provider_thread_id: "c0ffee".to_owned(),
-            title: "Review".to_owned(),
-            brief: "The brief".to_owned(),
-            state: SessionState::Starting,
-            state_detail: None,
-            current_turn_id: None,
+        let options = LaunchOptions {
+            provider_thread_id: "c0ffee",
             model: None,
             reasoning_effort: None,
-            reviewed_turn_id: None,
-            ended_at: None,
-            task: None,
-            created_at: Timestamp::from_millis(0),
-            updated_at: Timestamp::from_millis(0),
+            approval_level: None,
+            execution_policy: &ExecutionPolicy::WorktreeOnly,
+            result_schema: None,
         };
         let trusted = arguments(
-            &session,
+            &options,
             Launch::Start,
             Some(Path::new("/brief")),
             Some(Path::new("/mcp.json")),
@@ -289,7 +292,7 @@ mod tests {
             Some(&json!(["Read", "Glob", "Grep", "Edit", "Write"]))
         );
         let untrusted = arguments(
-            &session,
+            &options,
             Launch::Start,
             Some(Path::new("/brief")),
             Some(Path::new("/mcp.json")),

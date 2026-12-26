@@ -19,11 +19,12 @@
 
 use std::collections::HashMap;
 
+use mergetray_types::sessions::{
+    FileChangeKind, FileChangeSummary, ItemStatus, SessionItem, TokenCounts, TurnStatus,
+};
 use serde_json::Value;
 
 use crate::claude::stream::{Observation, tail};
-use crate::sessions::usage::TokenCounts;
-use crate::sessions::{FileChangeKind, FileChangeSummary, ItemStatus, SessionItem, TurnStatus};
 use crate::sessions::{diffs, tools};
 
 /// Command output kept in the transcript, from the end.

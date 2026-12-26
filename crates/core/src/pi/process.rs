@@ -15,9 +15,9 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mergetray_types::ids::SessionId;
 use serde_json::{Value, json};
 
-use crate::ids::SessionId;
 pub(crate) use crate::sessions::processes::{Incoming, Spawn};
 use crate::sessions::processes::{JsonlChild, Supervised, lock};
 
@@ -118,13 +118,10 @@ impl PiProcess {
         Ok(process)
     }
 
-    pub(crate) fn prompt_for_turn(&self, text: &str) -> String {
+    /// Returns the process's result schema on the first turn only.
+    pub(crate) fn take_result_schema(&self) -> Option<&str> {
         let first = !self.started_prompt.swap(true, Ordering::SeqCst);
-        if first && let Some(schema) = &self.result_schema {
-            crate::sessions::results::append_schema_instructions(text, schema)
-        } else {
-            text.to_owned()
-        }
+        first.then_some(self.result_schema.as_deref()).flatten()
     }
 
     pub(crate) fn is_alive(&self) -> bool {

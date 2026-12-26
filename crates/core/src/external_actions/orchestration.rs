@@ -598,7 +598,11 @@ fn create_top_level_stream(
         None => store::require_session(&*core.lock()?, session_id)?.provider,
     };
     if start_work {
-        ApprovalLevel::validate(approval_level, provider, &ExecutionPolicy::Ordinary)?;
+        crate::sessions::approval_level::validate(
+            approval_level,
+            provider,
+            &ExecutionPolicy::Ordinary,
+        )?;
     }
     let outcome = core.dispatch(
         Actor::Agent { session_id },

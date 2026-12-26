@@ -267,7 +267,10 @@ impl Core {
         output: (Option<serde_json::Value>, crate::sessions::ExecutionPolicy),
     ) -> Result<ActionOutcome, CoreError> {
         let (result_schema, execution_policy) = output;
-        execution_policy.validate(crate::sessions::SessionProvider::Codex)?;
+        crate::sessions::policy::validate(
+            &execution_policy,
+            crate::sessions::SessionProvider::Codex,
+        )?;
         let (id, expected_revision) = identity;
         if name.trim().is_empty() || template.trim().is_empty() {
             return Err(CoreError::invalid(

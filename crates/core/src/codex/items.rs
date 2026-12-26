@@ -1,8 +1,10 @@
 //! Normalizing Codex thread items and statuses into MergeTray's shapes.
 
+use mergetray_types::sessions::{
+    FileChangeKind, FileChangeSummary, ItemStatus, SessionItem, TurnStatus,
+};
 use serde_json::Value;
 
-use crate::sessions::{FileChangeKind, FileChangeSummary, ItemStatus, SessionItem, TurnStatus};
 use crate::sessions::{diffs, tools};
 
 /// Keep at most this much command output per item (the end, where errors are).
