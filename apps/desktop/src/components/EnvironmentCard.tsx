@@ -5,7 +5,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, useEnvironmentInspection } from "../api/queries";
+import { useDispatch, useEnvironmentInspection, useStreamDeviceContext } from "../api/queries";
 import type { Environment } from "../bindings/Environment";
 import type { EnvironmentHealth } from "../bindings/EnvironmentHealth";
 import type { EnvironmentInspection } from "../bindings/EnvironmentInspection";
@@ -418,6 +418,7 @@ function CheckoutCard({
 
 /** The folder, shortened to ~ and broken only at slashes, with copy and reveal beside it. */
 function PathBlock({ path, available }: { path: string; available: boolean }) {
+  const isRemote = useStreamDeviceContext() !== undefined;
   const reveal = useMutation({ mutationFn: () => backend.revealPath(path) });
   const shown = path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~");
   return (
@@ -435,7 +436,7 @@ function PathBlock({ path, available }: { path: string; available: boolean }) {
           ))}
         </span>
         <CopyButton text={path} what="path" />
-        {available && (
+        {available && !isRemote && (
           <IconButton
             loading={reveal.isPending}
             size="compact"

@@ -7,6 +7,10 @@ sidebar:
 
 Open **Design** in the stream and choose **Start**. The first time, an agent works out what the repository can run: each web page it serves, such as a web app and its docs, becomes a **server** with its own command. When it asks to save what it found, or has a question, answer it in **Design**. Choose **Show session** to follow setup. If it finds one server, it starts. With several, Design lists them with what each runs, and you choose **Start** on the one you want.
 
+:::note
+Web previews (`localhost`) and iOS Simulator previews aren’t available for streams hosted on another Mac yet. See [Remote access](/docs/integrations/remote-access/).
+:::
+
 A stream can run several servers at once. With more than one, the button beside **Address** shows which server’s page you’re looking at. Choose it to switch to another server; each keeps its own page and address. **Start**, **Shutdown**, and **Show output** act on the server you’re looking at.
 
 Design keeps your layout by default. To give the tools more room by temporarily hiding the sidebar, turn on **Expand Design** under **Settings → General → Alpha**. Your layout comes back when Design is no longer showing.

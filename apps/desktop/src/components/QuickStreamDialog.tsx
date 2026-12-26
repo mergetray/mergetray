@@ -1,10 +1,19 @@
-import { repositoryLabel } from "../lib/repository";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { apiErrorOf } from "../api";
-import { useDispatch, useRepositories } from "../api/queries";
+import { useConnectedMachineRepositories, useDispatch } from "../api/queries";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { StreamId } from "../bindings/StreamId";
+import {
+  buildRepositoryChoices,
+  eligibleMachinesForRepository,
+  findRepositoryKeyById,
+  LOCAL_MACHINE_VALUE,
+  resolveRepositoryOnDevice,
+  resolveTargetDevice,
+  type MachineRepositories,
+} from "../lib/newStreamTarget";
 import { rememberTab } from "../lib/streamTabs";
 import { SessionOptions } from "./ApprovalPicker";
 import type { SessionChoice } from "./useSessionDraft";
@@ -23,15 +32,40 @@ interface Props {
   onCreated: (id: StreamId) => void;
 }
 
+const FALLBACK_MACHINES: readonly MachineRepositories[] = [
+  { deviceId: undefined, name: "This Mac", repositories: [] },
+];
+
 export function QuickStreamDialog({ defaultRepositoryId, onClose, onCreated }: Props) {
-  const repositories = useRepositories();
+  const connectedMachines = useConnectedMachineRepositories();
   const trust = useRepositoryAgentConfigPrompt();
-  const dispatch = useDispatch();
   const [agent] = useState(() => rememberedAgent());
   const [choice, setChoice] = useState<SessionChoice>(() => rememberedChoice(agent));
-  const [repositoryId, setRepositoryId] = useState<RepositoryId | null>(defaultRepositoryId);
+  const [repoKey, setRepoKey] = useState<string | null | undefined>(undefined);
+  const [preferredDeviceId, setPreferredDeviceId] = useState<DeviceId | undefined>(undefined);
   const [prompt, setPrompt] = useState("");
   const [createdId, setCreatedId] = useState<StreamId | null>(null);
+  const machines = connectedMachines.data ?? FALLBACK_MACHINES;
+  const choices = useMemo(() => buildRepositoryChoices(machines, null), [machines]);
+  const selectedRepoKey =
+    repoKey === undefined ? findRepositoryKeyById(choices, defaultRepositoryId) : repoKey;
+  const eligibleMachines = useMemo(
+    () => eligibleMachinesForRepository(machines, choices, selectedRepoKey, null),
+    [machines, choices, selectedRepoKey],
+  );
+  const targetDeviceId = resolveTargetDevice(preferredDeviceId, eligibleMachines);
+  const selectedRepository = resolveRepositoryOnDevice(choices, selectedRepoKey, targetDeviceId);
+  const repositoryId = selectedRepository?.repository.id ?? null;
+  const showMachinePicker = machines.length > 1;
+  const onlyMachine = eligibleMachines.length === 1 ? eligibleMachines[0] : undefined;
+  const machineHelp =
+    selectedRepoKey !== null && onlyMachine !== undefined
+      ? `Only ${onlyMachine.name} has this repository.`
+      : undefined;
+  const dispatch = useDispatch(
+    undefined,
+    targetDeviceId === undefined ? {} : { deviceId: targetDeviceId },
+  );
   const intent = prompt.trim();
   // Closing after the stream exists opens it instead of discarding it.
   const close =
@@ -99,10 +133,7 @@ export function QuickStreamDialog({ defaultRepositoryId, onClose, onCreated }: P
             size="large"
             disabled={dispatch.isPending || repositoryId === null || intent === ""}
             onClick={() => {
-              const repository = repositories.data?.find(
-                (view) => view.repository.id === repositoryId,
-              );
-              trust.request(repository, agent, () => void start());
+              trust.request(selectedRepository, agent, () => void start());
             }}
           >
             {dispatch.isPending ? "Starting…" : createdId === null ? "Start" : "Retry start"}
@@ -126,26 +157,45 @@ export function QuickStreamDialog({ defaultRepositoryId, onClose, onCreated }: P
           label="Repository"
           fill
           size="large"
-          value={repositoryId ?? ""}
+          value={selectedRepoKey ?? ""}
           onChange={(value) => {
-            setRepositoryId(value === "" ? null : value);
+            setRepoKey(value === "" ? null : value);
           }}
           disabled={createdId !== null}
           options={[
             { value: "", label: "Choose a repository" },
-            ...(repositories.data ?? []).map(({ repository }) => ({
-              value: repository.id,
-              label: repositoryLabel(repository),
+            ...choices.map((entry) => ({
+              value: entry.key,
+              label: entry.label,
             })),
           ]}
         />
       </Field>
+      {showMachinePicker && (
+        <Field label="New stream on" {...(machineHelp === undefined ? {} : { help: machineHelp })}>
+          <Select
+            label="New stream on"
+            fill
+            size="large"
+            value={targetDeviceId ?? LOCAL_MACHINE_VALUE}
+            onChange={(value) => {
+              setPreferredDeviceId(value === LOCAL_MACHINE_VALUE ? undefined : value);
+            }}
+            disabled={createdId !== null || eligibleMachines.length <= 1}
+            options={eligibleMachines.map((machine) => ({
+              value: machine.deviceId ?? LOCAL_MACHINE_VALUE,
+              label: machine.name,
+            }))}
+          />
+        </Field>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <SessionOptions
           size="large"
           provider={agent}
           choice={choice}
           allowDefault
+          {...(targetDeviceId === undefined ? {} : { deviceId: targetDeviceId })}
           onChange={setChoice}
           disabled={dispatch.isPending}
         />

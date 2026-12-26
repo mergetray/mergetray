@@ -1,18 +1,37 @@
-import { repositoryLabel } from "../lib/repository";
+import { repositoryWeaveKey } from "../lib/repository";
 import { Eyebrow } from "./Eyebrow";
 import { Box } from "./Box";
 import { useMutation } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, useRepositories, useStreamDevice, useStreams } from "../api/queries";
+import {
+  useConnectedMachineRepositories,
+  useDeviceIdentity,
+  useDispatch,
+  useRemoteConnections,
+  useStreamDevice,
+  useStreams,
+} from "../api/queries";
 import type { ApiError } from "../bindings/ApiError";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { LinearHandoff } from "../bindings/LinearHandoff";
 import type { SourceResolution } from "../bindings/SourceResolution";
 import type { StreamId } from "../bindings/StreamId";
 import type { StreamSummary } from "../bindings/StreamSummary";
+import { remoteDeviceIdOf, streamDeviceLabel } from "../lib/devices";
 import { handoffIntent, matchHandoffRepository } from "../lib/handoff";
+import {
+  buildRepositoryChoices,
+  eligibleMachinesForRepository,
+  findRepositoryKeyById,
+  LOCAL_MACHINE_VALUE,
+  resolveRepositoryOnDevice,
+  resolveTargetDevice,
+  type MachineOption,
+  type MachineRepositories,
+} from "../lib/newStreamTarget";
 import { sourceFacts } from "../lib/sources";
 import { rememberTab } from "../lib/streamTabs";
 import { buildForest, type StreamNode } from "../lib/tree";
@@ -57,6 +76,9 @@ interface NewStreamDialogProps {
 type Mode = "idea" | "issue" | "handoff";
 
 const NONE = "";
+const FALLBACK_MACHINES: readonly MachineRepositories[] = [
+  { deviceId: undefined, name: "This Mac", repositories: [] },
+];
 
 export function NewStreamDialog({
   defaults,
@@ -66,7 +88,9 @@ export function NewStreamDialog({
   onCreated,
 }: NewStreamDialogProps) {
   const streams = useStreams();
-  const dispatch = useDispatch();
+  const localDeviceId = useDeviceIdentity().data?.id;
+  const remoteConnectionsData = useRemoteConnections().data;
+  const connectedMachines = useConnectedMachineRepositories();
   const [agent] = useState(() => rememberedAgent());
   const [choice, setChoice] = useState<SessionChoice>(() => rememberedChoice(agent));
 
@@ -74,37 +98,81 @@ export function NewStreamDialog({
   const [reference, setReference] = useState("");
   const [title, setTitle] = useState(handoff?.identifier ?? "");
   const [intent, setIntent] = useState(handoff ? handoffIntent(handoff) : "");
-  const [repositoryId, setRepositoryId] = useState<RepositoryId | null | undefined>(
-    handoff ? undefined : defaults.repositoryId,
-  );
+  const [repoKey, setRepoKey] = useState<string | null | undefined>(undefined);
   const [parentId, setParentId] = useState<StreamId | null>(defaults.parentId);
+  const [preferredDeviceId, setPreferredDeviceId] = useState<DeviceId | undefined>(undefined);
+  const parentSummary =
+    parentId === null ? undefined : streams.data?.find((s) => s.stream.id === parentId);
   const parentDeviceId = useStreamDevice(parentId);
-  const repositories = useRepositories(parentDeviceId);
+  const lockedDevice: MachineOption | null = useMemo(() => {
+    if (parentId === null) return null;
+    if (parentDeviceId === undefined) return { deviceId: undefined, name: "This Mac" };
+    const connections = remoteConnectionsData ?? [];
+    const name =
+      (parentSummary !== undefined
+        ? (streamDeviceLabel(parentSummary, localDeviceId, connections) ?? parentSummary.deviceName)
+        : connections.find((conn) => conn.deviceId === parentDeviceId)?.name) ?? "Remote computer";
+    return { deviceId: parentDeviceId, name };
+  }, [parentId, parentDeviceId, parentSummary, localDeviceId, remoteConnectionsData]);
+  const machines = connectedMachines.data ?? FALLBACK_MACHINES;
+  const choices = useMemo(
+    () => buildRepositoryChoices(machines, lockedDevice),
+    [machines, lockedDevice],
+  );
   const [localCheckout, setLocalCheckout] = useState(false);
   const [startWork, setStartWork] = useState(false);
   const [createdId, setCreatedId] = useState<StreamId | null>(null);
 
+  const localRepositories = machines.find(
+    (machine) => machine.deviceId === undefined,
+  )?.repositories;
   const matchedRepository = matchHandoffRepository(
     handoff?.workDir ?? null,
-    repositories.data?.map(({ repository }) => repository) ?? [],
+    localRepositories?.map(({ repository }) => repository) ?? [],
   );
-  const selectedRepositoryId =
-    repositoryId === undefined ? (matchedRepository?.id ?? null) : repositoryId;
-  const selectedRepository = repositories.data?.find(
-    ({ repository }) => repository.id === selectedRepositoryId,
+  const selectedRepoKey =
+    repoKey !== undefined
+      ? repoKey
+      : handoff !== undefined
+        ? matchedRepository !== undefined
+          ? repositoryWeaveKey(matchedRepository)
+          : null
+        : findRepositoryKeyById(choices, defaults.repositoryId);
+  const eligibleMachines = useMemo(
+    () => eligibleMachinesForRepository(machines, choices, selectedRepoKey, lockedDevice),
+    [machines, choices, selectedRepoKey, lockedDevice],
+  );
+  const targetDeviceId =
+    lockedDevice !== null
+      ? lockedDevice.deviceId
+      : resolveTargetDevice(preferredDeviceId, eligibleMachines);
+  const selectedRepository = resolveRepositoryOnDevice(choices, selectedRepoKey, targetDeviceId);
+  const selectedRepositoryId = selectedRepository?.repository.id ?? null;
+  const showMachinePicker = machines.length > 1 || lockedDevice?.deviceId !== undefined;
+  const dispatch = useDispatch(
+    undefined,
+    targetDeviceId === undefined ? {} : { deviceId: targetDeviceId },
   );
 
   const resolve = useMutation({
     mutationFn: (input: string) =>
-      parentDeviceId === undefined
+      targetDeviceId === undefined
         ? backend.resolveSource(input, selectedRepositoryId)
-        : backend.resolveSource(input, selectedRepositoryId, parentDeviceId),
+        : backend.resolveSource(input, selectedRepositoryId, targetDeviceId),
     onSuccess: (resolution: SourceResolution) => {
       const facts = sourceFacts(resolution.source);
       setTitle(facts.title);
       setIntent(facts.body);
       if (resolution.source.kind === "github_issue") {
-        setRepositoryId(resolution.matchedRepositoryId);
+        const matchedKey = findRepositoryKeyById(choices, resolution.matchedRepositoryId);
+        if (matchedKey !== null) {
+          setRepoKey(matchedKey);
+        } else if (lockedDevice === null) {
+          const githubKey = `github:${resolution.source.issue.repo.owner.toLowerCase()}/${resolution.source.issue.repo.name.toLowerCase()}`;
+          setRepoKey(choices.some((entry) => entry.key === githubKey) ? githubKey : null);
+        } else {
+          setRepoKey(null);
+        }
       }
     },
   });
@@ -178,9 +246,16 @@ export function NewStreamDialog({
       ? (failed ?? null)
       : null;
   const unmatchedRepo =
-    resolution?.matchedRepositoryId === null && resolution.source.kind === "github_issue"
+    resolution?.source.kind === "github_issue" && selectedRepository === undefined
       ? `${resolution.source.issue.repo.owner}/${resolution.source.issue.repo.name}`
       : null;
+  const onlyMachine = eligibleMachines.length === 1 ? eligibleMachines[0] : undefined;
+  const machineHelp =
+    lockedDevice !== null
+      ? "Sub-streams stay on their parent’s machine."
+      : selectedRepoKey !== null && onlyMachine !== undefined
+        ? `Only ${onlyMachine.name} has this repository.`
+        : undefined;
   const dismiss = () => {
     if (createdId === null) onClose();
     else onCreated(createdId);
@@ -310,15 +385,16 @@ export function NewStreamDialog({
                 label="Repository"
                 size="large"
                 fill
-                value={selectedRepositoryId ?? NONE}
+                disabled={createdId !== null}
+                value={selectedRepoKey ?? NONE}
                 onChange={(next) => {
-                  setRepositoryId(next === NONE ? null : next);
+                  setRepoKey(next === NONE ? null : next);
                 }}
                 options={[
                   { value: NONE, label: "No repository (idea or cross-repository)" },
-                  ...(repositories.data ?? []).map((view) => ({
-                    value: view.repository.id,
-                    label: repositoryLabel(view.repository),
+                  ...choices.map((entry) => ({
+                    value: entry.key,
+                    label: entry.label,
                   })),
                 ]}
               />
@@ -328,20 +404,30 @@ export function NewStreamDialog({
                 label="Inside"
                 size="large"
                 fill
+                disabled={createdId !== null}
                 value={parentId ?? NONE}
                 onChange={(next) => {
                   const nextParentId = next === NONE ? null : next;
-                  const previousParent =
-                    parentId === null
-                      ? undefined
-                      : streams.data?.find((s) => s.stream.id === parentId);
                   const nextParent =
                     nextParentId === null
                       ? undefined
                       : streams.data?.find((s) => s.stream.id === nextParentId);
                   setParentId(nextParentId);
-                  if (previousParent?.deviceId !== nextParent?.deviceId) {
-                    setRepositoryId(nextParent?.stream.repositoryId ?? null);
+                  if (nextParentId !== null) {
+                    const nextParentDeviceId =
+                      nextParent === undefined
+                        ? undefined
+                        : remoteDeviceIdOf(nextParent.deviceId, localDeviceId);
+                    if (nextParentDeviceId !== targetDeviceId) {
+                      const nextLocked: MachineOption = {
+                        deviceId: nextParentDeviceId,
+                        name: nextParent?.deviceName ?? "This Mac",
+                      };
+                      const nextChoices = buildRepositoryChoices(machines, nextLocked);
+                      setRepoKey(
+                        findRepositoryKeyById(nextChoices, nextParent?.stream.repositoryId ?? null),
+                      );
+                    }
                   }
                 }}
                 options={[
@@ -354,6 +440,29 @@ export function NewStreamDialog({
               />
             </Field>
           </FieldRow>
+          {showMachinePicker && (
+            <Field
+              label="New stream on"
+              {...(machineHelp === undefined ? {} : { help: machineHelp })}
+            >
+              <Select
+                label="New stream on"
+                size="large"
+                fill
+                disabled={
+                  lockedDevice !== null || createdId !== null || eligibleMachines.length <= 1
+                }
+                value={targetDeviceId ?? LOCAL_MACHINE_VALUE}
+                onChange={(next) => {
+                  setPreferredDeviceId(next === LOCAL_MACHINE_VALUE ? undefined : next);
+                }}
+                options={eligibleMachines.map((machine) => ({
+                  value: machine.deviceId ?? LOCAL_MACHINE_VALUE,
+                  label: machine.name,
+                }))}
+              />
+            </Field>
+          )}
           {selectedRepository && (
             <Checkbox
               checked={localCheckout}
@@ -370,7 +479,7 @@ export function NewStreamDialog({
                 provider={agent}
                 choice={choice}
                 allowDefault
-                {...(parentDeviceId === undefined ? {} : { deviceId: parentDeviceId })}
+                {...(targetDeviceId === undefined ? {} : { deviceId: targetDeviceId })}
                 onChange={setChoice}
                 disabled={dispatch.isPending}
               />
