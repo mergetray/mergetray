@@ -8,6 +8,8 @@ use crate::error::CoreError;
 use crate::ids::{SessionId, StreamId};
 use crate::service::Core;
 
+use super::catalog::SessionToolScope;
+
 /// Longer strings in a transcript item are cut to this many characters.
 const MAX_TEXT: usize = 4000;
 
@@ -45,17 +47,14 @@ const fn default_items() -> u32 {
 pub(super) fn call(
     core: &Core,
     root_id: StreamId,
-    cross_stream: bool,
+    scope: SessionToolScope,
     name: &str,
     args: &Value,
 ) -> Result<Value, CoreError> {
     let request: Request = super::parse_request(name, args)?;
     match request {
         Request::ListStreamSessions { stream_id, limit } => {
-            let stream_id = stream_id.unwrap_or(root_id);
-            if !cross_stream {
-                ensure_stream_in_tree(core, root_id, stream_id)?;
-            }
+            let stream_id = super::resolve_read_stream(core, root_id, scope, stream_id)?;
             let mut sessions = serde_json::to_value(core.stream_sessions(stream_id, limit)?)?;
             // The brief is long and the same for every turn; read_session has it.
             if let Value::Array(sessions) = &mut sessions {
@@ -72,31 +71,12 @@ pub(super) fn call(
             offset,
             limit,
         } => {
-            if !cross_stream {
-                let target_stream =
-                    crate::sessions::store::require_session(&*core.lock()?, session_id)?.stream_id;
-                ensure_stream_in_tree(core, root_id, target_stream)?;
-            }
+            let target_stream =
+                crate::sessions::store::require_session(&*core.lock()?, session_id)?.stream_id;
+            let _target = super::resolve_read_stream(core, root_id, scope, Some(target_stream))?;
             read_session_payload(core, session_id, offset, limit, true)
         }
     }
-}
-
-fn ensure_stream_in_tree(
-    core: &Core,
-    root_id: StreamId,
-    target_id: StreamId,
-) -> Result<(), CoreError> {
-    let _stream = core.control_parent(root_id, target_id).map_err(|error| {
-        if matches!(error, CoreError::Invalid(_)) {
-            CoreError::invalid(
-                "This session can only read sessions in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
-            )
-        } else {
-            error
-        }
-    })?;
-    Ok(())
 }
 
 pub(crate) fn read_session_payload(

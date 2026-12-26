@@ -13,7 +13,6 @@ use crate::db;
 use crate::error::CoreError;
 use crate::events::Event;
 use crate::ids::{SessionId, StreamId, WorkflowId, WorkflowRunId};
-use crate::policy::stream_in_tree;
 use crate::service::Core;
 use crate::sessions::store as session_store;
 
@@ -113,30 +112,17 @@ impl CompiledFilter {
             ));
         }
         let stream_ids = stream_ids.filter(|ids| !ids.is_empty());
-        if let Some(ids) = &stream_ids
-            && !scope_flags.cross_stream_reads
-        {
+        if let Some(ids) = &stream_ids {
             for &id in ids {
-                let stream = db::require_stream(conn, id)?;
-                if !stream_in_tree(conn, root_id, &stream)? {
-                    return Err(CoreError::invalid(
-                        "This session can only read events in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
-                    ));
-                }
+                let _target = super::resolve_read_stream_on(conn, root_id, scope_flags, Some(id))?;
             }
         }
         let session_ids = session_ids.filter(|ids| !ids.is_empty());
-        if let Some(ids) = &session_ids
-            && !scope_flags.cross_stream_reads
-        {
+        if let Some(ids) = &session_ids {
             for &id in ids {
                 let target_stream = session_store::require_session(conn, id)?.stream_id;
-                let stream = db::require_stream(conn, target_stream)?;
-                if !stream_in_tree(conn, root_id, &stream)? {
-                    return Err(CoreError::invalid(
-                        "This session can only read events in its own stream tree. Turn on cross-stream reads MCP access in Settings → Agents to read other streams.",
-                    ));
-                }
+                let _target =
+                    super::resolve_read_stream_on(conn, root_id, scope_flags, Some(target_stream))?;
             }
         }
         let workflow_ids = workflow_ids.filter(|ids| !ids.is_empty());
@@ -422,6 +408,7 @@ fn query_after(
         return Ok((Vec::new(), false));
     };
     let tree = stream_tree_ids(conn, root_id)?;
+    let hidden_oracle = db::oracle_stream_id(conn)?.filter(|&id| id != root_id);
     let mut statement = conn.prepare(&format!(
         "SELECT recorded_sequence, {} FROM events
          WHERE recorded_sequence > ?1 AND {kind_clause}
@@ -444,7 +431,7 @@ fn query_after(
             payload: db::json_column(row, 5)?,
             occurred_at: row.get(6)?,
         };
-        if !event_visible_and_matches(conn, &tree, scope, filter, &event)? {
+        if !event_visible_and_matches(conn, &tree, hidden_oracle, scope, filter, &event)? {
             continue;
         }
         if matched.len() >= filter.limit {
@@ -470,6 +457,7 @@ fn query_recent(
         return Ok(Vec::new());
     };
     let tree = stream_tree_ids(conn, root_id)?;
+    let hidden_oracle = db::oracle_stream_id(conn)?.filter(|&id| id != root_id);
     let mut statement = conn.prepare(&format!(
         "SELECT recorded_sequence, {} FROM events
          WHERE {kind_clause}
@@ -488,7 +476,7 @@ fn query_recent(
             payload: db::json_column(row, 5)?,
             occurred_at: row.get(6)?,
         };
-        if !event_visible_and_matches(conn, &tree, scope, filter, &event)? {
+        if !event_visible_and_matches(conn, &tree, hidden_oracle, scope, filter, &event)? {
             continue;
         }
         matched.push(EventItem { sequence, event });
@@ -503,10 +491,14 @@ fn query_recent(
 fn event_visible_and_matches(
     conn: &Connection,
     tree: &HashSet<StreamId>,
+    hidden_oracle: Option<StreamId>,
     scope: SessionToolScope,
     filter: &CompiledFilter,
     event: &Event,
 ) -> Result<bool, CoreError> {
+    if hidden_oracle.is_some() && event.stream_id == hidden_oracle {
+        return Ok(false);
+    }
     let kind = event.payload.kind();
     // Never expose raw trigger deliveries unless workflow configuration is enabled.
     if kind == "external_event_received" && !scope.workflow_configuration {
