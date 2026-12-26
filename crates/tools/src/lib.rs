@@ -4,6 +4,7 @@
 compile_error!("mergetray-tools currently supports macOS and Linux only.");
 
 pub mod env;
+pub mod fs_security;
 pub mod git;
 pub mod github;
 pub mod limits;
