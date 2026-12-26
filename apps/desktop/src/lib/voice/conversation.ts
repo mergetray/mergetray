@@ -598,11 +598,13 @@ export class VoiceConversation {
           // Queued, it shows in the queue rather than the chat.
           this.set({ sending: null });
           if (session === null) return;
+          // A spoken steer: the core queues it for his next turn, which then answers aloud.
           await this.deps.dispatch({
-            type: "queue_session_message",
+            type: "steer_session",
             sessionId: session.id,
             text: decision.text,
             files: [],
+            spoken: true,
           });
           this.set({ phase: "thinking" });
           return;

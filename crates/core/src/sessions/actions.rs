@@ -163,6 +163,10 @@ impl Core {
         // steer, so a refused one doesn't touch it.
         let marked = (spoken && session.provider != SessionProvider::Antigravity)
             .then(|| self.sessions.set_spoken(session_id, true));
+        if marked.is_some() {
+            // Taken: his quick reaction to it is said now, before his reply.
+            self.voices.admitted(id, session_id);
+        }
         let outcome = self.steer_turn(id, &session, turn_id, &text, &files);
         if let Some(was) = marked
             && outcome.is_err()
@@ -239,6 +243,7 @@ impl Core {
         session_id: SessionId,
         text: &str,
         files: &[String],
+        spoken: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let (_formatted, files) = prompt_with_files(text, files)?;
         let trimmed = text.trim();
@@ -251,7 +256,7 @@ impl Core {
                     "This session has no active turn; send a follow-up instead.",
                 ));
             }
-            store::enqueue_message(tx, session_id, &message_id, trimmed, &files, now)?;
+            store::enqueue_message(tx, session_id, &message_id, trimmed, &files, spoken, now)?;
             let stream = db::require_stream(tx, session.stream_id)?;
             Ok(ActionOutcome::SessionMessageQueued {
                 stream,
@@ -313,7 +318,7 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         let admission = self.sessions.follow_up_admission(session_id)?;
         let _admission = admission.lock()?;
-        let (queued, turns_before) = {
+        let (queued, turns_before, said) = {
             let conn = self.lock()?;
             let session = store::require_session(&conn, session_id)?;
             let queued = if let Some(message_id) = message_id {
@@ -350,20 +355,29 @@ impl Core {
                 ));
             }
             let turns_before = store::turn_count(&conn, session_id)?;
+            let said = store::queued_message_is_spoken(&conn, &queued.id)?;
             store::claim_queued_message(&conn, &queued.id)?;
-            (queued, turns_before)
+            (queued, turns_before, said)
+        };
+        // Said aloud while he couldn't take it: answered aloud too, if someone
+        // is still listening to him. Otherwise it goes as typed.
+        let spoken = said && self.voices.is_listening(session_id);
+        let text = if spoken {
+            crate::voice::note::wrap(&queued.text, None)
+        } else {
+            queued.text.clone()
         };
         let sent = self.send_follow_up_admitted(
             id,
             session_id,
-            &queued.text,
+            &text,
             &queued.files,
             TurnOptions {
                 approval_level: None,
                 model: None,
                 effort: None,
                 purpose: TurnPurpose::Message,
-                spoken: false,
+                spoken,
             },
         );
         {
@@ -1012,6 +1026,10 @@ impl Core {
         // is running whose spoken mark this could change. A turn that fails to
         // start leaves the session typed again.
         let _was = self.sessions.set_spoken(session_id, options.spoken);
+        if options.spoken {
+            // Taken: his quick reaction to it is said now, before his reply.
+            self.voices.admitted(id, session_id);
+        }
         let outcome = self.start_follow_up(id, &session, &text, &files, options);
         if outcome.is_err() {
             let _typed = self.sessions.set_spoken(session_id, false);

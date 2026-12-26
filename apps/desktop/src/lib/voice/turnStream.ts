@@ -27,6 +27,8 @@ export class TurnStream {
   /** Audio waiting for the hearing to open, or for the next batch. */
   private waiting: Float32Array[] = [];
   private waitingSamples = 0;
+  /** The audio sent so far, settled once the core has all of it. */
+  private sending: Promise<void> = Promise.resolve();
   private committed = false;
   private dropped = false;
   private resolve: (text: string) => void = () => undefined;
@@ -96,17 +98,27 @@ export class TurnStream {
 
   private send() {
     if (this.token === null || this.waiting.length === 0) return;
+    const token = this.token;
     const pcm = encodePcm(joinSamples(this.waiting));
     this.waiting = [];
     this.waitingSamples = 0;
+    // Each call runs on its own thread in the core, so each waits for the one before.
     // A failed hearing reports itself as an error event; late audio just goes nowhere.
-    void this.deps.hear(this.token, pcm).catch(() => undefined);
+    this.sending = this.sending.then(() => this.deps.hear(token, pcm)).catch(() => undefined);
   }
 
   private end(commit: boolean) {
     if (this.token === null) return;
-    void this.deps.endListening(this.token, commit).catch((error: unknown) => {
-      if (commit) this.reject(error);
+    const token = this.token;
+    if (!commit) {
+      // Dropped: nothing more is heard, so there's nothing to wait for.
+      void this.deps.endListening(token, false).catch(() => undefined);
+      return;
+    }
+    // The commit goes after the last audio, its tail included.
+    const committing = this.sending.then(() => this.deps.endListening(token, true));
+    void committing.catch((error: unknown) => {
+      this.reject(error);
     });
   }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::ErrorKind;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -275,6 +275,33 @@ fn send(socket: &mut Socket, event: &Value) -> Result<(), String> {
         .map_err(|error| format!("Couldn't send audio to OpenAI: {error}"))
 }
 
+/// Connects to the first of `addresses` that answers, in turn, so a broken
+/// IPv6 route falls back to IPv4 the way the HTTP client's does. When none
+/// answers, the last one's error says why.
+fn open_tcp(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let mut failed = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                tracing::debug!(
+                    %address,
+                    %error,
+                    "couldn't connect to OpenAI; trying the next address"
+                );
+                failed = Some(error);
+            }
+        }
+    }
+    Err(failed.map_or_else(
+        || "Couldn't reach OpenAI. Check your connection.".to_owned(),
+        |error| format!("Couldn't reach OpenAI: {error}"),
+    ))
+}
+
 /// Opens the WebSocket, then polls it briefly between sends.
 fn connect(key: &str) -> Result<Socket, String> {
     let mut request = REALTIME
@@ -283,13 +310,10 @@ fn connect(key: &str) -> Result<Socket, String> {
     let bearer = HeaderValue::from_str(&format!("Bearer {key}"))
         .map_err(|_invalid| "The saved OpenAI key has characters a key can't have.".to_owned())?;
     let _previous = request.headers_mut().insert(AUTHORIZATION, bearer);
-    let address = (HOST, 443)
+    let addresses = (HOST, 443)
         .to_socket_addrs()
-        .ok()
-        .and_then(|mut addresses| addresses.next())
-        .ok_or_else(|| "Couldn't reach OpenAI. Check your connection.".to_owned())?;
-    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .map_err(|_unreachable| "Couldn't reach OpenAI. Check your connection.".to_owned())?;
+        .map_err(|error| format!("Couldn't reach OpenAI: {error}"))?;
+    let stream = open_tcp(addresses, CONNECT_TIMEOUT)?;
     let timeouts = stream
         .set_read_timeout(Some(CONNECT_TIMEOUT))
         .and(stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
@@ -387,6 +411,25 @@ mod tests {
             turn.observe(&json!({ "type": "input_audio_buffer.committed", "item_id": "a" })),
             Observed::Nothing
         );
+    }
+
+    #[test]
+    fn connecting_tries_each_address_until_one_answers() {
+        // Like an IPv6 address on a network where IPv6 is broken, then one that works.
+        let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = listening.local_addr().unwrap();
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let stream = open_tcp([refused, good], Duration::from_secs(2)).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good);
+
+        // None answers: the last one's own error shows.
+        let failed = open_tcp([refused], Duration::from_secs(2)).unwrap_err();
+        assert!(failed.starts_with("Couldn't reach OpenAI: "), "{failed}");
+        let nothing = open_tcp([], Duration::from_secs(2)).unwrap_err();
+        assert_eq!(nothing, "Couldn't reach OpenAI. Check your connection.");
     }
 
     #[test]

@@ -844,15 +844,31 @@ pub(crate) fn enqueue_message(
     id: &str,
     text: &str,
     files: &[String],
+    spoken: bool,
     created_at: Timestamp,
 ) -> Result<(), CoreError> {
     let files_json = serde_json::to_string(files)?;
     let _inserted = conn.execute(
-        "INSERT INTO session_queued_messages (id, session_id, text, files_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, session_id, text, files_json, created_at],
+        "INSERT INTO session_queued_messages (id, session_id, text, files_json, spoken, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, session_id, text, files_json, spoken, created_at],
     )?;
     Ok(())
+}
+
+/// Whether a queued message was said aloud to Dingus.
+pub(crate) fn queued_message_is_spoken(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<bool, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT spoken FROM session_queued_messages WHERE id = ?1",
+            params![message_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 pub(crate) fn queued_messages(

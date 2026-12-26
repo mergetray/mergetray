@@ -5576,6 +5576,26 @@ function execute(action: Action, notify = true): ActionOutcome {
         const m = findMockSession(action.sessionId);
         if (!isActiveSession(m.session))
           fail({ kind: "invalid", message: "This session has no active turn to steer." });
+        // Like the core, a spoken steer Antigravity can't take waits for his next turn.
+        if (m.session.provider === "antigravity" && action.spoken === true) {
+          const list = queuedMessages.get(action.sessionId) ?? [];
+          const messageId = `queued-${String(Date.now())}-${String(list.length + 1)}`;
+          list.push({
+            id: messageId,
+            text: action.text.trim(),
+            files: [...action.files],
+            sendError: null,
+            createdAt: now,
+          });
+          queuedMessages.set(action.sessionId, list);
+          changed(m);
+          return {
+            type: "session_message_queued",
+            stream: { ...findStream(m.session.streamId) },
+            session: { ...m.session },
+            messageId,
+          };
+        }
         if (m.session.provider === "antigravity")
           fail({
             kind: "invalid",

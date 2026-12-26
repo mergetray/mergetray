@@ -502,7 +502,7 @@ fn a_queued_message_after_a_spoken_turn_is_typed() {
 }
 
 #[test]
-fn a_refused_spoken_message_leaves_the_typed_turn_typed() {
+fn spoken_messages_queued_while_nobody_listens_are_sent_typed() {
     let h = harness();
     let oracle = h.oracle();
     let session = h
@@ -511,18 +511,22 @@ fn a_refused_spoken_message_leaves_the_typed_turn_typed() {
     let approval = h.pending_approval(session.id);
     let (token, events) = h.watch(session.id);
 
-    // Antigravity can't steer, and a working session takes no follow-up.
-    let refused = h
+    // Antigravity can't steer, and a working session takes no follow-up:
+    // both wait for his next turn instead of being refused.
+    let queued = h
         .dispatch(Action::SteerSession {
             session_id: session.id,
-            text: "Focus on payments.".to_owned(),
+            text: "speak Hi | first".to_owned(),
             files: Vec::new(),
             spoken: true,
         })
-        .unwrap_err()
-        .to_string();
-    assert!(refused.to_lowercase().contains("queue"), "{refused}");
-    assert!(h.tell(session.id, "reply again", true).is_err());
+        .unwrap();
+    assert!(
+        matches!(queued, ActionOutcome::SessionMessageQueued { .. }),
+        "{queued:?}"
+    );
+    h.tell(session.id, "speak Hi | second", true).unwrap();
+    assert_eq!(h.session(session.id).queued_messages.len(), 2);
 
     let _approved = h
         .dispatch(Action::ResolveApproval {
@@ -530,13 +534,22 @@ fn a_refused_spoken_message_leaves_the_typed_turn_typed() {
             decision: ApprovalDecision::Accept,
         })
         .unwrap();
-    let detail = h.after_turns(session.id, 1);
+    let _first = h.after_turns(session.id, 1);
+    let _pass = h.core.run_workflows();
+    let _second = h.after_turns(session.id, 2);
+    let _pass = h.core.run_workflows();
+    let detail = h.after_turns(session.id, 3);
     h.core.detach_session(session.id, token).unwrap();
+
+    // Nobody is listening to his voice by the time they're sent.
     assert!(speech(&events.lock().unwrap()).is_empty());
-    assert_eq!(
-        agent_messages(&detail).last().map(String::as_str),
-        Some("Approved")
-    );
+    let replies = agent_messages(&detail);
+    let [.., first, second] = replies.as_slice() else {
+        panic!("expected two replies, got {replies:?}");
+    };
+    assert!(first.starts_with("<spoken>Hi</spoken>"), "{first}");
+    assert!(first.ends_with("first"), "{first}");
+    assert!(second.ends_with("second"), "{second}");
 }
 
 // ---- the key, the acknowledgement, and audio ---------------------------------
@@ -555,6 +568,9 @@ struct FakeVoice {
     hearings_closed: Arc<Mutex<usize>>,
     /// The keys connections were warmed with.
     warmed: Mutex<Vec<String>>,
+    /// The error a hearing reports before `listen` even returns (an instant
+    /// connect failure), when set.
+    hearing_fails_at_once: Mutex<Option<String>>,
 }
 
 /// Hears "N bytes" so far as audio arrives, and the total once committed.
@@ -616,8 +632,11 @@ impl VoiceProvider for FakeVoice {
     fn listen(
         &self,
         _key: &str,
-        heard: Box<dyn FnMut(Heard) + Send>,
+        mut heard: Box<dyn FnMut(Heard) + Send>,
     ) -> Result<Box<dyn Hearing>, String> {
+        if let Some(detail) = self.hearing_fails_at_once.lock().unwrap().clone() {
+            heard(Heard::Failed(detail));
+        }
         Ok(Box::new(FakeHearing {
             heard,
             bytes: 0,
@@ -856,6 +875,227 @@ fn a_failed_acknowledgement_never_stops_his_reply() {
         "{events:?}"
     );
     assert_eq!(heard(&events), ["Here you go.", "Details."]);
+}
+
+/// Waits until `lines` lines have been said in full.
+fn wait_for_lines(events: &Mutex<Vec<VoiceEvent>>, lines: usize) {
+    wait_until(&format!("{lines} lines to be said"), || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, VoiceEvent::LineDone { .. }))
+            .count()
+            == lines
+    });
+}
+
+fn save_key(h: &Harness) {
+    let _saved = h
+        .dispatch(Action::SetOpenAiKey {
+            key: GOOD_KEY.to_owned(),
+        })
+        .unwrap();
+}
+
+fn spoken_steer(
+    h: &Harness,
+    session_id: SessionId,
+    text: &str,
+) -> Result<ActionOutcome, CoreError> {
+    h.dispatch(Action::SteerSession {
+        session_id,
+        text: text.to_owned(),
+        files: Vec::new(),
+        spoken: true,
+    })
+}
+
+#[test]
+fn a_spoken_steer_after_his_turn_ended_starts_the_next_turn() {
+    let (h, voice) = voiced();
+    save_key(&h);
+    voice.acknowledges("On it.", Duration::ZERO);
+    let oracle = h.oracle();
+    let session = h
+        .start_with(oracle, SessionProvider::Codex, "reply ready", false)
+        .unwrap();
+    let _first = h.after_turns(session.id, 1);
+    let (token, events) = listen(&h, session.id);
+    // The interface last saw him working; he has finished since.
+    let _sent = spoken_steer(&h, session.id, "speak Sure. | Done.").unwrap();
+    let _second = h.after_turns(session.id, 2);
+    wait_for_lines(&events, 3);
+    h.core.detach_voice(session.id, token).unwrap();
+    assert_eq!(heard(&events.lock().unwrap()), ["On it.", "Sure.", "Done."]);
+}
+
+#[test]
+fn a_spoken_steer_whose_turn_ends_while_he_reacts_starts_the_next_turn() {
+    let (h, voice) = voiced();
+    save_key(&h);
+    voice.acknowledges("On it.", Duration::from_millis(1000));
+    let oracle = h.oracle();
+    let session = h
+        .start_with(oracle, SessionProvider::Codex, "hang", false)
+        .unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let (token, events) = listen(&h, session.id);
+    let core = Arc::clone(&h.core);
+    let session_id = session.id;
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let _stopped = core
+            .dispatch(Actor::Human, Action::InterruptSession { session_id })
+            .unwrap();
+        wait_until("his turn to end", || {
+            !core
+                .session_detail(session_id)
+                .unwrap()
+                .summary
+                .session
+                .state
+                .is_active()
+        });
+    });
+    let _sent = spoken_steer(&h, session.id, "speak Sure. | Done.").unwrap();
+    ending.join().unwrap();
+    let _second = h.after_turns(session.id, 2);
+    wait_for_lines(&events, 3);
+    h.core.detach_voice(session.id, token).unwrap();
+    assert_eq!(heard(&events.lock().unwrap()), ["On it.", "Sure.", "Done."]);
+}
+
+#[test]
+fn a_spoken_message_to_antigravity_goes_where_it_fits_once_he_has_reacted() {
+    let (h, voice) = voiced();
+    save_key(&h);
+    voice.acknowledges("On it.", Duration::from_millis(1000));
+    let oracle = h.oracle();
+    let session = h
+        .start_with(oracle, SessionProvider::Antigravity, "ask", false)
+        .unwrap();
+    let approval = h.pending_approval(session.id);
+    let (token, events) = listen(&h, session.id);
+    let core = Arc::clone(&h.core);
+    let session_id = session.id;
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let _approved = core
+            .dispatch(
+                Actor::Human,
+                Action::ResolveApproval {
+                    approval_id: approval.id,
+                    decision: ApprovalDecision::Accept,
+                },
+            )
+            .unwrap();
+        wait_until("his turn to end", || {
+            !core
+                .session_detail(session_id)
+                .unwrap()
+                .summary
+                .session
+                .state
+                .is_active()
+        });
+    });
+    // The interface saw him working, so it asked for a queue. His turn ends
+    // during the reaction, and where it goes is read only once the reaction
+    // is back: a new turn, not the queue.
+    let sent = spoken_steer(&h, session.id, "speak Sure. | Done.").unwrap();
+    ending.join().unwrap();
+    assert!(
+        !matches!(sent, ActionOutcome::SessionMessageQueued { .. }),
+        "{sent:?}"
+    );
+    assert!(h.session(session.id).queued_messages.is_empty());
+    let _second = h.after_turns(session.id, 2);
+    wait_for_lines(&events, 3);
+    h.core.detach_voice(session.id, token).unwrap();
+    assert_eq!(heard(&events.lock().unwrap()), ["On it.", "Sure.", "Done."]);
+}
+
+#[test]
+fn no_reaction_is_said_for_a_turn_that_is_refused() {
+    let (h, voice) = voiced();
+    save_key(&h);
+    voice.acknowledges("On it.", Duration::ZERO);
+    let oracle = h.oracle();
+    let session = h
+        .start_with(oracle, SessionProvider::Codex, "reply ready", false)
+        .unwrap();
+    let _first = h.after_turns(session.id, 1);
+    let (token, events) = listen(&h, session.id);
+    let refused = h
+        .dispatch(Action::SendFollowUp {
+            approval_level: None,
+            session_id: session.id,
+            text: "Look at this".to_owned(),
+            files: vec!["/no/such/file.png".to_owned()],
+            model: None,
+            effort: None,
+            spoken: true,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("File is missing"), "{refused}");
+    // Asked for, but never said or kept: there's no turn to react to.
+    assert_eq!(voice.acks_asked.lock().unwrap().len(), 1);
+    std::thread::sleep(Duration::from_millis(100));
+    h.core.detach_voice(session.id, token).unwrap();
+    assert!(heard(&events.lock().unwrap()).is_empty());
+    assert!(
+        !h.session(session.id)
+            .items
+            .iter()
+            .any(|record| matches!(record.item, SessionItem::Acknowledgement { .. }))
+    );
+}
+
+#[test]
+fn a_spoken_message_while_antigravity_works_waits_and_is_answered_aloud() {
+    let (h, _voice) = voiced();
+    save_key(&h);
+    let oracle = h.oracle();
+    let session = h
+        .start_with(oracle, SessionProvider::Antigravity, "ask", false)
+        .unwrap();
+    let approval = h.pending_approval(session.id);
+    let (token, events) = listen(&h, session.id);
+    // Antigravity can't be steered: it waits for his next turn, with only the words shown.
+    let queued = spoken_steer(&h, session.id, "speak Sure. | Queued.").unwrap();
+    assert!(
+        matches!(queued, ActionOutcome::SessionMessageQueued { .. }),
+        "{queued:?}"
+    );
+    let waiting = h.session(session.id).queued_messages;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].text, "speak Sure. | Queued.");
+
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: approval.id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let _first = h.after_turns(session.id, 1);
+    let _pass = h.core.run_workflows();
+    let detail = h.after_turns(session.id, 2);
+    wait_for_lines(&events, 2);
+    h.core.detach_voice(session.id, token).unwrap();
+    assert_eq!(heard(&events.lock().unwrap()), ["Sure.", "Queued."]);
+    assert_eq!(
+        agent_messages(&detail).last().map(String::as_str),
+        Some("Sure.\n\nQueued.")
+    );
+    assert!(
+        user_messages(&detail)
+            .iter()
+            .any(|text| text == "speak Sure. | Queued."),
+        "{:?}",
+        user_messages(&detail)
+    );
 }
 
 #[test]
@@ -1166,4 +1406,27 @@ fn a_failed_hearing_says_why_and_closes() {
         }]
     );
     assert_eq!(*voice.hearings_closed.lock().unwrap(), 1);
+}
+
+#[test]
+fn a_hearing_that_fails_before_it_opens_is_closed_too() {
+    let (h, voice) = voiced();
+    let _saved = h
+        .dispatch(Action::SetOpenAiKey {
+            key: GOOD_KEY.to_owned(),
+        })
+        .unwrap();
+    *voice.hearing_fails_at_once.lock().unwrap() = Some("Couldn't reach OpenAI.".to_owned());
+    let (token, events) = hear(&h);
+    assert_eq!(
+        *events.lock().unwrap(),
+        [HearingEvent::Error {
+            detail: "Couldn't reach OpenAI.".to_owned()
+        }]
+    );
+    // Not left open until the app quits: closed as soon as it's handed over.
+    assert_eq!(*voice.hearings_closed.lock().unwrap(), 1);
+    h.core.hear_audio(token, &BASE64.encode([0_u8; 2])).unwrap();
+    h.core.end_listening(token, true).unwrap();
+    assert_eq!(events.lock().unwrap().len(), 1);
 }

@@ -1263,22 +1263,18 @@ impl Core {
                             .provider;
                     self.validate_agent_model(provider, model.as_deref())?;
                 }
-                let (text, ack) = self.voice_turn(actor, session_id, text, spoken)?;
-                let outcome = self.send_follow_up(
-                    id,
-                    session_id,
-                    &text,
-                    &files,
-                    crate::sessions::TurnOptions {
-                        model: model.as_deref(),
-                        effort: effort.as_deref(),
-                        purpose: crate::sessions::TurnPurpose::Message,
-                        approval_level,
-                        spoken,
-                    },
-                )?;
-                self.keep_acknowledgement(id, session_id, ack);
-                Ok(outcome)
+                let options = crate::sessions::TurnOptions {
+                    model: model.as_deref(),
+                    effort: effort.as_deref(),
+                    purpose: crate::sessions::TurnPurpose::Message,
+                    approval_level,
+                    spoken,
+                };
+                if spoken {
+                    self.send_spoken(id, actor, session_id, &text, &files, options)
+                } else {
+                    self.send_follow_up(id, session_id, &text, &files, options)
+                }
             }
             Action::RetrySession {
                 approval_level,
@@ -1314,16 +1310,26 @@ impl Core {
                 files,
                 spoken,
             } => {
-                let (text, ack) = self.voice_turn(actor, session_id, text, spoken)?;
-                let outcome = self.steer_session(id, session_id, &text, &files, spoken)?;
-                self.keep_acknowledgement(id, session_id, ack);
-                Ok(outcome)
+                if spoken {
+                    // Goes where he can take it by then: his turn may have
+                    // ended, or (on Antigravity) it waits for the next one.
+                    let options = crate::sessions::TurnOptions {
+                        model: None,
+                        effort: None,
+                        purpose: crate::sessions::TurnPurpose::Message,
+                        approval_level: None,
+                        spoken,
+                    };
+                    self.send_spoken(id, actor, session_id, &text, &files, options)
+                } else {
+                    self.steer_session(id, session_id, &text, &files, false)
+                }
             }
             Action::QueueSessionMessage {
                 session_id,
                 text,
                 files,
-            } => self.queue_session_message(id, session_id, &text, &files),
+            } => self.queue_session_message(id, session_id, &text, &files, false),
             Action::CancelQueuedMessage {
                 session_id,
                 message_id,
@@ -2284,40 +2290,17 @@ impl Core {
     }
 
     /// Spoken turns are a person talking to Dingus, and nothing else.
-    fn require_spoken_to_dingus(&self, actor: Actor, stream_id: StreamId) -> Result<(), CoreError> {
+    pub(crate) fn require_spoken_to_dingus(
+        &self,
+        actor: Actor,
+        stream_id: StreamId,
+    ) -> Result<(), CoreError> {
         if actor != Actor::Human || !db::is_oracle_stream(&*self.lock()?, stream_id)? {
             return Err(CoreError::invalid(
                 "Only a person talking to Dingus can send a spoken message.",
             ));
         }
         Ok(())
-    }
-
-    /// The text to send for a turn in `session_id`: with the voice note when
-    /// it was said aloud, after a quick spoken acknowledgement if one comes
-    /// back in time. Also returns the acknowledgement, to keep in the chat.
-    fn voice_turn(
-        &self,
-        actor: Actor,
-        session_id: SessionId,
-        text: String,
-        spoken: bool,
-    ) -> Result<(String, Option<String>), CoreError> {
-        if !spoken {
-            return Ok((text, None));
-        }
-        let stream_id =
-            crate::sessions::store::require_session(&*self.lock()?, session_id)?.stream_id;
-        self.require_spoken_to_dingus(actor, stream_id)?;
-        let ack = self.acknowledge(session_id, &text);
-        let said = ack.as_ref().map(|(line, kind)| match kind {
-            crate::voice::ack::Kind::SmallTalk => crate::voice::note::Said::SmallTalk(line),
-            crate::voice::ack::Kind::Request
-            | crate::voice::ack::Kind::Navigation
-            | crate::voice::ack::Kind::Stop => crate::voice::note::Said::Reaction(line),
-        });
-        let text = crate::voice::note::wrap(&text, said);
-        Ok((text, ack.map(|(line, _kind)| line)))
     }
 
     fn ensure_oracle_stream(&self, id: ActionId, actor: Actor) -> Result<ActionOutcome, CoreError> {

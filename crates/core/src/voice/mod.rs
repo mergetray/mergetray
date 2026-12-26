@@ -26,10 +26,12 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::Core;
-use crate::actions::ActionOutcome;
+use crate::actions::{ActionOutcome, Actor};
 use crate::error::CoreError;
 use crate::ids::{ActionId, SessionId};
-use crate::sessions::{SessionEvent, SessionSink, ViewerGone};
+use crate::sessions::{
+    SessionEvent, SessionProvider, SessionSink, SessionState, TurnOptions, ViewerGone, store,
+};
 
 pub use self::hearing::{HearingEvent, HearingSink};
 use self::provider::VoiceProvider;
@@ -115,6 +117,9 @@ pub(crate) struct Voices {
     /// A quick reaction started early, on the live words, while the person
     /// paused at the end of their turn. The turn uses it if its words match.
     early: Mutex<Option<ack::Asking>>,
+    /// Spoken turns being sent, by action, with the quick reaction to say
+    /// once the session takes the turn. A refused turn says nothing.
+    reacting: Mutex<HashMap<ActionId, Option<String>>>,
 }
 
 impl Voices {
@@ -165,6 +170,47 @@ impl Voices {
     /// Stops what's being said to `session_id`.
     pub(crate) fn cancel(&self, session_id: SessionId) {
         self.each(session_id, |listener| listener.queue.cancel());
+    }
+
+    /// Whether anyone is listening to what Dingus says in `session_id`.
+    pub(crate) fn is_listening(&self, session_id: SessionId) -> bool {
+        self.listeners
+            .lock()
+            .is_ok_and(|listeners| listeners.contains_key(&session_id))
+    }
+
+    /// Holds `line`, the quick reaction to the spoken turn `id` is sending,
+    /// until the session takes that turn ([`Voices::admitted`]).
+    fn react_when_admitted(&self, id: ActionId, line: Option<String>) {
+        if let Ok(mut reacting) = self.reacting.lock() {
+            let _previous = reacting.insert(id, line);
+        }
+    }
+
+    /// The session took the spoken turn `id`: what he was saying stops, and
+    /// his quick reaction to it is said. Nothing for any other turn.
+    pub(crate) fn admitted(&self, id: ActionId, session_id: SessionId) {
+        let Some(line) = self
+            .reacting
+            .lock()
+            .ok()
+            .and_then(|mut reacting| reacting.remove(&id))
+        else {
+            return;
+        };
+        self.cancel(session_id);
+        if let Some(line) = line {
+            self.remember_ack(&line);
+            self.say(session_id, &line);
+        }
+    }
+
+    /// The spoken turn `id` is done being sent. Returns whether the session
+    /// took it (so its reaction was said).
+    fn settle_reaction(&self, id: ActionId) -> bool {
+        self.reacting
+            .lock()
+            .is_ok_and(|mut reacting| reacting.remove(&id).is_none())
     }
 
     fn add(&self, session_id: SessionId, listener: Listener) -> Result<(), CoreError> {
@@ -423,16 +469,12 @@ impl Core {
         }
     }
 
-    /// A spoken turn arrived in `session_id`: stops what he was saying, and
-    /// says a quick reaction if one comes in time, using the one started on
-    /// the live words when they match. Returns what was said, for the note.
-    /// Late or failed, a greeting or mic check still gets a canned line.
-    pub(crate) fn acknowledge(
-        &self,
-        session_id: SessionId,
-        words: &str,
-    ) -> Option<(String, ack::Kind)> {
-        self.voices.cancel(session_id);
+    /// A spoken turn arrived in `session_id`: his quick reaction to it, if one
+    /// comes in time, using the one started on the live words when they
+    /// match. Late or failed, a greeting or mic check still gets a canned
+    /// line. Nothing is said yet: only once the session takes the turn
+    /// ([`Core::send_spoken`]).
+    fn react(&self, session_id: SessionId, words: &str) -> Option<(String, ack::Kind)> {
         let early = self.voices.take_early();
         if ack::holds(words) {
             return None;
@@ -486,8 +528,104 @@ impl Core {
             }
         }?;
         let line = reply.line?;
-        self.voices.remember_ack(&line);
-        self.voices.say(session_id, &line);
         Some((line, reply.kind))
     }
+
+    /// Sends what the person said aloud to Dingus's session `session_id`,
+    /// with the voice note. It goes where the session can take it once his
+    /// quick reaction is back, which can be a second or two after the
+    /// interface chose: into his turn if he's still working, as the next turn
+    /// if he has finished, or queued for his next turn if he can't be steered.
+    /// The reaction is said, and kept in the chat, only once a turn takes it.
+    pub(crate) fn send_spoken(
+        &self,
+        id: ActionId,
+        actor: Actor,
+        session_id: SessionId,
+        words: &str,
+        files: &[String],
+        options: TurnOptions<'_>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let stream_id = store::require_session(&*self.lock()?, session_id)?.stream_id;
+        self.require_spoken_to_dingus(actor, stream_id)?;
+        let reaction = self.react(session_id, words);
+        let said = reaction.as_ref().map(|(line, kind)| match kind {
+            ack::Kind::SmallTalk => note::Said::SmallTalk(line),
+            ack::Kind::Request | ack::Kind::Navigation | ack::Kind::Stop => {
+                note::Said::Reaction(line)
+            }
+        });
+        let text = note::wrap(words, said);
+        let (line, _kind) = reaction.unzip();
+        self.voices.react_when_admitted(id, line.clone());
+        let sent = self.send_spoken_where_it_fits(id, session_id, words, &text, files, options);
+        let taken = self.voices.settle_reaction(id);
+        let outcome = sent?;
+        if taken {
+            self.keep_acknowledgement(id, session_id, line);
+        }
+        Ok(outcome)
+    }
+
+    fn send_spoken_where_it_fits(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+        words: &str,
+        text: &str,
+        files: &[String],
+        options: TurnOptions<'_>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let options = TurnOptions {
+            spoken: true,
+            ..options
+        };
+        let sent = match self.spoken_route(session_id)? {
+            // Queued with only their words; the note is added when it's sent.
+            SpokenRoute::Queue => self.queue_session_message(id, session_id, words, files, true),
+            SpokenRoute::Steer => self.steer_session(id, session_id, text, files, true),
+            SpokenRoute::FollowUp => {
+                return self.send_follow_up(id, session_id, text, files, options);
+            }
+        };
+        sent.or_else(|refused| {
+            // His turn ended while the steer or queued message was on its
+            // way: what they said starts the next one.
+            if self.spoken_route(session_id)? == SpokenRoute::FollowUp {
+                self.send_follow_up(id, session_id, text, files, options)
+            } else {
+                Err(refused)
+            }
+        })
+    }
+
+    /// Where a spoken message can go, given what the session is doing now.
+    fn spoken_route(&self, session_id: SessionId) -> Result<SpokenRoute, CoreError> {
+        let session = store::require_session(&*self.lock()?, session_id)?;
+        let next_turn = !session.state.is_active()
+            || (session.state == SessionState::WaitingForInput
+                && session.current_turn_id.is_none());
+        Ok(if next_turn {
+            SpokenRoute::FollowUp
+        } else if session.provider == SessionProvider::Antigravity
+            || session.current_turn_id.is_none()
+        {
+            // Antigravity can't be steered, and a turn still starting has
+            // nothing to steer yet: it waits for the next turn.
+            SpokenRoute::Queue
+        } else {
+            SpokenRoute::Steer
+        })
+    }
+}
+
+/// Where a spoken message goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpokenRoute {
+    /// A new turn: he isn't working.
+    FollowUp,
+    /// Into the turn he's working on.
+    Steer,
+    /// After the turn he's working on.
+    Queue,
 }

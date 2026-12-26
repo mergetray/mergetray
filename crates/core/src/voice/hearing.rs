@@ -50,7 +50,12 @@ impl From<Heard> for HearingEvent {
 /// Receives one hearing's events. Must not block.
 pub type HearingSink = Arc<dyn Fn(HearingEvent) -> Result<(), ViewerGone> + Send + Sync>;
 
-type Open = Mutex<HashMap<u64, Arc<Mutex<Box<dyn Hearing>>>>>;
+type Shared = Arc<Mutex<Box<dyn Hearing>>>;
+
+/// Each token's slot is reserved before the provider can report, and empty
+/// until its hearing is handed over. A hearing that's over before then finds
+/// its slot gone, and is closed rather than kept.
+type Open = Mutex<HashMap<u64, Option<Shared>>>;
 
 /// The hearings open now, by token.
 #[derive(Default)]
@@ -72,8 +77,8 @@ impl std::fmt::Debug for Hearings {
 }
 
 impl Hearings {
-    fn get(&self, token: u64) -> Option<Arc<Mutex<Box<dyn Hearing>>>> {
-        self.open.lock().ok()?.get(&token).cloned()
+    fn get(&self, token: u64) -> Option<Shared> {
+        self.open.lock().ok()?.get(&token)?.clone()
     }
 
     fn close(open: &Open, token: u64) {
@@ -113,12 +118,33 @@ impl Core {
                 Hearings::close(&open, token);
             }
         });
-        let hearing = provider.listen(&key, heard).map_err(CoreError::Invalid)?;
-        let _previous = hearings
+        let _reserved = hearings
             .open
             .lock()
             .map_err(|_poisoned| CoreError::LockPoisoned)?
-            .insert(token, Arc::new(Mutex::new(hearing)));
+            .insert(token, None);
+        let hearing = match provider.listen(&key, heard) {
+            Ok(hearing) => hearing,
+            Err(detail) => {
+                Hearings::close(&hearings.open, token);
+                return Err(CoreError::Invalid(detail));
+            }
+        };
+        // It may already be over (it couldn't connect): then its slot is gone,
+        // and it's closed here instead of staying open.
+        let over = {
+            let mut open = hearings
+                .open
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)?;
+            if let Some(slot) = open.get_mut(&token) {
+                *slot = Some(Arc::new(Mutex::new(hearing)));
+                None
+            } else {
+                Some(hearing)
+            }
+        };
+        drop(over);
         Ok(token)
     }
 
