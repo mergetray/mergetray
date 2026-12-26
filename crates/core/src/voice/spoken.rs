@@ -1,0 +1,536 @@
+//! Splits the `<spoken>…</spoken>` line Dingus opens a message with from the
+//! text shown in the chat, as the message streams in.
+
+/// How much of a message's opening is held back waiting for `</spoken>`.
+/// Past this, the held text goes to the chat unchanged.
+pub(crate) const MAX_HELD_CHARS: usize = 600;
+/// The longest fallback line, in characters (before the ellipsis).
+pub(crate) const MAX_FALLBACK_CHARS: usize = 280;
+
+const OPEN: &str = "<spoken>";
+const CLOSE: &str = "</spoken>";
+
+/// What one piece of a message becomes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Split {
+    /// Text for the chat. Empty while the opening could still be a spoken line.
+    pub chat: String,
+    /// The spoken line, once it closes.
+    pub spoken: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum State {
+    /// Nothing decided: the text so far could still open with `<spoken>`.
+    #[default]
+    Opening,
+    /// Inside `<spoken>`, waiting for `</spoken>`.
+    Inside,
+    /// The spoken line closed; drop whitespace before the chat text.
+    Closed,
+    /// Everything else goes to the chat.
+    Passing,
+}
+
+/// One per agent message. Feed it the message's deltas in order.
+#[derive(Debug, Default)]
+pub struct SpokenSplitter {
+    state: State,
+    /// Text held back while the opening is undecided.
+    held: String,
+    spoke: bool,
+}
+
+impl SpokenSplitter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, delta: &str) -> Split {
+        match self.state {
+            State::Passing => chat(delta.to_owned()),
+            State::Closed => {
+                let rest = delta.trim_start();
+                if rest.is_empty() {
+                    return Split::default();
+                }
+                self.state = State::Passing;
+                chat(rest.to_owned())
+            }
+            State::Opening | State::Inside => {
+                self.held.push_str(delta);
+                self.decide()
+            }
+        }
+    }
+
+    /// The message ended: anything still held goes to the chat.
+    pub fn finish(&mut self) -> Split {
+        match self.state {
+            State::Opening | State::Inside => self.give_up(),
+            State::Closed | State::Passing => Split::default(),
+        }
+    }
+
+    /// Whether this message had a spoken line.
+    #[must_use]
+    pub fn spoke(&self) -> bool {
+        self.spoke
+    }
+
+    fn decide(&mut self) -> Split {
+        let lead = self.held.trim_start();
+        if self.state == State::Opening {
+            if lead.starts_with(OPEN) {
+                self.state = State::Inside;
+            } else if OPEN.starts_with(lead) {
+                return self.hold();
+            } else {
+                return self.give_up();
+            }
+        }
+        let body = lead.get(OPEN.len()..).unwrap_or_default();
+        // A closing tag only counts within the cap, so a whole message and the
+        // same message in pieces always split the same way.
+        let leading = self
+            .held
+            .len()
+            .saturating_sub(lead.len())
+            .saturating_add(OPEN.len());
+        let closed = body.find(CLOSE).filter(|&end| {
+            let through = leading.saturating_add(end).saturating_add(CLOSE.len());
+            self.held
+                .get(..through)
+                .is_some_and(|text| text.chars().count() <= MAX_HELD_CHARS)
+        });
+        let Some(end) = closed else {
+            return self.hold();
+        };
+        let line = body.get(..end).unwrap_or_default().trim();
+        let rest = body
+            .get(end.saturating_add(CLOSE.len())..)
+            .unwrap_or_default()
+            .trim_start();
+        let spoken = (!line.is_empty()).then(|| line.to_owned());
+        let split = Split {
+            chat: rest.to_owned(),
+            spoken,
+        };
+        self.spoke = split.spoken.is_some();
+        self.state = if rest.is_empty() {
+            State::Closed
+        } else {
+            State::Passing
+        };
+        self.held.clear();
+        split
+    }
+
+    fn hold(&mut self) -> Split {
+        if self.held.chars().count() > MAX_HELD_CHARS {
+            self.give_up()
+        } else {
+            Split::default()
+        }
+    }
+
+    fn give_up(&mut self) -> Split {
+        self.state = State::Passing;
+        chat(std::mem::take(&mut self.held))
+    }
+}
+
+fn chat(text: String) -> Split {
+    Split {
+        chat: text,
+        spoken: None,
+    }
+}
+
+/// Splits a whole message the way [`SpokenSplitter`] splits it in pieces:
+/// the spoken line, if any, and the chat text.
+#[must_use]
+pub fn split_message(text: &str) -> (Option<String>, String) {
+    let mut splitter = SpokenSplitter::new();
+    let first = splitter.push(text);
+    let last = splitter.finish();
+    (first.spoken, first.chat + &last.chat)
+}
+
+/// `rest` without the sentences at its start that the spoken `line` already
+/// said, so a reply that repeats itself shows and is read once.
+#[must_use]
+pub fn without_repeats(line: &str, rest: &str) -> String {
+    let said = words(line);
+    let mut rest = rest.trim_start();
+    loop {
+        let end = rest
+            .char_indices()
+            .find(|&(index, c)| {
+                c == '\n'
+                    || (matches!(c, '.' | '!' | '?')
+                        && rest
+                            .get(index.saturating_add(1)..)
+                            .and_then(|after| after.chars().next())
+                            .is_none_or(char::is_whitespace))
+            })
+            .map_or(rest.len(), |(index, c)| index.saturating_add(c.len_utf8()));
+        let sentence = rest.get(..end).unwrap_or(rest);
+        let spoken = words(sentence);
+        if spoken.is_empty() || !said.contains(&spoken) {
+            return rest.to_owned();
+        }
+        rest = rest.get(end..).unwrap_or_default().trim_start();
+    }
+}
+
+/// Words that carry no meaning of their own, left out when comparing.
+const FILLER: &[&str] = &[
+    "the", "and", "that", "that's", "thats", "this", "with", "would", "from", "just", "its",
+    "it's", "into", "your", "you", "are", "was", "has", "have", "for", "but", "not", "can", "will",
+    "yes", "now", "then", "since", "until", "also", "there", "here", "what", "when", "which",
+    "they", "them", "our", "out", "all", "any", "one", "too", "very", "really",
+];
+
+/// The meaningful words of `text`, roughly stemmed ("keeping" and "keep" match).
+fn meaning(text: &str) -> std::collections::HashSet<String> {
+    words(text)
+        .split(' ')
+        .filter(|word| word.chars().count() >= 3 && !FILLER.contains(word))
+        .map(|word| {
+            ["ing", "ed", "s"]
+                .iter()
+                .find_map(|ending| word.strip_suffix(ending).filter(|stem| stem.len() >= 3))
+                .unwrap_or(word)
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Whether `rest` just rewords the spoken `line`: they share much of their
+/// meaning. Such a rest is shown but not read aloud, so he doesn't say it twice.
+#[must_use]
+pub fn restates(line: &str, rest: &str) -> bool {
+    let (said, written) = (meaning(line), meaning(rest));
+    let shared = said.intersection(&written).count();
+    let smaller = said.len().min(written.len());
+    // At least a third of the shorter one's meaning, and more than a word or two.
+    shared >= 3 && shared.saturating_mul(10) >= smaller.saturating_mul(3)
+}
+
+/// Lowercase words and numbers, for comparing what was said.
+fn words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The most of a reply read aloud in full, in characters.
+pub(crate) const MAX_READ_CHARS: usize = 600;
+
+/// A reply short and plain enough to read aloud in full: prose only, with no
+/// table, list, code, heading, or quote, and at most [`MAX_READ_CHARS`]. Its
+/// text without Markdown, or `None` when it should only be summarized.
+#[must_use]
+pub fn readable(text: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let numbered = line.split_once(['.', ')']).is_some_and(|(number, rest)| {
+            !number.is_empty()
+                && number.chars().all(|c| c.is_ascii_digit())
+                && rest.starts_with(' ')
+        });
+        let structured = ["```", "~~~", "#", "|", ">", "- ", "* ", "+ "]
+            .iter()
+            .any(|marker| line.starts_with(marker));
+        if structured || numbered {
+            return None;
+        }
+        lines.push(plain(line));
+    }
+    let text = lines.join(" ");
+    let text = text.trim();
+    (!text.is_empty() && text.chars().count() <= MAX_READ_CHARS).then(|| text.to_owned())
+}
+
+/// A short line to say for a message with no spoken line: its first sentence
+/// or two, without Markdown. `None` when there's nothing to say.
+#[must_use]
+pub fn fallback(text: &str) -> Option<String> {
+    let mut fenced = false;
+    let mut words = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.is_empty() || line.starts_with('#') || line.starts_with('|') {
+            continue;
+        }
+        let line = line.trim_start_matches('>').trim_start();
+        let line = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|marker| line.strip_prefix(marker))
+            .or_else(|| {
+                let (number, rest) = line.split_once(". ")?;
+                number.chars().all(|c| c.is_ascii_digit()).then_some(rest)
+            })
+            .unwrap_or(line);
+        words.push(plain(line));
+    }
+    let joined = words.join(" ");
+    let text = first_sentences(joined.trim(), 2);
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() <= MAX_FALLBACK_CHARS {
+        return Some(text.to_owned());
+    }
+    let cut: String = text.chars().take(MAX_FALLBACK_CHARS).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    Some(format!("{}…", cut.trim_end()))
+}
+
+/// `line` without emphasis, code marks, link targets, or spoken-line tags
+/// (an unclosed `<spoken>` reaches the chat text unchanged).
+fn plain(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        if let Some(tag) = [OPEN, CLOSE].into_iter().find(|&tag| rest.starts_with(tag)) {
+            rest = rest.get(tag.len()..).unwrap_or_default();
+            continue;
+        }
+        if c == '['
+            && let Some((label, after)) = rest.get(1..).and_then(|tail| tail.split_once("]("))
+            && let Some((_target, tail)) = after.split_once(')')
+        {
+            out.push_str(&plain(label));
+            rest = tail;
+            continue;
+        }
+        if !matches!(c, '*' | '`') && !rest.starts_with("__") {
+            out.push(c);
+        }
+        let width = if rest.starts_with("__") {
+            2
+        } else {
+            c.len_utf8()
+        };
+        rest = rest.get(width..).unwrap_or_default();
+    }
+    out
+}
+
+/// The first `count` sentences of `text`.
+fn first_sentences(text: &str, count: usize) -> &str {
+    let mut seen = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        if matches!(c, '.' | '!' | '?')
+            && chars.peek().is_none_or(|&(_, next)| next.is_whitespace())
+        {
+            seen += 1;
+            if seen == count {
+                return text
+                    .get(..index.saturating_add(c.len_utf8()))
+                    .unwrap_or(text);
+            }
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(pieces: &[&str]) -> (Option<String>, String) {
+        let mut splitter = SpokenSplitter::new();
+        let mut chat = String::new();
+        let mut spoken = None;
+        for piece in pieces {
+            let split = splitter.push(piece);
+            chat.push_str(&split.chat);
+            if split.spoken.is_some() {
+                assert!(spoken.is_none(), "spoke twice");
+                spoken = split.spoken;
+            }
+        }
+        let split = splitter.finish();
+        chat.push_str(&split.chat);
+        assert!(split.spoken.is_none());
+        assert_eq!(splitter.spoke(), spoken.is_some());
+        (spoken, chat)
+    }
+
+    #[test]
+    fn a_whole_tag_is_spoken_and_kept_out_of_the_chat() {
+        assert_eq!(
+            run(&["<spoken>Two streams need you.</spoken>\nHere's the list."]),
+            (
+                Some("Two streams need you.".to_owned()),
+                "Here's the list.".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_tag_split_at_every_offset_splits_the_same() {
+        let text = "  <spoken>Héllo there 👋</spoken>\n\nThe **rest**.";
+        let expected = (
+            Some("Héllo there 👋".to_owned()),
+            "The **rest**.".to_owned(),
+        );
+        let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+        for &first in &boundaries {
+            for &second in boundaries.iter().filter(|&&second| second >= first) {
+                let pieces = [
+                    text.get(..first).unwrap(),
+                    text.get(first..second).unwrap(),
+                    text.get(second..).unwrap(),
+                ];
+                assert_eq!(run(&pieces), expected, "{pieces:?}");
+            }
+        }
+        assert_eq!(split_message(text), expected);
+    }
+
+    #[test]
+    fn a_message_without_a_tag_passes_through_at_once() {
+        let mut splitter = SpokenSplitter::new();
+        assert_eq!(splitter.push("Hi").chat, "Hi");
+        assert_eq!(splitter.push(" there").chat, " there");
+        assert_eq!(splitter.finish(), Split::default());
+        assert_eq!(
+            run(&["<b>bold</b> text"]),
+            (None, "<b>bold</b> text".to_owned())
+        );
+        assert_eq!(run(&["<", "spo", "il>x"]), (None, "<spoil>x".to_owned()));
+    }
+
+    #[test]
+    fn a_possible_tag_is_held_until_it_is_decided() {
+        let mut splitter = SpokenSplitter::new();
+        assert_eq!(splitter.push(" <spo").chat, "");
+        assert_eq!(splitter.push("ken>Hi").chat, "");
+        let split = splitter.push("</spoken>Rest");
+        assert_eq!(split.spoken.as_deref(), Some("Hi"));
+        assert_eq!(split.chat, "Rest");
+    }
+
+    #[test]
+    fn an_unclosed_tag_goes_to_the_chat_unchanged() {
+        let long = format!("<spoken>{}", "a".repeat(MAX_HELD_CHARS));
+        assert_eq!(run(&[&long, " more"]), (None, format!("{long} more")));
+        assert_eq!(split_message(&long), (None, long.clone()));
+        assert_eq!(
+            run(&["<spoken>never closed"]),
+            (None, "<spoken>never closed".to_owned())
+        );
+    }
+
+    #[test]
+    fn only_the_opening_line_counts() {
+        assert_eq!(
+            run(&["First.\n<spoken>Later</spoken> stays"]),
+            (None, "First.\n<spoken>Later</spoken> stays".to_owned())
+        );
+        assert_eq!(
+            run(&["<spoken>One</spoken>Then <spoken>two</spoken>"]),
+            (
+                Some("One".to_owned()),
+                "Then <spoken>two</spoken>".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn an_empty_spoken_line_says_nothing() {
+        assert_eq!(run(&["<spoken> </spoken>Text"]), (None, "Text".to_owned()));
+    }
+
+    #[test]
+    fn sentences_the_spoken_line_already_said_are_dropped_from_the_rest() {
+        assert_eq!(
+            without_repeats(
+                "Hey, I'm here. What would you like to do next?",
+                "What would you like to do next?"
+            ),
+            ""
+        );
+        assert_eq!(
+            without_repeats(
+                "Payments is ready.",
+                "Payments is ready! Docs needs review."
+            ),
+            "Docs needs review."
+        );
+        assert_eq!(
+            without_repeats("Two streams need you.", "Here's the list."),
+            "Here's the list."
+        );
+        // Only a repeat at the start: the same words later are part of the details.
+        assert_eq!(without_repeats("Done.", "Next:\n- Done."), "Next:\n- Done.");
+    }
+
+    #[test]
+    fn a_rest_that_rewords_the_spoken_line_is_a_restatement() {
+        assert!(restates(
+            "Agreed, that's two thinking signs at once. Dropping the bubble in the transcript and keeping the one underneath would make it cleaner.",
+            "Yes, remove it. Two thinking indicators at once just adds clutter. Keep the one underneath, since it's already the status line. Then the transcript area can stay empty until real text from me arrives."
+        ));
+        assert!(!restates("Two streams need you.", "Here's the list."));
+        assert!(!restates(
+            "I made the stream.",
+            "Its session is starting now, and I'll check on it when it finishes."
+        ));
+    }
+
+    #[test]
+    fn a_short_plain_reply_is_read_in_full() {
+        assert_eq!(
+            readable("I created **Small front-end design polish** and its session is working now.\n\nIt's scoped to a few small fixes.").as_deref(),
+            Some("I created Small front-end design polish and its session is working now. It's scoped to a few small fixes.")
+        );
+        assert_eq!(readable("  "), None);
+    }
+
+    #[test]
+    fn tables_lists_code_and_long_replies_are_not_read_in_full() {
+        assert_eq!(
+            readable("Here:\n\n| Stream | State |\n|---|---|\n| Payments | Ready |"),
+            None
+        );
+        assert_eq!(readable("Three things:\n- one\n- two"), None);
+        assert_eq!(readable("Three things:\n1. one\n2. two"), None);
+        assert_eq!(readable("Run this:\n```\nls\n```"), None);
+        assert_eq!(readable("## Status\nAll good."), None);
+        assert_eq!(readable(&"word ".repeat(200)), None);
+    }
+
+    #[test]
+    fn fallback_keeps_the_first_sentences_without_markdown() {
+        assert_eq!(
+            fallback("## Status\n\n**Payments** is ready. `Docs` needs [review](https://x.y). Third one.\n- item").as_deref(),
+            Some("Payments is ready. Docs needs review.")
+        );
+        assert_eq!(fallback("```\ncode\n```\nDone").as_deref(), Some("Done"));
+        assert_eq!(fallback("  \n```rust\nfn x() {}\n```"), None);
+        assert_eq!(
+            fallback("<spoken>Looking at payments now. It's ready. More").as_deref(),
+            Some("Looking at payments now. It's ready.")
+        );
+        assert_eq!(fallback("<spoken></spoken>"), None);
+        let unclosed = format!("<spoken>{}", "a".repeat(MAX_HELD_CHARS));
+        let (line, chat) = split_message(&unclosed);
+        assert!(line.is_none());
+        assert!(fallback(&chat).is_some_and(|line| !line.contains('<')));
+        let long = "word ".repeat(200);
+        assert!(fallback(&long).is_some_and(|line| line.chars().count() <= MAX_FALLBACK_CHARS + 1));
+    }
+}

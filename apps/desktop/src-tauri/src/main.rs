@@ -9,6 +9,7 @@ compile_error!("MergeTray currently supports macOS only.");
 
 mod clipboard;
 mod commands;
+mod hearing;
 mod linear_handoff;
 mod links;
 mod notifications;
@@ -23,6 +24,7 @@ mod updater;
 #[cfg(feature = "local-updater-test")]
 mod updater_smoke;
 mod view_menu;
+mod voice;
 mod zoom;
 
 use std::path::PathBuf;
@@ -255,6 +257,15 @@ fn open_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// What the core gets from this machine: its tools, agent signals, build, and voice.
+fn system_deps(tools: ToolPaths, worktrees_root: PathBuf, database: &std::path::Path) -> CoreDeps {
+    let mut deps = CoreDeps::system(tools, worktrees_root);
+    deps.signals = agent_signals(database);
+    deps.build = build_info();
+    deps.voice = voice::provider();
+    deps
+}
+
 /// Opens the core and starts everything beside the interface.
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let (database, worktrees_root) = data_paths(app)?;
@@ -296,10 +307,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     let mailbox = Arc::new(links::Mailbox::default());
     let _previous = app.manage(Arc::clone(&mailbox));
-    let mut deps = CoreDeps::system(tools, worktrees_root);
+    let mut deps = system_deps(tools, worktrees_root, &database);
     deps.on_open = Some(links::open_handler(mailbox, handle.clone()));
-    deps.signals = agent_signals(&database);
-    deps.build = build_info();
     deps.app_version = app.package_info().version.to_string();
     deps.updater = updater::configure(app)?;
     deps.on_change = Some(ChangeNotifier(Arc::new(move || {
@@ -403,6 +412,10 @@ fn main() {
 }
 
 /// The app's plugins, window and menu handlers, and commands.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat list registers every command the interface can call"
+)]
 fn app_builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -471,6 +484,18 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::context_image,
             commands::attach_session,
             commands::detach_session,
+            commands::voice_status,
+            commands::voice_warm,
+            commands::voice_prepare_ack,
+            commands::voice_cancel_ack,
+            commands::voice_listen,
+            commands::voice_hear,
+            commands::voice_end_listening,
+            commands::attach_voice,
+            commands::detach_voice,
+            commands::cancel_voice,
+            commands::voice_sample,
+            commands::open_microphone_settings,
             commands::list_models,
             commands::prompt_commands,
             commands::search_prompt_files,

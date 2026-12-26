@@ -597,6 +597,7 @@ fn declined(item: SessionItem) -> SessionItem {
             detail,
         },
         other @ (SessionItem::Warning { .. }
+        | SessionItem::Acknowledgement { .. }
         | SessionItem::UserMessage { .. }
         | SessionItem::AgentMessage { .. }
         | SessionItem::Reasoning { .. }

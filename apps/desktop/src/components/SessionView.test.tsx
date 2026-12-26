@@ -114,7 +114,9 @@ const update = async (run: () => void) => {
 const resize = (element: Element) => {
   for (const observer of observers) if (observer.targets.has(element)) observer.notify();
 };
+/** The reader scrolls, by hand: a wheel gesture, then the scroll it makes. */
 const scroll = (value: number) => {
+  scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true }));
   scroller.scrollTop = value;
   scroller.dispatchEvent(new Event("scroll"));
 };

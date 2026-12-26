@@ -19,6 +19,7 @@ impl Harness {
             provider: SessionProvider::Pi,
             stream_id,
             prompt: prompt.to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

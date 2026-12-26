@@ -296,7 +296,9 @@ impl SessionRuntime {
                                 &conn,
                                 session_id,
                                 &turn_id,
-                                super::results::unwrap_json_fence(text),
+                                super::results::unwrap_json_fence(
+                                    &self.chat_text(session_id, text),
+                                ),
                             )?;
                         }
                         self.apply_observation(session_id, observation)

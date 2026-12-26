@@ -10,6 +10,8 @@
 //! Prompts are scripted by their text:
 //! - `question select` / `question input`: waits for an answer, then echoes it
 //! - `reply <text>`: streams `<text>` in pieces, then finishes with it
+//! - `speak <line> | <text>`: answers with a `<spoken>` line, the tags split
+//!   across deltas (a spoken turn's `<voice-turn>` note is skipped)
 //! - `think <text>`: thinks `<text>`, then answers
 //! - `run <command>`: runs the command with `/bin/sh` (no question)
 //! - `edit <path>`: edits the file in the working folder (no question)
@@ -67,6 +69,8 @@ fn value_after(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
+#[path = "support/speak.rs"]
+mod speak;
 #[path = "support/workflow_classifier.rs"]
 mod workflow_classifier;
 
@@ -314,9 +318,14 @@ impl Pi {
 
     /// An assistant message whose text streams in pieces.
     fn say(&mut self, text: &str) {
+        self.say_in(text, text.split_inclusive(' '));
+    }
+
+    /// An assistant message streamed as `pieces`, which join to `text`.
+    fn say_in<'p>(&mut self, text: &str, pieces: impl Iterator<Item = &'p str>) {
         self.assistant_start();
         update(&json!({ "type": "text_start", "contentIndex": 0 }));
-        for piece in text.split_inclusive(' ') {
+        for piece in pieces {
             update(&json!({ "type": "text_delta", "contentIndex": 0, "delta": piece }));
         }
         update(&json!({ "type": "text_end", "contentIndex": 0, "content": text }));
@@ -511,9 +520,9 @@ impl Pi {
         emit(&json!({ "type": "agent_start" }));
         emit(&json!({ "type": "turn_start" }));
         self.user(text);
-        let scripted = text
+        let scripted = speak::script(text)
             .split_once("\n\nReturn only a single JSON object matching this JSON Schema")
-            .map_or(text, |(prefix, _)| prefix);
+            .map_or(speak::script(text), |(prefix, _)| prefix);
         if scripted.contains("Draft a pull request for this branch") {
             let draft = json!({
                 "title": "Prepared pull request",
@@ -526,6 +535,10 @@ impl Pi {
         let (verb, rest) = scripted.split_once(' ').unwrap_or((scripted, ""));
         match verb {
             "reply" => self.say(rest),
+            "speak" => {
+                let (text, deltas) = speak::answer(rest);
+                self.say_in(&text, deltas.iter().map(String::as_str));
+            }
             "question" => self.question(rest, lines),
             "think" => {
                 self.assistant_start();

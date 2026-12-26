@@ -34,7 +34,15 @@ it("configures Dingus in his own section, with no switch to turn him on", async 
     expect(dingus?.textContent).toContain("Oracle agent");
     expect(dingus?.querySelector('[role="switch"]')).toBeNull();
     const alpha = host.querySelector('section[aria-labelledby="alpha-heading"]');
-    expect(alpha?.textContent).not.toContain("Dingus");
+    // Only his voice is early; Dingus himself has no switch.
+    const switches = Array.from(
+      alpha?.querySelectorAll("label") ?? [],
+      (label) => label.textContent,
+    );
+    expect(switches.filter((text) => text.includes("Dingus") && !text.includes("Voice"))).toEqual(
+      [],
+    );
+    expect(alpha?.textContent).toContain("Voice for Dingus");
   } finally {
     act(() => {
       root.unmount();

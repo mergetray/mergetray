@@ -71,6 +71,7 @@ mod suggestions;
 mod tasks;
 mod triggers;
 mod updates;
+mod voice;
 mod workflow_exchange;
 mod workflows;
 mod worktrees;
@@ -1000,6 +1001,9 @@ fn deps(github: Arc<FakeGitHub>, clock: Arc<ManualClock>, worktrees_root: &Path)
         codex_home: Some(worktrees_root.join(".codex-home")),
         default_device_name: None,
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        // Never the real Keychain or OpenAI.
+        secrets: Arc::new(mergetray_core::voice::key::MemorySecretStore::default()),
+        voice: None,
     }
 }
 

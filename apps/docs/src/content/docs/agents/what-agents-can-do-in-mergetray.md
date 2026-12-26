@@ -40,6 +40,8 @@ In **Settings → Agents → Agent MCP access**, four independent toggles contro
 
 Dingus can also take the window where you ask. Say “open the checkout stream’s pull request” or “show me Settings → Agents”, and he opens a stream (at a tool such as **Pull Request**, **Design**, or **Sessions**, or at one of its sessions), the Overview and its lists, **Metrics**, **Automations**, a workflow, or a Settings pane. This only changes what the window shows. Regular coding agents can't move the window.
 
+**Talking to Dingus** (alpha: turn on **Voice for Dingus** in **Settings → Alpha**). Add an OpenAI API key under **Dingus the Oracle → Voice**; it's kept in your Keychain and used only for his voice. Click the mic in his chat to start a hands-free conversation: talk, pause, and he answers out loud in a sentence or two while his full reply appears in the chat. Talk over him to stop or redirect him (on Antigravity, what you say waits for his next turn, which he still answers out loud). Press **End** or **Esc** to turn the mic off; it also turns off after two minutes without speech. Approvals still need a click. While the mic is on, an orange glow shows behind his button. What you say (as audio, only while you're talking) and what he says aloud (as text) go to OpenAI to be transcribed and spoken; MergeTray keeps no audio, only your words as your message.
+
 ## Wait for updates and run workflows
 
 > Start our enabled “Release check” routine, wait for it to finish or reach a review gate, and summarize its findings here.

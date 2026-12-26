@@ -148,6 +148,7 @@ fn follow_up(core: &Core, session_id: SessionId, text: &str) {
                 approval_level: None,
                 session_id,
                 text: text.to_owned(),
+                spoken: false,
                 files: Vec::new(),
                 model: None,
                 effort: None,
@@ -166,6 +167,7 @@ fn start_session(core: &Core, stream_id: StreamId, prompt: &str) -> Session {
                 provider: SessionProvider::ClaudeCode,
                 stream_id,
                 prompt: prompt.to_owned(),
+                spoken: false,
                 files: Vec::new(),
                 // The cheapest model is plenty for these checks.
                 model: Some("haiku".to_owned()),

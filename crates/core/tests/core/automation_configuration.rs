@@ -452,6 +452,7 @@ fn configuration_actor_policy_denies_observation_ended_and_runner_requests() {
             stream_id: root,
             execution_policy: ExecutionPolicy::Observation { tools: vec![] },
             prompt: "reply observed".to_owned(),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,

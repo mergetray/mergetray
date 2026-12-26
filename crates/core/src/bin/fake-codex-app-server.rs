@@ -3,6 +3,8 @@
 //! It speaks the same newline-delimited JSON-RPC and decides what to do from
 //! the text of each turn:
 //! - `reply <text>`: answers with `<text>` (streamed as two deltas)
+//! - `speak <line> | <text>`: answers with a `<spoken>` line, the tags split
+//!   across deltas; `speak_hang` streams it and then works until interrupted
 //! - `run <command>`: asks for approval, then runs or declines the command
 //! - `edit <path>`: reports a file change
 //! - `ask`: asks a mid-turn question and reports the answer
@@ -19,7 +21,8 @@
 //! reasoning), reported as the thread's running total. Totals start from zero
 //! in each process, as a resumed thread's do.
 //!
-//! The script is the turn's last text input; earlier inputs are context.
+//! The script is the turn's last text input; earlier inputs are context. A
+//! spoken turn's `<voice-turn>` note is skipped.
 //!
 //! Threads persist as files under `$TMPDIR/mergetray-fake-codex/`, so a new
 //! process can resume them; deleting a file makes resume fail. The params of
@@ -36,6 +39,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+
+#[path = "support/speak.rs"]
+mod speak;
 
 use serde_json::{Value, json};
 
@@ -193,6 +199,19 @@ impl Server {
     }
 
     fn answer(&mut self, thread: &str, turn: &str, text: &str) {
+        let split = text
+            .char_indices()
+            .nth(text.chars().count() / 2)
+            .map_or(text.len(), |(index, _)| index);
+        let deltas = [
+            text.get(..split).unwrap_or_default(),
+            text.get(split..).unwrap_or_default(),
+        ];
+        self.answer_in(thread, turn, text, &deltas);
+    }
+
+    /// Starts an agent message and streams `deltas`; returns its id.
+    fn stream_message(&mut self, thread: &str, turn: &str, deltas: &[&str]) -> String {
         let item_id = self.id("msg");
         let empty =
             json!({ "type": "agentMessage", "id": item_id, "text": "", "phase": "final_answer" });
@@ -200,19 +219,17 @@ impl Server {
             "item/started",
             &json!({ "threadId": thread, "turnId": turn, "item": empty, "startedAtMs": 0 }),
         );
-        let split = text
-            .char_indices()
-            .nth(text.chars().count() / 2)
-            .map_or(text.len(), |(index, _)| index);
-        for delta in [
-            text.get(..split).unwrap_or_default(),
-            text.get(split..).unwrap_or_default(),
-        ] {
+        for delta in deltas {
             self.notify(
                 "item/agentMessage/delta",
                 &json!({ "threadId": thread, "turnId": turn, "itemId": item_id, "delta": delta }),
             );
         }
+        item_id
+    }
+
+    fn answer_in(&mut self, thread: &str, turn: &str, text: &str, deltas: &[&str]) {
+        let item_id = self.stream_message(thread, turn, deltas);
         let done =
             json!({ "type": "agentMessage", "id": item_id, "text": text, "phase": "final_answer" });
         self.notify(
@@ -475,7 +492,8 @@ impl Server {
                     &turn,
                     &json!({ "type": "userMessage", "id": user_id, "content": content }),
                 );
-                self.contract_turn(&thread, &turn, texts.last().map_or("", String::as_str), params);
+                let script = speak::script(texts.last().map_or("", String::as_str));
+                self.contract_turn(&thread, &turn, script, params);
                 if let Some(sample) = self.samples.remove(&thread) {
                     self.send(&sample);
                 }
@@ -680,6 +698,19 @@ impl Server {
         }
     }
 
+    /// Answers with a spoken line; with `hang`, streams it and keeps working.
+    fn speak(&mut self, thread: &str, turn: &str, rest: &str, hang: bool) {
+        let (text, deltas) = speak::answer(rest);
+        let deltas: Vec<&str> = deltas.iter().map(String::as_str).collect();
+        if hang {
+            let _item = self.stream_message(thread, turn, &deltas);
+            let _previous = self.hanging.insert(thread.to_owned(), turn.to_owned());
+        } else {
+            self.answer_in(thread, turn, &text, &deltas);
+            self.finish(thread, turn, "completed", None);
+        }
+    }
+
     fn run_turn(&mut self, thread: &str, turn: &str, text: &str) {
         let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
         match verb {
@@ -742,6 +773,7 @@ impl Server {
             "hang" => {
                 let _previous = self.hanging.insert(thread.to_owned(), turn.to_owned());
             }
+            "speak" | "speak_hang" => self.speak(thread, turn, rest, verb == "speak_hang"),
             "quota" => {
                 self.notify(
                     "account/rateLimits/updated",

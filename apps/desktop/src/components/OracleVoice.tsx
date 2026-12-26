@@ -1,0 +1,628 @@
+/**
+ * Talking to Dingus: the conversation (above the panel, so it keeps going
+ * while the panel is closed), the mic button's hook into his composer, the
+ * voice bar that takes the composer's place while the mic is on, and the
+ * listening ring on his floating button.
+ */
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
+
+import { backend } from "../api";
+import { useCheckVoiceKey, useDispatch, useLoadSession } from "../api/queries";
+import type { SessionId } from "../bindings/SessionId";
+import type { SessionState } from "../bindings/SessionState";
+import type { OracleConfig } from "../bindings/OracleConfig";
+import type { Settings } from "../bindings/Settings";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import { defaultApproval } from "../lib/approvalPreference";
+import { useSetupTools } from "../lib/useSetupTools";
+import { VoiceConversation, type VoicePhase, type VoiceSnapshot } from "../lib/voice/conversation";
+import { Button } from "./Button";
+import { ComposerVoiceContext, type ComposerVoice } from "./composerVoice";
+import { MicrophoneIcon } from "./Icons";
+import { Dingus } from "./Dingus";
+import { defaultOracleConfig } from "./OracleSettings";
+
+/** States in which his turn is still running. */
+const WORKING: readonly SessionState[] = ["starting", "working", "waiting_for_approval"];
+
+interface OracleVoice {
+  enabled: boolean;
+  snapshot: VoiceSnapshot;
+  conversation: VoiceConversation;
+  start: () => void;
+  end: () => void;
+  /** The composer's height when the mic was clicked, for the voice bar to shrink from. */
+  fromHeight: number | null;
+  /** The conversation the panel shows. */
+  setSession: (sessionId: SessionId | null) => void;
+  /** A session voice started from a new chat, for the panel to show. */
+  started: SessionId | null;
+  onOpenSettings: () => void;
+}
+
+const OracleVoiceContext = createContext<OracleVoice | null>(null);
+
+export function useOracleVoice(): OracleVoice | null {
+  return useContext(OracleVoiceContext);
+}
+
+/** Sets `property` on `element` to `read()` every animation frame, until stopped. */
+function everyFrame(element: HTMLElement | null, property: string, read: () => number): () => void {
+  let frame = 0;
+  const paint = () => {
+    element?.style.setProperty(property, String(read()));
+    frame = requestAnimationFrame(paint);
+  };
+  frame = requestAnimationFrame(paint);
+  return () => {
+    cancelAnimationFrame(frame);
+  };
+}
+
+/** Holds the latest of something for callbacks made long after a render. */
+class Current<T> {
+  private value: T;
+
+  constructor(value: T) {
+    this.value = value;
+  }
+
+  get(): T {
+    return this.value;
+  }
+
+  set(value: T): void {
+    this.value = value;
+  }
+}
+
+/** What the conversation needs from the panel, kept current by its provider. */
+interface Latest {
+  dispatch: ReturnType<typeof useDispatch>;
+  config: OracleConfig;
+  detail: StreamDetail | null;
+  loadSession: ReturnType<typeof useLoadSession>;
+  checkKey: () => Promise<boolean>;
+}
+
+/** The conversation, calling the core and reading `latest` only when it needs to. */
+function createConversation(
+  latest: Current<Latest>,
+  setStarted: (id: SessionId) => void,
+): VoiceConversation {
+  return new VoiceConversation({
+    warm: () => backend.voiceWarm(),
+    prepareAck: (words) => backend.voicePrepareAck(words),
+    cancelAck: () => backend.voiceCancelAck(),
+    listen: (onEvent) => backend.voiceListen(onEvent),
+    hear: (token, pcm) => backend.voiceHear(token, pcm),
+    endListening: (token, commit) => backend.voiceEndListening(token, commit),
+    attachVoice: (id, onEvent) => backend.attachVoice(id, onEvent),
+    detachVoice: (id, token) => backend.detachVoice(id, token),
+    cancelVoice: (id) => backend.cancelVoice(id),
+    dispatch: (action) => latest.get().dispatch.mutateAsync(action),
+    hasKey: () => latest.get().checkKey(),
+    startSession: async (text) => {
+      const { dispatch: run, config: chosen, detail: oracle, loadSession: load } = latest.get();
+      if (oracle === null) return null;
+      const outcome = await run.mutateAsync({
+        type: "start_session",
+        streamId: oracle.summary.stream.id,
+        provider: chosen.provider,
+        prompt: text,
+        files: [],
+        model: chosen.model,
+        effort: chosen.effort,
+        approvalLevel: chosen.approvalLevel ?? defaultApproval[chosen.provider],
+        executionPolicy: { kind: "ordinary" },
+        spoken: true,
+      });
+      if (outcome.type !== "session_started") return null;
+      setStarted(outcome.session.id);
+      await load(outcome.session.id);
+      return outcome.session.id;
+    },
+  });
+}
+
+export function OracleVoiceProvider({
+  enabled,
+  settings,
+  detail,
+  onOpenSettings,
+  children,
+}: {
+  /** The "Voice for Dingus" alpha feature is on. */
+  enabled: boolean;
+  settings: Settings;
+  detail: StreamDetail | null;
+  onOpenSettings: () => void;
+  children: ReactNode;
+}) {
+  const checkKey = useCheckVoiceKey();
+  // The voice bar shows what goes wrong.
+  const dispatch = useDispatch(undefined, { quiet: true, errorNotice: "inline" });
+  const loadSession = useLoadSession();
+  const setup = useSetupTools();
+  const config = settings.oracle ?? defaultOracleConfig(settings, setup.tools);
+  const [sessionId, setSessionId] = useState<SessionId | null>(null);
+  const [started, setStarted] = useState<SessionId | null>(null);
+
+  // What the conversation calls, always current.
+  const [latest] = useState(
+    () => new Current<Latest>({ dispatch, config, detail, loadSession, checkKey }),
+  );
+  useLayoutEffect(() => {
+    latest.set({ dispatch, config, detail, loadSession, checkKey });
+  });
+  const [conversation] = useState(() => createConversation(latest, setStarted));
+  const snapshot = useSyncExternalStore(conversation.subscribe, conversation.getSnapshot);
+
+  // A chat voice just started stays the conversation until the panel shows another one.
+  const conversationId = sessionId ?? started;
+  const session = useMemo(() => {
+    if (detail === null || conversationId === null) return null;
+    return detail.sessions.find((entry) => entry.session.id === conversationId)?.session ?? null;
+  }, [detail, conversationId]);
+  useEffect(() => {
+    conversation.update(
+      session === null
+        ? null
+        : { id: session.id, provider: session.provider, working: WORKING.includes(session.state) },
+    );
+  }, [conversation, session]);
+
+  // Off with the feature, and when the panel's owner goes away (Dingus hidden, or quitting).
+  useEffect(() => {
+    if (!enabled) conversation.stop();
+  }, [conversation, enabled]);
+  useEffect(
+    () => () => {
+      conversation.stop();
+    },
+    [conversation],
+  );
+
+  const [fromHeight, setFromHeight] = useState<number | null>(null);
+  const start = useCallback(() => {
+    void conversation.start();
+  }, [conversation]);
+  const startFrom = useCallback(
+    (height: number | null) => {
+      setFromHeight(height);
+      start();
+    },
+    [start],
+  );
+  const end = useCallback(() => {
+    conversation.stop();
+  }, [conversation]);
+  const setSession = useCallback((id: SessionId | null) => {
+    setSessionId(id);
+    if (id !== null) setStarted((current) => (current === id ? current : null));
+  }, []);
+
+  const value = useMemo<OracleVoice>(
+    () => ({
+      enabled,
+      snapshot,
+      conversation,
+      start,
+      end,
+      fromHeight,
+      setSession,
+      started,
+      onOpenSettings,
+    }),
+    [enabled, snapshot, conversation, start, end, fromHeight, setSession, started, onOpenSettings],
+  );
+  const active = snapshot.phase !== "off";
+  const composer = useMemo<ComposerVoice | null>(
+    () => (enabled ? { onVoice: startFrom, active } : null),
+    [enabled, startFrom, active],
+  );
+
+  return (
+    <OracleVoiceContext.Provider value={value}>
+      <ComposerVoiceContext.Provider value={composer}>{children}</ComposerVoiceContext.Provider>
+    </OracleVoiceContext.Provider>
+  );
+}
+
+/** Where each spark sits around Dingus (degrees), and when it first flickers (seconds). */
+const SPARKS: readonly { angle: number; delay: number; period: number }[] = [
+  { angle: 20, delay: 0.2, period: 2.6 },
+  { angle: 85, delay: 1.4, period: 3.4 },
+  { angle: 150, delay: 0.7, period: 2.9 },
+  { angle: 205, delay: 2.1, period: 3.8 },
+  { angle: 265, delay: 1.1, period: 3.1 },
+  { angle: 320, delay: 2.6, period: 4.2 },
+];
+
+/**
+ * The brand-orange glow behind Dingus's floating button, there whenever the
+ * mic is on, even with the panel closed. Sparks flicker around it now and
+ * then, and it swells with his voice as he speaks.
+ */
+export function OracleFabVoice() {
+  const voice = useOracleVoice();
+  const ring = useRef<HTMLSpanElement>(null);
+  const phase = voice?.snapshot.phase ?? "off";
+  const conversation = voice?.conversation;
+  const on = phase !== "off";
+  useEffect(() => {
+    if (!on || conversation === undefined) return;
+    return everyFrame(ring.current, "--voice-glow", () => conversation.speakingLevel());
+  }, [on, conversation]);
+  if (!on) return null;
+  return (
+    <span ref={ring} className="oracle-fab-listening" data-phase={phase} aria-hidden="true">
+      {SPARKS.map(({ angle, delay, period }) => (
+        <span
+          key={angle}
+          className="oracle-fab-spark"
+          style={{
+            transform: `rotate(${String(angle)}deg)`,
+            animationDelay: `${String(delay)}s`,
+            animationDuration: `${String(period)}s`,
+          }}
+        />
+      ))}
+    </span>
+  );
+}
+
+/**
+ * Dingus on his floating button. While he talks out loud, he isn't shown thinking: his voice
+ * glow is what moves then, and two glows at once is too much.
+ */
+export function OracleFabDingus(props: ComponentProps<typeof Dingus>) {
+  const voice = useOracleVoice();
+  const speaking = voice?.snapshot.phase === "speaking";
+  return <Dingus {...props} mood={speaking ? "idle" : props.mood} />;
+}
+
+const PHASE_LABEL: Record<VoicePhase, string> = {
+  off: "",
+  starting: "Starting…",
+  listening: "Listening",
+  hearing: "Listening",
+  heard: "Got it…",
+  thinking: "Thinking",
+  speaking: "Speaking",
+};
+
+/** How many bars the meter has, each one band of a voice, low to high. */
+const BARS = 40;
+/** The quietest a voice is scaled to, so silence stays flat. */
+const PEAK_FLOOR = 0.35;
+/** The bands the bars span: speech lives from about 150 Hz to 6 kHz. */
+const LOWEST_BIN = 1;
+const HIGHEST_BIN = 34;
+/** How far apart, in time, neighbouring bars start to fade in or out. */
+const STAGGER_MS = 9;
+const FADE_MS = 90;
+/** How fast words type in and delete. */
+const TYPE_MS = 45;
+const DELETE_MS = 22;
+
+/** What the meter shows: someone's bars, words, or nothing. */
+type MeterShow =
+  { kind: "bars"; who: "you" | "dingus" } | { kind: "text"; text: string } | { kind: "none" };
+
+function meterShow(phase: VoicePhase): MeterShow {
+  switch (phase) {
+    case "listening":
+    case "hearing":
+    case "heard":
+      return { kind: "bars", who: "you" };
+    case "speaking":
+      return { kind: "bars", who: "dingus" };
+    case "thinking":
+    case "starting":
+      return { kind: "text", text: PHASE_LABEL[phase] };
+    case "off":
+      return { kind: "none" };
+  }
+}
+
+function meterKey(show: MeterShow): string {
+  switch (show.kind) {
+    case "bars":
+      return `bars:${show.who}`;
+    case "text":
+      return `text:${show.text}`;
+    case "none":
+      return "none";
+  }
+}
+
+/** How long `show` takes to come in or go out. */
+function meterLength(show: MeterShow, leaving: boolean): number {
+  switch (show.kind) {
+    case "bars":
+      return (BARS - 1) * STAGGER_MS + FADE_MS;
+    case "text":
+      return show.text.length * (leaving ? DELETE_MS : TYPE_MS);
+    case "none":
+      return 0;
+  }
+}
+
+const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
+
+/** A voice's bands as bar heights (0…1), scaled to how loud it's been lately. */
+interface VoiceSource {
+  spectrum: () => Uint8Array;
+  level: () => number;
+}
+
+/**
+ * The voice bar's meter. While they talk: purple EQ bars (their bubbles' colour), one band
+ * of their voice each, rising from the middle with a dimmer reflection. When they finish,
+ * the bars fade out right to left and "Thinking" types in, in monospace. When Dingus talks,
+ * it deletes and his orange bars fade in left to right, moving with his voice.
+ */
+function VoiceMeter({
+  phase,
+  you,
+  dingus,
+}: {
+  phase: VoicePhase;
+  you: VoiceSource;
+  dingus: VoiceSource;
+}) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  // Read each frame, so a phase change doesn't restart the drawing.
+  const phaseRef = useRef(phase);
+  useLayoutEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
+  useEffect(() => {
+    const element = canvas.current;
+    const context = element?.getContext("2d");
+    if (!element || !context) return;
+    const heights = new Array<number>(BARS).fill(0);
+    let peak = PEAK_FLOOR;
+    let showing = meterShow(phaseRef.current);
+    let stage: "in" | "steady" | "out" = "in";
+    let started = performance.now();
+    let frame = 0;
+
+    const measure = (source: VoiceSource) => {
+      const bands = source.spectrum();
+      // Spread low to high on a log scale, the way an EQ shows it.
+      const raws = Array.from({ length: BARS }, (_, i) => {
+        const bin = Math.round(LOWEST_BIN * (HIGHEST_BIN / LOWEST_BIN) ** (i / (BARS - 1)));
+        return (bands[bin] ?? 0) / 255;
+      });
+      peak = Math.max(...raws, peak * 0.99, PEAK_FLOOR);
+      // Only sound moves them: a quiet room stays flat however sensitive the bands are.
+      const gate = clamp01((source.level() - 0.08) / 0.12);
+      for (let i = 0; i < BARS; i++) {
+        const target = clamp01(((raws[i] ?? 0) / peak - 0.12) / 0.7) ** 0.75 * gate;
+        const current = heights[i] ?? 0;
+        // Up at once, down a touch slower, so they jump rather than flicker.
+        heights[i] = current + (target - current) * (target > current ? 0.85 : 0.35);
+      }
+    };
+
+    const draw = (now: number) => {
+      const wanted = meterShow(phaseRef.current);
+      if (stage !== "out" && meterKey(wanted) !== meterKey(showing)) {
+        stage = "out";
+        started = now;
+      }
+      let elapsed = now - started;
+      if (stage === "out" && elapsed >= meterLength(showing, true)) {
+        showing = wanted;
+        stage = "in";
+        started = now;
+        elapsed = 0;
+        heights.fill(0);
+        peak = PEAK_FLOOR;
+      }
+      if (stage === "in" && elapsed >= meterLength(showing, false)) stage = "steady";
+
+      const ratio = window.devicePixelRatio;
+      const width = element.clientWidth;
+      const height = element.clientHeight;
+      if (element.width !== Math.round(width * ratio)) element.width = Math.round(width * ratio);
+      if (element.height !== Math.round(height * ratio)) {
+        element.height = Math.round(height * ratio);
+      }
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      context.clearRect(0, 0, width, height);
+      const middle = height / 2;
+      const style = getComputedStyle(element);
+
+      if (showing.kind === "bars") {
+        measure(showing.who === "you" ? you : dingus);
+        // Their purple is the meter's border colour; his orange its text colour (see CSS).
+        context.fillStyle = showing.who === "you" ? style.borderTopColor : style.color;
+        const reach = middle - 1;
+        const slot = width / BARS;
+        const barWidth = Math.max(1.5, slot * 0.55);
+        for (let i = 0; i < BARS; i++) {
+          // In left to right; out right to left.
+          const shown =
+            stage === "in"
+              ? clamp01((elapsed - i * STAGGER_MS) / FADE_MS)
+              : stage === "out"
+                ? 1 - clamp01((elapsed - (BARS - 1 - i) * STAGGER_MS) / FADE_MS)
+                : 1;
+          if (shown <= 0) continue;
+          const x = i * slot + (slot - barWidth) / 2;
+          // A sliver even when quiet, so the row of bars is always there.
+          const bar = Math.max(1.5, (heights[i] ?? 0) * reach);
+          context.globalAlpha = shown;
+          context.beginPath();
+          context.roundRect(x, middle - bar, barWidth, bar, [barWidth / 2, barWidth / 2, 0, 0]);
+          context.fill();
+          // The reflection.
+          context.globalAlpha = shown * 0.35;
+          context.beginPath();
+          context.roundRect(x, middle + 1, barWidth, bar, [0, 0, barWidth / 2, barWidth / 2]);
+          context.fill();
+        }
+        context.globalAlpha = 1;
+      } else if (showing.kind === "text") {
+        const { text } = showing;
+        const count =
+          stage === "in"
+            ? Math.min(text.length, Math.floor(elapsed / TYPE_MS))
+            : stage === "out"
+              ? Math.max(0, text.length - Math.floor(elapsed / DELETE_MS))
+              : text.length;
+        context.fillStyle = style.caretColor;
+        context.font = `500 12px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        context.textBaseline = "middle";
+        context.fillText(text.slice(0, count), 2, middle);
+      }
+      frame = requestAnimationFrame(draw);
+    };
+    frame = requestAnimationFrame(draw);
+    return () => {
+      cancelAnimationFrame(frame);
+    };
+  }, [you, dingus]);
+  return <canvas ref={canvas} className="oracle-voice-meter" aria-hidden="true" />;
+}
+
+/** Takes the composer's place while the mic is on, and shows why voice stopped. */
+export function OracleVoiceBar() {
+  const voice = useOracleVoice();
+  const level = useRef<HTMLSpanElement>(null);
+  const bar = useRef<HTMLDivElement>(null);
+  const on = voice !== null && voice.enabled && voice.snapshot.phase !== "off";
+  const conversation = voice?.conversation;
+  const fromHeight = voice?.fromHeight ?? null;
+  const you = useMemo<VoiceSource>(
+    () => ({
+      spectrum: () => conversation?.micSpectrum() ?? new Uint8Array(0),
+      level: () => conversation?.micLevel() ?? 0,
+    }),
+    [conversation],
+  );
+  const dingus = useMemo<VoiceSource>(
+    () => ({
+      spectrum: () => conversation?.speakingSpectrum() ?? new Uint8Array(0),
+      level: () => conversation?.speakingLevel() ?? 0,
+    }),
+    [conversation],
+  );
+  useEffect(() => {
+    if (!on || conversation === undefined) return;
+    return everyFrame(level.current, "--voice-level", () => conversation.micLevel());
+  }, [on, conversation]);
+  // The composer shrinks into the bar rather than jumping to its height.
+  useLayoutEffect(() => {
+    const element = bar.current;
+    if (!on || element === null || fromHeight === null) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const to = element.getBoundingClientRect().height;
+    if (Math.abs(to - fromHeight) < 1) return;
+    const shrink = element.animate(
+      [{ height: `${String(fromHeight)}px` }, { height: `${String(to)}px` }],
+      { duration: 280, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
+    );
+    return () => {
+      shrink.cancel();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only as the bar first appears; the height it starts from is read then
+  }, [on]);
+  if (!voice?.enabled) return null;
+  const { snapshot } = voice;
+  const { problem } = snapshot;
+  if (snapshot.phase === "off") {
+    if (problem === null) return null;
+    return (
+      <div className="oracle-voice-notice" role="alert">
+        <span className="oracle-voice-notice-text">
+          {problem.kind === "no_key" ? "Add an OpenAI API key to talk to Dingus." : problem.message}
+        </span>
+        <div className="oracle-voice-notice-actions">
+          {problem.kind === "no_key" && (
+            <Button
+              size="standard"
+              variant="outline"
+              onClick={() => {
+                voice.conversation.dismiss();
+                voice.onOpenSettings();
+              }}
+            >
+              Open Settings
+            </Button>
+          )}
+          {problem.kind === "microphone" && (
+            <Button
+              size="standard"
+              variant="outline"
+              onClick={() => {
+                void backend.openMicrophoneSettings();
+              }}
+            >
+              Open System Settings
+            </Button>
+          )}
+          <Button
+            size="standard"
+            variant="ghost"
+            onClick={() => {
+              voice.conversation.dismiss();
+            }}
+          >
+            Dismiss
+          </Button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div
+      ref={bar}
+      className="oracle-voice-bar"
+      data-phase={snapshot.phase}
+      role="group"
+      aria-label="Voice"
+    >
+      <span ref={level} className="oracle-voice-level" aria-hidden="true">
+        <MicrophoneIcon />
+      </span>
+      {snapshot.notice !== null ? (
+        <span className="oracle-voice-label oracle-voice-warning" title={snapshot.notice}>
+          {snapshot.notice}
+        </span>
+      ) : (
+        <>
+          <VoiceMeter phase={snapshot.phase} you={you} dingus={dingus} />
+          <span className="sr-only" aria-live="polite">
+            {PHASE_LABEL[snapshot.phase]}
+          </span>
+        </>
+      )}
+      <Button
+        size="standard"
+        variant="outline"
+        title="End (Esc)"
+        onClick={() => {
+          voice.end();
+        }}
+      >
+        End
+      </Button>
+    </div>
+  );
+}

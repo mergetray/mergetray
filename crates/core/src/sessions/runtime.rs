@@ -2,7 +2,8 @@
 //! (`headless.rs`) become stored state, events, and live updates
 //! for viewers; agent approval requests are stored for a person.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
@@ -48,6 +49,11 @@ pub(crate) struct SessionRuntime {
     codex_quota_reset: Mutex<Option<Timestamp>>,
     /// Agent messages being written, per session: item id → text so far.
     streaming: Mutex<HashMap<SessionId, Vec<StreamingText>>>,
+    /// Dingus sessions whose current turn was said aloud.
+    spoken: Mutex<HashSet<SessionId>>,
+    /// How each agent message of a spoken turn is split, by session and item.
+    /// Locked only while holding `streaming`.
+    voices: Mutex<HashMap<(SessionId, String), ItemVoice>>,
     /// Set while the app quits, so the closing connection isn't reported as a failure.
     pub(crate) quitting: AtomicBool,
     pub(crate) control_tokens: Mutex<HashMap<String, crate::external_actions::ControlToken>>,
@@ -91,6 +97,23 @@ impl std::fmt::Debug for SessionRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionRuntime").finish_non_exhaustive()
     }
+}
+
+/// How an agent message in a spoken turn reaches the chat.
+#[derive(Debug)]
+enum ItemVoice {
+    /// Its opening `<spoken>` line is said aloud as soon as it closes, and
+    /// opens the message in the chat, without its tags. `gap` is set once the
+    /// line went out and the rest hasn't started, so a blank line goes first.
+    Split {
+        splitter: crate::voice::spoken::SpokenSplitter,
+        gap: bool,
+    },
+    /// It was already streaming when the turn became spoken; left as it is.
+    Whole,
+    /// It finished and its line was said. Agents that report a message again
+    /// (Claude Code's final answer) get the same text without saying it twice.
+    Said,
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, CoreError> {
@@ -268,6 +291,8 @@ impl SessionRuntime {
             tokens: AtomicU64::new(1),
             codex_quota_reset: Mutex::new(None),
             streaming: Mutex::new(HashMap::new()),
+            spoken: Mutex::new(HashSet::new()),
+            voices: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
             control_tokens: Mutex::new(HashMap::new()),
             control_created: Mutex::new(HashMap::new()),
@@ -662,11 +687,161 @@ impl SessionRuntime {
         Ok(true)
     }
 
-    /// Forgets text being written for a session (its turn ended).
+    /// Forgets text being written for a session (its turn ended), and whether
+    /// that turn was spoken: the next turn is typed unless a person says it.
     pub(crate) fn clear_streaming(&self, session_id: SessionId) {
         if let Ok(mut streaming) = self.streaming.lock() {
             let _cleared = streaming.remove(&session_id);
+            if let Ok(mut voices) = self.voices.lock() {
+                voices.retain(|(id, _), _| *id != session_id);
+            }
+            let _typed = self.set_spoken(session_id, false);
         }
+    }
+
+    // ---- spoken turns ----------------------------------------------------------
+
+    /// Marks whether a Dingus session's current turn is said aloud, from its
+    /// next agent message on, until the turn ends. Returns what it was, so a
+    /// refused turn can put it back.
+    pub(crate) fn set_spoken(&self, session_id: SessionId, spoken: bool) -> bool {
+        let Ok(mut sessions) = self.spoken.lock() else {
+            return false;
+        };
+        if spoken {
+            !sessions.insert(session_id)
+        } else {
+            sessions.remove(&session_id)
+        }
+    }
+
+    fn is_spoken(&self, session_id: SessionId) -> bool {
+        self.spoken
+            .lock()
+            .is_ok_and(|sessions| sessions.contains(&session_id))
+    }
+
+    /// A finished message's text as the chat keeps it: without the spoken
+    /// line in a spoken turn.
+    pub(super) fn chat_text<'t>(&self, session_id: SessionId, text: &'t str) -> Cow<'t, str> {
+        if self.is_spoken(session_id) {
+            Cow::Owned(crate::voice::spoken::split_message(text).1)
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
+    /// Splits a streaming delta of a spoken turn's message: the chat text,
+    /// and the spoken line once it closes. Call while holding `streaming`.
+    fn voice_delta<'d>(
+        &self,
+        session_id: SessionId,
+        item_id: &str,
+        delta: &'d str,
+        started: bool,
+    ) -> (Cow<'d, str>, Option<String>) {
+        let Ok(mut voices) = self.voices.lock() else {
+            return (Cow::Borrowed(delta), None);
+        };
+        let key = (session_id, item_id.to_owned());
+        let voice = match voices.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if !self.is_spoken(session_id) {
+                    return (Cow::Borrowed(delta), None);
+                }
+                entry.insert(if started {
+                    ItemVoice::Whole
+                } else {
+                    ItemVoice::Split {
+                        splitter: crate::voice::spoken::SpokenSplitter::new(),
+                        gap: false,
+                    }
+                })
+            }
+        };
+        match voice {
+            ItemVoice::Split { splitter, gap } => {
+                let split = splitter.push(delta);
+                let mut chat = String::new();
+                if let Some(line) = &split.spoken {
+                    chat.push_str(line);
+                    *gap = true;
+                }
+                if !split.chat.is_empty() {
+                    if std::mem::take(gap) {
+                        chat.push_str("\n\n");
+                    }
+                    chat.push_str(&split.chat);
+                }
+                (Cow::Owned(chat), split.spoken)
+            }
+            ItemVoice::Whole | ItemVoice::Said => (Cow::Borrowed(delta), None),
+        }
+    }
+
+    /// Before a finished agent message of a spoken turn is kept: its spoken
+    /// line opens the text without its tags, and whatever wasn't said while
+    /// streaming is said now. A short plain reply is read in full; one with a
+    /// table, list, or code only has its spoken line said (or, without one,
+    /// its first sentences).
+    pub(super) fn voice_item(&self, session_id: SessionId, record: &mut SessionItemRecord) {
+        let super::SessionItem::AgentMessage { text, .. } = &mut record.item else {
+            return;
+        };
+        // In order with the message's deltas.
+        let Ok(streaming) = self.streaming.lock() else {
+            return;
+        };
+        let Ok(mut voices) = self.voices.lock() else {
+            return;
+        };
+        let key = (session_id, record.item_id.clone());
+        let (line_said, reported_again) = match voices.get(&key) {
+            Some(ItemVoice::Split { splitter, .. }) => (splitter.spoke(), false),
+            Some(ItemVoice::Said) => (true, true),
+            None if self.is_spoken(session_id) => (false, false),
+            Some(ItemVoice::Whole) | None => return,
+        };
+        let _previous = voices.insert(key, ItemVoice::Said);
+        drop(voices);
+        let (line, rest) = crate::voice::spoken::split_message(text);
+        // A reply that repeats its spoken line shows and is read once.
+        let rest = line.as_deref().map_or_else(
+            || rest.clone(),
+            |line| crate::voice::spoken::without_repeats(line, &rest),
+        );
+        *text = match &line {
+            Some(line) if !rest.is_empty() => format!("{line}\n\n{rest}"),
+            Some(line) => line.clone(),
+            None => rest.clone(),
+        };
+        if reported_again {
+            return;
+        }
+        let mut say = Vec::new();
+        if !line_said && let Some(line) = &line {
+            say.push(line.clone());
+        }
+        let reworded = line
+            .as_deref()
+            .is_some_and(|line| crate::voice::spoken::restates(line, &rest));
+        match crate::voice::spoken::readable(&rest) {
+            Some(_) if reworded => {}
+            Some(all) => say.push(all),
+            None if line.is_none() => say.extend(crate::voice::spoken::fallback(&rest)),
+            None => {}
+        }
+        for line in say {
+            self.send(
+                session_id,
+                SessionEvent::Speech {
+                    item_id: record.item_id.clone(),
+                    text: line,
+                },
+            );
+        }
+        drop(streaming);
     }
 
     /// Sends a finished item to the viewer, which no longer streams it.
@@ -753,18 +928,33 @@ impl SessionRuntime {
             return;
         };
         let entries = streaming.entry(session_id).or_default();
-        match entries.iter_mut().find(|entry| entry.item_id == item_id) {
-            Some(entry) => entry.text.push_str(delta),
+        let entry = entries.iter_mut().find(|entry| entry.item_id == item_id);
+        let started = entry.as_ref().is_some_and(|entry| !entry.text.is_empty());
+        let (delta, spoken) = self.voice_delta(session_id, item_id, delta, started);
+        if let Some(text) = spoken {
+            self.send(
+                session_id,
+                SessionEvent::Speech {
+                    item_id: item_id.to_owned(),
+                    text,
+                },
+            );
+        }
+        if delta.is_empty() {
+            return;
+        }
+        match entry {
+            Some(entry) => entry.text.push_str(&delta),
             None => entries.push(StreamingText {
                 item_id: item_id.to_owned(),
-                text: delta.to_owned(),
+                text: delta.clone().into_owned(),
             }),
         }
         self.send(
             session_id,
             SessionEvent::AgentDelta {
                 item_id: item_id.to_owned(),
-                delta: delta.to_owned(),
+                delta: delta.into_owned(),
             },
         );
         drop(streaming);
@@ -780,12 +970,13 @@ impl SessionRuntime {
         let Some((item_id, normalized)) = items::normalize(item) else {
             return Ok(());
         };
-        let record = SessionItemRecord {
+        let mut record = SessionItemRecord {
             item_id,
             turn_id: turn_id.to_owned(),
             item: normalized,
             completed_at: self.clock.now(),
         };
+        self.voice_item(session.id, &mut record);
         let Some(conn) = self.writable()? else {
             return Ok(());
         };
@@ -794,7 +985,12 @@ impl SessionRuntime {
             && item.get("delivery").is_none_or(Value::is_null)
             && let Some(text) = item.get("text").and_then(Value::as_str)
         {
-            super::results::capture(&conn, session.id, turn_id, text)?;
+            super::results::capture(
+                &conn,
+                session.id,
+                turn_id,
+                &self.chat_text(session.id, text),
+            )?;
         }
         let promoted = Self::persist_item(&conn, session.id, &record)?;
         drop(conn);

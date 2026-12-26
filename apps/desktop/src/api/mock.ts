@@ -55,6 +55,8 @@ import type { ActionOutcome } from "../bindings/ActionOutcome";
 import type { ActionRecord } from "../bindings/ActionRecord";
 import type { DeviceId } from "../bindings/DeviceId";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
+import type { HearingEvent } from "../bindings/HearingEvent";
+import type { VoiceStatus } from "../bindings/VoiceStatus";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
 import type { RemoteConnectionChange } from "../bindings/RemoteConnectionChange";
 import type { RemoteConnectionState } from "../bindings/RemoteConnectionState";
@@ -187,6 +189,33 @@ let deviceIdentity: DeviceIdentity = {
   id: "00000000-0000-7000-8000-000000000001",
   name: "This Mac",
 };
+/** Whether an OpenAI key is "saved" for Dingus's voice in the browser preview. */
+let mockVoiceKey = false;
+/** Hearings open in the browser preview, by token. */
+const mockHearings = new Map<number, (event: HearingEvent) => void>();
+const MOCK_NO_VOICE_KEY = "Add an OpenAI API key to talk to Dingus.";
+const MOCK_VOICES = [
+  "ballad",
+  "alloy",
+  "ash",
+  "coral",
+  "echo",
+  "fable",
+  "nova",
+  "onyx",
+  "sage",
+  "shimmer",
+  "verse",
+];
+function mockVoiceStatus(): VoiceStatus {
+  const picked = settings.oracle?.voice?.voice ?? null;
+  return {
+    key: mockVoiceKey ? "saved" : "missing",
+    available: true,
+    voice: picked !== null && MOCK_VOICES.includes(picked) ? picked : "ballad",
+    voices: [...MOCK_VOICES],
+  };
+}
 let remoteAccessState: RemoteAccessState = {
   config: { enabled: false, port: 47323, updatedAt: 0 },
   hostStatus: { state: "disabled" },
@@ -3669,6 +3698,19 @@ function execute(action: Action, notify = true): ActionOutcome {
       case "set_agent_preference":
         settings = applyAgentPreference(settings, action.preference);
         return { type: "settings_saved", settings };
+      case "set_open_ai_key": {
+        const key = action.key.trim();
+        if (key === "") fail({ kind: "invalid", message: "Paste an OpenAI API key." });
+        // Like OpenAI, the preview turns away keys that don't look like one.
+        if (!key.startsWith("sk-")) {
+          fail({ kind: "invalid", message: "Incorrect API key provided." });
+        }
+        mockVoiceKey = true;
+        return { type: "voice_key_changed", status: mockVoiceStatus() };
+      }
+      case "clear_open_ai_key":
+        mockVoiceKey = false;
+        return { type: "voice_key_changed", status: mockVoiceStatus() };
       case "rename_device": {
         const trimmed = action.name.trim();
         if (trimmed.length === 0) fail({ kind: "invalid", message: "A device needs a name." });
@@ -5534,6 +5576,26 @@ function execute(action: Action, notify = true): ActionOutcome {
         const m = findMockSession(action.sessionId);
         if (!isActiveSession(m.session))
           fail({ kind: "invalid", message: "This session has no active turn to steer." });
+        // Like the core, a spoken steer Antigravity can't take waits for his next turn.
+        if (m.session.provider === "antigravity" && action.spoken === true) {
+          const list = queuedMessages.get(action.sessionId) ?? [];
+          const messageId = `queued-${String(Date.now())}-${String(list.length + 1)}`;
+          list.push({
+            id: messageId,
+            text: action.text.trim(),
+            files: [...action.files],
+            sendError: null,
+            createdAt: now,
+          });
+          queuedMessages.set(action.sessionId, list);
+          changed(m);
+          return {
+            type: "session_message_queued",
+            stream: { ...findStream(m.session.streamId) },
+            session: { ...m.session },
+            messageId,
+          };
+        }
         if (m.session.provider === "antigravity")
           fail({
             kind: "invalid",
@@ -8861,6 +8923,41 @@ export const mockBackend: Backend = {
     await Promise.resolve();
     mockSessions.find((m) => m.session.id === sessionId)?.viewers.delete(token);
   },
+  voiceStatus: () => delay(() => mockVoiceStatus()),
+  // The browser preview has no speech service: it hears a fixed question and says nothing.
+  voiceWarm: () => delay(() => undefined),
+  voicePrepareAck: () => delay(() => undefined),
+  voiceCancelAck: () => delay(() => undefined),
+  voiceListen: (onEvent) =>
+    delay(() => {
+      if (!mockVoiceKey) fail({ kind: "invalid", message: MOCK_NO_VOICE_KEY });
+      viewerTokens += 1;
+      mockHearings.set(viewerTokens, onEvent);
+      return viewerTokens;
+    }),
+  voiceHear: (token) =>
+    delay(() => {
+      mockHearings.get(token)?.({ type: "words", text: "What needs" });
+    }),
+  voiceEndListening: (token, commit) =>
+    delay(() => {
+      const onEvent = mockHearings.get(token);
+      mockHearings.delete(token);
+      if (commit) onEvent?.({ type: "heard", text: "What needs me?" });
+    }),
+  attachVoice: () =>
+    delay(() => {
+      if (!mockVoiceKey) fail({ kind: "invalid", message: MOCK_NO_VOICE_KEY });
+      viewerTokens += 1;
+      return viewerTokens;
+    }),
+  detachVoice: () => Promise.resolve(),
+  cancelVoice: () => Promise.resolve(),
+  voiceSample: (_voice, onEvent) =>
+    delay(() => {
+      onEvent({ type: "line_done", seq: 0 });
+    }),
+  openMicrophoneSettings: () => Promise.resolve(),
   focusStream: () => Promise.resolve(),
   onLinearHandoff: () => Promise.resolve(() => undefined),
   observationTools: () =>

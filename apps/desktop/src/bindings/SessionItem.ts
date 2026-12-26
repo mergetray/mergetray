@@ -5,7 +5,7 @@ import type { ItemStatus } from "./ItemStatus";
 /**
  * One transcript entry, normalized from the provider's format.
  */
-export type SessionItem = { "type": "warning", text: string, } | { "type": "user_message", text: string, } | { "type": "agent_message", text: string, 
+export type SessionItem = { "type": "warning", text: string, } | { "type": "acknowledgement", text: string, } | { "type": "user_message", text: string, } | { "type": "agent_message", text: string, 
 /**
  * The turn's final answer, as opposed to commentary along the way.
  */

@@ -534,7 +534,30 @@ export const queryKeys = {
   metrics: (days: number) => ["metrics", days] as const,
   triggers: ["triggers"] as const,
   deliveries: (id: TriggerId) => ["deliveries", id] as const,
+  voiceStatus: ["voice-status"] as const,
 };
+
+/** Whether Dingus's voice is set up: a key saved, and his voice. Never the key itself. */
+export function useVoiceStatus(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.voiceStatus,
+    queryFn: () => backend.voiceStatus(),
+    enabled,
+  });
+}
+
+/** Asks the core afresh whether an OpenAI key is saved, for the mic button. */
+export function useCheckVoiceKey(): () => Promise<boolean> {
+  const client = useQueryClient();
+  return useCallback(async () => {
+    const status = await client.query({
+      queryKey: queryKeys.voiceStatus,
+      queryFn: () => backend.voiceStatus(),
+      staleTime: 0,
+    });
+    return status.key === "saved";
+  }, [client]);
+}
 
 export function useRepositories(deviceId?: DeviceId) {
   const client = useQueryClient();
@@ -1659,10 +1682,18 @@ function matchesActionStream(queryKey: readonly unknown[], action: Action): bool
   return queryKey[1] === action.streamId;
 }
 
+/** Only these change whether a key is saved or which voice he uses (reading it asks the Keychain). */
+const VOICE_STATUS_ACTIONS = new Set<Action["type"]>([
+  "set_open_ai_key",
+  "clear_open_ai_key",
+  "set_settings",
+]);
+
 function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Action): boolean {
   const head = String(queryKey[0]);
   if (overlaidViews.some((key) => key[0] === head)) return false;
   if (ACTION_STATIC_SKIP.has(head)) return false;
+  if (head === queryKeys.voiceStatus[0]) return VOICE_STATUS_ACTIONS.has(action.type);
   if (head === queryKeys.mergeMethods("")[0]) return MERGE_METHODS_ACTIONS.has(action.type);
   if (head === queryKeys.reviewers("")[0]) return REVIEWERS_ACTIONS.has(action.type);
   if (head === queryKeys.appUpdateStatus[0]) return APP_UPDATE_ACTIONS.has(action.type);

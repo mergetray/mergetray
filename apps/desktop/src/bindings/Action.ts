@@ -62,7 +62,7 @@ import type { JsonValue } from "./serde_json/JsonValue";
 /**
  * Every state-changing operation.
  */
-export type Action = { "type": "save_task_definition", executionPolicy: ExecutionPolicy, id: TaskDefinitionId | null, expectedRevision: number | null, name: string, template: string, parameters: Array<TaskParameter>, resultSchema: JsonValue | null, } | { "type": "delete_task_definition", definitionId: TaskDefinitionId, } | { "type": "set_task_mapping", rule: RuleId, definitionId: TaskDefinitionId | null, } | { "type": "check_for_updates" } | { "type": "update_and_restart", version: string, } | { "type": "set_settings", settings: Settings, } | { "type": "set_agent_preference", preference: AgentPreference, } | { "type": "rename_device", name: string, } | { "type": "set_remote_access_config", enabled: boolean, port: number | null, } | { "type": "create_pairing_code" } | { "type": "cancel_pairing_code" } | { "type": "revoke_paired_device", deviceId: DeviceId, } | { "type": "save_remote_host", deviceId: DeviceId, name: string, address: string | null, tailscaleNodeId: string | null, token: string | null, } | { "type": "remove_remote_host", deviceId: DeviceId, } | { "type": "register_repository", path: string, } | { "type": "remove_repository", repositoryId: RepositoryId, removeArchivedStreams: boolean, } | { "type": "set_repository_commands", repositoryId: RepositoryId, launchCommand: string, checksCommand: string, } | { "type": "set_repository_servers", repositoryId: RepositoryId, servers: Array<ServerSpec>, } | { "type": "rediscover_preview_servers", repositoryId: RepositoryId, provider?: SessionProvider | null, } | { "type": "set_repository_agent_config_trust", repositoryId: RepositoryId, trusted: boolean, } | { "type": "set_repository_excluded_files", repositoryId: RepositoryId, patterns: Array<string>, } | { "type": "create_stream", title: string, intent: string, repositoryId: RepositoryId | null, parentId: StreamId | null, source: SourceInput | null, 
+export type Action = { "type": "save_task_definition", executionPolicy: ExecutionPolicy, id: TaskDefinitionId | null, expectedRevision: number | null, name: string, template: string, parameters: Array<TaskParameter>, resultSchema: JsonValue | null, } | { "type": "delete_task_definition", definitionId: TaskDefinitionId, } | { "type": "set_task_mapping", rule: RuleId, definitionId: TaskDefinitionId | null, } | { "type": "check_for_updates" } | { "type": "update_and_restart", version: string, } | { "type": "set_settings", settings: Settings, } | { "type": "set_agent_preference", preference: AgentPreference, } | { "type": "rename_device", name: string, } | { "type": "set_open_ai_key", key: string, } | { "type": "clear_open_ai_key" } | { "type": "set_remote_access_config", enabled: boolean, port: number | null, } | { "type": "create_pairing_code" } | { "type": "cancel_pairing_code" } | { "type": "revoke_paired_device", deviceId: DeviceId, } | { "type": "save_remote_host", deviceId: DeviceId, name: string, address: string | null, tailscaleNodeId: string | null, token: string | null, } | { "type": "remove_remote_host", deviceId: DeviceId, } | { "type": "register_repository", path: string, } | { "type": "remove_repository", repositoryId: RepositoryId, removeArchivedStreams: boolean, } | { "type": "set_repository_commands", repositoryId: RepositoryId, launchCommand: string, checksCommand: string, } | { "type": "set_repository_servers", repositoryId: RepositoryId, servers: Array<ServerSpec>, } | { "type": "rediscover_preview_servers", repositoryId: RepositoryId, provider?: SessionProvider | null, } | { "type": "set_repository_agent_config_trust", repositoryId: RepositoryId, trusted: boolean, } | { "type": "set_repository_excluded_files", repositoryId: RepositoryId, patterns: Array<string>, } | { "type": "create_stream", title: string, intent: string, repositoryId: RepositoryId | null, parentId: StreamId | null, source: SourceInput | null, 
 /**
  * Work in the repository's local checkout instead of a worktree of its own.
  */
@@ -111,7 +111,12 @@ model: string | null,
 /**
  * A reasoning effort the model supports; `None` uses its default.
  */
-effort: string | null, } | { "type": "name_session", sessionId: SessionId, title: string, replacing: string, } | { "type": "send_follow_up", approvalLevel?: ApprovalLevel, sessionId: SessionId, text: string, files: Array<string>, 
+effort: string | null, 
+/**
+ * Said aloud to Dingus: the core adds the voice note for him and keeps
+ * his spoken line out of the chat. Only a person talking to Dingus sets it.
+ */
+spoken?: boolean, } | { "type": "name_session", sessionId: SessionId, title: string, replacing: string, } | { "type": "send_follow_up", approvalLevel?: ApprovalLevel, sessionId: SessionId, text: string, files: Array<string>, 
 /**
  * Switch model from this turn on; `None` keeps the current one.
  */
@@ -119,7 +124,17 @@ model: string | null,
 /**
  * Switch effort from this turn on; `None` keeps the current one.
  */
-effort: string | null, } | { "type": "retry_session", approvalLevel?: ApprovalLevel, sessionId: SessionId, model: string | null, effort: string | null, } | { "type": "suggest_session_follow_up", sessionId: SessionId, turnId: string, } | { "type": "cancel_refill_resume", sessionId: SessionId, } | { "type": "resume_after_refill", sessionId: SessionId, } | { "type": "steer_session", sessionId: SessionId, text: string, files: Array<string>, } | { "type": "queue_session_message", sessionId: SessionId, text: string, files: Array<string>, } | { "type": "cancel_queued_message", sessionId: SessionId, messageId: string, } | { "type": "send_queued_message", sessionId: SessionId, messageId: string | null, } | { "type": "interrupt_session", sessionId: SessionId, } | { "type": "resolve_approval", approvalId: ApprovalId, decision: ApprovalDecision, } | { "type": "answer_session_question", approvalId: ApprovalId, answers: { [key in string]: Array<string> }, } | { "type": "start_agent_task", streamId: StreamId, task: AgentTask, provider: SessionProvider, rows: number, cols: number, } | { "type": "start_local_review", approvalLevel?: ApprovalLevel, model?: string | null, effort?: string | null, streamId: StreamId, provider: SessionProvider, } | { "type": "start_planning", approvalLevel?: ApprovalLevel, streamId: StreamId, provider: SessionProvider, model: string | null, effort: string | null, 
+effort: string | null, 
+/**
+ * Said aloud to Dingus: the core adds the voice note for him and keeps
+ * his spoken line out of the chat. Only a person talking to Dingus sets it.
+ */
+spoken?: boolean, } | { "type": "retry_session", approvalLevel?: ApprovalLevel, sessionId: SessionId, model: string | null, effort: string | null, } | { "type": "suggest_session_follow_up", sessionId: SessionId, turnId: string, } | { "type": "cancel_refill_resume", sessionId: SessionId, } | { "type": "resume_after_refill", sessionId: SessionId, } | { "type": "steer_session", sessionId: SessionId, text: string, files: Array<string>, 
+/**
+ * Said aloud to Dingus: the core adds the voice note for him and keeps
+ * his spoken line out of the chat. Only a person talking to Dingus sets it.
+ */
+spoken?: boolean, } | { "type": "queue_session_message", sessionId: SessionId, text: string, files: Array<string>, } | { "type": "cancel_queued_message", sessionId: SessionId, messageId: string, } | { "type": "send_queued_message", sessionId: SessionId, messageId: string | null, } | { "type": "interrupt_session", sessionId: SessionId, } | { "type": "resolve_approval", approvalId: ApprovalId, decision: ApprovalDecision, } | { "type": "answer_session_question", approvalId: ApprovalId, answers: { [key in string]: Array<string> }, } | { "type": "start_agent_task", streamId: StreamId, task: AgentTask, provider: SessionProvider, rows: number, cols: number, } | { "type": "start_local_review", approvalLevel?: ApprovalLevel, model?: string | null, effort?: string | null, streamId: StreamId, provider: SessionProvider, } | { "type": "start_planning", approvalLevel?: ApprovalLevel, streamId: StreamId, provider: SessionProvider, model: string | null, effort: string | null, 
 /**
  * The person's own message, from the new-session composer. Empty
  * plans from the stream's intent alone.

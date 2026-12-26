@@ -62,6 +62,7 @@ vi.mock("../api/queries", () => ({
     };
   },
   useLoadSession: () => loadSession,
+  useCheckVoiceKey: () => () => Promise.resolve(false),
 }));
 
 const dingus = vi.hoisted(() => ({
@@ -383,8 +384,8 @@ describe("OracleOverlay", () => {
   }
 
   function pickConversation(title: string) {
-    click(host.querySelector('button[aria-label="Oracle conversation"]'));
-    const option = Array.from(document.querySelectorAll('[role="option"]')).find(
+    click(host.querySelector('button[title="Past chats"]'));
+    const option = Array.from(document.querySelectorAll('[role="menuitem"]')).find(
       (node) => node.textContent === title,
     );
     click(option ?? null);
@@ -425,19 +426,19 @@ describe("OracleOverlay", () => {
     expect(fade()).toBe("0px");
   });
 
-  it("puts the conversation picker in the controls only when there's a choice", () => {
+  it("puts past chats in the controls only when there are some", () => {
     renderOverlay();
     click(host.querySelector("button.oracle-fab"));
     const controls = () => host.querySelector('[role="group"][aria-label="Dingus controls"]');
-    const picker = () => controls()?.querySelector('button[aria-label="Oracle conversation"]');
+    const picker = () => controls()?.querySelector('button[title="Past chats"]');
     expect(picker()).not.toBeNull();
     expect(picker()).toBeDefined();
     expect(host.querySelector('button[aria-label^="Voice"]')).toBeNull();
 
-    // Memory has no conversation to pick.
+    // Memory has no chats to pick.
     click(host.querySelector('button[aria-label="Oracle memory"]'));
     expect(picker()).toBeNull();
-    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
 
     mockDetail = makeDetail(baseDetail, [makeSession("sess-a", "Conversation A")], "Memory", 1);
     renderOverlay();
@@ -458,7 +459,7 @@ describe("OracleOverlay", () => {
 
     // Buttons that come back with the Chat tab are just there.
     click(host.querySelector('button[aria-label="Oracle memory"]'));
-    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
     expect(controls.hasAttribute("data-arriving")).toBe(false);
   });
 
@@ -935,7 +936,7 @@ describe("OracleOverlay", () => {
     }
 
     // Switch back to Chat -> new-chat prompt and attachments survive.
-    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
     expect(
       host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask Dingus"]')?.value,
     ).toBe("Draft prompt for Dingus");
@@ -964,7 +965,7 @@ describe("OracleOverlay", () => {
     ).toBe("Saved memory");
 
     // Successful send clears the new-chat draft.
-    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
     click(host.querySelector('[data-testid="send-chat"]'));
     expect(mutateAsync).toHaveBeenCalledTimes(1);
     expect(
@@ -1044,7 +1045,7 @@ describe("OracleOverlay", () => {
     click(host.querySelector("button.oracle-fab"));
     sendFirst("What changed today?");
     click(host.querySelector('button[aria-label="Oracle memory"]'));
-    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
     expect(host.querySelector(".message-user")?.textContent).toContain("What changed today?");
 
     const input = askInput();
@@ -1057,14 +1058,6 @@ describe("OracleOverlay", () => {
   });
 
   it("shows a started session after a look at Memory, but not over another choice", async () => {
-    const pick = (title: string) => {
-      click(host.querySelector('button[aria-label="Oracle conversation"]'));
-      click(
-        [...document.querySelectorAll('[role="option"]')].find(
-          (node) => node.textContent === title,
-        ) ?? null,
-      );
-    };
     const sessions = [
       makeSession("sess-a", "Conversation A"),
       makeSession("sess-b", "Conversation B"),
@@ -1080,15 +1073,13 @@ describe("OracleOverlay", () => {
     mockDetail = makeDetail(baseDetail, [started, ...sessions], "", 1);
     renderOverlay();
     await start.succeed(started);
-    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
     expect(shownSession()).toBe("sess-new");
 
     click(host.querySelector('button[aria-label="New Oracle conversation"]'));
     sendFirst("Second");
-    // Picking what's already shown isn't another choice.
-    pick("New chat");
     expect(host.querySelector(".message-user")?.textContent).toContain("Second");
-    pick("Conversation B");
+    pickConversation("Conversation B");
     await start.succeed(started);
     expect(shownSession()).toBe("sess-b");
   });
@@ -1163,7 +1154,7 @@ describe("OracleOverlay", () => {
     expect(askInput()).toBeNull();
     await start.fail();
     expect(globalNotice).toHaveBeenCalledExactlyOnceWith(new Error("No worktree"));
-    click(host.querySelector('button[aria-label="Oracle chat"]'));
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
     expect(host.querySelector(".message-user")).toBeNull();
     expect(askInput()?.value).toBe("What changed today?");
     expect(attached()).toBe("/tmp/spec.md");

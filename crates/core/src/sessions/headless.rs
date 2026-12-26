@@ -460,12 +460,13 @@ impl SessionRuntime {
                 else {
                     return Ok(());
                 };
-                let record = SessionItemRecord {
+                let mut record = SessionItemRecord {
                     item_id,
                     turn_id,
                     item,
                     completed_at: self.clock.now(),
                 };
+                self.voice_item(session_id, &mut record);
                 let promoted = Self::persist_item(&conn, session_id, &record)?;
                 drop(conn);
                 self.item_done(session_id, record);
@@ -575,6 +576,9 @@ impl SessionRuntime {
                 error.map(ToOwned::to_owned),
                 now,
             )?;
+            // Before the session reads as idle, so the next turn (and whether
+            // it's spoken) starts clean.
+            self.clear_streaming(session_id);
             tx.commit()?;
             if recorded && status == TurnStatus::Completed {
                 self.workflow_observations
@@ -582,7 +586,6 @@ impl SessionRuntime {
                 self.runner_signal.notify();
             }
         }
-        self.clear_streaming(session_id);
         self.changed(session_id);
         self.wake_pull_request_sync();
         Ok(())

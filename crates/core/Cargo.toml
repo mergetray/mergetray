@@ -84,6 +84,8 @@ rustix = { version = "1.1.6", features = ["event", "process", "system"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 errno = "0.3.15"
 libproc = "0.15.0"
+# The Keychain, for the OpenAI key behind Dingus's voice.
+security-framework = "3.7.0"
 
 [dev-dependencies]
 # Tests build and exercise the headless executable and scripted fake providers.

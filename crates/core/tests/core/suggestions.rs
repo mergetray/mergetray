@@ -62,6 +62,7 @@ fn claude_harness_prompt_suggestion_appears_on_session_detail_and_clears_on_foll
             stream_id: stream,
             provider: SessionProvider::ClaudeCode,
             prompt: "suggest Run the tests next".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

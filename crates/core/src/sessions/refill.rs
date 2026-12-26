@@ -161,6 +161,7 @@ impl Core {
                 model: session.model.as_deref(),
                 effort: session.reasoning_effort.as_deref(),
                 purpose: super::TurnPurpose::Task,
+                spoken: false,
             },
         )
     }

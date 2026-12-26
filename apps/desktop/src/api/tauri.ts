@@ -11,6 +11,8 @@ import type { LinearHandoff } from "../bindings/LinearHandoff";
 import type { LinkEvent } from "../bindings/LinkEvent";
 import type { RemoteConnectionChange } from "../bindings/RemoteConnectionChange";
 import type { TerminalEvent } from "../bindings/TerminalEvent";
+import type { HearingEvent } from "../bindings/HearingEvent";
+import type { VoiceEvent } from "../bindings/VoiceEvent";
 
 import { BackendError, toApiError, type Backend, type PanelWindowPlace } from "./backend";
 
@@ -130,6 +132,30 @@ export const tauriBackend: Backend = {
   },
   detachSession: (sessionId, token, deviceId) =>
     call("detach_session", deviceArgs({ sessionId, token }, deviceId)),
+  voiceStatus: () => call("voice_status"),
+  voiceWarm: () => call("voice_warm"),
+  voicePrepareAck: (words) => call("voice_prepare_ack", { words }),
+  voiceCancelAck: () => call("voice_cancel_ack"),
+  async voiceListen(onEvent) {
+    const channel = new Channel<HearingEvent>();
+    channel.onmessage = onEvent;
+    return call<number>("voice_listen", { channel });
+  },
+  voiceHear: (token, pcm) => call("voice_hear", { token, pcm }),
+  voiceEndListening: (token, commit) => call("voice_end_listening", { token, commit }),
+  async attachVoice(sessionId, onEvent) {
+    const channel = new Channel<VoiceEvent>();
+    channel.onmessage = onEvent;
+    return call<number>("attach_voice", { sessionId, channel });
+  },
+  detachVoice: (sessionId, token) => call("detach_voice", { sessionId, token }),
+  cancelVoice: (sessionId) => call("cancel_voice", { sessionId }),
+  async voiceSample(voice, onEvent) {
+    const channel = new Channel<VoiceEvent>();
+    channel.onmessage = onEvent;
+    await call<null>("voice_sample", { voice, channel });
+  },
+  openMicrophoneSettings: () => call("open_microphone_settings"),
   observationTools: (deviceId) => call("observation_tools", deviceArgs(undefined, deviceId)),
   listModels: (provider, deviceId) => call("list_models", deviceArgs({ provider }, deviceId)),
   focusStream: (streamId, deviceId) => call("focus_stream", deviceArgs({ streamId }, deviceId)),
