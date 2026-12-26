@@ -76,9 +76,15 @@ describe("TurnStream", () => {
     const turn = new TurnStream(core.deps, () => undefined);
     await settle();
     turn.push(new Float32Array(BATCH));
+    await settle();
+    // A second batch waits behind the first, which hasn't finished.
+    turn.push(new Float32Array(BATCH));
     turn.drop();
     await settle();
     expect(core.calls).toEqual(["hear", "drop"]);
     await expect(turn.heard).resolves.toBe("");
+    // Audio still waiting when they hung up never goes out.
+    await core.next();
+    expect(core.calls).toEqual(["hear", "drop"]);
   });
 });

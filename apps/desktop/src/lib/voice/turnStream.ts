@@ -104,7 +104,10 @@ export class TurnStream {
     this.waitingSamples = 0;
     // Each call runs on its own thread in the core, so each waits for the one before.
     // A failed hearing reports itself as an error event; late audio just goes nowhere.
-    this.sending = this.sending.then(() => this.deps.hear(token, pcm)).catch(() => undefined);
+    // Audio still waiting when the turn is dropped isn't sent at all.
+    this.sending = this.sending
+      .then(() => (this.dropped ? undefined : this.deps.hear(token, pcm)))
+      .catch(() => undefined);
   }
 
   private end(commit: boolean) {
