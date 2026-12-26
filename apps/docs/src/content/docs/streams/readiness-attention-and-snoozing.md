@@ -9,16 +9,16 @@ Use the **Attention** grouping in the sidebar to decide where to spend time. You
 
 New streams start in Planning. Until a stream has a title, context or a session, the session composer asks whether it's an **Issue** or a **Delivery** stream, and the header has nothing to do yet. Once it has one, the choice folds away and the stream reads **Continue planning or build it**: keep planning from the session composer, where an agent writes the plan into the context doc without changing files, or choose **Build it**. Clear the title and context of a new stream and it's back where it started. To drop a stream, mark it **Done**; for "not now", **Snooze** it.
 
-An **Issue** stream stays in Planning: it never builds itself. Once it has a title, context or a session, it **Needs you**: **Continue planning or build**. Keep planning in its sessions, or choose **Build it now**, the main button. **Build it now** adds a Delivery sub-stream titled "BUILD: " plus the Issue's title, with its plan, starts building it there, and opens it; the Issue keeps planning. While that sub-stream is open, the button is **Open build** and takes you to it instead of starting another. Agents in an Issue stream write to the context doc and leave your files alone.
+An **Issue** stream stays in Planning: it never builds itself. Once it has a title, context or a session, it **Needs you**: **Continue planning or build**. Keep planning in its sessions, or choose **Build it now**, the main button. **Build it now** adds a Delivery sub-stream titled "BUILD: " plus the Issue's title, with its plan, starts building it there, and opens it; the Issue keeps planning. While that sub-stream is open, the Issue is **Waiting**: **Waiting on its build**, and the button is **Open build**, which takes you to it instead of starting another. Anything that needs you on the Issue itself, like an unanswered issue comment or a question from its planning session, still puts it in **Needs you**. Mark the build **Done** and the Issue offers **Build it now** again. Agents in an Issue stream write to the context doc and leave your files alone.
 
 ## Read the status
 
-| Group | What it tells you |
-| --- | --- |
+| Group     | What it tells you                                                                                                                        |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | Needs you | There’s a next step for you, such as an agent’s answer to review, a comment to answer, or a failing check. Open the stream to see which. |
-| Working | Work is running. You can check progress or move on to another stream. |
-| Waiting | The next step belongs elsewhere, such as running checks or a requested review. |
-| Idle | There’s no current action or running work driving the stream. You can still start another session. |
+| Working   | Work is running. You can check progress or move on to another stream.                                                                    |
+| Waiting   | The next step belongs elsewhere, such as running checks or a requested review.                                                           |
+| Idle      | There’s no current action or running work driving the stream. You can still start another session.                                       |
 
 A bold title means something in the stream is unread. Opening the stream marks it read, but reading never moves a stream out of **Needs you**. It leaves when you act or the reason goes away:
 

@@ -1975,7 +1975,7 @@ function mockSteps(
   const commit = step({ kind: "commit" }, dirty ? null : "No uncommitted changes");
   const create = step({ kind: "prepare_pull_request" });
   if (rule === "no_intent") return [];
-  if (rule === "no_sessions" || rule === "planning") {
+  if (rule === "no_sessions" || rule === "planning" || rule === "issue_building") {
     const { title, intent } = findStream(streamId);
     const titled = title.trim() !== "" && title !== "Untitled stream";
     return planningSteps(intent.trim() === "" && !titled ? "Add context first" : null);
@@ -2487,6 +2487,9 @@ function mockReadiness(stream: Stream): Readiness {
   const hasContext = titled || stream.intent.trim() !== "" || sessionsHere.length > 0;
   if (!hasContext)
     return make("quiet", "Add context or start a session", { kind: "intent" }, "no_intent");
+  // An Issue whose build is under way waits on that build.
+  if (isPlanning(stream.id) && openDeliveryOf(stream.id) !== null)
+    return make("waiting", "Waiting on its build", { kind: "nothing" }, "issue_building");
   if (isPlanning(stream.id))
     return make("needs_you", planningLabel(stream), { kind: "sessions" }, "planning");
   if (sessionsHere.length === 0)
