@@ -466,6 +466,7 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::pull_request_avatar,
             commands::comment_image,
             commands::attached_image,
+            commands::upload_stream_file,
             commands::session_file_path,
             commands::reveal_path,
             commands::context_image,

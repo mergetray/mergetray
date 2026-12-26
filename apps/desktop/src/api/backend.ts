@@ -210,7 +210,7 @@ export interface Backend {
   actionLog(limit: number): Promise<ActionRecord[]>;
   /** Counts over a period, where work waits now, and what the agents used. */
   metrics(query: MetricsQuery): Promise<Metrics>;
-  inspectRepository(path: string): Promise<RepositoryInspection>;
+  inspectRepository(path: string, deviceId?: DeviceId): Promise<RepositoryInspection>;
   resolveSource(
     input: string,
     repositoryId: RepositoryId | null,
@@ -259,6 +259,11 @@ export interface Backend {
   commentImage(url: string, deviceId?: DeviceId): Promise<string>;
   /** An image attached to an unsent message, by its absolute path, as a data URL. */
   attachedImage(path: string, deviceId?: DeviceId): Promise<string>;
+  /**
+   * Reads a local file on this computer and uploads its bytes to a remote
+   * stream, returning the stored path on that host. Local streams return `path`.
+   */
+  uploadStreamFile(streamId: StreamId, path: string, deviceId?: DeviceId): Promise<string>;
   /** Resolves a Markdown file link inside a session to a verified path in its worktree. */
   sessionFilePath(sessionId: SessionId, path: string, deviceId?: DeviceId): Promise<string>;
   /** One of the stream's context images (from `add_context_image`) as a data URL. */

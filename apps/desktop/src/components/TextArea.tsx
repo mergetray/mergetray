@@ -7,6 +7,7 @@ import { useFieldState } from "./Field";
 export interface TextAreaProps extends Pick<
   TextareaHTMLAttributes<HTMLTextAreaElement>,
   | "onKeyDown"
+  | "onPaste"
   | "onSelect"
   | "onInput"
   | "onBlur"

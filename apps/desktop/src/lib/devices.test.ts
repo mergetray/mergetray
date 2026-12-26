@@ -186,7 +186,7 @@ describe("device helpers", () => {
     expect(isLocalOnlyAction({ type: "rename_device", name: "Mac" })).toBe(true);
     expect(isLocalOnlyAction({ type: "clean_up_worktrees", force: false })).toBe(true);
     expect(isLocalOnlyAction({ type: "create_attached_workflow" })).toBe(true);
-    expect(isLocalOnlyAction({ type: "register_repository", path: "/tmp/repo" })).toBe(true);
+    expect(isLocalOnlyAction({ type: "register_repository", path: "/tmp/repo" })).toBe(false);
     expect(
       isLocalOnlyAction({
         type: "set_attention",

@@ -149,7 +149,6 @@ const LOCAL_ONLY_ACTION_TYPES = new Set<Action["type"]>([
   "revoke_paired_device",
   "save_remote_host",
   "remove_remote_host",
-  "register_repository",
   "remove_repository",
   "set_repository_commands",
   "set_repository_excluded_files",
