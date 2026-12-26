@@ -22,10 +22,12 @@ An **Issue** stream stays in Planning: it never builds itself. Once it has a tit
 
 A bold title means something in the stream is unread. Opening the stream marks it read, but reading never moves a stream out of **Needs you**. It leaves when you act or the reason goes away:
 
-- **An agent’s answer:** send a follow-up, create or update the pull request, choose **Mark reviewed**, or end the session. While checks run, the stream shows **Waiting** if only the agent’s answer needs your attention. The answer stays available for review.
+- **An agent’s answer:** send a follow-up, create or update the pull request, choose **Mark reviewed**, or end the session.
 - **A comment on your pull request:** reply on GitHub, start a session after it, or choose **Dismiss**.
 - **Requested changes:** push a fix or reply to the reviewer.
 - **Checks, approvals, and questions:** the checks pass, or you approve or answer.
+
+If only an agent’s answer needs your attention, the stream shows **Waiting** while the pull request waits for checks, reviewers, or a merge. Once the pull request merges or closes, the stream shows the outcome. The answer stays available for review.
 
 Snoozing or marking a stream Done also takes it out. A Done stream stays out of the inbox, even when new output arrives; it stays bold until you read it.
 

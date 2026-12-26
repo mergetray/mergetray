@@ -2449,39 +2449,34 @@ function mockReadiness(stream: Stream): Readiness {
       rule,
     );
   }
+  if (workflowResult) return resultOf(workflowResult);
+  const finished =
+    mockPulls.find((p) => p.streamId === stream.id && p.snapshot.state === "merged") ??
+    streamPull(stream.id);
+  if (finished) {
+    const { number, state, baseBranch, url, mergeQueueEnabled } = finished.snapshot;
+    return make(
+      "quiet",
+      state === "merged"
+        ? `#${String(number)} merged into ${baseBranch}: archive the stream`
+        : `#${String(number)} closed without merging`,
+      { kind: "pull_request", number, url, canMerge: false, mergeQueueEnabled },
+      state === "merged" ? "pr_merged" : "pr_closed",
+    );
+  }
   const latest = sessionsHere[0];
-  // As in the core: while the stream is still planning, the turn planned, so
-  // Planning says what's next.
   if (
-    stream.kind !== "issue" &&
     !isPlanning(stream.id) &&
     latest?.session.state === "idle" &&
     latest.turns.length > 0 &&
     hasUnread(latest)
   )
-    return workflowResult
-      ? resultOf(workflowResult)
-      : make("needs_you", `Review ${agentName(latest.session)}'s result`, {
-          kind: "session",
-          sessionId: latest.session.id,
-          reviewOf: null,
-          reviewUrl: null,
-        });
-  const merged = mockPulls.find((p) => p.streamId === stream.id && p.snapshot.state === "merged");
-  if (merged)
-    return make(
-      "needs_you",
-      `#${String(merged.snapshot.number)} merged into ${merged.snapshot.baseBranch}: archive the stream`,
-      {
-        kind: "pull_request",
-        number: merged.snapshot.number,
-        url: merged.snapshot.url,
-        canMerge: false,
-        mergeQueueEnabled: merged.snapshot.mergeQueueEnabled,
-      },
-      "pr_merged",
-    );
-  if (workflowResult) return resultOf(workflowResult);
+    return make("needs_you", `Review ${agentName(latest.session)}'s result`, {
+      kind: "session",
+      sessionId: latest.session.id,
+      reviewOf: null,
+      reviewUrl: null,
+    });
   // A title of its own is enough context to build.
   const titled = stream.title.trim() !== "" && stream.title !== "Untitled stream";
   const hasContext = titled || stream.intent.trim() !== "" || sessionsHere.length > 0;
@@ -2854,7 +2849,7 @@ function mockStatus(stream: Stream): StreamStatus {
       sources.flatMap((source) => (source.type === "session_output" ? [source.sessionId] : [])),
     ),
   ];
-  const pending = own.category === "needs_you" && own.rule !== "pr_merged";
+  const pending = own.category === "needs_you";
   const requestReview = pr !== undefined && needsReviewRequest(pr);
   const pendingActions: StreamStatus["pendingActions"] = pending
     ? [
