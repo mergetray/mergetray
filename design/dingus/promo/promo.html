@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, initial-scale=1.0" />
+    <title>Dingus — MergeTray Promo v2</title>
+    <link rel="stylesheet" href="./promo.css" />
+  </head>
+  <body>
+    <div id="stage">
+      <!-- Clean warm obsidian studio background -->
+      <div class="bg-layer">
+        <div class="bg-dots"></div>
+        <div id="glow-violet" class="bg-glow bg-glow-violet"></div>
+        <div id="glow-amber" class="bg-glow bg-glow-amber"></div>
+      </div>
+
+      <!-- ================= SCENE 1: MEET DINGUS ================= -->
+      <section id="sc-meet" class="scene">
+        <div class="center-top">
+          <div id="meet-eyeline" class="meet-small">Meet</div>
+          <h1 id="meet-title" class="giant-title">Dingus.</h1>
+        </div>
+      </section>
+
+      <!-- ================= SCENE 2: WHO HE IS ================= -->
+      <section id="sc-who" class="scene">
+        <div class="center-top">
+          <h1 id="who-line-1" class="big-title accent-gold">He’s a wizard</h1>
+          <h1 id="who-line-2" class="big-title">who runs your<br />coding agents.</h1>
+        </div>
+      </section>
+
+      <!-- ================= SCENE 3 & 5: MERGETRAY APP WINDOW ================= -->
+      <section id="sc-app" class="scene">
+        <div class="app-caption-wrap">
+          <h2 id="app-caption" class="app-caption">Ask him what needs you.</h2>
+        </div>
+
+        <div id="mt-window" class="mt-window">
+          <div class="mt-titlebar">
+            <div class="traffic-lights">
+              <span class="tl tl-red"></span>
+              <span class="tl tl-yellow"></span>
+              <span class="tl tl-green"></span>
+            </div>
+            <div class="mt-titlebar-title">MergeTray</div>
+            <div style="width: 54px"></div>
+          </div>
+
+          <div class="mt-body">
+            <div id="mt-dock-left" class="mt-dock-slot mt-dock-slot-left"></div>
+
+            <!-- Sidebar -->
+            <aside class="mt-sidebar">
+              <div class="mt-sb-heading">Needs you</div>
+              <div class="mt-sb-row">
+                <span class="mt-dot dot-amber"></span>
+                <div>
+                  <div class="mt-sb-title">Keyboard navigation</div>
+                  <div class="mt-sb-meta">Waiting for approval</div>
+                </div>
+              </div>
+              <div class="mt-sb-row mt-sb-active">
+                <span class="mt-dot dot-amber"></span>
+                <div>
+                  <div class="mt-sb-title">Add gift cards</div>
+                  <div class="mt-sb-meta">Ready to review</div>
+                </div>
+              </div>
+              <div class="mt-sb-row">
+                <span class="mt-dot dot-green"></span>
+                <div>
+                  <div class="mt-sb-title">PR #99 · Pricing fix</div>
+                  <div class="mt-sb-meta">Ready to merge</div>
+                </div>
+              </div>
+
+              <div class="mt-sb-heading" style="margin-top: 14px">Active</div>
+              <div id="new-stream-row" class="mt-sb-row mt-sb-new">
+                <span class="mt-dot dot-blue"></span>
+                <div>
+                  <div class="mt-sb-title">Fix flaky checkout test</div>
+                  <div class="mt-sb-meta">Claude Code · Working…</div>
+                </div>
+              </div>
+              <div class="mt-sb-row">
+                <span class="mt-dot dot-blue"></span>
+                <div>
+                  <div class="mt-sb-title">Billing webhook retries</div>
+                  <div class="mt-sb-meta">Codex · Working</div>
+                </div>
+              </div>
+            </aside>
+
+            <!-- Main stream view -->
+            <main class="mt-main">
+              <div class="mt-stream-head">
+                <div class="mt-stream-title">Add gift cards</div>
+                <span class="mt-btn-primary">Approve</span>
+              </div>
+              <div class="mt-tabs">
+                <span class="mt-tab mt-tab-active">Context</span>
+                <span class="mt-tab">Code</span>
+                <span class="mt-tab">Session</span>
+              </div>
+              <div class="mt-code-box">
+                <div class="code-line"><span class="cl-num">18</span>  <span class="cl-kw">export function</span> applyGiftCard(cart, code) {</div>
+                <div class="code-line code-add"><span class="cl-num">19</span>+   <span class="cl-kw">const</span> balance = lookupBalance(code);</div>
+                <div class="code-line code-add"><span class="cl-num">20</span>+   <span class="cl-kw">return</span> deduct(cart, balance);</div>
+                <div class="code-line"><span class="cl-num">21</span>  }</div>
+              </div>
+            </main>
+
+            <div id="mt-dock-right" class="mt-dock-slot mt-dock-slot-right"></div>
+            <div id="mt-scrim" class="mt-scrim"></div>
+
+            <!-- Authentic MergeTray Floating / Docked / Expanded Dingus Chat -->
+            <div id="oracle-flyout" class="oracle-flyout">
+              <div id="of-shade" class="of-shade"></div>
+
+              <div id="of-body" class="of-body">
+                <div class="of-transcript">
+                  <div id="msg-u1" class="of-bubble of-bubble-user">What needs me?</div>
+
+                  <div id="msg-dots1" class="of-bubble of-bubble-dingus of-bubble-dots">
+                    <span class="typing-dots"><span></span><span></span><span></span></span>
+                  </div>
+
+                  <div id="msg-d1" class="of-bubble of-bubble-dingus">
+                    <strong>Three things:</strong>
+                    <ol class="of-list">
+                      <li><strong>Keyboard navigation</strong> is waiting for your approval</li>
+                      <li><strong>Add gift cards</strong> is ready to review</li>
+                      <li><strong>#99</strong> is ready to merge</li>
+                    </ol>
+                  </div>
+
+                  <div id="msg-u2" class="of-bubble of-bubble-user">Fix the flaky checkout test</div>
+
+                  <div id="msg-dots2" class="of-bubble of-bubble-dingus of-bubble-dots">
+                    <span class="typing-dots"><span></span><span></span><span></span></span>
+                  </div>
+
+                  <div id="msg-d2" class="of-bubble of-bubble-dingus">
+                    On it. I opened a stream and put <strong>Claude Code</strong> to work.
+                  </div>
+                </div>
+
+                <!-- Real MergeTray frosted glass composer -->
+                <div class="of-composer">
+                  <div class="of-composer-row">
+                    <span id="of-input-text" class="of-input-text">Ask Dingus…</span>
+                    <span id="of-caret" class="of-caret"></span>
+                  </div>
+                  <div class="of-composer-bar">
+                    <span class="of-attach-btn">+</span>
+                    <span class="of-send-btn">Send</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Real MergeTray circular frosted-glass control buttons beside Dingus -->
+              <div id="of-controls" class="of-controls">
+                <span class="of-glass-btn of-glass-active" title="Chat">
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2.5 3.5h11v8h-6l-3 2v-2h-2z"/></svg>
+                </span>
+                <span class="of-glass-btn" title="Memory">
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2.5 14 5.5 8 8.5 2 5.5zM2 8.5 8 11.5 14 8.5M2 11.2 8 14.2 14 11.2"/></svg>
+                </span>
+                <span class="of-glass-btn" title="Settings">
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1"/></svg>
+                </span>
+                <span id="of-btn-dock" class="of-glass-btn" title="Dock">
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/></svg>
+                </span>
+                <span id="of-btn-expand" class="of-glass-btn" title="Expand">
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/></svg>
+                </span>
+                <span class="of-glass-btn" title="Close">
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= SCENE 4: GIVE HIM ANY BRAIN / SETTINGS ================= -->
+      <section id="sc-brain" class="scene">
+        <div class="brain-top">
+          <h2 id="brain-caption" class="big-title">Give him any brain.</h2>
+          <div id="brain-agent-word" class="brain-agent-word">Claude Code</div>
+        </div>
+
+        <div id="settings-card" class="settings-card">
+          <div id="set-row-agent" class="set-field">
+            <label class="set-label">Oracle agent</label>
+            <div class="set-select">
+              <span id="set-agent-val">Claude Code</span>
+              <span class="set-chev">▾</span>
+            </div>
+            <div id="set-dropdown" class="set-dropdown">
+              <div id="dd-claude" class="dd-opt">Claude Code</div>
+              <div id="dd-codex" class="dd-opt">Codex</div>
+              <div id="dd-pi" class="dd-opt">Pi</div>
+              <div id="dd-agy" class="dd-opt">Antigravity</div>
+            </div>
+          </div>
+
+          <div class="set-row-2">
+            <div id="set-row-model" class="set-field">
+              <label class="set-label">Model</label>
+              <div class="set-select">
+                <span id="set-model-val">6.3 Astra</span>
+                <span class="set-chev">▾</span>
+              </div>
+            </div>
+            <div id="set-row-approval" class="set-field">
+              <label class="set-label">Approval level</label>
+              <div class="set-select">
+                <span id="set-approval-val">Ask before edits</span>
+                <span class="set-chev">▾</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= SCENE 6: NEED SPACE? POOF. HE'S BACK! ================= -->
+      <section id="sc-hide" class="scene">
+        <div class="hide-top">
+          <h1 id="hide-caption" class="big-title">Need space?</h1>
+        </div>
+        <div id="big-keys" class="big-keys">
+          <div id="key-cmd" class="big-key">⌘</div>
+          <div id="key-d" class="big-key">D</div>
+        </div>
+      </section>
+
+      <!-- ================= SCENE 7: OUTRO ================= -->
+      <section id="sc-end" class="scene">
+        <div class="end-top">
+          <div id="end-small" class="meet-small">Get</div>
+          <h1 id="end-title" class="giant-title">Dingus.</h1>
+        </div>
+        <div id="end-bottom" class="end-bottom">
+          <div class="end-pill">
+            <img src="/mergetray-icon.png" alt="MergeTray" class="end-icon" />
+            <span>mergetray.com</span>
+          </div>
+          <div class="end-sub">Free and open source. For Mac.</div>
+        </div>
+      </section>
+
+      <!-- ================= LIVE 3D WEBGL DINGUS ================= -->
+      <div id="dingus-layer">
+        <div id="dingus-host"></div>
+      </div>
+
+      <!-- ================= MAGIC POOFS & GOLD SPARKLES ================= -->
+      <div id="poof-layer"></div>
+
+      <!-- ================= ANIMATED MACOS CURSOR ================= -->
+      <div id="cursor">
+        <svg width="34" height="34" viewBox="0 0 28 28" fill="none">
+          <path
+            d="M5.5 3.5L5.5 22.8L10.6 17.8L14.2 25.2L17.4 23.7L13.8 16.4L20.8 16.4L5.5 3.5Z"
+            fill="#141416"
+            stroke="#ffffff"
+            stroke-width="1.8"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <div id="cursor-ripple"></div>
+      </div>
+    </div>
+
+    <script type="module" src="./promo.ts"></script>
+  </body>
+</html>
