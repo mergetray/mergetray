@@ -252,6 +252,7 @@ fn claude_code_runs_inside_mergetray_over_stream_json() {
             days: 7,
             repository_id: None,
             utc_offset_minutes: 0,
+            grain: None,
         })
         .unwrap()
         .current

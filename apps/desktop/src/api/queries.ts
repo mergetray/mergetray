@@ -31,6 +31,7 @@ import type { ApprovalId } from "../bindings/ApprovalId";
 import type { AttentionChange } from "../bindings/AttentionChange";
 import type { CodeScope } from "../bindings/CodeScope";
 import type { DeviceId } from "../bindings/DeviceId";
+import type { MetricsGrain } from "../bindings/MetricsGrain";
 import type { PullRequestId } from "../bindings/PullRequestId";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
 import type { RemotePairTarget } from "../bindings/RemotePairTarget";
@@ -534,7 +535,7 @@ export const queryKeys = {
   workflowExport: (id: WorkflowId | undefined) => ["workflow-export", id] as const,
   workflowValidation: (definition: WorkflowDefinition) =>
     ["workflow-validation", definition] as const,
-  metrics: (days: number) => ["metrics", days] as const,
+  metrics: (days: number, grain: MetricsGrain) => ["metrics", days, grain] as const,
   triggers: ["triggers"] as const,
   deliveries: (id: TriggerId) => ["deliveries", id] as const,
 };
@@ -1177,11 +1178,11 @@ export function useModels(
   return query;
 }
 
-export const useMetrics = (days: number) =>
+export const useMetrics = (days: number, grain: MetricsGrain) =>
   useQuery({
-    queryKey: queryKeys.metrics(days),
+    queryKey: queryKeys.metrics(days, grain),
     queryFn: () =>
-      backend.metrics({ days, repositoryId: null, utcOffsetMinutes: utcOffsetMinutes() }),
+      backend.metrics({ days, repositoryId: null, utcOffsetMinutes: utcOffsetMinutes(), grain }),
     refetchInterval: 30_000,
     placeholderData: (previous) => previous,
   });

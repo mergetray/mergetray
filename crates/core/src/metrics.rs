@@ -24,8 +24,48 @@ use crate::time::Timestamp;
 const MINUTE: i64 = 60 * 1000;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
-/// Periods up to this many days are shown day by day; longer ones by week.
+/// Without a grain, periods up to this many days are shown day by day; longer
+/// ones by week.
 const DAILY_UP_TO: u32 = 31;
+
+/// How the period's series is divided. Months and quarters follow the
+/// calendar in the person's time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum MetricsGrain {
+    Day,
+    Week,
+    Month,
+    Quarter,
+}
+
+impl MetricsGrain {
+    /// Without a choice: by day up to 31 days, by week beyond.
+    const fn default_for(days: u32) -> Self {
+        if days <= DAILY_UP_TO {
+            Self::Day
+        } else {
+            Self::Week
+        }
+    }
+
+    /// A bucket's length in days, or its length in months for calendar grains.
+    const fn step(self) -> Step {
+        match self {
+            Self::Day => Step::Days(1),
+            Self::Week => Step::Days(7),
+            Self::Month => Step::Months(1),
+            Self::Quarter => Step::Months(3),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Days(u32),
+    Months(i64),
+}
 
 /// What to measure: the last `days` days up to the end of today, in the
 /// person's time zone, for one repository or all.
@@ -38,6 +78,11 @@ pub struct MetricsQuery {
     /// The person's offset from UTC, in minutes east (UTC+2 is 120), so days
     /// start at their midnight.
     pub utc_offset_minutes: i32,
+    /// Days, weeks, months or quarters. Without one, periods up to 31 days go
+    /// by day and longer ones by week.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub grain: Option<MetricsGrain>,
 }
 
 /// Token counts. Input includes cached input; output includes reasoning.
@@ -165,7 +210,8 @@ pub struct Insight {
 pub struct Metrics {
     pub start: Timestamp,
     pub end: Timestamp,
-    pub bucket_days: u32,
+    /// How `series` is divided: the query's grain, or the default for its days.
+    pub grain: MetricsGrain,
     /// Wall-clock time covered by at least one recorded turn, including ongoing
     /// turns and waits for approval or input. Overlapping turns count once.
     #[ts(type = "number")]
@@ -192,11 +238,16 @@ pub struct Metrics {
 struct Window {
     start: Timestamp,
     end: Timestamp,
-    bucket_days: u32,
+    grain: MetricsGrain,
+    /// The person's offset from UTC, in milliseconds, for calendar buckets.
+    offset: i64,
 }
 
 impl Window {
-    /// Ends at the person's next midnight; whole days (or weeks) back from there.
+    /// Ends at the person's next midnight. Days and weeks count whole buckets
+    /// back from there; months and quarters start at the first of the month
+    /// (or quarter) the period's first day falls in, so every bucket but the
+    /// current one is whole.
     fn new(query: &MetricsQuery, now: Timestamp) -> Result<Self, CoreError> {
         if !(1..=366).contains(&query.days) {
             return Err(CoreError::invalid("Metrics cover 1 to 366 days."));
@@ -213,14 +264,51 @@ impl Window {
             .saturating_add(1)
             .saturating_mul(DAY)
             .saturating_sub(offset);
-        let bucket_days = if query.days <= DAILY_UP_TO { 1 } else { 7 };
-        let buckets = query.days.div_ceil(bucket_days);
-        let length = i64::from(buckets.saturating_mul(bucket_days)).saturating_mul(DAY);
+        let grain = query
+            .grain
+            .unwrap_or_else(|| MetricsGrain::default_for(query.days));
+        let start = match grain.step() {
+            Step::Days(step) => {
+                let length = query.days.div_ceil(step).saturating_mul(step);
+                end.saturating_sub(i64::from(length).saturating_mul(DAY))
+            }
+            Step::Months(step) => {
+                let first_day = end
+                    .saturating_add(offset)
+                    .div_euclid(DAY)
+                    .saturating_sub(i64::from(query.days));
+                let (year, month) = civil_from_days(first_day);
+                // Back to the first month of its step: January, April, July
+                // or October for quarters.
+                let month = (month - 1) / step * step + 1;
+                days_from_civil(year, month)
+                    .saturating_mul(DAY)
+                    .saturating_sub(offset)
+            }
+        };
         Ok(Self {
-            start: Timestamp::from_millis(end.saturating_sub(length)),
+            start: Timestamp::from_millis(start),
             end: Timestamp::from_millis(end),
-            bucket_days,
+            grain,
+            offset,
         })
+    }
+
+    /// Where the bucket that starts at `start` ends.
+    fn next(&self, start: Timestamp) -> Timestamp {
+        match self.grain.step() {
+            Step::Days(step) => start.plus_millis(i64::from(step).saturating_mul(DAY)),
+            Step::Months(step) => {
+                let day = start
+                    .as_millis()
+                    .saturating_add(self.offset)
+                    .div_euclid(DAY);
+                let (year, month) = civil_from_days(day);
+                let index = month - 1 + step;
+                let next = days_from_civil(year + index.div_euclid(12), index.rem_euclid(12) + 1);
+                Timestamp::from_millis(next.saturating_mul(DAY).saturating_sub(self.offset))
+            }
+        }
     }
 
     const fn length(&self) -> i64 {
@@ -242,16 +330,46 @@ impl Window {
     }
 
     fn buckets(&self) -> Vec<Span> {
-        let step = i64::from(self.bucket_days).saturating_mul(DAY);
         let mut spans = Vec::new();
         let mut start = self.start;
         while start < self.end {
-            let end = start.plus_millis(step).min(self.end);
+            let end = self.next(start).min(self.end);
             spans.push(Span { start, end });
             start = end;
         }
         spans
     }
+}
+
+/// Days since 1970-01-01 of the first of a month (1–12), in the proleptic
+/// Gregorian calendar (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    // Months counted from March, so a leap day falls at the end of the year.
+    let from_march = (month + 9) % 12;
+    let day_of_year = (153 * from_march + 2) / 5;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The year and month (1–12) a day since 1970-01-01 falls in (Howard
+/// Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let from_march = (5 * day_of_year + 2) / 153;
+    let month = if from_march < 10 {
+        from_march + 3
+    } else {
+        from_march - 9
+    };
+    (year_of_era + era * 400 + i64::from(month <= 2), month)
 }
 
 /// A half-open stretch of time.
@@ -788,7 +906,7 @@ impl Core {
         Ok(Metrics {
             start: window.start,
             end: window.end,
-            bucket_days: window.bucket_days,
+            grain: window.grain,
             agent_running_time: agent_running_time(
                 &facts.turns,
                 Span {

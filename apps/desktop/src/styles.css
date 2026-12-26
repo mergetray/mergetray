@@ -5911,31 +5911,24 @@ button.action-summary:hover .action-chevron {
   gap: 12px 24px;
 }
 
+/* The period and grain switches, side by side. */
+.metrics-header-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+/* Eight tiles in two rows of four: the work, then the agents. */
 .metrics-tiles {
   display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
-}
-
-.metrics-tiles > .metrics-tile:nth-child(-n + 4) {
-  grid-column: span 3;
-}
-
-.metrics-tiles > .metrics-tile:nth-child(n + 5) {
-  grid-column: span 4;
 }
 
 @container metrics (max-width: 720px) {
   .metrics-tiles {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .metrics-tiles > .metrics-tile:nth-child(n) {
-    grid-column: auto;
-  }
-
-  .metrics-tiles > .metrics-tile:last-child:nth-child(odd) {
-    grid-column: 1 / -1;
   }
 }
 
@@ -5945,50 +5938,104 @@ button.action-summary:hover .action-chevron {
   }
 }
 
+/* A summary tile, top to bottom: the label, the figure (the hero, large and
+   tight, with its unit set smaller), how it moved (an arrow badge, tinted for
+   good or bad news, and what it's against), and a note pinned to the bottom so
+   notes line up across a row. The arrow gives the direction and the tint the
+   verdict, so neither depends on color alone. */
 .metrics-tile {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 14px 16px;
+  min-width: 0;
+  padding: 16px 18px 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-large);
   background: var(--surface);
 }
 
 .metrics-tile-label {
+  overflow: hidden;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .metrics-tile-value {
-  font-size: 24px;
+  margin-top: 6px;
+  color: var(--text);
+  font-size: 30px;
   font-weight: 600;
-  line-height: 1.25;
+  line-height: 36px;
+  letter-spacing: -0.025em;
   font-variant-numeric: tabular-nums;
 }
 
-.metrics-change,
-.metrics-tile-note {
+.metrics-tile-unit {
+  margin-left: 3px;
   color: var(--text-muted);
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.metrics-tile-change {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 8px;
+}
+
+.metrics-delta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 7px 0 5px;
+  border-radius: 999px;
   font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
-.metrics-change-good::before,
-.metrics-change-bad::before {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  margin-right: 6px;
-  border-radius: 50%;
-  content: "";
+.metrics-delta svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2;
 }
 
-.metrics-change-good::before {
-  background: var(--done);
+.metrics-delta-good {
+  background: var(--done-bg);
+  color: var(--done);
 }
 
-.metrics-change-bad::before {
-  background: var(--danger);
+.metrics-delta-bad {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.metrics-delta-neutral {
+  background: var(--surface-muted);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text-muted);
+}
+
+.metrics-tile-compare {
+  color: var(--text-faint);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.metrics-tile-note {
+  margin-top: auto;
+  padding-top: 10px;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 16px;
 }
 
 .metrics-columns {
@@ -6003,57 +6050,130 @@ button.action-summary:hover .action-chevron {
 }
 
 .metrics-card {
+  --metrics-card-pad-x: 18px;
+
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
-  padding: 16px 18px;
+  padding: 16px var(--metrics-card-pad-x);
   border: 1px solid var(--border);
   border-radius: var(--radius-large);
   background: var(--surface);
 }
 
+/* Going well and Room to improve: a tinted icon badge and count in the
+   header, and each insight as a row with its point first and the detail
+   muted after it. */
+.metrics-insights {
+  --insight-tone: var(--done);
+  --insight-tone-bg: var(--done-bg);
+
+  gap: 4px;
+  padding-bottom: 6px;
+}
+
+.metrics-insights-improve {
+  --insight-tone: var(--needs-you);
+  --insight-tone-bg: var(--needs-you-bg);
+}
+
+.metrics-insights-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.metrics-insights-head h2 {
+  margin: 0;
+}
+
+.metrics-insights-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--insight-tone-bg);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--insight-tone) 18%, transparent);
+  color: var(--insight-tone);
+}
+
+.metrics-insights-icon svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+}
+
+.metrics-insights-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  margin-left: auto;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .metrics-insights ul {
   display: flex;
   flex-direction: column;
-  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
   font-size: 13px;
-  line-height: 1.45;
-}
-
-.metrics-insights p {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.5;
 }
 
 .metrics-insights li {
-  display: flex;
-  gap: 10px;
-  align-items: baseline;
-  padding-left: 14px;
   position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 0 10px 16px;
+}
+
+.metrics-insights li + li {
+  border-top: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
 }
 
 .metrics-insights li::before {
   position: absolute;
-  top: 0.52em;
+  top: 12px;
+  bottom: 12px;
   left: 0;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--insight-tone);
+  opacity: 0.8;
   content: "";
 }
 
-.metrics-insights-good li::before {
-  background: var(--done);
+.metrics-insights-lead {
+  color: var(--text);
+  font-weight: 500;
 }
 
-.metrics-insights-improve li::before {
-  background: var(--needs-you);
+.metrics-insights-rest {
+  color: var(--text-muted);
+}
+
+.metrics-insights-empty {
+  margin: 0;
+  padding: 10px 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .metrics-chart {
@@ -6080,179 +6200,390 @@ button.action-summary:hover .action-chevron {
   color: var(--text);
 }
 
-.metrics-plot {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  column-gap: 8px;
-  row-gap: 4px;
+/* Time series charts (TimeSeriesChart): a header with the title, then a legend
+   column on the left, as wide as its longest series name, which moves below
+   the plot when the chart is narrow. */
+.metrics-chart-side {
+  container: metrics-chart / inline-size;
+  gap: 16px;
 }
 
-.metrics-y-axis {
+/* Every chart's header has the same rhythm, whatever it holds: a 28px title
+   row (its switches' height, so every chart's row is the same), the
+   description 2px under it, and a solid rule before the chart. */
+.metrics-chart-header {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  align-items: flex-end;
-  padding: 1px 0;
+  gap: 2px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* In a card, the rule runs edge to edge: the header reaches into the card's
+   side padding and pads its own content back in. */
+.metrics-card > .metrics-chart > .metrics-chart-header {
+  margin-inline: calc(-1 * var(--metrics-card-pad-x));
+  padding-inline: var(--metrics-card-pad-x);
+}
+
+.metrics-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 28px;
+  gap: 8px 24px;
+}
+
+.metrics-chart-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+/* The chart's switches (grouping, line or bars): all 28px, side by side,
+   centered on the title. */
+.metrics-chart-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.metrics-chart-description {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.metrics-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+}
+
+.metrics-chart-legend li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border-radius: var(--radius);
+}
+
+.metrics-chart-legend li label {
+  line-height: 15px;
+}
+
+.metrics-chart-legend li [data-slot="description"],
+.metrics-chart-legend li p {
   color: var(--text-faint);
-  font-size: 10.5px;
-  line-height: 1;
+  font-size: 11.5px;
+}
+
+/* A lone series' name, laid out like a compact Checkbox (its 15px box and
+   10px gap) with a filled mark in place of the box. */
+.metrics-chart-legend-name {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.metrics-chart-legend-mark {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+}
+
+.metrics-chart-legend-label {
+  display: block;
+  line-height: 15px;
+}
+
+.metrics-chart-legend-detail {
+  display: block;
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
+
+.metrics-chart-legend-total {
+  font-weight: 600;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.metrics-chart-side .metrics-chart-legend {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  gap: 2px;
+}
+
+.metrics-chart-side .metrics-chart-legend li {
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 8px;
+}
+
+/* Series names stay on one line; the column grows to fit them. */
+.metrics-chart-side .metrics-chart-legend li label,
+.metrics-chart-side .metrics-chart-legend li [data-slot="description"],
+.metrics-chart-side .metrics-chart-legend-name {
+  white-space: nowrap;
+}
+
+/* The legend column: every chart in a ChartLegendGroup gets the widest
+   legend's width (--legend-width); otherwise it fits its own. */
+.metrics-chart-side .metrics-chart-body {
+  grid-template-columns: minmax(140px, var(--legend-width, max-content)) minmax(0, 1fr);
+  column-gap: 36px;
+}
+
+.metrics-chart-side .metrics-chart-legend-emphasized {
+  background: var(--surface-hover);
+}
+
+.metrics-chart-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px 20px;
+  align-items: start;
+}
+
+@container metrics-chart (max-width: 640px) {
+  .metrics-chart-side .metrics-chart-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .metrics-chart-side .metrics-chart-legend {
+    order: 1;
+  }
+
+  /* Below the plot the legend has the full width, so long names (or large
+     text) wrap rather than run off the card. */
+  .metrics-chart-side .metrics-chart-legend li label,
+  .metrics-chart-side .metrics-chart-legend li [data-slot="description"],
+  .metrics-chart-side .metrics-chart-legend-name {
+    white-space: normal;
+  }
+}
+
+.metrics-chart-plot {
+  position: relative;
+  min-width: 0;
+  padding-bottom: 30px;
+  border-radius: var(--radius);
+  outline: none;
+}
+
+.metrics-chart-plot:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
+}
+
+.metrics-chart-svg {
+  display: block;
+  overflow: visible;
+}
+
+.metrics-chart-gridline {
+  stroke: color-mix(in oklab, var(--border) 80%, transparent);
+  stroke-dasharray: 2 3;
+}
+
+.metrics-chart-baseline {
+  stroke: var(--border-strong);
+}
+
+.metrics-chart-y-label {
+  fill: var(--text-faint);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   user-select: none;
 }
 
-.metrics-plot-area {
-  position: relative;
-  min-width: 0;
+.metrics-chart-band {
+  fill: var(--surface-hover);
 }
 
-.metrics-gridlines {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
+.metrics-chart-rule {
+  stroke: var(--border-strong);
+}
+
+.metrics-chart-point {
+  fill: var(--surface);
+  stroke-width: 2;
+}
+
+/* Line fills take their fade from a gradient (TimeSeriesChart), so they draw
+   at full opacity; fading a series for emphasis still dims them. */
+.metrics-chart-area {
   pointer-events: none;
 }
 
-.metrics-gridline {
-  border-top: 1px dashed color-mix(in oklab, var(--border) 75%, transparent);
+.metrics-chart-svg g,
+.metrics-chart-svg path {
+  transition: opacity 120ms;
 }
 
-.metrics-gridline:last-child {
-  border-top-color: transparent;
+.metrics-chart-faded {
+  opacity: 0.35;
 }
 
-.metrics-plot .metrics-axis {
-  grid-column: 2;
-}
-
-.metrics-bars {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 96px;
-  border-bottom: 1px solid var(--border);
-}
-
-.metrics-bar-slot {
-  display: flex;
-  flex: 1;
-  align-items: flex-end;
-  gap: 1px;
-  height: 100%;
-  min-width: 0;
-  border-radius: 4px 4px 0 0;
-}
-
-.metrics-bar-slot-hovered {
-  background: var(--surface-hover);
-}
-
-.metrics-bar {
-  flex: 1;
-  width: 100%;
-  border-radius: 4px 4px 0 0;
-  background: var(--active);
-}
-
-.metrics-bar-slot-hovered .metrics-bar {
-  background: var(--primary);
-}
-
-.metrics-axis {
-  display: flex;
-  justify-content: space-between;
+.metrics-chart-axis {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 30px;
   color: var(--text-faint);
   font-size: 11px;
+  line-height: 13px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
 }
 
-.metrics-legend {
+.metrics-chart-tick {
+  position: absolute;
+  top: 0;
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 5px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.metrics-chart-tick::before {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 1px;
+  height: 4px;
+  background: var(--border-strong);
+  content: "";
+}
+
+.metrics-chart-tick-start {
+  align-items: flex-start;
+  transform: translateX(-4px);
+}
+
+.metrics-chart-tick-start::before {
+  left: 4px;
+}
+
+.metrics-chart-tick-end {
+  align-items: flex-end;
+  transform: translateX(calc(-100% + 4px));
+}
+
+.metrics-chart-tick-end::before {
+  left: auto;
+  right: 4px;
+}
+
+.metrics-chart-tick-context {
+  color: var(--text-muted);
+}
+
+.metrics-chart-tooltip {
+  position: absolute;
+  top: 8px;
+  z-index: 2;
+  min-width: 160px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.metrics-chart-tooltip-date {
+  margin-bottom: 6px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.metrics-chart-tooltip ul {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.metrics-legend {
-  color: var(--text-muted);
-  font-size: 12px;
-}
-
-.metrics-legend li {
-  display: inline-flex;
+.metrics-chart-tooltip li {
+  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
-.metrics-swatch {
+.metrics-chart-tooltip-name {
+  flex: 1;
+  white-space: nowrap;
+}
+
+.metrics-chart-tooltip strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.metrics-chart-tooltip-total {
+  margin-top: 2px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
+}
+
+.metrics-chart-tooltip-total .metrics-chart-tooltip-name {
+  padding-left: 16px;
+  color: var(--text-muted);
+}
+
+.metrics-chart-swatch {
+  flex-shrink: 0;
   width: 8px;
   height: 8px;
   border-radius: 2px;
 }
 
-/* Models: the first five slots of a colorblind-checked categorical order,
-   stepped separately for the dark surface. "Other" is gray. */
+/* Chart series colors: five even stops from matplotlib's Plasma scale, which
+   is perceptually uniform and reads in grayscale and for common color vision
+   deficiencies. Each theme takes the part of the scale that has at least 3:1
+   contrast with its card. Light uses 0–0.6 (deep blue to coral; Plasma's
+   oranges and yellow wash out on white). Dark uses 0.45–0.95 (magenta to
+   yellow; its deep blues sink into the dark surface). scaleColors() in
+   lib/metrics.ts spreads a chart's series across all five, so two series get
+   the two ends. "Other" is gray. */
 :root {
-  --series-1: #2a78d6;
-  --series-2: #eb6834;
-  --series-3: #1baf7a;
-  --series-4: #eda100;
-  --series-5: #e87ba4;
-  --series-other: #9b9ba0;
+  --plasma-1: #0d0887; /* 0.00 */
+  --plasma-2: #5602a3; /* 0.15 */
+  --plasma-3: #8f0da4; /* 0.30 */
+  --plasma-4: #bf3984; /* 0.45 */
+  --plasma-5: #e16462; /* 0.60 */
+  --series-other: #8e8e93;
+  /* A checkbox check on any of the above. */
+  --series-check: #ffffff;
 }
 
 :root[data-theme="dark"] {
-  --series-1: #3987e5;
-  --series-2: #d95926;
-  --series-3: #199e70;
-  --series-4: #c98500;
-  --series-5: #d55181;
-  --series-other: #75757c;
-}
-
-.metrics-series-0 {
-  background: var(--series-other);
-}
-.metrics-series-1 {
-  background: var(--series-1);
-}
-.metrics-series-2 {
-  background: var(--series-2);
-}
-.metrics-series-3 {
-  background: var(--series-3);
-}
-.metrics-series-4 {
-  background: var(--series-4);
-}
-.metrics-series-5 {
-  background: var(--series-5);
-}
-
-.metrics-model-legend {
-  color: var(--text);
-  font-size: 12.5px;
-}
-
-.metrics-model-legend .text-faint {
-  font-size: 11.5px;
-}
-
-.metrics-stack {
-  display: flex;
-  flex-direction: column-reverse;
-  gap: 1px;
-  width: 100%;
-  border-radius: 4px 4px 0 0;
-  overflow: hidden;
-}
-
-.metrics-stack span {
-  flex-basis: 0;
+  --plasma-1: #bf3984; /* 0.45 */
+  --plasma-2: #dc5d68; /* 0.575 */
+  --plasma-3: #f2844b; /* 0.70 */
+  --plasma-4: #fcb032; /* 0.825 */
+  --plasma-5: #f6e423; /* 0.95 */
+  --series-other: #8e8e93;
+  /* The fills are light here, so the check is dark. */
+  --series-check: var(--surface);
 }
 
 .metrics-splits {
@@ -6260,6 +6591,28 @@ button.action-summary:hover .action-chevron {
   flex-direction: column;
   gap: 14px;
   margin-top: 8px;
+}
+
+/* Carries the shared legend width (--legend-width) without a box of its own. */
+.metrics-chart-group {
+  display: contents;
+}
+
+/* The share bars span the plot above them: indented past the legend column
+   and its 36px gap. When the chart's legend moves below its plot, they span
+   the card too. */
+.metrics-models {
+  container: metrics-models / inline-size;
+}
+
+.metrics-models .metrics-splits {
+  margin-left: calc(max(140px, var(--legend-width, 140px)) + 36px);
+}
+
+@container metrics-models (max-width: 640px) {
+  .metrics-models .metrics-splits {
+    margin-left: 0;
+  }
 }
 
 .metrics-share-bar {
@@ -13978,16 +14331,6 @@ button.overview-context:hover {
 .code-latest > * {
   box-shadow: var(--shadow);
   pointer-events: auto;
-}
-
-.metrics-series-6 {
-  background: var(--text);
-}
-.metrics-series-7 {
-  background: #a85a48;
-}
-.metrics-series-8 {
-  background: #4285f4;
 }
 
 /* ---- Context doc: agents' edits waiting for review, and its versions ---- */

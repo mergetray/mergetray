@@ -213,6 +213,7 @@ fn antigravity_runs_inside_mergetray_over_acp() {
             days: 7,
             repository_id: None,
             utc_offset_minutes: 0,
+            grain: None,
         })
         .unwrap();
     assert!(

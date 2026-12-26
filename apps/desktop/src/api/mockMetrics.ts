@@ -5,6 +5,7 @@
 
 import type { Metrics } from "../bindings/Metrics";
 import type { MetricsBucket } from "../bindings/MetricsBucket";
+import type { MetricsGrain } from "../bindings/MetricsGrain";
 import type { MetricsQuery } from "../bindings/MetricsQuery";
 import type { ModelUsage } from "../bindings/ModelUsage";
 import type { PeriodTotals } from "../bindings/PeriodTotals";
@@ -47,7 +48,7 @@ function sum(buckets: PeriodTotals[]): PeriodTotals {
 }
 
 function bucketTotals(seed: number, days: number): PeriodTotals {
-  const activity = days * (0.4 + noise(seed));
+  const activity = days * (1.5 + 3 * noise(seed));
   return {
     streamsStarted: Math.round(activity * 0.9),
     streamsFinished: Math.round(activity * 0.7 * noise(seed + 1)),
@@ -89,19 +90,44 @@ function modelsFor(totals: PeriodTotals, seed: number): ModelUsage[] {
   });
 }
 
+/**
+ * Each bucket's start, then the period's end, as the core lays them out: days
+ * and weeks count whole buckets back from the end; months and quarters start
+ * on the first of the month (or quarter) the period's first day falls in.
+ */
+function bucketBounds(days: number, grain: MetricsGrain, end: number): number[] {
+  if (grain === "day" || grain === "week") {
+    const step = grain === "day" ? 1 : 7;
+    const count = Math.ceil(days / step);
+    return Array.from({ length: count + 1 }, (_, index) => end - (count - index) * step * DAY);
+  }
+  const months = grain === "month" ? 1 : 3;
+  const first = new Date(end - days * DAY);
+  const year = first.getFullYear();
+  const month = Math.floor(first.getMonth() / months) * months;
+  const bounds: number[] = [];
+  for (let index = 0; ; index += 1) {
+    const start = new Date(year, month + index * months, 1).getTime();
+    if (start >= end) break;
+    bounds.push(start);
+  }
+  return [...bounds, end];
+}
+
 export function mockMetrics(query: MetricsQuery): Metrics {
-  const bucketDays = query.days <= 31 ? 1 : 7;
-  const count = Math.ceil(query.days / bucketDays);
+  // As the core does: the asked-for grain, or by day up to 31 days.
+  const grain = query.grain ?? (query.days <= 31 ? "day" : "week");
   const midnight = new Date();
   midnight.setHours(24, 0, 0, 0);
   const end = midnight.getTime();
-  const start = end - count * bucketDays * DAY;
-  const day = Math.floor(start / DAY);
-  const series: MetricsBucket[] = Array.from({ length: count }, (_, index) => {
-    const seed = day + index * bucketDays;
-    const totals = bucketTotals(seed, bucketDays);
-    const bucketStart = start + index * bucketDays * DAY;
-    const elapsedTime = Math.min(bucketDays * DAY, Date.now() - bucketStart);
+  const bounds = bucketBounds(query.days, grain, end);
+  const start = bounds[0] ?? end;
+  const lengths = bounds.slice(1).map((next, index) => next - (bounds[index] ?? next));
+  const series: MetricsBucket[] = lengths.map((length, index) => {
+    const bucketStart = bounds[index] ?? start;
+    const seed = Math.floor(bucketStart / DAY);
+    const totals = bucketTotals(seed, length / DAY);
+    const elapsedTime = Math.max(0, Math.min(length, Date.now() - bucketStart));
     return {
       start: bucketStart,
       agentRunningTime: elapsedTime * (0.15 + noise(seed) * 0.55),
@@ -116,14 +142,16 @@ export function mockMetrics(query: MetricsQuery): Metrics {
   };
   const previous = {
     ...sum(
-      Array.from({ length: count }, (_, i) => bucketTotals(day - (i + 1) * bucketDays, bucketDays)),
+      lengths.map((length, index) =>
+        bucketTotals(Math.floor(start / DAY) - (index + 1) * 7, length / DAY),
+      ),
     ),
     medianTimeToFinish: 3.4 * DAY,
   };
   return {
     start,
     end,
-    bucketDays,
+    grain,
     agentRunningTime: series.reduce((total, bucket) => total + bucket.agentRunningTime, 0),
     elapsedTime: series.reduce((total, bucket) => total + bucket.elapsedTime, 0),
     current,
