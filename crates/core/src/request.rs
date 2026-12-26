@@ -77,6 +77,8 @@ pub enum Request {
     ListPullRequests,
     ListStreams,
     OracleStream,
+    /// What a new Dingus conversation would be told, part by part.
+    DingusPrompt,
     StreamCode {
         stream_id: StreamId,
         scope: CodeScope,
@@ -215,6 +217,7 @@ pub enum Response {
     PullRequests(Vec<PullRequest>),
     Streams(Vec<StreamSummary>),
     OracleStream(Option<Box<StreamDetail>>),
+    DingusPrompt(Box<crate::sessions::DingusPrompt>),
     StreamCode(Option<StreamCode>),
     StreamDetail(Box<StreamDetail>),
     StreamSessions(Vec<SessionSummary>),
@@ -270,6 +273,7 @@ impl Response {
             Self::PullRequests(value) => serde_json::to_value(value),
             Self::Streams(value) => serde_json::to_value(value),
             Self::OracleStream(value) => serde_json::to_value(value),
+            Self::DingusPrompt(value) => serde_json::to_value(value),
             Self::StreamCode(value) => serde_json::to_value(value),
             Self::StreamDetail(value) => serde_json::to_value(value),
             Self::StreamSessions(value) => serde_json::to_value(value),
@@ -360,6 +364,7 @@ impl Core {
             Request::ListPullRequests => Response::PullRequests(self.list_pull_requests()?),
             Request::ListStreams => Response::Streams(self.list_streams()?),
             Request::OracleStream => Response::OracleStream(self.oracle_stream()?.map(Box::new)),
+            Request::DingusPrompt => Response::DingusPrompt(Box::new(self.dingus_prompt()?)),
             Request::StreamCode { stream_id, scope } => {
                 Response::StreamCode(self.stream_code(stream_id, scope)?)
             }

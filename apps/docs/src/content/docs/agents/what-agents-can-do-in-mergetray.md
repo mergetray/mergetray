@@ -36,7 +36,19 @@ In **Settings → Agents → Agent MCP access**, four independent toggles contro
 - **Allow running workflows** (on by default) lets an ordinary session start enabled routines and stream workflows on demand, inspect run progress and pending human review gates, and retry or cancel runs. Turning it off disables starting, retrying, and cancelling runs; read-only workflow and run inspection remains available while **Allow workflow and trigger configuration** is on. Human review decisions and **Full access** workflows stay human-only.
 - **Allow workflow and trigger configuration** (on by default) lets an ordinary session inspect workflows, shared nodes, runs, and webhook trigger deliveries. It can draft, edit, pause, and archive workflows and triggers. It can also create and edit shared nodes and archive nodes used only by archived workflows or by no workflows. MergeTray asks before enabling a workflow, editing an enabled workflow, editing any workflow that uses Full access (before or after the change), or editing a shared node used by an enabled or Full-access workflow.
 
-**Dingus the Oracle** is a workspace-wide agent that floats over the app. Press **⌘D** to hide him or bring him back. Use **Dock** beside him to keep his chat open at the left or right edge of the window. Choose his agent, model, and approval level in **Settings → General → Dingus the Oracle**. His sessions always have cross-stream reads, cross-stream orchestration, workflow runs, and workflow configuration, whatever these toggles say. Regular coding agents keep their own permissions.
+**Dingus the Oracle** is a workspace-wide agent that floats over the app. Press **⌘D** to hide him or bring him back. Use **Dock** beside him to keep his chat open at the left or right edge of the window. Choose his agent, model, and approval level in **Settings → Dingus**. His sessions always have cross-stream reads, cross-stream orchestration, workflow runs, and workflow configuration, whatever these toggles say. Regular coding agents keep their own permissions.
+
+### His persona and how he talks to you
+
+Dingus is calm, direct, and a little dry. He checks before he says something is done, recommends one option instead of listing them all, and pushes back once when a request looks risky. He never approves anything for you, and he asks before anything that can't be undone or that other people will see.
+
+**Settings → Dingus** shows his prompt and lets you tune it:
+
+- **Persona** is who he is and how he uses judgment. Choose **Edit** to write your own, or **Reset to default** to go back. If MergeTray's default changes after you customize it, the pane says so, and **View changes** shows the new default. Nothing is merged for you.
+- **How he talks to you** is what he has learned about your tone: pace, how short you like answers, how casual you are, whether you swear. He mirrors your tone, never your opinions. He keeps these lines in the **How they talk** section of his **Memory** tab, and you can edit or delete them there. Lines he adds show up as edits to accept or undo.
+- **What Dingus is told** shows the full prompt a new conversation gets, part by part, with each part marked as default, customized, built in, learned, or live.
+
+His hard limits and operating rules are built in and can't be edited. Changes apply to his next conversation, not the one already open.
 
 Dingus can also take the window where you ask. Say “open the checkout stream’s pull request” or “show me Settings → Agents”, and he opens a stream (at a tool such as **Pull Request**, **Design**, or **Sessions**, or at one of its sessions), the Overview and its lists, **Metrics**, **Automations**, a workflow, or a Settings pane. This only changes what the window shows. Regular coding agents can't move the window.
 

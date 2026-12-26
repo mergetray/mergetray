@@ -61,6 +61,8 @@ enum Destination {
     SettingsGeneral,
     #[serde(rename = "settings/agents")]
     SettingsAgents,
+    #[serde(rename = "settings/dingus")]
+    SettingsDingus,
     #[serde(rename = "settings/repositories")]
     SettingsRepositories,
     #[serde(rename = "settings/worktrees")]
@@ -104,6 +106,7 @@ fn view_target(
         Destination::Settings => settings(None),
         Destination::SettingsGeneral => settings(Some(SettingsSection::General)),
         Destination::SettingsAgents => settings(Some(SettingsSection::Agents)),
+        Destination::SettingsDingus => settings(Some(SettingsSection::Dingus)),
         Destination::SettingsRepositories => settings(Some(SettingsSection::Repositories)),
         Destination::SettingsWorktrees => settings(Some(SettingsSection::Worktrees)),
         Destination::SettingsTerminals => settings(Some(SettingsSection::Terminals)),

@@ -133,6 +133,8 @@ impl Action {
             Action::SetSettings { .. }
             | Action::SetAgentPreference { .. }
             | Action::RenameDevice { .. }
+            | Action::SetDingusPersona { .. }
+            | Action::ResetDingusPersona
             | Action::SetRemoteAccessConfig { .. }
             | Action::CreatePairingCode
             | Action::CancelPairingCode

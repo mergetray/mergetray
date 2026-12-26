@@ -431,6 +431,7 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::update_status,
             commands::list_streams,
             commands::oracle_stream,
+            commands::dingus_prompt,
             commands::stream_detail,
             commands::stream_code,
             commands::context_history,

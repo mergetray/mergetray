@@ -16,7 +16,7 @@ import type { ThemeMode } from "../bindings/ThemeMode";
 import type { UpdateChannel } from "../bindings/UpdateChannel";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
-import { OracleSettings } from "./OracleSettings";
+import { DingusSettings } from "./DingusSettings";
 import { RadioGroup } from "./RadioGroup";
 import { Switch } from "./Switch";
 import { Select } from "./Select";
@@ -168,6 +168,7 @@ export function SettingsView({
           items={[
             { value: "general", label: "General" },
             { value: "agents", label: "Agents" },
+            { value: "dingus", label: "Dingus" },
             { value: "repositories", label: "Repositories" },
             { value: "remote-access", label: "Remote access" },
             { value: "worktrees", label: "Worktrees" },
@@ -180,6 +181,8 @@ export function SettingsView({
         <GeneralSettings />
       ) : tab === "agents" ? (
         <AgentSettings />
+      ) : tab === "dingus" ? (
+        <DingusSettings />
       ) : tab === "repositories" ? (
         <RepositoriesPanel
           onRegisterRepository={onRegisterRepository}
@@ -324,13 +327,6 @@ function GeneralSettings() {
                 label="Notify while MergeTray is focused"
               />
             </fieldset>
-          </SettingsGroup>
-          <SettingsGroup
-            id="dingus-heading"
-            title="Dingus the Oracle"
-            description="Oversees your streams, sessions, and workflows. ⌘D shows or hides him."
-          >
-            <OracleSettings settings={settings} disabled={busy} onChange={change} />
           </SettingsGroup>
           <SettingsGroup id="privacy-heading" title="Privacy" description="What MergeTray shares.">
             <PrivacySettings settings={settings} busy={busy} onChange={change} />

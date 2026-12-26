@@ -500,6 +500,7 @@ export const queryKeys = {
   localStreams: ["streams", "local"] as const,
   pullRequests: ["pull-requests"] as const,
   oracleStream: ["oracle-stream"] as const,
+  dingusPrompt: ["dingus-prompt"] as const,
   stream: (id: StreamId, deviceId?: DeviceId) => withDeviceKey(["stream", id] as const, deviceId),
   contextHistory: (id: StreamId, deviceId?: DeviceId) =>
     withDeviceKey(["context-history", id] as const, deviceId),
@@ -843,6 +844,14 @@ export function usePullRequests() {
       if (changed) notifyRegistry(registry);
       return mergePullRequests(local, remoteBatches);
     },
+  });
+}
+
+export function useDingusPrompt() {
+  return useQuery({
+    queryKey: queryKeys.dingusPrompt,
+    queryFn: () => backend.dingusPrompt(),
+    refetchOnWindowFocus: "always",
   });
 }
 

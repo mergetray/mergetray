@@ -68,6 +68,7 @@ export const tauriBackend: Backend = {
   listPullRequests: (deviceId) => call("list_pull_requests", deviceArgs(undefined, deviceId)),
   listStreams: (deviceId) => call("list_streams", deviceArgs(undefined, deviceId)),
   oracleStream: () => call("oracle_stream"),
+  dingusPrompt: () => call("dingus_prompt"),
   streamCode: (streamId, scope, deviceId) =>
     call("stream_code", deviceArgs({ streamId, scope }, deviceId)),
   streamDetail: (streamId, deviceId) => call("stream_detail", deviceArgs({ streamId }, deviceId)),

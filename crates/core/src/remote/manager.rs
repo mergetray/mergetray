@@ -1154,6 +1154,7 @@ fn cached_response_for(request: &Request, cache: &HostCache) -> Option<Response>
         | Request::DraftPullRequest { .. }
         | Request::ListReviewers { .. }
         | Request::OracleStream
+        | Request::DingusPrompt
         | Request::StreamCode { .. }
         | Request::StreamDetail { .. }
         | Request::StreamDetailCached { .. }
@@ -1220,6 +1221,7 @@ fn update_cache_from_response(entry: &HostEntry, response: &Response) {
         | Response::PullRequestDraft(_)
         | Response::Reviewers(_)
         | Response::OracleStream(_)
+        | Response::DingusPrompt(_)
         | Response::StreamCode(_)
         | Response::StreamDetail(_)
         | Response::StreamSessions(_)

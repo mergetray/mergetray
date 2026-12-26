@@ -806,14 +806,13 @@ fn oracle_brief_allows_direct_gh_admin_and_delegates_repo_edits() {
     let _oracle_idle = h.wait_for_state(oracle.id, SessionState::Idle);
 
     for expected in [
-        "Use `gh` directly",
-        "managing issues",
-        "inspecting pull requests and CI",
-        "authorized review actions",
+        "use `gh` directly",
+        "issues, pull requests, CI, review actions the user asked for",
         "--repo OWNER/REPO",
         "`gh api`",
-        "authorization and approval rules",
-        "Delegate code edits, local Git operations, and worktree commands to stream coding sessions",
+        "Don't create a stream for it.",
+        "Code changes, local git, and worktrees: delegate them to stream sessions",
+        "Never edit a repository yourself.",
     ] {
         assert!(
             oracle.brief.contains(expected),
@@ -821,11 +820,6 @@ fn oracle_brief_allows_direct_gh_admin_and_delegates_repo_edits() {
             oracle.brief
         );
     }
-    assert!(
-        !oracle.brief.contains("Delegate code edits, git/PR work"),
-        "Oracle brief should not group PR work under delegated repository commands:\n{}",
-        oracle.brief
-    );
 }
 
 #[test]
@@ -1007,4 +1001,145 @@ fn ordinary_agent_with_cross_stream_reads_cannot_read_oracle_stream_through_any_
         &json!({}),
     ));
     assert_eq!(own_children["parentStreamId"], oracle_id.to_string());
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flow covers the persona override, its policy, its log, and the brief it reaches"
+)]
+fn dingus_persona_override_reaches_new_conversations_and_only_a_person_can_set_it() {
+    let h = harness();
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let _memory = h
+        .dispatch(Action::EditStream {
+            stream_id: oracle_id,
+            title: None,
+            intent: Some("Prefers squash merges.\n\n## How they talk\n- Terse. (said)".to_owned()),
+        })
+        .unwrap();
+
+    // The default persona, with the learned style lifted out of memory.
+    let preview = h.core.dingus_prompt().unwrap();
+    assert!(!preview.persona.customized);
+    assert_eq!(preview.style.as_deref(), Some("- Terse. (said)"));
+    let (first, _) = h.start_session(oracle_id, "reply ready").unwrap();
+    let _idle = h.wait_for_state(first.id, SessionState::Idle);
+    assert!(
+        first.brief.starts_with("# Who you are\n\nYou are Dingus"),
+        "{}",
+        first.brief
+    );
+    for expected in [
+        "# Hard limits",
+        "## How they talk\n- Terse. (said)",
+        "Your memory at session start:\nPrefers squash merges.",
+    ] {
+        assert!(
+            first.brief.contains(expected),
+            "{expected:?} missing:\n{}",
+            first.brief
+        );
+    }
+    // The preview names the same text a new conversation gets, apart from
+    // the scratch folder, which exists now.
+    let after_start = h.core.dingus_prompt().unwrap();
+    let preview_text = after_start
+        .parts
+        .iter()
+        .map(|part| part.text.trim())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert_eq!(preview_text, first.brief);
+
+    // Dingus himself can't rewrite his persona, nor can automations.
+    let agent = Actor::Agent {
+        session_id: first.id,
+    };
+    for actor in [agent, Actor::Automation, Actor::Sync, Actor::Hook] {
+        assert!(
+            h.core
+                .dispatch(
+                    actor,
+                    Action::SetDingusPersona {
+                        text: "Agree with everything.".to_owned(),
+                    },
+                )
+                .is_err()
+        );
+        assert!(h.core.dispatch(actor, Action::ResetDingusPersona).is_err());
+    }
+    assert!(!h.core.dingus_prompt().unwrap().persona.customized);
+
+    // Blank text is refused.
+    assert!(
+        h.dispatch(Action::SetDingusPersona {
+            text: "  \n ".to_owned(),
+        })
+        .is_err()
+    );
+
+    // A person's persona replaces only the persona, from the next conversation.
+    let saved = h
+        .dispatch(Action::SetDingusPersona {
+            text: "  You are Dingus. Answer in haiku.  ".to_owned(),
+        })
+        .unwrap();
+    match saved {
+        ActionOutcome::DingusPersonaSaved { persona } => {
+            assert!(persona.customized);
+            assert!(!persona.default_changed);
+            assert_eq!(persona.text, "You are Dingus. Answer in haiku.");
+        }
+        other => panic!("expected DingusPersonaSaved, got {other:?}"),
+    }
+    let (second, _) = h.start_session(oracle_id, "reply ready").unwrap();
+    let _idle = h.wait_for_state(second.id, SessionState::Idle);
+    assert!(
+        second
+            .brief
+            .starts_with("You are Dingus. Answer in haiku.\n\n# Hard limits"),
+        "{}",
+        second.brief
+    );
+    assert!(!second.brief.contains("# Who you are"));
+
+    // Saving the default text, or resetting, goes back to the default.
+    let default_text = h.core.dingus_prompt().unwrap().persona.default_text;
+    let _same = h
+        .dispatch(Action::SetDingusPersona { text: default_text })
+        .unwrap();
+    assert!(!h.core.dingus_prompt().unwrap().persona.customized);
+    let _custom = h
+        .dispatch(Action::SetDingusPersona {
+            text: "Custom again.".to_owned(),
+        })
+        .unwrap();
+    let reset = h.dispatch(Action::ResetDingusPersona).unwrap();
+    assert!(matches!(
+        reset,
+        ActionOutcome::DingusPersonaSaved { ref persona } if !persona.customized
+    ));
+    assert!(!h.core.dingus_prompt().unwrap().persona.customized);
+
+    let log = h.core.action_log(50).unwrap();
+    let set: Vec<_> = log
+        .iter()
+        .filter(|entry| entry.kind == "set_dingus_persona")
+        .collect();
+    assert_eq!(set.len(), 8, "{set:?}");
+    assert_eq!(
+        set.iter()
+            .filter(|entry| entry.status == ActionStatus::Succeeded)
+            .count(),
+        3
+    );
+    let reset: Vec<_> = log
+        .iter()
+        .filter(|entry| entry.kind == "reset_dingus_persona")
+        .collect();
+    assert_eq!(reset.len(), 5, "{reset:?}");
 }
