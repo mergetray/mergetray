@@ -21,6 +21,7 @@ import { RadioGroup } from "./RadioGroup";
 import { Switch } from "./Switch";
 import { Select } from "./Select";
 import { RepositoriesPanel } from "./RepositoriesPanel";
+import { RemoteAccessSettings } from "./RemoteAccessSettings";
 import { WorktreesPanel } from "./WorktreesPanel";
 import { RunningTerminalsPanel } from "./RunningTerminalsPanel";
 import { Tabs } from "./Tabs";
@@ -168,6 +169,7 @@ export function SettingsView({
             { value: "general", label: "General" },
             { value: "agents", label: "Agents" },
             { value: "repositories", label: "Repositories" },
+            { value: "remote-access", label: "Remote access" },
             { value: "worktrees", label: "Worktrees" },
             { value: "terminals", label: "Terminals" },
             { value: "action-log", label: "Action log" },
@@ -183,6 +185,8 @@ export function SettingsView({
           onRegisterRepository={onRegisterRepository}
           onOpenStream={onSelectStream}
         />
+      ) : tab === "remote-access" ? (
+        <RemoteAccessSettings />
       ) : tab === "worktrees" ? (
         <WorktreesPanel onSelectStream={onSelectStream} />
       ) : tab === "terminals" ? (

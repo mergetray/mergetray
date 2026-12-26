@@ -27,7 +27,7 @@ use mergetray_core::queries::{
     SessionDetail, SourceResolution, StreamDetail, StreamSummary,
 };
 use mergetray_core::remote::{RemoteHostConnectionStatus, RemotePairTarget};
-use mergetray_core::remote_access::RemoteAccessState;
+use mergetray_core::remote_access::{RemoteAccessState, TailscaleDiscovery};
 use mergetray_core::request::{Request, Response};
 use mergetray_core::sessions::{
     ModelOption, ObservationTool, PromptCommand, PromptFile, SessionEvent, SessionProvider,
@@ -64,6 +64,10 @@ pub(crate) const STREAM_GIT_CHANGED: &str = "mergetray://stream-git-changed";
 /// Emitted with a stream's ID when the canvas writes to its files, so the open
 /// diff shows it right away.
 pub(crate) const STREAM_FILES_CHANGED: &str = "mergetray://stream-files-changed";
+
+/// Emitted when a remote host's live connection status changes so the interface
+/// refreshes connection status views automatically.
+pub(crate) const REMOTE_CONNECTION_CHANGED: &str = "mergetray://remote-connection-changed";
 
 /// Emitted after every local interface action, successful or not, for listeners
 /// in Rust such as the notifications watcher. The interface doesn't listen for it.
@@ -283,6 +287,13 @@ pub(crate) async fn disconnect_remote_host(
     device_id: DeviceId,
 ) -> Result<RemoteHostConnectionStatus, ApiError> {
     remote_op(&router, move |router| router.disconnect_host(device_id)).await
+}
+
+#[tauri::command]
+pub(crate) async fn tailscale_discovery(
+    core: State<'_, SharedCore>,
+) -> Result<TailscaleDiscovery, ApiError> {
+    blocking(&core, |core| Ok(core.tailscale_discovery())).await
 }
 
 #[tauri::command]

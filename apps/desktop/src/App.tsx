@@ -149,6 +149,7 @@ function loadView(): View {
   if (raw === "settings") return { kind: "settings", tab: "general" };
   if (raw === "settings:agents") return { kind: "settings", tab: "agents" };
   if (raw === "settings:repositories") return { kind: "settings", tab: "repositories" };
+  if (raw === "settings:remote-access") return { kind: "settings", tab: "remote-access" };
   if (raw === "automations:tasks") return { kind: "automations" };
   if (raw === "automations:triggers" || raw === "settings:triggers")
     return { kind: "automations", tab: "nodes" };
