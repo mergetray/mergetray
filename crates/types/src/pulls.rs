@@ -98,6 +98,38 @@ text_enum!(
     }
 );
 
+/// Whether the signed-in user may edit a description or comment on GitHub,
+/// as GitHub reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EditAccess {
+    pub allowed: bool,
+    /// Why not, in plain words, when GitHub says.
+    pub reason: Option<String>,
+}
+
+impl EditAccess {
+    /// From GitHub's `viewerCanUpdate` and `viewerCannotUpdateReasons`.
+    pub fn from_github(allowed: bool, reasons: &[&str]) -> Self {
+        let reason = (!allowed).then(|| {
+            reasons
+                .first()
+                .map_or("GitHub doesn't let you edit it.", |reason| match *reason {
+                    "ARCHIVED" => "The repository is archived.",
+                    "INSUFFICIENT_ACCESS" => "You need write access to the repository to edit it.",
+                    "LOCKED" => "The conversation is locked.",
+                    "LOGIN_REQUIRED" => "Sign in to GitHub to edit it.",
+                    "MAINTENANCE" => "GitHub is down for maintenance.",
+                    "VERIFIED_EMAIL_REQUIRED" => "Verify your email address on GitHub to edit it.",
+                    _ => "GitHub doesn't let you edit it.",
+                })
+                .to_owned()
+        });
+        Self { allowed, reason }
+    }
+}
+
 /// A recent event from GitHub's pull request timeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -141,6 +173,11 @@ pub struct PullRequestTimelineItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub viewer_did_author: Option<bool>,
+    /// Whether the signed-in user can edit its text on GitHub. Unknown in
+    /// snapshots recorded before it was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub viewer_edit: Option<EditAccess>,
 }
 
 text_enum!(
@@ -188,6 +225,11 @@ pub struct ReviewThreadComment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub viewer_did_author: Option<bool>,
+    /// Whether the signed-in user can edit its text on GitHub. Unknown in
+    /// snapshots recorded before it was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub viewer_edit: Option<EditAccess>,
 }
 
 /// A review thread on a pull request: an inline comment and its replies.
@@ -318,6 +360,11 @@ pub struct PullRequestSnapshot {
     pub author: Option<String>,
     /// Whether the signed-in GitHub user opened it.
     pub viewer_is_author: bool,
+    /// Whether the signed-in user can edit its description on GitHub. Unknown in
+    /// snapshots recorded before it was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub viewer_edit: Option<EditAccess>,
     /// Direct mention found by GitHub search; once observed, stays true.
     #[serde(default)]
     pub viewer_mentioned: bool,

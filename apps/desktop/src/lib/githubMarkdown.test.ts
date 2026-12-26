@@ -60,6 +60,82 @@ it("parses nested disclosures without swallowing following content", () => {
   ]);
 });
 
+it("reads CodeRabbit's collapsibles wrapped in blockquotes", () => {
+  const blocks = parseMarkdown(
+    githubMarkdown(
+      "**Actionable comments posted: 1**\n\n<details>\n<summary>Nitpick comments (2)</summary><blockquote>\n\n<details>\n<summary>src/a.ts (1)</summary><blockquote>\n\nRename it.\n\n</blockquote></details>\n\n</blockquote></details>\n\nAfter",
+    ),
+  );
+  expect(blocks).toMatchObject([
+    { kind: "paragraph" },
+    {
+      kind: "details",
+      summary: [{ kind: "text", text: "Nitpick comments (2)" }],
+      blocks: [
+        {
+          kind: "details",
+          summary: [{ kind: "text", text: "src/a.ts (1)" }],
+          blocks: [{ kind: "paragraph", parts: [{ kind: "text", text: "Rename it." }] }],
+        },
+      ],
+    },
+    { kind: "paragraph", parts: [{ kind: "text", text: "After" }] },
+  ]);
+  expect(JSON.stringify(blocks)).not.toMatch(/<\/?(?:details|blockquote)/);
+});
+
+it("closes a collapsible whose end tag follows its text, and one with attributes", () => {
+  expect(
+    parseMarkdown(githubMarkdown("<details><summary>Tips</summary>Text inside</details>\n\nAfter")),
+  ).toMatchObject([
+    {
+      kind: "details",
+      summary: [{ kind: "text", text: "Tips" }],
+      blocks: [{ kind: "paragraph", parts: [{ kind: "text", text: "Text inside" }] }],
+    },
+    { kind: "paragraph", parts: [{ kind: "text", text: "After" }] },
+  ]);
+  expect(
+    parseMarkdown(
+      githubMarkdown('<details class="x" open>\n<summary>S</summary>\n\nIn\n\n</details>'),
+    ),
+  ).toMatchObject([
+    {
+      kind: "details",
+      open: true,
+      summary: [{ kind: "text", text: "S" }],
+      blocks: [{ kind: "paragraph", parts: [{ kind: "text", text: "In" }] }],
+    },
+  ]);
+});
+
+it("puts collapsible tags next to inline code or links on lines of their own", () => {
+  expect(
+    parseMarkdown(githubMarkdown("<details><summary>S</summary>Run `npm i`</details>\n\nAfter")),
+  ).toMatchObject([
+    {
+      kind: "details",
+      summary: [{ kind: "text", text: "S" }],
+      blocks: [
+        {
+          kind: "paragraph",
+          parts: [
+            { kind: "text", text: "Run " },
+            { kind: "code", text: "npm i" },
+          ],
+        },
+      ],
+    },
+    { kind: "paragraph", parts: [{ kind: "text", text: "After" }] },
+  ]);
+  const linked =
+    'See <a href="https://x.test">x</a><details><summary>S</summary>\n\nIn\n</details>';
+  expect(githubMarkdown(linked)).toBe(
+    "See [x](https://x.test)\n<details><summary>S</summary>\n\nIn\n</details>",
+  );
+  expect(githubMarkdown("`a`</details>`b`")).toBe("`a`\n</details>\n`b`");
+});
+
 it("cleans redundant status badge images in PR comment tables without dropping body images", () => {
   const table = [
     "| Project | Deployment | Status | Note |",

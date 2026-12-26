@@ -1851,6 +1851,7 @@
 }
 
 .prose-task > :first-child {
+  display: flex;
   flex: none;
   /* Centered on the first line of the task's text. */
   margin-top: calc((1lh - 15px) / 2);

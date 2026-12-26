@@ -17,6 +17,8 @@ Select **Open as a draft** if you want to share the branch before it’s ready f
 
 Read the conversation in **Pull Request**. Check the head and base branches and inspect the diff in **Code**. For someone else’s pull request, choose **Check out** if prompted. To inspect findings in the diff, follow the [local agent review guide](/docs/agents/agent-reviews-and-findings/). To leave a message on GitHub, write in **Add a comment** and choose **Comment**.
 
+Checklists in the description, comments and reviews tick the same way they do on GitHub. Bots and pull request templates often use them as controls, such as a review bot's **Autofix** box. MergeTray edits the text on GitHub, and the bot sees the change as if you'd ticked it there. You can tick a box wherever GitHub lets you edit that text. Otherwise the box is read-only and its tooltip says why, such as a locked conversation. If the checklist changed on GitHub since it loaded (bots often rewrite their comments), the box isn't changed. MergeTray shows the latest version so you can try again. In your own description, a box you tick is saved right away. If you've already changed other text, the tick waits and is saved with the rest when you choose **Save to GitHub**.
+
 Read the review and check results before merging. Checks are grouped by result. Choose **…** beside a check, then **View details**, to see its output. After fixing a problem, commit the changes and choose **Push to #…** to update the pull request. Choose **Refresh** to fetch the latest GitHub status.
 
 ## Merge

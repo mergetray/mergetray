@@ -3993,6 +3993,7 @@ mod tests {
             base_branch: base.to_owned(),
             author: Some("alice".to_owned()),
             viewer_is_author: number != 2,
+            viewer_edit: None,
             viewer_mentioned: number == 2,
             review_requested_from_viewer: false,
             viewer_review: (number == 2).then_some(ReviewState::ChangesRequested),
