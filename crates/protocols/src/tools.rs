@@ -23,7 +23,7 @@ const DETAIL_KEYS: [&str; 12] = [
 
 /// A short, single-line summary of a tool's arguments: the first known key
 /// with a string value, or nothing when the arguments say nothing readable.
-pub(crate) fn detail(arguments: Option<&Value>, cwd: &str) -> Option<String> {
+pub fn detail(arguments: Option<&Value>, cwd: &str) -> Option<String> {
     let object = arguments?.as_object()?;
     let (key, value) = DETAIL_KEYS.iter().find_map(|key| {
         object
@@ -52,7 +52,7 @@ pub(crate) fn detail(arguments: Option<&Value>, cwd: &str) -> Option<String> {
 }
 
 /// `path` relative to `cwd` when inside it.
-pub(crate) fn relative(path: &str, cwd: &str) -> String {
+pub fn relative(path: &str, cwd: &str) -> String {
     std::path::Path::new(path).strip_prefix(cwd).map_or_else(
         |_outside| path.to_owned(),
         |inside| inside.display().to_string(),

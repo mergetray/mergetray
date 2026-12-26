@@ -10,8 +10,8 @@
 //! Pi's extension UI subprotocol. It can also ask before commands. The same
 //! extension registers MergeTray's MCP server.
 
-pub(crate) mod events;
-pub(crate) mod process;
+pub mod events;
+pub mod process;
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use self::process::{PiError, PiProcess};
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum PiProtocolError {
+pub enum PiProtocolError {
     #[error("{0}")]
     Invalid(String),
     #[error("file system error: {0}")]
@@ -40,33 +40,32 @@ impl PiProtocolError {
 
 /// Session fields needed to launch and configure a `pi` CLI process.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LaunchOptions<'a> {
-    pub(crate) provider_thread_id: &'a str,
-    pub(crate) model: Option<&'a str>,
-    pub(crate) reasoning_effort: Option<&'a str>,
-    pub(crate) approval_level: Option<ApprovalLevel>,
-    pub(crate) execution_policy: &'a ExecutionPolicy,
+pub struct LaunchOptions<'a> {
+    pub provider_thread_id: &'a str,
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub approval_level: Option<ApprovalLevel>,
+    pub execution_policy: &'a ExecutionPolicy,
 }
 
 /// MergeTray's Pi extension, written to disk before each launch.
 const EXTENSION: &str = include_str!("extension.ts");
 /// The `confirm` title the extension uses for an approval request.
-pub(crate) const APPROVAL_TITLE: &str = "mergetray:approval";
+pub const APPROVAL_TITLE: &str = "mergetray:approval";
 /// RPC cannot ask about project trust. Override any saved Pi decision.
-pub(crate) fn project_config_flag(trusted: bool) -> &'static str {
+pub fn project_config_flag(trusted: bool) -> &'static str {
     if trusted { "--approve" } else { "--no-approve" }
 }
 /// Pi's thinking levels (`--thinking`), lowest first. Pi clamps a level to
 /// what the model supports.
-pub(crate) const THINKING_LEVELS: &[&str] =
-    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// The running process of each headless Pi session.
-pub(crate) type PiProcesses = crate::sessions::processes::Processes<PiProcess>;
+pub type PiProcesses = crate::processes::Processes<PiProcess>;
 
 /// Arguments for `pi` in RPC mode. Pi builds its system prompt per process, so
 /// every launch carries the brief; the same `--session-id` resumes the session.
-pub(crate) fn arguments(
+pub fn arguments(
     options: &LaunchOptions<'_>,
     extension: &Path,
     brief: &Path,
@@ -116,7 +115,7 @@ pub(crate) fn arguments(
 
 /// What to do when Pi refuses a prompt over sign-in. Pi's own advice is to run
 /// `/login`, which only works in its terminal app.
-pub(crate) fn prompt_error(error: PiError) -> PiError {
+pub fn prompt_error(error: PiError) -> PiError {
     let PiError::Refused(message) = &error else {
         return error;
     };
@@ -137,7 +136,7 @@ pub(crate) fn prompt_error(error: PiError) -> PiError {
 }
 
 /// The extension's settings.
-pub(crate) fn configure_env(
+pub fn configure_env(
     env: &mut Vec<(&'static str, String)>,
     options: &LaunchOptions<'_>,
     mcp: Option<&Path>,
@@ -160,7 +159,7 @@ pub(crate) fn configure_env(
 /// Writes the extension into `dir` and returns its path. Written whole and
 /// renamed into place, so a process starting at the same time never reads
 /// half of it.
-pub(crate) fn write_extension(dir: &Path) -> Result<PathBuf, PiProtocolError> {
+pub fn write_extension(dir: &Path) -> Result<PathBuf, PiProtocolError> {
     let path = dir.join("mergetray.ts");
     if std::fs::symlink_metadata(&path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o777 == 0o600)
@@ -168,14 +167,14 @@ pub(crate) fn write_extension(dir: &Path) -> Result<PathBuf, PiProtocolError> {
     {
         return Ok(path);
     }
-    crate::fs_security::ensure_private_dir(dir)?;
+    mergetray_tools::fs_security::ensure_private_dir(dir)?;
     let mut partial = tempfile::NamedTempFile::new_in(dir)?;
     partial.write_all(EXTENSION.as_bytes())?;
     let _file = partial.persist(&path).map_err(|err| err.error)?;
     Ok(path)
 }
 
-pub(crate) fn user_config_dir() -> Option<PathBuf> {
+pub fn user_config_dir() -> Option<PathBuf> {
     std::env::var_os("PI_CODING_AGENT_DIR").map_or_else(
         || std::env::home_dir().map(|home| home.join(".pi/agent")),
         |dir| Some(PathBuf::from(dir)),
@@ -183,12 +182,12 @@ pub(crate) fn user_config_dir() -> Option<PathBuf> {
 }
 
 /// Keep the user's login and model definitions without loading their extensions or MCP servers.
-pub(crate) fn automatic_config(
+pub fn automatic_config(
     user_config: Option<&Path>,
     worktree: &Path,
     parent_dir: &Path,
 ) -> Result<tempfile::TempDir, PiProtocolError> {
-    let config = crate::fs_security::private_tempdir_in(parent_dir)?;
+    let config = mergetray_tools::fs_security::private_tempdir_in(parent_dir)?;
     let Some(user_config) = user_config else {
         return Ok(config);
     };
@@ -217,15 +216,19 @@ pub(crate) fn automatic_config(
         if model_config_uses_shell(&models) {
             return Err(shell_config_error("models.json"));
         }
-        crate::fs_security::create_private_file_nofollow(&config.path().join("models.json"))?
-            .write_all(&serde_json::to_vec(&models)?)?;
+        mergetray_tools::fs_security::create_private_file_nofollow(
+            &config.path().join("models.json"),
+        )?
+        .write_all(&serde_json::to_vec(&models)?)?;
     }
     let settings = user_config.join("settings.json");
     if settings.try_exists()? {
         let selected = default_model_settings(&read_config(&settings)?);
         if !selected.is_empty() {
-            crate::fs_security::create_private_file_nofollow(&config.path().join("settings.json"))?
-                .write_all(&serde_json::to_vec(&Value::Object(selected))?)?;
+            mergetray_tools::fs_security::create_private_file_nofollow(
+                &config.path().join("settings.json"),
+            )?
+            .write_all(&serde_json::to_vec(&Value::Object(selected))?)?;
         }
     }
     Ok(config)
@@ -299,7 +302,7 @@ fn shell_config_error(file: &str) -> PiProtocolError {
 
 /// The MCP server the extension registers, as the environment variable it reads.
 /// The answer to the extension's `confirm` request.
-pub(crate) fn approval_response(decision: ApprovalDecision) -> Result<Value, PiProtocolError> {
+pub fn approval_response(decision: ApprovalDecision) -> Result<Value, PiProtocolError> {
     match decision {
         ApprovalDecision::Accept => Ok(json!({ "confirmed": true })),
         ApprovalDecision::Decline => Ok(json!({ "confirmed": false })),
@@ -310,7 +313,7 @@ pub(crate) fn approval_response(decision: ApprovalDecision) -> Result<Value, PiP
 }
 
 /// Checks a chosen thinking level; Pi would refuse to start with another.
-pub(crate) fn check_thinking(level: &str) -> Result<(), PiProtocolError> {
+pub fn check_thinking(level: &str) -> Result<(), PiProtocolError> {
     if THINKING_LEVELS.contains(&level) {
         Ok(())
     } else {
@@ -324,7 +327,7 @@ pub(crate) fn check_thinking(level: &str) -> Result<(), PiProtocolError> {
 /// The thinking levels a model supports, as Pi decides them: none without
 /// reasoning; otherwise every level its map doesn't rule out, with `xhigh` and
 /// `max` only when the map names them.
-pub(crate) fn model_thinking_levels(model: &Value) -> Vec<String> {
+pub fn model_thinking_levels(model: &Value) -> Vec<String> {
     if model.get("reasoning").and_then(Value::as_bool) != Some(true) {
         return Vec::new();
     }
@@ -370,7 +373,7 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
-            crate::fs_security::DIR_MODE
+            mergetray_tools::fs_security::DIR_MODE
         );
         let mut files: Vec<_> = config
             .path()

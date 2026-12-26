@@ -16,8 +16,8 @@ use std::{
 use mergetray_types::ids::SessionId;
 use serde_json::{Value, json};
 
-pub(crate) use crate::sessions::processes::{Incoming, Spawn};
-use crate::sessions::processes::{JsonlChild, Supervised};
+pub use crate::processes::{Incoming, Spawn};
+use crate::processes::{JsonlChild, Supervised};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ClaudeError {
@@ -27,14 +27,14 @@ pub enum ClaudeError {
     Io(String),
 }
 
-pub(crate) type IncomingHandler = Arc<dyn Fn(&ClaudeProcess, Incoming) + Send + Sync>;
+pub type IncomingHandler = Arc<dyn Fn(&ClaudeProcess, Incoming) + Send + Sync>;
 
-pub(crate) struct ClaudeProcess {
-    pub(crate) session_id: SessionId,
+pub struct ClaudeProcess {
+    pub session_id: SessionId,
     /// Distinguishes this process from later ones for the same session.
-    pub(crate) generation: u64,
+    pub generation: u64,
     /// A process-wide contract; follow-ups must resume without it.
-    pub(crate) has_output_schema: bool,
+    pub has_output_schema: bool,
     child: JsonlChild,
 }
 
@@ -72,7 +72,7 @@ impl Supervised for ClaudeProcess {
 
 impl ClaudeProcess {
     /// Starts the process and its reader threads.
-    pub(crate) fn spawn(
+    pub fn spawn(
         spawn: &Spawn<'_>,
         session_id: SessionId,
         generation: u64,
@@ -95,17 +95,17 @@ impl ClaudeProcess {
         Ok(process)
     }
 
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.child.is_alive()
     }
 
     /// Whether MergeTray stopped the process (rather than it exiting).
-    pub(crate) fn was_stopped(&self) -> bool {
+    pub fn was_stopped(&self) -> bool {
         self.child.was_stopped()
     }
 
     /// Sends a person's message: Claude starts a turn on it.
-    pub(crate) fn send_user_message(&self, text: &str) -> Result<(), ClaudeError> {
+    pub fn send_user_message(&self, text: &str) -> Result<(), ClaudeError> {
         self.write(&json!({
             "type": "user",
             "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
@@ -114,24 +114,24 @@ impl ClaudeProcess {
     }
 
     /// Stops the process on purpose. The reader then reports `Closed`.
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         self.child.stop();
     }
 
-    pub(crate) fn request_usage(&self) -> Result<(), ClaudeError> {
+    pub fn request_usage(&self) -> Result<(), ClaudeError> {
         self.write(
             &json!({ "type": "control_request", "request_id": "mergetray-usage",
             "request": { "subtype": "get_usage", "skip_behaviors": true } }),
         )
     }
 
-    pub(crate) fn respond(&self, request_id: &Value, response: &Value) -> Result<(), ClaudeError> {
+    pub fn respond(&self, request_id: &Value, response: &Value) -> Result<(), ClaudeError> {
         self.write(&json!({ "type": "control_response", "response": {
             "subtype": "success", "request_id": request_id, "response": response,
         } }))
     }
 
-    pub(crate) fn respond_error(&self, request_id: &Value, error: &str) -> Result<(), ClaudeError> {
+    pub fn respond_error(&self, request_id: &Value, error: &str) -> Result<(), ClaudeError> {
         self.write(&json!({ "type": "control_response", "response": {
             "subtype": "error", "request_id": request_id, "error": error,
         } }))
