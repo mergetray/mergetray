@@ -27,6 +27,8 @@ A bold title means something in the stream is unread. Opening the stream marks i
 - **Requested changes:** push a fix or reply to the reviewer.
 - **Checks, approvals, and questions:** the checks pass, or you approve or answer.
 
+If only an agent’s answer needs your attention, the stream shows **Waiting** while the pull request waits for checks, reviewers, or a merge. Once the pull request merges or closes, the stream shows the outcome. The answer stays available for review.
+
 Snoozing or marking a stream Done also takes it out. A Done stream stays out of the inbox, even when new output arrives; it stays bold until you read it.
 
 MergeTray derives readiness from facts such as session state, approvals, pull request reviews, and checks. For example, the same stream might be working while an agent investigates, need you when it asks for approval, and wait for a reviewer after the fix is submitted. **⌘J** returns to Overview when you reach the end of the queue.

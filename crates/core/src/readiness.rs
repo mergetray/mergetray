@@ -2639,11 +2639,12 @@ pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
     // Pull request rules: NeedsYou items wait while an agent works.
     let set_aside = collect_pr_and_local_candidates(facts, agent_working, &mut out);
 
-    // Sessions and attached workflow activity.
-    let mut session_and_run = Vec::new();
-    session_rules(facts, set_aside, &mut session_and_run);
-    attached_run_rule(facts, &mut session_and_run);
-    for candidate in session_and_run {
+    // Session, workflow and wrap-up suggestions wait while an agent works.
+    let mut remaining = Vec::new();
+    session_rules(facts, set_aside, &mut remaining);
+    attached_run_rule(facts, &mut remaining);
+    quiet_rules(facts, &mut remaining);
+    for candidate in remaining {
         let suppressed = agent_working
             && !matches!(
                 candidate.rule,
@@ -2652,14 +2653,17 @@ pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
         out.push(Candidate::with_suppression(candidate, suppressed));
     }
 
-    // Wrap-up, planning, and quiet fallbacks wait while an agent works.
-    let mut quiet = Vec::new();
-    quiet_rules(facts, &mut quiet);
-    out.extend(
-        quiet
-            .into_iter()
-            .map(|c| Candidate::with_suppression(c, agent_working)),
-    );
+    // Keep the answer pending for workflows, but let PR waits and outcomes lead.
+    if out.iter().any(|c| {
+        (c.readiness.category == ReadinessCategory::Waiting
+            && matches!(c.readiness.target, ReadinessTarget::PullRequest { .. }))
+            || matches!(c.readiness.rule, RuleId::PrMerged | RuleId::PrClosed)
+    }) && let Some(answer) = out
+        .iter_mut()
+        .find(|c| c.readiness.rule == RuleId::SessionFinished)
+    {
+        answer.suppressed = true;
+    }
 
     out
 }
@@ -5260,51 +5264,54 @@ mod tests {
     }
 
     #[test]
-    fn an_unhandled_agent_answer_needs_you_even_with_a_pull_request_open() {
-        use crate::status::InboxGroup;
+    fn pull_request_waits_and_outcomes_lead_over_an_unhandled_answer() {
+        use crate::status::InboxGroup::{Idle, NeedsYou, Waiting};
 
-        let pending = PullRequestSnapshot {
-            checks: ChecksSummary {
-                state: ChecksState::Pending,
-                ..pr(40).checks
-            },
-            ..pr(40)
+        let check = |pull: &PullRequestSnapshot, rule, group| {
+            let mut f = facts();
+            f.sessions = vec![session(SessionState::Idle, 0)];
+            f.pull_requests = vec![pull];
+            assert_eq!(evaluate(&f).rule, rule);
+            let status = crate::status::project(&f, None);
+            assert_eq!(status.group, Some(group));
+            assert!(
+                status
+                    .pending_actions
+                    .iter()
+                    .any(|a| a.rule == RuleId::SessionFinished)
+            );
         };
+
+        let mut pull = pr(40);
+        pull.checks.state = ChecksState::Pending;
+        check(&pull, RuleId::PrChecksPending, Waiting);
+        pull.mergeable = Mergeability::Conflicting;
+        check(&pull, RuleId::PrConflicts, NeedsYou);
+
+        let mut pull = pr(40);
+        pull.review_requested_from.push("ana".to_owned());
+        check(&pull, RuleId::PrAwaitingReview, Waiting);
+        pull.in_merge_queue = true;
+        check(&pull, RuleId::PrMergeQueued, Waiting);
+        pull.in_merge_queue = false;
+        pull.state = PullRequestState::Merged;
+        check(&pull, RuleId::PrMerged, Idle);
+        pull.state = PullRequestState::Closed;
+        check(&pull, RuleId::PrClosed, Idle);
+    }
+
+    #[test]
+    fn an_unhandled_answer_without_a_pr_step_can_be_marked_reviewed() {
         let mut f = facts();
         f.sessions = vec![session(SessionState::Idle, 0)];
-        f.pull_requests = vec![&pending];
         let r = evaluate(&f);
-        assert_eq!(r.category, ReadinessCategory::NeedsYou);
         assert_eq!(r.rule, RuleId::SessionFinished);
-        assert_eq!(
-            crate::status::project(&f, None).group,
-            Some(InboxGroup::NeedsYou)
-        );
-        // Marking it reviewed is one of its buttons, beside opening it.
         let session_id = f.sessions[0].id;
         assert!(r.actions.iter().any(|step| matches!(
             &step.action,
             CallToAction::RunAction { action, .. }
                 if **action == Action::MarkSessionReviewed { session_id }
         )));
-
-        // Something for you to do on the pull request still leads.
-        let conflicting = PullRequestSnapshot {
-            mergeable: Mergeability::Conflicting,
-            ..pending.clone()
-        };
-        f.pull_requests = vec![&conflicting];
-        assert_eq!(evaluate(&f).rule, RuleId::PrConflicts);
-
-        // Once handled, the stream waits on its checks again.
-        f.pull_requests = vec![&pending];
-        f.sessions[0].reviewed = true;
-        let r = evaluate(&f);
-        assert_eq!(r.rule, RuleId::PrChecksPending);
-        assert_eq!(
-            crate::status::project(&f, None).group,
-            Some(InboxGroup::Waiting)
-        );
     }
 
     #[test]
