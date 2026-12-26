@@ -198,6 +198,69 @@ fn data_folders_and_sqlite_files_use_owner_only_permissions() {
 }
 
 #[test]
+fn stream_files_folder_uses_owner_only_permissions_and_tightens_on_open() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let outer = tempfile::tempdir().unwrap();
+    let database = outer.path().join("app-data/mergetray.sqlite");
+    let worktrees_root = outer.path().join("mt/worktrees");
+    let chats_root = outer.path().join("mt/chats");
+    let stream_files_root = outer.path().join("mt/stream-files");
+    let make_deps = || {
+        let mut d = deps(
+            Arc::new(FakeGitHub::default()),
+            Arc::new(ManualClock::new(Timestamp::from_millis(1))),
+            &worktrees_root,
+        );
+        d.chats_root = chats_root.clone();
+        d
+    };
+
+    let core = Core::open(&database, make_deps()).unwrap();
+    let ActionOutcome::StreamCreated { stream } = core
+        .dispatch(
+            Actor::Human,
+            Action::CreateStream {
+                title: "Uploads".to_owned(),
+                intent: String::new(),
+                repository_id: None,
+                parent_id: None,
+                source: None,
+                local_checkout: false,
+                kind: Some(mergetray_core::domain::StreamKind::Delivery),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected StreamCreated");
+    };
+    let ActionOutcome::StreamFileUploaded { path, .. } = core
+        .dispatch(
+            Actor::Human,
+            Action::UploadStreamFile {
+                stream_id: stream.id,
+                file_name: "notes.txt".to_owned(),
+                data_base64: "aGVsbG8=".to_owned(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected StreamFileUploaded");
+    };
+    assert_eq!(path_mode(&stream_files_root), 0o700);
+    assert_eq!(
+        path_mode(&stream_files_root.join(stream.id.to_string())),
+        0o700
+    );
+    assert_eq!(path_mode(Path::new(&path)), 0o600);
+    drop(core);
+
+    std::fs::set_permissions(&stream_files_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _reopened = Core::open(&database, make_deps()).unwrap();
+    assert_eq!(path_mode(&stream_files_root), 0o700);
+}
+
+#[test]
 fn runtime_names_streams_notifies_and_stops_its_workers_and_servers() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("engine.sqlite");

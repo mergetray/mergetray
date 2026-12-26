@@ -8,8 +8,10 @@
 use std::sync::Arc;
 
 use mergetray_core::Core;
+use mergetray_core::actions::{Action, ActionOutcome};
+use mergetray_core::context_images;
 use mergetray_core::error::{ApiError, CoreError};
-use mergetray_core::ids::{DeviceId, SessionId, TerminalId};
+use mergetray_core::ids::{DeviceId, SessionId, StreamId, TerminalId};
 use mergetray_core::remote::{
     RemoteClientManager, RemoteConnectionChange, RemoteHostConnectionStatus, RemoteManagerEvent,
     RemoteManagerEventSink, RemoteManagerOptions, RemotePairTarget,
@@ -101,6 +103,69 @@ impl RemoteRouter {
             }
             Some(remote_id) => self.manager.request(remote_id, request),
         }
+    }
+
+    /// Dispatches `action` on either the local core or a remote host. When
+    /// adding a context image to a remote stream, reads the local image bytes
+    /// on this computer and uploads them so the webview never reads files.
+    pub(crate) fn dispatch_action(
+        &self,
+        device_id: Option<DeviceId>,
+        action: Action,
+    ) -> Result<ActionOutcome, ApiError> {
+        let action = if !self.is_local(device_id)
+            && let Action::AddContextImage { stream_id, path } = action
+        {
+            let (file_name, data_base64) = context_images::read_local_image_upload(&path)?;
+            Action::UploadContextImage {
+                stream_id,
+                file_name,
+                data_base64,
+            }
+        } else {
+            action
+        };
+        let response = self.handle(
+            device_id,
+            Request::Dispatch {
+                action: Box::new(action),
+            },
+        )?;
+        let Response::ActionOutcome(outcome) = response else {
+            return Err(ApiError::internal(format!(
+                "Unexpected response from core: {response:?}"
+            )));
+        };
+        Ok(*outcome)
+    }
+
+    /// Uploads a local file on this computer to a remote stream so sessions and
+    /// terminals on that host can inspect it by path. Returns `path` unchanged
+    /// when targeting this computer.
+    pub(crate) fn upload_stream_file(
+        &self,
+        device_id: Option<DeviceId>,
+        stream_id: StreamId,
+        path: &str,
+    ) -> Result<String, ApiError> {
+        if self.is_local(device_id) {
+            return Ok(path.to_owned());
+        }
+        let (file_name, data_base64) = context_images::read_local_file_upload(path)?;
+        let outcome = self.dispatch_action(
+            device_id,
+            Action::UploadStreamFile {
+                stream_id,
+                file_name,
+                data_base64,
+            },
+        )?;
+        let ActionOutcome::StreamFileUploaded { path, .. } = outcome else {
+            return Err(ApiError::internal(format!(
+                "Unexpected outcome from core: {outcome:?}"
+            )));
+        };
+        Ok(path)
     }
 
     /// Streams a session's live events from whichever machine it's on. Detach
@@ -472,5 +537,117 @@ mod tests {
             })
             .unwrap()
         );
+    }
+
+    #[test]
+    fn router_uploads_local_context_images_and_stream_files_to_remote_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local_core, remote_core) = (
+            open_core(dir.path(), "Laptop"),
+            open_core(dir.path(), "Studio"),
+        );
+        let host = start_host(&remote_core);
+        let (local_id, remote_id) = (local_core.device_id(), remote_core.device_id());
+        let router = RemoteRouter::start_with_sink(
+            Arc::clone(&local_core),
+            test_options(host.address().port()),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        let target = RemotePairTarget::Address {
+            address: host.address().to_string(),
+        };
+        let _paired = router
+            .pair_host(target, &pairing_code(&remote_core))
+            .unwrap();
+        let ActionOutcome::StreamCreated { stream } = router
+            .dispatch_action(Some(remote_id), create_stream("Remote uploads"))
+            .unwrap()
+        else {
+            panic!("expected StreamCreated");
+        };
+
+        let client_files = tempfile::tempdir().unwrap();
+        let client_image = client_files.path().join("mockup.png");
+        let client_doc = client_files.path().join("spec.txt");
+        let client_link = client_files.path().join("link.png");
+        std::fs::write(&client_image, b"png-remote").unwrap();
+        std::fs::write(&client_doc, b"spec-bytes").unwrap();
+        std::os::unix::fs::symlink(&client_image, &client_link).unwrap();
+        let (img_str, doc_str, link_str) = (
+            client_image.to_str().unwrap(),
+            client_doc.to_str().unwrap(),
+            client_link.to_str().unwrap(),
+        );
+
+        let ActionOutcome::ContextImageAdded {
+            path: remote_image, ..
+        } = router
+            .dispatch_action(
+                Some(remote_id),
+                Action::AddContextImage {
+                    stream_id: stream.id,
+                    path: img_str.to_owned(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected ContextImageAdded");
+        };
+        assert_ne!(remote_image, img_str);
+
+        let remote_doc = router
+            .upload_stream_file(Some(remote_id), stream.id, doc_str)
+            .unwrap();
+        let remote_img_file = router
+            .upload_stream_file(Some(remote_id), stream.id, img_str)
+            .unwrap();
+        assert_eq!(
+            router.upload_stream_file(None, stream.id, doc_str).unwrap(),
+            doc_str
+        );
+
+        // Delete client originals; remote host holds its own copies and serves them back.
+        std::fs::remove_file(&client_image).unwrap();
+        std::fs::remove_file(&client_doc).unwrap();
+        assert_eq!(
+            remote_core.context_image(stream.id, &remote_image).unwrap(),
+            "data:image/png;base64,cG5nLXJlbW90ZQ=="
+        );
+        assert_eq!(std::fs::read(&remote_doc).unwrap(), b"spec-bytes");
+        assert_eq!(
+            remote_core.attached_image(&remote_img_file).unwrap(),
+            "data:image/png;base64,cG5nLXJlbW90ZQ=="
+        );
+
+        let log = remote_core.action_log(5).unwrap();
+        for kind in ["upload_context_image", "upload_stream_file"] {
+            assert!(log.iter().any(|entry| {
+                entry.kind == kind
+                    && entry.actor_device_id == Some(local_id)
+                    && entry.arguments.get("dataBase64").is_none()
+            }));
+        }
+
+        // Client refuses symlinks before uploading.
+        let link_img_err = router
+            .dispatch_action(
+                Some(remote_id),
+                Action::AddContextImage {
+                    stream_id: stream.id,
+                    path: link_str.to_owned(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(link_img_err.kind, ApiErrorKind::Invalid);
+        let link_file_err = router
+            .upload_stream_file(Some(remote_id), stream.id, link_str)
+            .unwrap_err();
+        assert_eq!(link_file_err.kind, ApiErrorKind::Invalid);
+
+        router.shutdown();
+        drop(host);
+        local_core.shutdown();
+        remote_core.shutdown();
     }
 }

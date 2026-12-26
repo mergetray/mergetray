@@ -135,3 +135,59 @@ fn discarding_a_stream_removes_orphaned_context_images_without_following_symlink
     );
     assert_eq!(std::fs::read(&victim_file).unwrap(), b"keep");
 }
+
+#[test]
+fn discarding_a_stream_removes_uploaded_stream_files_without_following_symlinks() {
+    use base64::Engine as _;
+
+    let h = harness();
+    let stream = h.create("Draft with attachment", None, None);
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(b"hello");
+
+    let ActionOutcome::StreamFileUploaded { path: stored, .. } = h
+        .dispatch(Action::UploadStreamFile {
+            stream_id: stream,
+            file_name: "notes.txt".to_owned(),
+            data_base64,
+        })
+        .unwrap()
+    else {
+        panic!("expected StreamFileUploaded");
+    };
+    let stored_path = Path::new(&stored);
+    let stream_dir = stored_path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let files_root = stream_dir.parent().unwrap().to_path_buf();
+    assert!(stored_path.exists());
+
+    let outcome = discard(&h, stream).unwrap();
+    assert_eq!(
+        outcome,
+        ActionOutcome::StreamDiscarded { stream_id: stream }
+    );
+    assert!(
+        !stream_dir.exists(),
+        "discarding the stream should remove its uploaded stream-files directory"
+    );
+
+    // If a stream's stream-files entry is a symlink, discarding must not delete its target.
+    let symlinked = h.create("Symlinked stream files", None, None);
+    let victim = tempfile::tempdir().unwrap();
+    let victim_file = victim.path().join("keep.txt");
+    std::fs::write(&victim_file, b"keep").unwrap();
+    let link_dir = files_root.join(symlinked.to_string());
+    std::os::unix::fs::symlink(victim.path(), &link_dir).unwrap();
+
+    let outcome = discard(&h, symlinked).unwrap();
+    assert_eq!(
+        outcome,
+        ActionOutcome::StreamDiscarded {
+            stream_id: symlinked
+        }
+    );
+    assert_eq!(std::fs::read(&victim_file).unwrap(), b"keep");
+}

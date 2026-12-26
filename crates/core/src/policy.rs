@@ -197,6 +197,8 @@ impl Action {
             | Action::EditPageStyles { stream_id, .. }
             | Action::UnstageFiles { stream_id, .. }
             | Action::EditContext { stream_id, .. }
+            | Action::UploadContextImage { stream_id, .. }
+            | Action::UploadStreamFile { stream_id, .. }
             | Action::AcceptContextEdits { stream_id, .. }
             | Action::UndoContextEdits { stream_id, .. }
             | Action::RestoreContextVersion { stream_id, .. }

@@ -72,13 +72,9 @@ export function FirstSessionRepository({
       repositories={all}
       disabled={launching || dispatch.isPending}
       onPick={move}
-      onAdd={
-        deviceId === undefined
-          ? () => {
-              setAdding(true);
-            }
-          : null
-      }
+      onAdd={() => {
+        setAdding(true);
+      }}
     />
   );
   return (
@@ -96,6 +92,7 @@ export function FirstSessionRepository({
       </h2>
       {adding && (
         <RegisterRepositoryDialog
+          {...(deviceId === undefined ? {} : { deviceId })}
           onClose={() => {
             setAdding(false);
           }}

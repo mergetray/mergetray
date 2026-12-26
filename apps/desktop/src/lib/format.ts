@@ -125,6 +125,8 @@ const ACTION_LABELS: Record<string, string> = {
   set_work_type: "Changed the label",
   set_stream_kind: "Changed the type",
   add_context_image: "Added a context image",
+  upload_context_image: "Uploaded a context image",
+  upload_stream_file: "Uploaded a file attachment",
   edit_context: "Edited context",
   agent_edit_context: "Proposed a context edit",
   accept_context_edits: "Marked AI edits seen",

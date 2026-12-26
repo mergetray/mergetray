@@ -908,3 +908,252 @@ fn background_issue_sync_probes_unchanged_and_fetches_changed_once() {
     };
     assert_eq!(snapshot.comments.len(), 2);
 }
+
+#[test]
+fn upload_context_image_stores_bytes_reads_back_and_enforces_limits() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let h = harness();
+    let stream = h.create("Uploaded mockups", None, None);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(b"png-bytes");
+    let upload = |stream_id: StreamId, file_name: &str, data_base64: String| {
+        h.dispatch(Action::UploadContextImage {
+            stream_id,
+            file_name: file_name.to_owned(),
+            data_base64,
+        })
+    };
+
+    let ActionOutcome::ContextImageAdded {
+        stream: added,
+        path: stored,
+    } = upload(stream, "Screen Shot.PNG", encoded.clone()).unwrap()
+    else {
+        panic!("expected ContextImageAdded");
+    };
+    assert_eq!(added.id, stream);
+    let stored_path = Path::new(&stored);
+    assert!(stored_path.is_absolute());
+    assert_eq!(
+        stored_path.extension().and_then(|v| v.to_str()),
+        Some("png")
+    );
+    assert_eq!(std::fs::read(stored_path).unwrap(), b"png-bytes");
+    assert_eq!(
+        std::fs::symlink_metadata(stored_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        h.core.context_image(stream, &stored).unwrap(),
+        format!("data:image/png;base64,{encoded}")
+    );
+
+    let record = h.core.action_log(1).unwrap().remove(0);
+    assert_eq!(record.kind, "upload_context_image");
+    assert_eq!(record.status, ActionStatus::Succeeded);
+    assert!(record.arguments.get("dataBase64").is_none());
+    assert_eq!(record.arguments["fileName"], "Screen Shot.PNG");
+    assert_eq!(record.arguments["dataBase64Bytes"], encoded.len());
+
+    let oversized =
+        base64::engine::general_purpose::STANDARD.encode(vec![0_u8; 10 * 1024 * 1024 + 1]);
+    for (name, data) in [
+        ("notes.txt", encoded.clone()),
+        ("empty.png", String::new()),
+        ("bad.png", "%%%not-base64%%%".to_owned()),
+        ("huge.png", oversized),
+    ] {
+        assert_eq!(
+            ApiError::from(upload(stream, name, data).unwrap_err()).kind,
+            ApiErrorKind::Invalid,
+            "expected invalid for {name}"
+        );
+    }
+    assert!(matches!(
+        upload(StreamId::generate(), "shot.png", encoded.clone()),
+        Err(CoreError::NotFound { .. })
+    ));
+    assert!(
+        h.core
+            .dispatch(
+                Actor::Automation,
+                Action::UploadContextImage {
+                    stream_id: stream,
+                    file_name: "shot.png".to_owned(),
+                    data_base64: encoded,
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn upload_stream_file_stores_sanitized_bytes_with_private_permissions_and_enforces_limits() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let h = harness();
+    let stream = h.create("Uploaded attachments", None, None);
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"fake-png");
+    let txt_b64 = base64::engine::general_purpose::STANDARD.encode(b"hello world");
+    let upload = |stream_id: StreamId, file_name: &str, data_base64: String| {
+        h.dispatch(Action::UploadStreamFile {
+            stream_id,
+            file_name: file_name.to_owned(),
+            data_base64,
+        })
+    };
+    let expect_path = |outcome: ActionOutcome| match outcome {
+        ActionOutcome::StreamFileUploaded { path, .. } => path,
+        other => panic!("expected StreamFileUploaded, got {other:?}"),
+    };
+
+    let img_path = expect_path(upload(stream, "Screen Shot.PNG", png_b64.clone()).unwrap());
+    let img_buf = Path::new(&img_path);
+    assert!(img_buf.is_absolute());
+    assert_eq!(
+        img_buf.file_name().and_then(|v| v.to_str()),
+        Some("Screen Shot.PNG")
+    );
+    assert_eq!(std::fs::read(img_buf).unwrap(), b"fake-png");
+    assert_eq!(
+        std::fs::symlink_metadata(img_buf)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(img_buf.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        h.core.attached_image(&img_path).unwrap(),
+        format!("data:image/png;base64,{png_b64}")
+    );
+
+    let record = h.core.action_log(1).unwrap().remove(0);
+    assert_eq!(record.kind, "upload_stream_file");
+    assert_eq!(record.status, ActionStatus::Succeeded);
+    assert!(record.arguments.get("dataBase64").is_none());
+    assert_eq!(record.arguments["fileName"], "Screen Shot.PNG");
+    assert_eq!(record.arguments["dataBase64Bytes"], png_b64.len());
+
+    // Duplicate names do not collide; traversal components are stripped; empty files are allowed.
+    let second = expect_path(upload(stream, "Screen Shot.PNG", txt_b64.clone()).unwrap());
+    assert_ne!(second, img_path);
+    assert_eq!(std::fs::read(&second).unwrap(), b"hello world");
+
+    let stream_dir = img_buf.parent().unwrap().parent().unwrap();
+    let traversal = expect_path(upload(stream, "../../etc/passwd", txt_b64.clone()).unwrap());
+    assert!(Path::new(&traversal).starts_with(stream_dir));
+    assert_eq!(
+        Path::new(&traversal).file_name().and_then(|v| v.to_str()),
+        Some("passwd")
+    );
+
+    let empty = expect_path(upload(stream, ".gitkeep", String::new()).unwrap());
+    assert_eq!(std::fs::read(&empty).unwrap(), b"");
+
+    let oversized =
+        base64::engine::general_purpose::STANDARD.encode(vec![0_u8; 10 * 1024 * 1024 + 1]);
+    for (name, data) in [
+        ("   ", txt_b64.clone()),
+        ("bad.bin", "%%%".to_owned()),
+        ("huge.bin", oversized),
+    ] {
+        assert_eq!(
+            ApiError::from(upload(stream, name, data).unwrap_err()).kind,
+            ApiErrorKind::Invalid,
+            "expected invalid for {name}"
+        );
+    }
+    assert!(matches!(
+        upload(StreamId::generate(), "notes.txt", txt_b64.clone()),
+        Err(CoreError::NotFound { .. })
+    ));
+    assert!(
+        h.core
+            .dispatch(
+                Actor::Automation,
+                Action::UploadStreamFile {
+                    stream_id: stream,
+                    file_name: "notes.txt".to_owned(),
+                    data_base64: txt_b64,
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn local_upload_readers_validate_paths_symlinks_types_and_limits() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("shot.png");
+    let txt = dir.path().join("notes.txt");
+    let link = dir.path().join("link.png");
+    let huge = dir.path().join("huge.bin");
+    std::fs::write(&png, b"png-data").unwrap();
+    std::fs::write(&txt, b"text-data").unwrap();
+    std::os::unix::fs::symlink(&png, &link).unwrap();
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(10 * 1024 * 1024 + 1)
+        .unwrap();
+
+    let (img_name, img_b64) =
+        mergetray_core::context_images::read_local_image_upload(png.to_str().unwrap()).unwrap();
+    assert_eq!(img_name, "shot.png");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(img_b64)
+            .unwrap(),
+        b"png-data"
+    );
+
+    let (txt_name, txt_b64) =
+        mergetray_core::context_images::read_local_file_upload(txt.to_str().unwrap()).unwrap();
+    assert_eq!(txt_name, "notes.txt");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(txt_b64)
+            .unwrap(),
+        b"text-data"
+    );
+
+    // Image reader refuses non-images, symlinks, relative paths, and oversized files.
+    assert!(
+        mergetray_core::context_images::read_local_image_upload(txt.to_str().unwrap()).is_err()
+    );
+    assert!(
+        mergetray_core::context_images::read_local_image_upload(link.to_str().unwrap()).is_err()
+    );
+    assert!(mergetray_core::context_images::read_local_image_upload("shot.png").is_err());
+
+    // File reader refuses symlinks, relative paths, missing files, and oversized files.
+    assert!(
+        mergetray_core::context_images::read_local_file_upload(link.to_str().unwrap()).is_err()
+    );
+    assert!(mergetray_core::context_images::read_local_file_upload("notes.txt").is_err());
+    assert!(
+        mergetray_core::context_images::read_local_file_upload(
+            dir.path().join("missing.txt").to_str().unwrap()
+        )
+        .is_err()
+    );
+    assert!(
+        mergetray_core::context_images::read_local_file_upload(huge.to_str().unwrap()).is_err()
+    );
+}
