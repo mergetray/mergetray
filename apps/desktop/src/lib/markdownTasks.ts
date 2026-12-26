@@ -47,3 +47,28 @@ export function setTask(text: string, index: number, checked: boolean): string |
   if (at === undefined || (text.charAt(at) !== " ") === checked) return null;
   return `${text.slice(0, at)}${checked ? "x" : " "}${text.slice(at + 1)}`;
 }
+
+/**
+ * The one box ticked or cleared to turn `shown` (an editor's copy of
+ * `github`) into `edited`, when that's all that changed and `shown` has the
+ * same boxes, set the same way, as `github`, so its index means the same box
+ * there. Null otherwise.
+ */
+export function tickedTask(
+  github: string,
+  shown: string,
+  edited: string,
+): { index: number; checked: boolean } | null {
+  if (shown.length !== edited.length) return null;
+  const boxes = taskBoxes(shown);
+  const theirs = taskBoxes(github);
+  if (theirs.length !== boxes.length) return null;
+  const isChecked = (text: string, at: number) => text.charAt(at) !== " ";
+  if (boxes.some((at, index) => isChecked(shown, at) !== isChecked(github, theirs[index] ?? -1)))
+    return null;
+  for (const [index, at] of boxes.entries()) {
+    const checked = !isChecked(shown, at);
+    if (setTask(shown, index, checked) === edited) return { index, checked };
+  }
+  return null;
+}

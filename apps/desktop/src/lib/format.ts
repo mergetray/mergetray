@@ -211,6 +211,7 @@ const ACTION_LABELS: Record<string, string> = {
   prepare_pull_request: "Started preparing a pull request",
   create_pull_request: "Created a pull request",
   edit_pull_request: "Edited the pull request",
+  set_pull_request_task: "Ticked a task on GitHub",
   mark_pull_request_ready: "Marked ready for review",
   close_pull_request: "Closed the pull request",
   reopen_pull_request: "Reopened the pull request",

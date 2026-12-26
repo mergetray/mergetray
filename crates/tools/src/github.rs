@@ -13,8 +13,8 @@ use mergetray_types::domain::{
     IssueComment, IssueRef, IssueSnapshot, MergeMethod, Reaction, RepoRef,
 };
 use mergetray_types::pulls::{
-    FoundPullRequest, ListedPullRequest, MergeSettings, OwnedPullRequestText, PullRequestProbe,
-    PullRequestSnapshot, PullRequestState, Viewer,
+    EditAccess, FoundPullRequest, ListedPullRequest, MergeSettings, OwnedPullRequestText,
+    PullRequestProbe, PullRequestSnapshot, PullRequestState, Viewer,
 };
 use mergetray_types::setup::{ToolAuthStatus, ToolSetupStatus};
 use mergetray_types::time::Timestamp;
@@ -157,6 +157,45 @@ impl IssueProbe {
     }
 }
 
+/// Text on a pull request that a person can edit on GitHub: its description,
+/// or one of its comments by GitHub node id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditableText<'a> {
+    Description {
+        number: u32,
+    },
+    /// A comment on the conversation.
+    Comment {
+        id: &'a str,
+    },
+    /// A review's summary.
+    Review {
+        id: &'a str,
+    },
+    /// A comment in a review thread.
+    ReviewComment {
+        id: &'a str,
+    },
+}
+
+impl std::fmt::Display for EditableText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Description { number } => write!(f, "#{number}'s description"),
+            Self::Comment { id } | Self::Review { id } | Self::ReviewComment { id } => {
+                write!(f, "comment {id}")
+            }
+        }
+    }
+}
+
+/// Editable text as GitHub has it now, and whether the signed-in user may edit it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditableBody {
+    pub body: String,
+    pub access: EditAccess,
+}
+
 /// GitHub access. A trait so tests can substitute a fake.
 pub trait GitHub: Send + Sync + Debug {
     /// Cancel in-flight calls and refuse further I/O during engine shutdown.
@@ -205,6 +244,28 @@ pub trait GitHub: Send + Sync + Debug {
     ) -> Result<(), SourceError> {
         Err(SourceError::Parse {
             detail: "This GitHub adapter cannot edit pull requests.".to_owned(),
+        })
+    }
+    /// A description's or comment's current text, and whether the signed-in
+    /// user may edit it.
+    fn fetch_editable_body(
+        &self,
+        _repo: &RepoRef,
+        _text: EditableText<'_>,
+    ) -> Result<EditableBody, SourceError> {
+        Err(SourceError::Parse {
+            detail: "This GitHub adapter cannot read comments.".to_owned(),
+        })
+    }
+    /// Replace a description's or comment's text.
+    fn update_body(
+        &self,
+        _repo: &RepoRef,
+        _text: EditableText<'_>,
+        _body: &str,
+    ) -> Result<(), SourceError> {
+        Err(SourceError::Parse {
+            detail: "This GitHub adapter cannot edit comments.".to_owned(),
         })
     }
     /// Take a draft pull request out of draft.
@@ -442,6 +503,8 @@ const LIST_OPEN_PULL_REQUESTS_QUERY: &str = "query($owner:String!,$name:String!,
 const FETCH_ISSUE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issueOrPullRequest(number:$number){__typename ...on PullRequest{number}...on Issue{title body state url author{login}labels(first:100){nodes{name}}updatedAt createdAt reactionGroups{content users{totalCount}}comments(first:100){nodes{id url author{login}body createdAt viewerDidAuthor reactionGroups{content users{totalCount}}}pageInfo{hasNextPage endCursor}}}}}rateLimit{remaining limit}}";
 const ISSUE_COMMENTS_PAGE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$endCursor:String!){repository(owner:$owner,name:$name){issue(number:$number){comments(first:100,after:$endCursor){nodes{id url author{login}body createdAt viewerDidAuthor reactionGroups{content users{totalCount}}}pageInfo{hasNextPage endCursor}}}}rateLimit{remaining limit}}";
 const ISSUE_PROBE_FRAGMENT: &str = "fragment I on Issue{state updatedAt reactionGroups{content users{totalCount}}comments(first:100){totalCount nodes{id updatedAt reactionGroups{content users{totalCount}}}}}";
+const DESCRIPTION_BODY_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body viewerCanUpdate viewerCannotUpdateReasons}}rateLimit{remaining limit}}";
+const COMMENT_BODY_QUERY: &str = "query($id:ID!){node(id:$id){...on IssueComment{body viewerCanUpdate viewerCannotUpdateReasons}...on PullRequestReview{body viewerCanUpdate viewerCannotUpdateReasons}...on PullRequestReviewComment{body viewerCanUpdate viewerCannotUpdateReasons}}rateLimit{remaining limit}}";
 const PULL_REQUEST_TEXT_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){title body}}rateLimit{remaining limit}}";
 
 #[derive(Debug, Clone, Copy)]
@@ -657,6 +720,21 @@ impl GhCli {
         Ok(Invocation::new(&exe, &path_env)
             .timeout(Duration::from_secs(30))
             .cancelled_by(self.cancellation.clone()))
+    }
+
+    fn update_comment_invocation(
+        invocation: Invocation,
+        mutation: &str,
+        id: &str,
+        body: &str,
+    ) -> Invocation {
+        let input = serde_json::json!({
+            "query": mutation,
+            "variables": { "id": id, "body": body },
+        });
+        invocation
+            .args(["api", "graphql", "--input", "-"])
+            .stdin(input.to_string())
     }
 
     fn output(invocation: &Invocation, reference: &str) -> Result<String, SourceError> {
@@ -1440,6 +1518,92 @@ impl GitHub for GhCli {
             ])
             .stdin(body);
         Self::output(&invocation, &format!("{repo}#{number}")).map(|_| ())
+    }
+
+    fn fetch_editable_body(
+        &self,
+        repo: &RepoRef,
+        text: EditableText<'_>,
+    ) -> Result<EditableBody, SourceError> {
+        let reference = format!("{repo} {text}");
+        let invocation = match text {
+            EditableText::Description { number } => self
+                .invocation()?
+                .args(["api", "graphql", "-f"])
+                .arg(format!("query={DESCRIPTION_BODY_QUERY}"))
+                .args(["-f", &format!("owner={}", repo.owner)])
+                .args(["-f", &format!("name={}", repo.name)])
+                .args(["-F", &format!("number={number}")]),
+            EditableText::Comment { id }
+            | EditableText::Review { id }
+            | EditableText::ReviewComment { id } => self
+                .invocation()?
+                .args(["api", "graphql", "-f"])
+                .arg(format!("query={COMMENT_BODY_QUERY}"))
+                .args(["-f", &format!("id={id}")]),
+        };
+        let response = self.graphql_json(&invocation, &reference)?;
+        let node = match text {
+            EditableText::Description { .. } => graphql_pull_request(&response, &reference)?,
+            EditableText::Comment { .. }
+            | EditableText::Review { .. }
+            | EditableText::ReviewComment { .. } => response
+                .pointer("/data/node")
+                .filter(|node| node.get("body").is_some())
+                .ok_or_else(|| SourceError::Inaccessible {
+                    reference: reference.clone(),
+                    detail: format!("GitHub returned no comment for {reference}"),
+                })?,
+        };
+        let body = match node.get("body") {
+            Some(serde_json::Value::String(body)) => body.clone(),
+            Some(serde_json::Value::Null) => String::new(),
+            _ => {
+                return Err(SourceError::Parse {
+                    detail: format!("missing body in response for {reference}"),
+                });
+            }
+        };
+        let access = parse::edit_access(node).ok_or_else(|| SourceError::Parse {
+            detail: format!("missing viewerCanUpdate in response for {reference}"),
+        })?;
+        Ok(EditableBody { body, access })
+    }
+
+    fn update_body(
+        &self,
+        repo: &RepoRef,
+        text: EditableText<'_>,
+        body: &str,
+    ) -> Result<(), SourceError> {
+        let reference = format!("{repo} {text}");
+        let invocation = match text {
+            EditableText::Description { number } => self
+                .invocation()?
+                .args(["api", "--method", "PATCH"])
+                .arg(format!("repos/{}/{}/pulls/{number}", repo.owner, repo.name))
+                .args(["--input", "-"])
+                .stdin(serde_json::json!({ "body": body }).to_string()),
+            EditableText::Comment { id } => Self::update_comment_invocation(
+                self.invocation()?,
+                "mutation($id: ID!, $body: String!) { updateIssueComment(input: {id: $id, body: $body}) { issueComment { id } } }",
+                id,
+                body,
+            ),
+            EditableText::Review { id } => Self::update_comment_invocation(
+                self.invocation()?,
+                "mutation($id: ID!, $body: String!) { updatePullRequestReview(input: {pullRequestReviewId: $id, body: $body}) { pullRequestReview { id } } }",
+                id,
+                body,
+            ),
+            EditableText::ReviewComment { id } => Self::update_comment_invocation(
+                self.invocation()?,
+                "mutation($id: ID!, $body: String!) { updatePullRequestReviewComment(input: {pullRequestReviewCommentId: $id, body: $body}) { pullRequestReviewComment { id } } }",
+                id,
+                body,
+            ),
+        };
+        Self::output(&invocation, &reference).map(|_| ())
     }
 
     fn mark_pull_request_ready(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError> {
@@ -3121,6 +3285,132 @@ esac
             !args.iter().any(|arg| arg == "-F"),
             "unresolve_review_thread must not use -F: {args:?}"
         );
+        Ok(())
+    }
+
+    /// A fake `gh` for editable bodies: it records its arguments and stdin, and
+    /// answers the body queries. Returns it, its arguments and its stdin.
+    fn editable_body_gh(
+        dir: &std::path::Path,
+    ) -> Result<(GhCli, impl Fn() -> Vec<String>, impl Fn() -> String), Box<dyn std::error::Error>>
+    {
+        let program = dir.join("gh");
+        let args_path = dir.join("gh.args");
+        let stdin_path = dir.join("gh.stdin");
+        write_executable(
+            &program,
+            r#"#!/bin/sh
+: > "$0.args"
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "$0.args"
+done
+case "$*" in
+  *'query=query('*'pullRequest(number:$number)'*)
+    printf '%s' '{"data":{"repository":{"pullRequest":{"body":null,"viewerCanUpdate":false,"viewerCannotUpdateReasons":["LOCKED"]}}}}'
+    ;;
+  *'query=query('*'node(id:$id)'*)
+    printf '%s' '{"data":{"node":{"body":"- [ ] Autofix","viewerCanUpdate":true,"viewerCannotUpdateReasons":[]}}}'
+    ;;
+  *--input*)
+    cat > "$0.stdin"
+    printf '{}\n'
+    ;;
+  *) echo "unexpected invocation: $*" >&2; exit 1 ;;
+esac
+"#,
+        )?;
+        let gh = GhCli::new(Some(program), "/usr/bin:/bin".to_owned());
+        let args = move || -> Vec<String> {
+            std::fs::read_to_string(&args_path)
+                .unwrap_or_default()
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+        let stdin = move || std::fs::read_to_string(&stdin_path).unwrap_or_default();
+        Ok((gh, args, stdin))
+    }
+
+    #[test]
+    fn editable_bodies_are_read_with_whether_you_may_edit_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (gh, args, _stdin) = editable_body_gh(dir.path())?;
+        let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
+
+        let description =
+            gh.fetch_editable_body(&repo, EditableText::Description { number: 12 })?;
+        assert_eq!(description.body, "");
+        assert_eq!(
+            description.access,
+            EditAccess::from_github(false, &["LOCKED"])
+        );
+        let sent = args();
+        assert!(
+            sent.windows(6)
+                .any(|six| six == ["-f", "owner=acme", "-f", "name=widgets", "-F", "number=12"]),
+            "{sent:?}"
+        );
+
+        let comment = gh.fetch_editable_body(&repo, EditableText::Comment { id: "IC_1" })?;
+        assert_eq!(comment.body, "- [ ] Autofix");
+        assert!(comment.access.allowed);
+        let sent = args();
+        assert!(
+            sent.windows(2).any(|pair| pair == ["-f", "id=IC_1"]),
+            "{sent:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn editable_bodies_are_written_through_stdin() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (gh, args, stdin) = editable_body_gh(dir.path())?;
+        let repo = RepoRef::new("acme", "widgets").ok_or("invalid test repository")?;
+
+        // The description is patched through REST, with the body on stdin.
+        let body = "- [x] Autofix\n@/etc/passwd";
+        gh.update_body(&repo, EditableText::Description { number: 12 }, body)?;
+        assert_eq!(
+            args(),
+            [
+                "api",
+                "--method",
+                "PATCH",
+                "repos/acme/widgets/pulls/12",
+                "--input",
+                "-"
+            ]
+        );
+        let payload: serde_json::Value = serde_json::from_str(&stdin())?;
+        assert_eq!(payload, json!({ "body": body }));
+
+        // Comments, reviews and review comments each use their own mutation.
+        for (text, field, id) in [
+            (
+                EditableText::Comment { id: "IC_1" },
+                "updateIssueComment(input: {id: $id, body: $body})",
+                "IC_1",
+            ),
+            (
+                EditableText::Review { id: "PRR_1" },
+                "updatePullRequestReview(input: {pullRequestReviewId: $id, body: $body})",
+                "PRR_1",
+            ),
+            (
+                EditableText::ReviewComment { id: "PRRC_1" },
+                "updatePullRequestReviewComment(input: {pullRequestReviewCommentId: $id, body: $body})",
+                "PRRC_1",
+            ),
+        ] {
+            gh.update_body(&repo, text, body)?;
+            assert_eq!(args(), ["api", "graphql", "--input", "-"]);
+            let payload: serde_json::Value = serde_json::from_str(&stdin())?;
+            let query = payload["query"].as_str().unwrap_or_default();
+            assert!(query.contains(field), "{query}");
+            assert_eq!(payload["variables"], json!({ "id": id, "body": body }));
+        }
         Ok(())
     }
 

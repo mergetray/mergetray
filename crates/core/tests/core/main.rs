@@ -46,6 +46,7 @@ mod pr_streams;
 mod prepare_pull_request;
 mod previews;
 mod pull_request_page;
+mod pull_request_tasks;
 mod pulls;
 mod reading;
 mod remote_access;
@@ -91,9 +92,9 @@ use mergetray_core::error::{ApiError, ApiErrorKind, CoreError};
 use mergetray_core::events::EventPayload;
 use mergetray_core::ids::{RepositoryId, StreamId, WorkflowId};
 use mergetray_core::pulls::{
-    ChecksState, ChecksSummary, FoundPullRequest, ListedPullRequest, MergeMethod, MergeSettings,
-    Mergeability, OwnedPullRequestText, ProbeThreadState, PullRequestProbe, PullRequestSnapshot,
-    PullRequestState, ReviewDecision, TimelineKind, Viewer,
+    ChecksState, ChecksSummary, EditAccess, FoundPullRequest, ListedPullRequest, MergeMethod,
+    MergeSettings, Mergeability, OwnedPullRequestText, ProbeThreadState, PullRequestProbe,
+    PullRequestSnapshot, PullRequestState, ReviewDecision, TimelineKind, Viewer,
 };
 use mergetray_core::queries::{
     BuildInfo, BuildKind, DefaultBranchSource, RepositoryHealth, StreamDetail,
@@ -102,7 +103,9 @@ use mergetray_core::setup::AgentSetupCommands;
 use mergetray_core::signals::AgentSignals;
 use mergetray_core::time::{ManualClock, Timestamp};
 use mergetray_core::tools::env::{PathSource, ToolPaths};
-use mergetray_core::tools::github::{GitHub, IssueCommentProbe, IssueProbe, SourceError};
+use mergetray_core::tools::github::{
+    EditableBody, EditableText, GitHub, IssueCommentProbe, IssueProbe, SourceError,
+};
 use mergetray_core::tools::process::ToolError;
 use mergetray_core::{Core, CoreDeps};
 use tempfile::TempDir;
@@ -167,6 +170,10 @@ struct FakeGitHub {
     /// Once set, the next pull request fetch reports on the first channel
     /// after reading its answer and waits on the second before returning it.
     pause_after_fetch: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Descriptions and comments written, as GitHub ids (`#n` for a description).
+    body_updates: Mutex<Vec<String>>,
+    /// Once set, editing a description or comment fails with this message.
+    body_update_failure: Mutex<Option<String>>,
 }
 
 impl FakeGitHub {
@@ -481,6 +488,7 @@ impl GitHub for FakeGitHub {
                         created_at: "2026-09-24T00:00:00Z".to_owned(),
                         updated_at: None,
                         viewer_did_author: None,
+                        viewer_edit: None,
                     }],
                     review_id: None,
                     diff_hunk: String::new(),
@@ -525,6 +533,75 @@ impl GitHub for FakeGitHub {
         Ok(())
     }
 
+    fn fetch_editable_body(
+        &self,
+        _repo: &RepoRef,
+        text: EditableText<'_>,
+    ) -> Result<EditableBody, SourceError> {
+        let pulls = self.pulls.lock().unwrap();
+        let found = pulls.values().find_map(|pr| editable(pr, text));
+        found
+            .map(|(body, access)| EditableBody { body, access })
+            .ok_or_else(|| SourceError::Inaccessible {
+                reference: text.to_string(),
+                detail: "no such comment".to_owned(),
+            })
+    }
+
+    fn update_body(
+        &self,
+        _repo: &RepoRef,
+        text: EditableText<'_>,
+        body: &str,
+    ) -> Result<(), SourceError> {
+        if let Some(message) = self.body_update_failure.lock().unwrap().clone() {
+            return Err(SourceError::Request {
+                source: ToolError::Failed {
+                    command: "gh api graphql".to_owned(),
+                    code: Some(1),
+                    stderr: message,
+                },
+            });
+        }
+        let number = self
+            .pulls
+            .lock()
+            .unwrap()
+            .values()
+            .find(|pr| editable(pr, text).is_some())
+            .map(|pr| pr.number)
+            .unwrap();
+        self.update_pull_request(number, |pr| match text {
+            EditableText::Description { .. } => body.clone_into(&mut pr.body),
+            EditableText::Comment { id } | EditableText::Review { id } => {
+                for item in &mut pr.timeline {
+                    if item.id.as_deref() == Some(id) {
+                        body.clone_into(&mut item.body);
+                    }
+                }
+            }
+            EditableText::ReviewComment { id } => {
+                for thread in &mut pr.review_threads {
+                    if thread.thread_comments.first().is_some_and(|c| c.id == id) {
+                        body.clone_into(&mut thread.body);
+                    }
+                    for comment in &mut thread.thread_comments {
+                        if comment.id == id {
+                            body.clone_into(&mut comment.body);
+                        }
+                    }
+                }
+            }
+        });
+        self.body_updates.lock().unwrap().push(match text {
+            EditableText::Description { number } => format!("#{number}"),
+            EditableText::Comment { id }
+            | EditableText::Review { id }
+            | EditableText::ReviewComment { id } => id.to_owned(),
+        });
+        Ok(())
+    }
+
     fn reply_to_review_thread(
         &self,
         _repo: &RepoRef,
@@ -554,6 +631,7 @@ impl GitHub for FakeGitHub {
                             created_at: "2026-09-25T00:00:00Z".to_owned(),
                             updated_at: None,
                             viewer_did_author: None,
+                            viewer_edit: None,
                         });
                     if std::mem::take(&mut *self.review_reply_response_lost.lock().unwrap()) {
                         return Err(SourceError::Parse {
@@ -815,6 +893,7 @@ impl FakeGitHub {
                 base_branch: base.to_owned(),
                 author: Some("tester".to_owned()),
                 viewer_is_author: true,
+                viewer_edit: None,
                 viewer_mentioned: false,
                 review_requested_from_viewer: false,
                 viewer_review: None,
@@ -877,6 +956,32 @@ impl FakeGitHub {
         let pr = pulls.get_mut(&number).unwrap();
         change(pr);
         pr.updated_at = format!("{}-changed", pr.updated_at);
+    }
+}
+
+/// A description's or comment's text in `pr`, and who may edit it (anyone, unless set).
+fn editable(pr: &PullRequestSnapshot, text: EditableText<'_>) -> Option<(String, EditAccess)> {
+    let access = |access: &Option<EditAccess>| {
+        access.clone().unwrap_or(EditAccess {
+            allowed: true,
+            reason: None,
+        })
+    };
+    match text {
+        EditableText::Description { number } => {
+            (pr.number == number).then(|| (pr.body.clone(), access(&pr.viewer_edit)))
+        }
+        EditableText::Comment { id } | EditableText::Review { id } => pr
+            .timeline
+            .iter()
+            .find(|item| item.id.as_deref() == Some(id))
+            .map(|item| (item.body.clone(), access(&item.viewer_edit))),
+        EditableText::ReviewComment { id } => pr
+            .review_threads
+            .iter()
+            .flat_map(|thread| &thread.thread_comments)
+            .find(|comment| comment.id == id)
+            .map(|comment| (comment.body.clone(), access(&comment.viewer_edit))),
     }
 }
 

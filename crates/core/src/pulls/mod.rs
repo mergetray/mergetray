@@ -9,6 +9,7 @@ mod draft;
 mod order;
 mod schedule;
 pub(crate) mod store;
+mod tasks;
 
 pub(crate) use crate::tools::github::parse;
 
@@ -57,9 +58,9 @@ pub(crate) use draft::{
 };
 pub use draft::{PullRequestDraft, PullRequestPreparation, PullRequestPreparationStatus};
 pub use mergetray_types::pulls::{
-    CheckRun, ChecksState, ChecksSummary, Deployment, DeploymentState, FoundPullRequest,
-    ListedPullRequest, MergeSettings, Mergeability, OwnedPullRequestText, ProbeThreadState,
-    PullRequestFile, PullRequestProbe, PullRequestSnapshot, PullRequestState,
+    CheckRun, ChecksState, ChecksSummary, Deployment, DeploymentState, EditAccess,
+    FoundPullRequest, ListedPullRequest, MergeSettings, Mergeability, OwnedPullRequestText,
+    ProbeThreadState, PullRequestFile, PullRequestProbe, PullRequestSnapshot, PullRequestState,
     PullRequestTimelineItem, ReviewDecision, ReviewState, ReviewThread, ReviewThreadComment,
     TimelineKind, Viewer,
 };
@@ -379,6 +380,7 @@ mod tests {
             base_branch: "main".to_owned(),
             author: Some("Alice".to_owned()),
             viewer_is_author: false,
+            viewer_edit: None,
             viewer_mentioned: false,
             review_requested_from_viewer: false,
             viewer_review: None,

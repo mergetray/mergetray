@@ -142,6 +142,7 @@ import { validate, mockWorkflows } from "./mockWorkflows";
 import { mockMetrics } from "./mockMetrics";
 import coderabbitDescription from "../lib/fixtures/coderabbit-description.md?raw";
 import coderabbitReview from "../lib/fixtures/coderabbit-review.md?raw";
+import { setTask } from "../lib/markdownTasks";
 import { waitingToPost } from "../lib/reviewReplies";
 
 /** GitHub avatar addresses for the mock's people and apps; others show initials. */
@@ -2635,6 +2636,8 @@ function seedTheirPullRequest(
           editedAt: null,
           occurredAt: new Date(now - 3_450_000).toISOString(),
           body: coderabbitReview,
+          id: "IC_coderabbit_review",
+          viewerEdit: { allowed: true, reason: null },
         }),
         mockEvent({
           kind: "comment",
@@ -6089,6 +6092,52 @@ function execute(action: Action, notify = true): ActionOutcome {
       case "post_agent_review":
       case "address_pull_request_comments":
         return fail({ kind: "invalid", message: "This action requires the native core." });
+      case "set_pull_request_task": {
+        // Approximation: any change on "GitHub" since it loaded refuses the tick.
+        const stream = findStream(action.streamId);
+        const pr = streamPull(stream.id);
+        if (pr === undefined)
+          return fail({ kind: "invalid", message: "This stream has no pull request." });
+        const snapshot = pr.snapshot;
+        const item =
+          action.commentId === null
+            ? undefined
+            : snapshot.timeline.find((entry) => entry.id === action.commentId);
+        const comment =
+          action.commentId === null
+            ? undefined
+            : snapshot.reviewThreads
+                .flatMap((thread) => thread.threadComments)
+                .find((entry) => entry.id === action.commentId);
+        const target = action.commentId === null ? snapshot : (item ?? comment);
+        if (target === undefined)
+          return fail({
+            kind: "invalid",
+            message: "That comment isn't there. Refresh and try again.",
+          });
+        if (target.viewerEdit?.allowed !== true)
+          return fail({
+            kind: "invalid",
+            message: target.viewerEdit?.reason ?? "GitHub doesn't let you edit it.",
+          });
+        if (target.body !== action.fromBody)
+          return fail({
+            kind: "invalid",
+            message:
+              "That checklist changed on GitHub since it loaded, so the box wasn't changed. Try again on the latest version.",
+          });
+        target.body = setTask(target.body, action.index, action.checked) ?? target.body;
+        for (const thread of snapshot.reviewThreads)
+          if (thread.threadComments[0]?.id === action.commentId) thread.body = target.body;
+        snapshot.updatedAt = new Date(now).toISOString();
+        pr.fetchedAt = now;
+        return {
+          type: "pull_request_recorded",
+          stream: { ...stream },
+          pullRequest: { ...pr, snapshot: { ...snapshot } },
+          changes: [],
+        };
+      }
       case "edit_pull_request":
       case "mark_pull_request_ready":
       case "close_pull_request":

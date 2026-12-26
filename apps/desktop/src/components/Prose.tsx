@@ -17,23 +17,28 @@ interface Tasks {
   next: number;
   /** Tick or untick the task at this index; null when the boxes are read-only. */
   onTask: ((index: number, checked: boolean) => void) | null;
+  /** Why read-only boxes can't be ticked, when there's a reason to give. */
+  readOnly: string | null;
 }
 
 /** Whether text is being typed on, so each new word fades in. */
 const Typed = createContext(false);
 
 /** Text a person, an agent, or an issue tracker wrote, shown as Markdown.
- * With `onTask`, its task boxes can be ticked. */
+ * With `onTask`, its task boxes can be ticked; `readOnlyReason` says why
+ * they can't be when they're read-only. */
 export const Prose = memo(function Prose({
   text,
   muted = false,
   onTask = null,
+  readOnlyReason = null,
   streaming = false,
   typed = false,
 }: {
   text: string;
   muted?: boolean;
   onTask?: ((index: number, checked: boolean) => void) | null;
+  readOnlyReason?: string | null;
   streaming?: boolean;
   /** Fade in words and blocks as they're added. */
   typed?: boolean;
@@ -41,7 +46,11 @@ export const Prose = memo(function Prose({
   const blocks = parseMarkdown(text);
   // Boxes the source scan and the parser disagree on stay read-only.
   const tickable = onTask !== null && countTasks(blocks) === taskBoxes(text).length;
-  const tasks: Tasks = { next: 0, onTask: tickable ? onTask : null };
+  const tasks: Tasks = {
+    next: 0,
+    onTask: tickable ? onTask : null,
+    readOnly: tickable ? null : readOnlyReason,
+  };
   return (
     <div
       className={["prose", muted && "prose-muted", typed && "prose-typed"]
@@ -136,19 +145,21 @@ function renderBlock(block: Block, key: number, tasks: Tasks, streaming = false)
           return <li key={index}>{renderBlocks(item.blocks, tasks, streaming)}</li>;
         const task = tasks.next;
         tasks.next += 1;
-        const { onTask } = tasks;
+        const { onTask, readOnly } = tasks;
         return (
           <li key={index} className="prose-task">
-            <Checkbox
-              compact
-              hideLabel
-              checked={item.checked}
-              disabled={onTask === null}
-              label="Task"
-              onChange={(checked) => {
-                onTask?.(task, checked);
-              }}
-            />
+            <span title={readOnly ?? undefined}>
+              <Checkbox
+                compact
+                hideLabel
+                checked={item.checked}
+                disabled={onTask === null}
+                label={readOnly === null ? "Task" : `Task. ${readOnly}`}
+                onChange={(checked) => {
+                  onTask?.(task, checked);
+                }}
+              />
+            </span>
             <div>{renderBlocks(item.blocks, tasks, streaming)}</div>
           </li>
         );

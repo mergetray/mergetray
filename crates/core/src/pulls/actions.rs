@@ -6,7 +6,7 @@ use rusqlite::params;
 
 use super::{
     ListedPullRequest, MergeMethod, MergeMethods, PullRequest, PullRequestSnapshot,
-    PullRequestState, PullRequestText, Viewer, diff, parse, schedule, store,
+    PullRequestState, PullRequestText, Viewer, diff, parse, schedule, store, tasks,
 };
 use crate::actions::{Action, ActionOutcome, Actor, AttentionChange};
 use crate::db;
@@ -17,7 +17,7 @@ use crate::ids::{ActionId, PullRequestId, RepositoryId, ReviewCommentId, StreamI
 use crate::readiness;
 use crate::service::{Core, CoreObservation, MAX_TITLE_CHARS, validate_title};
 use crate::time::Timestamp;
-use crate::tools::github::OPEN_PULL_REQUEST_LIMIT;
+use crate::tools::github::{EditableText, OPEN_PULL_REQUEST_LIMIT};
 
 /// What a sync pass will check.
 struct SyncPlan {
@@ -744,6 +744,72 @@ impl Core {
             self.deps
                 .github
                 .edit_pull_request(&pull.repo, number, title, edit.body)?;
+        }
+        self.refresh_pull_request(id, pull.id)
+    }
+
+    /// Ticks or unticks a task box in the description or one of the pull
+    /// request's comments on GitHub, as ticking it there does. `index` counts
+    /// boxes in `from_body`, the text the person saw. GitHub's text is read
+    /// again first: the box is changed only if it's still the same task in
+    /// the same place, so a bot's own edit is neither undone nor misapplied.
+    pub(crate) fn set_pull_request_task(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        comment_id: Option<&str>,
+        index: u32,
+        checked: bool,
+        from_body: &str,
+    ) -> Result<ActionOutcome, CoreError> {
+        let pull = self.stream_pull_request(stream_id)?;
+        let number = pull.snapshot.number;
+        let text = match comment_id {
+            None => EditableText::Description { number },
+            Some(comment_id) => editable_comment(&pull.snapshot, comment_id).ok_or_else(|| {
+                CoreError::invalid(format!(
+                    "#{number} has no comment {comment_id}. Refresh and try again."
+                ))
+            })?,
+        };
+        let seen = tasks::task_boxes(from_body);
+        let seen_box = usize::try_from(index)
+            .ok()
+            .and_then(|index| seen.get(index).map(|found| (index, found)));
+        let Some((index, seen_box)) = seen_box else {
+            return Err(CoreError::invalid(
+                "That task box isn't there. Refresh and try again.",
+            ));
+        };
+        if self.is_stopping() {
+            return Err(CoreError::invalid("The engine is stopping."));
+        }
+        let fresh = self.deps.github.fetch_editable_body(&pull.repo, text)?;
+        if !fresh.access.allowed {
+            return Err(CoreError::invalid(
+                fresh
+                    .access
+                    .reason
+                    .unwrap_or_else(|| "GitHub doesn't let you edit it.".to_owned()),
+            ));
+        }
+        let current = tasks::task_boxes(&fresh.body);
+        let found = current
+            .get(index)
+            .filter(|found| {
+                current.len() == seen.len() && found.task(&fresh.body) == seen_box.task(from_body)
+            })
+            .ok_or_else(|| {
+                CoreError::invalid(
+                    "That checklist changed on GitHub since it loaded, so the box wasn't changed. Try again on the latest version.",
+                )
+            })?;
+        if found.checked(&fresh.body) != checked {
+            self.deps.github.update_body(
+                &pull.repo,
+                text,
+                &tasks::set_task(&fresh.body, found, checked),
+            )?;
         }
         self.refresh_pull_request(id, pull.id)
     }
@@ -2701,6 +2767,36 @@ fn tracked_stream(
         created_at: now,
         updated_at: now,
     }
+}
+
+/// A comment on the pull request, by GitHub node id, as text that can be edited.
+fn editable_comment<'a>(snapshot: &PullRequestSnapshot, id: &'a str) -> Option<EditableText<'a>> {
+    let item = snapshot
+        .timeline
+        .iter()
+        .find(|item| item.id.as_deref() == Some(id))
+        .and_then(|item| match item.kind {
+            super::TimelineKind::Comment => Some(EditableText::Comment { id }),
+            super::TimelineKind::Review => Some(EditableText::Review { id }),
+            super::TimelineKind::Commit
+            | super::TimelineKind::Merged
+            | super::TimelineKind::RemovedFromMergeQueue
+            | super::TimelineKind::Closed
+            | super::TimelineKind::Reopened
+            | super::TimelineKind::ReadyForReview
+            | super::TimelineKind::ConvertedToDraft
+            | super::TimelineKind::ReviewRequested
+            | super::TimelineKind::Deployed
+            | super::TimelineKind::Other => None,
+        });
+    item.or_else(|| {
+        snapshot
+            .review_threads
+            .iter()
+            .flat_map(|thread| &thread.thread_comments)
+            .any(|comment| comment.id == id)
+            .then_some(EditableText::ReviewComment { id })
+    })
 }
 
 #[cfg(test)]

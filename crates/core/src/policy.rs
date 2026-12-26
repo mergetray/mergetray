@@ -187,6 +187,7 @@ impl Action {
                 ..HUMAN
             },
             Action::EditPullRequest { stream_id, .. }
+            | Action::SetPullRequestTask { stream_id, .. }
             | Action::MarkPullRequestReady { stream_id, .. }
             | Action::ClosePullRequest { stream_id, .. }
             | Action::ReopenPullRequest { stream_id, .. }

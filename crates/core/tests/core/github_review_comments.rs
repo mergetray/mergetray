@@ -110,6 +110,7 @@ fn imported_thread(id: &str) -> ReviewThread {
             created_at: "2026-09-01T10:00:00Z".to_owned(),
             updated_at: None,
             viewer_did_author: None,
+            viewer_edit: None,
         }],
     )
 }
@@ -541,6 +542,7 @@ fn github_pr_threads_sync_into_code_comments_with_replies_and_anchoring() {
                     created_at: "2026-09-01T10:00:00Z".to_owned(),
                     updated_at: None,
                     viewer_did_author: None,
+                    viewer_edit: None,
                 },
                 ReviewThreadComment {
                     id: "PRRC_2".to_owned(),
@@ -551,6 +553,7 @@ fn github_pr_threads_sync_into_code_comments_with_replies_and_anchoring() {
                     created_at: "2026-09-01T10:05:00Z".to_owned(),
                     updated_at: None,
                     viewer_did_author: None,
+                    viewer_edit: None,
                 },
             ],
         )];
@@ -655,6 +658,7 @@ fn local_pending_replies_and_resolutions_survive_sync_and_publish_to_github() {
                 created_at: "2026-09-01T10:00:00Z".to_owned(),
                 updated_at: None,
                 viewer_did_author: None,
+                viewer_edit: None,
             }],
         )];
     });
@@ -991,6 +995,7 @@ fn remote_changes_and_mergetray_agent_markers_deduplicate_cleanly() {
                     created_at: "2026-09-01T10:00:00Z".to_owned(),
                     updated_at: None,
                     viewer_did_author: None,
+                    viewer_edit: None,
                 },
                 ReviewThreadComment {
                     id: "PRRC_posted_2".to_owned(),
@@ -1001,6 +1006,7 @@ fn remote_changes_and_mergetray_agent_markers_deduplicate_cleanly() {
                     created_at: "2026-09-01T10:05:00Z".to_owned(),
                     updated_at: None,
                     viewer_did_author: None,
+                    viewer_edit: None,
                 },
             ],
         )];
@@ -1072,6 +1078,7 @@ fn addressing_github_comments_tracks_agent_updates_as_local_pending() {
                 created_at: "2026-09-01T10:00:00Z".to_owned(),
                 updated_at: None,
                 viewer_did_author: None,
+                viewer_edit: None,
             }],
         )];
     });
@@ -1164,6 +1171,7 @@ fn teammate_pr_github_comments_do_not_trigger_local_comments_open() {
                 created_at: "2026-09-01T10:00:00Z".to_owned(),
                 updated_at: None,
                 viewer_did_author: None,
+                viewer_edit: None,
             }],
         )];
     });
