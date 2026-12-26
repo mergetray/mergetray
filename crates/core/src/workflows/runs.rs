@@ -1511,7 +1511,7 @@ impl Core {
                 "Only a person can run a workflow with Full access.",
             ));
         }
-        crate::sessions::ApprovalLevel::validate(
+        crate::sessions::approval_level::validate(
             launch.approval_level,
             session.provider,
             &session.execution_policy,

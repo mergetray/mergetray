@@ -362,7 +362,7 @@ impl Core {
                     )?;
                 }
                 AgentPreference::ApprovalLevel { provider, level } => {
-                    crate::sessions::ApprovalLevel::validate(
+                    crate::sessions::approval_level::validate(
                         level,
                         provider,
                         &crate::sessions::ExecutionPolicy::Ordinary,
@@ -493,7 +493,7 @@ fn validate_settings(settings: &Settings) -> Result<(), CoreError> {
                 "Choose a valid Oracle model and effort.",
             ));
         }
-        crate::sessions::ApprovalLevel::validate(
+        crate::sessions::approval_level::validate(
             choice.approval_level,
             choice.provider,
             &crate::sessions::ExecutionPolicy::Ordinary,

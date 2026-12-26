@@ -1,106 +1,69 @@
 //! Observation policy v1 targets Codex 0.159.2 or later and explicitly reviewed HTTP MCP
 //! readers. Server annotations are a trust declaration, not remote enforcement.
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use ts_rs::TS;
+
+pub use mergetray_types::sessions::{ExecutionPolicy, ObservationTool};
 
 use super::SessionProvider;
 use crate::codex::{REQUEST_TIMEOUT, rpc::RpcConnection};
 use crate::error::CoreError;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-#[ts(export)]
-pub enum ExecutionPolicy {
-    #[default]
-    Ordinary,
-    /// An automatic workflow step with guarded worktree edits and no escalation.
-    /// Antigravity is the exception: in a trusted repository it runs with
-    /// `--dangerously-skip-permissions` when `allow_automatic_full_access` is
-    /// enabled (the default) or Full access is configured on the step, and in
-    /// ACP `auto` mode otherwise.
-    WorktreeOnly,
-    Observation {
-        tools: Vec<ObservationTool>,
-    },
-}
-
-/// Sanitized provider catalog entry selected by a person. No connection config
-/// or credentials are stored. The complete descriptor is pinned across resume.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export)]
-pub struct ObservationTool {
-    pub server: String,
-    pub name: String,
-    pub http_origin: String,
-    pub descriptor: Value,
-}
-
-impl ExecutionPolicy {
-    pub const fn is_ordinary(&self) -> bool {
-        matches!(self, Self::Ordinary)
-    }
-
-    pub(crate) fn validate(&self, provider: SessionProvider) -> Result<(), CoreError> {
-        // NOTE: Antigravity is allowed in `WorktreeOnly` (automatic) steps only
-        // in repositories with config trust (`antigravity::require_repository_trust`).
-        // It runs with `--dangerously-skip-permissions` when
-        // `allow_automatic_full_access` is enabled (the default) or Full access
-        // is configured on the step, and in ACP `auto` mode otherwise. MergeTray
-        // enforces no worktree boundary for it. Revisit hardening this once
-        // `agy acp` exposes verifiable MCP server identities and sandbox controls
-        // (such as `--sandbox`).
-        if let Self::Observation { tools } = self {
-            if provider != SessionProvider::Codex {
+pub(crate) fn validate(
+    policy: &ExecutionPolicy,
+    provider: SessionProvider,
+) -> Result<(), CoreError> {
+    // NOTE: Antigravity is allowed in `WorktreeOnly` (automatic) steps only
+    // in repositories with config trust (`antigravity::require_repository_trust`).
+    // It runs with `--dangerously-skip-permissions` when
+    // `allow_automatic_full_access` is enabled (the default) or Full access
+    // is configured on the step, and in ACP `auto` mode otherwise. MergeTray
+    // enforces no worktree boundary for it. Revisit hardening this once
+    // `agy acp` exposes verifiable MCP server identities and sandbox controls
+    // (such as `--sandbox`).
+    if let ExecutionPolicy::Observation { tools } = policy {
+        if provider != SessionProvider::Codex {
+            return Err(CoreError::invalid(
+                "Observation permissions support Codex only.",
+            ));
+        }
+        for (index, tool) in tools.iter().enumerate() {
+            if matches!(tool.server.as_str(), "mergetray" | "codex_apps")
+                || tool.server.is_empty()
+                || !tool
+                    .server
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                || tool.http_origin.is_empty()
+                || tool.name.is_empty()
+                || tool.descriptor.get("name").and_then(Value::as_str) != Some(&tool.name)
+                || !read_only(&tool.descriptor)
+                || tools
+                    .iter()
+                    .take(index)
+                    .any(|prior| prior.server == tool.server && prior.name == tool.name)
+            {
                 return Err(CoreError::invalid(
-                    "Observation permissions support Codex only.",
+                    "Select distinct supported read tools from the Codex catalog.",
                 ));
             }
-            for (index, tool) in tools.iter().enumerate() {
-                if matches!(tool.server.as_str(), "mergetray" | "codex_apps")
-                    || tool.server.is_empty()
-                    || !tool
-                        .server
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                    || tool.http_origin.is_empty()
-                    || tool.name.is_empty()
-                    || tool.descriptor.get("name").and_then(Value::as_str) != Some(&tool.name)
-                    || !read_only(&tool.descriptor)
-                    || tools
-                        .iter()
-                        .take(index)
-                        .any(|prior| prior.server == tool.server && prior.name == tool.name)
-                {
-                    return Err(CoreError::invalid(
-                        "Select distinct supported read tools from the Codex catalog.",
-                    ));
-                }
-            }
         }
-        Ok(())
     }
+    Ok(())
+}
 
-    pub fn description(&self, provider: SessionProvider) -> String {
-        match self {
-            Self::Ordinary => crate::workflows::RUN_PERMISSIONS.to_owned(),
-            Self::WorktreeOnly if provider == SessionProvider::Antigravity => "Automatic: runs in a trusted repository with Full access (`--dangerously-skip-permissions`) when Allow Full access in automatic steps is enabled (the default) or configured on the step, and in Antigravity Auto mode otherwise. MergeTray can't limit its commands to the worktree.".to_owned(),
-            Self::WorktreeOnly => "Automatic: guarded worktree edits and MergeTray tools. Requests for more access are declined.".to_owned(),
-            Self::Observation { tools } => format!(
-                "Observation: read-only filesystem, no escalation or MergeTray writes; selected HTTP MCP readers: {}. Server behavior and authentication are not guaranteed.",
-                tools
-                    .iter()
-                    .map(|t| format!("{}/{}", t.server, t.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        }
+pub fn description(policy: &ExecutionPolicy, provider: SessionProvider) -> String {
+    match policy {
+        ExecutionPolicy::Ordinary => crate::workflows::RUN_PERMISSIONS.to_owned(),
+        ExecutionPolicy::WorktreeOnly if provider == SessionProvider::Antigravity => "Automatic: runs in a trusted repository with Full access (`--dangerously-skip-permissions`) when Allow Full access in automatic steps is enabled (the default) or configured on the step, and in Antigravity Auto mode otherwise. MergeTray can't limit its commands to the worktree.".to_owned(),
+        ExecutionPolicy::WorktreeOnly => "Automatic: guarded worktree edits and MergeTray tools. Requests for more access are declined.".to_owned(),
+        ExecutionPolicy::Observation { tools } => format!(
+            "Observation: read-only filesystem, no escalation or MergeTray writes; selected HTTP MCP readers: {}. Server behavior and authentication are not guaranteed.",
+            tools
+                .iter()
+                .map(|t| format!("{}/{}", t.server, t.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -320,7 +283,7 @@ pub(crate) fn configure(
         return configure_worktree_only(rpc, settings);
     }
     supported(rpc)?;
-    policy.validate(SessionProvider::Codex)?;
+    validate(policy, SessionProvider::Codex)?;
     let ExecutionPolicy::Observation { tools } = policy else {
         return Ok(());
     };

@@ -13,9 +13,9 @@ use std::{
     time::Duration,
 };
 
+use mergetray_types::ids::SessionId;
 use serde_json::{Value, json};
 
-use crate::ids::SessionId;
 pub(crate) use crate::sessions::processes::{Incoming, Spawn};
 use crate::sessions::processes::{JsonlChild, Supervised};
 

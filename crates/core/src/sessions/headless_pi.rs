@@ -76,7 +76,14 @@ impl Core {
             .map(|server| self.launch_file(server.to_string().as_bytes()))
             .transpose()
             .inspect_err(|_| self.revoke_control_session(session.id))?;
-        let args = pi::arguments(session, &extension, &brief, trusted);
+        let launch_options = pi::LaunchOptions {
+            provider_thread_id: &session.provider_thread_id,
+            model: session.model.as_deref(),
+            reasoning_effort: session.reasoning_effort.as_deref(),
+            approval_level: session.approval_level,
+            execution_policy: &session.execution_policy,
+        };
+        let args = pi::arguments(&launch_options, &extension, &brief, trusted);
         let normalizer = Mutex::new(Normalizer::new(&environment.path));
         let runtime = Arc::clone(&self.sessions);
         let mut env = crate::tools::env::child_env(
@@ -84,7 +91,7 @@ impl Core {
             session.stream_id,
             &environment.branch,
         );
-        pi::configure_env(&mut env, session, mcp.as_deref());
+        pi::configure_env(&mut env, &launch_options, mcp.as_deref());
         if let Some(config) = &config {
             let automatic_sessions = self.pi_dir().join("automatic-sessions");
             crate::fs_security::ensure_private_dir(&automatic_sessions)?;
@@ -180,7 +187,7 @@ impl HeadlessProvider for PiProcess {
     }
 
     fn check_effort(effort: &str) -> Result<(), CoreError> {
-        pi::check_thinking(effort)
+        Ok(pi::check_thinking(effort)?)
     }
 
     fn spawn(
@@ -193,7 +200,10 @@ impl HeadlessProvider for PiProcess {
     }
 
     fn start_turn(&self, core: &Core, text: &str) -> Result<bool, CoreError> {
-        let message = self.prompt_for_turn(text);
+        let message = match self.take_result_schema() {
+            Some(schema) => super::results::append_schema_instructions(text, schema),
+            None => text.to_owned(),
+        };
         let data = self
             .request(
                 json!({ "type": "prompt", "message": message }),
@@ -235,9 +245,9 @@ impl HeadlessProvider for PiProcess {
             }
             return Ok(json!({ "value": answer }));
         }
-        pi::approval_response(
-            decision.ok_or_else(|| CoreError::invalid("No approval decision was provided."))?,
-        )
+        Ok(pi::approval_response(decision.ok_or_else(|| {
+            CoreError::invalid("No approval decision was provided.")
+        })?)?)
     }
 
     fn models(core: &Core) -> Result<Vec<super::ModelOption>, CoreError> {

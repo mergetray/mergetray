@@ -13,12 +13,13 @@
 
 use std::collections::HashMap;
 
+use mergetray_types::sessions::{
+    FileChangeKind, FileChangeSummary, ItemStatus, SessionItem, TokenCounts, TurnStatus,
+};
+use mergetray_types::time::Timestamp;
 use serde_json::Value;
 
-use crate::sessions::usage::TokenCounts;
-use crate::sessions::{FileChangeKind, FileChangeSummary, ItemStatus, SessionItem, TurnStatus};
 use crate::sessions::{diffs, tools};
-use crate::time::Timestamp;
 
 /// Command output kept in the transcript, from the end.
 const OUTPUT_LIMIT: usize = 4000;

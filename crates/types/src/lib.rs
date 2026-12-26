@@ -3,5 +3,6 @@
 pub mod domain;
 pub mod ids;
 pub mod pulls;
+pub mod sessions;
 pub mod setup;
 pub mod time;

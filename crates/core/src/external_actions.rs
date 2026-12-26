@@ -627,7 +627,7 @@ impl Core {
             None => store::require_session(&*self.lock()?, session_id)?.provider,
         };
         if start_work {
-            crate::sessions::ApprovalLevel::validate(
+            crate::sessions::approval_level::validate(
                 approval_level,
                 provider,
                 &ExecutionPolicy::Ordinary,

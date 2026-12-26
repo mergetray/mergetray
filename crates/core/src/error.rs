@@ -68,6 +68,32 @@ impl From<crate::domain::NoGithubRemoteError> for CoreError {
     }
 }
 
+impl From<crate::codex::CodexError> for CoreError {
+    fn from(error: crate::codex::CodexError) -> Self {
+        match error {
+            crate::codex::CodexError::Rpc(rpc) => Self::Codex(rpc),
+            crate::codex::CodexError::Tool(tool) => Self::Tool(tool),
+            crate::codex::CodexError::LockPoisoned => Self::LockPoisoned,
+        }
+    }
+}
+
+impl From<crate::claude::ClaudeProtocolError> for CoreError {
+    fn from(error: crate::claude::ClaudeProtocolError) -> Self {
+        Self::Invalid(error.0)
+    }
+}
+
+impl From<crate::pi::PiProtocolError> for CoreError {
+    fn from(error: crate::pi::PiProtocolError) -> Self {
+        match error {
+            crate::pi::PiProtocolError::Invalid(message) => Self::Invalid(message),
+            crate::pi::PiProtocolError::Io(error) => Self::Io(error),
+            crate::pi::PiProtocolError::Json(error) => Self::Json(error),
+        }
+    }
+}
+
 /// Broad category of an [`ApiError`], for the interface to choose a presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
