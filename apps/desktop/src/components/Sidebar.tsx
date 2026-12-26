@@ -19,6 +19,7 @@ import { StreamTreeLabel } from "./StreamTreeLabel";
 import { Badge } from "./Badge";
 import { Chip } from "./Chip";
 import { ArchiveStreamDialog } from "./ArchiveStreamDialog";
+import { CustomSnoozeDialog } from "./CustomSnoozeDialog";
 import { SubStreamsDialog } from "./SubStreamsDialog";
 import {
   useEffect,
@@ -605,6 +606,15 @@ export function Sidebar(props: SidebarProps) {
     }
     await applyAttention(id, change);
   };
+  /** One stream goes through `changeAttention`; several archive after a confirmation. */
+  const changeAttentionOf = (ids: readonly StreamId[], change: AttentionChange) => {
+    const [only] = ids;
+    if (ids.length === 1 && only !== undefined) void changeAttention(only, change);
+    else if (change.state === "done") setConfirmingArchiveMany(ids);
+    else void applyAttentionMany(ids, change);
+  };
+  /** The streams the Custom… snooze dialog is open for. */
+  const [customSnooze, setCustomSnooze] = useState<readonly StreamId[] | null>(null);
 
   const renderGroup = (
     { key, group, rows }: { key: string; group: StreamGroup; rows: TrainRow[] },
@@ -950,11 +960,19 @@ export function Sidebar(props: SidebarProps) {
               : (change) => {
                   setMenu(null);
                   setPicked(new Set());
-                  const ids = pickedOpen.map((s) => s.stream.id);
-                  const [only] = ids;
-                  if (ids.length === 1 && only !== undefined) void changeAttention(only, change);
-                  else if (change.state === "done") setConfirmingArchiveMany(ids);
-                  else void applyAttentionMany(ids, change);
+                  changeAttentionOf(
+                    pickedOpen.map((s) => s.stream.id),
+                    change,
+                  );
+                }
+          }
+          onCustomSnooze={
+            pickedOpen.length === 0 || dispatch.isPending
+              ? null
+              : () => {
+                  setMenu(null);
+                  setCustomSnooze(pickedOpen.map((s) => s.stream.id));
+                  setPicked(new Set());
                 }
           }
           involvement={
@@ -1028,6 +1046,17 @@ export function Sidebar(props: SidebarProps) {
             const { id } = confirmingArchive;
             setConfirmingArchiveId(null);
             void applyAttention(id, { state: "done" });
+          }}
+        />
+      )}
+      {customSnooze !== null && (
+        <CustomSnoozeDialog
+          onClose={() => {
+            setCustomSnooze(null);
+          }}
+          onSnooze={(until) => {
+            setCustomSnooze(null);
+            changeAttentionOf(customSnooze, { state: "snoozed", until, scope: null });
           }}
         />
       )}
@@ -1175,6 +1204,7 @@ function StreamMenu({
   canArchive,
   onUnsnooze,
   onAttention,
+  onCustomSnooze,
   involvement,
   onInvolvement,
   onAssign,
@@ -1191,6 +1221,8 @@ function StreamMenu({
   /** Wakes the picked streams that are snoozed; null when none are. */
   onUnsnooze: (() => void) | null;
   onAttention: ((change: AttentionChange) => void) | null;
+  /** Opens the date-and-hour snooze dialog; null when snoozing isn't possible. */
+  onCustomSnooze: (() => void) | null;
   involvement: Involvement | null;
   onInvolvement: (involvement: Involvement) => void;
   onAssign: (() => void) | null;
@@ -1260,6 +1292,16 @@ function StreamMenu({
                 {label}
               </button>
             ),
+          )}
+          {onCustomSnooze !== null && (
+            <button
+              type="button"
+              role="menuitem"
+              className="stream-menu-item"
+              onClick={onCustomSnooze}
+            >
+              Custom…
+            </button>
           )}
           <hr role="separator" className="my-1 w-full border-0 border-t border-[var(--border)]" />
         </>
