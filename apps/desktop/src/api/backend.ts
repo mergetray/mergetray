@@ -44,6 +44,7 @@ import type { HearingEvent } from "../bindings/HearingEvent";
 import type { VoiceEvent } from "../bindings/VoiceEvent";
 import type { VoiceStatus } from "../bindings/VoiceStatus";
 import type { Settings } from "../bindings/Settings";
+import type { DingusPrompt } from "../bindings/DingusPrompt";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import type { TerminalEvent } from "../bindings/TerminalEvent";
 import type { TerminalId } from "../bindings/TerminalId";
@@ -185,6 +186,8 @@ export interface Backend {
   listPullRequests(deviceId?: DeviceId): Promise<PullRequest[]>;
   listStreams(deviceId?: DeviceId): Promise<StreamSummary[]>;
   oracleStream(): Promise<StreamDetail | null>;
+  /** What a new Dingus conversation would be told, part by part. Always this Mac's. */
+  dingusPrompt(): Promise<DingusPrompt>;
   streamCode(streamId: StreamId, scope: CodeScope, deviceId?: DeviceId): Promise<StreamCode | null>;
   streamDetail(streamId: StreamId, deviceId?: DeviceId): Promise<StreamDetail>;
   /** The stream's context doc versions, newest first. */

@@ -314,7 +314,7 @@ impl Core {
     /// Starts saying what Dingus says in `session_id` to `sink`, until
     /// [`Core::detach_voice`]. Returns the token for detaching.
     pub fn attach_voice(&self, session_id: SessionId, sink: VoiceSink) -> Result<u64, CoreError> {
-        let session = crate::sessions::store::require_session(&*self.lock()?, session_id)?;
+        let session = store::require_session(&*self.lock()?, session_id)?;
         if !crate::db::is_oracle_stream(&*self.lock()?, session.stream_id)? {
             return Err(CoreError::invalid("Only Dingus talks back."));
         }
@@ -400,7 +400,7 @@ impl Core {
         };
         let kept = (|| -> Result<(), CoreError> {
             let conn = self.lock()?;
-            let session = crate::sessions::store::require_session(&conn, session_id)?;
+            let session = store::require_session(&conn, session_id)?;
             let Some(turn_id) = session.current_turn_id else {
                 return Ok(());
             };
@@ -410,7 +410,7 @@ impl Core {
                 item: crate::sessions::SessionItem::Acknowledgement { text },
                 completed_at: self.now(),
             };
-            crate::sessions::store::upsert_item(&conn, session_id, &record)?;
+            store::upsert_item(&conn, session_id, &record)?;
             drop(conn);
             self.sessions.item_done(session_id, record);
             Ok(())

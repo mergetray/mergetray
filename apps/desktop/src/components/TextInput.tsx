@@ -40,7 +40,8 @@ interface TextInputProps extends Pick<
   autoFocus?: boolean;
   onSubmit?: () => void;
   onEscape?: () => void;
-  min?: number;
+  /** A number, or a `YYYY-MM-DD` string for date inputs. */
+  min?: number | string;
   step?: number;
   list?: string;
   className?: string;

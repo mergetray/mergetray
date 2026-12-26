@@ -135,6 +135,8 @@ impl Action {
             | Action::RenameDevice { .. }
             | Action::SetOpenAiKey { .. }
             | Action::ClearOpenAiKey
+            | Action::SetDingusPersona { .. }
+            | Action::ResetDingusPersona
             | Action::SetRemoteAccessConfig { .. }
             | Action::CreatePairingCode
             | Action::CancelPairingCode

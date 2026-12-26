@@ -1,4 +1,11 @@
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
+import type { DingusPrompt } from "../bindings/DingusPrompt";
+import type { PromptPart } from "../bindings/PromptPart";
+import defaultPersonaText from "../../../../crates/core/src/sessions/oracle/persona.md?raw";
+import limitsText from "../../../../crates/core/src/sessions/oracle/limits.md?raw";
+import styleRulesText from "../../../../crates/core/src/sessions/oracle/style.md?raw";
+import operatingText from "../../../../crates/core/src/sessions/oracle/operating.md?raw";
+import voiceText from "../../../../crates/core/src/sessions/oracle/voice.md?raw";
 import type { AttachedWorkflowView } from "../bindings/AttachedWorkflowView";
 import type { WorkflowDefinition } from "../bindings/WorkflowDefinition";
 import type { ApprovalLevel } from "../bindings/ApprovalLevel";
@@ -185,6 +192,61 @@ let updateStatus: UpdateStatus = {
   totalBytes: null,
   error: null,
 };
+/** The person's own persona for Dingus, or null on the bundled default. */
+let dingusPersona: string | null = null;
+
+/** Roughly what the core composes; the core's tests are the real check. */
+function mockDingusPrompt(): DingusPrompt {
+  const defaultText = defaultPersonaText.trim();
+  const memory = streams.find((s) => s.origin === "oracle")?.intent ?? "";
+  const match = /^## How they talk\n([\s\S]*?)(?=^#{1,2} |(?![\s\S]))/m.exec(memory);
+  const learned = match?.[1]?.trim() ?? "";
+  const style = learned === "" ? null : learned;
+  const rest = (match ? memory.replace(match[0], "") : memory).trim();
+  const parts: PromptPart[] = [
+    {
+      title: "Persona",
+      source: dingusPersona === null ? "default" : "customized",
+      text: dingusPersona ?? defaultText,
+    },
+    { title: "Hard limits", source: "fixed", text: limitsText.trim() },
+    {
+      title: "How they talk",
+      source: style === null ? "fixed" : "learned",
+      text: `${styleRulesText.trim()}\n\n## How they talk\n${style ?? "Nothing learned yet. Start plain, short, and unhurried."}`,
+    },
+    { title: "How you work", source: "fixed", text: operatingText.trim() },
+    { title: "Voice", source: "fixed", text: voiceText.trim() },
+  ];
+  if (rest !== "")
+    parts.push({
+      title: "Memory",
+      source: "learned",
+      text: `Your memory at session start:\n${rest}`,
+    });
+  parts.push({
+    title: "Workspace",
+    source: "live",
+    text: `Open streams at session start (call list_streams for live details):\n${streams
+      .filter((s) => s.origin !== "oracle")
+      .slice(0, 25)
+      .map((s) => `- "${s.title}"`)
+      .join(
+        "\n",
+      )}\n\nWorkspace: ~/.mergetray/dev/oracle (persistent Oracle scratch folder, no git repository).`,
+  });
+  return {
+    persona: {
+      text: dingusPersona ?? defaultText,
+      defaultText,
+      customized: dingusPersona !== null,
+      defaultChanged: false,
+    },
+    style,
+    parts,
+  };
+}
+
 let deviceIdentity: DeviceIdentity = {
   id: "00000000-0000-7000-8000-000000000001",
   name: "This Mac",
@@ -2004,7 +2066,7 @@ function mockSteps(
   const commit = step({ kind: "commit" }, dirty ? null : "No uncommitted changes");
   const create = step({ kind: "prepare_pull_request" });
   if (rule === "no_intent") return [];
-  if (rule === "no_sessions" || rule === "planning") {
+  if (rule === "no_sessions" || rule === "planning" || rule === "issue_building") {
     const { title, intent } = findStream(streamId);
     const titled = title.trim() !== "" && title !== "Untitled stream";
     return planningSteps(intent.trim() === "" && !titled ? "Add context first" : null);
@@ -2516,6 +2578,9 @@ function mockReadiness(stream: Stream): Readiness {
   const hasContext = titled || stream.intent.trim() !== "" || sessionsHere.length > 0;
   if (!hasContext)
     return make("quiet", "Add context or start a session", { kind: "intent" }, "no_intent");
+  // An Issue whose build is under way waits on that build.
+  if (isPlanning(stream.id) && openDeliveryOf(stream.id) !== null)
+    return make("waiting", "Waiting on its build", { kind: "nothing" }, "issue_building");
   if (isPlanning(stream.id))
     return make("needs_you", planningLabel(stream), { kind: "sessions" }, "planning");
   if (sessionsHere.length === 0)
@@ -3726,6 +3791,16 @@ function execute(action: Action, notify = true): ActionOutcome {
         deviceIdentity = { ...deviceIdentity, name: trimmed };
         return { type: "device_renamed", device: { ...deviceIdentity } };
       }
+      case "set_dingus_persona": {
+        const text = action.text.trim();
+        if (text === "")
+          fail({ kind: "invalid", message: "Write a persona, or reset to the default." });
+        dingusPersona = text === defaultPersonaText.trim() ? null : text;
+        return { type: "dingus_persona_saved", persona: mockDingusPrompt().persona };
+      }
+      case "reset_dingus_persona":
+        dingusPersona = null;
+        return { type: "dingus_persona_saved", persona: mockDingusPrompt().persona };
       case "set_remote_access_config": {
         const nextPort = action.port ?? remoteAccessState.config.port;
         if (nextPort < 1 || nextPort > 65535)
@@ -8446,6 +8521,7 @@ export const mockBackend: Backend = {
     delay(() =>
       isMockRemote(deviceId) ? [] : streams.filter((s) => s.origin !== "oracle").map(summarize),
     ),
+  dingusPrompt: () => delay(mockDingusPrompt),
   oracleStream: () => {
     const oracle = streams.find((s) => s.origin === "oracle");
     return oracle === undefined ? delay(() => null) : mockBackend.streamDetail(oracle.id);

@@ -778,6 +778,8 @@ impl Core {
             Action::RenameDevice { name } => self.rename_device(id, &name),
             Action::SetOpenAiKey { key } => self.set_openai_key(id, &key),
             Action::ClearOpenAiKey => self.clear_openai_key(id),
+            Action::SetDingusPersona { text } => self.set_dingus_persona(id, &text),
+            Action::ResetDingusPersona => self.reset_dingus_persona(id),
             Action::SetRemoteAccessConfig { enabled, port } => {
                 self.set_remote_access_config(id, enabled, port)
             }

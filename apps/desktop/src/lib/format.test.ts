@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HOUR,
   actionLabel,
+  dateInputValue,
+  hourOptions,
+  localWake,
   reviewCountLabel,
   shortDate,
   startOfDay,
@@ -102,5 +105,56 @@ describe("startsNewSitting", () => {
   it("is true on a new day, however close", () => {
     const midnight = new Date(2026, 11, 22, 0, 1).getTime();
     expect(startsNewSitting(new Date(2026, 11, 21, 23, 58).getTime(), midnight)).toBe(true);
+  });
+});
+
+function wakeAt(date: string, hour: number): Date {
+  const wake = localWake(date, hour);
+  if (wake === null) throw new Error(`Expected ${date} to be a date`);
+  return new Date(wake);
+}
+
+describe("custom snooze times", () => {
+  it("wakes at the chosen local hour on the chosen date", () => {
+    const wake = wakeAt("2026-03-04", 9);
+    expect([wake.getFullYear(), wake.getMonth(), wake.getDate()]).toEqual([2026, 2, 4]);
+    expect([wake.getHours(), wake.getMinutes(), wake.getSeconds()]).toEqual([9, 0, 0]);
+  });
+
+  it("covers midnight and the last hour of the day", () => {
+    expect(wakeAt("2026-12-31", 0).getHours()).toBe(0);
+    const late = wakeAt("2026-12-31", 23);
+    expect([late.getFullYear(), late.getMonth(), late.getDate(), late.getHours()]).toEqual([
+      2026, 11, 31, 23,
+    ]);
+  });
+
+  it("keeps the local hour across a daylight saving change", () => {
+    for (const date of ["2026-03-08", "2026-03-29", "2026-11-01", "2026-10-25"]) {
+      expect(wakeAt(date, 9).getHours()).toBe(9);
+    }
+  });
+
+  it("rejects dates that aren't YYYY-MM-DD", () => {
+    expect(localWake("", 9)).toBeNull();
+    expect(localWake("2026-13-01", 9)).toBeNull();
+    expect(localWake("2026-02-30", 9)).toBeNull();
+  });
+
+  it("formats a local date for a date input", () => {
+    expect(dateInputValue(new Date(2026, 0, 5, 23, 30).getTime())).toBe("2026-01-05");
+    expect(dateInputValue(new Date(2026, 11, 31, 0, 0).getTime())).toBe("2026-12-31");
+  });
+
+  it("offers every hour of the day", () => {
+    expect(hourOptions).toHaveLength(24);
+    expect(hourOptions.map((option) => option.value)).toEqual(
+      Array.from({ length: 24 }, (_, hour) => String(hour)),
+    );
+    expect(hourOptions[0]?.label).toBe("12 AM");
+    expect(hourOptions[1]?.label).toBe("1 AM");
+    expect(hourOptions[9]?.label).toBe("9 AM");
+    expect(hourOptions[12]?.label).toBe("12 PM");
+    expect(hourOptions[23]?.label).toBe("11 PM");
   });
 });

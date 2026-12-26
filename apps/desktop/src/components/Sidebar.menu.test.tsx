@@ -8,6 +8,8 @@ import { backend } from "../api";
 import { actionFeedback } from "../api/actionFeedback";
 import { mockBackend } from "../api/mock";
 import type { StreamSummary } from "../bindings/StreamSummary";
+import { dateInputValue, localWake } from "../lib/format";
+import { openDialog } from "../lib/keyboardTargets";
 import { Sidebar } from "./Sidebar";
 
 beforeEach(() => {
@@ -236,6 +238,173 @@ it("closes its menu when More is clicked again", async () => {
     press(moreOf(host, "a"));
     expect(document.querySelector('[role="menu"]')).toBeNull();
     expect(moreOf(host, "a").getAttribute("aria-expanded")).toBe("false");
+  } finally {
+    cleanup();
+  }
+});
+
+function tomorrow(): string {
+  const date = new Date();
+  date.setDate(date.getDate() + 1);
+  return dateInputValue(date.getTime());
+}
+
+function dialog(): HTMLElement {
+  const found = openDialog();
+  if (found === null) throw new Error("Expected a dialog");
+  return found;
+}
+
+function dialogButton(text: string): HTMLButtonElement {
+  const button = [...dialog().querySelectorAll("button")].find(
+    (b) => b.textContent.trim() === text,
+  );
+  if (!(button instanceof HTMLButtonElement)) throw new Error(`Expected a ${text} button`);
+  return button;
+}
+
+function dateInput(): HTMLInputElement {
+  const input = dialog().querySelector('input[type="date"]');
+  if (!(input instanceof HTMLInputElement)) throw new Error("Expected a date input");
+  return input;
+}
+
+/** Types into a React-controlled input. */
+function setValue(input: HTMLInputElement, value: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function openCustom() {
+  const custom = [...document.querySelectorAll('[role="menuitem"]')].find(
+    (item) => item.textContent.trim() === "Custom…",
+  );
+  if (!(custom instanceof HTMLElement)) throw new Error("Expected a Custom… item");
+  act(() => {
+    custom.click();
+  });
+}
+
+it("snoozes until a custom local date and hour, 9 AM tomorrow by default", async () => {
+  const streams = await streamsAB();
+  const [first] = streams;
+  if (!first) throw new Error("Expected streams");
+  const dispatch = vi
+    .spyOn(backend, "dispatch")
+    .mockResolvedValue({ type: "attention_set", stream: first.stream });
+  const { host, cleanup } = await mountSidebar(streams);
+  try {
+    press(moreOf(host, "a"));
+    openCustom();
+    await flush();
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(dateInput().value).toBe(tomorrow());
+    expect(dialog().textContent).toContain("9 AM");
+
+    setValue(dateInput(), "2099-07-04");
+    act(() => {
+      dialogButton("Snooze").click();
+    });
+    await flush();
+
+    expect(dispatch.mock.calls.map(([action]) => action)).toEqual([
+      {
+        type: "set_attention",
+        streamId: "a",
+        change: { state: "snoozed", until: localWake("2099-07-04", 9), scope: null },
+      },
+    ]);
+    expect(openDialog()).toBeNull();
+  } finally {
+    cleanup();
+  }
+});
+
+it("won't snooze until a time that has passed", async () => {
+  const dispatch = vi.spyOn(backend, "dispatch");
+  const { host, cleanup } = await mountSidebar(await streamsAB());
+  try {
+    press(moreOf(host, "a"));
+    openCustom();
+    await flush();
+    setValue(dateInput(), "2020-01-01");
+    expect(dialogButton("Snooze").disabled).toBe(true);
+    expect(dialog().textContent).toContain("Pick a time in the future.");
+    setValue(dateInput(), "");
+    expect(dialogButton("Snooze").disabled).toBe(true);
+    expect(dispatch).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+  }
+});
+
+it("says why when the custom time passes while the dialog is open", async () => {
+  const dispatch = vi.spyOn(backend, "dispatch");
+  const { host, cleanup } = await mountSidebar(await streamsAB());
+  try {
+    press(moreOf(host, "a"));
+    openCustom();
+    await flush();
+    setValue(dateInput(), "2099-07-04");
+    expect(dialogButton("Snooze").disabled).toBe(false);
+
+    const until = localWake("2099-07-04", 9);
+    if (until === null) throw new Error("Expected a wake time");
+    vi.spyOn(Date, "now").mockReturnValue(until + 1);
+    act(() => {
+      dialogButton("Snooze").click();
+    });
+    await flush();
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(dialogButton("Snooze").disabled).toBe(true);
+    expect(dialog().textContent).toContain("Pick a time in the future.");
+  } finally {
+    cleanup();
+  }
+});
+
+it("snoozes every picked stream until the custom time", async () => {
+  const streams = await streamsAB();
+  const [first] = streams;
+  if (!first) throw new Error("Expected streams");
+  const dispatch = vi
+    .spyOn(backend, "dispatch")
+    .mockResolvedValue({ type: "attention_set", stream: first.stream });
+  const { host, cleanup } = await mountSidebar(streams);
+  try {
+    for (const [id, title] of [
+      ["a", "Stream A"],
+      ["b", "Stream B"],
+    ] as const) {
+      act(() => {
+        labelOf(host, id, title).dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
+        );
+      });
+    }
+    press(moreOf(host, "b"));
+    openCustom();
+    await flush();
+    act(() => {
+      dialogButton("Snooze").click();
+    });
+    await flush();
+
+    const until = localWake(tomorrow(), 9);
+    const actions = dispatch.mock.calls.map(([action]) => action);
+    expect(actions.map((action) => ("streamId" in action ? action.streamId : null))).toEqual([
+      "a",
+      "b",
+    ]);
+    for (const action of actions) {
+      expect(action).toMatchObject({
+        type: "set_attention",
+        change: { state: "snoozed", until, scope: null },
+      });
+    }
   } finally {
     cleanup();
   }

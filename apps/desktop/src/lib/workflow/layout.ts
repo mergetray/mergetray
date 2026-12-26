@@ -109,8 +109,11 @@ function alignUnderPorts(
     const y = Math.round(centre.y);
     rows.set(y, [...(rows.get(y) ?? []), id]);
   }
+  // Where dagre put each step, before any row moved.
+  const dagreX = new Map([...centres].map(([id, centre]) => [id, centre.x]));
+  const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length;
   for (const y of [...rows.keys()].sort((a, b) => a - b)) {
-    const placed = (rows.get(y) ?? []).flatMap((id) => {
+    const entries = (rows.get(y) ?? []).map((id) => {
       // Only edges from rows above: a loop back up doesn't pull a step around.
       const incoming = definition.edges.flatMap((edge) => {
         const parent = centres.get(edge.from);
@@ -118,20 +121,30 @@ function alignUnderPorts(
         const ports = portCount.get(edge.from) ?? 1;
         const index = portIndex.get(edge.from)?.get(edge.port) ?? 0;
         const handle = parent.x + ((index + 0.5) / ports - 0.5) * widthOf(edge.from);
-        return [{ parent: parent.x, handle, main: index === 0 }];
+        const moved = parent.x - (dagreX.get(edge.from) ?? parent.x);
+        return [{ parent: parent.x, handle, moved, main: index === 0 }];
       });
-      if (incoming.length === 0) return [];
-      const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length;
-      return [
-        {
-          id,
-          key: mean(incoming.map((edge) => edge.handle)),
-          target: mean(incoming.map((edge) => edge.parent)),
-          main: incoming.some((edge) => edge.main),
-        },
-      ];
+      return { id, incoming };
     });
-    if (placed.length === 0) continue;
+    // Handles sit where the rows above were moved to, not where dagre put them.
+    // A step with nothing above moves by as much, so the row sorts in one frame.
+    const moves = entries.flatMap((entry) => entry.incoming.map((edge) => edge.moved));
+    const shift = moves.length > 0 ? mean(moves) : 0;
+    const placed = entries.map(({ id, incoming }) => {
+      // Nothing above to line up under (a start, or a loop's entry from below):
+      // it keeps its place among its row as dagre ordered it, and takes up room.
+      if (incoming.length === 0) {
+        const x = (dagreX.get(id) ?? 0) + shift;
+        return { id, key: x, target: x, main: false, above: false };
+      }
+      return {
+        id,
+        key: mean(incoming.map((edge) => edge.handle)),
+        target: mean(incoming.map((edge) => edge.parent)),
+        main: incoming.some((edge) => edge.main),
+        above: true,
+      };
+    });
     placed.sort((a, b) => a.key - b.key);
     // Left to right, each at its target or just clear of the one before.
     const xs: number[] = [];
@@ -142,7 +155,10 @@ function alignUnderPorts(
       xs.push(Math.max(step.target, (xs[i - 1] ?? -Infinity) + clear));
     }
     // Then shift the row so the main path sits under its parents.
-    const anchors = placed.some((step) => step.main) ? placed.filter((s) => s.main) : placed;
+    // A step with nothing above it has nowhere to be, so it never anchors the row.
+    const main = placed.filter((step) => step.main);
+    const above = placed.filter((step) => step.above);
+    const anchors = main.length > 0 ? main : above.length > 0 ? above : placed;
     const drift =
       anchors.reduce((sum, step) => sum + (xs[placed.indexOf(step)] ?? 0) - step.target, 0) /
       anchors.length;

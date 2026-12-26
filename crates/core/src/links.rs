@@ -48,6 +48,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub enum SettingsSection {
     General,
     Agents,
+    Dingus,
     Repositories,
     RemoteAccess,
     Triggers,
@@ -58,9 +59,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::General,
         Self::Agents,
+        Self::Dingus,
         Self::Repositories,
         Self::RemoteAccess,
         Self::Triggers,
@@ -74,6 +76,7 @@ impl SettingsSection {
         match self {
             Self::General => "general",
             Self::Agents => "agents",
+            Self::Dingus => "dingus",
             Self::Repositories => "repositories",
             Self::RemoteAccess => "remote-access",
             Self::Triggers => "triggers",

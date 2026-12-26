@@ -48,6 +48,7 @@ fn stream_and_workflow_wire_samples(
             json!({"method": "list_pull_requests"}),
         ),
         (Request::OracleStream, json!({"method": "oracle_stream"})),
+        (Request::DingusPrompt, json!({"method": "dingus_prompt"})),
         (
             Request::StreamCode {
                 stream_id,
@@ -385,6 +386,7 @@ fn core_query_requests(
         Request::ListPullRequests,
         Request::ListStreams,
         Request::OracleStream,
+        Request::DingusPrompt,
         Request::StreamCode {
             stream_id,
             scope: CodeScope::Branch,

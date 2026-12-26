@@ -372,3 +372,47 @@ fn get_workflow(
     }
     Ok(serde_json::to_value(view)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use crate::readiness::RuleId;
+
+    fn person_started_rules(schema: &Value) -> Vec<String> {
+        let sources = schema["$defs"]["WorkflowTriggerSource"]["oneOf"]
+            .as_array()
+            .expect("trigger sources");
+        let person_started = sources
+            .iter()
+            .find(|source| source["properties"]["kind"]["const"] == "person_started")
+            .expect("person_started source");
+        person_started["properties"]["rule"]["enum"]
+            .as_array()
+            .expect("rule enum")
+            .iter()
+            .map(|rule| rule.as_str().expect("rule id").to_owned())
+            .collect()
+    }
+
+    /// The `person_started` rule list is hand-written; the generated `RuleId`
+    /// binding lists every variant, so a new rule can't be left out.
+    #[test]
+    fn person_started_rules_match_rule_ids() {
+        let schema: Value =
+            serde_json::from_str(include_str!("configuration.json")).expect("configuration.json");
+        let listed = person_started_rules(&schema);
+        let binding = include_str!("../../../../apps/desktop/src/bindings/RuleId.ts");
+        let declared: Vec<String> = binding
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            declared.iter().all(|rule| RuleId::parse(rule).is_some()),
+            "RuleId.ts is out of date: run pnpm bindings"
+        );
+        assert_eq!(listed, declared);
+    }
+}

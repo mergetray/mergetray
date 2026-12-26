@@ -818,8 +818,21 @@ fn an_issue_with_an_open_delivery_offers_to_open_it_not_another() {
         .map(|action| (action.label.as_str(), action.primary, open(&action.action)))
         .collect();
     assert_eq!(workflow, [("Open build", true, true)]);
+    // Nothing needs you on the Issue: it waits on its build.
     let readiness = &detail.summary.readiness;
-    assert_eq!(readiness.next_action, "Continue planning or build");
+    assert_eq!(
+        readiness.rule,
+        mergetray_core::readiness::RuleId::IssueBuilding
+    );
+    assert_eq!(
+        readiness.category,
+        mergetray_core::readiness::ReadinessCategory::Waiting
+    );
+    assert_eq!(readiness.next_action, "Waiting on its build");
+    assert_eq!(
+        detail.summary.status.group,
+        Some(mergetray_core::status::InboxGroup::Waiting)
+    );
     assert_eq!(readiness.actions.len(), 1);
     assert!(
         readiness
@@ -834,14 +847,21 @@ fn an_issue_with_an_open_delivery_offers_to_open_it_not_another() {
             change: AttentionChange::Done,
         })
         .unwrap();
-    let labels: Vec<_> = h
-        .detail(issue)
+    let detail = h.detail(issue);
+    let labels: Vec<_> = detail
         .attached_workflow
         .actions
         .iter()
         .map(|action| action.label.clone())
         .collect();
     assert_eq!(labels, ["Build it now"]);
+    let readiness = &detail.summary.readiness;
+    assert_eq!(readiness.rule, mergetray_core::readiness::RuleId::Planning);
+    assert_eq!(
+        readiness.category,
+        mergetray_core::readiness::ReadinessCategory::NeedsYou
+    );
+    assert_eq!(readiness.next_action, "Continue planning or build");
 }
 
 /// A Delivery stream that has started planning reads "Continue planning or

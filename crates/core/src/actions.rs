@@ -227,6 +227,12 @@ pub enum Action {
     },
     /// Forgets the OpenAI API key, which turns Dingus's voice off.
     ClearOpenAiKey,
+    /// Saves the person's own persona for Dingus's next conversations.
+    SetDingusPersona {
+        text: String,
+    },
+    /// Puts Dingus back on the bundled persona.
+    ResetDingusPersona,
     /// Enable or disable host remote access and optionally update its listen port.
     SetRemoteAccessConfig {
         enabled: bool,
@@ -1390,6 +1396,8 @@ impl Action {
             | Self::SetSettings { .. }
             | Self::SetAgentPreference { .. }
             | Self::RenameDevice { .. }
+            | Self::SetDingusPersona { .. }
+            | Self::ResetDingusPersona
             | Self::SetRemoteAccessConfig { .. }
             | Self::CreatePairingCode
             | Self::CancelPairingCode
@@ -1587,6 +1595,9 @@ pub enum ActionOutcome {
     /// The OpenAI key was saved or forgotten. Only whether one is saved.
     VoiceKeyChanged {
         status: crate::voice::VoiceStatus,
+    },
+    DingusPersonaSaved {
+        persona: crate::sessions::DingusPersona,
     },
     RemoteAccessConfigSaved {
         config: crate::remote_access::RemoteAccessConfig,
@@ -1903,6 +1914,7 @@ impl ActionOutcome {
             | Self::SettingsSaved { .. }
             | Self::DeviceRenamed { .. }
             | Self::VoiceKeyChanged { .. }
+            | Self::DingusPersonaSaved { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCreated { .. }
             | Self::PairingCodeCancelled
@@ -1962,6 +1974,7 @@ impl ActionOutcome {
             | Self::SettingsSaved { .. }
             | Self::DeviceRenamed { .. }
             | Self::VoiceKeyChanged { .. }
+            | Self::DingusPersonaSaved { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCancelled
             | Self::PairedDeviceRevoked { .. }

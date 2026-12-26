@@ -339,6 +339,65 @@ fn find_section<'a>(
     Ok(Some((lines, section)))
 }
 
+/// Lifts every section named `name` out of `doc`: their bodies, merged in doc
+/// order (`None` when missing or empty), and the doc without them, trimmed.
+///
+/// A match ends at the next heading at its level or above, and never runs past
+/// the next `##`: a `# How they talk` written by hand mustn't swallow the
+/// `##` sections after it.
+pub(crate) fn take_section(doc: &str, name: &str) -> (Option<String>, String) {
+    let (lines, all) = sections(doc);
+    let starts: Vec<(usize, usize)> = all.iter().map(|s| (s.line, s.level)).collect();
+    let mut taken = vec![false; lines.len()];
+    let mut bodies: Vec<String> = Vec::new();
+    for section in all.iter().filter(|s| same_heading(&s.heading, name)) {
+        // Already gone with an earlier match it was nested in.
+        if taken.get(section.line).copied().unwrap_or(true) {
+            continue;
+        }
+        let floor = section.level.max(2);
+        let end = starts
+            .iter()
+            .find(|(line, level)| *line > section.line && *level <= floor)
+            .map_or(lines.len(), |(line, _)| *line);
+        let section = Section {
+            end,
+            ..section.clone()
+        };
+        let body = body_of(&lines, &section);
+        if !body.is_empty() {
+            bodies.push(body);
+        }
+        if let Some(range) = taken.get_mut(section.line..end) {
+            range.fill(true);
+        }
+    }
+    if !taken.contains(&true) {
+        return (None, doc.trim().to_owned());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut run: Vec<&str> = Vec::new();
+    for (line, gone) in lines.iter().copied().zip(&taken) {
+        if *gone {
+            if !run.is_empty() {
+                parts.push(run.join("\n"));
+                run.clear();
+            }
+        } else {
+            run.push(line);
+        }
+    }
+    parts.push(run.join("\n"));
+    let rest = parts
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let body = Some(bodies.join("\n")).filter(|body| !body.is_empty());
+    (body, rest)
+}
+
 /// The section's text, or `None` when the doc has no such section.
 fn section_body(doc: &str, name: &str) -> Result<Option<(String, String)>, CoreError> {
     Ok(find_section(doc, name)?.map(|(lines, s)| (s.heading.clone(), body_of(&lines, &s))))
@@ -1238,6 +1297,42 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_a_section_out_of_a_doc() {
+        let doc = "Prefers squash merges.\n\n## How they talk\nShort.\nSwears a bit.\n\n## Repos\nmergetray first.";
+        let (body, rest) = take_section(doc, "how they TALK");
+        assert_eq!(body.as_deref(), Some("Short.\nSwears a bit."));
+        assert_eq!(rest, "Prefers squash merges.\n\n## Repos\nmergetray first.");
+
+        // Its subsections go with it; a heading in a code block doesn't count.
+        let doc = "```\n## How they talk\n```\n## How they talk\n### Typed\nTerse.\n# Next\nKept.";
+        let (body, rest) = take_section(doc, "How they talk");
+        assert_eq!(body.as_deref(), Some("### Typed\nTerse."));
+        assert_eq!(rest, "```\n## How they talk\n```\n\n# Next\nKept.");
+
+        // Missing or empty: nothing taken, and an empty heading still goes.
+        assert_eq!(
+            take_section("Just notes.", "How they talk"),
+            (None, "Just notes.".to_owned())
+        );
+        assert_eq!(
+            take_section("Notes.\n\n## How they talk\n\n", "How they talk"),
+            (None, "Notes.".to_owned())
+        );
+
+        // A top-level heading stops at the next `##` instead of taking the rest.
+        let doc = "# How they talk\nShort.\n\n## Repos\nmergetray first.\n\n## Merges\nSquash.";
+        let (body, rest) = take_section(doc, "How they talk");
+        assert_eq!(body.as_deref(), Some("Short."));
+        assert_eq!(rest, "## Repos\nmergetray first.\n\n## Merges\nSquash.");
+
+        // Every copy is lifted and merged, so none is left behind in memory.
+        let doc = "## How they talk\nShort.\n\n## Repos\nmergetray.\n\n## How they talk\nSwears.\n\n## Merges\nSquash.";
+        let (body, rest) = take_section(doc, "How they talk");
+        assert_eq!(body.as_deref(), Some("Short.\nSwears."));
+        assert_eq!(rest, "## Repos\nmergetray.\n\n## Merges\nSquash.");
+    }
 
     #[test]
     fn splits_and_joins_issue_docs_like_the_interface() {

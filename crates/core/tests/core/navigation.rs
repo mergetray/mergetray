@@ -153,6 +153,7 @@ fn open_view_reaches_each_section_of_the_app() {
         ("automations/triggers", "Opened Automations (triggers)."),
         ("settings", "Opened Settings."),
         ("settings/agents", "Opened Settings (agents)."),
+        ("settings/dingus", "Opened Settings (dingus)."),
         ("settings/action-log", "Opened Settings (action-log)."),
     ] {
         let shown = body(&tool(
@@ -195,6 +196,9 @@ fn open_view_reaches_each_section_of_the_app() {
             OpenTarget::Settings { section: None },
             OpenTarget::Settings {
                 section: Some(SettingsSection::Agents)
+            },
+            OpenTarget::Settings {
+                section: Some(SettingsSection::Dingus)
             },
             OpenTarget::Settings {
                 section: Some(SettingsSection::ActionLog)
