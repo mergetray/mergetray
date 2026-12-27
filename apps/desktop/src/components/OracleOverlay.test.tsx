@@ -484,28 +484,29 @@ describe("OracleOverlay", () => {
     });
   }
 
-  it("closes with a spin when the app is pressed, but not the chat or a dialog", async () => {
+  it("stays open when the app is pressed while undocked", async () => {
     const outside = document.createElement("div");
     outside.innerHTML =
-      '<main class="main"><button>Stream</button></main><div role="dialog"><button id="ok">Ok</button></div>';
+      '<div class="app-chrome"><button id="chrome">Chrome</button></div>' +
+      '<div class="sidebar-slot"><button id="sidebar">Sidebar</button></div>' +
+      '<main class="main"><button id="tab">Tab</button></main>' +
+      '<div role="dialog"><button id="ok">Ok</button></div>';
     document.body.appendChild(outside);
     try {
       renderOverlay();
       await loadDingus();
       click(host.querySelector("button.oracle-fab"));
-      pointer(host.querySelector('[data-testid="session-view"]'), "pointerdown");
-      pointer(host.querySelector('[data-testid="session-view"]'), "pointerup");
-      pointer(outside.querySelector("#ok"), "pointerdown");
-      expect(flyoutEl()).not.toBeNull();
-
       dingus.whirl.mockClear();
-      const stream = outside.querySelector<HTMLElement>(".main button");
-      stream?.focus();
-      pointer(stream, "pointerdown");
-      expect(flyoutEl()).toBeNull();
-      expect(dingus.whirl).toHaveBeenCalledTimes(1);
-      // Focus stays with what was pressed.
-      expect(document.activeElement).toBe(stream);
+
+      for (const selector of ["#chrome", "#sidebar", "#tab", "#ok"]) {
+        const target = outside.querySelector<HTMLElement>(selector);
+        target?.focus();
+        pointer(target, "pointerdown");
+        pointer(target, "pointerup");
+        expect(flyoutEl()).not.toBeNull();
+        expect(document.activeElement).toBe(target);
+      }
+      expect(dingus.whirl).not.toHaveBeenCalled();
     } finally {
       outside.remove();
     }

@@ -1,6 +1,5 @@
 import {
   useEffect,
-  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -94,7 +93,7 @@ const HIDDEN_KEY = "mergetray.oracleHidden";
 const DRAG_THRESHOLD_PX = 5;
 /** How tall the transcript's top fade grows as it scrolls. */
 const MAX_FADE_PX = 96;
-/** The app itself: pressing it closes the chat, and full screen covers it. */
+/** The app itself, which full screen covers. */
 const APP_BEHIND = ".app-chrome, .sidebar-slot, .main";
 const ORACLE_NEW_CHAT_DRAFT_KEY = "oracle:new";
 
@@ -257,9 +256,9 @@ function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
 
 /**
  * Floating Oracle button (draggable, starts bottom-left) and anchored flyout overlay.
- * The app stays usable behind it, and pressing the app closes the chat. Expanded to full
+ * The app stays usable behind it, and the chat stays open until it's closed. Expanded to full
  * screen, it blurs and covers the app instead. Docked, it's a column of the app's own at the
- * window's edge, which stays open until it's closed.
+ * window's edge.
  */
 export function OracleOverlay({
   sidebarWidth = 0,
@@ -444,31 +443,11 @@ export function OracleOverlay({
   };
 
   /** Close with a little spin and bounce, much as when Dingus himself is clicked. */
-  const dismiss = (restoreFocus = true) => {
+  const dismiss = () => {
     setFabSpins((count) => count + 1);
     setFabClicks((count) => count + 1);
-    closeFlyout(restoreFocus);
+    closeFlyout(true);
   };
-
-  // Pressing the app closes the chat, and still does what it would have. Dialogs, menus and
-  // notices above the app don't count. In full screen the scrim takes the click instead.
-  // Docked, the chat is beside the app, so it stays.
-  const onPressOutside = useEffectEvent((event: globalThis.PointerEvent) => {
-    if (docked) return;
-    if (event.button !== 0 || !(event.target instanceof Element)) return;
-    // Focus goes to what was pressed.
-    if (event.target.closest(APP_BEHIND) !== null) dismiss(false);
-  });
-  useEffect(() => {
-    if (!shown) return;
-    const onPointerDown = (event: globalThis.PointerEvent) => {
-      onPressOutside(event);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-    };
-  }, [shown]);
 
   // The sidebar's controls move over for a dock on the left (`.app-chrome` in styles.css).
   useLayoutEffect(() => {
