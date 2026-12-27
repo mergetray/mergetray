@@ -395,6 +395,7 @@ export class VoiceConversation {
     // Each listener numbers his lines from the start.
     this.lastLine = -1;
     this.mutedThrough = -1;
+    this.player?.cancel();
     if (previous !== null) {
       void this.deps.detachVoice(previous.sessionId, previous.token).catch(() => undefined);
     }
@@ -428,6 +429,8 @@ export class VoiceConversation {
         }
         return;
       case "line_done":
+        if (event.seq <= this.mutedThrough) return;
+        this.player?.endLine();
         return;
       case "error":
         // His reply still appears in the chat; only listening stops.
