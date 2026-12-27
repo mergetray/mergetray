@@ -315,7 +315,6 @@ export function StreamWorkflow(props: StreamWorkflowProps) {
   const choosable = canChooseWorkflow({
     repositoryId: detail.summary.stream.repositoryId,
     origin: detail.summary.stream.origin,
-    template: detail.streamWorkflow.suggestedTemplate,
     pullState: detail.pullRequest?.snapshot.state ?? null,
   });
   let fallbackNotice: { message: string; errorMessage?: string; detail?: string } | null = null;

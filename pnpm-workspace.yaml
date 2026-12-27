@@ -5,6 +5,9 @@ overrides:
   # svgo@4.1.0 still pins css-what@^7.0.0; 8.1.0 fixes GHSA-4x64-245j-54h4,
   # GHSA-2xp8-p559-r942, and GHSA-9j36-46c5-8qff (8.0.0 only dropped CJS).
   css-what@<8.1.0: ^8.1.0
+  # svgo@4.1.0 -> css-select@6.0.0 still pins domutils@^3.2.2; 4.1.0+ fixes
+  # GHSA-67qx-9g9r-35qr and five related DoS advisories.
+  domutils@<4.1.0: ^4.1.0
 
 patchedDependencies:
   dockview-core@8.11.1: patches/dockview-core@8.11.1.patch
