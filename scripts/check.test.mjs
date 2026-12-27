@@ -29,14 +29,19 @@ function cleanEnv(overrides = {}) {
   return { ...env, ...overrides };
 }
 
-async function withFakeSysctl(cores, fn) {
+async function withFakeSysctl(cores, fn, { memoryGb = 64 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "mt-check-test-"));
   const sysctlPath = join(dir, "sysctl");
+  const memBytes = BigInt(memoryGb) * 1024n * 1024n * 1024n;
   await writeFile(
     sysctlPath,
     `#!/bin/sh
 if [ "$1" = "-n" ] && [ "$2" = "hw.ncpu" ]; then
   echo ${cores}
+  exit 0
+fi
+if [ "$1" = "-n" ] && [ "$2" = "hw.memsize" ]; then
+  echo ${memBytes}
   exit 0
 fi
 exec /usr/sbin/sysctl "$@"
@@ -77,10 +82,10 @@ function parsePlan(stdout) {
   return plan;
 }
 
-async function runPlan({ path, lockFile, extraEnv = {} }) {
+async function runPlan({ path, lockFile, extraEnv = {}, args = [] }) {
   const { stdout, stderr } = await execFileAsync(
     checkScript,
-    ["--print-plan"],
+    [...args, "--print-plan"],
     {
       cwd: repoRoot,
       timeout: 10_000,
@@ -478,7 +483,7 @@ async function withFakeTools(ctx) {
   };
 }
 
-async function runCheck(ctx, args, { os = "Darwin", ci = false } = {}) {
+async function runCheck(ctx, args, { os = "Darwin", ci = false, extraEnv = {} } = {}) {
   try {
     const { stdout, stderr } = await execFileAsync(checkScript, args, {
       cwd: repoRoot,
@@ -488,6 +493,7 @@ async function runCheck(ctx, args, { os = "Darwin", ci = false } = {}) {
         CHECK_LOCK_FILE: ctx.lockFile,
         FAKE_UNAME: os,
         ...(ci ? { CI: "1" } : {}),
+        ...extraEnv,
       }),
     });
     return { code: 0, stdout, stderr };
@@ -816,4 +822,213 @@ exit 0
     const log = await calls();
     assert.ok(log.includes("cargo clippy target/clippy"), log.join("\n"));
   });
+});
+
+test("scales lock slots, lane mode, and job caps for low-RAM machines", async () => {
+  // 16 GB detected via sysctl hw.memsize: single slot, sequential lanes, capped jobs.
+  await withFakeSysctl(
+    16,
+    async (ctx) => {
+      const { plan } = await runPlan(ctx);
+      assert.equal(plan.MEMORY_GB, "16");
+      assert.equal(plan.MAX_CONCURRENT, "1");
+      assert.equal(plan.LANE_MODE, "sequential");
+      assert.equal(plan.CARGO_BUILD_JOBS, "3");
+      assert.equal(plan.JS_JOBS, "2");
+      assert.equal(plan.RUST_TEST_THREADS, "3");
+
+      // Single-lane runs also respect RAM job caps.
+      const rustLane = await runPlan({ ...ctx, args: ["--lane", "rust"] });
+      assert.equal(rustLane.plan.CARGO_BUILD_JOBS, "3");
+      assert.equal(rustLane.plan.RUST_TEST_THREADS, "3");
+      const desktopLane = await runPlan({ ...ctx, args: ["--lane", "desktop"] });
+      assert.equal(desktopLane.plan.JS_JOBS, "2");
+    },
+    { memoryGb: 16 },
+  );
+
+  // 28 cores with CHECK_MEMORY_GB=16 still stays single-slot and sequential;
+  // CI=1 remains unaffected by local RAM caps.
+  await withFakeSysctl(28, async (ctx) => {
+    const lowRam = await runPlan({ ...ctx, extraEnv: { CHECK_MEMORY_GB: "16" } });
+    assert.equal(lowRam.plan.MEMORY_GB, "16");
+    assert.equal(lowRam.plan.MAX_CONCURRENT, "1");
+    assert.equal(lowRam.plan.LANE_MODE, "sequential");
+    assert.equal(lowRam.plan.CARGO_BUILD_JOBS, "3");
+    assert.equal(lowRam.plan.JS_JOBS, "2");
+    assert.equal(lowRam.plan.RUST_TEST_THREADS, "3");
+
+    const ciLowRam = await runPlan({
+      ...ctx,
+      extraEnv: { CI: "1", CHECK_MEMORY_GB: "16" },
+    });
+    assert.equal(ciLowRam.plan.LANE_MODE, "parallel");
+    assert.equal(ciLowRam.plan.CARGO_BUILD_JOBS, "28");
+    assert.equal(ciLowRam.plan.JS_JOBS, "14");
+  });
+
+  // Low-core 16 GB machine does not inflate jobs above its CPU budget.
+  await withFakeSysctl(
+    2,
+    async (ctx) => {
+      const { plan } = await runPlan(ctx);
+      assert.equal(plan.BUDGET, "2");
+      assert.equal(plan.CARGO_BUILD_JOBS, "2");
+      assert.equal(plan.JS_JOBS, "2");
+      assert.equal(plan.RUST_TEST_THREADS, "2");
+    },
+    { memoryGb: 16 },
+  );
+
+  // 24 GB scales conservatively: single slot regardless of cores, capped jobs, parallel lanes.
+  await withFakeSysctl(
+    16,
+    async (ctx) => {
+      const { plan } = await runPlan(ctx);
+      assert.equal(plan.MEMORY_GB, "24");
+      assert.equal(plan.MAX_CONCURRENT, "1");
+      assert.equal(plan.LANE_MODE, "parallel");
+      assert.equal(plan.CARGO_BUILD_JOBS, "4");
+      assert.equal(plan.JS_JOBS, "2");
+      assert.equal(plan.RUST_TEST_THREADS, "4");
+    },
+    { memoryGb: 24 },
+  );
+
+  // 32 GB caps default concurrency at 2 slots even on 28 cores.
+  await withFakeSysctl(
+    28,
+    async (ctx) => {
+      const { plan } = await runPlan(ctx);
+      assert.equal(plan.MEMORY_GB, "32");
+      assert.equal(plan.MAX_CONCURRENT, "2");
+      assert.equal(plan.LANE_MODE, "parallel");
+    },
+    { memoryGb: 32 },
+  );
+});
+
+test("detects Linux /proc/meminfo, honors low-RAM overrides, and validates CHECK_MEMORY_GB and CHECK_JS_JOBS", async () => {
+  await withFakeSysctl(
+    16,
+    async (ctx) => {
+      const meminfoPath = join(ctx.dir, "meminfo");
+      // Realistic 16 GB Linux MemTotal (~15.51 GiB rounds to 16 GB).
+      await writeFile(meminfoPath, "MemTotal:       16266840 kB\nMemFree:        123456 kB\n", "utf8");
+
+      const linux = await runPlan({
+        ...ctx,
+        args: ["--lane", "rust-core"],
+        extraEnv: {
+          FAKE_UNAME: "Linux",
+          _MERGETRAY_MEMINFO_FILE: meminfoPath,
+        },
+      });
+      assert.equal(linux.plan.MEMORY_GB, "16");
+      assert.equal(linux.plan.MAX_CONCURRENT, "1");
+      assert.equal(linux.plan.CARGO_BUILD_JOBS, "3");
+      assert.equal(linux.plan.JS_JOBS, "2");
+
+      // Explicit overrides bypass low-RAM caps.
+      const overridden = await runPlan({
+        ...ctx,
+        extraEnv: {
+          CHECK_MAX_CONCURRENT: "2",
+          CARGO_BUILD_JOBS: "6",
+          CHECK_JS_JOBS: "4",
+          RUST_TEST_THREADS: "5",
+        },
+      });
+      assert.equal(overridden.plan.MAX_CONCURRENT, "2");
+      assert.equal(overridden.plan.CARGO_BUILD_JOBS, "6");
+      assert.equal(overridden.plan.JS_JOBS, "4");
+      assert.equal(overridden.plan.RUST_TEST_THREADS, "5");
+
+      // Invalid values fail fast with exit code 2.
+      for (const [key, value] of [
+        ["CHECK_MEMORY_GB", "0"],
+        ["CHECK_MEMORY_GB", "nope"],
+        ["CHECK_JS_JOBS", "0"],
+        ["CHECK_JS_JOBS", "nope"],
+      ]) {
+        await assert.rejects(
+          runPlan({ ...ctx, extraEnv: { [key]: value } }),
+          (error) => error.code === 2 && new RegExp(key).test(error.stderr),
+        );
+      }
+    },
+    { memoryGb: 16 },
+  );
+});
+
+test("runs Rust and JS lanes sequentially on <= 16 GB RAM and continues to JS if Rust fails", async () => {
+  await withFakeSysctl(
+    16,
+    async (ctx) => {
+      const calls = await withFakeTools(ctx);
+      const rustDone = join(ctx.dir, "rust-done");
+      await writeFile(
+        join(ctx.dir, "cargo"),
+        `#!/bin/sh
+echo "cargo $*" >> "${join(ctx.dir, "calls.log")}"
+if [ "$1" = "test" ]; then
+  : > "${rustDone}"
+fi
+exit 0
+`,
+        "utf8",
+      );
+      // Fail loudly if the JS lane starts before the Rust lane finishes cargo test.
+      await writeFile(
+        join(ctx.dir, "node"),
+        `#!/bin/sh
+echo "node $*" >> "${join(ctx.dir, "calls.log")}"
+if [ "$1" = "scripts/build-website.mjs" ] && [ ! -f "${rustDone}" ]; then
+  echo "JS lane started before Rust lane finished" >&2
+  exit 9
+fi
+exit 0
+`,
+        "utf8",
+      );
+
+      const result = await runCheck(ctx, []);
+      assert.equal(result.code, 0, result.stderr);
+      assert.match(result.stdout, /sequentially.*Rust: 3 jobs, JS: 2 workers/);
+      assert.match(result.stdout, /bindings are committed and current/);
+      assert.match(result.stdout, /third-party licenses are current/);
+
+      const log = await calls();
+      const rustTestIdx = log.findIndex((line) => line.startsWith("cargo test"));
+      const websiteIdx = log.findIndex((line) => line.startsWith("node scripts/build-website.mjs"));
+      const vitestIdx = log.findIndex((line) => line.startsWith("pnpm exec vitest"));
+      assert.ok(rustTestIdx >= 0 && websiteIdx > rustTestIdx && vitestIdx > websiteIdx, log.join("\n"));
+    },
+    { memoryGb: 16 },
+  );
+
+  // If Rust fails in sequential mode, JS still runs so one run reports all failures.
+  await withFakeSysctl(
+    16,
+    async (ctx) => {
+      const calls = await withFakeTools(ctx);
+      await writeFile(
+        join(ctx.dir, "cargo"),
+        `#!/bin/sh
+echo "cargo $*" >> "${join(ctx.dir, "calls.log")}"
+if [ "$1" = "clippy" ]; then exit 1; fi
+exit 0
+`,
+        "utf8",
+      );
+      const result = await runCheck(ctx, []);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /Failed:.*\n  clippy \(warnings are errors\)\n/);
+      const log = await calls();
+      assert.ok(log.some((line) => line.startsWith("pnpm exec vitest")), log.join("\n"));
+      assert.doesNotMatch(result.stdout, /bindings are committed and current/);
+      assert.doesNotMatch(result.stdout, /third-party licenses are current/);
+    },
+    { memoryGb: 16 },
+  );
 });
