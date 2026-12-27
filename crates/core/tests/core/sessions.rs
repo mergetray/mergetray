@@ -1781,12 +1781,9 @@ fn a_planning_session_with_only_files_is_not_named() {
     let file = folder.path().join("notes.txt");
     std::fs::write(&file, b"notes").unwrap();
     // The prompt opens with "Work on Checkout", which isn't typed text.
-    let ActionOutcome::SessionStarted { session, .. } = start_planning_with_files(
-        &h,
-        stream,
-        "  ",
-        vec![file.to_string_lossy().into_owned()],
-    ) else {
+    let ActionOutcome::SessionStarted { session, .. } =
+        start_planning_with_files(&h, stream, "  ", vec![file.to_string_lossy().into_owned()])
+    else {
         panic!("expected a session");
     };
     assert_eq!(session.title, "Work on Checkout");
