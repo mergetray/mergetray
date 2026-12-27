@@ -188,6 +188,21 @@ function stubCanvasRect(host: HTMLElement, width = 640, height = 480) {
   return canvas;
 }
 
+/** A touch tap at a point, stamped with the time it happened. */
+function touchTap(canvas: HTMLCanvasElement, x: number, y: number, at: number) {
+  for (const type of ["pointerdown", "pointerup"]) {
+    const event = new PointerEvent(type, {
+      pointerId: 1,
+      clientX: x,
+      clientY: y,
+      isPrimary: true,
+      pointerType: "touch",
+    });
+    Object.defineProperty(event, "timeStamp", { value: at });
+    canvas.dispatchEvent(event);
+  }
+}
+
 describe("mountExplodedModule render loop", () => {
   let harness: TestHarness;
 
@@ -483,6 +498,120 @@ describe("mountExplodedModule render loop", () => {
       harness.drainFrames(150);
       expect(harness.pendingFrames()).toBe(0);
       expect(harness.host.style.getPropertyValue("--exploded-progress")).toBe("1.0000");
+    } finally {
+      handle.dispose();
+    }
+  });
+});
+
+describe("mountExplodedModule touch taps while apart", () => {
+  let harness: TestHarness;
+
+  beforeEach(() => {
+    harness = createHarness();
+  });
+
+  afterEach(() => {
+    harness.cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  /** Mounts the module apart and taps down its middle until a part is named. */
+  function mountAndPin(onPart: (name: string) => boolean) {
+    const handle = mountExplodedModule(harness.host, "code", {
+      fill: true,
+      apart: true,
+      partLink: () => "↓ Section",
+      onPart,
+    });
+    const canvas = stubCanvasRect(harness.host);
+    harness.drainFrames(10);
+    let at = 10_000;
+    for (let y = 180; y <= 340; y += 10) {
+      at += 1000;
+      touchTap(canvas, 320, y, at);
+      harness.drainFrames(200);
+      if (document.querySelector(".exploded-tip.on") !== null) {
+        const tip = document.querySelector<HTMLElement>(".exploded-tip");
+        if (!tip) throw new Error("Expected tip");
+        return { handle, canvas, tip, y, at };
+      }
+    }
+    handle.dispose();
+    throw new Error("No part found under a tap");
+  }
+
+  it("names the part on the first tap and follows its link on a later tap", () => {
+    const onPart = vi.fn(() => true);
+    const { handle, canvas, tip, y, at } = mountAndPin(onPart);
+    try {
+      expect(onPart).not.toHaveBeenCalled();
+      const name = tip.querySelector("b")?.textContent;
+      expect(name).toBeTruthy();
+      touchTap(canvas, 320, y, at + 400);
+      expect(onPart).toHaveBeenCalledTimes(1);
+      expect(onPart).toHaveBeenCalledWith(name);
+      expect(tip.classList.contains("docked")).toBe(false);
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("keeps the part named when its link doesn't go anywhere", () => {
+    const onPart = vi.fn(() => false);
+    const { handle, canvas, tip, y, at } = mountAndPin(onPart);
+    try {
+      touchTap(canvas, 320, y, at + 400);
+      expect(onPart).toHaveBeenCalledTimes(1);
+      expect(tip.classList.contains("docked")).toBe(true);
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("puts the module together on a double tap without following the link", () => {
+    const onPart = vi.fn(() => true);
+    const { handle, canvas, y, at } = mountAndPin(onPart);
+    try {
+      // The tap that named the part was the first of the two.
+      touchTap(canvas, 320, y, at + 200);
+      expect(onPart).not.toHaveBeenCalled();
+      harness.drainFrames(200);
+      expect(harness.host.style.getPropertyValue("--exploded-progress")).toBe("0.0000");
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("follows the link when the docked tip's link line is tapped", () => {
+    const onPart = vi.fn(() => true);
+    const { handle, tip } = mountAndPin(onPart);
+    try {
+      expect(tip.classList.contains("docked")).toBe(true);
+      const link = tip.querySelector("i");
+      if (!link) throw new Error("Expected link line");
+      expect(link.textContent).toBe("↓ Section");
+      link.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      expect(onPart).toHaveBeenCalledTimes(1);
+      expect(onPart).toHaveBeenCalledWith(tip.querySelector("b")?.textContent);
+      expect(tip.classList.contains("docked")).toBe(false);
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("undocks the tip when a mouse moves after a touch tap", () => {
+    const onPart = vi.fn(() => true);
+    const { handle, canvas, tip, y } = mountAndPin(onPart);
+    try {
+      expect(tip.classList.contains("docked")).toBe(true);
+      canvas.dispatchEvent(
+        new PointerEvent("pointermove", { clientX: 320, clientY: y, pointerType: "mouse" }),
+      );
+      harness.drainFrames(200);
+      // Undocked, the link line goes back to `pointer-events: none` and stops blocking the canvas.
+      expect(tip.classList.contains("docked")).toBe(false);
     } finally {
       handle.dispose();
     }

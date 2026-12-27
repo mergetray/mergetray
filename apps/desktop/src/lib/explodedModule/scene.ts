@@ -1066,10 +1066,29 @@ export function mountExplodedModule(
       return;
     }
     lastTap = { x, y, at };
-    pinned = prog < 0.97 ? null : partNear(x, y);
+    const part = prog < 0.97 ? null : partNear(x, y);
+    // Tapping the named part again goes where it links, like a click.
+    if (part !== null && part === pinned && follow(part)) return;
+    pinned = part;
     if (pinned) dockTip(true);
     requestFrame();
   }
+  /** Goes where a named part links. If it went, the part is let go and the tip undocked. */
+  function follow(part: Pickable) {
+    if (onPart?.(part.info[0]) !== true) return false;
+    pinned = null;
+    lastTap = null;
+    dockTip(false);
+    requestFrame();
+    return true;
+  }
+  // Docked under the drawing, the tip's link line can be tapped too.
+  const onTipLink = (event: MouseEvent) => {
+    event.stopPropagation();
+    const part = pinned ?? hot;
+    if (part) follow(part);
+  };
+  tipLink.addEventListener("click", onTipLink);
   const near = (event: PointerEvent, x: number, y: number, distance: number) =>
     Math.hypot(event.clientX - x, event.clientY - y) < distance;
 
@@ -1218,6 +1237,7 @@ export function mountExplodedModule(
   function dockTip(dock: boolean) {
     if (dock === docked) return;
     docked = dock;
+    tip.classList.toggle("docked", dock);
     Object.assign(
       tip.style,
       dock
@@ -1554,6 +1574,7 @@ export function mountExplodedModule(
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerleave", onLeave);
       canvas.removeEventListener("wheel", onWheel);
+      tipLink.removeEventListener("click", onTipLink);
       controls.dispose();
       for (const geo of [...geometries, guides.geometry]) geo.dispose();
       for (const m of [fillMat, fillHot, ...lineMats]) m.dispose();
