@@ -8,6 +8,7 @@ import type { ActionOutcome } from "../../bindings/ActionOutcome";
 import type { SessionId } from "../../bindings/SessionId";
 import type { SessionProvider } from "../../bindings/SessionProvider";
 import type { VoiceEvent } from "../../bindings/VoiceEvent";
+import type { Chime } from "./chimes";
 import { decide } from "./interruption";
 import { VoicePlayer } from "./player";
 import {
@@ -75,10 +76,19 @@ export interface VoiceDependencies extends HearingDependencies {
   prepareAck(words: string): Promise<void>;
   /** They went on talking: drop the early reaction. */
   cancelAck(): Promise<void>;
+  /** Readies the chimes; called from the click that starts voice. */
+  primeChimes(): void;
+  /** Plays the mic's "on" or "off" chime, resolving once it has finished (or was skipped). */
+  chime(which: Chime): Promise<void>;
 }
 
 /** No speech for this long ends the conversation, not counting while he works or talks. */
 export const IDLE_LIMIT_MS = 120_000;
+/** Listening waits this long past the end of the "on" chime, for output and mic latency
+ *  and the encoder's padding, so none of it is heard as speech. */
+export const CHIME_TAIL_MS = 250;
+/** Listening starts by this long after the mic opens, even if the chime never says it ended. */
+export const CHIME_LIMIT_MS = 3000;
 /** Typing pauses listening for this long after each key press. */
 const TYPING_PAUSE_MS = 1500;
 /** Pressed on their own, these aren't typing. */
@@ -166,8 +176,12 @@ export class VoiceConversation {
   private lastLine = -1;
   private mutedThrough = -1;
   private pausedUntil = 0;
+  /** Listening waits for the "on" chime until then; kept apart so typing can't shorten it. */
+  private chimeUntil = 0;
   private lastSpeech = 0;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
+  /** The "on" chime played this run, so ending it plays "off". */
+  private chimedOn = false;
   /** Transcriptions go one at a time, in order. */
   private queue: Promise<void> = Promise.resolve();
   /** Bumped on every start and end, so late work from an old run does nothing. */
@@ -269,6 +283,7 @@ export class VoiceConversation {
     const run = ++this.run;
     this.level = 0;
     this.set({ phase: "starting", problem: null });
+    this.deps.primeChimes();
     // The player first, before anything waits, while this is still the click: WebKit only
     // lets audio start from one.
     const player = new VoicePlayer();
@@ -348,6 +363,15 @@ export class VoiceConversation {
       if (performance.now() - this.lastSpeech >= IDLE_LIMIT_MS) this.stop(null);
     }, 5000);
     window.addEventListener("keydown", this.onKey, true);
+    // The mic is live now. Echo cancellation should take the chime out, but it isn't
+    // relied on: listening starts after it has played out, however late it started.
+    this.chimedOn = true;
+    const opened = performance.now();
+    this.chimeUntil = opened + CHIME_LIMIT_MS;
+    void this.deps.chime("on").finally(() => {
+      if (run !== this.run) return;
+      this.chimeUntil = Math.min(performance.now() + CHIME_TAIL_MS, opened + CHIME_LIMIT_MS);
+    });
     this.set({ phase: this.session?.working === true ? "thinking" : "listening" });
     await this.attach(this.session?.id ?? null);
   }
@@ -365,6 +389,11 @@ export class VoiceConversation {
     this.analyser = null;
     this.player?.close();
     this.player = null;
+    // After his voice stops, so they don't overlap.
+    if (this.chimedOn) {
+      this.chimedOn = false;
+      void this.deps.chime("off");
+    }
     this.turn?.drop();
     this.turn = null;
     this.preroll = [];
@@ -487,7 +516,7 @@ export class VoiceConversation {
         this.commit(ending.turn, ending.durationMs);
       }
     }
-    if (now < this.pausedUntil) return;
+    if (now < this.pausedUntil || now < this.chimeUntil) return;
     if (this.turn === null) {
       this.preroll.push(frame.samples);
       if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
