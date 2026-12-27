@@ -6,6 +6,8 @@ import type { ActionOutcome } from "../../bindings/ActionOutcome";
 import type { HearingEvent } from "../../bindings/HearingEvent";
 import type { VoiceEvent } from "../../bindings/VoiceEvent";
 import {
+  CHIME_LIMIT_MS,
+  CHIME_TAIL_MS,
   IDLE_LIMIT_MS,
   VoiceConversation,
   type VoiceDependencies,
@@ -89,6 +91,7 @@ function core() {
   const actions: Action[] = [];
   const attached: string[] = [];
   const commits: boolean[] = [];
+  const chimes: string[] = [];
   let hearing: (event: HearingEvent) => void = () => undefined;
   let voice: (event: VoiceEvent) => void = () => undefined;
   let release: (() => void) | null = null;
@@ -128,10 +131,16 @@ function core() {
     warm: () => Promise.resolve(),
     prepareAck: () => Promise.resolve(),
     cancelAck: () => Promise.resolve(),
+    primeChimes: () => undefined,
+    chime: (which) => {
+      chimes.push(which);
+      return Promise.resolve();
+    },
   };
   return {
     actions,
     attached,
+    chimes,
     commits,
     deps,
     /** The person says `words`, and pauses until the turn ends and is heard. */
@@ -141,6 +150,9 @@ function core() {
       await frames(1400, 0);
       hearing({ type: "heard", text: words });
       await vi.advanceTimersByTimeAsync(0);
+    },
+    fail(detail: string) {
+      voice({ type: "error", detail });
     },
     speak(seq: number) {
       voice({ type: "audio", seq, pcm: encodePcm(new Float32Array(480)) });
@@ -181,7 +193,8 @@ async function begin(deps: VoiceDependencies, session: VoiceSessionView | null =
   conversation = new VoiceConversation(deps);
   conversation.update(session);
   await conversation.start();
-  // The first frame teaches it the room.
+  // Past the chime; then the first frame teaches it the room.
+  await frames(CHIME_TAIL_MS, 0);
   await frames(FRAME_MS, 0);
   return conversation;
 }
@@ -376,4 +389,77 @@ it("listens to a chat voice starts at once, and only once", async () => {
   talk.update(view({ id: "new", working: true }));
   await dingus.load();
   expect(dingus.attached).toEqual(["new"]);
+});
+
+describe("chimes", () => {
+  it("chimes on once the mic is live, and off when it ends", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    expect(dingus.chimes).toEqual(["on"]);
+    talk.stop();
+    expect(dingus.chimes).toEqual(["on", "off"]);
+    talk.stop();
+    expect(dingus.chimes).toEqual(["on", "off"]);
+  });
+
+  it("doesn't hear its own chime, however late it plays", async () => {
+    const dingus = core();
+    let ended: () => void = () => undefined;
+    const talk = new VoiceConversation({
+      ...dingus.deps,
+      chime: () =>
+        new Promise<void>((resolve) => {
+          ended = resolve;
+        }),
+    });
+    conversation = talk;
+    talk.update(view());
+    await talk.start();
+    // The chime started late and is still playing.
+    await frames(1000, LOUD);
+    expect(talk.getSnapshot().phase).toBe("listening");
+    ended();
+    await frames(CHIME_TAIL_MS - FRAME_MS, LOUD);
+    expect(talk.getSnapshot().phase).toBe("listening");
+    // Then it listens: the first frame after teaches it the room.
+    await frames(2 * FRAME_MS, 0);
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+  });
+
+  it("listens anyway when the chime never says it ended", async () => {
+    const dingus = core();
+    const talk = new VoiceConversation({
+      ...dingus.deps,
+      chime: () => new Promise<void>(() => undefined),
+    });
+    conversation = talk;
+    talk.update(view());
+    await talk.start();
+    await frames(CHIME_LIMIT_MS, 0);
+    await frames(FRAME_MS, 0);
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+  });
+
+  it("chimes off on Esc, the timeout, and an error", async () => {
+    const dingus = core();
+    await begin(dingus.deps);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await begin(dingus.deps);
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS + 10_000);
+    const talk = await begin(dingus.deps);
+    dingus.fail("The speech service is down.");
+    expect(talk.active).toBe(false);
+    expect(dingus.chimes).toEqual(["on", "off", "on", "off", "on", "off"]);
+  });
+
+  it("stays quiet when the mic never came on", async () => {
+    const dingus = core();
+    const talk = new VoiceConversation({ ...dingus.deps, hasKey: () => Promise.resolve(false) });
+    conversation = talk;
+    await talk.start();
+    expect(talk.getSnapshot().problem).toEqual({ kind: "no_key" });
+    expect(dingus.chimes).toEqual([]);
+  });
 });
