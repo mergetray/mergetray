@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crate::actions::{Action, Actor};
+use crate::actions::{Action, ActionOutcome, Actor};
 use crate::db;
 use crate::error::CoreError;
 use crate::events::{Event, EventPayload};
@@ -83,6 +83,24 @@ impl NamingQueue {
 }
 
 impl Core {
+    /// Queues a short generated title for a session a person started by typing
+    /// `prompt`, to replace its first line once the session is under way. Files
+    /// sent with no text leave nothing to name, and a message that went into an
+    /// existing session leaves that session's title alone.
+    pub(crate) fn queue_typed_session_name(
+        &self,
+        actor: Actor,
+        prompt: &str,
+        outcome: &ActionOutcome,
+    ) {
+        if actor == Actor::Human
+            && !prompt.trim().is_empty()
+            && let ActionOutcome::SessionStarted { session, .. } = outcome
+        {
+            self.naming.push_session(session.id, prompt, &session.title);
+        }
+    }
+
     /// Generates titles for the streams and sessions waiting for one. Returns
     /// how many it settled, named or not. Does nothing once shutdown has begun.
     pub fn name_pending(&self) -> usize {

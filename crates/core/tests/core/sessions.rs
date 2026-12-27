@@ -1683,6 +1683,141 @@ fn a_typed_session_starts_at_once_and_is_named_afterwards() {
     assert_eq!(h.core.name_pending(), 0);
 }
 
+fn start_planning(h: &Harness, stream: StreamId, prompt: &str) -> ActionOutcome {
+    start_planning_with_files(h, stream, prompt, Vec::new())
+}
+
+fn start_planning_with_files(
+    h: &Harness,
+    stream: StreamId,
+    prompt: &str,
+    files: Vec<String>,
+) -> ActionOutcome {
+    h.dispatch(Action::StartPlanning {
+        approval_level: None,
+        stream_id: stream,
+        provider: SessionProvider::Codex,
+        model: None,
+        effort: None,
+        prompt: prompt.to_owned(),
+        files,
+    })
+    .unwrap()
+}
+
+/// The text of every turn the fake Codex has been sent, by thread.
+fn fake_codex_turn_texts() -> Vec<(String, String)> {
+    let dir = fake_state_dir("mergetray-fake-codex");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let thread = name.strip_suffix(".turn.json")?.to_owned();
+            let params: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
+            let text = params
+                .get("input")?
+                .as_array()?
+                .iter()
+                .filter_map(|input| input.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some((thread, text))
+        })
+        .collect()
+}
+
+#[test]
+fn a_typed_planning_session_is_named_afterwards() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    // The fake's state folder outlives the test, so the message is unique.
+    let message = format!("reply Investigate planned checkout\nMore detail for {stream}");
+    let ActionOutcome::SessionStarted { session, .. } = start_planning(&h, stream, &message) else {
+        panic!("expected a session");
+    };
+    assert_eq!(session.title, "reply Investigate planned checkout");
+
+    assert_eq!(h.core.name_pending(), 1);
+    assert_eq!(
+        session_title(&h, session.id),
+        "Investigate planned checkout"
+    );
+    assert!(h.detail(stream).events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::SessionNamed { session_id, title }
+            if *session_id == session.id && title == "Investigate planned checkout"
+    )));
+    // The namer reads what the person typed, not the planning instructions.
+    let naming: Vec<String> = fake_codex_turn_texts()
+        .into_iter()
+        .filter(|(thread, text)| *thread != session.provider_thread_id && text.contains(&message))
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(naming, [message]);
+}
+
+#[test]
+fn a_planning_session_without_a_message_is_not_named() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    let ActionOutcome::SessionStarted { session, .. } = start_planning(&h, stream, "  ") else {
+        panic!("expected a session");
+    };
+    assert_eq!(h.core.name_pending(), 0);
+    assert_eq!(session_title(&h, session.id), session.title);
+}
+
+#[test]
+fn a_planning_session_with_only_files_is_not_named() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("notes.txt");
+    std::fs::write(&file, b"notes").unwrap();
+    // The prompt opens with "Work on Checkout", which isn't typed text.
+    let ActionOutcome::SessionStarted { session, .. } =
+        start_planning_with_files(&h, stream, "  ", vec![file.to_string_lossy().into_owned()])
+    else {
+        panic!("expected a session");
+    };
+    assert_eq!(session.title, "Work on Checkout");
+    assert_eq!(h.core.name_pending(), 0);
+    assert_eq!(session_title(&h, session.id), "Work on Checkout");
+}
+
+#[test]
+fn a_planning_message_continuing_a_session_keeps_its_title() {
+    use mergetray_core::settings::{SessionAction, SessionReuse};
+
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let mut settings = h.core.settings().unwrap();
+    settings.session_reuse = vec![SessionReuse {
+        repository_id: Some(fixture.repository),
+        action: SessionAction::StreamWork,
+    }];
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+    let stream = h.create("Checkout", Some(fixture.repository), None);
+    let (chat, _) = h.start_session(stream, "reply Hello there").unwrap();
+    assert_eq!(h.core.name_pending(), 1);
+    let named = session_title(&h, chat.id);
+    let _idle = h.wait_for_state(chat.id, SessionState::Idle);
+
+    let outcome = start_planning(&h, stream, "reply Investigate reused checkout");
+    assert!(
+        matches!(&outcome, ActionOutcome::SessionUpdated { session, .. } if session.id == chat.id),
+        "{outcome:?}"
+    );
+    assert_eq!(h.core.name_pending(), 0);
+    assert_eq!(session_title(&h, chat.id), named);
+}
+
 #[test]
 fn a_session_started_with_only_files_is_not_named() {
     let h = harness();
