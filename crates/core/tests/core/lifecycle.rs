@@ -374,7 +374,7 @@ fn a_stack_under_a_done_build_archives_the_issue_when_it_closes() {
             number: Some(base_number),
         })
         .unwrap();
-    let stacked = h.create("Stacked", Some(fixture.repository), Some(base));
+    let stacked = h.create("Stacked", Some(fixture.repository), None);
     let stacked_number =
         h.github
             .add_pull_request("feat/stacked", "feat/base", "Stacked PR", false);
@@ -382,6 +382,13 @@ fn a_stack_under_a_done_build_archives_the_issue_when_it_closes() {
         .dispatch(Action::AttachPullRequest {
             stream_id: stacked,
             number: Some(stacked_number),
+        })
+        .unwrap();
+    // The relation is classified when the stream is moved under the base.
+    let _moved = h
+        .dispatch(Action::SetParent {
+            stream_ids: vec![stacked],
+            parent_id: Some(base),
         })
         .unwrap();
     assert_eq!(

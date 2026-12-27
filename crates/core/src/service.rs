@@ -715,30 +715,7 @@ impl Core {
             }
         }
         if let (Ok(_), Some(stream_id)) = (&result, done) {
-            let (retire_actor, retire_device_id) = if matches!(actor, Actor::Agent { .. }) {
-                (Actor::Automation, None)
-            } else {
-                (actor, actor_device_id)
-            };
-            if let Some(detail) = self.retire_when_done(retire_actor, retire_device_id, stream_id) {
-                if let Actor::Agent { session_id } = actor
-                    && self
-                        .lock()
-                        .ok()
-                        .and_then(|conn| {
-                            crate::sessions::store::load_session(&conn, session_id)
-                                .ok()
-                                .flatten()
-                        })
-                        .is_some_and(|session| session.stream_id == stream_id)
-                {
-                    self.defer_retirement(stream_id, session_id);
-                }
-                tracing::info!(%stream_id, %detail, "done stream worktree retained");
-            }
-            if was_open {
-                self.close_finished_issue(stream_id);
-            }
+            self.after_close(actor, actor_device_id, stream_id, was_open);
         }
         if matches!(actor, Actor::Agent { .. })
             && matches!(
@@ -760,6 +737,42 @@ impl Core {
             self.runner_signal.notify();
         }
         result
+    }
+
+    /// Follows a successful close of `stream_id`: retires its worktree when
+    /// that loses nothing and, when it really moved to Done, archives the
+    /// Issue parent it finished.
+    fn after_close(
+        &self,
+        actor: Actor,
+        actor_device_id: Option<DeviceId>,
+        stream_id: StreamId,
+        was_open: bool,
+    ) {
+        let (retire_actor, retire_device_id) = if matches!(actor, Actor::Agent { .. }) {
+            (Actor::Automation, None)
+        } else {
+            (actor, actor_device_id)
+        };
+        if let Some(detail) = self.retire_when_done(retire_actor, retire_device_id, stream_id) {
+            if let Actor::Agent { session_id } = actor
+                && self
+                    .lock()
+                    .ok()
+                    .and_then(|conn| {
+                        crate::sessions::store::load_session(&conn, session_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some_and(|session| session.stream_id == stream_id)
+            {
+                self.defer_retirement(stream_id, session_id);
+            }
+            tracing::info!(%stream_id, %detail, "done stream worktree retained");
+        }
+        if was_open {
+            self.close_finished_issue(stream_id);
+        }
     }
 
     #[expect(
