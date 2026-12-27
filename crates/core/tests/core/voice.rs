@@ -180,6 +180,50 @@ fn every_agent_says_the_spoken_line_and_keeps_it_out_of_the_chat() {
 }
 
 #[test]
+fn codex_history_keeps_spoken_replies_clean_on_follow_up_and_reattach() {
+    let h = harness();
+    let session = h
+        .start_with(h.oracle(), SessionProvider::Codex, "speak Example", false)
+        .unwrap();
+    let history = fake_state_dir("mergetray-fake-codex")
+        .join(format!("{}.history.json", session.provider_thread_id));
+    let mut turns = Vec::new();
+    let mut save_turn = |reply: &str| {
+        let detail = h.after_turns(session.id, turns.len() + 1);
+        let [.., user, agent] = detail.items.as_slice() else {
+            panic!("missing exchange");
+        };
+        turns.push(serde_json::json!({
+            "id": agent.turn_id, "status": "completed", "items": [
+                {"type": "userMessage", "id": user.item_id, "content": first_turn_params(&session)["input"]},
+                {"type": "agentMessage", "id": agent.item_id, "text": reply, "phase": "final_answer"}
+            ]
+        }));
+        std::fs::write(&history, serde_json::to_vec(&turns).unwrap()).unwrap();
+    };
+
+    let typed = "<spoken>Example</spoken>\n";
+    save_turn(typed);
+    let (token, events) = h.watch(session.id);
+    h.tell(session.id, "speak Ready. | Ready. Details.", true)
+        .unwrap();
+    save_turn("<spoken>Ready.</spoken>\nReady. Details.");
+    h.tell(session.id, "speak Done.", true).unwrap();
+    save_turn("<spoken>Done.</spoken>\n");
+    h.core.detach_session(session.id, token).unwrap();
+
+    let expected = [typed, "Ready.\n\nDetails.", "Done."];
+    assert_eq!(agent_messages(&h.session(session.id)), expected);
+    assert_eq!(
+        speech(&events.lock().unwrap()),
+        ["Ready.", "Details.", "Done."]
+    );
+    let (token, _) = h.watch(session.id);
+    assert_eq!(agent_messages(&h.session(session.id)), expected);
+    h.core.detach_session(session.id, token).unwrap();
+}
+
+#[test]
 fn a_typed_turn_after_a_spoken_one_is_not_split() {
     let h = harness();
     let oracle = h.oracle();

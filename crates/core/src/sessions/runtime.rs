@@ -190,7 +190,7 @@ impl SessionRuntime {
     /// Import provider observations without replaying historical completion events.
     pub(crate) fn import_codex_history(
         &self,
-        session_id: SessionId,
+        session: &Session,
         response: &Value,
     ) -> Result<(), CoreError> {
         let Some(turns) = response.pointer("/thread/turns").and_then(Value::as_array) else {
@@ -198,6 +198,8 @@ impl SessionRuntime {
         };
         let mut conn = lock(&self.conn)?;
         let tx = conn.transaction()?;
+        let session_id = session.id;
+        let oracle = db::is_oracle_stream(&tx, session.stream_id)?;
         let now = self.clock.now();
         for turn in turns {
             let Some(turn_id) = turn.get("id").and_then(Value::as_str) else {
@@ -210,19 +212,26 @@ impl SessionRuntime {
                     store::record_turn_finished(&tx, session_id, turn_id, status, None, now)?;
             }
             if let Some(entries) = turn.get("items").and_then(Value::as_array) {
-                for entry in entries {
-                    if let Some((item_id, item)) = items::normalize(entry) {
-                        store::upsert_item(
-                            &tx,
-                            session_id,
-                            &SessionItemRecord {
-                                item_id,
-                                turn_id: turn_id.to_owned(),
-                                item,
-                                completed_at: now,
-                            },
-                        )?;
+                // A spoken steer also makes the rest of its turn spoken.
+                let mut spoken = false;
+                for (item_id, mut item) in entries.iter().filter_map(items::normalize) {
+                    if oracle && let super::SessionItem::UserMessage { text } = &item {
+                        spoken |= crate::voice::note::strip(text).len() != text.len();
+                    } else if spoken
+                        && let super::SessionItem::AgentMessage { text, .. } = &mut item
+                    {
+                        let _speech = format_spoken_reply(text);
                     }
+                    store::upsert_item(
+                        &tx,
+                        session_id,
+                        &SessionItemRecord {
+                            item_id,
+                            turn_id: turn_id.to_owned(),
+                            item,
+                            completed_at: now,
+                        },
+                    )?;
                 }
             }
         }
@@ -805,17 +814,7 @@ impl SessionRuntime {
         };
         let _previous = voices.insert(key, ItemVoice::Said);
         drop(voices);
-        let (line, rest) = crate::voice::spoken::split_message(text);
-        // A reply that repeats its spoken line shows and is read once.
-        let rest = line.as_deref().map_or_else(
-            || rest.clone(),
-            |line| crate::voice::spoken::without_repeats(line, &rest),
-        );
-        *text = match &line {
-            Some(line) if !rest.is_empty() => format!("{line}\n\n{rest}"),
-            Some(line) => line.clone(),
-            None => rest.clone(),
-        };
+        let (line, rest) = format_spoken_reply(text);
         if reported_again {
             return;
         }
@@ -1401,6 +1400,21 @@ impl SessionRuntime {
         }
         Ok(())
     }
+}
+
+/// Keep the same text on completion and history import. Only live replies
+/// need the spoken line and the rest separately for playback.
+fn format_spoken_reply(text: &mut String) -> (Option<String>, String) {
+    let (line, mut rest) = crate::voice::spoken::split_message(text);
+    if let Some(line) = &line {
+        rest = crate::voice::spoken::without_repeats(line, &rest);
+    }
+    *text = match &line {
+        Some(line) if !rest.is_empty() => format!("{line}\n\n{rest}"),
+        Some(line) => line.clone(),
+        None => rest.clone(),
+    };
+    (line, rest)
 }
 
 fn working_codex_sessions(conn: &Connection) -> Result<Vec<SessionId>, CoreError> {
