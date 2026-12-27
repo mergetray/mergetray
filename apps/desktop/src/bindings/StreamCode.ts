@@ -21,4 +21,8 @@ untrackedFiles: number, files: Array<CodeFile>, excludedPaths: Array<string>,
 /**
  * For the last-turn lens: the turn the files came from.
  */
-lastTurn: CodeTurn | null, reviews: Array<CodeReview>, openComments: number, unlistedComments: Array<CodeComment>, };
+lastTurn: CodeTurn | null, reviews: Array<CodeReview>, openComments: number, unlistedComments: Array<CodeComment>, 
+/**
+ * A git merge, rebase, cherry-pick, revert, sequencer, or bisect is in progress.
+ */
+operationInProgress: boolean, };

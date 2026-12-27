@@ -547,6 +547,28 @@ impl Git {
             .to_owned())
     }
 
+    /// Whether `ancestor` is an ancestor of (or the same commit as) `descendant`.
+    pub fn is_ancestor(
+        &self,
+        repo: &Path,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, ToolError> {
+        let ancestor = check_ref_arg(ancestor, "revision")?;
+        let descendant = check_ref_arg(descendant, "revision")?;
+        let output = self.lookup(
+            repo,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "--end-of-options",
+                ancestor,
+                descendant,
+            ],
+        )?;
+        Ok(output.success)
+    }
+
     /// Forgets worktrees whose directories no longer exist.
     pub fn prune_worktrees(&self, repo: &Path) -> Result<(), ToolError> {
         let _output = self.in_repo(repo).args(["worktree", "prune"]).run()?;
@@ -629,11 +651,17 @@ impl Git {
         Ok(files.split('\0').any(|file| file.starts_with("160000 ")))
     }
 
-    /// A clean index can still have unfinished work, including an autostash
-    /// stored only in this worktree's private git directory.
-    pub fn has_operation_in_progress(&self, worktree: &Path) -> Result<bool, ToolError> {
-        let git_dir = self.stdout(worktree, &["rev-parse", "--absolute-git-dir"])?;
-        Ok([
+    /// The worktree's own git directory.
+    pub fn git_dir(&self, worktree: &Path) -> Result<PathBuf, ToolError> {
+        self.stdout(worktree, &["rev-parse", "--absolute-git-dir"])
+            .map(PathBuf::from)
+    }
+
+    /// Whether the given git directory has an unfinished merge, rebase,
+    /// cherry-pick, revert, sequencer, or bisect operation.
+    #[must_use]
+    pub fn git_dir_has_operation_in_progress(git_dir: &Path) -> bool {
+        [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
@@ -643,7 +671,14 @@ impl Git {
             "BISECT_LOG",
         ]
         .iter()
-        .any(|name| Path::new(&git_dir).join(name).exists()))
+        .any(|name| git_dir.join(name).exists())
+    }
+
+    /// A clean index can still have unfinished work, including an autostash
+    /// stored only in this worktree's private git directory.
+    pub fn has_operation_in_progress(&self, worktree: &Path) -> Result<bool, ToolError> {
+        let git_dir = self.git_dir(worktree)?;
+        Ok(Self::git_dir_has_operation_in_progress(&git_dir))
     }
 
     /// `git rev-list --count` with the given arguments.

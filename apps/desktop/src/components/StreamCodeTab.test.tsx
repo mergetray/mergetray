@@ -65,6 +65,7 @@ const code: StreamCode = {
   reviews: [],
   openComments: 2,
   unlistedComments: [],
+  operationInProgress: false,
   excludedPaths: ["generated.txt"],
   files: [
     {
@@ -186,6 +187,7 @@ async function typeText(field: HTMLTextAreaElement | HTMLInputElement, text: str
 beforeEach(async () => {
   code.files = originalFiles;
   code.unlistedComments = [];
+  code.operationInProgress = false;
   localStorage.clear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("IntersectionObserver", undefined);
@@ -447,4 +449,49 @@ it("renders CodeRabbit review comments as cleaned Markdown in open and collapsed
   expect(collapsedSummary?.textContent).not.toContain("<picture");
   expect(collapsedSummary?.textContent).toContain("Minor");
   expect(collapsedSummary?.textContent).toContain("Return scan_after");
+});
+
+it("suppresses live typing animation in the Code tab while a git operation is in progress", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: false }));
+  const targetFile = code.files[1];
+  if (targetFile === undefined) throw new Error("Missing a.ts fixture");
+  const live = {
+    now: 1100,
+    edits: [
+      {
+        key: "worktree:1000\na.ts",
+        sessionId: null,
+        path: "a.ts",
+        status: "completed" as const,
+        itemId: null,
+        before: null,
+        after: targetFile,
+        lines: targetFile.hunks.flatMap((hunk) => hunk.lines),
+        settled: new Set<number>(),
+        typeFrom: 1000,
+        typeFor: 1000,
+      },
+    ],
+  };
+
+  code.operationInProgress = false;
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={detail} onOpenSession={() => undefined} live={live} />
+      </QueryClientProvider>,
+    );
+  });
+  expect(host.querySelector('[aria-label="Writing a.ts"]')).not.toBeNull();
+
+  code.operationInProgress = true;
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={detail} onOpenSession={() => undefined} live={live} />
+      </QueryClientProvider>,
+    );
+  });
+  expect(host.querySelector('[aria-label="Writing a.ts"]')).toBeNull();
+  expect(host.querySelector('[aria-label="Diff for a.ts"]')).not.toBeNull();
 });

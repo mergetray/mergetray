@@ -120,6 +120,7 @@ function realCode(
     unlistedComments: comments.filter(
       (comment) => !shown.some((file) => file.path === comment.path),
     ),
+    operationInProgress: false,
   };
 }
 
@@ -243,6 +244,7 @@ export function mockCode(
     reviews: mockReviews(environment.streamId),
     openComments: 0,
     unlistedComments: [],
+    operationInProgress: false,
     lastTurn:
       scope.type === "last_turn" && session !== null
         ? {

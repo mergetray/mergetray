@@ -156,6 +156,7 @@ beforeEach(() => {
       thread("declined", "wont_fix", "Old clients need it.", "resolve"),
       thread("no-reason", "wont_fix", null, "needs_wont_fix_note"),
     ],
+    operationInProgress: false,
   };
   host = document.createElement("div");
   document.body.append(host);
