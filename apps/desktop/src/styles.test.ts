@@ -231,6 +231,29 @@ describe("styles.css design-system invariants", () => {
     });
   }
 
+  // Chart series fills (Plasma stops and "Other") are graphics, so they need
+  // 3:1 against the card (WCAG 1.4.11), and a checked legend box's check
+  // needs 3:1 against each fill.
+  const chartFills = ["plasma-1", "plasma-2", "plasma-3", "plasma-4", "plasma-5", "series-other"];
+  for (const [themeName, tokens] of [
+    ["light", light],
+    ["dark", dark],
+  ] as const) {
+    it(`keeps chart series fills and checks at >= 3:1 in ${themeName}`, () => {
+      const surface = resolveColorToken(tokens, "surface");
+      const check = resolveColorToken(tokens, "series-check");
+      const failures: string[] = [];
+      for (const name of chartFills) {
+        const fill = resolveColorToken(tokens, name);
+        const onCard = contrastRatio(fill, surface);
+        const checkOnFill = contrastRatio(check, fill);
+        if (onCard < 3) failures.push(`--${name} on surface = ${onCard.toFixed(2)}:1`);
+        if (checkOnFill < 3) failures.push(`check on --${name} = ${checkOnFill.toFixed(2)}:1`);
+      }
+      expect(failures).toEqual([]);
+    });
+  }
+
   it("merges multiple theme blocks, expands 3-digit hex, resolves var() aliases, and rejects unsupported formats", () => {
     const sample = `
       :root { --surface: #fff; --text: #111; }

@@ -59,6 +59,18 @@ export const ChevronIcon = (props: IconProps) => (
     <path d="M6 4l4 4-4 4" />
   </Icon>
 );
+/** A chart drawn as a line. */
+export const LineChartIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M2 12l4-4.5 3 2.5 5-6" />
+  </Icon>
+);
+/** A chart drawn as bars. */
+export const BarChartIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M3.5 13V8.5M8 13V4M12.5 13V9.5" />
+  </Icon>
+);
 export const FolderIcon = (props: IconProps) => (
   <Icon {...props}>
     <path d="M2 4.5A1.5 1.5 0 013.5 3h2.6l1.4 1.5h5A1.5 1.5 0 0114 6v5.5a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 11.5z" />
@@ -304,6 +316,17 @@ export const PlayIcon = (props: IconProps) => (
 export const ArrowDownIcon = (props: IconProps) => (
   <Icon {...props}>
     <path d="M8 3v10M4 9l4 4 4-4" />
+  </Icon>
+);
+export const ArrowUpIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M8 13V3M4 7l4-4 4 4" />
+  </Icon>
+);
+/** No change: a level dash, to sit where an up or down arrow would. */
+export const FlatIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M4 8h8" />
   </Icon>
 );
 

@@ -2,11 +2,21 @@
 import type { Insight } from "./Insight";
 import type { MetricsBucket } from "./MetricsBucket";
 import type { MetricsFlow } from "./MetricsFlow";
+import type { MetricsGrain } from "./MetricsGrain";
 import type { ModelUsage } from "./ModelUsage";
 import type { PeriodTotals } from "./PeriodTotals";
 import type { Timestamp } from "./Timestamp";
 
-export type Metrics = { start: Timestamp, end: Timestamp, bucketDays: number, 
+export type Metrics = { 
+/**
+ * The selected period: exactly `days` days, ending at the person's next
+ * midnight. Totals, comparisons, flow and insights cover only this.
+ */
+start: Timestamp, end: Timestamp, 
+/**
+ * How `series` is divided: the query's grain, or the default for its days.
+ */
+grain: MetricsGrain, 
 /**
  * Wall-clock time covered by at least one recorded turn, including ongoing
  * turns and waits for approval or input. Overlapping turns count once.
@@ -21,7 +31,9 @@ elapsedTime: number, current: PeriodTotals,
  */
 previous: PeriodTotals, 
 /**
- * Oldest first.
+ * Oldest first. The first bucket is whole, so it can start before
+ * `start`: weeks round back to whole weeks, months and quarters to the
+ * first of the month or quarter.
  */
 series: Array<MetricsBucket>, 
 /**

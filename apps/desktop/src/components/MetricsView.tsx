@@ -5,43 +5,75 @@ import { apiErrorOf } from "../api";
 import { useMetrics } from "../api/queries";
 import type { Insight } from "../bindings/Insight";
 import type { Metrics } from "../bindings/Metrics";
-import type { MetricsBucket } from "../bindings/MetricsBucket";
+import type { MetricsGrain } from "../bindings/MetricsGrain";
 import type { ModelUsage } from "../bindings/ModelUsage";
 import {
-  bucketLabel,
+  chartModels,
   countChange,
   durationChange,
   formatCount,
   formatDuration,
+  grainFor,
+  grainsFor,
+  insightParts,
   modelKey,
   modelSeries,
   percent,
+  scaleColors,
+  SERIES_CHECK,
+  seriesColors,
   seriesKeyOf,
+  type Change,
   type ModelSeries,
 } from "../lib/metrics";
 import { readStored, writeStored } from "../lib/storage";
 import { ErrorNotice } from "./ErrorNotice";
+import { ArrowDownIcon, ArrowUpIcon, CheckIcon, FlatIcon, LightbulbIcon } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";
+import { Select } from "./Select";
+import { ChartLegendGroup, TimeSeriesChart } from "./TimeSeriesChart";
 import { useScrolledHead } from "./useScrolledHead";
 
+/** Rolling periods ending today, named exactly: "Year" read as year-to-date. */
 const RANGES = [
-  { days: 7, label: "7 days" },
-  { days: 30, label: "30 days" },
-  { days: 90, label: "90 days" },
-  { days: 365, label: "Year" },
+  { days: 7, label: "Last 7 days" },
+  { days: 30, label: "Last 30 days" },
+  { days: 90, label: "Last 90 days" },
+  { days: 365, label: "Last 365 days" },
 ] as const;
 
+const GRAIN_LABELS: Record<MetricsGrain, string> = {
+  day: "By day",
+  week: "By week",
+  month: "By month",
+  quarter: "By quarter",
+};
+
+function isGrain(value: string | null): value is MetricsGrain {
+  return value !== null && Object.hasOwn(GRAIN_LABELS, value);
+}
+
 const RANGE_KEY = "mergetray.metricsDays";
+const GRAIN_KEY = "mergetray.metricsGrain";
 
 function loadDays(): number {
   const stored = Number(readStored(RANGE_KEY));
   return RANGES.some((range) => range.days === stored) ? stored : 30;
 }
 
+/** The grain the person picked, or null to follow the period. */
+function loadGrain(): MetricsGrain | null {
+  const stored = readStored(GRAIN_KEY);
+  return isGrain(stored) ? stored : null;
+}
+
 /** How work moved over a period and what the agents used. */
 export function MetricsView({ chrome = null }: { chrome?: ReactNode }) {
   const [days, setDays] = useState(loadDays);
-  const metrics = useMetrics(days);
+  const [chosenGrain, setChosenGrain] = useState(loadGrain);
+  const grains = grainsFor(days);
+  const grain = grainFor(days, chosenGrain);
+  const metrics = useMetrics(days, grain);
   const head = useScrolledHead();
 
   return (
@@ -52,15 +84,29 @@ export function MetricsView({ chrome = null }: { chrome?: ReactNode }) {
             {chrome}
             <h1 className="stream-title">Metrics</h1>
           </div>
-          <SegmentedControl
-            label="Period"
-            value={days}
-            options={RANGES.map((range) => ({ value: range.days, label: range.label }))}
-            onChange={(next) => {
-              setDays(next);
-              writeStored(RANGE_KEY, String(next));
-            }}
-          />
+          <div className="metrics-header-controls">
+            <Select
+              label="Period"
+              value={String(days)}
+              options={RANGES.map((range) => ({ value: String(range.days), label: range.label }))}
+              onChange={(next) => {
+                setDays(Number(next));
+                writeStored(RANGE_KEY, next);
+              }}
+            />
+            <Select
+              label="Show by"
+              value={grain}
+              options={grains.map((value) => ({ value, label: GRAIN_LABELS[value] }))}
+              // 7 days only go by day: a week would be a single bar.
+              disabled={grains.length < 2}
+              onChange={(next) => {
+                if (!isGrain(next)) return;
+                setChosenGrain(next);
+                writeStored(GRAIN_KEY, next);
+              }}
+            />
+          </div>
         </header>
       </div>
       {metrics.error !== null && <ErrorNotice error={apiErrorOf(metrics.error)} />}
@@ -81,24 +127,11 @@ export function MetricsView({ chrome = null }: { chrome?: ReactNode }) {
               tone="improve"
             />
           </div>
-          <section className="metrics-card">
-            <h2>Time with an agent running</h2>
-            <p className="text-[var(--text-muted)]">
-              {metrics.data.bucketDays === 1 ? "By day." : "By week."} At least one turn running,
-              including waits. Today counts only elapsed time. Hover or focus a bar for its
-              percentage.
-            </p>
-            <BarChart
-              series={[AGENT_ACTIVITY]}
-              buckets={metrics.data.series}
-              bucketDays={metrics.data.bucketDays}
-              maximum={100}
-              height={192}
-              summary={percent(metrics.data.agentRunningTime, metrics.data.elapsedTime)}
-            />
-          </section>
-          <Output metrics={metrics.data} />
-          <Models metrics={metrics.data} />
+          <ChartLegendGroup>
+            <AgentRunning metrics={metrics.data} />
+            <Output metrics={metrics.data} />
+            <Models metrics={metrics.data} />
+          </ChartLegendGroup>
         </>
       )}
     </div>
@@ -109,7 +142,6 @@ export function MetricsView({ chrome = null }: { chrome?: ReactNode }) {
 
 function Headline({ metrics }: { metrics: Metrics }) {
   const { current, previous } = metrics;
-  const time = durationChange(current.medianTimeToFinish, previous.medianTimeToFinish);
   return (
     <section className="metrics-tiles" aria-label="Summary">
       <Tile
@@ -127,13 +159,22 @@ function Headline({ metrics }: { metrics: Metrics }) {
         value={
           current.medianTimeToFinish === null ? "—" : formatDuration(current.medianTimeToFinish)
         }
-        change={time && { text: time.text, up: time.faster }}
+        change={durationChange(current.medianTimeToFinish, previous.medianTimeToFinish)}
         note="median, start to done"
       />
       <Tile
         label="Pull requests merged"
         value={String(current.pullRequestsMerged)}
         change={countChange(current.pullRequestsMerged, previous.pullRequestsMerged)}
+      />
+      <Tile
+        label="Time to merge"
+        value={
+          metrics.flow.medianTimeToMerge === null
+            ? "—"
+            : formatDuration(metrics.flow.medianTimeToMerge)
+        }
+        note="median, pull request to merge"
       />
       <Tile
         label="Agent sessions"
@@ -165,6 +206,33 @@ function Headline({ metrics }: { metrics: Metrics }) {
   );
 }
 
+const DIRECTION_ICONS = {
+  up: ArrowUpIcon,
+  down: ArrowDownIcon,
+  flat: FlatIcon,
+} as const;
+
+/** A figure's number, large, with any unit after it set smaller: "2.6" then
+ *  "days", "34" then "%". A value with no leading number ("<1 min", "—")
+ *  stays whole. */
+function TileValue({ value }: { value: string }) {
+  const match = /^([\d.,]+)\s*(\D.*)?$/.exec(value);
+  const number = match?.[1];
+  const unit = match?.[2];
+  return (
+    <strong className="metrics-tile-value">
+      {number === undefined ? (
+        value
+      ) : (
+        <>
+          {number}
+          {unit !== undefined && <span className="metrics-tile-unit">{unit}</span>}
+        </>
+      )}
+    </strong>
+  );
+}
+
 function Tile({
   label,
   value,
@@ -174,19 +242,32 @@ function Tile({
 }: {
   label: string;
   value: string;
-  change?: { text: string; up: boolean | null } | null;
+  change?: Change | null;
   note?: string;
   /** More isn't better or worse (tokens), so the change isn't colored. */
   neutralChange?: boolean;
 }) {
-  let changeClass = "metrics-change";
-  if (change?.up != null && !neutralChange)
-    changeClass += change.up ? " metrics-change-good" : " metrics-change-bad";
+  let tone = "neutral";
+  if (change?.good != null && !neutralChange) tone = change.good ? "good" : "bad";
+  const Arrow = change ? DIRECTION_ICONS[change.direction] : null;
   return (
     <div className="metrics-tile">
       <span className="metrics-tile-label">{label}</span>
-      <strong className="metrics-tile-value">{value}</strong>
-      {change && <span className={changeClass}>{change.text}</span>}
+      <TileValue value={value} />
+      {change && Arrow && (
+        <span className="metrics-tile-change">
+          {/* The badge and its caption are what sighted people read; a
+              screen reader hears the whole comparison once. */}
+          <span className={`metrics-delta metrics-delta-${tone}`} aria-hidden="true">
+            <Arrow />
+            {change.direction === "flat" ? "No change" : change.amount}
+          </span>
+          <span className="metrics-tile-compare" aria-hidden="true">
+            vs. previous period
+          </span>
+          <span className="sr-only">{change.text}</span>
+        </span>
+      )}
       {note !== undefined && <span className="metrics-tile-note">{note}</span>}
     </div>
   );
@@ -205,212 +286,98 @@ function InsightList({
   insights: Insight[];
   tone: "good" | "improve";
 }) {
+  const Icon = tone === "good" ? CheckIcon : LightbulbIcon;
   return (
     <section className={`metrics-card metrics-insights metrics-insights-${tone}`}>
-      <h2>{title}</h2>
+      <header className="metrics-insights-head">
+        <span className="metrics-insights-icon" aria-hidden="true">
+          <Icon />
+        </span>
+        <h2>{title}</h2>
+        {insights.length > 0 && <span className="metrics-insights-count">{insights.length}</span>}
+      </header>
       {insights.length === 0 ? (
-        <p className="text-[var(--text-muted)]">{empty}</p>
+        <p className="metrics-insights-empty">{empty}</p>
       ) : (
         <ul>
-          {insights.map((insight) => (
-            <li key={insight.id}>{insight.text}</li>
-          ))}
+          {insights.map((insight) => {
+            const { lead, rest } = insightParts(insight.text);
+            return (
+              <li key={insight.id}>
+                <span className="metrics-insights-lead">{lead}</span>
+                {rest !== "" && <span className="metrics-insights-rest">{rest}</span>}
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>
   );
 }
 
-// ---- output -----------------------------------------------------------------
+// ---- time series -----------------------------------------------------------
 
-interface Series {
-  title: string;
-  value: (bucket: MetricsBucket) => number;
-  format: (value: number) => string;
-  color?: string;
+function startsOf(metrics: Metrics): number[] {
+  return metrics.series.map((bucket) => bucket.start);
 }
 
-const OUTPUT_SERIES: Series[] = [
-  {
-    title: "Streams finished",
-    value: (b) => b.totals.streamsFinished,
-    format: String,
-    color: "var(--series-1)",
-  },
-  {
-    title: "PRs merged",
-    value: (b) => b.totals.pullRequestsMerged,
-    format: String,
-    color: "var(--series-2)",
-  },
-];
-
-const AGENT_ACTIVITY: Series = {
-  title: "Agent running",
-  value: (bucket) =>
-    bucket.elapsedTime === 0 ? 0 : (bucket.agentRunningTime / bucket.elapsedTime) * 100,
-  format: (value) => percent(value, 100),
-};
-
-function Output({ metrics }: { metrics: Metrics }) {
+function AgentRunning({ metrics }: { metrics: Metrics }) {
   return (
     <section className="metrics-card">
-      <h2>Output</h2>
-      <p className="text-[var(--text-muted)]">
-        {metrics.bucketDays === 1 ? "By day." : "By week."} Hover or focus a pair of bars for its
-        numbers.
-      </p>
-      <BarChart
-        series={OUTPUT_SERIES}
-        buckets={metrics.series}
-        bucketDays={metrics.bucketDays}
-        height={192}
+      <TimeSeriesChart
+        title="Time with an agent running"
+        mode="line"
+        starts={startsOf(metrics)}
+        grain={metrics.grain}
+        format={(value) => percent(value, 100)}
+        yTicks={[0, 25, 50, 75, 100]}
+        series={[
+          {
+            key: "agent-running",
+            name: "Of elapsed time",
+            color: scaleColors(1)[0] ?? "var(--plasma-1)",
+            values: metrics.series.map((bucket) =>
+              bucket.elapsedTime === 0 ? 0 : (bucket.agentRunningTime / bucket.elapsedTime) * 100,
+            ),
+            total: percent(metrics.agentRunningTime, metrics.elapsedTime),
+          },
+        ]}
       />
     </section>
   );
 }
 
-function ChartPlot({
-  ticks,
-  height,
-  axis,
-  children,
-}: {
-  ticks: readonly [top: string, mid: string, bottom: string];
-  height?: number;
-  axis: ReactNode;
-  children: ReactNode;
-}) {
+function Output({ metrics }: { metrics: Metrics }) {
+  const [finished, merged] = scaleColors(2);
   return (
-    <div className="metrics-plot">
-      <div className="metrics-y-axis" aria-hidden="true" style={height ? { height } : undefined}>
-        <span>{ticks[0]}</span>
-        <span>{ticks[1]}</span>
-        <span>{ticks[2]}</span>
-      </div>
-      <div className="metrics-plot-area">
-        <div className="metrics-gridlines" aria-hidden="true">
-          <span className="metrics-gridline" />
-          <span className="metrics-gridline" />
-          <span className="metrics-gridline" />
-        </div>
-        {children}
-      </div>
-      {axis}
-    </div>
-  );
-}
-
-function BarChart({
-  series,
-  buckets,
-  bucketDays,
-  maximum,
-  height,
-  summary,
-}: {
-  series: Series[];
-  buckets: MetricsBucket[];
-  bucketDays: number;
-  maximum?: number;
-  height: number;
-  summary?: string;
-}) {
-  const [hovered, setHovered] = useState<number | null>(null);
-  const rawMax = Math.max(
-    1,
-    ...buckets.flatMap((bucket) => series.map((entry) => entry.value(bucket))),
-  );
-  // Keep integer count charts on an even ceiling so the 50% gridline is a whole number.
-  const max = maximum ?? (rawMax % 2 === 0 ? rawMax : rawMax + 1);
-  const ticks: readonly [string, string, string] =
-    maximum === 100 ? ["100%", "50%", "0%"] : [String(max), String(Math.round(max / 2)), "0"];
-  const shown = hovered === null ? null : buckets[hovered];
-  return (
-    <figure className="metrics-chart">
-      <figcaption>
-        <ul className="metrics-legend metrics-chart-readout">
-          {series.map((entry) => (
-            <li key={entry.title}>
-              {entry.color && (
-                <span className="metrics-swatch" style={{ background: entry.color }} />
-              )}
-              {entry.title}
-              <strong>
-                {shown
-                  ? entry.format(entry.value(shown))
-                  : (summary ??
-                    entry.format(buckets.reduce((sum, bucket) => sum + entry.value(bucket), 0)))}
-              </strong>
-              {!shown && summary !== undefined && <span>of elapsed time</span>}
-            </li>
-          ))}
-          {!shown && summary === undefined && <li>in total</li>}
-        </ul>
-        {shown && (
-          <span className="metrics-chart-readout">{bucketLabel(shown.start, bucketDays)}</span>
-        )}
-      </figcaption>
-      <ChartPlot
-        ticks={ticks}
-        height={height}
-        axis={<ChartAxis buckets={buckets} bucketDays={bucketDays} />}
-      >
-        <div
-          className="metrics-bars"
-          style={{ height }}
-          role="group"
-          aria-label={series.map((entry) => entry.title).join(" and ")}
-          onMouseLeave={() => {
-            setHovered(null);
-          }}
-        >
-          {buckets.map((bucket, index) => (
-            <div
-              key={bucket.start}
-              className={
-                hovered === index ? "metrics-bar-slot metrics-bar-slot-hovered" : "metrics-bar-slot"
-              }
-              tabIndex={0}
-              aria-label={`${bucketLabel(bucket.start, bucketDays)}: ${series.map((entry) => `${entry.title} ${entry.format(entry.value(bucket))}`).join(", ")}`}
-              onFocus={() => {
-                setHovered(index);
-              }}
-              onBlur={() => {
-                setHovered(null);
-              }}
-              onMouseEnter={() => {
-                setHovered(index);
-              }}
-            >
-              {series.map((entry) => (
-                <div
-                  key={entry.title}
-                  className="metrics-bar"
-                  style={{
-                    height: `${String((entry.value(bucket) / max) * 100)}%`,
-                    background: entry.color,
-                  }}
-                />
-              ))}
-            </div>
-          ))}
-        </div>
-      </ChartPlot>
-    </figure>
-  );
-}
-
-/** The first and last bucket labels under a chart. */
-function ChartAxis({ buckets, bucketDays }: { buckets: MetricsBucket[]; bucketDays: number }) {
-  const first = buckets[0];
-  const last = buckets[buckets.length - 1];
-  if (!first || !last) return null;
-  return (
-    <div className="metrics-axis">
-      <span>{bucketLabel(first.start, 1)}</span>
-      <span>{bucketLabel(last.start, bucketDays)}</span>
-    </div>
+    <section className="metrics-card">
+      <TimeSeriesChart
+        title="Output"
+        mode="bar"
+        integer
+        starts={startsOf(metrics)}
+        grain={metrics.grain}
+        format={String}
+        series={[
+          {
+            key: "streams-finished",
+            name: "Streams finished",
+            color: finished ?? "var(--plasma-1)",
+            checkColor: SERIES_CHECK,
+            values: metrics.series.map((bucket) => bucket.totals.streamsFinished),
+            total: String(metrics.current.streamsFinished),
+          },
+          {
+            key: "pull-requests-merged",
+            name: "PRs merged",
+            color: merged ?? "var(--plasma-5)",
+            checkColor: SERIES_CHECK,
+            values: metrics.series.map((bucket) => bucket.totals.pullRequestsMerged),
+            total: String(metrics.current.pullRequestsMerged),
+          },
+        ]}
+      />
+    </section>
   );
 }
 
@@ -450,63 +417,79 @@ function totalsBySeries(
 function Models({ metrics }: { metrics: Metrics }) {
   const { models, tokensSince, start } = metrics;
   const [grouping, setGrouping] = useState("provider");
-  const series = modelSeries(models, grouping === "provider");
-  const tokenShares = totalsBySeries(series, models, totalTokens);
-  const tokenTotal = tokenShares.reduce((sum, value) => sum + value, 0);
-  return (
-    <section className="metrics-card">
-      <h2>Models</h2>
-      <SegmentedControl
-        label="Group model usage"
-        value={grouping}
-        onChange={setGrouping}
-        options={[
-          { value: "provider", label: "Provider" },
-          { value: "model", label: "Model" },
-        ]}
-        size="compact"
-      />
-      {tokensSince === null ? (
-        <p className="text-[var(--text-muted)]">
-          No token counts yet. They&apos;re recorded for sessions from this version on.
-        </p>
-      ) : (
-        tokensSince > start && (
-          <p className="text-[var(--text-muted)]">
-            Token counts start {new Date(tokensSince).toLocaleDateString()}; earlier sessions have
-            none.
-          </p>
-        )
-      )}
-      {models.length === 0 ? (
+  // Series cover every model the chart draws, so none of its tokens go
+  // missing; one used only before the period starts has a total of 0.
+  const drawn = chartModels(models, metrics.series);
+  const series = modelSeries(drawn, grouping === "provider");
+  const colors = seriesColors(series);
+  const stacks = metrics.series.map((bucket) => totalsBySeries(series, bucket.models, totalTokens));
+  // The period's own totals: the series can start before the period does.
+  const totals = totalsBySeries(series, models, totalTokens);
+  const groupingControl = (
+    <SegmentedControl
+      label="Group model usage"
+      value={grouping}
+      onChange={setGrouping}
+      options={[
+        { value: "provider", label: "Provider" },
+        { value: "model", label: "Model" },
+      ]}
+      size="standard"
+    />
+  );
+  let tokenNote: string | null = null;
+  if (tokensSince === null)
+    tokenNote = "No token counts yet. They're recorded for sessions from this version on.";
+  else if (tokensSince > start)
+    tokenNote = `Token counts start ${new Date(tokensSince).toLocaleDateString()}; earlier sessions have none.`;
+
+  if (models.length === 0)
+    return (
+      <section className="metrics-card metrics-models">
+        <h2>Models</h2>
+        {tokenNote !== null && <p className="text-[var(--text-muted)]">{tokenNote}</p>}
         <p className="text-[var(--text-muted)]">No agent sessions in this period.</p>
-      ) : (
-        <>
-          <ul className="metrics-legend metrics-model-legend">
-            {series.map((entry, index) => {
-              const model = models.find((m) => modelKey(m) === entry.key);
-              return (
-                <li key={entry.key}>
-                  <span className={`metrics-swatch metrics-series-${String(entry.slot)}`} />
-                  {entry.name}
-                  {model && (
-                    <span className="text-faint">{SESSION_PROVIDERS[model.provider].name}</span>
-                  )}
-                  <span className="text-[var(--text-muted)]">
-                    {percent(tokenShares[index] ?? 0, tokenTotal)} of tokens
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-          <ModelTokensOverTime metrics={metrics} series={series} />
-          <div className="metrics-splits">
-            {SPLITS.map((split) => (
-              <ShareBar key={split.label} split={split} series={series} models={models} />
-            ))}
-          </div>
-        </>
-      )}
+      </section>
+    );
+
+  return (
+    <section className="metrics-card metrics-models">
+      {/* The chart's header is the card's: "Models", the grouping switch, and
+          a note when token counts don't cover the whole period. */}
+      <TimeSeriesChart
+        title="Models"
+        label="Tokens over time"
+        {...(tokenNote === null ? {} : { description: tokenNote })}
+        controls={groupingControl}
+        mode="stacked"
+        integer
+        starts={startsOf(metrics)}
+        grain={metrics.grain}
+        format={formatCount}
+        series={series.map((entry, index) => {
+          const model = drawn.find((m) => modelKey(m) === entry.key);
+          return {
+            key: entry.key,
+            name: entry.name,
+            color: colors[index] ?? "var(--series-other)",
+            checkColor: SERIES_CHECK,
+            values: stacks.map((stack) => stack[index] ?? 0),
+            total: formatCount(totals[index] ?? 0),
+            ...(model ? { detail: SESSION_PROVIDERS[model.provider].name } : {}),
+          };
+        })}
+      />
+      <div className="metrics-splits">
+        {SPLITS.map((split) => (
+          <ShareBar
+            key={split.label}
+            split={split}
+            series={series}
+            colors={colors}
+            models={models}
+          />
+        ))}
+      </div>
     </section>
   );
 }
@@ -515,10 +498,13 @@ function Models({ metrics }: { metrics: Metrics }) {
 function ShareBar({
   split,
   series,
+  colors,
   models,
 }: {
   split: Split;
   series: ModelSeries[];
+  /** Each series' color, as the chart above uses it. */
+  colors: readonly string[];
   models: ModelUsage[];
 }) {
   const [hovered, setHovered] = useState<number | null>(null);
@@ -559,8 +545,11 @@ function ShareBar({
               (values[index] ?? 0) > 0 && (
                 <span
                   key={entry.key}
-                  className={`metrics-share-segment metrics-series-${String(entry.slot)}${hovered !== null && hovered !== index ? " metrics-dimmed" : ""}`}
-                  style={{ flexGrow: values[index] }}
+                  className={`metrics-share-segment${hovered !== null && hovered !== index ? " metrics-dimmed" : ""}`}
+                  style={{
+                    flexGrow: values[index],
+                    background: colors[index] ?? "var(--series-other)",
+                  }}
                   onMouseEnter={() => {
                     setHovered(index);
                   }}
@@ -569,88 +558,6 @@ function ShareBar({
           )
         )}
       </div>
-    </figure>
-  );
-}
-
-/** Tokens per day or week, stacked by model. */
-function ModelTokensOverTime({ metrics, series }: { metrics: Metrics; series: ModelSeries[] }) {
-  const [hovered, setHovered] = useState<number | null>(null);
-  const { bucketDays } = metrics;
-  const stacks = metrics.series.map((bucket) => totalsBySeries(series, bucket.models, totalTokens));
-  const totals = stacks.map((stack) => stack.reduce((sum, value) => sum + value, 0));
-  const max = Math.max(1, ...totals);
-  const ticks: readonly [string, string, string] = [
-    formatCount(max),
-    formatCount(Math.round(max / 2)),
-    "0",
-  ];
-  const shownBucket = hovered === null ? undefined : metrics.series[hovered];
-  const shownStack = hovered === null ? undefined : stacks[hovered];
-  return (
-    <figure className="metrics-chart">
-      <figcaption>
-        <span>Tokens over time</span>
-        <span className="metrics-chart-readout">
-          {shownBucket && shownStack ? (
-            <>
-              <strong>{bucketLabel(shownBucket.start, bucketDays)}</strong>
-              {series.map(
-                (entry, index) =>
-                  (shownStack[index] ?? 0) > 0 && (
-                    <span key={entry.key}>
-                      {" · "}
-                      {entry.name} {formatCount(shownStack[index] ?? 0)}
-                    </span>
-                  ),
-              )}
-            </>
-          ) : (
-            "Hover a bar to see the breakdown"
-          )}
-        </span>
-      </figcaption>
-      <ChartPlot
-        ticks={ticks}
-        axis={<ChartAxis buckets={metrics.series} bucketDays={bucketDays} />}
-      >
-        <div
-          className="metrics-bars"
-          onMouseLeave={() => {
-            setHovered(null);
-          }}
-        >
-          {stacks.map((stack, index) => (
-            <div
-              key={metrics.series[index]?.start ?? index}
-              className={
-                hovered === index ? "metrics-bar-slot metrics-bar-slot-hovered" : "metrics-bar-slot"
-              }
-              onMouseEnter={() => {
-                setHovered(index);
-              }}
-            >
-              {(totals[index] ?? 0) > 0 && (
-                <div
-                  className="metrics-stack"
-                  style={{ height: `${String(Math.max(3, ((totals[index] ?? 0) / max) * 100))}%` }}
-                >
-                  {series.map(
-                    (entry, slot) =>
-                      (stack[slot] ?? 0) > 0 && (
-                        <span
-                          key={entry.key}
-                          className={`metrics-series-${String(entry.slot)}`}
-                          style={{ flexGrow: stack[slot] }}
-                        />
-                      ),
-                  )}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      </ChartPlot>
     </figure>
   );
 }

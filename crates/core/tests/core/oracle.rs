@@ -153,6 +153,7 @@ fn ensure_oracle_stream_is_singleton_hidden_and_protected() {
             days: 30,
             repository_id: None,
             utc_offset_minutes: 0,
+            grain: None,
         })
         .unwrap();
     assert_eq!(metrics.current.streams_started, 1);
@@ -562,6 +563,7 @@ fn oracle_turns_usage_and_approvals_are_excluded_from_metrics() {
             days: 30,
             repository_id: None,
             utc_offset_minutes: 0,
+            grain: None,
         })
         .unwrap();
     assert_eq!(metrics.current.streams_started, 1);

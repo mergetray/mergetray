@@ -232,6 +232,7 @@ fn pi_runs_inside_mergetray_over_rpc() {
             days: 7,
             repository_id: None,
             utc_offset_minutes: 0,
+            grain: None,
         })
         .unwrap()
         .current

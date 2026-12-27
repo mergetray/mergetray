@@ -413,6 +413,7 @@ fn core_query_requests(
                 days: 7,
                 repository_id: None,
                 utc_offset_minutes: 0,
+                grain: None,
             },
         },
         Request::InspectRepository { path: clone_path },

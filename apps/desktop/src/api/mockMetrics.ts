@@ -5,6 +5,7 @@
 
 import type { Metrics } from "../bindings/Metrics";
 import type { MetricsBucket } from "../bindings/MetricsBucket";
+import type { MetricsGrain } from "../bindings/MetricsGrain";
 import type { MetricsQuery } from "../bindings/MetricsQuery";
 import type { ModelUsage } from "../bindings/ModelUsage";
 import type { PeriodTotals } from "../bindings/PeriodTotals";
@@ -46,8 +47,28 @@ function sum(buckets: PeriodTotals[]): PeriodTotals {
   };
 }
 
+/** Totals scaled to the share of a bucket inside the period. */
+function scaleTotals(totals: PeriodTotals, share: number): PeriodTotals {
+  const scale = (n: number) => Math.round(n * share);
+  return {
+    streamsStarted: scale(totals.streamsStarted),
+    streamsFinished: scale(totals.streamsFinished),
+    syncedFinished: scale(totals.syncedFinished),
+    pullRequestsMerged: scale(totals.pullRequestsMerged),
+    sessionsStarted: scale(totals.sessionsStarted),
+    turnsFinished: scale(totals.turnsFinished),
+    tokens: {
+      input: scale(totals.tokens.input),
+      cachedInput: scale(totals.tokens.cachedInput),
+      output: scale(totals.tokens.output),
+      reasoning: scale(totals.tokens.reasoning),
+    },
+    medianTimeToFinish: null,
+  };
+}
+
 function bucketTotals(seed: number, days: number): PeriodTotals {
-  const activity = days * (0.4 + noise(seed));
+  const activity = days * (1.5 + 3 * noise(seed));
   return {
     streamsStarted: Math.round(activity * 0.9),
     streamsFinished: Math.round(activity * 0.7 * noise(seed + 1)),
@@ -89,19 +110,47 @@ function modelsFor(totals: PeriodTotals, seed: number): ModelUsage[] {
   });
 }
 
+/**
+ * Each bucket's start, then the period's end, as the core lays them out: days
+ * and weeks count whole buckets back from the end; months and quarters start
+ * on the first of the month (or quarter) the period's first day falls in.
+ */
+function bucketBounds(days: number, grain: MetricsGrain, end: number): number[] {
+  if (grain === "day" || grain === "week") {
+    const step = grain === "day" ? 1 : 7;
+    const count = Math.ceil(days / step);
+    return Array.from({ length: count + 1 }, (_, index) => end - (count - index) * step * DAY);
+  }
+  const months = grain === "month" ? 1 : 3;
+  const first = new Date(end - days * DAY);
+  const year = first.getFullYear();
+  const month = Math.floor(first.getMonth() / months) * months;
+  const bounds: number[] = [];
+  for (let index = 0; ; index += 1) {
+    const start = new Date(year, month + index * months, 1).getTime();
+    if (start >= end) break;
+    bounds.push(start);
+  }
+  return [...bounds, end];
+}
+
 export function mockMetrics(query: MetricsQuery): Metrics {
-  const bucketDays = query.days <= 31 ? 1 : 7;
-  const count = Math.ceil(query.days / bucketDays);
+  // As the core does: the asked-for grain, or by day up to 31 days.
+  const grain = query.grain ?? (query.days <= 31 ? "day" : "week");
   const midnight = new Date();
   midnight.setHours(24, 0, 0, 0);
   const end = midnight.getTime();
-  const start = end - count * bucketDays * DAY;
-  const day = Math.floor(start / DAY);
-  const series: MetricsBucket[] = Array.from({ length: count }, (_, index) => {
-    const seed = day + index * bucketDays;
-    const totals = bucketTotals(seed, bucketDays);
-    const bucketStart = start + index * bucketDays * DAY;
-    const elapsedTime = Math.min(bucketDays * DAY, Date.now() - bucketStart);
+  // As in the core, totals cover exactly the period; the series can reach
+  // back further, to a whole first bucket.
+  const start = end - query.days * DAY;
+  const bounds = bucketBounds(query.days, grain, end);
+  const seriesStart = bounds[0] ?? start;
+  const lengths = bounds.slice(1).map((next, index) => next - (bounds[index] ?? next));
+  const series: MetricsBucket[] = lengths.map((length, index) => {
+    const bucketStart = bounds[index] ?? seriesStart;
+    const seed = Math.floor(bucketStart / DAY);
+    const totals = bucketTotals(seed, length / DAY);
+    const elapsedTime = Math.max(0, Math.min(length, Date.now() - bucketStart));
     return {
       start: bucketStart,
       agentRunningTime: elapsedTime * (0.15 + noise(seed) * 0.55),
@@ -110,30 +159,49 @@ export function mockMetrics(query: MetricsQuery): Metrics {
       models: modelsFor(totals, seed),
     };
   });
+  // Each bucket's share inside the period: less than whole only for a first
+  // bucket that starts before it.
+  const shares = series.map((bucket, index) => {
+    const length = lengths[index] ?? 0;
+    return length === 0 ? 0 : Math.min(1, (bucket.start + length - start) / length);
+  });
+  const inPeriod = series.map((bucket, index) => ({
+    bucket,
+    share: shares[index] ?? 0,
+    totals: scaleTotals(bucket.totals, shares[index] ?? 0),
+  }));
   const current = {
-    ...sum(series.map((bucket) => bucket.totals)),
+    ...sum(inPeriod.map((entry) => entry.totals)),
     medianTimeToFinish: 2.6 * DAY,
   };
   const previous = {
-    ...sum(
-      Array.from({ length: count }, (_, i) => bucketTotals(day - (i + 1) * bucketDays, bucketDays)),
-    ),
+    // The same number of days just before.
+    ...bucketTotals(Math.floor(start / DAY) - query.days, query.days),
     medianTimeToFinish: 3.4 * DAY,
   };
   return {
     start,
     end,
-    bucketDays,
-    agentRunningTime: series.reduce((total, bucket) => total + bucket.agentRunningTime, 0),
-    elapsedTime: series.reduce((total, bucket) => total + bucket.elapsedTime, 0),
+    grain,
+    agentRunningTime: inPeriod.reduce(
+      (total, { bucket, share }) => total + bucket.agentRunningTime * share,
+      0,
+    ),
+    elapsedTime: inPeriod.reduce(
+      (total, { bucket, share }) => total + bucket.elapsedTime * share,
+      0,
+    ),
     current,
     previous,
     series,
     models: MODELS.map(([provider, model, name]) => {
-      const across = series.flatMap((bucket) =>
-        bucket.models.filter((m) => m.provider === provider && m.model === model),
+      const across = inPeriod.flatMap(({ bucket, share }) =>
+        bucket.models
+          .filter((m) => m.provider === provider && m.model === model)
+          .map((m) => ({ m, share })),
       );
-      const add = (pick: (m: ModelUsage) => number) => across.reduce((n, m) => n + pick(m), 0);
+      const add = (pick: (m: ModelUsage) => number) =>
+        across.reduce((n, { m, share }) => n + pick(m) * share, 0);
       return {
         provider,
         model,

@@ -33,9 +33,7 @@ const tailwindStandaloneUtility =
 const tailwindImportantToken = new RegExp(
   `(?:^|\\s)(?:${tailwindVariant}+[a-z0-9[\\]().,/_%-]+!|${tailwindHyphenPrefix}-[a-z0-9[\\]().,/_%-]+!|${tailwindVariant}*!(?:${tailwindHyphenPrefix}-[a-z0-9[\\]().,/_%-]+|${tailwindStandaloneUtility}))(?=\\s|$)`,
 );
-const tailwindBareImportantToken = new RegExp(
-  `(?:^|\\s)${tailwindStandaloneUtility}!(?=\\s|$)`,
-);
+const tailwindBareImportantToken = new RegExp(`(?:^|\\s)${tailwindStandaloneUtility}!(?=\\s|$)`);
 
 /** Collect string values inside an expression (literals, template quasis, ternaries, arrays, join). */
 function stringValues(node, out = []) {
@@ -174,7 +172,8 @@ const mergetrayPlugin = {
       {
         selector:
           "JSXOpeningElement[name.type='JSXIdentifier'][name.name=/^(input|textarea|select)$/]",
-        message: "Use a shared form primitive (TextInput, TextArea, Select, Checkbox, or RadioGroup).",
+        message:
+          "Use a shared form primitive (TextInput, TextArea, Select, Checkbox, or RadioGroup).",
       },
     ]),
     "no-inline-svg": selectorRule([
@@ -327,10 +326,10 @@ export default tseslint.config(
       ],
     },
   },
-  // Icons live in Icons.tsx (except animated/indicator primitives).
+  // Icons live in Icons.tsx (except animated/indicator primitives and the chart plot).
   {
     files: ["src/**/*.{jsx,tsx}"],
-    ignores: ["src/components/{Icons,Spinner,StatusDot,Checkbox}.tsx"],
+    ignores: ["src/components/{Icons,Spinner,StatusDot,Checkbox,TimeSeriesChart}.tsx"],
     rules: {
       "mergetray/no-inline-svg": "error",
     },
