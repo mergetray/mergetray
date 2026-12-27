@@ -1488,6 +1488,9 @@ pub(crate) struct LocalChangesFact {
     /// GitHub still reports the pull request as it was before the last push,
     /// so its checks, approvals and merge state are about an older commit.
     pub waiting_for_github: bool,
+    /// GitHub reports the last push but hasn't queued its checks yet, though
+    /// the head before it had some.
+    pub waiting_for_checks: bool,
 }
 
 /// The agent's latest review posted to the stream's pull request.
@@ -1501,6 +1504,10 @@ pub(crate) struct AgentReviewFact {
 /// What the stream knows about its own pull request besides GitHub's
 /// snapshot. Rules that need it stay quiet without it.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent facts about the worktree and its pull request."
+)]
 pub(crate) struct PullRequestWork<'a> {
     /// Uncommitted changes in the worktree.
     pub dirty: bool,
@@ -1508,6 +1515,8 @@ pub(crate) struct PullRequestWork<'a> {
     pub unpushed: bool,
     /// GitHub's snapshot is from before the last push.
     pub waiting_for_github: bool,
+    /// GitHub has the last push, but not yet the checks it should run.
+    pub waiting_for_checks: bool,
     /// The latest local review against the worktree as it is now.
     pub local_review: Option<LocalReviewState>,
     pub agent_review: Option<&'a AgentReviewFact>,
@@ -1704,6 +1713,7 @@ impl Facts<'_> {
             dirty: code.is_some_and(|code| code.dirty),
             unpushed: code.is_some_and(|code| code.unpushed),
             waiting_for_github: code.is_some_and(|code| code.waiting_for_github),
+            waiting_for_checks: code.is_some_and(|code| code.waiting_for_checks),
             local_review: code.map(|code| code.review),
             agent_review: self.agent_review.as_ref(),
             rereview_threads: self.rereview_threads,
@@ -2033,7 +2043,8 @@ fn your_pull_request_rules(
     let n = pr.number;
     let base_blocks = base.is_some_and(|(_, state)| state != PullRequestState::Merged);
     let waiting_for_github = work.is_some_and(|work| work.waiting_for_github);
-    let mergeable_now = can_merge(pr) && !base_blocks && !waiting_for_github;
+    let waiting_for_checks = work.is_some_and(|work| work.waiting_for_checks);
+    let mergeable_now = can_merge(pr) && !base_blocks && !waiting_for_github && !waiting_for_checks;
     let target = ReadinessTarget::PullRequest {
         number: n,
         url: pr.url.clone(),
@@ -2113,6 +2124,7 @@ fn your_pull_request_rules(
             agent_approved,
             changes_requested,
             changes_pushed,
+            waiting_for_checks,
         },
         start_len,
         out,
@@ -2131,6 +2143,8 @@ struct PrReviewFlags {
     agent_approved: bool,
     changes_requested: bool,
     changes_pushed: bool,
+    /// Just pushed, and its checks aren't queued yet.
+    waiting_for_checks: bool,
 }
 
 fn your_pr_review_and_merge_rules(
@@ -2143,6 +2157,7 @@ fn your_pr_review_and_merge_rules(
 ) {
     use ReadinessCategory::{NeedsYou, Waiting};
     let n = pr.number;
+    let checks_pending = pr.checks.state == ChecksState::Pending || flags.waiting_for_checks;
     if pr.checks.state == ChecksState::Pending {
         out.push(result(
             Waiting,
@@ -2150,9 +2165,16 @@ fn your_pr_review_and_merge_rules(
             RuleId::PrChecksPending,
             target.clone(),
         ));
+    } else if flags.waiting_for_checks {
+        out.push(result(
+            Waiting,
+            format!("Waiting for checks to start on #{n}"),
+            RuleId::PrChecksPending,
+            target.clone(),
+        ));
     }
     let needs_checks_started =
-        !flags.changes_requested && !flags.base_blocks && checks_not_started(pr);
+        !flags.changes_requested && !flags.base_blocks && !checks_pending && checks_not_started(pr);
     if needs_checks_started {
         out.push(result(
             NeedsYou,
@@ -2210,7 +2232,7 @@ fn your_pr_review_and_merge_rules(
     } else if !pr.is_draft
         && !flags.approved
         && !flags.changes_requested
-        && pr.checks.state != ChecksState::Pending
+        && !checks_pending
         && !needs_checks_started
         && !can_merge(pr)
     {
@@ -2353,9 +2375,11 @@ fn your_pull_request_moves(
     if pr.is_draft || reviewed || open > 0 || !pr.review_requested_from.is_empty() {
         return moves;
     }
+    // A push GitHub shows before its checks are queued is still waiting on them.
+    let checks_pending = pr.checks.state == ChecksState::Pending || work.waiting_for_checks;
     match work.agent_review {
         // The first review waits for checks; fixes are re-reviewed at once.
-        None if pr.checks.state != ChecksState::Pending => moves.push((
+        None if !checks_pending => moves.push((
             format!("Get an agent review on #{n}"),
             RuleId::PrAgentReviewNeeded,
         )),
@@ -4215,6 +4239,7 @@ mod tests {
                 review,
                 unpushed: false,
                 waiting_for_github: false,
+                waiting_for_checks: false,
             }))
         };
         let finished = || SessionFact {
@@ -4345,6 +4370,7 @@ mod tests {
             review: LocalReviewState::Current,
             unpushed: false,
             waiting_for_github: false,
+            waiting_for_checks: false,
         }));
         f.local_changes = committed;
         assert_eq!(
@@ -4772,6 +4798,7 @@ mod tests {
                 review: LocalReviewState::Current,
                 unpushed,
                 waiting_for_github: false,
+                waiting_for_checks: false,
             }))
         };
         f.local_changes = code(true);
@@ -4813,6 +4840,7 @@ mod tests {
                 review: LocalReviewState::Current,
                 unpushed,
                 waiting_for_github: true,
+                waiting_for_checks: false,
             }))
         };
         let mut f = facts();
@@ -4878,6 +4906,7 @@ mod tests {
                 review,
                 unpushed,
                 waiting_for_github: false,
+                waiting_for_checks: false,
             }))
         };
         let commented = PullRequestSnapshot {
@@ -5610,6 +5639,7 @@ mod tests {
                 review,
                 unpushed,
                 waiting_for_github: false,
+                waiting_for_checks: false,
             }))
         };
 
@@ -5881,6 +5911,89 @@ mod tests {
         assert_eq!(evaluate(&f).rule, RuleId::Snoozed);
         f.attention = Attention::Done;
         assert_eq!(evaluate(&f).rule, RuleId::Done);
+    }
+
+    /// Right after a push GitHub shows the new head before its checks are
+    /// queued. That's still waiting on checks, not a head that's done.
+    #[test]
+    fn a_push_waiting_for_its_checks_waits_instead_of_asking_for_a_review() {
+        let no_checks = ChecksSummary {
+            state: ChecksState::None,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+            failing: Vec::new(),
+            runs: Vec::new(),
+        };
+        let held_off = [
+            RuleId::PrAgentReviewNeeded,
+            RuleId::PrChecksNotStarted,
+            RuleId::PrReviewNotRequested,
+            RuleId::PrReadyToMerge,
+        ];
+        let code = |waiting_for_checks| {
+            Some(Ok(LocalChangesFact {
+                has_commits: true,
+                dirty: false,
+                review: LocalReviewState::Current,
+                unpushed: false,
+                waiting_for_github: false,
+                waiting_for_checks,
+            }))
+        };
+        // Blocked (would ask to start checks), clean (would offer Merge), and
+        // needing a review (would ask to request one).
+        let blocked = PullRequestSnapshot {
+            review_decision: None,
+            merge_state: "blocked".to_owned(),
+            checks: no_checks.clone(),
+            ..pr(7)
+        };
+        let clean = PullRequestSnapshot {
+            review_decision: None,
+            checks: no_checks.clone(),
+            ..pr(7)
+        };
+        let review_required = PullRequestSnapshot {
+            merge_state: "blocked".to_owned(),
+            checks: no_checks.clone(),
+            ..pr(7)
+        };
+        let mut f = facts();
+        for pull in [&blocked, &clean, &review_required] {
+            f.pull_requests = vec![pull];
+            f.local_changes = code(true);
+            f.agent_review = None;
+            let r = evaluate(&f);
+            assert_eq!(
+                (r.rule, r.category, &*r.next_action),
+                (
+                    RuleId::PrChecksPending,
+                    ReadinessCategory::Waiting,
+                    "Waiting for checks to start on #7"
+                )
+            );
+            let s = crate::status::project(&f, None);
+            assert!(
+                s.pending_actions
+                    .iter()
+                    .all(|action| !held_off.contains(&action.rule)),
+                "{:?}",
+                s.pending_actions
+            );
+
+            // Fixes are still re-reviewed at once.
+            f.agent_review = Some(AgentReviewFact {
+                head_sha: "c0".to_owned(),
+                approved: true,
+            });
+            assert_eq!(evaluate(&f).rule, RuleId::PrAgentReReviewNeeded);
+
+            // A repository without checks asks for the review right away.
+            f.agent_review = None;
+            f.local_changes = code(false);
+            assert_eq!(evaluate(&f).rule, RuleId::PrAgentReviewNeeded);
+        }
     }
 
     #[test]

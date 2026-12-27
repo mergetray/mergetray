@@ -25,6 +25,10 @@ use crate::time::Timestamp;
 /// have been reset before GitHub was asked, so what it reports is believed.
 pub(crate) const PUSH_REPORT_LIMIT_MILLIS: i64 = 10 * 60_000;
 
+/// How long after a push to wait for GitHub to queue its checks. After that
+/// the push plainly doesn't run any.
+pub(crate) const CHECKS_START_LIMIT_MILLIS: i64 = 3 * 60_000;
+
 /// A push to a pull request that GitHub doesn't report yet.
 #[derive(Debug, Clone)]
 pub(crate) struct PushedHead {
@@ -32,9 +36,47 @@ pub(crate) struct PushedHead {
     pub(crate) superseded: Vec<String>,
     pub(crate) pushed: String,
     pub(crate) pushed_at: Timestamp,
+    /// The head it replaced had checks, so this one should get them too.
+    pub(crate) expects_checks: bool,
 }
 
 impl PushedHead {
+    /// The push of `pushed` made at `now` while GitHub reported `reported`
+    /// with `reported_checks`, after the `earlier` push still remembered.
+    /// GitHub may still report any head pushed before it that it hadn't
+    /// caught up with. If GitHub reports checks for `reported`, the push
+    /// should get them too.
+    pub(crate) fn after(
+        earlier: Option<Self>,
+        reported: String,
+        reported_checks: &ChecksSummary,
+        pushed: String,
+        now: Timestamp,
+    ) -> Self {
+        let mut expects_checks = has_checks(reported_checks);
+        let mut superseded = match earlier {
+            Some(earlier) if earlier.awaited(&reported, now) => {
+                expects_checks |= earlier.expects_checks;
+                let mut heads = earlier.superseded;
+                heads.push(earlier.pushed);
+                heads
+            }
+            // Pushed again before the last push's checks were queued.
+            Some(earlier) if earlier.awaiting_checks(&reported, reported_checks, now) => {
+                expects_checks = true;
+                vec![reported]
+            }
+            _ => vec![reported],
+        };
+        superseded.retain(|head| *head != pushed);
+        Self {
+            superseded,
+            pushed,
+            pushed_at: now,
+            expects_checks,
+        }
+    }
+
     /// GitHub reporting `reported` means it hasn't caught up with this push.
     pub(crate) fn supersedes(&self, reported: &str) -> bool {
         self.superseded.iter().any(|head| head == reported)
@@ -44,6 +86,25 @@ impl PushedHead {
     pub(crate) fn awaited(&self, reported: &str, now: Timestamp) -> bool {
         self.supersedes(reported) && now < self.pushed_at.plus_millis(PUSH_REPORT_LIMIT_MILLIS)
     }
+
+    /// Whether GitHub reports this push (`reported`) but hasn't queued the
+    /// checks it should run yet.
+    pub(crate) fn awaiting_checks(
+        &self,
+        reported: &str,
+        checks: &ChecksSummary,
+        now: Timestamp,
+    ) -> bool {
+        self.expects_checks
+            && reported == self.pushed
+            && !has_checks(checks)
+            && now < self.pushed_at.plus_millis(CHECKS_START_LIMIT_MILLIS)
+    }
+}
+
+/// Whether GitHub reports any check for a head.
+pub(crate) fn has_checks(checks: &ChecksSummary) -> bool {
+    checks.state != ChecksState::None || !checks.runs.is_empty()
 }
 
 pub(crate) use avatars::AvatarCache;
@@ -366,6 +427,111 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn a_push_awaits_its_checks_only_where_checks_ran_before() {
+        let pushed_at = Timestamp::from_millis(1_000);
+        let push = |expects_checks| PushedHead {
+            superseded: vec!["old".to_owned()],
+            pushed: "new".to_owned(),
+            pushed_at,
+            expects_checks,
+        };
+        let none = ChecksSummary {
+            state: ChecksState::None,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+            failing: Vec::new(),
+            runs: Vec::new(),
+        };
+        let soon = pushed_at.plus_millis(1_000);
+        assert!(push(true).awaiting_checks("new", &none, soon));
+        // No checks on the head it replaced: the repository may have no CI.
+        assert!(!push(false).awaiting_checks("new", &none, soon));
+        // Not forever.
+        let late = pushed_at.plus_millis(CHECKS_START_LIMIT_MILLIS);
+        assert!(!push(true).awaiting_checks("new", &none, late));
+        // Once a check shows up, it's waiting on that check instead.
+        let queued = ChecksSummary {
+            state: ChecksState::Pending,
+            pending: 1,
+            runs: vec![CheckRun {
+                name: "test".to_owned(),
+                state: ChecksState::Pending,
+                url: None,
+            }],
+            ..none.clone()
+        };
+        assert!(!push(true).awaiting_checks("new", &queued, soon));
+        let listed = ChecksSummary {
+            runs: queued.runs.clone(),
+            ..none.clone()
+        };
+        assert!(!push(true).awaiting_checks("new", &listed, soon));
+        // GitHub reports some other head: the old one, or a reset branch.
+        assert!(!push(true).awaiting_checks("old", &none, soon));
+        assert!(!push(true).awaiting_checks("other", &none, soon));
+    }
+
+    #[test]
+    fn a_push_expects_checks_only_while_the_last_one_still_might_get_them() {
+        let pushed_at = Timestamp::from_millis(1_000);
+        let earlier = |expects_checks| PushedHead {
+            superseded: vec!["old".to_owned()],
+            pushed: "new".to_owned(),
+            pushed_at,
+            expects_checks,
+        };
+        let none = ChecksSummary {
+            state: ChecksState::None,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+            failing: Vec::new(),
+            runs: Vec::new(),
+        };
+        let queued = ChecksSummary {
+            state: ChecksState::Pending,
+            pending: 1,
+            runs: vec![CheckRun {
+                name: "test".to_owned(),
+                state: ChecksState::Pending,
+                url: None,
+            }],
+            ..none.clone()
+        };
+        let again = |earlier: Option<PushedHead>, checks: &ChecksSummary, now| {
+            PushedHead::after(earlier, "new".to_owned(), checks, "newer".to_owned(), now)
+        };
+        let soon = pushed_at.plus_millis(1_000);
+        let late = pushed_at.plus_millis(CHECKS_START_LIMIT_MILLIS);
+
+        // Pushed again before the last push's checks were queued.
+        let push = again(Some(earlier(true)), &none, soon);
+        assert!(push.expects_checks);
+        assert_eq!(push.superseded, vec!["new".to_owned()]);
+        assert_eq!(push.pushed_at, soon);
+        // After the limit, nothing showed up: none are coming.
+        assert!(!again(Some(earlier(true)), &none, late).expects_checks);
+        // The last push never expected any.
+        assert!(!again(Some(earlier(false)), &none, soon).expects_checks);
+        assert!(!again(None, &none, soon).expects_checks);
+        // GitHub reports checks for the head being replaced.
+        assert!(again(None, &queued, late).expects_checks);
+        assert!(again(Some(earlier(false)), &queued, soon).expects_checks);
+
+        // GitHub hasn't caught up with the last push: this one supersedes both.
+        let behind = PushedHead::after(
+            Some(earlier(true)),
+            "old".to_owned(),
+            &none,
+            "newer".to_owned(),
+            soon,
+        );
+        assert!(behind.expects_checks);
+        assert_eq!(behind.superseded, vec!["old".to_owned(), "new".to_owned()]);
+    }
 
     fn snapshot_with_files(changed_files: u32, files: Vec<PullRequestFile>) -> PullRequestSnapshot {
         PullRequestSnapshot {

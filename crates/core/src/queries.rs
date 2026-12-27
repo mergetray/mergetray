@@ -512,6 +512,7 @@ impl Core {
                         review,
                         unpushed,
                         waiting_for_github: self.waiting_for_github(id, &inputs)?,
+                        waiting_for_checks: self.waiting_for_checks(id, &inputs)?,
                     };
                     let readiness = (!active_session).then_some(Ok(facts));
                     (
@@ -1432,13 +1433,18 @@ pub(crate) fn workflow_rule_holds(
 pub(crate) struct StreamRuleContext {
     summary: StreamSummary,
     pull: Option<PullRequest>,
+    /// GitHub has the last push here but hasn't queued its checks. The
+    /// summary has no worktree facts, so it can't tell.
+    waiting_for_checks: bool,
 }
 
 impl StreamRuleContext {
+    /// `push`: the last push made here, if it's still remembered.
     pub(crate) fn load(
         conn: &Connection,
         stream_id: StreamId,
         now: Timestamp,
+        push: Option<&crate::pulls::PushedHead>,
     ) -> Result<Self, CoreError> {
         let (summaries, mut pulls, _) =
             tree_summaries_with_code_and_pulls(conn, now, stream_id, None)?;
@@ -1449,7 +1455,14 @@ impl StreamRuleContext {
         let pull = pulls
             .remove(&stream_id)
             .and_then(|mut list| list.drain(..).next());
-        Ok(Self { summary, pull })
+        let waiting_for_checks = push.zip(pull.as_ref()).is_some_and(|(push, pull)| {
+            push.awaiting_checks(&pull.snapshot.head_sha, &pull.snapshot.checks, now)
+        });
+        Ok(Self {
+            summary,
+            pull,
+            waiting_for_checks,
+        })
     }
 
     pub(crate) const fn pull(&self) -> Option<&PullRequest> {
@@ -1459,13 +1472,17 @@ impl StreamRuleContext {
     /// Whether an automatic State → Action rule may fire. Agent review on your
     /// pull request is offered whenever no agent has reviewed it, but starts on
     /// its own only when it's the stream's next step: not on a draft, while
-    /// checks run, or with threads open. A re-review likewise waits until the
+    /// checks run or a push's checks are still to be queued, or with threads
+    /// open. A re-review likewise waits until the
     /// pull request has moved past the agent's review.
     pub(crate) fn automatic_rule_holds(
         &self,
         conn: &Connection,
         rule: readiness::RuleId,
     ) -> Result<bool, CoreError> {
+        if rule == readiness::RuleId::PrAgentReviewNeeded && self.waiting_for_checks {
+            return Ok(false);
+        }
         let holds = supplemental_rule_holds(conn, &self.summary, self.pull.as_ref(), rule)?;
         if matches!(
             rule,
