@@ -124,8 +124,8 @@ importers:
   apps/docs:
     dependencies:
       '@astrojs/starlight':
-        specifier: ^0.43.3
-        version: 0.43.3(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3)
+        specifier: ^0.43.4
+        version: 0.43.4(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3)
       astro:
         specifier: ^7.5.2
         version: 7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1)
@@ -134,7 +134,7 @@ importers:
         version: 0.35.6(@types/node@26.6.6)
       starlight-llms-txt:
         specifier: ^0.12.0
-        version: 0.12.0(@astrojs/markdown-satteri@0.4.10)(@astrojs/starlight@0.43.3(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3))(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))
+        version: 0.12.0(@astrojs/markdown-satteri@0.4.10)(@astrojs/starlight@0.43.4(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3))(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))
 
 packages:
 
@@ -248,8 +248,8 @@ packages:
   '@astrojs/sitemap@3.7.5':
     resolution: {integrity: sha512-rxSbFcxdcOoVRR02q0aFxyZ6chwXZpUOHMg8e+3iWPo7xYV4hlYBU4ztFd1Xl/pWtr6pe+TVCFKJfyPe0sp8iA==}
 
-  '@astrojs/starlight@0.43.3':
-    resolution: {integrity: sha512-/VsF4gyWoJeoVvjWe40xHrL6b7SOWX72UPbvaVb8jeMso9GVWn9zY2OxjLWZLHr899D2fy+l9szFGsti3mfFvA==}
+  '@astrojs/starlight@0.43.4':
+    resolution: {integrity: sha512-rykVQSfSuXYknY2rMJlNvFBtNEFDU8WJV1eZJC67k7MF3WmyfPc5CIj7GjW6+1J5CKQ3w+vLyStVJgWfor/ECQ==}
     peerDependencies:
       '@astrojs/markdown-remark': ^7.3.0
       astro: ^7.2.10
@@ -3670,7 +3670,7 @@ snapshots:
       sitemap: 10.0.0
       zod: 4.6.7
 
-  '@astrojs/starlight@0.43.3(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3)':
+  '@astrojs/starlight@0.43.4(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3)':
     dependencies:
       '@astrojs/markdown-satteri': 0.4.10
       '@astrojs/mdx': 8.1.6(@astrojs/markdown-satteri@0.4.10)(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))
@@ -6906,10 +6906,10 @@ snapshots:
 
   space-separated-tokens@2.0.2: {}
 
-  starlight-llms-txt@0.12.0(@astrojs/markdown-satteri@0.4.10)(@astrojs/starlight@0.43.3(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3))(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1)):
+  starlight-llms-txt@0.12.0(@astrojs/markdown-satteri@0.4.10)(@astrojs/starlight@0.43.4(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3))(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1)):
     dependencies:
       '@astrojs/mdx': 8.1.6(@astrojs/markdown-satteri@0.4.10)(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))
-      '@astrojs/starlight': 0.43.3(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3)
+      '@astrojs/starlight': 0.43.4(astro@7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1))(typescript@6.0.3)
       '@types/hast': 3.0.5
       '@types/micromatch': 4.0.10
       astro: 7.5.2(@types/node@26.6.6)(@typescript-eslint/types@8.76.0)(jiti@2.7.0)(yaml@2.9.1)
