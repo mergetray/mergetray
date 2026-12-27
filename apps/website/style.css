@@ -457,15 +457,26 @@ footer {
 .exploded-tip i:empty {
   display: none;
 }
+/* Docked under the drawing on a touchscreen, the link line takes taps: 44px tall, laid out as before. */
+.exploded-tip.docked.on i:not(:empty) {
+  pointer-events: auto;
+  cursor: pointer;
+  padding: 13px 0;
+  margin: -9px 0 -13px;
+}
 /* ---------- Supported harnesses ---------- */
+/* The label and the four logos each stay on one line: sizes are in em, and the type shrinks with the strip. */
 .harnesses {
   border-top: 1px solid var(--line);
   padding: 28px 0 8px;
   text-align: center;
+  container-type: inline-size;
 }
 .harnesses-label {
   margin: 0 0 20px;
   font-size: 14px;
+  font-size: min(14px, 4cqi);
+  white-space: nowrap;
   color: var(--muted);
 }
 .harnesses-list {
@@ -473,17 +484,19 @@ footer {
   margin: 0;
   padding: 0;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: center;
-  gap: 18px clamp(28px, 5vw, 56px);
+  font-size: 16px;
+  font-size: min(16px, 3.8cqi);
+  column-gap: clamp(1.75em, 5cqi, 3.5em);
 }
 .harnesses-list li {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 0.625em;
+  white-space: nowrap;
   font-family: Manrope, sans-serif;
-  font-size: 16px;
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--body);
@@ -491,8 +504,15 @@ footer {
 .harnesses-list svg {
   display: block;
   flex-shrink: 0;
+  width: 1.375em;
+  height: 1.375em;
   color: var(--text);
   opacity: 0.85;
+}
+/* Pi's mark is drawn a pixel smaller. */
+.harnesses-list svg[width="21"] {
+  width: 1.3125em;
+  height: 1.3125em;
 }
 
 /* ---------- How it works ---------- */
