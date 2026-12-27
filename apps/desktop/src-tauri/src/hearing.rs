@@ -195,7 +195,7 @@ pub(crate) fn listen(
     Ok(Box::new(RealtimeHearing { commands }))
 }
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// Runs one turn's connection until its words are back, it fails, or the
 /// app hangs up. Reports words itself; returns an error to report as failed.
@@ -204,7 +204,7 @@ fn hear(
     commands: &Receiver<Command>,
     heard: &mut dyn FnMut(Heard),
 ) -> Result<(), String> {
-    let mut socket = connect(key)?;
+    let mut socket = connect(REALTIME, key)?;
     let mut turn = Turn::default();
     let mut ready = false;
     let mut waiting = VecDeque::new();
@@ -235,44 +235,51 @@ fn hear(
         if committed.is_some_and(|since| since.elapsed() > WORDS_TIMEOUT) {
             return Err("OpenAI didn't send the words back in time.".to_owned());
         }
-        match socket.read() {
-            Ok(Message::Text(text)) => {
-                let event: Value = serde_json::from_str(text.as_str())
-                    .map_err(|error| format!("OpenAI sent something unreadable: {error}"))?;
-                match turn.observe(&event) {
-                    Observed::Created => send(&mut socket, &session_update())?,
-                    Observed::Ready => ready = true,
-                    Observed::Heard(words) => {
-                        let over = matches!(words, Heard::Done(_) | Heard::Failed(_));
-                        heard(words);
-                        if over {
-                            let _closing = socket.close(None);
-                            return Ok(());
-                        }
+        if let Some(event) = read(&mut socket)? {
+            match turn.observe(&event) {
+                Observed::Created => send(&mut socket, &session_update())?,
+                Observed::Ready => ready = true,
+                Observed::Heard(words) => {
+                    let over = matches!(words, Heard::Done(_) | Heard::Failed(_));
+                    heard(words);
+                    if over {
+                        let _closing = socket.close(None);
+                        return Ok(());
                     }
-                    Observed::Nothing => {}
                 }
+                Observed::Nothing => {}
             }
-            Ok(Message::Close(frame)) => {
-                let reason = frame.map_or_default(|frame| frame.reason.to_string());
-                return Err(if reason.trim().is_empty() {
-                    "OpenAI closed the connection.".to_owned()
-                } else {
-                    format!("OpenAI closed the connection: {reason}")
-                });
-            }
-            Ok(_other) => {}
-            Err(tungstenite::Error::Io(error))
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(error) => return Err(format!("The connection to OpenAI failed: {error}")),
         }
     }
 }
 
-fn send(socket: &mut Socket, event: &Value) -> Result<(), String> {
+pub(crate) fn read(socket: &mut Socket) -> Result<Option<Value>, String> {
+    match socket.read() {
+        Ok(Message::Text(text)) => serde_json::from_str(text.as_str())
+            .map(Some)
+            .map_err(|error| format!("OpenAI sent something unreadable: {error}")),
+        Ok(Message::Close(frame)) => {
+            let reason = frame.map_or_default(|frame| frame.reason.to_string());
+            Err(if reason.trim().is_empty() {
+                "OpenAI closed the connection.".to_owned()
+            } else {
+                format!("OpenAI closed the connection: {reason}")
+            })
+        }
+        Ok(_other) => Ok(None),
+        Err(tungstenite::Error::Io(error))
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!("The connection to OpenAI failed: {error}")),
+    }
+}
+
+pub(crate) fn send(socket: &mut Socket, event: &Value) -> Result<(), String> {
     socket
         .send(Message::text(event.to_string()))
-        .map_err(|error| format!("Couldn't send audio to OpenAI: {error}"))
+        .map_err(|error| format!("Couldn't send to OpenAI: {error}"))
 }
 
 /// Connects to the first of `addresses` that answers, in turn, so a broken
@@ -303,8 +310,8 @@ fn open_tcp(
 }
 
 /// Opens the WebSocket, then polls it briefly between sends.
-fn connect(key: &str) -> Result<Socket, String> {
-    let mut request = REALTIME
+pub(crate) fn connect(url: &str, key: &str) -> Result<Socket, String> {
+    let mut request = url
         .into_client_request()
         .map_err(|error| format!("Couldn't reach OpenAI: {error}"))?;
     let bearer = HeaderValue::from_str(&format!("Bearer {key}"))

@@ -2,22 +2,29 @@ import { useState } from "react";
 
 import { apiErrorOf, backend } from "../api";
 import { useDispatch, useVoiceStatus } from "../api/queries";
+import type { OracleVoiceConfig } from "../bindings/OracleVoiceConfig";
 import { playSample } from "../lib/voice/player";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
 import { MicrophoneIcon } from "./Icons";
 import { Select } from "./Select";
+import { Slider } from "./Slider";
 import { TextInput } from "./TextInput";
 
 const KEYS_PAGE = "https://platform.openai.com/api-keys";
 
-/** Each voice's sample, rendered once per run. */
+function voiceLabel(name: string) {
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/** Samples rendered this run, by voice and speed. */
 const samples = new Map<string, string[]>();
 
 /** Plays `voice`'s sample, from the cache after the first time. */
-async function playVoiceSample(voice: string): Promise<void> {
-  const cached = samples.get(voice);
+async function playVoiceSample(voice: string, speed: number): Promise<void> {
+  const key = `${voice}:${String(speed)}`;
+  const cached = samples.get(key);
   await playSample(async (play) => {
     if (cached !== undefined) {
       for (const chunk of cached) play(chunk);
@@ -29,17 +36,19 @@ async function playVoiceSample(voice: string): Promise<void> {
       chunks.push(event.pcm);
       play(event.pcm);
     });
-    if (chunks.length > 0) samples.set(voice, chunks);
+    if (chunks.length > 0) samples.set(key, chunks);
   });
 }
 
 /** The OpenAI key and the voice Dingus speaks in. */
 export function OracleVoiceSettings({
   disabled,
-  onVoiceChange,
+  config,
+  onChange,
 }: {
   disabled: boolean;
-  onVoiceChange: (voice: string) => void;
+  config: OracleVoiceConfig;
+  onChange: (config: OracleVoiceConfig) => void;
 }) {
   const status = useVoiceStatus();
   const save = useDispatch();
@@ -137,22 +146,24 @@ export function OracleVoiceSettings({
             disabled={disabled || !saved || voice === null}
             options={voices.map((name) => ({
               value: name,
-              label: name.charAt(0).toUpperCase() + name.slice(1),
+              label: voiceLabel(name),
             }))}
-            onChange={onVoiceChange}
+            onChange={(voice) => {
+              onChange({ ...config, voice });
+            }}
           />
         </Field>
         <Button
           size="large"
           variant="outline"
           title="Play a sample"
-          disabled={!saved || voice === null || sampling !== null}
+          disabled={disabled || !saved || voice === null || sampling !== null}
           loading={sampling !== null && sampling === voice}
           onClick={() => {
             if (voice === null) return;
             setSampling(voice);
             setSampleError(null);
-            void playVoiceSample(voice)
+            void playVoiceSample(voice, config.speedPercent)
               .catch((error: unknown) => {
                 setSampleError(error);
               })
@@ -165,6 +176,26 @@ export function OracleVoiceSettings({
           <span className="sr-only">Play a sample of {voice ?? "the voice"}</span>
         </Button>
       </div>
+      {config.voice !== null && voice !== null && !voices.includes(config.voice) && (
+        <p className="text-xs text-[var(--text-muted)]">
+          {voiceLabel(config.voice)} is unavailable. Dingus uses {voiceLabel(voice)} until you
+          choose another voice.
+        </p>
+      )}
+      <Field label="Speaking speed">
+        <Slider
+          label="Speaking speed"
+          min={75}
+          max={150}
+          step={5}
+          value={config.speedPercent}
+          format={(speed) => `${String(speed / 100)}×`}
+          disabled={disabled || !saved}
+          onChange={(speedPercent) => {
+            onChange({ ...config, speedPercent });
+          }}
+        />
+      </Field>
       {sampleError !== null && <ErrorNotice error={apiErrorOf(sampleError)} />}
       <p className="text-xs text-[var(--text-muted)]">
         Click the mic in Dingus's chat to talk to him. What you say and what he says aloud go to

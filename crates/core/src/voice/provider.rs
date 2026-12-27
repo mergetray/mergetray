@@ -59,13 +59,14 @@ pub trait VoiceProvider: Debug + Send + Sync {
 
     /// Says `text` in `voice`, handing mono 16-bit little-endian PCM at
     /// [`SPEECH_SAMPLE_RATE`] to `audio` as it arrives. Stops early, without
-    /// an error, once `audio` returns false.
+    /// an error, when cancelled or `audio` returns false.
     fn speak(
         &self,
         key: &str,
         voice: &str,
-        style: &str,
+        speed_percent: u8,
         text: &str,
+        cancelled: &dyn Fn() -> bool,
         audio: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), String>;
 }

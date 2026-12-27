@@ -1,5 +1,6 @@
 import type { AgentTools } from "../bindings/AgentTools";
 import type { OracleConfig } from "../bindings/OracleConfig";
+import type { OracleVoiceConfig } from "../bindings/OracleVoiceConfig";
 import type { OracleVoiceMode } from "../bindings/OracleVoiceMode";
 import type { Settings } from "../bindings/Settings";
 import { agentPath, configuredApproval, initialDefaultAgent } from "../lib/agentPreference";
@@ -21,6 +22,14 @@ const VOICE_MODES: { value: OracleVoiceMode; label: string }[] = [
   { value: "hands_free", label: "Hands-free conversation" },
 ];
 
+const defaultVoice: OracleVoiceConfig = {
+  mode: "off",
+  provider: null,
+  model: null,
+  voice: null,
+  speedPercent: 100,
+};
+
 /** Dingus's agent until someone picks one: the default agent, or else an installed one. */
 export function defaultOracleConfig(
   settings: Settings,
@@ -32,12 +41,7 @@ export function defaultOracleConfig(
     model: null,
     effort: null,
     approvalLevel: configuredApproval(settings, provider) ?? null,
-    voice: {
-      mode: "off",
-      provider: null,
-      model: null,
-      voice: null,
-    },
+    voice: defaultVoice,
   };
 }
 
@@ -141,15 +145,9 @@ export function OracleSettings({
       {settings.alphaFeatures.includes("voice_for_dingus") ? (
         <OracleVoiceSettings
           disabled={disabled}
-          onVoiceChange={(voice) => {
-            updateOracle({
-              voice: {
-                mode: config.voice?.mode ?? "off",
-                provider: config.voice?.provider ?? null,
-                model: config.voice?.model ?? null,
-                voice,
-              },
-            });
+          config={config.voice ?? defaultVoice}
+          onChange={(voice) => {
+            updateOracle({ voice });
           }}
         />
       ) : (

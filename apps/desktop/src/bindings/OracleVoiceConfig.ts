@@ -5,4 +5,4 @@ import type { OracleVoiceMode } from "./OracleVoiceMode";
  * Voice settings for the Oracle, persisted alongside its agent config so
  * two-way voice plugs in cleanly without another settings schema rewrite.
  */
-export type OracleVoiceConfig = { mode: OracleVoiceMode, provider: string | null, model: string | null, voice: string | null, };
+export type OracleVoiceConfig = { mode: OracleVoiceMode, provider: string | null, model: string | null, voice: string | null, speedPercent: number, };

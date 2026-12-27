@@ -39,7 +39,7 @@ use self::queue::SpeechQueue;
 
 /// OpenAI's voices, in the order Settings offers them.
 pub const VOICES: &[&str] = &[
-    "ballad", "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse",
+    "ballad", "alloy", "ash", "coral", "echo", "cedar", "marin", "sage", "shimmer", "verse",
 ];
 /// The voice used until the person picks one.
 pub const DEFAULT_VOICE: &str = "ballad";
@@ -246,6 +246,19 @@ impl Voices {
     }
 }
 
+fn speech_settings(conn: &rusqlite::Connection) -> Result<(String, u8), CoreError> {
+    let oracle: Option<crate::settings::OracleConfig> =
+        conn.query_row("SELECT oracle FROM settings WHERE id = 1", [], |row| {
+            crate::db::optional_json_column(row, 0)
+        })?;
+    let config = oracle.and_then(|oracle| oracle.voice).unwrap_or_default();
+    let voice = config
+        .voice
+        .filter(|voice| VOICES.contains(&voice.as_str()))
+        .unwrap_or_else(|| DEFAULT_VOICE.to_owned());
+    Ok((voice, config.speed_percent))
+}
+
 impl Core {
     fn voice_provider(&self) -> Result<&Arc<dyn VoiceProvider>, CoreError> {
         self.deps
@@ -261,17 +274,6 @@ impl Core {
             .ok_or_else(|| CoreError::invalid("Add an OpenAI API key to talk to Dingus."))
     }
 
-    /// The voice Dingus speaks in: the one picked in Settings, if it's offered.
-    fn chosen_voice(&self) -> Result<String, CoreError> {
-        let picked = self
-            .settings()?
-            .oracle
-            .and_then(|oracle| oracle.voice)
-            .and_then(|voice| voice.voice)
-            .filter(|voice| VOICES.contains(&voice.as_str()));
-        Ok(picked.unwrap_or_else(|| DEFAULT_VOICE.to_owned()))
-    }
-
     pub fn voice_status(&self) -> Result<VoiceStatus, CoreError> {
         let saved = self.deps.secrets.read()?.is_some();
         Ok(VoiceStatus {
@@ -281,7 +283,7 @@ impl Core {
                 VoiceKey::Missing
             },
             available: self.deps.voice.is_some(),
-            voice: self.chosen_voice()?,
+            voice: speech_settings(&*self.lock()?)?.0,
             voices: VOICES.iter().map(|&voice| voice.to_owned()).collect(),
         })
     }
@@ -320,10 +322,14 @@ impl Core {
         }
         let provider = Arc::clone(self.voice_provider()?);
         let key = self.openai_key()?;
+        let conn = Arc::clone(&self.sessions.conn);
         let queue = Arc::new(SpeechQueue::start(
             provider,
             key,
-            self.chosen_voice()?,
+            Box::new(move || {
+                let conn = conn.lock().map_err(|_poisoned| CoreError::LockPoisoned)?;
+                speech_settings(&conn)
+            }),
             Arc::clone(&sink),
         ));
         let heard = Arc::downgrade(&queue);
@@ -363,13 +369,15 @@ impl Core {
         }
         let provider = self.voice_provider()?;
         let key = self.openai_key()?;
+        let (_, speed_percent) = speech_settings(&*self.lock()?)?;
         let mut listening = true;
         provider
             .speak(
                 &key,
                 voice,
-                queue::STYLE,
+                speed_percent,
                 SAMPLE_LINE,
+                &|| false,
                 &mut |pcm: &[u8]| {
                     listening = sink(VoiceEvent::Audio {
                         seq: 0,
