@@ -1127,7 +1127,7 @@ impl Core {
             let resumed = rpc.request("thread/resume", &settings, REQUEST_TIMEOUT);
             if let Ok(resumed) = &resumed {
                 super::policy::verify_settings(resumed, execution_policy)?;
-                self.sessions.import_codex_history(session_id, resumed)?;
+                self.sessions.import_codex_history(session, resumed)?;
                 store::save_session_model(
                     &*self.lock()?,
                     session_id,
@@ -1654,7 +1654,7 @@ impl Core {
                 &json!({ "threadId": session.provider_thread_id, "includeTurns": true }),
                 REQUEST_TIMEOUT,
             )?;
-            self.sessions.import_codex_history(session_id, &history)?;
+            self.sessions.import_codex_history(&session, &history)?;
         }
         let token = self.sessions.attach(session_id, sink)?;
         self.sessions.changed(session_id);
