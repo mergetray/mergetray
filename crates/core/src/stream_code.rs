@@ -742,7 +742,7 @@ fn outcome_to_probe(
     outcome: ProbedOutcome,
     inputs: &ProbeInputs,
     active_session: bool,
-    waiting_for_github: bool,
+    (waiting_for_github, waiting_for_checks): (bool, bool),
     environment: Environment,
 ) -> Result<LocalChangeProbe, CoreError> {
     use crate::readiness::LocalChangesFact;
@@ -770,6 +770,7 @@ fn outcome_to_probe(
                     review,
                     unpushed: probed.unpushed,
                     waiting_for_github,
+                    waiting_for_checks,
                 }),
                 active_session,
                 environment: Some(environment),
@@ -1026,14 +1027,11 @@ impl Core {
                 outcome: outcome.clone(),
             },
         );
-        let waiting_for_github = self.waiting_for_github(stream, &inputs)?;
-        outcome_to_probe(
-            outcome,
-            &inputs,
-            active_session,
-            waiting_for_github,
-            environment,
-        )
+        let waiting = (
+            self.waiting_for_github(stream, &inputs)?,
+            self.waiting_for_checks(stream, &inputs)?,
+        );
+        outcome_to_probe(outcome, &inputs, active_session, waiting, environment)
     }
 
     /// Whether GitHub still reports a head from before the last push here.
@@ -1046,6 +1044,18 @@ impl Core {
             Some(pull) => self.pushed_head(stream, &pull.head_sha)?.is_some(),
             None => false,
         })
+    }
+
+    /// Whether GitHub reports the last push here but hasn't queued its checks.
+    pub(crate) fn waiting_for_checks(
+        &self,
+        stream: StreamId,
+        inputs: &ProbeInputs,
+    ) -> Result<bool, CoreError> {
+        match &inputs.open {
+            Some(pull) => self.awaiting_checks(stream, pull),
+            None => Ok(false),
+        }
     }
 
     /// Updates the stream's cached git observation using facts already gathered

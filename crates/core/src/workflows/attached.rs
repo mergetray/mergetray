@@ -1508,15 +1508,29 @@ fn ends_resolving(run: &StreamRun) -> bool {
     })
 }
 
+/// What `advance_stream_run` saw before its transaction.
+#[derive(Clone, Copy)]
+struct AdvanceObserved<'a> {
+    visit: u32,
+    tracking: Tracking,
+    check_wait: Option<&'a str>,
+    /// The last push to the stream's pull request, while it's remembered.
+    push: Option<&'a crate::pulls::PushedHead>,
+}
+
 fn apply_advance_destination(
     tx: &rusqlite::Transaction<'_>,
     id: ActionId,
     run: &mut StreamRun,
-    observed_visit: u32,
-    tracking: Tracking,
-    check_wait: Option<&str>,
+    observed: AdvanceObserved<'_>,
     now: Timestamp,
 ) -> Result<Advanced, CoreError> {
+    let AdvanceObserved {
+        visit: observed_visit,
+        tracking,
+        check_wait,
+        push,
+    } = observed;
     let session = run.running_step().and_then(|step| step.session_id);
     let mut stopped = None;
     let mut resolve_stream = false;
@@ -1548,7 +1562,9 @@ fn apply_advance_destination(
         }
         Destination::Stay => {
             if run.state() == StreamRunState::NeedsYou && run.visit == observed_visit {
-                if let Some((rule_id, fingerprint)) = next_automatic_state_action(tx, run, now)? {
+                if let Some((rule_id, fingerprint)) =
+                    next_automatic_state_action(tx, run, now, push)?
+                {
                     run.claim_state_action(rule_id, fingerprint, now);
                     let _rows = tx.execute(
                         "UPDATE stream_runs SET action_id = ?2 WHERE id = ?1",
@@ -2137,7 +2153,9 @@ impl Core {
         let Some(attached) = run.definition.attached.as_ref() else {
             return Ok(None);
         };
-        let context = crate::queries::StreamRuleContext::load(&conn, run.stream_id, now)?;
+        let push = self.recorded_push(run.stream_id)?;
+        let context =
+            crate::queries::StreamRuleContext::load(&conn, run.stream_id, now, push.as_ref())?;
         let mut cleared = Vec::new();
         for rule_id in run.state_action_fingerprints.keys() {
             let holds = attached
@@ -2171,11 +2189,16 @@ impl Core {
             return Ok(true);
         }
         if run.state() == StreamRunState::NeedsYou {
+            let push = self.recorded_push(run.stream_id)?;
             let conn = self.lock()?;
-            return Ok(
-                next_automatic_state_action_with_context(&conn, &run, now, cached_context)?
-                    .is_some(),
-            );
+            return Ok(next_automatic_state_action_with_context(
+                &conn,
+                &run,
+                now,
+                cached_context,
+                push.as_ref(),
+            )?
+            .is_some());
         }
         if run.state() != StreamRunState::Ready {
             return Ok(false);
@@ -2222,6 +2245,7 @@ impl Core {
         let observed = load(&*self.lock()?, run_id)?;
         let tracking = self.run_tracking(&observed)?;
         let now = self.now();
+        let push = self.recorded_push(observed.stream_id)?;
         let (pull, check_wait) = if observed.state() == StreamRunState::Ready
             && observed.destination(tracking, now)? == Destination::Stay
             && let Some(node) = observed.active_node()?
@@ -2238,9 +2262,12 @@ impl Core {
                 &tx,
                 id,
                 &mut run,
-                observed.visit,
-                tracking,
-                check_wait,
+                AdvanceObserved {
+                    visit: observed.visit,
+                    tracking,
+                    check_wait,
+                    push: push.as_ref(),
+                },
                 now,
             )?;
             settle_unless_running(&tx, &mut run, id, now)?;
@@ -3068,8 +3095,9 @@ fn next_automatic_state_action(
     conn: &Connection,
     run: &StreamRun,
     now: Timestamp,
+    push: Option<&crate::pulls::PushedHead>,
 ) -> Result<Option<(String, String)>, CoreError> {
-    next_automatic_state_action_with_context(conn, run, now, None)
+    next_automatic_state_action_with_context(conn, run, now, None, push)
 }
 
 fn next_automatic_state_action_with_context(
@@ -3077,6 +3105,7 @@ fn next_automatic_state_action_with_context(
     run: &StreamRun,
     now: Timestamp,
     cached_context: Option<&crate::queries::StreamRuleContext>,
+    push: Option<&crate::pulls::PushedHead>,
 ) -> Result<Option<(String, String)>, CoreError> {
     if !run.is_active() || run.state() != StreamRunState::NeedsYou || run.held() {
         return Ok(None);
@@ -3109,7 +3138,7 @@ fn next_automatic_state_action_with_context(
     let context = if let Some(context) = cached_context {
         context
     } else {
-        loaded_context = crate::queries::StreamRuleContext::load(conn, run.stream_id, now)?;
+        loaded_context = crate::queries::StreamRuleContext::load(conn, run.stream_id, now, push)?;
         &loaded_context
     };
     for rule in &attached.state_actions {

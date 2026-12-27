@@ -905,7 +905,12 @@ impl Core {
         }
         git.push(path, &environment.branch, false)?;
         if let Some(pushed) = head {
-            self.remember_push(stream_id, pull.snapshot.head_sha, pushed)?;
+            self.remember_push(
+                stream_id,
+                pull.snapshot.head_sha,
+                &pull.snapshot.checks,
+                pushed,
+            )?;
         }
         let outcome = self.refresh_pull_request_then(id, pull.id, also)?;
         // The stream page reads the last git check, which was before the push.
@@ -915,12 +920,13 @@ impl Core {
         Ok(outcome)
     }
 
-    /// Remembers a push made while GitHub reported `reported`. GitHub may
-    /// still report any head pushed before it that it hadn't caught up with.
+    /// Remembers a push made while GitHub reported `reported` with
+    /// `reported_checks`. See [`super::PushedHead::after`].
     fn remember_push(
         &self,
         stream_id: StreamId,
         reported: String,
+        reported_checks: &super::ChecksSummary,
         pushed: String,
     ) -> Result<(), CoreError> {
         let now = self.now();
@@ -928,36 +934,54 @@ impl Core {
             .pushed_heads
             .lock()
             .map_err(|_poisoned| CoreError::LockPoisoned)?;
-        let mut superseded = match by_stream.remove(&stream_id) {
-            Some(earlier) if earlier.awaited(&reported, now) => {
-                let mut heads = earlier.superseded;
-                heads.push(earlier.pushed);
-                heads
-            }
-            _ => vec![reported],
-        };
-        superseded.retain(|head| *head != pushed);
-        let _previous = by_stream.insert(
-            stream_id,
-            super::PushedHead {
-                superseded,
-                pushed,
-                pushed_at: now,
-            },
-        );
+        let earlier = by_stream.remove(&stream_id);
+        let push = super::PushedHead::after(earlier, reported, reported_checks, pushed, now);
+        let _previous = by_stream.insert(stream_id, push);
         Ok(())
     }
 
-    /// Forgets the push once GitHub reports it, or a head it doesn't know, so
-    /// a branch later reset to an older commit isn't taken for GitHub lagging.
-    fn settle_push(&self, stream_id: StreamId, reported: &str) {
+    /// Forgets the push once GitHub reports it with its checks, or a head it
+    /// doesn't know, so a branch later reset to an older commit isn't taken
+    /// for GitHub lagging.
+    fn settle_push(&self, stream_id: StreamId, snapshot: &PullRequestSnapshot) {
+        let now = self.now();
         if let Ok(mut pushes) = self.pushed_heads.lock()
-            && pushes
-                .get(&stream_id)
-                .is_some_and(|push| !push.supersedes(reported))
+            && pushes.get(&stream_id).is_some_and(|push| {
+                !push.supersedes(&snapshot.head_sha)
+                    && !push.awaiting_checks(&snapshot.head_sha, &snapshot.checks, now)
+            })
         {
             let _settled = pushes.remove(&stream_id);
         }
+    }
+
+    /// The last push here, while it's still remembered.
+    pub(crate) fn recorded_push(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<Option<super::PushedHead>, CoreError> {
+        Ok(self
+            .pushed_heads
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?
+            .get(&stream_id)
+            .cloned())
+    }
+
+    /// Whether GitHub reports the last push here, as `snapshot`, before
+    /// queuing the checks it should run.
+    pub(crate) fn awaiting_checks(
+        &self,
+        stream_id: StreamId,
+        snapshot: &PullRequestSnapshot,
+    ) -> Result<bool, CoreError> {
+        let now = self.now();
+        Ok(self
+            .pushed_heads
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?
+            .get(&stream_id)
+            .is_some_and(|push| push.awaiting_checks(&snapshot.head_sha, &snapshot.checks, now)))
     }
 
     /// The commit this run pushed, while GitHub still reports `reported`, a
@@ -1432,7 +1456,7 @@ impl Core {
             })
         })?;
         if let ActionOutcome::PullRequestRecorded { pull_request, .. } = &outcome {
-            self.settle_push(pull_request.stream_id, &pull_request.snapshot.head_sha);
+            self.settle_push(pull_request.stream_id, &pull_request.snapshot);
         }
         let mut report = SyncReport::default();
         if reopened {

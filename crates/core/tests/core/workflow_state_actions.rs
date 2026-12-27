@@ -585,6 +585,154 @@ fn automatic_agent_review_waits_for_its_turn_while_the_offer_stays() {
     );
 }
 
+/// An approved workflow whose only rule starts Agent review automatically.
+fn automatic_agent_review(h: &Harness, repo: RepositoryId) -> WorkflowId {
+    let mut definition = h.create_workflow(Some(repo)).definition;
+    "Auto agent review".clone_into(&mut definition.name);
+    definition.target = WorkflowTarget::TriggerStream;
+    definition.nodes.clear();
+    definition.edges.clear();
+    definition.attached = Some(AttachedWorkflow {
+        start: None,
+        nodes: BTreeMap::new(),
+        loops: BTreeMap::new(),
+        state_actions: vec![state_rule(
+            "auto-review",
+            RuleId::PrAgentReviewNeeded,
+            true,
+            None,
+            "Agent review",
+            "reply reviewed",
+        )],
+    });
+    let id = definition.id;
+    h.edit_current(definition);
+    approve(h, id);
+    id
+}
+
+/// GitHub reports `head` with `checks`, and the pull request is refreshed.
+fn report_checks(h: &Harness, stream: StreamId, head: &str, checks: &ChecksSummary) {
+    let pull = h.detail(stream).pull_request.unwrap();
+    h.github.update_pull_request(pull.snapshot.number, |pr| {
+        head.clone_into(&mut pr.head_sha);
+        pr.checks = checks.clone();
+    });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull.id,
+        })
+        .unwrap();
+}
+
+/// Changes `file` and pushes it with Update PR. Returns the pushed head.
+fn update_with(h: &Harness, stream: StreamId, worktree: &Path, file: &str) -> String {
+    std::fs::write(worktree.join(file), "fixed\n").unwrap();
+    let _updated = h
+        .dispatch(Action::UpdatePullRequest {
+            stream_id: stream,
+            title: format!("Fix {file}"),
+            body: String::new(),
+            reply_comment_ids: Vec::new(),
+        })
+        .unwrap();
+    git_output(worktree, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned()
+}
+
+/// After a push GitHub shows the new head a little before its checks are
+/// queued. The first review still waits for them: it isn't asked for, and an
+/// automatic one doesn't start, until checks show up or plainly won't.
+#[test]
+fn the_first_agent_review_waits_for_checks_to_start_after_a_push() {
+    use mergetray_core::pulls::CheckRun;
+    use mergetray_core::readiness::ReadinessCategory;
+    let h = harness();
+    let fixture = h.register_clone("state-action-push-checks");
+    let repo = fixture.repository;
+    let workflow = automatic_agent_review(&h, repo);
+    let no_checks = ChecksSummary {
+        state: ChecksState::None,
+        passed: 0,
+        failed: 0,
+        pending: 0,
+        failing: Vec::new(),
+        runs: Vec::new(),
+    };
+    let running = ChecksSummary {
+        state: ChecksState::Pending,
+        pending: 1,
+        runs: vec![CheckRun {
+            name: "test".to_owned(),
+            state: ChecksState::Pending,
+            url: None,
+        }],
+        ..no_checks.clone()
+    };
+    let report = |stream, head: &str, checks| report_checks(&h, stream, head, checks);
+    let update = |stream, worktree: &Path, file| update_with(&h, stream, worktree, file);
+    let shown = |stream: StreamId| {
+        let readiness = h.detail(stream).summary.readiness;
+        (readiness.rule, readiness.category, readiness.next_action)
+    };
+    let waiting = |number: u32| {
+        (
+            RuleId::PrChecksPending,
+            ReadinessCategory::Waiting,
+            format!("Waiting for checks to start on #{number}"),
+        )
+    };
+
+    // Checks are running on the head before the push, so nothing starts.
+    let stream = h.create("Checks after push", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    let number = h
+        .open_pr(stream, "Checks after push")
+        .unwrap()
+        .snapshot
+        .number;
+    let before = git_output(&worktree, &["rev-parse", "HEAD"]);
+    report(stream, before.trim(), &running);
+    attach(&h, stream, workflow).unwrap();
+    let steps = || {
+        let _pass = h.core.run_workflows();
+        h.detail(stream).attached_workflow.run.unwrap().steps.len()
+    };
+    assert_eq!(steps(), 0);
+
+    // GitHub has the push but no checks for it yet: still waiting on checks.
+    let first = update(stream, &worktree, "a.txt");
+    report(stream, &first, &no_checks);
+    assert_eq!(shown(stream), waiting(number));
+    for _ in 0..3 {
+        assert_eq!(steps(), 0, "the review started before checks");
+    }
+    // Then they're queued.
+    report(stream, &first, &running);
+    assert_eq!(shown(stream).0, RuleId::PrChecksPending);
+    assert_eq!(steps(), 0);
+
+    // Checks that never show up stop holding the review.
+    let second = update(stream, &worktree, "b.txt");
+    report(stream, &second, &no_checks);
+    assert_eq!(shown(stream), waiting(number));
+    assert_eq!(steps(), 0);
+    h.clock.advance_millis(3 * 60_000);
+    assert_eq!(shown(stream).0, RuleId::PrAgentReviewNeeded);
+    wait_until("the automatic review runs", || steps() > 0);
+
+    // A pull request that never had checks asks for the review right away.
+    let plain = h.create("No checks", Some(repo), None);
+    let plain_worktree = PathBuf::from(h.environment(plain).path);
+    let _pull = h.open_pr(plain, "No checks").unwrap();
+    let before = git_output(&plain_worktree, &["rev-parse", "HEAD"]);
+    report(plain, before.trim(), &no_checks);
+    let pushed = update(plain, &plain_worktree, "a.txt");
+    report(plain, &pushed, &no_checks);
+    assert_eq!(shown(plain).0, RuleId::PrAgentReviewNeeded);
+}
+
 #[test]
 fn an_issue_never_starts_an_automatic_state_action() {
     use mergetray_core::domain::StreamKind;

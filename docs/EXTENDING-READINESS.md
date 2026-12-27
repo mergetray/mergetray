@@ -129,7 +129,10 @@ merge yet. While a person or team is still asked to review, it waits on them
 GitHub's eligibility don't make Merge primary, put the stream in Needs you, or
 mark it Ready to merge.
 The first agent review waits for checks and is not primary; a re-review
-of pushed fixes is. Pull request waits, `pr_merged`, and `pr_closed` suppress
+of pushed fixes is. After a push MergeTray made, if the replaced head had checks,
+`waiting_for_checks` holds the first review (as `pr_checks_pending`, "Waiting for
+checks to start") until GitHub reports the new head's checks or
+`CHECKS_START_LIMIT_MILLIS` passes. Pull request waits, `pr_merged`, and `pr_closed` suppress
 `session_finished` in the header and inbox. The answer stays in `pending_actions`
 for workflows. Explicit agent reviews keep their own priority.
 Agent buttons still come from workflows: the seeded attached
