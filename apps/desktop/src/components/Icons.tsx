@@ -250,11 +250,10 @@ export const ArrowLeftIcon = (props: IconProps) => (
     <path d="M13 8H3M7 4L3 8l4 4" />
   </Icon>
 );
-/** Past chats: a left arrow in a circle. */
-export const ArrowLeftCircleIcon = (props: IconProps) => (
+/** Past chats: a clock with a counter-clockwise arrow. */
+export const HistoryIcon = (props: IconProps) => (
   <Icon {...props}>
-    <circle cx="8" cy="8" r="6" />
-    <path d="M11 8H5.5M7.5 5.5L5 8l2.5 2.5" />
+    <path d="M2.5 8a5.5 5.5 0 101.6-3.9L2.5 5.5M2.5 3v2.5H5M8 5v3l2 1.5" />
   </Icon>
 );
 export const ArrowRightIcon = (props: IconProps) => (
