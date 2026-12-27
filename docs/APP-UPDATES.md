@@ -123,7 +123,7 @@ website, the stable feed, or the latest release. The `preview` tag stays on the
 first commit published; the release notes name the current one.
 
 - Feed: `https://github.com/mergetray/mergetray/releases/download/preview/latest.json`
-- Version: `0.3.<latest Build macOS app run number + 1>-preview.<preview run number>`
+- Version: `0.3.<latest Build macOS app run number + 1>-preview.<N>`, starting at `1` for each target release and incrementing for each additional preview of that release
 
 That version sorts after every stable build started so far and before the next
 one. So a preview moves on to the next release, and is never offered an older
