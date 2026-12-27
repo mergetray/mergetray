@@ -61,10 +61,10 @@ import { ChatReply } from "./ChatReply";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
 import {
-  ArrowLeftCircleIcon,
   CloseIcon,
   CollapseIcon,
   ExpandIcon,
+  HistoryIcon,
   LayersIcon,
   PanelLeftIcon,
   PanelRightIcon,
@@ -1081,7 +1081,7 @@ function OracleFlyout({
     <Menu
       label="Past chats"
       title="Past chats"
-      icon={<ArrowLeftCircleIcon />}
+      icon={<HistoryIcon />}
       variant="ghost"
       size="large"
       items={pastChats.map(({ session }) => ({
