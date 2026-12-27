@@ -15,6 +15,7 @@ let scroller: HTMLDivElement;
 let turn: HTMLElement;
 let composer: HTMLDivElement;
 let boxHeight: number;
+let heights: Map<Element, number>;
 
 const add = (parent: Element, top: number, className = "message") => {
   const element = document.createElement("div");
@@ -35,6 +36,7 @@ beforeEach(() => {
   played = [];
   tops = new Map();
   boxHeight = 500;
+  heights = new Map();
   const box = document.createElement("div");
   chat = document.createElement("div");
   chat.innerHTML = `<div class="session-body"><div class="session-scroll"><ol class="conversation"><li><section class="conversation-turn"></section></li></ol></div></div><div class="session-footer"></div>`;
@@ -60,7 +62,11 @@ beforeEach(() => {
   ) {
     return tops.get(this) ?? 0;
   });
-  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(() => boxHeight);
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return heights.get(this) ?? boxHeight;
+  });
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
   Object.defineProperty(Element.prototype, "animate", {
     configurable: true,
@@ -111,6 +117,125 @@ it("glides earlier bubbles up as a new one pops in with them", () => {
     [bubble, "translateY(60px)"],
   ]);
   expect(pops()).toEqual([bubble]);
+});
+
+it("follows a reply as it streams in without gliding anything", () => {
+  let scrollTop = 0;
+  vi.spyOn(scroller, "scrollTop", "get").mockImplementation(() => scrollTop);
+  const old = add(turn, 200);
+  const reply = add(turn, 300, "message chat-reply");
+  // The end of the turn, after the reply.
+  const end = add(turn, 340, "turn-end");
+  heights.set(reply, 40);
+  const motion = createChatMotion(chat);
+  for (let line = 1; line <= 3; line++) {
+    // A line taller, pushing what's after it down...
+    heights.set(reply, 40 + line * 20);
+    tops.set(end, 340 + line * 20);
+    motion.update();
+    // ...then pinned to the bottom again, which moves everything up.
+    scrollTop = line * 20;
+    motion.update();
+  }
+  expect(played).toEqual([]);
+
+  // A new bubble still glides the others up as it pops in.
+  const next = add(turn, 420);
+  scrollTop = 140;
+  motion.update();
+  expect(glides()).toEqual([
+    [old, "translateY(80px)"],
+    [reply, "translateY(80px)"],
+    [end, "translateY(80px)"],
+    [next, "translateY(80px)"],
+  ]);
+  expect(pops()).toEqual([next]);
+});
+
+it("glides again once a bubble is added, after following a reply", () => {
+  let scrollTop = 0;
+  vi.spyOn(scroller, "scrollTop", "get").mockImplementation(() => scrollTop);
+  const old = add(turn, 200);
+  const reply = add(turn, 300, "message chat-reply");
+  const end = add(turn, 340, "turn-end");
+  heights.set(reply, 40);
+  const motion = createChatMotion(chat);
+  heights.set(reply, 60);
+  tops.set(end, 360);
+  motion.update();
+  scrollTop = 20;
+  motion.update();
+  expect(played).toEqual([]);
+
+  // The observer sees the new bubble before it's pinned to the bottom...
+  const next = add(turn, 400);
+  motion.update();
+  expect(pops()).toEqual([next]);
+  // ...and the pinning then glides everything up, as it isn't following a reply anymore.
+  played = [];
+  scrollTop = 60;
+  motion.update();
+  expect(glides()).toEqual([
+    [old, "translateY(40px)"],
+    [reply, "translateY(40px)"],
+    [end, "translateY(40px)"],
+    [next, "translateY(40px)"],
+  ]);
+});
+
+it("glides the chat when the composer moves while a reply streams in", () => {
+  let scrollTop = 0;
+  vi.spyOn(scroller, "scrollTop", "get").mockImplementation(() => scrollTop);
+  const old = add(turn, 200);
+  const reply = add(turn, 300, "message message-streaming");
+  const end = add(turn, 340, "turn-end");
+  heights.set(reply, 40);
+  const motion = createChatMotion(chat);
+  heights.set(reply, 60);
+  tops.set(end, 360);
+  tops.set(composer, 380);
+  scrollTop = 40;
+  motion.update();
+  expect(glides()).toEqual([
+    [old, "translateY(40px)"],
+    [reply, "translateY(40px)"],
+    [end, "translateY(20px)"],
+    [composer, "translateY(20px)"],
+  ]);
+});
+
+it("follows every reply still streaming in, but glides when steps open", () => {
+  let scrollTop = 0;
+  vi.spyOn(scroller, "scrollTop", "get").mockImplementation(() => scrollTop);
+  const steps = add(turn, 100, "steps");
+  // One reply still typing on as the next starts, then the person's live words.
+  const first = add(turn, 200, "message chat-reply");
+  const second = add(turn, 260, "message message-streaming");
+  const live = add(turn, 320, "message message-user message-live");
+  heights.set(steps, 50);
+  for (const bubble of [first, second, live]) heights.set(bubble, 40);
+  const motion = createChatMotion(chat);
+  heights.set(first, 60);
+  tops.set(second, 280);
+  tops.set(live, 340);
+  motion.update();
+  scrollTop = 20;
+  motion.update();
+  heights.set(second, 60);
+  tops.set(live, 360);
+  motion.update();
+  scrollTop = 40;
+  motion.update();
+  expect(played).toEqual([]);
+
+  // Opening the steps isn't streaming, so the chat glides to make room.
+  heights.set(steps, 90);
+  tops.set(first, 240);
+  tops.set(second, 320);
+  tops.set(live, 400);
+  scrollTop = 80;
+  motion.update();
+  expect(glides()).toEqual([[steps, "translateY(40px)"]]);
 });
 
 it("holds where a bubble starts until its animation has run", async () => {
