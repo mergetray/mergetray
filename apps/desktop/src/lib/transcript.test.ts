@@ -1,12 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ItemStatus } from "../bindings/ItemStatus";
 import type { SessionItem } from "../bindings/SessionItem";
-import {
-  describeActivity,
-  describeTool,
-  describeToolInProgress,
-  turnActivity,
-} from "./transcript";
+import { describeActivity, describeTool, describeToolInProgress, turnActivity } from "./transcript";
 
 const read = (path: string): SessionItem => ({
   type: "tool_call",

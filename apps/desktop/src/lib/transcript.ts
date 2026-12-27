@@ -236,7 +236,7 @@ export function describeToolInProgress(name: string, detail: string | null): str
   const tool = describeTool(name, detail);
   const mcp = mcpTool(name);
   let head: string;
-  if (mcp !== null && tool.tag === mcp.server) {
+  if (mcp?.server === tool.tag) {
     // Other servers' tools are named, not described, so keep the server beside the name.
     head = `Using ${mcp.server} ${mcp.tool.replace(/[_-]+/g, " ").trim()}`;
   } else {
