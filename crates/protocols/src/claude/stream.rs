@@ -345,6 +345,10 @@ impl Normalizer {
                 let (output, output_truncated) = tail(output, OUTPUT_LIMIT);
                 SessionItem::Command {
                     command: text(input, "/command").unwrap_or_default().to_owned(),
+                    description: text(input, "/description")
+                        .map(str::trim)
+                        .filter(|description| !description.is_empty())
+                        .map(str::to_owned),
                     cwd: self.cwd.clone(),
                     status,
                     exit_code: None,
@@ -566,6 +570,7 @@ fn declined(item: SessionItem) -> SessionItem {
     match item {
         SessionItem::Command {
             command,
+            description,
             cwd,
             exit_code,
             output,
@@ -573,6 +578,7 @@ fn declined(item: SessionItem) -> SessionItem {
             ..
         } => SessionItem::Command {
             command,
+            description,
             cwd,
             status: ItemStatus::Declined,
             exit_code,
@@ -852,6 +858,44 @@ mod tests {
     }
 
     #[test]
+    fn commands_keep_the_agents_own_description() {
+        let mut n = Normalizer::new("/w");
+        let started = |n: &mut Normalizer, id: &str, input: Value| {
+            let observed = n.observe(&assistant(
+                "m1",
+                &json!({ "type": "tool_use", "id": id, "name": "Bash", "input": input }),
+            ));
+            match observed.as_slice() {
+                [
+                    Observation::ItemStarted {
+                        item: SessionItem::Command { description, .. },
+                        ..
+                    },
+                ] => description.clone(),
+                other => panic!("expected a started command: {other:?}"),
+            }
+        };
+        assert_eq!(
+            started(
+                &mut n,
+                "t1",
+                json!({ "command": "cargo test", "description": "Run the tests" })
+            ),
+            Some("Run the tests".to_owned())
+        );
+        assert_eq!(started(&mut n, "t2", json!({ "command": "ls" })), None);
+        assert_eq!(
+            started(
+                &mut n,
+                "t3",
+                json!({ "command": "ls", "description": "  " })
+            ),
+            None,
+            "a blank description is no description"
+        );
+    }
+
+    #[test]
     fn denied_tools_and_failed_turns_say_so() {
         let mut n = Normalizer::new("/w");
         let _started = n.observe(&assistant(
@@ -876,6 +920,7 @@ mod tests {
             item_id: "t1".to_owned(),
             item: SessionItem::Command {
                 command: "git push".to_owned(),
+                description: None,
                 cwd: "/w".to_owned(),
                 status: ItemStatus::Declined,
                 exit_code: None,

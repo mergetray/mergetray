@@ -78,7 +78,7 @@ fn main() {
 /// - `structured <json>`: checks the launch schema, scripts native output or its absence
 /// - `subagents`: reports whether background tasks are disabled for this process
 /// - `think <text>`: thinks `<text>` (a visible thinking block), then answers
-/// - `run <command>`: runs a Bash command, then finishes
+/// - `run <command>`: runs a Bash command (described as `Run <command>`), then finishes
 /// - `edit <path>`: writes the file (the Edit tool), then finishes
 /// - `create <path>`: creates the file (the Write tool), then finishes
 /// - `plan`: writes a to-do list (`TodoWrite`)
@@ -584,6 +584,23 @@ mod stream {
             }
         }
 
+        /// Runs `command` through Bash, described the way Claude Code describes it.
+        fn run_turn(&self, command: &str) {
+            let tool = self.tool(
+                "Bash",
+                &json!({ "command": command, "description": format!("Run {command}") }),
+                1,
+            );
+            let output = format!("ran {command}");
+            self.tool_result(
+                &tool,
+                &output,
+                false,
+                &json!({ "stdout": output, "stderr": "" }),
+            );
+            self.say(&format!("Ran {command}"), 2);
+        }
+
         fn screenshot_turn(&self) {
             let tool = self.tool("mcp__browser__screenshot", &json!({}), 1);
             self.tool_result(&tool, &json!([
@@ -624,17 +641,7 @@ mod stream {
                     self.say("Thought it through", 2);
                 }
                 "screenshot" => self.screenshot_turn(),
-                "run" => {
-                    let tool = self.tool("Bash", &json!({ "command": rest }), 1);
-                    let output = format!("ran {rest}");
-                    self.tool_result(
-                        &tool,
-                        &output,
-                        false,
-                        &json!({ "stdout": output, "stderr": "" }),
-                    );
-                    self.say(&format!("Ran {rest}"), 2);
-                }
+                "run" => self.run_turn(rest),
                 "edit" | "create" => self.edit_turn(verb, rest),
                 "plan" => {
                     let tool = self.tool(

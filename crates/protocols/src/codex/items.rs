@@ -112,6 +112,7 @@ pub fn normalize(item: &Value) -> Option<(String, SessionItem)> {
             );
             SessionItem::Command {
                 command: text(item, "command"),
+                description: None,
                 cwd: text(item, "cwd"),
                 status: item_status(item.get("status")),
                 exit_code: item

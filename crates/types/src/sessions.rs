@@ -148,6 +148,9 @@ pub enum SessionItem {
     },
     Command {
         command: String,
+        /// The agent's own one-line explanation of why it ran the command.
+        #[serde(default)]
+        description: Option<String>,
         cwd: String,
         status: ItemStatus,
         exit_code: Option<i32>,

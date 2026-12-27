@@ -58,7 +58,8 @@ import {
   filesLabel,
   formatDuration,
   splitPath,
-  toolVerb,
+  describeTool,
+  describeToolInProgress,
   type ChangeTotals,
 } from "../lib/transcript";
 import { Button } from "./Button";
@@ -2112,9 +2113,9 @@ function isToolEntry(entry: { item?: SessionItem; question?: Approval }): boolea
 function activityHint(item: SessionItem): string | null {
   switch (item.type) {
     case "command":
-      return `Running ${item.command}`;
+      return item.description === null ? `Running ${item.command}` : `Running: ${item.description}`;
     case "tool_call":
-      return item.detail === null ? `Using ${item.name}` : `${toolVerb(item.name)} ${item.detail}`;
+      return describeToolInProgress(item.name, item.detail);
     case "web_search":
       return `Searching for ${item.query}`;
     case "file_change":
@@ -2535,9 +2536,15 @@ const TranscriptItem = memo(function TranscriptItem({
             title={item.cwd === "" ? undefined : `in ${item.cwd}`}
           >
             <ChevronIcon className={open ? "command-chevron open" : "command-chevron"} />
-            <span className="mono truncate" title={item.command}>
-              <span className="command-prompt">$</span> {item.command}
-            </span>
+            {item.description === null ? (
+              <span className="mono truncate" title={item.command}>
+                <span className="command-prompt">$</span> {item.command}
+              </span>
+            ) : (
+              <span className="command-description truncate" title={item.command}>
+                {item.description}
+              </span>
+            )}
             {item.exitCode !== null &&
             item.exitCode !== 0 &&
             (item.status === "completed" || item.status === "failed") ? (
@@ -2548,6 +2555,11 @@ const TranscriptItem = memo(function TranscriptItem({
           </button>
           {open && (
             <div className="command-detail">
+              {item.description !== null && (
+                <pre className="command-text">
+                  <span className="command-prompt">$</span> {item.command}
+                </pre>
+              )}
               {item.output === "" ? (
                 <p className="command-empty">No output</p>
               ) : (
@@ -2615,23 +2627,33 @@ const TranscriptItem = memo(function TranscriptItem({
           image={{ kind: "image", href: item.source, text: "Tool image", external: false }}
         />
       );
-    case "tool_call":
+    case "tool_call": {
+      const tool = describeTool(item.name, item.detail);
       return (
-        <div className={`tool-call tool-call-${item.status}`}>
-          <span className="tool-verb">{toolVerb(item.name)}</span>
-          {item.detail !== null ? (
-            <span className="tool-detail mono truncate" title={item.detail}>
-              {item.detail}
+        <div
+          className={["tool-call", `tool-call-${item.status}`, tool.quiet ? "tool-call-quiet" : ""]
+            .filter(Boolean)
+            .join(" ")}
+          title={item.name}
+        >
+          <span className={tool.subject === null ? "tool-verb tool-verb-only" : "tool-verb"}>
+            {tool.verb}
+          </span>
+          {tool.subject !== null && (
+            <span
+              className={
+                item.detail === null ? "tool-detail truncate" : "tool-detail mono truncate"
+              }
+              title={`${tool.subject}\n${item.name}`}
+            >
+              {tool.subject}
             </span>
-          ) : (
-            <span className="tool-detail truncate">{item.name}</span>
           )}
-          {item.detail !== null && toolVerb(item.name) === "Used" && (
-            <span className="tool-name">{item.name}</span>
-          )}
+          {tool.tag !== null && <span className="tool-name">{tool.tag}</span>}
           <StatusMark status={item.status} />
         </div>
       );
+    }
     case "web_search":
       return (
         <div className="tool-call">

@@ -23,7 +23,7 @@ A session you start by typing is titled with your prompt's first line, then rena
 
 Switch conversations with the session menu at the top of **Sessions**: open it to choose any session, including ended ones, or use **‹** and **›** (⌘⇧[ and ⌘⇧]) to step through the open sessions. Drag the **Sessions** tool tab to move the whole panel. Hiding the panel leaves your sessions running. To bring it back, choose **Sessions** from the **View** menu.
 
-The transcript groups work into turns. Read the reply for the outcome, then inspect individual commands, output, and file changes when you need the evidence. When a Claude Code tool returns a screenshot, it appears above the reply even when the work details are collapsed. A tool that only reports a file path won’t show a preview.
+The transcript groups work into turns. Read the reply for the outcome, then inspect individual commands, output, and file changes when you need the evidence. Claude Code commands are labeled with the agent's own explanation of why it ran them; expand a command to see exactly what ran and its output. MergeTray actions read as plain sentences, such as "Updated a review comment". Hover over any step to see the tool's raw name. When a Claude Code tool returns a screenshot, it appears above the reply even when the work details are collapsed. A tool that only reports a file path won’t show a preview.
 
 If Codex, Claude Code, or Pi asks a question, choose or type an answer and select **Send answer**. A permission request has its own **Approve** and **Decline** controls.
 

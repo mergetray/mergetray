@@ -279,6 +279,7 @@ impl Normalizer {
                 let (output, output_truncated) = tail(&result_text(result), OUTPUT_LIMIT);
                 SessionItem::Command {
                     command: text(input, "/command").unwrap_or_default().to_owned(),
+                    description: None,
                     cwd: self.cwd.clone(),
                     status,
                     exit_code: result

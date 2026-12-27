@@ -9,7 +9,11 @@ export type SessionItem = { "type": "warning", text: string, } | { "type": "ackn
 /**
  * The turn's final answer, as opposed to commentary along the way.
  */
-finalAnswer: boolean, } | { "type": "reasoning", summary: string, } | { "type": "command", command: string, cwd: string, status: ItemStatus, exitCode: number | null, 
+finalAnswer: boolean, } | { "type": "reasoning", summary: string, } | { "type": "command", command: string, 
+/**
+ * The agent's own one-line explanation of why it ran the command.
+ */
+description: string | null, cwd: string, status: ItemStatus, exitCode: number | null, 
 /**
  * Combined output, truncated to the last part when long.
  */
