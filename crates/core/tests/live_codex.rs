@@ -136,6 +136,7 @@ fn codex_can_commit_inside_a_mergetray_worktree() {
                 prompt: "Run exactly this shell command and nothing else: \
                          git commit --allow-empty -m 'mergetray live check'. Then reply with the single word DONE."
                     .to_owned(),
+                spoken: false,
                 files: Vec::new(),
             model: None,
                 effort: None,
@@ -204,6 +205,7 @@ fn codex_asks_before_running_gh_because_its_sandbox_has_no_network() {
                 stream_id,
                 prompt: "Use the gh CLI to find the login of the authenticated GitHub user, then reply with it."
                     .to_owned(),
+                spoken: false,
                 files: Vec::new(),
             model: None,
                 effort: None,
@@ -281,6 +283,7 @@ fn observation_start_and_resume_keep_the_same_policy() {
                 stream_id,
                 execution_policy: policy.clone(),
                 prompt: prompt.clone(),
+                spoken: false,
                 files: vec![],
                 model: None,
                 effort: Some("low".to_owned()),
@@ -326,6 +329,7 @@ fn observation_start_and_resume_keep_the_same_policy() {
                 approval_level: None,
                 session_id: session.id,
                 text: prompt,
+                spoken: false,
                 files: vec![],
                 model: None,
                 effort: None,

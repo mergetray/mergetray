@@ -361,6 +361,7 @@ fn start_building_over_mcp_is_only_for_ordinary_sessions() {
             provider: SessionProvider::Codex,
             stream_id: limited_stream,
             prompt: "hang".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

@@ -2404,6 +2404,7 @@ dependencies = [
  "portable-pty",
  "rusqlite",
  "rustix",
+ "security-framework",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2426,6 +2427,7 @@ dependencies = [
 name = "mergetray-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "mac-notification-sys",
  "mergetray-core",
  "objc2-app-kit",
@@ -2444,6 +2446,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "tungstenite",
  "uuid",
 ]
 
@@ -5039,6 +5042,9 @@ dependencies = [
  "httparse",
  "log",
  "rand",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
 ]

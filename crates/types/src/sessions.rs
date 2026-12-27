@@ -130,6 +130,11 @@ pub enum SessionItem {
     Warning {
         text: String,
     },
+    /// Dingus's quick spoken reaction to something said to him by voice
+    /// ("On it, checking that now."), said before his reply.
+    Acknowledgement {
+        text: String,
+    },
     UserMessage {
         text: String,
     },

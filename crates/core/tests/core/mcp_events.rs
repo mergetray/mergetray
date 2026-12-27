@@ -129,6 +129,7 @@ fn list_events_paginates_by_cursor_and_enforces_stream_tree_scoping() {
             provider: SessionProvider::Codex,
             stream_id: root,
             prompt: "reply Auto".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

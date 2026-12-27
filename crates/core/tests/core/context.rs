@@ -685,6 +685,7 @@ fn session_with_policy(h: &Harness, stream: StreamId, policy: ExecutionPolicy) -
             execution_policy: policy,
             stream_id: stream,
             prompt: "reply Done".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

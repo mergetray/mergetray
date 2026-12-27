@@ -1292,6 +1292,7 @@ impl Core {
             preview_setup: false,
             workflow_memory,
             purpose: crate::sessions::LaunchPurpose::Chat,
+            spoken: false,
         };
         let local_review = *purpose == Some(AgentTaskKind::LocalReview);
         let reusable = if let Some(source_id) = session_from.as_deref() {
@@ -1547,6 +1548,7 @@ impl Core {
                 model,
                 effort,
                 purpose: crate::sessions::TurnPurpose::Task,
+                spoken: false,
             },
         )?;
         self.commit(id, |tx| {

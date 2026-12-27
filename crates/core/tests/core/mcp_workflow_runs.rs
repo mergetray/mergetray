@@ -1917,6 +1917,7 @@ fn build_it_handoff_and_followup_enforce_actor_launch_access_and_caller_retry_hi
             provider: SessionProvider::Codex,
             execution_policy: ExecutionPolicy::Ordinary,
             prompt: "reply initial".to_owned(),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,

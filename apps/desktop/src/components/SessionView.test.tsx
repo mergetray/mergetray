@@ -114,7 +114,9 @@ const update = async (run: () => void) => {
 const resize = (element: Element) => {
   for (const observer of observers) if (observer.targets.has(element)) observer.notify();
 };
+/** The reader scrolls, by hand: a wheel gesture, then the scroll it makes. */
 const scroll = (value: number) => {
+  scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true }));
   scroller.scrollTop = value;
   scroller.dispatchEvent(new Event("scroll"));
 };
@@ -268,6 +270,34 @@ it("follows content growth until the reader scrolls up and resumes at the bottom
     resize(scroller);
   });
   expect(top).toBe(1200);
+});
+
+it("lets a held scrollbar stop following, however long it's held first", async () => {
+  let now = 1000;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  await update(() => {
+    scroller.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  });
+  now += 5000;
+  await update(() => {
+    top = 300;
+    scroller.dispatchEvent(new Event("scroll"));
+  });
+  expect(top).toBe(300);
+  expect(host.querySelector(".jump-latest")).not.toBeNull();
+  // Let go anywhere, and back at the bottom: content moving the scroll isn't the reader.
+  await update(() => {
+    top = 600;
+    scroller.dispatchEvent(new Event("scroll"));
+    document.body.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  });
+  now += 5000;
+  await update(() => {
+    top = 500;
+    scroller.dispatchEvent(new Event("scroll"));
+  });
+  expect(top).toBe(600);
+  expect(host.querySelector(".jump-latest")).toBeNull();
 });
 
 /** Play animation frames by hand. */

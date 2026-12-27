@@ -590,6 +590,7 @@ fn remote_access_actions_enforce_human_only_policy() {
             provider: mergetray_core::sessions::SessionProvider::Codex,
             execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
             prompt: "reply ok".to_owned(),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,

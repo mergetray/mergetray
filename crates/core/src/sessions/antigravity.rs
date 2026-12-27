@@ -1417,7 +1417,7 @@ impl Transcript {
                     &conn,
                     id,
                     &turn_id,
-                    super::results::unwrap_json_fence(&chunk.text),
+                    super::results::unwrap_json_fence(&runtime.chat_text(id, &chunk.text)),
                 )?;
             }
             let item = if chunk.thought {

@@ -3,7 +3,8 @@
 //! `ask-once` (only `allow_once`), `ask-mcp <name>` (an MCP tool permission request
 //! with `kind: "other"`, offering `allow_once` and `reject_once`), `echo` (replies with the whole
 //! prompt), `whoami` (replies with its settings, flags, and MCP server), `config` (changes its own
-//! settings), `pid`, `fail`, `crash`, `hang`, and `again` (only after a resume).
+//! settings), `pid`, `fail`, `crash`, `hang`, `again` (only after a resume), `reply <text>`,
+//! and `speak <line> | <text>` (a `<spoken>` line, the tags split across chunks).
 //! It offers ACP modes `default`, `accept-edits`, and `auto`, but not `plan`, and
 //! refuses `session/new` as signed out on branches containing `needs-sign-in`. On branches
 //! containing `no-auto-mode` it plays an older version without `auto`.
@@ -11,6 +12,9 @@
 use std::io::{self, BufRead, Write};
 
 use serde_json::{Value, json};
+
+#[path = "support/speak.rs"]
+mod speak;
 
 struct Settings {
     model: String,
@@ -165,7 +169,7 @@ fn run_script(
     {
         return run_structured(send, &fake.active, id, prompt, rest);
     }
-    match prompt.lines().last().unwrap_or_default() {
+    match speak::script(prompt).lines().last().unwrap_or_default() {
         "ask" | "ask-once" => {
             if fake.skip_permissions {
                 update(
@@ -250,6 +254,9 @@ fn run_script(
             reply(send, &fake.active, id, "Matched")?;
         }
         "hang" => {}
+        line if line.starts_with("reply ") || line.starts_with("speak ") => {
+            scripted_reply(send, &fake.active, id, line)?;
+        }
         "again" if fake.resumed => reply(send, &fake.active, id, "Resumed")?,
         _ => return Err(format!("unexpected prompt {prompt:?}").into()),
     }
@@ -382,11 +389,38 @@ fn reply(
     id: &Value,
     text: &str,
 ) -> io::Result<()> {
-    update(
-        send,
-        session,
-        &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
-    )?;
+    reply_in(send, session, id, &[text])
+}
+
+/// `reply <text>` or `speak <line> | <text>`.
+fn scripted_reply(
+    send: &mut impl FnMut(Value) -> io::Result<()>,
+    session: &str,
+    id: &Value,
+    line: &str,
+) -> io::Result<()> {
+    if let Some(rest) = line.strip_prefix("speak ") {
+        let (_text, chunks) = speak::answer(rest);
+        let chunks: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        return reply_in(send, session, id, &chunks);
+    }
+    reply(send, session, id, line.trim_start_matches("reply "))
+}
+
+/// Replies in `chunks`, then ends the turn.
+fn reply_in(
+    send: &mut impl FnMut(Value) -> io::Result<()>,
+    session: &str,
+    id: &Value,
+    chunks: &[&str],
+) -> io::Result<()> {
+    for text in chunks {
+        update(
+            send,
+            session,
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+        )?;
+    }
     send(json!({
         "jsonrpc":"2.0",
         "id":id,

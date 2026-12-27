@@ -15,6 +15,7 @@ fn start(h: &Harness, stream_id: StreamId, execution_policy: ExecutionPolicy) ->
             stream_id,
             execution_policy,
             prompt: "reply observed".to_owned(),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,

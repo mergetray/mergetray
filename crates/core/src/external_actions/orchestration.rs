@@ -163,6 +163,7 @@ pub(super) fn call(
                     provider,
                     stream_id,
                     prompt,
+                    spoken: false,
                     files: Vec::new(),
                     model,
                     effort,
@@ -207,6 +208,7 @@ pub(super) fn call(
                     approval_level,
                     session_id: target_id,
                     text,
+                    spoken: false,
                     files: Vec::new(),
                     model,
                     effort,
@@ -259,6 +261,7 @@ pub(super) fn call(
                 Action::SteerSession {
                     session_id: target_id,
                     text,
+                    spoken: false,
                     files: Vec::new(),
                 },
             )?;

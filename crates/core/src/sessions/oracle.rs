@@ -23,6 +23,7 @@ pub(crate) const DEFAULT_PERSONA: &str = include_str!("oracle/persona.md");
 const LIMITS: &str = include_str!("oracle/limits.md");
 const STYLE_RULES: &str = include_str!("oracle/style.md");
 const OPERATING: &str = include_str!("oracle/operating.md");
+const VOICE: &str = include_str!("oracle/voice.md");
 
 /// The memory section Dingus keeps about how the person talks.
 pub(crate) const STYLE_HEADING: &str = "How they talk";
@@ -178,6 +179,9 @@ pub(crate) fn compose(inputs: &OracleInputs<'_>) -> DingusPrompt {
             PromptSource::Fixed,
             OPERATING.trim().to_owned(),
         ),
+        // Always included: a conversation typed to for a while can turn
+        // spoken at any time, and the rules only apply to spoken turns.
+        part("Voice", PromptSource::Fixed, VOICE.trim().to_owned()),
     ];
     if !memory.is_empty() {
         parts.push(part(
@@ -391,6 +395,7 @@ mod tests {
                 ("Hard limits", PromptSource::Fixed),
                 ("How they talk", PromptSource::Fixed),
                 ("How you work", PromptSource::Fixed),
+                ("Voice", PromptSource::Fixed),
                 ("Memory", PromptSource::Learned),
                 ("Workspace", PromptSource::Live),
             ]

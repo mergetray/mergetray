@@ -23,6 +23,7 @@ impl Harness {
             provider: SessionProvider::Antigravity,
             stream_id,
             prompt: prompt.to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: Some("fake-gemini".into()),
             effort: Some("low".into()),
@@ -254,6 +255,7 @@ fn antigravity_sends_the_brief_once_and_keeps_the_runtimes_model_settings() {
             approval_level: None,
             session_id: session.id,
             text: "whoami".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: Some("fake-gemini-pro".to_owned()),
             effort: Some("high".to_owned()),
@@ -387,6 +389,7 @@ fn antigravity_modes_are_requested_only_when_chosen_and_offered() {
             approval_level: Some(ApprovalLevel::AntigravityDefault),
             session_id: session.id,
             text: "whoami".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,
@@ -419,6 +422,7 @@ fn antigravity_queues_follow_ups_while_active_and_runs_them_in_order() {
         .dispatch(Action::SteerSession {
             session_id: session.id,
             text: "Steer me".to_owned(),
+            spoken: false,
             files: Vec::new(),
         })
         .unwrap_err()

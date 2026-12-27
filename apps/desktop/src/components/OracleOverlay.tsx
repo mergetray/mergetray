@@ -59,11 +59,10 @@ import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { useSetupTools } from "../lib/useSetupTools";
 import { Button } from "./Button";
 import { ChatReply } from "./ChatReply";
-import { Dingus } from "./Dingus";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
 import {
-  ChatIcon,
+  ArrowLeftCircleIcon,
   CloseIcon,
   CollapseIcon,
   ExpandIcon,
@@ -71,14 +70,19 @@ import {
   PanelLeftIcon,
   PanelRightIcon,
   PlusIcon,
-  SettingsIcon,
 } from "./Icons";
 import { Menu } from "./Menu";
 import { awaitingOracleAgent, defaultOracleConfig } from "./OracleSettings";
+import {
+  OracleFabDingus,
+  OracleFabVoice,
+  OracleVoiceBar,
+  OracleVoiceProvider,
+  useOracleVoice,
+} from "./OracleVoice";
 import { Prose } from "./Prose";
-import { Select } from "./Select";
 import { SessionComposer } from "./SessionComposer";
-import { SessionView } from "./SessionView";
+import { LiveWords, SessionView } from "./SessionView";
 import { SidebarResizer } from "./SidebarResizer";
 import { Spinner } from "./Spinner";
 import { TextArea } from "./TextArea";
@@ -273,6 +277,8 @@ export function OracleOverlay({
 
   // ⌘D hides Dingus altogether, across restarts.
   const [hidden, setHidden] = useState(() => readStored(HIDDEN_KEY) === "true");
+  // Hidden with ⌘D: the next time his chat opens, it's a new one.
+  const [startNew, setStartNew] = useState(false);
   const [savedDock] = useState(loadDock);
   /** The side he's docked at, or null while he floats. Closing the chat keeps it. */
   const [dockSide, setDockSide] = useState(savedDock.side);
@@ -498,6 +504,8 @@ export function OracleOverlay({
     }
     writeStored(HIDDEN_KEY, "true");
     setHidden(true);
+    // Brought back, he starts afresh: no chat left over from before.
+    setStartNew(true);
     const poof = fab === null ? null : poofOut(fab, fabCenter());
     if (poof === null) return;
     leaveTokenRef.current += 1;
@@ -773,7 +781,12 @@ export function OracleOverlay({
   if (hidden && !leaving && !open) return docks;
 
   return (
-    <>
+    <OracleVoiceProvider
+      enabled={settings.alphaFeatures.includes("voice_for_dingus")}
+      settings={settings}
+      detail={detail}
+      onOpenSettings={onOpenSettings}
+    >
       {docks}
       {open && (
         <div
@@ -793,6 +806,10 @@ export function OracleOverlay({
         <OracleFlyout
           elementRef={flyoutRef}
           contentRef={contentRef}
+          startNew={startNew}
+          onStartedNew={() => {
+            setStartNew(false);
+          }}
           origin={fabCenter()}
           box={flyout}
           controls={controlsGeometry(fabPlace, flyout)}
@@ -832,12 +849,6 @@ export function OracleOverlay({
             dismiss();
           }}
           dragging={dragging}
-          onOpenSettings={() => {
-            // Docked, it can stay open beside them.
-            if (!docked) closeFlyout(false);
-            else if (expanded) toggleExpanded();
-            onOpenSettings();
-          }}
         />
       )}
       <button
@@ -872,8 +883,9 @@ export function OracleOverlay({
         }}
       >
         {(working || needsYou) && <span className="oracle-fab-aura" aria-hidden="true" />}
+        <OracleFabVoice />
         <span className="oracle-fab-icon">
-          <Dingus
+          <OracleFabDingus
             size={FAB_SIZE}
             mood={working ? "thinking" : needsYou ? "calling" : "idle"}
             clicks={fabClicks}
@@ -881,7 +893,7 @@ export function OracleOverlay({
           />
         </span>
       </button>
-    </>
+    </OracleVoiceProvider>
   );
 }
 
@@ -907,8 +919,12 @@ function OracleFlyout({
   dragging,
   chatDrag,
   onClose,
-  onOpenSettings,
+  startNew,
+  onStartedNew,
 }: {
+  /** Open on a new chat rather than the latest (he was hidden with ⌘D and brought back). */
+  startNew: boolean;
+  onStartedNew: () => void;
   elementRef: RefObject<HTMLElement | null>;
   /** The chat, which can be shorter than the flyout's box. */
   contentRef: RefObject<HTMLDivElement | null>;
@@ -937,7 +953,6 @@ function OracleFlyout({
     "onPointerDown" | "onPointerMove" | "onPointerUp" | "onPointerCancel" | "onLostPointerCapture"
   >;
   onClose: () => void;
-  onOpenSettings: () => void;
 }) {
   const setup = useSetupTools();
   const config = settings.oracle ?? defaultOracleConfig(settings, setup.tools);
@@ -949,7 +964,13 @@ function OracleFlyout({
     setArriving(false);
     setTab(next);
   };
-  const [selection, setSelection] = useState<Selection>({ kind: "latest" });
+  const [selection, setSelection] = useState<Selection>(
+    startNew ? { kind: "new" } : { kind: "latest" },
+  );
+  // Only this opening is fresh; closing and opening again shows the latest, as usual.
+  useEffect(() => {
+    if (startNew) onStartedNew();
+  }, [startNew, onStartedNew]);
   const sent = selection.kind === "latest" ? undefined : selection.sent;
 
   // Poof in from the button once, when the flyout first mounts.
@@ -1043,6 +1064,29 @@ function OracleFlyout({
         : (sessions.find(({ session }) => session.id === selection.id)?.session ??
           (sent !== undefined ? null : (latestSession?.session ?? null)));
 
+  // Voice talks in whichever conversation shows, and shows the one it starts.
+  const voice = useOracleVoice();
+  const setVoiceSession = voice?.setSession;
+  const activeSessionId = activeSession?.id ?? null;
+  useEffect(() => {
+    setVoiceSession?.(activeSessionId);
+  }, [setVoiceSession, activeSessionId]);
+  // A chat voice starts takes over, once.
+  const voiceStarted = voice?.started ?? null;
+  const [shownStarted, setShownStarted] = useState<SessionId | null>(null);
+  if (voiceStarted !== null && voiceStarted !== shownStarted) {
+    setShownStarted(voiceStarted);
+    setSelection({ kind: "session", id: voiceStarted });
+  }
+  const voiceOn = voice?.enabled === true && voice.snapshot.phase !== "off";
+  // What they're saying to Dingus, as their bubble in the chat until it's sent.
+  const liveWords =
+    voiceOn && (voice.snapshot.phase === "hearing" || voice.snapshot.phase === "heard")
+      ? voice.snapshot.words
+      : null;
+  // What they just said, as their message until the chat has it.
+  const sendingWords = voiceOn ? voice.snapshot.sending : null;
+
   const boxStyle: FlyoutStyle = {
     left: `${String(box.left)}px`,
     top: `${String(box.top)}px`,
@@ -1053,32 +1097,21 @@ function OracleFlyout({
 
   const docked = dockSide !== null && !expanded;
   const anchored = docked || expanded;
-  const picker = tab === "chat" && sessions.length > 1 && (
-    <div className="oracle-conversation-picker">
-      <Select
-        size="large"
-        fill
-        label="Oracle conversation"
-        value={activeSession?.id ?? "__new__"}
-        options={[
-          { value: "__new__", label: "New chat" },
-          ...sessions.map(({ session }) => ({
-            value: session.id,
-            label: session.title || "Conversation",
-          })),
-        ]}
-        onChange={(value) => {
-          // A new chat that's already showing may have a message on its way.
-          setSelection((current) =>
-            value !== "__new__"
-              ? { kind: "session", id: value }
-              : activeSession === null
-                ? current
-                : { kind: "new" },
-          );
-        }}
-      />
-    </div>
+  const pastChats = sessions.filter(({ session }) => session.id !== activeSession?.id);
+  const picker = tab === "chat" && pastChats.length > 0 && (
+    <Menu
+      label="Past chats"
+      title="Past chats"
+      icon={<ArrowLeftCircleIcon />}
+      variant="ghost"
+      size="large"
+      items={pastChats.map(({ session }) => ({
+        label: session.title || "Conversation",
+        onSelect: () => {
+          setSelection({ kind: "session", id: session.id });
+        },
+      }))}
+    />
   );
 
   return (
@@ -1119,17 +1152,6 @@ function OracleFlyout({
           width: `${String(controls.width)}px`,
         }}
       >
-        <IconButton
-          size="large"
-          label="Oracle chat"
-          title="Chat"
-          pressed={tab === "chat"}
-          onClick={() => {
-            showTab("chat");
-          }}
-        >
-          <ChatIcon />
-        </IconButton>
         {tab === "chat" && activeSession !== null && (
           <IconButton
             size="large"
@@ -1153,9 +1175,6 @@ function OracleFlyout({
           }}
         >
           <LayersIcon />
-        </IconButton>
-        <IconButton size="large" label="Oracle settings" title="Settings" onClick={onOpenSettings}>
-          <SettingsIcon />
         </IconButton>
         <div className="oracle-dock-menu">
           <Menu
@@ -1217,7 +1236,11 @@ function OracleFlyout({
         </IconButton>
       </div>
 
-      <div ref={contentRef} className="oracle-flyout-content">
+      <div
+        ref={contentRef}
+        className="oracle-flyout-content"
+        data-voice={voiceOn && tab === "chat" ? "" : undefined}
+      >
         <div className="oracle-flyout-body">
           {error !== null && (
             <div className="oracle-notice">
@@ -1252,6 +1275,8 @@ function OracleFlyout({
                 }
                 agentLabel="Dingus"
                 chat
+                liveWords={liveWords}
+                sendingWords={sendingWords}
               />
             </div>
           ) : awaitingAgent ? (
@@ -1269,6 +1294,7 @@ function OracleFlyout({
                 approvalLevel: config.approvalLevel ?? defaultApproval[config.provider],
               }}
               sent={sent}
+              liveWords={liveWords ?? sendingWords}
               startedId={selection.kind === "session" && sent !== undefined ? selection.id : null}
               // A restored dock leaves focus alone until someone asks for a new chat.
               autoFocus={!restored || selection.kind !== "latest"}
@@ -1290,6 +1316,7 @@ function OracleFlyout({
             />
           )}
         </div>
+        {tab === "chat" && <OracleVoiceBar />}
         {(anchored ? [] : [verticalHandle, horizontalHandle, cornerHandle]).map((handle) => (
           <div
             key={handle}
@@ -1327,6 +1354,7 @@ function OracleNewConversation({
   provider,
   choice,
   sent,
+  liveWords,
   startedId,
   autoFocus,
   onSend,
@@ -1336,6 +1364,8 @@ function OracleNewConversation({
   choice: SessionChoice;
   /** The first message, shown while its session starts just as it will be there. */
   sent: string | undefined;
+  /** What the person is saying to Dingus right now, before it's sent. */
+  liveWords: string | null;
   /** The session it started, whose view is about to take over. */
   startedId: SessionId | null;
   autoFocus: boolean;
@@ -1417,7 +1447,7 @@ function OracleNewConversation({
   return (
     <div className="oracle-session-host oracle-new-chat">
       <div ref={chatRef} className="session session-conversation">
-        {sent !== undefined && (
+        {sent !== undefined ? (
           <div key="body" className="session-body">
             <div className="session-scroll">
               <ol className="conversation">
@@ -1435,6 +1465,19 @@ function OracleNewConversation({
               </ol>
             </div>
           </div>
+        ) : (
+          liveWords !== null &&
+          liveWords.trim() !== "" && (
+            <div key="body" className="session-body">
+              <div className="session-scroll">
+                <ol className="conversation">
+                  <li>
+                    <LiveWords words={liveWords} />
+                  </li>
+                </ol>
+              </div>
+            </div>
+          )
         )}
         <div key="footer" className="session-footer">
           <SessionComposer

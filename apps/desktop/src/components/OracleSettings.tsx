@@ -12,6 +12,7 @@ import { Box } from "./Box";
 import { Field } from "./Field";
 import { MicrophoneIcon } from "./Icons";
 import { ModelPicker } from "./ModelPicker";
+import { OracleVoiceSettings } from "./OracleVoiceSettings";
 import { Select } from "./Select";
 
 const VOICE_MODES: { value: OracleVoiceMode; label: string }[] = [
@@ -137,28 +138,44 @@ export function OracleSettings({
         </p>
       </div>
 
-      <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
-        <div className="flex items-center gap-2">
-          <MicrophoneIcon className="text-[var(--text-muted)]" />
-          <span className="text-sm font-medium">Two-way voice</span>
-          <Badge tone="neutral">Coming next</Badge>
+      {settings.alphaFeatures.includes("voice_for_dingus") ? (
+        <OracleVoiceSettings
+          disabled={disabled}
+          onVoiceChange={(voice) => {
+            updateOracle({
+              voice: {
+                mode: config.voice?.mode ?? "off",
+                provider: config.voice?.provider ?? null,
+                model: config.voice?.model ?? null,
+                voice,
+              },
+            });
+          }}
+        />
+      ) : (
+        <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
+          <div className="flex items-center gap-2">
+            <MicrophoneIcon className="text-[var(--text-muted)]" />
+            <span className="text-sm font-medium">Two-way voice</span>
+            <Badge tone="neutral">Coming next</Badge>
+          </div>
+          <Field label="Voice mode">
+            <Select
+              size="large"
+              fill
+              label="Voice mode"
+              value={config.voice?.mode ?? "off"}
+              options={VOICE_MODES}
+              disabled
+              onChange={() => undefined}
+            />
+          </Field>
+          <p className="text-xs text-[var(--text-muted)]">
+            Voice model selection, push-to-talk, and spoken replies will plug directly into this
+            Oracle session next.
+          </p>
         </div>
-        <Field label="Voice mode">
-          <Select
-            size="large"
-            fill
-            label="Voice mode"
-            value={config.voice?.mode ?? "off"}
-            options={VOICE_MODES}
-            disabled
-            onChange={() => undefined}
-          />
-        </Field>
-        <p className="text-xs text-[var(--text-muted)]">
-          Voice model selection, push-to-talk, and spoken replies will plug directly into this
-          Oracle session next.
-        </p>
-      </div>
+      )}
     </Box>
   );
 }

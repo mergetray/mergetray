@@ -143,6 +143,8 @@ const LOCAL_ONLY_ACTION_TYPES = new Set<Action["type"]>([
   "set_settings",
   "set_agent_preference",
   "rename_device",
+  "set_open_ai_key",
+  "clear_open_ai_key",
   "set_remote_access_config",
   "create_pairing_code",
   "cancel_pairing_code",

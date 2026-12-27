@@ -129,6 +129,7 @@ impl Core {
             created_at: now,
             updated_at: now,
         };
+        let _was = self.sessions.set_spoken(session.id, launch.spoken);
         self.record_new_session(id, &session, stream.repository_id, launch)?;
         let started = P::spawn(self, &session, &environment, false).and_then(|process| {
             self.start_headless_turn(

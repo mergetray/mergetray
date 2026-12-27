@@ -6,4 +6,4 @@ import type { StreamingText } from "./StreamingText";
 /**
  * What an attached session viewer receives.
  */
-export type SessionEvent = { "type": "snapshot", streaming: Array<StreamingText>, } | { "type": "item_started", itemId: string, item: SessionItem, } | { "type": "agent_delta", itemId: string, delta: string, } | { "type": "item_completed", record: SessionItemRecord, } | { "type": "changed" };
+export type SessionEvent = { "type": "snapshot", streaming: Array<StreamingText>, } | { "type": "item_started", itemId: string, item: SessionItem, } | { "type": "agent_delta", itemId: string, delta: string, } | { "type": "item_completed", record: SessionItemRecord, } | { "type": "speech", itemId: string, text: string, } | { "type": "changed" };

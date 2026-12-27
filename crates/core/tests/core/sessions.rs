@@ -12,6 +12,31 @@ use mergetray_core::sessions::{
 use super::*;
 
 impl Harness {
+    /// Starts a session with any agent; Antigravity gets the fake's model.
+    pub(crate) fn start_with(
+        &self,
+        stream_id: StreamId,
+        provider: SessionProvider,
+        prompt: &str,
+        spoken: bool,
+    ) -> Result<Session, CoreError> {
+        let antigravity = provider == SessionProvider::Antigravity;
+        match self.dispatch(Action::StartSession {
+            approval_level: None,
+            execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
+            provider,
+            stream_id,
+            prompt: prompt.to_owned(),
+            files: Vec::new(),
+            model: antigravity.then(|| "fake-gemini".to_owned()),
+            effort: antigravity.then(|| "low".to_owned()),
+            spoken,
+        })? {
+            ActionOutcome::SessionStarted { session, .. } => Ok(*session),
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+
     pub(super) fn start_session(
         &self,
         stream_id: StreamId,
@@ -23,6 +48,7 @@ impl Harness {
             execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
             stream_id,
             prompt: prompt.to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,
@@ -45,6 +71,7 @@ impl Harness {
             approval_level: None,
             session_id,
             text: text.to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,
@@ -437,22 +464,9 @@ fn turn_diffs_include_command_changes_and_commits_without_changing_the_index() {
         let h = harness();
         let fixture = h.register_clone("widgets");
         let stream = h.create("Net changes", Some(fixture.repository), None);
-        let session = match h
-            .dispatch(Action::StartSession {
-                approval_level: None,
-                provider,
-                execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
-                stream_id: stream,
-                prompt: "reply ready".to_owned(),
-                files: Vec::new(),
-                model: None,
-                effort: None,
-            })
-            .unwrap()
-        {
-            ActionOutcome::SessionStarted { session, .. } => *session,
-            other => panic!("unexpected outcome {other:?}"),
-        };
+        let session = h
+            .start_with(stream, provider, "reply ready", false)
+            .unwrap();
         let _idle = h.wait_for_state(session.id, SessionState::Idle);
         let environment = h.detail(stream).environment.unwrap().environment;
         let path = Path::new(&environment.path);
@@ -623,6 +637,7 @@ fn sessions_can_share_a_worktree_while_one_is_working() {
         .dispatch(Action::SteerSession {
             session_id: first.id,
             text: "Change course".to_owned(),
+            spoken: false,
             files: Vec::new(),
         })
         .unwrap();
@@ -672,6 +687,7 @@ fn sessions_can_share_a_worktree_while_one_is_working() {
         h.dispatch(Action::SteerSession {
             session_id: first.id,
             text: "Too late".to_owned(),
+            spoken: false,
             files: Vec::new(),
         })
         .is_err()
@@ -961,6 +977,7 @@ fn standalone_sessions_resume_with_their_files_in_the_same_folder_after_restart(
                 execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
                 stream_id: stream,
                 prompt: "edit outline.txt".to_owned(),
+                spoken: false,
                 files: Vec::new(),
                 model: None,
                 effort: None,
@@ -1095,6 +1112,7 @@ fn session_screenshots_are_read_from_the_working_folder() {
             approval_level: None,
             session_id: session.id,
             text: format!("![Screenshot]({})", outside_image.display()),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,
@@ -1189,6 +1207,7 @@ fn session_images_reject_agent_authored_outside_links_and_symlinks() {
                 outside_link.display(),
                 outside_link_dir.join("secret.png").display()
             ),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,
@@ -1232,6 +1251,7 @@ fn session_images_reject_agent_authored_outside_links_and_symlinks() {
             stream_id: stream,
             provider: SessionProvider::Codex,
             prompt: format!("reply ![Auto]({})", agent_only.display()),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,
@@ -1678,6 +1698,7 @@ fn a_session_started_with_only_files_is_not_named() {
             execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
             stream_id: stream,
             prompt: String::new(),
+            spoken: false,
             files: vec![file.to_str().unwrap().to_owned()],
             model: None,
             effort: None,
@@ -1741,6 +1762,7 @@ fn step_and_agent_started_sessions_keep_their_titles() {
                 execution_policy: mergetray_core::sessions::ExecutionPolicy::Ordinary,
                 stream_id: child,
                 prompt: "reply from an agent".to_owned(),
+                spoken: false,
                 files: Vec::new(),
                 model: None,
                 effort: None,

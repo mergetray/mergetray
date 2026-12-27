@@ -38,6 +38,16 @@ describe("idlePose", () => {
     expect(range((p) => p.mouthLift)).toBeGreaterThan(0.01);
     expect(range((p) => p.blink)).toBeGreaterThan(0.9);
   });
+  it("breathes and sways on the spot, barely", () => {
+    const range = (pick: (pose: ReturnType<typeof idlePose>) => number) =>
+      Math.max(...samples.map(pick)) - Math.min(...samples.map(pick));
+    expect(range((p) => p.squash)).toBeGreaterThan(0.006);
+    expect(range((p) => p.lean)).toBeGreaterThan(0.015);
+    for (const { squash, lean } of samples) {
+      expect(Math.abs(squash)).toBeLessThan(0.015);
+      expect(Math.abs(lean)).toBeLessThan(0.035);
+    }
+  });
 });
 
 describe("thinkPose", () => {

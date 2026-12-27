@@ -46,7 +46,9 @@ fn session_event_bytes(event: &SessionEvent) -> usize {
         SessionEvent::Snapshot { streaming } => {
             streaming.iter().map(|entry| entry.text.len()).sum()
         }
-        SessionEvent::AgentDelta { delta, .. } => delta.len(),
+        SessionEvent::AgentDelta { delta, .. } | SessionEvent::Speech { text: delta, .. } => {
+            delta.len()
+        }
         SessionEvent::ItemStarted { item, .. } => {
             serde_json::to_string(item).map_or(0, |json| json.len())
         }

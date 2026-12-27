@@ -213,7 +213,7 @@ const mergetrayPlugin = {
 };
 
 export default tseslint.config(
-  { ignores: ["dist", "src-tauri", "src/bindings"] },
+  { ignores: ["dist", "public", "src-tauri", "src/bindings"] },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   ...tseslint.configs.stylisticTypeChecked,

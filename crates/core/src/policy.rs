@@ -133,6 +133,8 @@ impl Action {
             Action::SetSettings { .. }
             | Action::SetAgentPreference { .. }
             | Action::RenameDevice { .. }
+            | Action::SetOpenAiKey { .. }
+            | Action::ClearOpenAiKey
             | Action::SetDingusPersona { .. }
             | Action::ResetDingusPersona
             | Action::SetRemoteAccessConfig { .. }

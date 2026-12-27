@@ -231,6 +231,7 @@ fn replacement_interrupts_terminals_and_active_agents() {
             provider: mergetray_core::sessions::SessionProvider::ClaudeCode,
             stream_id: stream,
             prompt: "hang".to_owned(),
+            spoken: false,
             files: vec![],
             model: None,
             effort: None,

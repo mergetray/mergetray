@@ -1,0 +1,175 @@
+import { useState } from "react";
+
+import { apiErrorOf, backend } from "../api";
+import { useDispatch, useVoiceStatus } from "../api/queries";
+import { playSample } from "../lib/voice/player";
+import { Button } from "./Button";
+import { ErrorNotice } from "./ErrorNotice";
+import { Field } from "./Field";
+import { MicrophoneIcon } from "./Icons";
+import { Select } from "./Select";
+import { TextInput } from "./TextInput";
+
+const KEYS_PAGE = "https://platform.openai.com/api-keys";
+
+/** Each voice's sample, rendered once per run. */
+const samples = new Map<string, string[]>();
+
+/** Plays `voice`'s sample, from the cache after the first time. */
+async function playVoiceSample(voice: string): Promise<void> {
+  const cached = samples.get(voice);
+  await playSample(async (play) => {
+    if (cached !== undefined) {
+      for (const chunk of cached) play(chunk);
+      return;
+    }
+    const chunks: string[] = [];
+    await backend.voiceSample(voice, (event) => {
+      if (event.type !== "audio") return;
+      chunks.push(event.pcm);
+      play(event.pcm);
+    });
+    if (chunks.length > 0) samples.set(voice, chunks);
+  });
+}
+
+/** The OpenAI key and the voice Dingus speaks in. */
+export function OracleVoiceSettings({
+  disabled,
+  onVoiceChange,
+}: {
+  disabled: boolean;
+  onVoiceChange: (voice: string) => void;
+}) {
+  const status = useVoiceStatus();
+  const save = useDispatch();
+  const remove = useDispatch();
+  const [key, setKey] = useState("");
+  const [sampling, setSampling] = useState<string | null>(null);
+  const [sampleError, setSampleError] = useState<unknown>(null);
+  const saved = status.data?.key === "saved";
+  const voices = status.data?.voices ?? [];
+  const voice = status.data?.voice ?? null;
+
+  const submit = () => {
+    const trimmed = key.trim();
+    if (trimmed === "" || save.isPending) return;
+    save.mutate(
+      { type: "set_open_ai_key", key: trimmed },
+      {
+        onSuccess: () => {
+          setKey("");
+        },
+      },
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
+      <div className="flex items-center gap-2">
+        <MicrophoneIcon className="text-[var(--text-muted)]" />
+        <span className="text-sm font-medium">Voice</span>
+      </div>
+      <Field label="OpenAI API key">
+        {saved ? (
+          <div className="flex items-center gap-2">
+            <span className="text-[var(--text-muted)]">Saved</span>
+            <Button
+              size="standard"
+              variant="outline"
+              loading={remove.isPending}
+              disabled={disabled}
+              onClick={() => {
+                remove.mutate({ type: "clear_open_ai_key" });
+              }}
+            >
+              Remove
+            </Button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <TextInput
+              size="large"
+              fill
+              type="password"
+              label="OpenAI API key"
+              placeholder="sk-…"
+              value={key}
+              autoComplete="off"
+              noAutoCorrect
+              disabled={disabled || save.isPending}
+              onChange={setKey}
+              onSubmit={submit}
+            />
+            <Button
+              size="standard"
+              variant="solid"
+              loading={save.isPending}
+              disabled={disabled || key.trim() === ""}
+              onClick={submit}
+            >
+              Save
+            </Button>
+          </div>
+        )}
+      </Field>
+      {save.isError && <ErrorNotice error={apiErrorOf(save.error)} />}
+      {remove.isError && <ErrorNotice error={apiErrorOf(remove.error)} />}
+      {status.isError && <ErrorNotice error={apiErrorOf(status.error)} />}
+      <p className="text-xs text-[var(--text-muted)]">
+        Used only for Dingus's voice. Stored in your Keychain.{" "}
+        <Button
+          variant="link"
+          onClick={() => {
+            void backend.openUrl(KEYS_PAGE);
+          }}
+        >
+          Get a key at platform.openai.com
+        </Button>
+      </p>
+      <div className="flex items-end gap-2">
+        <Field label="Voice" className="min-w-[200px] flex-1">
+          <Select
+            size="large"
+            fill
+            label="Voice"
+            value={voice ?? ""}
+            disabled={disabled || !saved || voice === null}
+            options={voices.map((name) => ({
+              value: name,
+              label: name.charAt(0).toUpperCase() + name.slice(1),
+            }))}
+            onChange={onVoiceChange}
+          />
+        </Field>
+        <Button
+          size="large"
+          variant="outline"
+          title="Play a sample"
+          disabled={!saved || voice === null || sampling !== null}
+          loading={sampling !== null && sampling === voice}
+          onClick={() => {
+            if (voice === null) return;
+            setSampling(voice);
+            setSampleError(null);
+            void playVoiceSample(voice)
+              .catch((error: unknown) => {
+                setSampleError(error);
+              })
+              .finally(() => {
+                setSampling(null);
+              });
+          }}
+        >
+          <span aria-hidden="true">▶</span>
+          <span className="sr-only">Play a sample of {voice ?? "the voice"}</span>
+        </Button>
+      </div>
+      {sampleError !== null && <ErrorNotice error={apiErrorOf(sampleError)} />}
+      <p className="text-xs text-[var(--text-muted)]">
+        Click the mic in Dingus's chat to talk to him. What you say and what he says aloud go to
+        OpenAI; nothing is recorded.
+      </p>
+    </div>
+  );
+}

@@ -81,6 +81,10 @@ uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
 nix = { version = "0.32.0", default-features = false, features = ["socket", "user"] }
 rustix = { version = "1.1.6", features = ["event", "process", "system"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The Keychain, for the OpenAI key behind Dingus's voice.
+security-framework = "3.7.0"
+
 [dev-dependencies]
 # Tests build and exercise the headless executable and scripted fake providers.
 mergetray-core = { path = ".", features = ["headless", "test-fakes"] }

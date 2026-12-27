@@ -347,7 +347,7 @@ impl Core {
                 refreshed.snapshot.head_sha
             ),
             &[],
-            crate::sessions::TurnOptions { approval_level: None,  model: None, effort: None, purpose: crate::sessions::TurnPurpose::Task },
+            crate::sessions::TurnOptions { approval_level: None,  model: None, effort: None, purpose: crate::sessions::TurnPurpose::Task, spoken: false },
         )
     }
 
@@ -463,6 +463,7 @@ impl Core {
                 preview_setup: false,
                 workflow_memory: false,
                 purpose: crate::sessions::LaunchPurpose::Chat,
+                spoken: false,
             },
         )
     }
@@ -530,6 +531,7 @@ impl Core {
                 preview_setup: false,
                 workflow_memory: false,
                 purpose: crate::sessions::LaunchPurpose::Chat,
+                spoken: false,
             },
             |tx, session, _turn, environment_created| {
                 Ok(ActionOutcome::SessionStarted {
@@ -591,6 +593,7 @@ impl Core {
                     preview_setup: false,
                     workflow_memory: false,
                     purpose: crate::sessions::LaunchPurpose::Planning,
+                    spoken: false,
                 },
             )?
         };
@@ -758,6 +761,7 @@ impl Core {
                 preview_setup: false,
                 workflow_memory: false,
                 purpose,
+                spoken: false,
             },
         )
     }
@@ -821,6 +825,7 @@ impl Core {
                 preview_setup: false,
                 workflow_memory: false,
                 purpose: crate::sessions::LaunchPurpose::Build,
+                spoken: false,
             },
         )?;
         self.end_planning_after_start(id, stream_id);
@@ -888,6 +893,7 @@ impl Core {
                 preview_setup: false,
                 workflow_memory: false,
                 purpose: crate::sessions::LaunchPurpose::Chat,
+                spoken: false,
             },
         )
     }
@@ -928,6 +934,7 @@ impl Core {
                     model: launch.model,
                     effort: launch.effort,
                     purpose: crate::sessions::TurnPurpose::Task,
+                    spoken: false,
                 },
                 updated_task,
             );
@@ -1198,6 +1205,7 @@ impl Core {
                 preview_setup: false,
                 workflow_memory: false,
                 purpose: crate::sessions::LaunchPurpose::Chat,
+                spoken: false,
             },
         )?;
         self.take_agent_reviews(id, reviews)?;

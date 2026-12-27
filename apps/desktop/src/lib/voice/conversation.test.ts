@@ -1,0 +1,308 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Action } from "../../bindings/Action";
+import type { ActionOutcome } from "../../bindings/ActionOutcome";
+import type { HearingEvent } from "../../bindings/HearingEvent";
+import type { VoiceEvent } from "../../bindings/VoiceEvent";
+import {
+  IDLE_LIMIT_MS,
+  VoiceConversation,
+  type VoiceDependencies,
+  type VoiceSessionView,
+} from "./conversation";
+import { encodePcm } from "./pcm";
+
+const FRAME_MS = 20;
+const LOUD = 0.3;
+
+/** The mic's port: what the worklet posts frames to. */
+let port: { onmessage: ((message: { data: unknown }) => void) | null };
+/** Every piece of his voice started, and how to end it. */
+let playing: { onended: (() => void) | null }[];
+
+class FakeNode {
+  gain = {
+    value: 1,
+    cancelScheduledValues: () => undefined,
+    setTargetAtTime: () => undefined,
+  };
+  frequencyBinCount = 128;
+  fftSize = 256;
+  connect() {
+    return undefined;
+  }
+}
+
+class FakeAudioContext {
+  state = "running";
+  currentTime = 0;
+  destination = {};
+  audioWorklet = { addModule: () => Promise.resolve() };
+  createGain = () => new FakeNode();
+  createAnalyser = () => new FakeNode();
+  createMediaStreamSource = () => new FakeNode();
+  createBuffer = () => ({ duration: 1, copyToChannel: () => undefined });
+  createBufferSource = () => {
+    const source = {
+      onended: null,
+      connect: () => undefined,
+      start: () => {
+        playing.push(source);
+      },
+      stop: () => undefined,
+    };
+    return source;
+  };
+  resume = () => Promise.resolve();
+  close = () => Promise.resolve();
+}
+
+/** Runs `ms` of mic frames at one loudness. */
+async function frames(ms: number, rms: number) {
+  for (let at = 0; at < ms; at += FRAME_MS) {
+    port.onmessage?.({ data: { rms, samples: new Float32Array(480) } });
+    await vi.advanceTimersByTimeAsync(FRAME_MS);
+  }
+}
+
+function core() {
+  const actions: Action[] = [];
+  const attached: string[] = [];
+  const commits: boolean[] = [];
+  let hearing: (event: HearingEvent) => void = () => undefined;
+  let voice: (event: VoiceEvent) => void = () => undefined;
+  let release: (() => void) | null = null;
+  let loaded: () => void = () => undefined;
+  const deps: VoiceDependencies = {
+    listen: (onEvent) => {
+      hearing = onEvent;
+      return Promise.resolve(1);
+    },
+    hear: () => Promise.resolve(),
+    endListening: (_token, commit) => {
+      commits.push(commit);
+      return Promise.resolve();
+    },
+    attachVoice: (id, onEvent) => {
+      attached.push(id);
+      voice = onEvent;
+      return Promise.resolve(attached.length);
+    },
+    detachVoice: () => Promise.resolve(),
+    cancelVoice: () => Promise.resolve(),
+    dispatch: (action) => {
+      actions.push(action);
+      return new Promise<ActionOutcome>((resolve) => {
+        release = () => {
+          resolve({ type: "pairing_code_cancelled" });
+        };
+      });
+    },
+    startSession: async (_text, onStarted) => {
+      onStarted("new");
+      await new Promise<void>((resolve) => {
+        loaded = resolve;
+      });
+    },
+    hasKey: () => Promise.resolve(true),
+    warm: () => Promise.resolve(),
+    prepareAck: () => Promise.resolve(),
+    cancelAck: () => Promise.resolve(),
+  };
+  return {
+    actions,
+    attached,
+    commits,
+    deps,
+    /** The person says `words`, and pauses until the turn ends and is heard. */
+    async say(words: string) {
+      await frames(600, LOUD);
+      hearing({ type: "words", text: words });
+      await frames(1400, 0);
+      hearing({ type: "heard", text: words });
+      await vi.advanceTimersByTimeAsync(0);
+    },
+    speak(seq: number) {
+      voice({ type: "audio", seq, pcm: encodePcm(new Float32Array(480)) });
+    },
+    async release() {
+      release?.();
+      await vi.advanceTimersByTimeAsync(0);
+    },
+    async load() {
+      loaded();
+      await vi.advanceTimersByTimeAsync(0);
+    },
+  };
+}
+
+const view = (patch: Partial<VoiceSessionView> = {}): VoiceSessionView => ({
+  id: "session",
+  provider: "codex",
+  working: false,
+  waitingForYou: false,
+  ...patch,
+});
+
+function finishPlaying() {
+  for (const source of playing.splice(0)) source.onended?.();
+}
+
+let conversation: VoiceConversation | null = null;
+
+async function begin(deps: VoiceDependencies, session: VoiceSessionView | null = view()) {
+  conversation = new VoiceConversation(deps);
+  conversation.update(session);
+  await conversation.start();
+  // The first frame teaches it the room.
+  await frames(FRAME_MS, 0);
+  return conversation;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  port = { onmessage: null };
+  playing = [];
+  vi.stubGlobal("AudioContext", FakeAudioContext);
+  vi.stubGlobal(
+    "AudioWorkletNode",
+    class {
+      port = port;
+      connect() {
+        return undefined;
+      }
+    },
+  );
+  vi.stubGlobal("navigator", {
+    mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [] }) },
+  });
+});
+
+afterEach(() => {
+  conversation?.stop();
+  conversation = null;
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("turning itself off", () => {
+  it("counts quiet time only while he's idle", async () => {
+    const talk = await begin(core().deps);
+    talk.update(view({ working: true }));
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS * 3);
+    expect(talk.active).toBe(true);
+    talk.update(view());
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS - 10_000);
+    expect(talk.active).toBe(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(talk.active).toBe(false);
+  });
+
+  it("stays on while he talks", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speak(0);
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS * 2);
+    expect(talk.active).toBe(true);
+    finishPlaying();
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS + 10_000);
+    expect(talk.active).toBe(false);
+  });
+
+  it("turns off while an approval waits for the person", async () => {
+    const talk = await begin(core().deps);
+    talk.update(view({ working: true, waitingForYou: true }));
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS + 10_000);
+    expect(talk.active).toBe(false);
+  });
+});
+
+describe("while what they said is on its way", () => {
+  it("keeps thinking, and their words, when the session refreshes before it starts", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    await dingus.say("Check the payments stream.");
+    expect(dingus.actions).toHaveLength(1);
+    talk.update(view());
+    expect(talk.getSnapshot()).toMatchObject({
+      phase: "thinking",
+      sending: "Check the payments stream.",
+    });
+    await dingus.release();
+    talk.update(view({ working: true }));
+    expect(talk.getSnapshot().phase).toBe("thinking");
+    talk.update(view());
+    expect(talk.getSnapshot()).toMatchObject({ phase: "listening", sending: null });
+  });
+
+  it("listens again when the turn ended before the core answered", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    await dingus.say("Check the payments stream.");
+    talk.update(view({ working: true }));
+    talk.update(view());
+    await dingus.release();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(talk.getSnapshot()).toMatchObject({ phase: "listening", sending: null });
+  });
+
+  it("doesn't go back to thinking once he's already answering", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ working: true }));
+    await dingus.say("Check the payments stream.");
+    expect(dingus.actions[0]?.type).toBe("steer_session");
+    expect(talk.getSnapshot().phase).toBe("thinking");
+    dingus.speak(0);
+    await dingus.release();
+    expect(talk.getSnapshot().phase).toBe("speaking");
+  });
+});
+
+it("drops what's left of a line once they talk over him", async () => {
+  const dingus = core();
+  await begin(dingus.deps);
+  dingus.speak(3);
+  await dingus.say("Stop.");
+  expect(playing).toHaveLength(1);
+  // Already on its way when he was stopped.
+  dingus.speak(3);
+  expect(playing).toHaveLength(1);
+  dingus.speak(4);
+  expect(playing).toHaveLength(2);
+});
+
+describe("keys", () => {
+  it("doesn't take a modifier on its own for typing", async () => {
+    const talk = await begin(core().deps);
+    await frames(400, LOUD);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Shift" }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta" }));
+    expect(talk.getSnapshot().phase).toBe("hearing");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    expect(talk.getSnapshot().phase).toBe("listening");
+  });
+
+  it("still sends a turn that ended just before", async () => {
+    const dingus = core();
+    await begin(dingus.deps);
+    await frames(600, LOUD);
+    // Past the longest pause, but not its last moment of audio.
+    await frames(2540, 0);
+    expect(dingus.commits).toEqual([]);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await frames(400, 0);
+    expect(dingus.commits).toEqual([true]);
+  });
+});
+
+it("listens to a chat voice starts at once, and only once", async () => {
+  const dingus = core();
+  const talk = await begin(dingus.deps, null);
+  await dingus.say("Check the payments stream.");
+  // Before the chat has loaded, so his first line isn't missed.
+  expect(dingus.attached).toEqual(["new"]);
+  talk.update(view({ id: "new", working: true }));
+  await dingus.load();
+  expect(dingus.attached).toEqual(["new"]);
+});

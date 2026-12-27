@@ -270,6 +270,7 @@ fn start_codex(h: &Harness, stream_id: StreamId) -> mergetray_core::sessions::Se
             provider: mergetray_core::sessions::SessionProvider::Codex,
             stream_id,
             prompt: "reply hello".to_owned(),
+            spoken: false,
             files: Vec::new(),
             model: None,
             effort: None,

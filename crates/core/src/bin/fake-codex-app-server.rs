@@ -3,6 +3,8 @@
 //! It speaks the same newline-delimited JSON-RPC and decides what to do from
 //! the text of each turn:
 //! - `reply <text>`: answers with `<text>` (streamed as two deltas)
+//! - `speak <line> | <text>`: answers with a `<spoken>` line, the tags split
+//!   across deltas; `speak_hang` streams it and then works until interrupted
 //! - `run <command>`: asks for approval, then runs or declines the command
 //! - `edit <path>`: reports a file change
 //! - `ask`: asks a mid-turn question and reports the answer
@@ -19,7 +21,8 @@
 //! reasoning), reported as the thread's running total. Totals start from zero
 //! in each process, as a resumed thread's do.
 //!
-//! The script is the turn's last text input; earlier inputs are context.
+//! The script is the turn's last text input; earlier inputs are context. A
+//! spoken turn's `<voice-turn>` note is skipped.
 //!
 //! Threads persist as files under `$TMPDIR/mergetray-fake-codex/`, so a new
 //! process can resume them; deleting a file makes resume fail. The params of
@@ -36,6 +39,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+
+#[path = "support/speak.rs"]
+mod speak;
 
 use serde_json::{Value, json};
 
@@ -193,6 +199,19 @@ impl Server {
     }
 
     fn answer(&mut self, thread: &str, turn: &str, text: &str) {
+        let split = text
+            .char_indices()
+            .nth(text.chars().count() / 2)
+            .map_or(text.len(), |(index, _)| index);
+        let deltas = [
+            text.get(..split).unwrap_or_default(),
+            text.get(split..).unwrap_or_default(),
+        ];
+        self.answer_in(thread, turn, text, &deltas);
+    }
+
+    /// Starts an agent message and streams `deltas`; returns its id.
+    fn stream_message(&mut self, thread: &str, turn: &str, deltas: &[&str]) -> String {
         let item_id = self.id("msg");
         let empty =
             json!({ "type": "agentMessage", "id": item_id, "text": "", "phase": "final_answer" });
@@ -200,19 +219,17 @@ impl Server {
             "item/started",
             &json!({ "threadId": thread, "turnId": turn, "item": empty, "startedAtMs": 0 }),
         );
-        let split = text
-            .char_indices()
-            .nth(text.chars().count() / 2)
-            .map_or(text.len(), |(index, _)| index);
-        for delta in [
-            text.get(..split).unwrap_or_default(),
-            text.get(split..).unwrap_or_default(),
-        ] {
+        for delta in deltas {
             self.notify(
                 "item/agentMessage/delta",
                 &json!({ "threadId": thread, "turnId": turn, "itemId": item_id, "delta": delta }),
             );
         }
+        item_id
+    }
+
+    fn answer_in(&mut self, thread: &str, turn: &str, text: &str, deltas: &[&str]) {
+        let item_id = self.stream_message(thread, turn, deltas);
         let done =
             json!({ "type": "agentMessage", "id": item_id, "text": text, "phase": "final_answer" });
         self.notify(
@@ -402,6 +419,89 @@ impl Server {
         }
     }
 
+    /// Starts a turn and plays its script.
+    fn start_turn(&mut self, id: &Value, params: &Value, thread: &str) {
+        let _dumped = std::fs::write(
+            state_dir().join(format!("{thread}.turn.json")),
+            params.to_string(),
+        );
+        let turn = self.id("turn");
+        // The script is the last text input; earlier ones are context
+        // and are echoed back as Codex would.
+        let texts: Vec<String> = params
+            .get("input")
+            .and_then(Value::as_array)
+            .map_or_default(|inputs| {
+                inputs
+                    .iter()
+                    .filter_map(|input| input.get("text").and_then(Value::as_str))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+        if texts
+            .last()
+            .is_some_and(|text| text.starts_with("reject_turn"))
+        {
+            self.send(
+                &json!({ "id": id, "error": { "code": -32602, "message": "model rejected" } }),
+            );
+            return;
+        }
+        // Codex dies with the turn in hand, before answering.
+        if texts.last().is_some_and(|text| text == "crash_unanswered") {
+            std::process::exit(3);
+        }
+        let content: Vec<Value> = texts
+            .iter()
+            .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
+            .collect();
+        let started = json!({ "id": turn, "items": [], "status": "inProgress", "error": null });
+        let script = speak::script(texts.last().map_or("", String::as_str));
+        // `answer_late …` is over before MergeTray hears that it started.
+        let answers_late = script.starts_with("answer_late");
+        if !answers_late {
+            self.send(&json!({ "id": id, "result": { "turn": started } }));
+        }
+        // Like Codex, announce changed settings when a turn overrides them.
+        let model = params.get("model").and_then(Value::as_str);
+        let effort = params.get("effort").and_then(Value::as_str);
+        if model.is_some() || effort.is_some() {
+            let current = self
+                .settings
+                .entry(thread.to_owned())
+                .or_insert_with(|| ("fake-default".to_owned(), "medium".to_owned()));
+            if let Some(model) = model {
+                model.clone_into(&mut current.0);
+            }
+            if let Some(effort) = effort {
+                effort.clone_into(&mut current.1);
+            }
+            let (model, effort) = current.clone();
+            self.notify(
+                "thread/settings/updated",
+                &json!({ "threadId": thread, "threadSettings": {
+                "model": model, "effort": effort } }),
+            );
+        }
+        self.notify(
+            "turn/started",
+            &json!({ "threadId": thread, "turn": started }),
+        );
+        let user_id = self.id("user");
+        self.item(
+            thread,
+            &turn,
+            &json!({ "type": "userMessage", "id": user_id, "content": content }),
+        );
+        self.contract_turn(thread, &turn, script, params);
+        if answers_late {
+            self.send(&json!({ "id": id, "result": { "turn": started } }));
+        }
+        if let Some(sample) = self.samples.remove(thread) {
+            self.send(&sample);
+        }
+    }
+
     fn handle_request(&mut self, id: &Value, method: &str, params: &Value) {
         let thread = params
             .get("threadId")
@@ -424,62 +524,7 @@ impl Server {
             "turn/start" if !self.loaded.contains(&thread) => {
                 self.send(&json!({ "id": id, "error": { "code": -32600, "message": format!("thread not found: {thread}") } }));
             }
-            "turn/start" => {
-                let _dumped = std::fs::write(state_dir().join(format!("{thread}.turn.json")), params.to_string());
-                let turn = self.id("turn");
-                // The script is the last text input; earlier ones are context
-                // and are echoed back as Codex would.
-                let texts: Vec<String> = params
-                    .get("input")
-                    .and_then(Value::as_array)
-                    .map_or_default(|inputs| {
-                        inputs
-                            .iter()
-                            .filter_map(|input| input.get("text").and_then(Value::as_str))
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    });
-                if texts.last().is_some_and(|text| text.starts_with("reject_turn")) {
-                    self.send(&json!({ "id": id, "error": { "code": -32602, "message": "model rejected" } }));
-                    return;
-                }
-                // Codex dies with the turn in hand, before answering.
-                if texts.last().is_some_and(|text| text == "crash_unanswered") {
-                    std::process::exit(3);
-                }
-                let content: Vec<Value> = texts
-                    .iter()
-                    .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
-                    .collect();
-                let started = json!({ "id": turn, "items": [], "status": "inProgress", "error": null });
-                self.send(&json!({ "id": id, "result": { "turn": started } }));
-                // Like Codex, announce changed settings when a turn overrides them.
-                let model = params.get("model").and_then(Value::as_str);
-                let effort = params.get("effort").and_then(Value::as_str);
-                if model.is_some() || effort.is_some() {
-                    let current = self.settings.entry(thread.clone()).or_insert_with(|| ("fake-default".to_owned(), "medium".to_owned()));
-                    if let Some(model) = model {
-                        model.clone_into(&mut current.0);
-                    }
-                    if let Some(effort) = effort {
-                        effort.clone_into(&mut current.1);
-                    }
-                    let (model, effort) = current.clone();
-                    self.notify("thread/settings/updated", &json!({ "threadId": thread, "threadSettings": {
-                        "model": model, "effort": effort } }));
-                }
-                self.notify("turn/started", &json!({ "threadId": thread, "turn": started }));
-                let user_id = self.id("user");
-                self.item(
-                    &thread,
-                    &turn,
-                    &json!({ "type": "userMessage", "id": user_id, "content": content }),
-                );
-                self.contract_turn(&thread, &turn, texts.last().map_or("", String::as_str), params);
-                if let Some(sample) = self.samples.remove(&thread) {
-                    self.send(&sample);
-                }
-            }
+            "turn/start" => self.start_turn(id, params, &thread),
             "skills/list" => self.skills_list(id, params),
             "fuzzyFileSearch" => self.fuzzy_file_search(id, params),
             "model/list" => self.send(&json!({ "id": id, "result": { "nextCursor": null, "data": [
@@ -680,6 +725,19 @@ impl Server {
         }
     }
 
+    /// Answers with a spoken line; with `hang`, streams it and keeps working.
+    fn speak(&mut self, thread: &str, turn: &str, rest: &str, hang: bool) {
+        let (text, deltas) = speak::answer(rest);
+        let deltas: Vec<&str> = deltas.iter().map(String::as_str).collect();
+        if hang {
+            let _item = self.stream_message(thread, turn, &deltas);
+            let _previous = self.hanging.insert(thread.to_owned(), turn.to_owned());
+        } else {
+            self.answer_in(thread, turn, &text, &deltas);
+            self.finish(thread, turn, "completed", None);
+        }
+    }
+
     fn run_turn(&mut self, thread: &str, turn: &str, text: &str) {
         let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
         match verb {
@@ -742,6 +800,7 @@ impl Server {
             "hang" => {
                 let _previous = self.hanging.insert(thread.to_owned(), turn.to_owned());
             }
+            "speak" | "speak_hang" => self.speak(thread, turn, rest, verb == "speak_hang"),
             "quota" => {
                 self.notify(
                     "account/rateLimits/updated",

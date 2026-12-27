@@ -5,6 +5,8 @@ use std::io::Write;
 
 use serde_json::json;
 
+#[path = "support/speak.rs"]
+mod speak;
 #[path = "support/workflow_classifier.rs"]
 mod workflow_classifier;
 
@@ -227,15 +229,26 @@ mod stream {
 
         /// A message whose text streams in pieces before it's complete.
         fn say(&self, text: &str, n: u32) {
+            self.say_in(text, text.split_inclusive(' '), n);
+        }
+
+        /// A message streamed as `pieces`, which join to `text`.
+        fn say_in<'p>(&self, text: &str, pieces: impl Iterator<Item = &'p str>, n: u32) {
             let message_id = self.id("msg", n);
             emit(&self.base(json!({ "type": "stream_event",
                 "event": { "type": "message_start", "message": { "id": message_id } } })));
-            for piece in text.split_inclusive(' ') {
+            for piece in pieces {
                 emit(&self.base(json!({ "type": "stream_event", "event": {
                     "type": "content_block_delta", "index": 0,
                     "delta": { "type": "text_delta", "text": piece } } })));
             }
             self.assistant(&message_id, &json!({ "type": "text", "text": text }));
+        }
+
+        /// A message opening with a spoken line, the tags split across deltas.
+        fn speak(&self, rest: &str) {
+            let (text, deltas) = super::speak::answer(rest);
+            self.say_in(&text, deltas.iter().map(String::as_str), 1);
         }
 
         fn tool(&self, name: &str, input: &Value, n: u32) -> String {
@@ -582,6 +595,7 @@ mod stream {
         }
 
         fn turn(&mut self, text: &str, lines: &mut impl Iterator<Item = String>, args: &[String]) {
+            let text = super::speak::script(text);
             self.turns += 1;
             self.usage_turns += 1;
             emit(&self.base(json!({ "type": "system", "subtype": "init",
@@ -591,6 +605,7 @@ mod stream {
             let mut denials = json!([]);
             match verb {
                 "reply" => self.say(rest, 1),
+                "speak" => self.speak(rest),
                 "suggest" => return self.suggest_turn(rest, args, &denials),
                 "structured" => return self.structured_turn(rest, args),
                 "subagents" => self.say(

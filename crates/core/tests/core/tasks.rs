@@ -133,6 +133,7 @@ fn typed_results_require_json_schema_valid_final_output_and_a_successful_current
                 approval_level: None,
                 session_id: session.id,
                 text: "reply ordinary".to_owned(),
+                spoken: false,
                 files: vec![],
                 model: None,
                 effort: None,
