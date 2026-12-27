@@ -401,7 +401,12 @@ impl Core {
         let kept = (|| -> Result<(), CoreError> {
             let conn = self.lock()?;
             let session = store::require_session(&conn, session_id)?;
-            let Some(turn_id) = session.current_turn_id else {
+            // A quick turn can be over already: then it's the latest one.
+            let turn_id = match session.current_turn_id {
+                Some(turn_id) => Some(turn_id),
+                None => store::latest_turn(&conn, session_id)?,
+            };
+            let Some(turn_id) = turn_id else {
                 return Ok(());
             };
             let record = crate::sessions::SessionItemRecord {

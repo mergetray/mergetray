@@ -419,6 +419,89 @@ impl Server {
         }
     }
 
+    /// Starts a turn and plays its script.
+    fn start_turn(&mut self, id: &Value, params: &Value, thread: &str) {
+        let _dumped = std::fs::write(
+            state_dir().join(format!("{thread}.turn.json")),
+            params.to_string(),
+        );
+        let turn = self.id("turn");
+        // The script is the last text input; earlier ones are context
+        // and are echoed back as Codex would.
+        let texts: Vec<String> = params
+            .get("input")
+            .and_then(Value::as_array)
+            .map_or_default(|inputs| {
+                inputs
+                    .iter()
+                    .filter_map(|input| input.get("text").and_then(Value::as_str))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+        if texts
+            .last()
+            .is_some_and(|text| text.starts_with("reject_turn"))
+        {
+            self.send(
+                &json!({ "id": id, "error": { "code": -32602, "message": "model rejected" } }),
+            );
+            return;
+        }
+        // Codex dies with the turn in hand, before answering.
+        if texts.last().is_some_and(|text| text == "crash_unanswered") {
+            std::process::exit(3);
+        }
+        let content: Vec<Value> = texts
+            .iter()
+            .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
+            .collect();
+        let started = json!({ "id": turn, "items": [], "status": "inProgress", "error": null });
+        let script = speak::script(texts.last().map_or("", String::as_str));
+        // `answer_late …` is over before MergeTray hears that it started.
+        let answers_late = script.starts_with("answer_late");
+        if !answers_late {
+            self.send(&json!({ "id": id, "result": { "turn": started } }));
+        }
+        // Like Codex, announce changed settings when a turn overrides them.
+        let model = params.get("model").and_then(Value::as_str);
+        let effort = params.get("effort").and_then(Value::as_str);
+        if model.is_some() || effort.is_some() {
+            let current = self
+                .settings
+                .entry(thread.to_owned())
+                .or_insert_with(|| ("fake-default".to_owned(), "medium".to_owned()));
+            if let Some(model) = model {
+                model.clone_into(&mut current.0);
+            }
+            if let Some(effort) = effort {
+                effort.clone_into(&mut current.1);
+            }
+            let (model, effort) = current.clone();
+            self.notify(
+                "thread/settings/updated",
+                &json!({ "threadId": thread, "threadSettings": {
+                "model": model, "effort": effort } }),
+            );
+        }
+        self.notify(
+            "turn/started",
+            &json!({ "threadId": thread, "turn": started }),
+        );
+        let user_id = self.id("user");
+        self.item(
+            thread,
+            &turn,
+            &json!({ "type": "userMessage", "id": user_id, "content": content }),
+        );
+        self.contract_turn(thread, &turn, script, params);
+        if answers_late {
+            self.send(&json!({ "id": id, "result": { "turn": started } }));
+        }
+        if let Some(sample) = self.samples.remove(thread) {
+            self.send(&sample);
+        }
+    }
+
     fn handle_request(&mut self, id: &Value, method: &str, params: &Value) {
         let thread = params
             .get("threadId")
@@ -441,63 +524,7 @@ impl Server {
             "turn/start" if !self.loaded.contains(&thread) => {
                 self.send(&json!({ "id": id, "error": { "code": -32600, "message": format!("thread not found: {thread}") } }));
             }
-            "turn/start" => {
-                let _dumped = std::fs::write(state_dir().join(format!("{thread}.turn.json")), params.to_string());
-                let turn = self.id("turn");
-                // The script is the last text input; earlier ones are context
-                // and are echoed back as Codex would.
-                let texts: Vec<String> = params
-                    .get("input")
-                    .and_then(Value::as_array)
-                    .map_or_default(|inputs| {
-                        inputs
-                            .iter()
-                            .filter_map(|input| input.get("text").and_then(Value::as_str))
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    });
-                if texts.last().is_some_and(|text| text.starts_with("reject_turn")) {
-                    self.send(&json!({ "id": id, "error": { "code": -32602, "message": "model rejected" } }));
-                    return;
-                }
-                // Codex dies with the turn in hand, before answering.
-                if texts.last().is_some_and(|text| text == "crash_unanswered") {
-                    std::process::exit(3);
-                }
-                let content: Vec<Value> = texts
-                    .iter()
-                    .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
-                    .collect();
-                let started = json!({ "id": turn, "items": [], "status": "inProgress", "error": null });
-                self.send(&json!({ "id": id, "result": { "turn": started } }));
-                // Like Codex, announce changed settings when a turn overrides them.
-                let model = params.get("model").and_then(Value::as_str);
-                let effort = params.get("effort").and_then(Value::as_str);
-                if model.is_some() || effort.is_some() {
-                    let current = self.settings.entry(thread.clone()).or_insert_with(|| ("fake-default".to_owned(), "medium".to_owned()));
-                    if let Some(model) = model {
-                        model.clone_into(&mut current.0);
-                    }
-                    if let Some(effort) = effort {
-                        effort.clone_into(&mut current.1);
-                    }
-                    let (model, effort) = current.clone();
-                    self.notify("thread/settings/updated", &json!({ "threadId": thread, "threadSettings": {
-                        "model": model, "effort": effort } }));
-                }
-                self.notify("turn/started", &json!({ "threadId": thread, "turn": started }));
-                let user_id = self.id("user");
-                self.item(
-                    &thread,
-                    &turn,
-                    &json!({ "type": "userMessage", "id": user_id, "content": content }),
-                );
-                let script = speak::script(texts.last().map_or("", String::as_str));
-                self.contract_turn(&thread, &turn, script, params);
-                if let Some(sample) = self.samples.remove(&thread) {
-                    self.send(&sample);
-                }
-            }
+            "turn/start" => self.start_turn(id, params, &thread),
             "skills/list" => self.skills_list(id, params),
             "fuzzyFileSearch" => self.fuzzy_file_search(id, params),
             "model/list" => self.send(&json!({ "id": id, "result": { "nextCursor": null, "data": [

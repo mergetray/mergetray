@@ -1303,6 +1303,17 @@ fn reactions(h: &Harness, words: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_reaction_is_kept_even_when_the_turn_ends_at_once() {
+    let (h, voice) = voiced();
+    voice.acknowledges("Checking payments.", Duration::ZERO);
+    // His turn is over before the core gets to keep the reaction.
+    assert_eq!(
+        reactions(&h, "answer_late with payments"),
+        ["Checking payments."]
+    );
+}
+
+#[test]
 fn when_the_model_is_late_a_greeting_still_gets_a_hello() {
     let (h, voice) = voiced();
     voice.replies(
