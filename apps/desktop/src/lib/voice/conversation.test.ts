@@ -16,10 +16,24 @@ import { encodePcm } from "./pcm";
 const FRAME_MS = 20;
 const LOUD = 0.3;
 
+interface FakeBuffer {
+  duration: number;
+  length: number;
+  copyToChannel: () => void;
+}
+
+interface FakeSource {
+  buffer: FakeBuffer | null;
+  onended: (() => void) | null;
+  connect: () => void;
+  start: () => void;
+  stop: () => void;
+}
+
 /** The mic's port: what the worklet posts frames to. */
 let port: { onmessage: ((message: { data: unknown }) => void) | null };
 /** Every piece of his voice started, and how to end it. */
-let playing: { onended: (() => void) | null }[];
+let playing: FakeSource[];
 
 class FakeNode {
   gain = {
@@ -42,9 +56,14 @@ class FakeAudioContext {
   createGain = () => new FakeNode();
   createAnalyser = () => new FakeNode();
   createMediaStreamSource = () => new FakeNode();
-  createBuffer = () => ({ duration: 1, copyToChannel: () => undefined });
-  createBufferSource = () => {
-    const source = {
+  createBuffer = (_channels: number, length: number): FakeBuffer => ({
+    duration: 1,
+    length,
+    copyToChannel: () => undefined,
+  });
+  createBufferSource = (): FakeSource => {
+    const source: FakeSource = {
+      buffer: null,
       onended: null,
       connect: () => undefined,
       start: () => {
@@ -125,6 +144,13 @@ function core() {
     },
     speak(seq: number) {
       voice({ type: "audio", seq, pcm: encodePcm(new Float32Array(480)) });
+      voice({ type: "line_done", seq });
+    },
+    speakChunk(seq: number, samples = 480) {
+      voice({ type: "audio", seq, pcm: encodePcm(new Float32Array(samples)) });
+    },
+    finishLine(seq: number) {
+      voice({ type: "line_done", seq });
     },
     async release() {
       release?.();
@@ -270,6 +296,51 @@ it("drops what's left of a line once they talk over him", async () => {
   expect(playing).toHaveLength(1);
   dingus.speak(4);
   expect(playing).toHaveLength(2);
+});
+
+it("ignores a late line_done from a muted line while the next line is streaming", async () => {
+  const dingus = core();
+  const talk = await begin(dingus.deps);
+  dingus.speakChunk(3);
+  await dingus.say("Stop.");
+  // Line 4 starts with a small chunk (held in pre-buffer until line_done(4) or enough audio).
+  dingus.speakChunk(4);
+  expect(talk.getSnapshot().phase).toBe("speaking");
+  // Late line_done from muted line 3 must not flush or end line 4.
+  dingus.finishLine(3);
+  expect(playing).toHaveLength(0);
+  expect(talk.getSnapshot().phase).toBe("speaking");
+  // Line 4's own line_done flushes it and lets it finish cleanly.
+  dingus.finishLine(4);
+  expect(playing).toHaveLength(1);
+  finishPlaying();
+  expect(talk.getSnapshot().phase).toBe("listening");
+});
+
+it("drops buffered audio and leaves speaking when switching sessions mid-line", async () => {
+  const dingus = core();
+  const talk = await begin(dingus.deps, view({ id: "first" }));
+  dingus.speakChunk(0, 480);
+  expect(playing).toHaveLength(0);
+  expect(talk.getSnapshot().phase).toBe("speaking");
+
+  talk.update(view({ id: "second" }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(talk.getSnapshot().phase).toBe("listening");
+
+  // Audio from the new session must not include the previous session's pre-buffered chunk.
+  dingus.speakChunk(0, 600);
+  dingus.finishLine(0);
+  expect(playing).toHaveLength(1);
+  expect(playing[0]?.buffer?.length).toBe(600);
+  finishPlaying();
+  expect(talk.getSnapshot().phase).toBe("listening");
+
+  // Detaching to no session mid-line also resets speaking.
+  dingus.speakChunk(1, 480);
+  expect(talk.getSnapshot().phase).toBe("speaking");
+  talk.update(null);
+  expect(talk.getSnapshot().phase).toBe("listening");
 });
 
 describe("keys", () => {
