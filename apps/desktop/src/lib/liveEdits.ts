@@ -8,6 +8,7 @@ import type { AgentTask } from "../bindings/AgentTask";
 import type { AgentTaskKind } from "../bindings/AgentTaskKind";
 import type { CodeFile } from "../bindings/CodeFile";
 import type { CodeLine } from "../bindings/CodeLine";
+import type { StreamCode } from "../bindings/StreamCode";
 import { WEBSITE_DEMO } from "./websiteDemo";
 
 export interface LiveEdit {
@@ -106,11 +107,31 @@ export function phaseOf(edit: LiveEdit, now: number): LivePhase {
   return now < edit.typeFrom + edit.typeFor ? "typing" : "done";
 }
 
-/** Reviews read code; every other session may write it. */
+/** Whether a session's task is merging, rebasing, or resolving merge conflicts. */
+export function isMergeTask(
+  task: { kind: AgentTask["kind"]; purpose?: AgentTaskKind } | null,
+): boolean {
+  if (task === null) return false;
+  const kind = task.kind === "definition" ? task.purpose : task.kind;
+  return (
+    kind === "resolve_merge_conflicts" || kind === "merge_base_branch" || kind === "rebase_branch"
+  );
+}
+
+/** Whether a git operation or unresolved conflict is active in the worktree. */
+export function hasConflictOrMerge(
+  code: Pick<StreamCode, "operationInProgress" | "files"> | null,
+): boolean {
+  if (code === null) return false;
+  return code.operationInProgress || code.files.some((file) => file.conflicted);
+}
+
+/** Reviews read code and merge/conflict tasks pause live typing; every other session may write it. */
 export function writesCode(
   task: { kind: AgentTask["kind"]; purpose?: AgentTaskKind } | null,
 ): boolean {
   if (task === null) return true;
+  if (isMergeTask(task)) return false;
   const kind = task.kind === "definition" ? task.purpose : task.kind;
   return kind !== "local_review" && kind !== "review_pull_request";
 }

@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import type { CodeFile } from "../bindings/CodeFile";
 import type { CodeLine } from "../bindings/CodeLine";
-import { liveFiles, worktreeEdits, type LiveEdit } from "./liveEdits";
+import {
+  hasConflictOrMerge,
+  isMergeTask,
+  liveFiles,
+  worktreeEdits,
+  writesCode,
+  type LiveEdit,
+} from "./liveEdits";
 
 const added = (newLine: number, text: string): CodeLine => ({
   kind: "addition",
@@ -96,5 +103,43 @@ describe("showing the file list while edits type out", () => {
     expect(row?.file.hunks).toBe(a2.hunks);
     expect(row?.file.comments).toBe(listed.comments);
     expect(row?.file.staging).toBe("staged");
+  });
+});
+
+describe("pausing live edits during merges and conflicts", () => {
+  it("treats merge, rebase, and conflict resolution tasks as non-animated", () => {
+    expect(isMergeTask(null)).toBe(false);
+    expect(isMergeTask({ kind: "resolve_merge_conflicts" })).toBe(true);
+    expect(isMergeTask({ kind: "merge_base_branch" })).toBe(true);
+    expect(isMergeTask({ kind: "rebase_branch" })).toBe(true);
+    expect(isMergeTask({ kind: "definition", purpose: "resolve_merge_conflicts" })).toBe(true);
+    expect(isMergeTask({ kind: "definition", purpose: "merge_base_branch" })).toBe(true);
+    expect(isMergeTask({ kind: "definition", purpose: "rebase_branch" })).toBe(true);
+    expect(isMergeTask({ kind: "definition", purpose: "address_review" })).toBe(false);
+    expect(isMergeTask({ kind: "automation_task" })).toBe(false);
+
+    expect(writesCode(null)).toBe(true);
+    expect(writesCode({ kind: "automation_task" })).toBe(true);
+    expect(writesCode({ kind: "definition", purpose: "fix_failing_checks" })).toBe(true);
+    expect(writesCode({ kind: "local_review" })).toBe(false);
+    expect(writesCode({ kind: "review_pull_request" })).toBe(false);
+    expect(writesCode({ kind: "resolve_merge_conflicts" })).toBe(false);
+    expect(writesCode({ kind: "merge_base_branch" })).toBe(false);
+    expect(writesCode({ kind: "rebase_branch" })).toBe(false);
+    expect(writesCode({ kind: "definition", purpose: "resolve_merge_conflicts" })).toBe(false);
+    expect(writesCode({ kind: "definition", purpose: "merge_base_branch" })).toBe(false);
+    expect(writesCode({ kind: "definition", purpose: "rebase_branch" })).toBe(false);
+  });
+
+  it("detects active git operations and conflicted files", () => {
+    expect(hasConflictOrMerge(null)).toBe(false);
+    expect(hasConflictOrMerge({ operationInProgress: false, files: [a1] })).toBe(false);
+    expect(hasConflictOrMerge({ operationInProgress: true, files: [a1] })).toBe(true);
+    expect(
+      hasConflictOrMerge({
+        operationInProgress: false,
+        files: [{ ...a1, conflicted: true }],
+      }),
+    ).toBe(true);
   });
 });

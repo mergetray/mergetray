@@ -67,6 +67,9 @@ pub struct StreamCode {
     pub reviews: Vec<crate::code_reviews::CodeReview>,
     pub open_comments: u32,
     pub unlisted_comments: Vec<crate::review_comments::CodeComment>,
+    /// A git merge, rebase, cherry-pick, revert, sequencer, or bisect is in progress.
+    #[serde(default)]
+    pub operation_in_progress: bool,
 }
 
 /// The session turn a last-turn diff came from.
@@ -246,6 +249,74 @@ impl Reader<'_> {
         }
         let base = resolve_base_ref(&self.git, self.worktree, &environment.base_ref)?;
         Ok(self.git.merge_base(self.worktree, &base, head)?)
+    }
+
+    /// During an in-progress merge that brings in commits from the base branch,
+    /// diff the Branch lens against the incoming base commit so unrelated
+    /// upstream changes stay out of the stream's diff.
+    fn branch_diff_base(
+        &self,
+        environment: &Environment,
+        git_dir: &Path,
+        merge_base: &str,
+    ) -> Result<String, CoreError> {
+        if environment.kind == EnvironmentKind::LocalCheckout {
+            return Ok(merge_base.to_owned());
+        }
+        let merge_head = match std::fs::read_to_string(git_dir.join("MERGE_HEAD")) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(merge_base.to_owned());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let incoming: Vec<&str> = merge_head
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if incoming.is_empty() {
+            return Ok(merge_base.to_owned());
+        }
+        let base = resolve_base_ref(&self.git, self.worktree, &environment.base_ref)?;
+        let mut best = merge_base.to_owned();
+        for rev in incoming {
+            let Some(candidate) = self.git.resolve_commit(self.worktree, rev)? else {
+                continue;
+            };
+            let Ok(incoming_base) = self.git.merge_base(self.worktree, &base, &candidate) else {
+                continue;
+            };
+            if incoming_base != best
+                && self.git.is_ancestor(self.worktree, &best, &incoming_base)?
+            {
+                best = incoming_base;
+            }
+        }
+        Ok(best)
+    }
+
+    /// Revision arguments for `git diff` for scopes read directly alongside `shape`.
+    fn lens_revisions(
+        &self,
+        scope: &CodeScope,
+        environment: &Environment,
+        git_dir: &Path,
+        merge_base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<String>>, CoreError> {
+        Ok(match scope {
+            CodeScope::Branch => Some(vec![self.branch_diff_base(
+                environment,
+                git_dir,
+                merge_base,
+            )?]),
+            CodeScope::Uncommitted => Some(vec![head.to_owned()]),
+            CodeScope::Unstaged => Some(vec!["--ours".to_owned()]),
+            CodeScope::Staged => Some(vec!["--cached".to_owned(), head.to_owned()]),
+            CodeScope::Committed => Some(vec![merge_base.to_owned(), head.to_owned()]),
+            CodeScope::Commit { .. } | CodeScope::LastTurn => None,
+        })
     }
 
     /// Raw paths and their patches come from one Git invocation, including during edits.
@@ -1132,17 +1203,13 @@ impl Core {
         let head = git
             .resolve_commit(path, "HEAD")?
             .ok_or_else(|| CoreError::invalid("The worktree has no commits."))?;
+        let git_dir = git.git_dir(path)?;
+        let operation_in_progress =
+            crate::tools::git::Git::git_dir_has_operation_in_progress(&git_dir);
         let merge_base = reader.base_commit(&environment, &head)?;
         let range = format!("{merge_base}..{head}");
         // A picked commit is read only once it's known to be in the history.
-        let lens: Option<Vec<String>> = match &scope {
-            CodeScope::Branch => Some(vec![merge_base.clone()]),
-            CodeScope::Uncommitted => Some(vec![head.clone()]),
-            CodeScope::Unstaged => Some(vec!["--ours".to_owned()]),
-            CodeScope::Staged => Some(vec!["--cached".to_owned(), head.clone()]),
-            CodeScope::Committed => Some(vec![merge_base.clone(), head.clone()]),
-            CodeScope::Commit { .. } | CodeScope::LastTurn => None,
-        };
+        let lens = reader.lens_revisions(&scope, &environment, &git_dir, &merge_base, &head)?;
         let revisions: Option<Vec<&str>> = lens
             .as_ref()
             .map(|lens| lens.iter().map(String::as_str).collect());
@@ -1220,6 +1287,7 @@ impl Core {
             reviews: crate::code_reviews::list(&*self.lock()?, stream_id)?,
             open_comments,
             unlisted_comments,
+            operation_in_progress,
         }))
     }
 

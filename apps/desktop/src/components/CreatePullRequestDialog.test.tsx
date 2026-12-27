@@ -124,6 +124,7 @@ beforeEach(() => {
     reviews: [],
     openComments: 0,
     unlistedComments: [],
+    operationInProgress: false,
   };
 });
 

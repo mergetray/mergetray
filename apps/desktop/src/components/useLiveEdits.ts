@@ -6,9 +6,12 @@ import { streamCodeQuery, useStreamDevice } from "../api/queries";
 import type { CodeFile } from "../bindings/CodeFile";
 import type { DeviceId } from "../bindings/DeviceId";
 import type { SessionSummary } from "../bindings/SessionSummary";
+import type { StreamCode } from "../bindings/StreamCode";
 import type { StreamId } from "../bindings/StreamId";
 import {
   editsEnded,
+  hasConflictOrMerge,
+  isMergeTask,
   nextChange,
   nextLookDelay,
   pruneEdits,
@@ -65,8 +68,13 @@ export function useLiveEdits(
   const deviceId = useStreamDevice(streamId);
   const [edits, setEdits] = useState<LiveEdit[]>([]);
   const [now, setNow] = useState(() => Date.now());
+  const mergingTask = useMemo(
+    () =>
+      (sessions ?? []).some(({ session }) => isActive(session.state) && isMergeTask(session.task)),
+    [sessions],
+  );
   const working = useMemo(
-    () => sessionIds(sessions, (session) => isActive(session.state)),
+    () => sessionIds(sessions, (session) => isActive(session.state) && writesCode(session.task)),
     [sessions],
   );
   // Sessions writing code this moment, not waiting on someone: the worktree
@@ -77,7 +85,14 @@ export function useLiveEdits(
     [sessions],
   );
   const active = working !== "";
-  const observing = active && enabled;
+  const observing = active && enabled && !mergingTask;
+
+  // Starting a merge, rebase, or conflict-resolution task pauses live typing immediately.
+  const [wasMerging, setWasMerging] = useState(mergingTask);
+  if (wasMerging !== mergingTask) {
+    setWasMerging(mergingTask);
+    if (mergingTask) setEdits([]);
+  }
 
   // A session that stopped working or detached leaves its in-progress marks behind.
   const observedWorking = observing ? working : "";
@@ -105,10 +120,16 @@ export function useLiveEdits(
   }, [observing]);
   // Baseline files and monotonic generation shared across observation cycles so
   // retired polls cannot overwrite newer snapshots and deferred reads keep their baseline.
-  const seenRef = useRef<{ streamId: StreamId; files: CodeFile[] | null }>({
+  const seenRef = useRef<{
+    streamId: StreamId;
+    baseCommit: string | null;
+    files: CodeFile[] | null;
+  }>({
     streamId,
+    baseCommit: null,
     files: null,
   });
+  const gitPausedRef = useRef(false);
   const lookGenRef = useRef(0);
   const pendingLookRef = useRef(false);
 
@@ -122,9 +143,29 @@ export function useLiveEdits(
     // A look started before the turn ended still counts; unmount, stream switch,
     // or a superseded observation does not.
     if (!mounted.current || gen !== lookGenRef.current) return false;
+    if (hasConflictOrMerge(code)) {
+      const wasPaused = gitPausedRef.current;
+      gitPausedRef.current = true;
+      seenRef.current = { streamId, baseCommit: null, files: null };
+      setEdits((current) => (current.length === 0 ? current : []));
+      if (code !== null) client.setQueryData(branch.queryKey, code);
+      return !wasPaused;
+    }
+    const wasPaused = gitPausedRef.current;
+    gitPausedRef.current = false;
     const after = code?.files ?? [];
-    const previous = seenRef.current.streamId === streamId ? seenRef.current.files : null;
-    seenRef.current = { streamId, files: after };
+    const afterBase = code?.baseCommit ?? null;
+    const sameStream = seenRef.current.streamId === streamId;
+    const previous = sameStream ? seenRef.current.files : null;
+    const previousBase = sameStream ? seenRef.current.baseCommit : null;
+    seenRef.current = { streamId, baseCommit: afterBase, files: after };
+    // Resuming after a merge/conflict or seeing baseCommit move (e.g. a merge or
+    // rebase finished between polls) snaps straight to the latest diff without animating.
+    if (wasPaused || (previousBase !== null && afterBase !== null && previousBase !== afterBase)) {
+      setEdits((current) => (current.length === 0 ? current : []));
+      if (code !== null) client.setQueryData(branch.queryKey, code);
+      return true;
+    }
     if (previous === null || !worktreeChanged(previous, after)) return false;
     const at = Date.now();
     setEdits((current) => worktreeEdits(current, previous, after, at));
@@ -137,16 +178,18 @@ export function useLiveEdits(
   // Reset baseline and invalidate retired polls when observation is disabled or
   // the stream changes; flush any completion-triggered read once visible again.
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled || mergingTask) {
       lookGenRef.current += 1;
       pendingLookRef.current = false;
-      seenRef.current = { streamId, files: null };
+      gitPausedRef.current = false;
+      seenRef.current = { streamId, baseCommit: null, files: null };
       return;
     }
     if (seenRef.current.streamId !== streamId) {
       lookGenRef.current += 1;
       pendingLookRef.current = false;
-      seenRef.current = { streamId, files: null };
+      gitPausedRef.current = false;
+      seenRef.current = { streamId, baseCommit: null, files: null };
     }
     const onVisibilityChange = () => {
       if (
@@ -167,7 +210,7 @@ export function useLiveEdits(
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
     };
-  }, [enabled, streamId, readWorktree]);
+  }, [enabled, mergingTask, streamId, readWorktree]);
 
   useEffect(() => {
     if (!observing) return;
@@ -267,6 +310,10 @@ export function useLiveEdits(
       const onEvent = (event: import("../bindings/SessionEvent").SessionEvent) => {
         if (map.get(sessionId)?.attachment !== attachment) return;
         if (event.type === "item_started" && event.item.type === "file_change") {
+          const cached = client.getQueryData<StreamCode | null>(
+            streamCodeQuery(streamId, { type: "branch" }, deviceId).queryKey,
+          );
+          if (gitPausedRef.current || hasConflictOrMerge(cached ?? null)) return;
           const paths = event.item.changes.map((change) => change.path);
           setEdits((current) => writingStarted(current, sessionId, event.itemId, paths));
         } else if (event.type === "item_completed") {
@@ -294,7 +341,7 @@ export function useLiveEdits(
         // A session that ended between listing and attaching has nothing to show.
         .catch(nothing);
     }
-  }, [observing, working, deviceId]);
+  }, [observing, working, deviceId, streamId, client]);
   useEffect(() => {
     const map = attached.current;
     return () => {

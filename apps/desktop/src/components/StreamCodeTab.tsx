@@ -31,7 +31,13 @@ import type { StreamDetail } from "../bindings/StreamDetail";
 import type { SessionId } from "../bindings/SessionId";
 import { diffChunks, fileContents, foldedRows, hasContents, type DiffItem } from "../lib/diffRows";
 import { WEBSITE_DEMO } from "../lib/websiteDemo";
-import { liveFiles, phaseOf, typedLines, type LiveEdit } from "../lib/liveEdits";
+import {
+  hasConflictOrMerge,
+  liveFiles,
+  phaseOf,
+  typedLines,
+  type LiveEdit,
+} from "../lib/liveEdits";
 import { highlightCode } from "../lib/codeHighlight";
 import { absoluteDate, relativeTime } from "../lib/format";
 import { commentChipLabel } from "../lib/commentChip";
@@ -215,7 +221,8 @@ export function StreamCodeTab({
   const listed = onlyComments ? data.files.filter((file) => file.comments.length > 0) : data.files;
   // While agents write code, the branch's files show as they're written:
   // each changed file types out in its own card, when its turn comes.
-  const writing = listScope.type === "branch" && !onlyComments;
+  // Pause live typing during git merges, rebases, or unresolved conflicts.
+  const writing = listScope.type === "branch" && !onlyComments && !hasConflictOrMerge(data);
   const rows = writing
     ? liveFiles(listed, live.edits, live.now)
     : listed.map((file) => ({ file, live: null }));

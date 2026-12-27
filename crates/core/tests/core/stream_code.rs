@@ -45,6 +45,7 @@ fn stream_code_scopes_include_commits_staged_unstaged_and_untracked_files() {
         .unwrap()
         .unwrap();
     assert_eq!(all.commits.len(), 1);
+    assert!(!all.operation_in_progress);
     assert_eq!(all.commits.first().unwrap().sha, sha);
     assert_eq!(all.uncommitted_files, 3);
     assert_eq!(all.files.len(), 3);
@@ -298,6 +299,7 @@ fn conflicts_have_readable_worktree_diffs_and_are_identified_in_each_git_lens() 
     ] {
         let staged = matches!(scope, CodeScope::Staged);
         let code = h.core.stream_code(stream, scope).unwrap().unwrap();
+        assert!(code.operation_in_progress);
         let file = code
             .files
             .iter()
@@ -376,4 +378,107 @@ fn remote_base_ref_prefers_origin_tracking_ref_over_shadowing_local_branch() {
     assert_eq!(code.commits.len(), 1);
     assert_eq!(code.commits.first().unwrap().sha, stream_commit);
     assert_eq!(paths(&h, stream, CodeScope::Branch), ["feature.ts"]);
+}
+
+#[test]
+fn base_branch_merge_in_progress_excludes_unrelated_upstream_files_from_branch_lens() {
+    let h = harness();
+    let fixture = h.register_clone("merge-branch-lens");
+    // Seed a shared file on main before branching so both sides can conflict on it.
+    std::fs::write(fixture.clone.join("shared.ts"), "export const v = 0;\n").unwrap();
+    git(&fixture.clone, &["add", "shared.ts"]);
+    let base_sha = commit(&fixture.clone, "Seed shared");
+    git(&fixture.clone, &["push", "-q", "origin", "main"]);
+
+    let stream = h.create("Merge lens", Some(fixture.repository), None);
+    let (env, _) = h.ensure(stream).unwrap();
+    assert_eq!(env.base_commit, base_sha);
+    let path = Path::new(&env.path);
+
+    // Our branch edits shared.ts and adds ours.ts.
+    std::fs::write(path.join("shared.ts"), "export const v = 1;\n").unwrap();
+    std::fs::write(path.join("ours.ts"), "export const mine = true;\n").unwrap();
+    git(path, &["add", "."]);
+    let our_commit = commit(path, "Our changes");
+
+    // Upstream advances with an unrelated file and a conflicting change to shared.ts.
+    std::fs::write(
+        fixture.clone.join("upstream_only.ts"),
+        "export const unrelated = true;\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.clone.join("shared.ts"), "export const v = 2;\n").unwrap();
+    git(&fixture.clone, &["add", "."]);
+    let upstream_tip = commit(&fixture.clone, "Upstream changes");
+    git(
+        path,
+        &["update-ref", "refs/remotes/origin/main", &upstream_tip],
+    );
+
+    // Merge origin/main: hits conflict in shared.ts, cleanly stages upstream_only.ts.
+    let merge = git_command(path, &["merge", "origin/main"]);
+    assert!(!merge.status.success());
+
+    let branch = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert!(branch.operation_in_progress);
+    assert_eq!(branch.base_commit, base_sha);
+    assert_eq!(branch.commits.len(), 1);
+    assert_eq!(branch.commits.first().unwrap().sha, our_commit);
+    let branch_paths: Vec<&str> = branch.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(branch_paths, ["ours.ts", "shared.ts"]);
+    assert!(
+        branch
+            .files
+            .iter()
+            .find(|f| f.path == "shared.ts")
+            .unwrap()
+            .conflicted
+    );
+
+    // Committed lens during the merge still reflects our commits against the pre-merge base.
+    let committed = h
+        .core
+        .stream_code(stream, CodeScope::Committed)
+        .unwrap()
+        .unwrap();
+    assert!(committed.operation_in_progress);
+    let committed_paths: Vec<&str> = committed.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(committed_paths, ["ours.ts", "shared.ts"]);
+
+    // After resolving and staging shared.ts (before committing the merge),
+    // operation_in_progress remains true and unrelated upstream files stay excluded.
+    std::fs::write(path.join("shared.ts"), "export const v = 3;\n").unwrap();
+    git(path, &["add", "shared.ts"]);
+    let staged_merge = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert!(staged_merge.operation_in_progress);
+    let staged_paths: Vec<&str> = staged_merge.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(staged_paths, ["ours.ts", "shared.ts"]);
+    assert!(
+        !staged_merge
+            .files
+            .iter()
+            .find(|f| f.path == "shared.ts")
+            .unwrap()
+            .conflicted
+    );
+
+    // Completing the merge clears operation_in_progress and advances base_commit.
+    git(path, &["commit", "--no-edit"]);
+    let finished = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert!(!finished.operation_in_progress);
+    assert_eq!(finished.base_commit, upstream_tip);
+    let finished_paths: Vec<&str> = finished.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(finished_paths, ["ours.ts", "shared.ts"]);
 }
