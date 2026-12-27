@@ -603,6 +603,7 @@ const GOOD_KEY: &str = "sk-test-good";
 /// Stands in for OpenAI. Its "audio" for a line is the line's bytes.
 #[derive(Debug, Default)]
 struct FakeVoice {
+    speeds: Mutex<Vec<u8>>,
     /// The acknowledgement it replies with, and how long it takes.
     ack: Mutex<Option<(String, Duration)>>,
     /// The error the acknowledgement model answers with, when set.
@@ -711,10 +712,12 @@ impl VoiceProvider for FakeVoice {
         &self,
         _key: &str,
         _voice: &str,
-        _style: &str,
+        speed_percent: u8,
         text: &str,
+        _cancelled: &dyn Fn() -> bool,
         audio: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), String> {
+        self.speeds.lock().unwrap().push(speed_percent);
         let _listening = audio(text.as_bytes());
         Ok(())
     }
@@ -842,6 +845,18 @@ fn a_spoken_turn_is_acknowledged_then_said_in_order() {
         .unwrap();
     let _first = h.after_turns(session.id, 1);
     let (token, events) = listen(&h, session.id);
+    let sink: mergetray_core::voice::VoiceSink = Arc::new(|_| Ok(()));
+    h.core.voice_sample("ballad", &sink).unwrap();
+    let mut settings = h.core.settings().unwrap();
+    settings.oracle = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider": "codex", "voice": { "voice": "nova", "speedPercent": 150 }
+        }))
+        .unwrap(),
+    );
+    let _saved = h.dispatch(Action::SetSettings { settings }).unwrap();
+    assert_eq!(h.core.voice_status().unwrap().voice, "ballad");
+    h.core.voice_sample("ballad", &sink).unwrap();
     h.tell(
         session.id,
         "speak Two streams need you. | Here's the list.",
@@ -863,6 +878,7 @@ fn a_spoken_turn_is_acknowledged_then_said_in_order() {
         heard(&events.lock().unwrap()),
         ["On it.", "Two streams need you.", "Here's the list."]
     );
+    assert_eq!(*voice.speeds.lock().unwrap(), [100, 150, 150, 150, 150]);
     // The acknowledgement is kept in the chat, in the turn it acknowledged.
     let detail = h.session(session.id);
     let second = detail.turns.last().unwrap().turn_id.clone();

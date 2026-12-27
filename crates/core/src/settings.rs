@@ -174,18 +174,27 @@ text_enum!(
 
 /// Voice settings for the Oracle, persisted alongside its agent config so
 /// two-way voice plugs in cleanly without another settings schema rewrite.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
 #[ts(export)]
 pub struct OracleVoiceConfig {
-    #[serde(default)]
     pub mode: OracleVoiceMode,
-    #[serde(default)]
     pub provider: Option<String>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub voice: Option<String>,
+    pub speed_percent: u8,
+}
+
+impl Default for OracleVoiceConfig {
+    fn default() -> Self {
+        Self {
+            mode: OracleVoiceMode::Off,
+            provider: None,
+            model: None,
+            voice: None,
+            speed_percent: 100,
+        }
+    }
 }
 
 /// Agent and voice configuration for the Oracle orchestrator.
@@ -482,6 +491,15 @@ fn validate_settings(settings: &Settings) -> Result<(), CoreError> {
         ));
     }
     if let Some(choice) = settings.oracle.as_ref() {
+        if choice
+            .voice
+            .as_ref()
+            .is_some_and(|voice| !(75..=150).contains(&voice.speed_percent))
+        {
+            return Err(CoreError::invalid(
+                "Choose a speaking speed between 0.75× and 1.5×.",
+            ));
+        }
         if choice
             .model
             .as_deref()

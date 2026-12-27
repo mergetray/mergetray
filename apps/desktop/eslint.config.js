@@ -173,7 +173,7 @@ const mergetrayPlugin = {
         selector:
           "JSXOpeningElement[name.type='JSXIdentifier'][name.name=/^(input|textarea|select)$/]",
         message:
-          "Use a shared form primitive (TextInput, TextArea, Select, Checkbox, or RadioGroup).",
+          "Use a shared form primitive (TextInput, TextArea, Select, Slider, Checkbox, or RadioGroup).",
       },
     ]),
     "no-inline-svg": selectorRule([
@@ -296,7 +296,7 @@ export default tseslint.config(
   {
     files: ["src/**/*.{ts,tsx}"],
     ignores: [
-      "src/components/{TextInput,TextArea,Select,Checkbox,RadioGroup,SegmentedControl}.tsx",
+      "src/components/{TextInput,TextArea,Select,Checkbox,Slider,RadioGroup,SegmentedControl}.tsx",
       // The environment picker is a menu styled like PickerMenu, not a form field.
       "src/components/StreamFooter.tsx",
       // So is the session picker: it switches what the panel shows, with commands below.
@@ -319,7 +319,7 @@ export default tseslint.config(
                 "Listbox",
               ],
               message:
-                "Use a shared form primitive (TextInput, TextArea, Select, Checkbox, RadioGroup, or SegmentedControl).",
+                "Use a shared form primitive (TextInput, TextArea, Select, Slider, Checkbox, RadioGroup, or SegmentedControl).",
             },
           ],
         },
