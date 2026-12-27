@@ -27,6 +27,7 @@ import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { defaultApproval } from "../lib/approvalPreference";
 import { useSetupTools } from "../lib/useSetupTools";
+import { playChime, primeChimes } from "../lib/voice/chimes";
 import { VoiceConversation, type VoicePhase, type VoiceSnapshot } from "../lib/voice/conversation";
 import { Button } from "./Button";
 import { ComposerVoiceContext, type ComposerVoice } from "./composerVoice";
@@ -106,6 +107,8 @@ function createConversation(
     warm: () => backend.voiceWarm(),
     prepareAck: (words) => backend.voicePrepareAck(words),
     cancelAck: () => backend.voiceCancelAck(),
+    primeChimes,
+    chime: playChime,
     listen: (onEvent) => backend.voiceListen(onEvent),
     hear: (token, pcm) => backend.voiceHear(token, pcm),
     endListening: (token, commit) => backend.voiceEndListening(token, commit),
