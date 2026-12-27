@@ -208,6 +208,8 @@ pub struct Insight {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Metrics {
+    /// The selected period: exactly `days` days, ending at the person's next
+    /// midnight. Totals, comparisons, flow and insights cover only this.
     pub start: Timestamp,
     pub end: Timestamp,
     /// How `series` is divided: the query's grain, or the default for its days.
@@ -222,7 +224,9 @@ pub struct Metrics {
     pub current: PeriodTotals,
     /// The same length of time just before, for comparison.
     pub previous: PeriodTotals,
-    /// Oldest first.
+    /// Oldest first. The first bucket is whole, so it can start before
+    /// `start`: weeks round back to whole weeks, months and quarters to the
+    /// first of the month or quarter.
     pub series: Vec<MetricsBucket>,
     /// Most tokens first.
     pub models: Vec<ModelUsage>,
@@ -236,18 +240,23 @@ pub struct Metrics {
 /// The measured stretch of time and how it's divided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Window {
+    /// The selected period's start: exactly the query's days before `end`.
     start: Timestamp,
     end: Timestamp,
+    /// Where the series starts, at or before `start`, so its first bucket is
+    /// whole.
+    series_start: Timestamp,
     grain: MetricsGrain,
     /// The person's offset from UTC, in milliseconds, for calendar buckets.
     offset: i64,
 }
 
 impl Window {
-    /// Ends at the person's next midnight. Days and weeks count whole buckets
-    /// back from there; months and quarters start at the first of the month
-    /// (or quarter) the period's first day falls in, so every bucket but the
-    /// current one is whole.
+    /// Ends at the person's next midnight and starts the query's days before.
+    /// The series reaches further back to a whole first bucket: days and weeks
+    /// count whole buckets back from the end; months and quarters start at the
+    /// first of the month (or quarter) the period's first day falls in, so
+    /// every bucket but the current one is whole.
     fn new(query: &MetricsQuery, now: Timestamp) -> Result<Self, CoreError> {
         if !(1..=366).contains(&query.days) {
             return Err(CoreError::invalid("Metrics cover 1 to 366 days."));
@@ -267,16 +276,14 @@ impl Window {
         let grain = query
             .grain
             .unwrap_or_else(|| MetricsGrain::default_for(query.days));
-        let start = match grain.step() {
+        let start = end.saturating_sub(i64::from(query.days).saturating_mul(DAY));
+        let series_start = match grain.step() {
             Step::Days(step) => {
                 let length = query.days.div_ceil(step).saturating_mul(step);
                 end.saturating_sub(i64::from(length).saturating_mul(DAY))
             }
             Step::Months(step) => {
-                let first_day = end
-                    .saturating_add(offset)
-                    .div_euclid(DAY)
-                    .saturating_sub(i64::from(query.days));
+                let first_day = start.saturating_add(offset).div_euclid(DAY);
                 let (year, month) = civil_from_days(first_day);
                 // Back to the first month of its step: January, April, July
                 // or October for quarters.
@@ -289,6 +296,7 @@ impl Window {
         Ok(Self {
             start: Timestamp::from_millis(start),
             end: Timestamp::from_millis(end),
+            series_start: Timestamp::from_millis(series_start),
             grain,
             offset,
         })
@@ -331,7 +339,7 @@ impl Window {
 
     fn buckets(&self) -> Vec<Span> {
         let mut spans = Vec::new();
-        let mut start = self.start;
+        let mut start = self.series_start;
         while start < self.end {
             let end = self.next(start).min(self.end);
             spans.push(Span { start, end });

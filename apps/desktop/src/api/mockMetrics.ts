@@ -47,6 +47,26 @@ function sum(buckets: PeriodTotals[]): PeriodTotals {
   };
 }
 
+/** Totals scaled to the share of a bucket inside the period. */
+function scaleTotals(totals: PeriodTotals, share: number): PeriodTotals {
+  const scale = (n: number) => Math.round(n * share);
+  return {
+    streamsStarted: scale(totals.streamsStarted),
+    streamsFinished: scale(totals.streamsFinished),
+    syncedFinished: scale(totals.syncedFinished),
+    pullRequestsMerged: scale(totals.pullRequestsMerged),
+    sessionsStarted: scale(totals.sessionsStarted),
+    turnsFinished: scale(totals.turnsFinished),
+    tokens: {
+      input: scale(totals.tokens.input),
+      cachedInput: scale(totals.tokens.cachedInput),
+      output: scale(totals.tokens.output),
+      reasoning: scale(totals.tokens.reasoning),
+    },
+    medianTimeToFinish: null,
+  };
+}
+
 function bucketTotals(seed: number, days: number): PeriodTotals {
   const activity = days * (1.5 + 3 * noise(seed));
   return {
@@ -120,11 +140,14 @@ export function mockMetrics(query: MetricsQuery): Metrics {
   const midnight = new Date();
   midnight.setHours(24, 0, 0, 0);
   const end = midnight.getTime();
+  // As in the core, totals cover exactly the period; the series can reach
+  // back further, to a whole first bucket.
+  const start = end - query.days * DAY;
   const bounds = bucketBounds(query.days, grain, end);
-  const start = bounds[0] ?? end;
+  const seriesStart = bounds[0] ?? start;
   const lengths = bounds.slice(1).map((next, index) => next - (bounds[index] ?? next));
   const series: MetricsBucket[] = lengths.map((length, index) => {
-    const bucketStart = bounds[index] ?? start;
+    const bucketStart = bounds[index] ?? seriesStart;
     const seed = Math.floor(bucketStart / DAY);
     const totals = bucketTotals(seed, length / DAY);
     const elapsedTime = Math.max(0, Math.min(length, Date.now() - bucketStart));
@@ -136,32 +159,49 @@ export function mockMetrics(query: MetricsQuery): Metrics {
       models: modelsFor(totals, seed),
     };
   });
+  // Each bucket's share inside the period: less than whole only for a first
+  // bucket that starts before it.
+  const shares = series.map((bucket, index) => {
+    const length = lengths[index] ?? 0;
+    return length === 0 ? 0 : Math.min(1, (bucket.start + length - start) / length);
+  });
+  const inPeriod = series.map((bucket, index) => ({
+    bucket,
+    share: shares[index] ?? 0,
+    totals: scaleTotals(bucket.totals, shares[index] ?? 0),
+  }));
   const current = {
-    ...sum(series.map((bucket) => bucket.totals)),
+    ...sum(inPeriod.map((entry) => entry.totals)),
     medianTimeToFinish: 2.6 * DAY,
   };
   const previous = {
-    ...sum(
-      lengths.map((length, index) =>
-        bucketTotals(Math.floor(start / DAY) - (index + 1) * 7, length / DAY),
-      ),
-    ),
+    // The same number of days just before.
+    ...bucketTotals(Math.floor(start / DAY) - query.days, query.days),
     medianTimeToFinish: 3.4 * DAY,
   };
   return {
     start,
     end,
     grain,
-    agentRunningTime: series.reduce((total, bucket) => total + bucket.agentRunningTime, 0),
-    elapsedTime: series.reduce((total, bucket) => total + bucket.elapsedTime, 0),
+    agentRunningTime: inPeriod.reduce(
+      (total, { bucket, share }) => total + bucket.agentRunningTime * share,
+      0,
+    ),
+    elapsedTime: inPeriod.reduce(
+      (total, { bucket, share }) => total + bucket.elapsedTime * share,
+      0,
+    ),
     current,
     previous,
     series,
     models: MODELS.map(([provider, model, name]) => {
-      const across = series.flatMap((bucket) =>
-        bucket.models.filter((m) => m.provider === provider && m.model === model),
+      const across = inPeriod.flatMap(({ bucket, share }) =>
+        bucket.models
+          .filter((m) => m.provider === provider && m.model === model)
+          .map((m) => ({ m, share })),
       );
-      const add = (pick: (m: ModelUsage) => number) => across.reduce((n, m) => n + pick(m), 0);
+      const add = (pick: (m: ModelUsage) => number) =>
+        across.reduce((n, { m, share }) => n + pick(m) * share, 0);
       return {
         provider,
         model,

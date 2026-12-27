@@ -155,3 +155,55 @@ fn months_and_quarters_follow_the_calendar() {
         assert!((90..=92).contains(&days), "a quarter of {days} days");
     }
 }
+
+#[test]
+fn totals_cover_the_exact_period_whatever_the_grain() {
+    let h = harness();
+    let stream = h.create("Ship it", None, None);
+    let _done = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Done,
+        })
+        .unwrap();
+    // 32 days on, the finish is outside the last 30 days but inside the first
+    // week of the 35 days that 30 days by week chart.
+    h.clock.advance_millis(32 * DAY);
+
+    let daily = metrics_by(&h, 30, MetricsGrain::Day);
+    let weekly = metrics_by(&h, 30, MetricsGrain::Week);
+    for period in [&daily, &weekly] {
+        assert_eq!(period.end.as_millis() - period.start.as_millis(), 30 * DAY);
+        assert_eq!(period.current.streams_finished, 0);
+        assert_eq!(period.previous.streams_finished, 1);
+    }
+    assert_eq!(weekly.current, daily.current);
+    assert_eq!(weekly.previous, daily.previous);
+    assert_eq!(weekly.elapsed_time, daily.elapsed_time);
+
+    // The chart still reaches back to a whole first week, so it shows the finish.
+    assert_eq!(weekly.series.len(), 5);
+    let first = weekly.series.first().unwrap();
+    assert_eq!(weekly.end.as_millis() - first.start.as_millis(), 35 * DAY);
+    let charted: u32 = weekly
+        .series
+        .iter()
+        .map(|bucket| bucket.totals.streams_finished)
+        .sum();
+    assert_eq!(charted, 1);
+
+    // Months and quarters reach back to the calendar, not the totals.
+    for grain in [MetricsGrain::Month, MetricsGrain::Quarter] {
+        let calendar = metrics_by(&h, 90, grain);
+        assert_eq!(
+            calendar.end.as_millis() - calendar.start.as_millis(),
+            90 * DAY
+        );
+        let first = calendar.series.first().unwrap();
+        assert!(first.start <= calendar.start);
+        assert_eq!(
+            calendar.current,
+            metrics_by(&h, 90, MetricsGrain::Day).current
+        );
+    }
+}

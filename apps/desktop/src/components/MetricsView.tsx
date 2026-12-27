@@ -8,6 +8,7 @@ import type { Metrics } from "../bindings/Metrics";
 import type { MetricsGrain } from "../bindings/MetricsGrain";
 import type { ModelUsage } from "../bindings/ModelUsage";
 import {
+  chartModels,
   countChange,
   durationChange,
   formatCount,
@@ -364,6 +365,7 @@ function Output({ metrics }: { metrics: Metrics }) {
             color: finished ?? "var(--plasma-1)",
             checkColor: SERIES_CHECK,
             values: metrics.series.map((bucket) => bucket.totals.streamsFinished),
+            total: String(metrics.current.streamsFinished),
           },
           {
             key: "pull-requests-merged",
@@ -371,6 +373,7 @@ function Output({ metrics }: { metrics: Metrics }) {
             color: merged ?? "var(--plasma-5)",
             checkColor: SERIES_CHECK,
             values: metrics.series.map((bucket) => bucket.totals.pullRequestsMerged),
+            total: String(metrics.current.pullRequestsMerged),
           },
         ]}
       />
@@ -414,9 +417,14 @@ function totalsBySeries(
 function Models({ metrics }: { metrics: Metrics }) {
   const { models, tokensSince, start } = metrics;
   const [grouping, setGrouping] = useState("provider");
-  const series = modelSeries(models, grouping === "provider");
+  // Series cover every model the chart draws, so none of its tokens go
+  // missing; one used only before the period starts has a total of 0.
+  const drawn = chartModels(models, metrics.series);
+  const series = modelSeries(drawn, grouping === "provider");
   const colors = seriesColors(series);
   const stacks = metrics.series.map((bucket) => totalsBySeries(series, bucket.models, totalTokens));
+  // The period's own totals: the series can start before the period does.
+  const totals = totalsBySeries(series, models, totalTokens);
   const groupingControl = (
     <SegmentedControl
       label="Group model usage"
@@ -459,13 +467,14 @@ function Models({ metrics }: { metrics: Metrics }) {
         grain={metrics.grain}
         format={formatCount}
         series={series.map((entry, index) => {
-          const model = models.find((m) => modelKey(m) === entry.key);
+          const model = drawn.find((m) => modelKey(m) === entry.key);
           return {
             key: entry.key,
             name: entry.name,
             color: colors[index] ?? "var(--series-other)",
             checkColor: SERIES_CHECK,
             values: stacks.map((stack) => stack[index] ?? 0),
+            total: formatCount(totals[index] ?? 0),
             ...(model ? { detail: SESSION_PROVIDERS[model.provider].name } : {}),
           };
         })}

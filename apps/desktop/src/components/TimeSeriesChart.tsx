@@ -43,7 +43,8 @@ export interface ChartSeries {
   checkColor?: string;
   /** One value per bucket. */
   values: readonly number[];
-  /** The legend's total, when the plain sum isn't it (a share of time, say). */
+  /** The legend's total, when the plain sum isn't it: a share of time, or a
+   *  period the first bucket starts before. */
   total?: string;
   /** A second line in the legend, such as the provider. */
   detail?: string;

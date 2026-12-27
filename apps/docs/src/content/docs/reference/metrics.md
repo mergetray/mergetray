@@ -13,7 +13,7 @@ Open **Metrics** and choose **Last 7 days**, **Last 30 days**, **Last 90 days**,
 
 ## Read the charts
 
-Choose how every chart divides the period beside it: **By day**, **By week**, **By month** (from **Last 90 days**), or **By quarter** (for **Last 365 days**). Until you choose, periods up to 30 days show days and longer ones show weeks. **Last 7 days** always shows days. Weeks, months and quarters reach back to a whole first week, month or quarter, so the charts can start a little before the period does.
+Choose how every chart divides the period beside it: **By day**, **By week**, **By month** (from **Last 90 days**), or **By quarter** (for **Last 365 days**). Until you choose, periods up to 30 days show days and longer ones show weeks. **Last 7 days** always shows days. Weeks, months and quarters reach back to a whole first week, month or quarter, so the charts can start a little before the period does. Summary figures, legend totals and comparisons still cover only the period's days, so changing how charts divide it doesn't change them.
 
 Use the line and bar buttons in a chart’s header to draw it either way. Metrics remembers your choice for each chart. Each chart’s legend shows every series’ total for the period. Clear a series’ checkbox to hide it, and the scale adjusts to what’s left. Hover over the chart to see one period, such as a day or a month, with every series’ value. You can also tab to the chart and move between periods with the arrow keys, or jump to the first or last with Home and End.
 

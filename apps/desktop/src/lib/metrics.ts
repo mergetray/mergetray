@@ -191,6 +191,27 @@ export function modelSeries(
     : shown;
 }
 
+/**
+ * The models a chart draws: the period's, in its order, then any that appear
+ * only in the series. The first bucket can start before the period does, so a
+ * model used only in those leading days would otherwise have no series.
+ */
+export function chartModels<Model extends { provider: string; model: string }>(
+  models: readonly Model[],
+  buckets: readonly { models: readonly Model[] }[],
+): Model[] {
+  const seen = new Set(models.map(modelKey));
+  const extra: Model[] = [];
+  for (const bucket of buckets)
+    for (const model of bucket.models) {
+      const key = modelKey(model);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      extra.push(model);
+    }
+  return [...models, ...extra];
+}
+
 /** Which series a model belongs to. */
 export function seriesKeyOf(
   series: readonly ModelSeries[],

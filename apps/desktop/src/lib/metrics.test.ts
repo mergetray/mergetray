@@ -1,14 +1,38 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  chartModels,
   countChange,
   durationChange,
   grainFor,
   grainsFor,
   insightParts,
+  modelSeries,
   scaleColors,
   seriesColors,
+  seriesKeyOf,
 } from "./metrics";
+
+describe("chart models", () => {
+  const opus = { provider: "claude_code", model: "claude-opus", name: "Opus" };
+  const gpt = { provider: "codex", model: "gpt-5", name: "GPT-5" };
+  const gemini = { provider: "pi", model: "gemini-3", name: "Gemini" };
+
+  it("keep the period's order, then add models seen only in the series", () => {
+    const buckets = [{ models: [gemini, opus] }, { models: [opus, gpt] }];
+    expect(chartModels([opus, gpt], buckets)).toEqual([opus, gpt, gemini]);
+  });
+
+  it("give a model used only before the period starts its own series", () => {
+    // The first bucket reaches back before the period, where only Gemini ran.
+    const drawn = chartModels([opus], [{ models: [gemini] }, { models: [opus] }]);
+    for (const byProvider of [false, true]) {
+      const series = modelSeries(drawn, byProvider);
+      expect(series.some((entry) => entry.key === "other")).toBe(false);
+      expect(series.map((entry) => entry.key)).toContain(seriesKeyOf(series, gemini));
+    }
+  });
+});
 
 describe("changes", () => {
   it("compare with the previous period", () => {
