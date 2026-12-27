@@ -1,6 +1,5 @@
 import type { StreamOrigin } from "../bindings/StreamOrigin";
 import type { StreamRunState } from "../bindings/StreamRunState";
-import type { StreamWorkflowTemplate } from "../bindings/StreamWorkflowTemplate";
 import type { WorkflowChoice } from "../bindings/WorkflowChoice";
 
 /** What choosing a workflow needs to know about the stream's run. */
@@ -59,7 +58,6 @@ export function canChooseWorkflow({
 }: {
   repositoryId: string | null;
   origin: StreamOrigin;
-  template: StreamWorkflowTemplate;
   pullState: "open" | "closed" | "merged" | null;
   hasRun?: boolean;
 }): boolean {
