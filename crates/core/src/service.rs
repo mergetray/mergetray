@@ -1240,16 +1240,7 @@ impl Core {
                         spoken,
                     },
                 )?;
-                // A person typed this prompt; a short generated title replaces
-                // its first line once the session is under way. Files sent with
-                // no text leave nothing to name, so they keep the default title.
-                if actor == Actor::Human
-                    && !prompt.trim().is_empty()
-                    && let ActionOutcome::SessionStarted { session, .. } = &outcome
-                {
-                    self.naming
-                        .push_session(session.id, &prompt, &session.title);
-                }
+                self.queue_typed_session_name(actor, &prompt, &outcome);
                 Ok(outcome)
             }
             Action::NameSession {
@@ -1418,13 +1409,18 @@ impl Core {
                 effort,
                 prompt,
                 files,
-            } => self.start_planning(
-                id,
-                stream_id,
-                provider,
-                (model.as_deref(), effort.as_deref(), approval_level),
-                (&prompt, &files),
-            ),
+            } => {
+                let outcome = self.start_planning(
+                    id,
+                    stream_id,
+                    provider,
+                    (model.as_deref(), effort.as_deref(), approval_level),
+                    (&prompt, &files),
+                )?;
+                // Name the person's message, not the planning instructions.
+                self.queue_typed_session_name(actor, &prompt, &outcome);
+                Ok(outcome)
+            }
             Action::StartStreamWork {
                 stream_id,
                 provider,
