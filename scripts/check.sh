@@ -3,9 +3,10 @@
 # Fails on any warning: Rust lints are configured in the workspace Cargo.toml,
 # TypeScript strictness in apps/desktop/tsconfig.json and eslint.config.js.
 #
-# The Rust and JavaScript checks run as two lanes at once. Each lane's output
-# is shown when the lane finishes, and a failure names the step that failed.
-# Written for the bash 3.2 that macOS ships.
+# The Rust and JavaScript checks run as two lanes at once (or sequentially on
+# machines with <= 16 GB RAM to avoid stacking peak RSS). Each lane's output is
+# shown when it finishes (or live when sequential), and a failure names the
+# step that failed. Written for the bash 3.2 that macOS ships.
 #
 # CI runs parts of the gate on their own (see .github/workflows/ci.yml):
 #   --lane rustfmt       rustfmt (runs anywhere)
@@ -116,6 +117,84 @@ fi
 
 cores=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN)
 
+validate_positive_int() {
+  local name=$1 raw=$2
+  case "$raw" in
+    ''|*[!0-9]*)
+      echo "$name must be a positive integer (got: $raw)" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$(( 10#$raw ))" -lt 1 ]; then
+    echo "$name must be a positive integer (got: $raw)" >&2
+    exit 2
+  fi
+}
+
+detect_memory_gb() {
+  local mem_bytes key val unit gb meminfo
+  if [ "$host_os" = Darwin ]; then
+    if mem_bytes=$(sysctl -n hw.memsize 2>/dev/null); then
+      case "$mem_bytes" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$mem_bytes" -gt 0 ]; then
+            gb=$(( (mem_bytes + 536870912) / 1073741824 ))
+            [ "$gb" -ge 1 ] || gb=1
+            echo "$gb"
+            return
+          fi
+          ;;
+      esac
+    fi
+  fi
+  meminfo="${_MERGETRAY_MEMINFO_FILE:-/proc/meminfo}"
+  if [ -r "$meminfo" ]; then
+    while read -r key val unit; do
+      if [ "$key" = "MemTotal:" ]; then
+        case "$val" in
+          ''|*[!0-9]*) ;;
+          *)
+            if [ "$val" -gt 0 ]; then
+              gb=$(( (val + 524288) / 1048576 ))
+              [ "$gb" -ge 1 ] || gb=1
+              echo "$gb"
+              return
+            fi
+            ;;
+        esac
+        break
+      fi
+    done < "$meminfo"
+  fi
+}
+
+if [ -n "${CHECK_MEMORY_GB:-}" ]; then
+  validate_positive_int CHECK_MEMORY_GB "$CHECK_MEMORY_GB"
+  memory_gb=$(( 10#$CHECK_MEMORY_GB ))
+else
+  memory_gb=$(detect_memory_gb)
+fi
+
+ram_max_concurrent=""
+ram_rust_jobs_cap=""
+ram_js_jobs_cap=""
+low_ram_sequential=0
+if [ -z "${CI:-}" ] && [ -n "$memory_gb" ]; then
+  if [ "$memory_gb" -le 16 ]; then
+    ram_max_concurrent=1
+    ram_rust_jobs_cap=3
+    ram_js_jobs_cap=2
+    low_ram_sequential=1
+  elif [ "$memory_gb" -le 24 ]; then
+    ram_max_concurrent=1
+    ram_rust_jobs_cap=4
+    ram_js_jobs_cap=2
+  elif [ "$memory_gb" -lt 48 ]; then
+    ram_max_concurrent=2
+  fi
+fi
+
 default_max_concurrent=1
 if [ -z "${CI:-}" ] && [ -z "${CHECK_NO_LOCK:-}" ]; then
   if [ "$cores" -ge 24 ]; then
@@ -123,19 +202,13 @@ if [ -z "${CI:-}" ] && [ -z "${CHECK_NO_LOCK:-}" ]; then
   elif [ "$cores" -ge 16 ]; then
     default_max_concurrent=2
   fi
+  if [ -n "$ram_max_concurrent" ] && [ "$default_max_concurrent" -gt "$ram_max_concurrent" ]; then
+    default_max_concurrent=$ram_max_concurrent
+  fi
 fi
 max_concurrent="${CHECK_MAX_CONCURRENT:-$default_max_concurrent}"
-case "$max_concurrent" in
-  ''|*[!0-9]*)
-    echo "CHECK_MAX_CONCURRENT must be a positive integer (got: $max_concurrent)" >&2
-    exit 2
-    ;;
-esac
+validate_positive_int CHECK_MAX_CONCURRENT "$max_concurrent"
 max_concurrent=$(( 10#$max_concurrent ))
-if [ "$max_concurrent" -lt 1 ]; then
-  echo "CHECK_MAX_CONCURRENT must be a positive integer (got: $max_concurrent)" >&2
-  exit 2
-fi
 
 default_cpu_percent=75
 if [ -n "${CI:-}" ]; then
@@ -154,6 +227,12 @@ if [ "$cpu_percent" -lt 1 ] || [ "$cpu_percent" -gt 100 ]; then
   exit 2
 fi
 
+check_js_jobs=""
+if [ -n "${CHECK_JS_JOBS:-}" ]; then
+  validate_positive_int CHECK_JS_JOBS "$CHECK_JS_JOBS"
+  check_js_jobs=$(( 10#$CHECK_JS_JOBS ))
+fi
+
 # Locally on macOS, run everything at utility priority, so apps in use get the
 # processor first. The tests' git and agent processes inherit it; `renice` alone
 # doesn't change how macOS shares out its cores.
@@ -163,13 +242,17 @@ if [ -z "${CI:-}" ] && [ -z "${_MERGETRAY_CHECK_PRIORITY:-}" ] && [ "$cpu_percen
   exec taskpolicy -c utility ./scripts/check.sh "$@"
 fi
 
-# Locally, target ~75% of cores across a multi-slot lock pool (2 slots on 16+
-# cores, 3 on 24+ cores) so multiple worktrees make progress without pegging the
-# machine. Each run sizes its budget from the slots active when it starts (and
+# Locally, target ~75% of cores across a RAM- and core-aware lock pool (1 slot
+# on <= 24 GB RAM or < 16 cores; up to 2 slots on 16+ cores / < 48 GB RAM; up
+# to 3 slots on 24+ cores / 48+ GB RAM) so multiple worktrees make progress
+# without pegging CPU or thrashing swap. On <= 16 GB RAM, Rust and JS lanes run
+# sequentially and default build/JS jobs are capped (<= 3 / <= 2; <= 4 / <= 2 on
+# <= 24 GB). Each run sizes its budget from the slots active when it starts (and
 # re-checks active slots before starting Rust tests), so runs starting together
 # stay within the cap while an already-running solo check keeps its in-flight
 # jobs/threads if others join later. CI uses all cores.
-# Override with CHECK_CPU_PERCENT=<1-100>, CHECK_MAX_CONCURRENT=<N>, or CHECK_NO_LOCK=1.
+# Override with CHECK_CPU_PERCENT=<1-100>, CHECK_MAX_CONCURRENT=<N>,
+# CHECK_MEMORY_GB=<N>, CARGO_BUILD_JOBS=<N>, CHECK_JS_JOBS=<N>, or CHECK_NO_LOCK=1.
 if [ -z "${CI:-}" ]; then
   if [ -z "${CHECK_NO_LOCK:-}" ] && [ -z "${_MERGETRAY_CHECK_LOCKED:-}" ] \
     && command -v perl >/dev/null 2>&1; then
@@ -263,7 +346,17 @@ if [ "$budget" -lt 1 ]; then
   budget=1
 fi
 
-if [ -n "${CI:-}" ] && [ -z "${CHECK_CPU_PERCENT:-}" ]; then
+lane_mode=parallel
+if [ -n "$selected_lanes" ] || [ "$low_ram_sequential" -eq 1 ]; then
+  lane_mode=sequential
+fi
+
+if [ "$lane_mode" = sequential ]; then
+  # Selected lanes and low-RAM sequential runs execute one lane at a time, so
+  # each starts from the whole budget before any RAM caps apply.
+  rust_jobs=$budget
+  js_jobs=$budget
+elif [ -n "${CI:-}" ] && [ -z "${CHECK_CPU_PERCENT:-}" ]; then
   rust_jobs=$budget
   js_jobs=$(( budget > 1 ? budget / 2 : 1 ))
 else
@@ -278,10 +371,15 @@ else
   fi
   rust_jobs=$(( budget > js_jobs ? budget - js_jobs : 1 ))
 fi
-# Selected lanes run one after another, so each gets the whole budget.
-if [ -n "$selected_lanes" ]; then
-  rust_jobs=$budget
-  js_jobs=$budget
+
+if [ -n "$ram_rust_jobs_cap" ] && [ "$rust_jobs" -gt "$ram_rust_jobs_cap" ]; then
+  rust_jobs=$ram_rust_jobs_cap
+fi
+if [ -n "$ram_js_jobs_cap" ] && [ "$js_jobs" -gt "$ram_js_jobs_cap" ]; then
+  js_jobs=$ram_js_jobs_cap
+fi
+if [ -n "$check_js_jobs" ]; then
+  js_jobs=$check_js_jobs
 fi
 
 eslint_concurrency=$js_jobs
@@ -356,9 +454,9 @@ else
 fi
 
 if [ "$print_plan" -eq 1 ]; then
-  printf 'CORES=%s\nMAX_CONCURRENT=%s\nLOCK_SLOT=%s\nACTIVE_SLOTS=%s\nTOTAL_BUDGET=%s\nBUDGET=%s\nCARGO_BUILD_JOBS=%s\nJS_JOBS=%s\nRUST_TEST_THREADS=%s\n' \
-    "$cores" "$max_concurrent" "${_MERGETRAY_LOCK_SLOT:-none}" "$active_slots" \
-    "$total_budget" "$budget" "$CARGO_BUILD_JOBS" "$js_jobs" "$RUST_TEST_THREADS"
+  printf 'CORES=%s\nMEMORY_GB=%s\nMAX_CONCURRENT=%s\nLOCK_SLOT=%s\nACTIVE_SLOTS=%s\nTOTAL_BUDGET=%s\nBUDGET=%s\nLANE_MODE=%s\nCARGO_BUILD_JOBS=%s\nJS_JOBS=%s\nRUST_TEST_THREADS=%s\n' \
+    "$cores" "${memory_gb:-unknown}" "$max_concurrent" "${_MERGETRAY_LOCK_SLOT:-none}" "$active_slots" \
+    "$total_budget" "$budget" "$lane_mode" "$CARGO_BUILD_JOBS" "$js_jobs" "$RUST_TEST_THREADS"
   clear_lock_slot
   exit 0
 fi
@@ -643,16 +741,6 @@ if [ -n "$selected_lanes" ]; then
   finish "$failed_lanes"
 fi
 
-if [ -n "${_MERGETRAY_LOCK_SLOT:-}" ] && [ "$max_concurrent" -gt 1 ]; then
-  printf '\033[1mRunning the Rust and JavaScript checks in parallel (slot %s/%s, %s active; Rust: %s jobs, JS: %s workers)…\033[0m\n' \
-    "$_MERGETRAY_LOCK_SLOT" "$max_concurrent" "$active_slots" "$CARGO_BUILD_JOBS" "$js_jobs"
-else
-  printf '\033[1mRunning the Rust and JavaScript checks in parallel (Rust: %s jobs, JS: %s workers)…\033[0m\n' \
-    "$CARGO_BUILD_JOBS" "$js_jobs"
-fi
-start_lane rust "$work/rust.log"
-start_lane js "$work/js.log"
-
 title() {
   case $1 in
     rust) echo "Rust" ;;
@@ -660,27 +748,55 @@ title() {
   esac
 }
 
-# Show each lane's output as soon as it finishes.
+mode_label="in parallel"
+if [ "$lane_mode" = sequential ]; then
+  mode_label="sequentially"
+fi
+if [ -n "${_MERGETRAY_LOCK_SLOT:-}" ] && [ "$max_concurrent" -gt 1 ]; then
+  printf '\033[1mRunning the Rust and JavaScript checks %s (slot %s/%s, %s active; Rust: %s jobs, JS: %s workers)…\033[0m\n' \
+    "$mode_label" "$_MERGETRAY_LOCK_SLOT" "$max_concurrent" "$active_slots" "$CARGO_BUILD_JOBS" "$js_jobs"
+else
+  printf '\033[1mRunning the Rust and JavaScript checks %s (Rust: %s jobs, JS: %s workers)…\033[0m\n' \
+    "$mode_label" "$CARGO_BUILD_JOBS" "$js_jobs"
+fi
+
 failed_lanes=""
-remaining="rust js"
-while [ -n "$remaining" ]; do
-  still=""
-  for lane in $remaining; do
+if [ "$lane_mode" = sequential ]; then
+  for lane in rust js; do
+    printf '\n\033[1;34m━━ %s checks ━━\033[0m\n' "$(title "$lane")"
+    start_lane "$lane"
+    wait $lane_pids || true
+    lane_pids=""
     status=$(lane_status "$lane")
-    if [ -n "$status" ]; then
-      printf '\n\033[1;34m━━ %s checks ━━\033[0m\n' "$(title "$lane")"
-      cat "$work/$lane.log"
-      if [ "$status" != 0 ]; then
-        failed_lanes="$failed_lanes $lane"
-      fi
-    else
-      still="$still $lane"
+    if [ "$status" != 0 ]; then
+      failed_lanes="$failed_lanes $lane"
     fi
   done
-  remaining=$still
-  [ -z "$remaining" ] || sleep 0.2
-done
-lane_pids=""
+else
+  start_lane rust "$work/rust.log"
+  start_lane js "$work/js.log"
+
+  # Show each lane's output as soon as it finishes.
+  remaining="rust js"
+  while [ -n "$remaining" ]; do
+    still=""
+    for lane in $remaining; do
+      status=$(lane_status "$lane")
+      if [ -n "$status" ]; then
+        printf '\n\033[1;34m━━ %s checks ━━\033[0m\n' "$(title "$lane")"
+        cat "$work/$lane.log"
+        if [ "$status" != 0 ]; then
+          failed_lanes="$failed_lanes $lane"
+        fi
+      else
+        still="$still $lane"
+      fi
+    done
+    remaining=$still
+    [ -z "$remaining" ] || sleep 0.2
+  done
+  lane_pids=""
+fi
 
 copy_bindings
 if [ -z "$failed_lanes" ]; then

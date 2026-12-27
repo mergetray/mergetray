@@ -64,14 +64,23 @@ The MergeTray desktop app currently supports **macOS 14 (Sonoma) or later only**
    --filter desktop build`), TypeScript typecheck, ESLint (`--max-warnings
    0`), Prettier, and Vitest.
 
-   Locally, `./scripts/check.sh` targets 75% of CPU cores across a multi-slot
-   lock pool (1 slot below 16 cores, 2 on 16+ cores, 3 on 24+ cores), scaling
+   Locally, `./scripts/check.sh` targets 75% of CPU cores across a RAM- and
+   core-aware lock pool (1 slot below 16 cores or on `<= 24 GB` RAM, up to 2 on
+   16+ cores or `< 48 GB` RAM, up to 3 on 24+ cores and `48+ GB` RAM), scaling
    each run's budget at startup and Rust test threads before running tests as
-   concurrent slots fill so macOS stays responsive. It also runs at utility
-   priority, so the apps you are using get the processor first. Set
-   `CHECK_CPU_PERCENT=100` to use all cores (or any integer `1`–`100`),
-   `CHECK_MAX_CONCURRENT=<N>` to adjust the slot count, or `CHECK_NO_LOCK=1`
-   to skip the cross-worktree lock.
+   concurrent slots fill so macOS stays responsive. On `<= 16 GB` machines, it
+   runs the Rust and JavaScript lanes sequentially instead of in parallel and
+   caps default `CARGO_BUILD_JOBS` at `3` and JS workers at `2` (on `<= 24 GB`,
+   `4` and `2`). It also runs at utility priority, so the apps you are using get
+   the processor first. Override with `CHECK_CPU_PERCENT=100` (any integer
+   `1`–`100`), `CHECK_MAX_CONCURRENT=<N>`, `CHECK_MEMORY_GB=<N>`,
+   `CARGO_BUILD_JOBS=<N>`, `CHECK_JS_JOBS=<N>`, or `CHECK_NO_LOCK=1`.
+
+   On low-RAM machines with multiple worktrees, exporting a shared
+   `CARGO_TARGET_DIR` (for example `export CARGO_TARGET_DIR="$HOME/.cache/mergetray-target"`)
+   avoids duplicating compiled Rust artifacts and repeated full rebuilds, and
+   setting a lower `CARGO_BUILD_JOBS` (such as `2`) further trims peak compiler
+   and linker memory.
 
    CI runs the same gate as separate lanes (`./scripts/check.sh --lane rustfmt`,
    `rust-core`, `rust-desktop`, `desktop`, `website`, or `licenses`). On a pull
