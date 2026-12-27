@@ -111,7 +111,11 @@ destructive and open-world hints describe tools to clients and grant no rights.
   active sessions and required open children can block it. It leaves the
   session and workflow running. `set_stream_attention` exposes active/reopen,
   snooze, done, and cancel/archive on any stream in scope with the same
-  completion checks.
+  completion checks. Any close that finishes an Issue (no open work left, at
+  least one Delivery under it resolved, no session in it working or waiting)
+  is followed by an `Actor::Automation` Done on the Issue
+  (`lifecycle::auto_close_issue_parent`); the caller's own working session in
+  the Issue blocks that.
 - Stream creation (`create_child_stream`, `create_stream`) is capped at 25 per
   turn across both child and top-level streams. Child creation can select any
   registered repository from `list_repositories` (inheriting the parent's

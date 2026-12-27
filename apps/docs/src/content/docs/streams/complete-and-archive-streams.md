@@ -13,6 +13,8 @@ Read the acceptance criteria in **Context**. For a sign-in fix, merging the PR m
 
 Check **Sub-streams** before archiving a parent. If open descendants exist, MergeTray warns you and lists them before **Archive** closes them, starting with the deepest, and then the parent. If a child still has work you want to keep active, use the pencil beside its **Parent** to move it before archiving.
 
+An **Issue** stream archives itself when its last sub-stream is archived, as long as at least one of its builds was done rather than cancelled. Reactivating a build reopens the Issue.
+
 ## If archiving stops
 
 A starting or working session can block closure. Let it finish, or stop it if you no longer need the work. If a session is waiting for an answer or approval, answer it or stop the session. Then try **Archive** again.

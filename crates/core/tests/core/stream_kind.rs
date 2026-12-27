@@ -786,7 +786,8 @@ fn build_it_now_is_refused_on_an_issue_with_no_title_or_plan() {
 }
 
 /// While a Build it now sub-stream is open, the Issue offers to open it
-/// instead of starting another. Once it's done, Build it now comes back.
+/// instead of starting another. Once it's cancelled, Build it now comes back
+/// (a resolved build archives the Issue instead).
 #[test]
 fn an_issue_with_an_open_delivery_offers_to_open_it_not_another() {
     let h = harness();
@@ -841,10 +842,10 @@ fn an_issue_with_an_open_delivery_offers_to_open_it_not_another() {
             .all(|step| step.primary && open(&step.action))
     );
 
-    let _done = h
+    let _cancelled = h
         .dispatch(Action::SetAttention {
             stream_id: child.id,
-            change: AttentionChange::Done,
+            change: AttentionChange::Cancelled,
         })
         .unwrap();
     let detail = h.detail(issue);

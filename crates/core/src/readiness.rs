@@ -5014,7 +5014,8 @@ mod tests {
         assert_eq!(evaluate(&f).rule, R::SessionNeedsInput);
         f.sessions = vec![session(SessionState::Idle, 0)];
 
-        // Once the build is archived, Build it now comes back.
+        // Once the only build is cancelled, Build it now comes back. (A
+        // resolved build archives the Issue instead.)
         f.open_delivery = None;
         assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
         assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);

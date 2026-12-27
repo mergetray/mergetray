@@ -6493,10 +6493,48 @@ function execute(action: Action, notify = true): ActionOutcome {
           },
           now,
         );
+        if (closing) closeFinishedIssue(stream.parentId);
         return { type: "attention_set", stream: { ...stream } };
       }
     }
   });
+}
+
+/** Like the core: closing an Issue's last work archives it, as automation,
+ * when a Delivery under it resolved and no session in it is busy. The Issue
+ * is the nearest open ancestor, past any already done. */
+function closeFinishedIssue(parentId: StreamId | null) {
+  const seen = new Set<StreamId>();
+  let parent = parentId === null ? undefined : streams.find((s) => s.id === parentId);
+  while (parent?.attention === "done" && parent.parentId !== null && !seen.has(parent.id)) {
+    seen.add(parent.id);
+    const next = parent.parentId;
+    parent = streams.find((s) => s.id === next);
+  }
+  if (parent?.kind !== "issue" || parent.attention === "done") return;
+  const below: Stream[] = [];
+  const queue = [parent.id];
+  for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
+    for (const child of streams.filter((s) => s.parentId === id)) {
+      below.push(child);
+      queue.push(child.id);
+    }
+  }
+  const shipped = below.some(
+    (s) => s.kind === "delivery" && s.attention === "done" && s.closure?.reason === "resolved",
+  );
+  const open = below.some((s) => s.attention !== "done");
+  const busy = mockSessions.some(
+    (m) =>
+      m.session.streamId === parent.id &&
+      m.session.endedAt === null &&
+      m.session.state !== "idle" &&
+      m.session.state !== "interrupted" &&
+      m.session.state !== "failed",
+  );
+  if (!shipped || open || busy) return;
+  execute({ type: "set_attention", streamId: parent.id, change: { state: "done" } });
+  if (parent.closure !== null) parent.closure = { ...parent.closure, closedBy: "automation" };
 }
 
 function seed() {

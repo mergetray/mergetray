@@ -675,7 +675,8 @@ impl Core {
         )?;
         tracing::info!(%id, actor = %actor.kind(), kind = action.kind(), "action started");
 
-        // Marking a stream done also retires its worktree, when that loses nothing.
+        // Marking a stream done also retires its worktree, when that loses
+        // nothing, and archives the Issue parent it finished.
         let done = if let Action::SetAttention {
             stream_id,
             change: AttentionChange::Done | AttentionChange::Cancelled,
@@ -685,6 +686,14 @@ impl Core {
         } else {
             None
         };
+        // Only a real close finishes an Issue: re-closing a done stream, or
+        // changing only its reason, leaves an Issue reopened by hand alone.
+        let was_open = done.is_some_and(|stream_id| {
+            self.lock()
+                .ok()
+                .and_then(|conn| db::load_stream(&conn, stream_id).ok().flatten())
+                .is_some_and(|stream| stream.attention != Attention::Done)
+        });
         let result = if !admitted {
             Err(CoreError::invalid(
                 "An update or another action is in progress. Try again when it finishes.",
@@ -726,6 +735,9 @@ impl Core {
                     self.defer_retirement(stream_id, session_id);
                 }
                 tracing::info!(%stream_id, %detail, "done stream worktree retained");
+            }
+            if was_open {
+                self.close_finished_issue(stream_id);
             }
         }
         if matches!(actor, Actor::Agent { .. })

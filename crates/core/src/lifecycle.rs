@@ -2,14 +2,17 @@
 //! work sub-streams and everything under them; PRs stacked on its own PR are
 //! delivery dependents that don't keep its work open. Completion is guarded by
 //! the same rule the status projection reports, and reopened work reopens the
-//! done groups that require it. Nothing here closes a stream on its own.
+//! done groups that require it. The one stream that closes on its own is an
+//! Issue: once its last work closes and at least one Delivery under it was
+//! resolved, automation archives it (`auto_close_issue_parent`).
 
 use std::collections::HashMap;
 
 use rusqlite::Connection;
 
+use crate::actions::{Action, Actor, AttentionChange};
 use crate::db;
-use crate::domain::{Attention, ParentRelation, Stream};
+use crate::domain::{Attention, ClosureReason, ParentRelation, Stream, StreamKind};
 use crate::error::CoreError;
 use crate::events::EventPayload;
 use crate::ids::{ActionId, SessionId, StreamId};
@@ -170,7 +173,87 @@ pub(crate) fn completion_blockers(
     ))
 }
 
+/// The Issue that closing `closed` finished, if any: its nearest open
+/// ancestor, past any already done (a stack under a done build still counts
+/// as the Issue's work), when that is an Issue with no open work left, at
+/// least one Delivery under it resolved, and nothing (no working or waiting
+/// session) holding it open. A blocked Issue is skipped quietly; the person
+/// archives it by hand.
+pub(crate) fn auto_close_issue_parent(
+    conn: &Connection,
+    closed: StreamId,
+) -> Result<Option<StreamId>, CoreError> {
+    let mut below = db::require_stream(conn, closed)?;
+    let mut seen = vec![closed];
+    let parent = loop {
+        let Some(parent_id) = below.parent_id else {
+            return Ok(None);
+        };
+        if seen.contains(&parent_id) {
+            return Ok(None);
+        }
+        seen.push(parent_id);
+        let parent = db::require_stream(conn, parent_id)?;
+        if parent.attention != Attention::Done {
+            break parent;
+        }
+        below = parent;
+    };
+    if parent.kind != StreamKind::Issue {
+        return Ok(None);
+    }
+    let parent_id = parent.id;
+    let shipped = db::stream_descendants(conn, parent_id)?
+        .iter()
+        .any(|stream| {
+            stream.kind == StreamKind::Delivery
+                && stream.attention == Attention::Done
+                && stream
+                    .closure
+                    .as_ref()
+                    .is_some_and(|closure| closure.reason == Some(ClosureReason::Resolved))
+        });
+    if !shipped || open_required_work(conn, parent_id)? > 0 {
+        return Ok(None);
+    }
+    let blockers = completion_blockers(conn, parent_id, None)?;
+    if let Some(blocker) = blockers.first() {
+        tracing::info!(
+            stream_id = %parent_id,
+            blocker = %blocker.message(),
+            "issue left open after its builds closed"
+        );
+        return Ok(None);
+    }
+    Ok(Some(parent_id))
+}
+
 impl Core {
+    /// After `closed` closes, archive the Issue it finished, as automation.
+    /// That close is itself a Done dispatch, so it climbs to the next Issue.
+    pub(crate) fn close_finished_issue(&self, closed: StreamId) {
+        let parent = match self
+            .lock()
+            .and_then(|conn| auto_close_issue_parent(&conn, closed))
+        {
+            Ok(Some(parent)) => parent,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(stream_id = %closed, %error, "could not check the parent issue");
+                return;
+            }
+        };
+        if let Err(error) = self.dispatch(
+            Actor::Automation,
+            Action::SetAttention {
+                stream_id: parent,
+                change: AttentionChange::Done,
+            },
+        ) {
+            tracing::warn!(stream_id = %parent, %error, "could not archive the finished issue");
+        }
+    }
+
     /// Recheck required open work for each ancestor after work reopens or
     /// changes parent relation. Stack predecessors stay done.
     pub(crate) fn reopen_work_ancestors(
