@@ -329,7 +329,9 @@ fn clean_up_all_removes_every_safe_worktree() {
     let orphan = stray_worktree(&fixture, &group, "orphan");
     let blocked_orphan = stray_worktree(&fixture, &group, "blocked-orphan");
     std::fs::write(blocked_orphan.join("draft.txt"), "keep me").unwrap();
-    let missing = stray_worktree(&fixture, &group, "missing");
+    let missing = stray_worktree(&fixture, &group, "missing")
+        .canonicalize()
+        .unwrap();
     std::fs::remove_dir_all(&missing).unwrap();
 
     let outcome = h
@@ -623,4 +625,154 @@ fn retiring_and_startup_empty_trash_with_deny_delete_acl_on_node_modules() {
     wait_until("startup trash cleanup to empty leftover worktree", || {
         std::fs::read_dir(&startup_trash).map_or(true, |mut entries| entries.next().is_none())
     });
+}
+
+/// Builds a per-test `git` wrapper script that appends one line per invocation
+/// to a private log file and execs the real `git` binary.
+fn counting_git_wrapper(dir: &Path, real_git: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let log = dir.join("git-invocations.log");
+    let wrapper = dir.join("git");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        log.display(),
+        real_git.display(),
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    log
+}
+
+fn read_git_invocations(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn harness_with_git_counter() -> (Harness, TempDir, PathBuf) {
+    let counter_dir = tempfile::tempdir().unwrap();
+    let mut log_path = PathBuf::new();
+    let h = harness_with_tools(|tools| {
+        let real_git = tools.git_path().unwrap().to_path_buf();
+        log_path = counting_git_wrapper(counter_dir.path(), &real_git);
+        tools.set_git_executable(counter_dir.path().join("git"));
+    });
+    (h, counter_dir, log_path)
+}
+
+#[test]
+fn worktrees_and_retirement_minimize_git_subprocesses() {
+    let (h, _counter_dir, log_path) = harness_with_git_counter();
+    let fixture = h.register_clone("widgets");
+    let group = h.worktrees.path().join("acme-widgets");
+
+    // Mix of worktree kinds and blockers: 6 active/finished stream worktrees,
+    // 2 orphans, 1 outside worktree, and 1 missing folder.
+    let in_use_paths: Vec<PathBuf> = (0..4)
+        .map(|i| {
+            let stream = h.create(&format!("Active {i}"), Some(fixture.repository), None);
+            PathBuf::from(h.worktree_for(stream).path)
+        })
+        .collect();
+
+    let finished_clean = h.create("Finished clean", Some(fixture.repository), None);
+    let finished_clean_env = h.worktree_for(finished_clean);
+    let temp_file = Path::new(&finished_clean_env.path).join("hold.txt");
+    std::fs::write(&temp_file, "hold until done").unwrap();
+    h.mark_done(finished_clean);
+    std::fs::remove_file(&temp_file).unwrap();
+
+    let finished_dirty = h.create("Finished dirty", Some(fixture.repository), None);
+    let finished_dirty_env = h.worktree_for(finished_dirty);
+    std::fs::write(Path::new(&finished_dirty_env.path).join("wip.txt"), "dirty").unwrap();
+    h.mark_done(finished_dirty);
+    let _terminal = h
+        .dispatch(Action::OpenTerminal {
+            stream_id: finished_dirty,
+            rows: 24,
+            cols: 80,
+        })
+        .unwrap();
+
+    let orphan_clean = stray_worktree(&fixture, &group, "orphan-clean");
+    let orphan_dirty = stray_worktree(&fixture, &group, "orphan-dirty");
+    std::fs::write(orphan_dirty.join("draft.txt"), "wip").unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = stray_worktree(&fixture, elsewhere.path(), "outside");
+    let missing = stray_worktree(&fixture, &group, "missing")
+        .canonicalize()
+        .unwrap();
+    std::fs::remove_dir_all(&missing).unwrap();
+
+    // Reset counter right before measuring `worktrees()`.
+    std::fs::write(&log_path, "").unwrap();
+    let started = Instant::now();
+    let view = h.core.worktrees().unwrap();
+    let elapsed = started.elapsed();
+    let worktrees_calls = read_git_invocations(&log_path);
+
+    let find = |path: &Path| {
+        let wanted = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        view.entries
+            .iter()
+            .find(|entry| Path::new(&entry.path) == wanted)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing worktree entry for {}", path.display()))
+    };
+    for path in &in_use_paths {
+        let entry = find(path);
+        assert_eq!(entry.kind, WorktreeKind::InUse);
+        assert_eq!(entry.blocker, None);
+        assert!(!entry.force_cleanable);
+    }
+    let clean_entry = find(Path::new(&finished_clean_env.path));
+    assert_eq!(clean_entry.kind, WorktreeKind::Finished);
+    assert_eq!(clean_entry.blocker, None);
+
+    let dirty_entry = find(Path::new(&finished_dirty_env.path));
+    assert_eq!(dirty_entry.kind, WorktreeKind::Finished);
+    assert!(dirty_entry.blocker.as_deref().unwrap().contains("terminal"));
+    assert!(
+        dirty_entry
+            .blocker
+            .as_deref()
+            .unwrap()
+            .contains("1 uncommitted change")
+    );
+    assert!(dirty_entry.force_cleanable);
+
+    assert_eq!(find(&orphan_clean).kind, WorktreeKind::Orphaned);
+    assert_eq!(find(&orphan_clean).blocker, None);
+    let orphan_dirty_entry = find(&orphan_dirty);
+    assert_eq!(orphan_dirty_entry.kind, WorktreeKind::Orphaned);
+    assert_eq!(orphan_dirty_entry.changed_paths, Some(1));
+    assert!(orphan_dirty_entry.force_cleanable);
+    assert_eq!(find(&outside).kind, WorktreeKind::Outside);
+    assert_eq!(find(&missing).kind, WorktreeKind::Missing);
+
+    // 1 `worktree list` + 1 `common_dir(clone)` + 8 inspected existing worktrees * 3
+    // (`status`, combined `rev-parse`, combined `ls-files`) + 1 outside (`status`) = 27.
+    assert!(
+        worktrees_calls.len() <= 27,
+        "worktrees() spawned {} git processes in {:?} (expected <= 27)",
+        worktrees_calls.len(),
+        elapsed,
+    );
+
+    // Measure archiving a stream (`retire_when_done` -> `retire_blocker` + `RetireEnvironment`).
+    let archive_stream = h.create("Archive me", Some(fixture.repository), None);
+    let _archive_env = h.worktree_for(archive_stream);
+    std::fs::write(&log_path, "").unwrap();
+    h.mark_done(archive_stream);
+    let retire_calls = read_git_invocations(&log_path);
+    assert_eq!(state_of(&h, archive_stream), EnvironmentState::Retired);
+    assert!(
+        retire_calls.len() <= 25,
+        "archiving a stream spawned {} git processes (expected <= 25)",
+        retire_calls.len(),
+    );
 }
