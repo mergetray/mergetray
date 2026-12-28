@@ -479,6 +479,16 @@ impl TerminalManager {
             .collect())
     }
 
+    /// Streams that currently have at least one running terminal.
+    pub(crate) fn running_stream_ids(
+        &self,
+    ) -> Result<std::collections::HashSet<StreamId>, CoreError> {
+        Ok(lock(&self.live)?
+            .values()
+            .filter_map(|live| live.stream_id)
+            .collect())
+    }
+
     /// The current scrollback of a running terminal.
     pub(crate) fn scrollback(&self, id: TerminalId) -> Result<Option<Vec<u8>>, CoreError> {
         let Some(shared) = lock(&self.live)?
