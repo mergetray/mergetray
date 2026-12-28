@@ -1,13 +1,19 @@
 /* Design tokens. Light by default, dark when selected or requested by macOS. */
 :root {
   --scroll-shadow: rgb(0 0 0 / 0.1);
-  /* The selected stream or nav page: a neutral grey as light as the AI tag's
-     blue (--active-bg) it replaced. */
-  --selected-bg: #eeeeeb;
-  /* Hovered rows: a step from the selection grey, toward the background. */
+  /* The selected stream, picked streams and the selected nav page: a blue
+     fill and nothing else. Text 12.9:1 and muted text 5.5:1 on it. */
+  --selected-bg: #d4e2fa;
+  /* Hovered rows: a neutral grey, so hover never looks like selection. */
   --hover-bg: #f1f1ee;
-  /* A selected row under the pointer: a step past the selection grey. */
-  --selected-hover-bg: #e9e9e5;
+  /* A selected row under the pointer: a step deeper blue. Text 11.9:1, muted
+     text 5.1:1. */
+  --selected-hover-bg: #c9daf8;
+  /* Keyboard focus on a sidebar row is a background too, never a ring: a
+     stronger grey (text 11.9:1, muted 5.1:1), or a deeper blue on a selected
+     row (text 10.9:1, muted 4.6:1). */
+  --focus-bg: #d9d9d4;
+  --selected-focus-bg: #bcd1f7;
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
@@ -110,11 +116,16 @@
   --active: #6fa0f5;
   --active-bg: #1f2c44;
   --scroll-shadow: rgb(0 0 0 / 0.45);
-  /* As light as the softened blue it replaced. */
-  --selected-bg: #19191c;
-  /* Slightly brighter than the selection grey. */
+  /* The selection blue. Text 9.5:1 and muted text 5.0:1 on it. */
+  --selected-bg: #2c3b5a;
+  /* Hovered rows stay neutral grey, so hover never looks like selection. */
   --hover-bg: #1e1e21;
-  --selected-hover-bg: #232327;
+  /* A step brighter blue. Text 8.5:1, muted text 4.5:1. */
+  --selected-hover-bg: #304264;
+  /* Focus: a stronger grey (text 9.9:1, muted 5.2:1), or a more vivid blue
+     on a selected row (text 8.7:1, muted 4.6:1). */
+  --focus-bg: #38383f;
+  --selected-focus-bg: #1a3d85;
   --snoozed: #9e9ea6;
   --snoozed-bg: #2c2c30;
   --done: #5cc38a;
@@ -988,14 +999,32 @@
   background: var(--hover-bg);
 }
 
-/* Where you are: a faint wash of the accent orange. */
-/* The selected page: the same grey as the selected stream. */
+/* The selected page: the same blue fill as the selected stream. */
 .nav-item-selected {
   background: var(--selected-bg);
 }
 
 .nav-item-selected:hover {
   background: var(--selected-hover-bg);
+}
+
+.nav-item-selected svg {
+  color: var(--active);
+}
+
+/* Faint text in a selected or focused row (a nav shortcut, the next-move
+   line, the note icon) takes the muted tone, which keeps 4.5:1 on the blue
+   and focus fills; the faint grey doesn't. */
+.nav-item-selected,
+.tree-row-selected,
+.tree-row-picked,
+.nav-item:focus-visible,
+.tree-row:has(
+    > .tree-label:focus-visible,
+    > .tree-chevron:focus-visible,
+    > .tree-more > .tree-more-button:focus-visible
+  ) {
+  --text-faint: var(--text-muted);
 }
 
 /* Planning and Delivery fill the sidebar below Settings and scroll together.
@@ -1040,10 +1069,20 @@
 }
 
 /* Planning and Delivery are always highlighted, in the neutral tone, so the
-   orange stays for what's actually selected. */
+   blue stays for what's actually selected. */
 .nav-stage,
 .nav-stage:hover {
   background: var(--surface-selected);
+}
+
+/* Keyboard focus on a nav row shows as its background, never a ring. */
+.nav-item:focus-visible {
+  outline: none;
+  background: var(--focus-bg);
+}
+
+.nav-item-selected:focus-visible {
+  background: var(--selected-focus-bg);
 }
 
 /* The stage's row, with room on the right for its action (New stream). */
@@ -1206,6 +1245,28 @@
   color: var(--text-muted);
 }
 
+/* A selected, picked or focused offline row fades only its contents, so the
+   blue or focus fill stays at full strength. The chevron and ⋯ button show
+   and hide by opacity, so they're left to their own rules. */
+.tree-row-offline:is(.tree-row-selected, .tree-row-picked),
+.tree-row-offline:has(
+    > .tree-label:focus-visible,
+    > .tree-chevron:focus-visible,
+    > .tree-more > .tree-more-button:focus-visible
+  ) {
+  opacity: 1;
+}
+
+.tree-row-offline:is(.tree-row-selected, .tree-row-picked) > :not(.tree-chevron, .tree-more),
+.tree-row-offline:has(
+    > .tree-label:focus-visible,
+    > .tree-chevron:focus-visible,
+    > .tree-more > .tree-more-button:focus-visible
+  )
+  > :not(.tree-chevron, .tree-more) {
+  opacity: 0.55;
+}
+
 .tree-row-unread .tree-text > :first-child {
   font-weight: 600;
 }
@@ -1215,7 +1276,7 @@
   background: var(--hover-bg);
 }
 
-/* The stream you're viewing: the selection grey, as the selected nav page. */
+/* The stream you're viewing: the selection blue, as the selected nav page. */
 .tree-row-selected {
   --tree-row-bg: var(--selected-bg);
   background: var(--selected-bg);
@@ -1226,14 +1287,34 @@
   background: var(--selected-hover-bg);
 }
 
-/* Keyboard focus rings the whole row, inside its rounded corners, rather
-   than a square box around the title that the row clips. */
-.tree-label:focus-visible {
+/* Keyboard focus on the title, its chevron or its ⋯ button shows as the whole
+   row's background, never a ring. */
+.tree-label:focus-visible,
+.tree-chevron:focus-visible {
   outline: none;
 }
 
-.tree-row:has(.tree-label:focus-visible) {
-  box-shadow: inset 0 0 0 2px var(--focus);
+.tree-row:has(
+    > .tree-label:focus-visible,
+    > .tree-chevron:focus-visible,
+    > .tree-more > .tree-more-button:focus-visible
+  ) {
+  --tree-row-bg: var(--focus-bg);
+  background: var(--focus-bg);
+}
+
+.tree-row-selected:has(
+    > .tree-label:focus-visible,
+    > .tree-chevron:focus-visible,
+    > .tree-more > .tree-more-button:focus-visible
+  ),
+.tree-row-picked:has(
+    > .tree-label:focus-visible,
+    > .tree-chevron:focus-visible,
+    > .tree-more > .tree-more-button:focus-visible
+  ) {
+  --tree-row-bg: var(--selected-focus-bg);
+  background: var(--selected-focus-bg);
 }
 
 /* Over the row's end rather than in its layout, so titles keep their full
@@ -1272,7 +1353,9 @@
 }
 
 .tree-more-button:hover,
+.tree-more-button:focus-visible,
 .tree-more-open .tree-more-button {
+  outline: none;
   background: var(--surface-hover);
   color: var(--text);
 }

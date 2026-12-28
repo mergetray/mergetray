@@ -231,6 +231,155 @@ describe("styles.css design-system invariants", () => {
     });
   }
 
+  // The sidebar selection (selected nav page, the stream you're viewing, and
+  // picked streams) and keyboard focus on sidebar rows are shown by the row's
+  // background alone. Text on every one of those fills keeps 4.5:1 (WCAG 1.4.3).
+  const selectionFills = ["selected-bg", "selected-hover-bg", "selected-focus-bg"];
+  const rowFills = [...selectionFills, "focus-bg"];
+
+  // Rows that are selected, picked or focused swap faint text for the muted
+  // tone (see "Faint text in a selected or focused row" in styles.css).
+  const rowFocus =
+    ":has(> .tree-label:focus-visible, > .tree-chevron:focus-visible, > .tree-more > .tree-more-button:focus-visible)";
+  const normalizeSelector = (selector: string) =>
+    selector.replace(/\s+/g, " ").replace(/\( /g, "(").replace(/ \)/g, ")");
+  const faintOverrideSelectors = new Set<string>();
+  for (const rule of stripComments(stylesCss).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!/--text-faint\s*:\s*var\(--text-muted\)/.test(rule[2] ?? "")) continue;
+    for (const selector of splitTopLevelCommas(rule[1] ?? "")) {
+      faintOverrideSelectors.add(normalizeSelector(selector));
+    }
+  }
+  const faintOverriddenOn = {
+    "selected-bg": [".nav-item-selected", ".tree-row-selected", ".tree-row-picked"],
+    "selected-hover-bg": [".nav-item-selected", ".tree-row-selected", ".tree-row-picked"],
+    "selected-focus-bg": [".nav-item-selected", ".tree-row-selected", ".tree-row-picked"],
+    "focus-bg": [".nav-item:focus-visible", `.tree-row${rowFocus}`],
+  } as const;
+
+  it("swaps faint text for the muted tone on every selected or focused row", () => {
+    for (const selectors of Object.values(faintOverriddenOn)) {
+      for (const selector of selectors) expect(faintOverrideSelectors).toContain(selector);
+    }
+  });
+
+  // Focus on the title, chevron or ⋯ button fills the whole row.
+  it("fills the whole row while its title, chevron or ⋯ button has focus", () => {
+    const rowFocusRules = new Map<string, string>();
+    for (const rule of stripComments(stylesCss).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      for (const selector of splitTopLevelCommas(rule[1] ?? "")) {
+        const normalized = normalizeSelector(selector);
+        const background = /(?:^|;)\s*background\s*:\s*([^;]+)/.exec(rule[2] ?? "")?.[1]?.trim();
+        if (background) rowFocusRules.set(normalized, background);
+      }
+    }
+    expect(rowFocusRules.get(`.tree-row${rowFocus}`)).toBe("var(--focus-bg)");
+    expect(rowFocusRules.get(`.tree-row-selected${rowFocus}`)).toBe("var(--selected-focus-bg)");
+    expect(rowFocusRules.get(`.tree-row-picked${rowFocus}`)).toBe("var(--selected-focus-bg)");
+  });
+
+  // An offline row fades, but a selected, picked or focused one fades only its
+  // contents so its fill stays at full strength.
+  it("keeps the fill of a selected, picked or focused offline row at full strength", () => {
+    const opacityBySelector = new Map<string, string>();
+    for (const rule of stripComments(stylesCss).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const opacity = /(?:^|;)\s*opacity\s*:\s*([^;]+)/.exec(rule[2] ?? "")?.[1]?.trim();
+      if (!opacity) continue;
+      for (const selector of splitTopLevelCommas(rule[1] ?? "")) {
+        opacityBySelector.set(normalizeSelector(selector), opacity);
+      }
+    }
+    for (const row of [
+      ".tree-row-offline:is(.tree-row-selected, .tree-row-picked)",
+      `.tree-row-offline${rowFocus}`,
+    ]) {
+      expect(opacityBySelector.get(row)).toBe("1");
+      expect(opacityBySelector.get(`${row} > :not(.tree-chevron, .tree-more)`)).toBe("0.55");
+    }
+  });
+
+  for (const [themeName, tokens] of [
+    ["light", light],
+    ["dark", dark],
+    ["light (red-green safe)", lightRedGreen],
+    ["dark (red-green safe)", darkRedGreen],
+  ] as const) {
+    it(`keeps text readable on sidebar selection and focus fills in ${themeName}`, () => {
+      const failures: string[] = [];
+      for (const name of rowFills) {
+        const fill = resolveColorToken(tokens, name);
+        for (const text of ["text", "text-muted", "text-faint"]) {
+          // Faint text on these fills is drawn in the muted tone (checked above).
+          const drawnAs = text === "text-faint" && name in faintOverriddenOn ? "text-muted" : text;
+          const ratio = contrastRatio(resolveColorToken(tokens, drawnAs), fill);
+          if (ratio < 4.5) failures.push(`${text} on --${name} = ${ratio.toFixed(2)}:1`);
+        }
+      }
+      expect(failures).toEqual([]);
+    });
+
+    // The focused ⋯ button sits on the row's focus fill and has to stand
+    // apart from it.
+    it(`sets the focused ⋯ button apart from the row's focus fill in ${themeName}`, () => {
+      const button = resolveColorToken(tokens, "surface-hover");
+      for (const row of ["focus-bg", "selected-focus-bg"]) {
+        expect(contrastRatio(button, resolveColorToken(tokens, row))).toBeGreaterThanOrEqual(1.15);
+      }
+    });
+
+    it(`tints the sidebar selection blue and sets focus apart from it in ${themeName}`, () => {
+      const failures: string[] = [];
+      for (const name of selectionFills) {
+        const value = Number.parseInt(resolveColorToken(tokens, name).slice(1), 16);
+        const red = (value >> 16) & 255;
+        const blue = value & 255;
+        if (blue - red < 24) failures.push(`--${name} isn't blue`);
+      }
+      const distinct = new Set(rowFills.map((name) => resolveColorToken(tokens, name)));
+      if (distinct.size !== rowFills.length) failures.push("row fills repeat a color");
+      expect(failures).toEqual([]);
+    });
+  }
+
+  // Selection and focus on sidebar rows draw no lines: no bar, border, outline
+  // or ring, only the background.
+  it("shows sidebar selection and focus through the background only", () => {
+    const sidebarRow =
+      /\.(?:nav-item|tree-row|tree-label|tree-chevron|tree-more-button)(?:-selected|-picked|-joined-up|-joined-down)?\b/;
+    const decoration =
+      /(?:^|;)\s*(?:border(?:-(?:left|right|top|bottom))?(?:-(?:width|style|color))?|box-shadow|outline(?:-(?:width|style|color))?)\s*:\s*([^;]+)/g;
+    const failures: string[] = [];
+    for (const rule of stripComments(stylesCss).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const body = rule[2] ?? "";
+      for (const selector of splitTopLevelCommas(rule[1] ?? "")) {
+        if (!sidebarRow.test(selector)) continue;
+        const stateful = /selected|picked|joined|:focus|:hover/.test(selector);
+        if (!stateful) continue;
+        if (/::?(?:before|after)\b/.test(selector))
+          failures.push(`${selector} draws a pseudo-element`);
+        for (const declaration of body.matchAll(decoration)) {
+          const value = declaration[1]?.trim();
+          if (value !== "none" && value !== "0")
+            failures.push(`${selector}: ${declaration[0].trim()}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+    const withoutOutline = new Set<string>();
+    for (const rule of stripComments(stylesCss).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (!/outline:\s*none/.test(rule[2] ?? "")) continue;
+      for (const selector of splitTopLevelCommas(rule[1] ?? "")) withoutOutline.add(selector);
+    }
+    for (const selector of [
+      ".nav-item:focus-visible",
+      ".tree-label:focus-visible",
+      ".tree-chevron:focus-visible",
+      ".tree-more-button:focus-visible",
+    ]) {
+      expect(withoutOutline).toContain(selector);
+    }
+  });
+
   // Chart series fills (Plasma stops and "Other") are graphics, so they need
   // 3:1 against the card (WCAG 1.4.11), and a checked legend box's check
   // needs 3:1 against each fill.
