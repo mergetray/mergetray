@@ -521,6 +521,8 @@ impl HeadlessProvider for Antigravity {
         environment: &Environment,
         resume: bool,
     ) -> Result<Arc<Self>, CoreError> {
+        // Re-check trust right before spawning in case it was revoked during worktree preparation.
+        require_repository_trust(&*core.lock()?, environment.repository_id)?;
         let exe = core.deps.tools.agy()?;
         let cwd = Path::new(&environment.path);
         let registry = &core.sessions.antigravity;
