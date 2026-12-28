@@ -9,6 +9,9 @@
 //! - read the system, the worktree, its repository's Git folder, and the
 //!   toolchains under the home folder (Cargo, rustup, Node managers…), but not
 //!   the rest of the home folder or the shared temporary folders;
+//! - not inherit environment variables that look like secrets. It can still
+//!   ask macOS for another process's (`kern.procargs2`), which `sandbox-exec`
+//!   has no rule for;
 //! - not use the network, and not reach other apps' services (`open`,
 //!   Apple events), which would run outside the sandbox;
 //! - not make symlinks or hard links, nor move existing ones. MergeTray checks
@@ -98,7 +101,18 @@ finish $?"#;
 /// Runs [`RUN`], given as its arguments, outside the sandbox, and ends with
 /// the exit code it reports on file descriptor 3. [`RUN`] itself is stopped by
 /// its last `kill -9 -1`, so its own exit status says nothing.
-const REPORT: &str = r#"exec 4>&1
+///
+/// First it drops environment variables that look like secrets, by name or
+/// because they hold a URL with a password. That's done out here so no process
+/// in the sandbox starts with them. (zsh itself drops variables whose names it
+/// can't use, such as npm's `npm_config_//registry…:_authToken`.)
+const REPORT: &str = r#"for name in ${(k)parameters[(R)*export*]}; do
+  if [[ ${(U)name} =~ '(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|API_?KEY|_KEY|_AUTH|_PAT)(_|$)' ||
+        ${(P)name} =~ '://[^/@]*:[^/@]+@' ]]; then
+    unset $name
+  fi
+done
+exec 4>&1
 code=$("$@" 3>&1 1>&4 4>&-)
 exec 4>&-
 if [[ $code != <-> ]]; then
@@ -297,6 +311,9 @@ impl Sandbox {
             // worktree, where builds can't write; they use the worktree's.
             "-u".to_owned(),
             "CARGO_TARGET_DIR".to_owned(),
+            // A compiler cache set in Cargo's configuration, such as sccache,
+            // works through a server commands can't reach. Empty turns it off.
+            "RUSTC_WRAPPER=".to_owned(),
             format!("TMPDIR={}/", temp.display()),
             // npm's cache is in the home folder; it gets one of its own.
             format!("npm_config_cache={}", temp.join("npm").display()),
@@ -623,6 +640,7 @@ mod tests {
                 "/usr/bin/env".to_owned(),
                 "-u".to_owned(),
                 "CARGO_TARGET_DIR".to_owned(),
+                "RUSTC_WRAPPER=".to_owned(),
                 format!("TMPDIR={}/", fixture.temp.display()),
                 format!("npm_config_cache={}/npm", fixture.temp.display()),
                 format!("CARGO_HOME={}.cargo", fixture.temp.display()),
@@ -943,6 +961,13 @@ mod tests {
         )
         .unwrap();
         std::fs::write(worktree.join("src").join("lib.rs"), "pub fn f() {}\n").unwrap();
+        // Stands in for `sccache`, whose server the sandbox can't reach.
+        std::fs::create_dir(worktree.join(".cargo")).unwrap();
+        std::fs::write(
+            worktree.join(".cargo").join("config.toml"),
+            "[build]\nrustc-wrapper = \"/usr/bin/false\"\n",
+        )
+        .unwrap();
         let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
         let path_env = std::env::var("PATH").unwrap_or_default();
         let sandbox = Sandbox::new(
@@ -1218,6 +1243,48 @@ mod tests {
             let output = run(&fixture, &format!("cat '{}'", secret.display()));
             assert!(!output.success, "read {}", secret.display());
             assert!(output.stdout.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn commands_get_no_secrets_from_the_environment() {
+        let fixture = fixture();
+        let secrets = [
+            ("GITHUB_TOKEN", "hidden"),
+            ("ANTHROPIC_API_KEY", "hidden"),
+            ("AWS_SECRET_ACCESS_KEY", "hidden"),
+            ("aws_session_token", "hidden"),
+            ("PGPASSWORD", "hidden"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "hidden"),
+            ("DATABASE_URL", "postgres://me:hidden@db.example/app"),
+            ("SIGNING_KEY", "several\nlines of hidden"),
+        ];
+        let ordinary = [
+            ("TOKENIZERS_PARALLELISM", "false"),
+            ("GIT_AUTHOR_NAME", "Ada"),
+            ("DOCS_URL", "https://example.com/docs"),
+        ];
+        let sandbox = sandbox(&fixture, Path::new("/usr/bin/sandbox-exec"));
+        let (program, args) = sandbox.prefix().split_first().unwrap();
+        let mut invocation = Invocation::new(Path::new(program), "/usr/bin:/bin")
+            .args(args)
+            .args(["20", "/usr/bin/env"])
+            .cwd(&fixture.worktree);
+        for (name, value) in secrets.into_iter().chain(ordinary) {
+            invocation = invocation.env(name, value);
+        }
+        let output = invocation.output().unwrap();
+        assert!(output.success, "{output:?}");
+        assert!(!output.stdout.contains("hidden"), "{output:?}");
+        for (name, _) in secrets {
+            assert!(!output.stdout.contains(name), "{name}: {output:?}");
+        }
+        for (name, value) in ordinary {
+            assert!(
+                output.stdout.contains(&format!("{name}={value}\n")),
+                "{name}: {output:?}"
+            );
         }
     }
 

@@ -618,12 +618,17 @@ mod stream {
             }
         }
 
+        /// Waits for the gate file, then runs its command if it's `run <command>`.
         fn wait_turn(&self, rest: &str) {
             let gate = rest.lines().next().unwrap_or_default();
             while !std::path::Path::new(gate).exists() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            self.say("ok", 1);
+            let script = std::fs::read_to_string(gate).unwrap_or_default();
+            match script.strip_prefix("run ") {
+                Some(command) => self.run_turn(command),
+                None => self.say("ok", 1),
+            }
             self.result(None, &json!([]));
         }
 

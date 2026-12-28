@@ -12,6 +12,7 @@ pub(crate) mod refill;
 pub(crate) mod results;
 pub use results::{TaskResult, TaskResultStatus};
 pub(crate) mod brief;
+pub(crate) mod checks;
 pub(crate) mod oracle;
 pub use oracle::{DingusPersona, DingusPrompt, PromptPart, PromptSource};
 mod completion;

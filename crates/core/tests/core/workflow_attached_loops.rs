@@ -1078,7 +1078,7 @@ fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
             view.detail(),
             Some(
                 format!(
-                    "Automatic {} fixes haven't been checked. Run your repository checks before opening the pull request.",
+                    "MergeTray didn't see checks pass on automatic {} fixes. Run your repository checks before opening the pull request.",
                     provider.name()
                 )
                 .as_str()
@@ -1129,7 +1129,7 @@ fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
             view.detail(),
             Some(
                 format!(
-                    "Automatic {} fixes haven't been checked. Run your repository checks before updating the pull request.",
+                    "MergeTray didn't see checks pass on automatic {} fixes. Run your repository checks before updating the pull request.",
                     provider.name()
                 )
                 .as_str()
@@ -1149,44 +1149,52 @@ fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
 }
 
 #[test]
-fn sandboxed_automatic_fixes_ran_their_checks_so_nothing_reminds() {
-    // Only whether the sandbox exists matters here; the fixes run no commands.
-    let h = harness_with_tools(|tools| {
-        tools.sandbox_exec = Some("/usr/bin/sandbox-exec".into());
-    });
-    let fixture = h.register_clone("sandboxed-fix");
-    let repo = fixture.repository;
+fn sandboxed_automatic_fixes_remind_unless_their_checks_passed() {
     for provider in [SessionProvider::ClaudeCode, SessionProvider::Pi] {
-        let stream = h.create(provider.name(), Some(repo), None);
-        let path = PathBuf::from(h.environment(stream).path);
-        let gate = h
-            .worktrees
-            .path()
-            .join(format!("{provider:?}-sandboxed-gate"));
-        let workflow = semi_automatic_fixing_with(&h, repo, stream, provider, &gate);
-        attach(&h, stream, workflow).unwrap();
-        let work = Loop {
-            h: &h,
-            stream,
-            path: path.join("code.ts"),
-        };
-        build(&h, stream);
-        let builder = work.agent("build");
-        work.change("one\ntwo\nthree\n");
-        work.finish(builder);
-        let first = work.agent("review");
-        let found = work.find(first, 2, Severity::Blocking);
-        work.finish_review(first);
-        shell_free_fix(&work, &gate, "fix", "one\nfixed\nthree\n", found);
-        let _second = work.agent("review");
-        let fixed = run(&h, stream);
-        let fix = fixed
-            .steps
-            .iter()
-            .find(|step| step.node_id == "fix")
-            .unwrap();
-        assert_eq!(fix.status, Step::Succeeded);
-        assert_eq!(fixed.unchecked_fixes, None, "{provider:?}");
+        // Only whether the sandbox exists matters here: the fake agents run
+        // their scripted commands themselves.
+        let h = harness_with_tools(|tools| {
+            tools.sandbox_exec = Some("/usr/bin/sandbox-exec".into());
+        });
+        let fixture = h.register_clone("sandboxed-fix");
+        let repo = fixture.repository;
+        let check = h.worktrees.path().join("check.sh");
+        mergetray_core::test_support::write_executable(&check, "#!/bin/sh\nexit 0\n").unwrap();
+        let ran = format!("run {}", check.display());
+        // It could run commands, but that alone doesn't mean it did.
+        for (script, unchecked) in [("reply done", Some(provider)), (ran.as_str(), None)] {
+            let name = format!("{provider:?}-{}", unchecked.is_none());
+            let stream = h.create(&name, Some(repo), None);
+            let path = PathBuf::from(h.environment(stream).path);
+            let gate = h.worktrees.path().join(format!("{name}-gate"));
+            let workflow = semi_automatic_fixing_with(&h, repo, stream, provider, &gate);
+            attach(&h, stream, workflow).unwrap();
+            let work = Loop {
+                h: &h,
+                stream,
+                path: path.join("code.ts"),
+            };
+            build(&h, stream);
+            let builder = work.agent("build");
+            work.change("one\ntwo\nthree\n");
+            work.finish(builder);
+            let first = work.agent("review");
+            let found = work.find(first, 2, Severity::Blocking);
+            work.finish_review(first);
+            let agent = shell_free_fixer(&work, "fix");
+            work.change("one\nfixed\nthree\n");
+            work.update(agent, found, CommentProgress::Resolved);
+            open_gate_to(&gate, script);
+            let _second = work.agent("review");
+            let fixed = run(&h, stream);
+            let fix = fixed
+                .steps
+                .iter()
+                .find(|step| step.node_id == "fix")
+                .unwrap();
+            assert_eq!(fix.status, Step::Succeeded);
+            assert_eq!(fixed.unchecked_fixes, unchecked, "{name}");
+        }
     }
 }
 
@@ -1266,7 +1274,7 @@ fn a_review_loop_that_stops_after_shell_free_fixes_reminds_about_checks() {
     assert_eq!(
         stopped.detail(),
         Some(
-            "Stopped after 1 round. 1 finding remains. Automatic Claude Code fixes haven't been checked. Run your repository checks before you continue."
+            "Stopped after 1 round. 1 finding remains. MergeTray didn't see checks pass on automatic Claude Code fixes. Run your repository checks before you continue."
         )
     );
 }

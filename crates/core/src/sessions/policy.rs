@@ -263,7 +263,7 @@ pub(crate) fn brief_for_policy(brief: &str, _policy: &ExecutionPolicy, sandboxed
     }
 }
 
-pub(crate) const SANDBOX_BRIEF: &str = "Your commands run in MergeTray's sandbox. They can write only inside this worktree (not `.git`) and `$TMPDIR`, can't use the network, and can't read most of the home folder. Run the repository's checks (build, tests, formatter, linter) before you finish. If one needs the network or files outside the worktree, say so instead of working around it.";
+pub(crate) const SANDBOX_BRIEF: &str = "Your commands run in MergeTray's sandbox. They can write only inside this worktree (not `.git`) and `$TMPDIR`, can't use the network, can't read most of the home folder, and don't get environment variables that look like secrets. Run the repository's checks (build, tests, formatter, linter) after your last edit, before you finish. Run each one as its own command, without piping it or adding `|| true`, so MergeTray can see whether it passed. If one needs the network or files outside the worktree, say so instead of working around it.";
 
 /// Turns off tools that can act outside the sandbox on newer Codex builds.
 pub(crate) fn disable_unsandboxed_features(config: &mut serde_json::Map<String, Value>) {

@@ -134,6 +134,14 @@ decline escalation prompts, but OS-level confinement varies by provider:
   and toolchains under the home folder (Cargo, rustup, Node version managers,
   `PATH` folders), but not the rest of the home folder (credentials such as
   `~/.ssh` and `~/.cargo/credentials.toml`) or the shared temporary folders.
+  Environment variables that look like secrets (names such as `*_TOKEN`,
+  `*_KEY`, `*SECRET*`, or `*PASSWORD*`, and URLs holding a password) are dropped
+  before the sandbox starts. This goes by name: a secret under an ordinary
+  name, or in a file inside the worktree such as `.env`, is still readable.
+  Known gap: macOS lets any process read the starting environment of your
+  other processes, the agent's included, through the `kern.procargs2` sysctl,
+  and sandbox profiles can't deny it. A command that goes looking can find
+  secrets there, though it has no network to send them over.
   Commands can't create symlinks or hard links, copy them in, or rename
   existing ones (`file-write-create` of a symlink and `file-link` are denied
   after every write rule; Cargo copies where it can't hard-link), nor clone a

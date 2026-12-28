@@ -214,9 +214,14 @@ fn gated(h: &Harness, name: &str) -> (String, PathBuf) {
 }
 
 fn open_gate(gate: &Path) {
+    open_gate_to(gate, "reply done");
+}
+
+/// Lets an agent waiting at `gate` go on with `script`.
+fn open_gate_to(gate: &Path, script: &str) {
     // Written whole, so the agent can't read half of it.
     let partial = gate.with_extension("partial");
-    std::fs::write(&partial, "reply done").unwrap();
+    std::fs::write(&partial, script).unwrap();
     std::fs::rename(partial, gate).unwrap();
 }
 
