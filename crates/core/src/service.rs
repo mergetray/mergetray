@@ -3021,7 +3021,7 @@ impl Core {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction()?;
                 if db::require_stream(&tx, stream_id)?.attention != Attention::Done {
-                    self.check_for_closing(&tx, actor, stream_id)?;
+                    Self::check_for_closing(&tx, actor, stream_id)?;
                 }
             }
             let keep = self.closing_exemptions(actor, stream_id)?;
@@ -3031,7 +3031,7 @@ impl Core {
             let mut stream = db::require_stream(tx, stream_id)?;
             let from = stream.attention;
             if attention == Attention::Done && from != Attention::Done {
-                self.check_for_closing(tx, actor, stream_id)?;
+                Self::check_for_closing(tx, actor, stream_id)?;
             }
             // Closing a done stream again only records a different reason;
             // an unknown historical reason is left alone by a plain Done.
@@ -3173,7 +3173,6 @@ impl Core {
     /// one exception is an agent closing its own stream while it is itself
     /// waiting for an answer.
     fn check_for_closing(
-        &self,
         tx: &Transaction<'_>,
         actor: Actor,
         stream_id: StreamId,

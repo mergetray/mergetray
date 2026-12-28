@@ -151,7 +151,10 @@ fn automation_closing_a_stream_stops_a_working_session() {
             },
         )
         .unwrap();
-    assert_eq!(h.detail(stream).summary.effective_attention, Attention::Done);
+    assert_eq!(
+        h.detail(stream).summary.effective_attention,
+        Attention::Done
+    );
     wait_until("the working session ends", || {
         let _pass = h.core.run_workflows();
         h.session_state(working.id).1
