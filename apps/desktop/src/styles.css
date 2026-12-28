@@ -368,14 +368,25 @@
   grid-template-rows: auto minmax(0, 1fr);
 }
 
+/* The title bar under the macOS window buttons, drawn by the page: the main
+   window's while the sidebar is hidden, and every undocked panel window's. One
+   rule for both, with the window buttons at the same spot in each
+   (`trafficLightPosition` in tauri.conf.json, which panel_window.rs reuses), so
+   the two can't drift apart. */
+.window-titlebar {
+  box-sizing: border-box;
+  height: var(--titlebar-height);
+  /* A shadow, not a border, so the line vanishes with the main window's
+     collapsed bar. */
+  box-shadow: inset 0 -1px 0 var(--border);
+  background: var(--bg);
+}
+
 .app-titlebar {
   grid-row: 1;
   grid-column: 2 / 4;
   height: 0;
   overflow: hidden;
-  /* A shadow, not a border, so the line vanishes with the collapsed bar. */
-  box-shadow: inset 0 -1px 0 var(--border);
-  background: var(--bg);
   transition: height 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -3921,7 +3932,18 @@ button.action-summary:hover .action-chevron {
   display: flex;
 }
 
-/* Where a panel dragged in from another window will land. */
+/* In the native app the window's title bar sits across the top (.window-titlebar),
+   and the dock fills the rest. */
+.stream-tool-popout > .window-titlebar {
+  position: fixed;
+  inset: 0 0 auto;
+}
+
+.stream-tool-popout:has(> .window-titlebar)
+  :is(.stream-tool-window-root, .stream-tool-window, .stream-tool-window-empty) {
+  top: var(--titlebar-height);
+}
+
 /* An undocked window while no stream is open. */
 .stream-tool-window-empty {
   position: fixed;
@@ -3936,6 +3958,7 @@ button.action-summary:hover .action-chevron {
   display: none;
 }
 
+/* Where a panel dragged in from another window will land. */
 .dock-drop-hint {
   position: fixed;
   z-index: 20;
