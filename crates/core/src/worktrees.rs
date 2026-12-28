@@ -6,7 +6,7 @@
 //! them and removes only what loses nothing: never uncommitted work, never a
 //! worktree outside MergeTray's own folder, and only through actions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -20,9 +20,8 @@ use crate::db;
 use crate::domain::{Attention, Environment, Repository};
 use crate::error::CoreError;
 use crate::events::EventPayload;
-use crate::ids::{ActionId, RepositoryId, SessionId, StreamId};
+use crate::ids::{ActionId, EnvironmentId, RepositoryId, SessionId, StreamId};
 use crate::pulls::PullRequestState;
-use crate::pulls::store as pull_store;
 use crate::service::Core;
 use crate::tools::git::{Git, GitWorktree};
 
@@ -555,37 +554,133 @@ fn inspect_worktrees(
     })
 }
 
+/// Database facts needed to classify and check blockers across every worktree
+/// without acquiring SQLite locks or deserializing historical PR snapshots.
+struct WorktreeDbSnapshot {
+    repositories: Vec<Repository>,
+    repositories_by_id: HashMap<RepositoryId, usize>,
+    environments_by_path: HashMap<PathBuf, Environment>,
+    streams: HashMap<StreamId, WorktreeStream>,
+    pull_states: HashMap<StreamId, Vec<PullRequestState>>,
+    preview_streams: HashSet<StreamId>,
+    active_session_environments: HashSet<EnvironmentId>,
+}
+
+impl WorktreeDbSnapshot {
+    fn load(conn: &rusqlite::Connection) -> Result<Self, CoreError> {
+        let repositories = db::all_repositories(conn)?;
+        let repositories_by_id = repositories
+            .iter()
+            .enumerate()
+            .map(|(index, repository)| (repository.id, index))
+            .collect();
+
+        let mut environments_by_path = HashMap::new();
+        for environment in db::active_environments(conn)? {
+            let key = resolved(Path::new(&environment.path));
+            let _entry = environments_by_path.entry(key).or_insert(environment);
+        }
+
+        let mut streams = HashMap::new();
+        let mut stream_stmt = conn.prepare_cached(
+            "SELECT s.id, s.title, s.attention
+             FROM streams s
+             JOIN environments e ON e.stream_id = s.id
+             WHERE e.state = 'active'",
+        )?;
+        for row in stream_stmt.query_map([], |row| {
+            Ok(WorktreeStream {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                attention: row.get(2)?,
+            })
+        })? {
+            let stream = row?;
+            let _previous = streams.insert(stream.id, stream);
+        }
+
+        let mut pull_states: HashMap<StreamId, Vec<PullRequestState>> = HashMap::new();
+        let mut pull_stmt = conn.prepare_cached(
+            "SELECT p.stream_id, p.state
+             FROM pull_requests p
+             JOIN environments e ON e.stream_id = p.stream_id
+             WHERE e.state = 'active'",
+        )?;
+        for row in pull_stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, StreamId>(0)?,
+                row.get::<_, PullRequestState>(1)?,
+            ))
+        })? {
+            let (stream_id, state) = row?;
+            pull_states.entry(stream_id).or_default().push(state);
+        }
+
+        let mut preview_streams = HashSet::new();
+        let mut preview_stmt =
+            conn.prepare_cached("SELECT DISTINCT stream_id FROM stream_previews")?;
+        for row in preview_stmt.query_map([], |row| row.get::<_, StreamId>(0))? {
+            let _inserted = preview_streams.insert(row?);
+        }
+
+        let mut active_session_environments = HashSet::new();
+        let mut session_stmt = conn.prepare_cached(&format!(
+            "SELECT DISTINCT environment_id FROM sessions
+             WHERE state IN {}",
+            db::SESSION_WORKING_STATES
+        ))?;
+        for row in session_stmt.query_map([], |row| row.get::<_, EnvironmentId>(0))? {
+            let _inserted = active_session_environments.insert(row?);
+        }
+
+        Ok(Self {
+            repositories,
+            repositories_by_id,
+            environments_by_path,
+            streams,
+            pull_states,
+            preview_streams,
+            active_session_environments,
+        })
+    }
+
+    fn repository(&self, repository_id: RepositoryId) -> Option<&Repository> {
+        self.repositories_by_id
+            .get(&repository_id)
+            .and_then(|&index| self.repositories.get(index))
+    }
+}
+
+/// Outcome of checking Git's safety protections for removing a worktree.
+enum RemovalCheck {
+    Blocked(String),
+    Safe { current_branch: Option<String> },
+}
+
+/// How removal inspection obtains a worktree's checked-out branch.
+#[derive(Clone, Copy)]
+enum BranchLookup<'a> {
+    /// Reuse the branch already reported by the caller's fresh `git worktree list`.
+    Listed(Option<&'a str>),
+    /// Query `git symbolic-ref HEAD` directly (used by mutations).
+    QueryGit,
+}
+
 impl Core {
     /// Every worktree MergeTray can see, with Git's cleanup protections and errors.
     pub fn worktrees(&self) -> Result<WorktreesView, CoreError> {
         let root = resolved(&self.deps.worktrees_root);
-        let (repositories, environments, streams, pull_requests) = {
-            let conn = self.lock()?;
-            let environments = db::active_environments(&conn)?;
-            let mut streams = Vec::new();
-            for environment in &environments {
-                if let Some(stream) = db::load_stream(&conn, environment.stream_id)? {
-                    streams.push(stream);
-                }
-            }
-            (
-                db::all_repositories(&conn)?,
-                environments,
-                streams,
-                pull_store::all(&conn)?,
-            )
-        };
+        let mut snapshot = WorktreeDbSnapshot::load(&*self.lock()?)?;
+        snapshot
+            .preview_streams
+            .extend(self.claimed_preview_streams()?);
+        let running_terminal_streams = self.terminals.running_stream_ids()?;
         let git = self.git()?;
         let mut entries = Vec::new();
         let mut problems = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
 
-        let stream_of = |environment: &Environment| {
-            streams
-                .iter()
-                .find(|stream| stream.id == environment.stream_id)
-        };
-        for repository in &repositories {
+        for repository in &snapshot.repositories {
             let clone = Path::new(&repository.clone_path);
             let listed = match git.worktrees(clone) {
                 Ok(listed) => listed,
@@ -594,23 +689,22 @@ impl Core {
                     continue;
                 }
             };
+            let has_linked = listed.iter().any(|tree| !tree.main);
+            let clone_common_dir = has_linked.then(|| git.common_dir(clone).ok()).flatten();
             let inspect = |worktree: &GitWorktree| {
                 let path = resolved(&worktree.path);
-                let environment = environments
-                    .iter()
-                    .find(|environment| resolved(Path::new(&environment.path)) == path);
-                let stream = environment.and_then(stream_of);
+                let environment = snapshot.environments_by_path.get(&path);
+                let stream = environment.and_then(|env| snapshot.streams.get(&env.stream_id));
                 let exists = path.exists();
                 let (changed, inspection_error) = worktree_changes(&git, &path);
                 let kind = if worktree.prunable || !exists {
                     WorktreeKind::Missing
                 } else if let Some(stream) = stream {
-                    let states: Vec<PullRequestState> = pull_requests
-                        .iter()
-                        .filter(|pr| pr.stream_id == stream.id)
-                        .map(|pr| pr.snapshot.state)
-                        .collect();
-                    if finished(stream.attention, &states) {
+                    let states = snapshot
+                        .pull_states
+                        .get(&stream.id)
+                        .map_or(&[][..], Vec::as_slice);
+                    if finished(stream.attention, states) {
                         WorktreeKind::Finished
                     } else {
                         WorktreeKind::InUse
@@ -622,7 +716,19 @@ impl Core {
                 };
                 let (blocker, force_cleanable) = match inspection_error {
                     Some(error) => (Some(error), false),
-                    None => self.entry_blocker(kind, environment, clone, &path, worktree, changed),
+                    None => self.entry_blocker_from_snapshot(
+                        &git,
+                        &snapshot,
+                        &running_terminal_streams,
+                        repository.id,
+                        clone,
+                        clone_common_dir.as_deref(),
+                        kind,
+                        environment,
+                        &path,
+                        worktree,
+                        changed,
+                    ),
                 };
                 WorktreeEntry {
                     path: path.display().to_string(),
@@ -630,11 +736,7 @@ impl Core {
                     repository_id: Some(repository.id),
                     repository: Some(repository.to_string()),
                     branch: worktree.branch.clone(),
-                    stream: stream.map(|stream| WorktreeStream {
-                        id: stream.id,
-                        title: stream.title.clone(),
-                        attention: stream.attention,
-                    }),
+                    stream: stream.cloned(),
                     changed_paths: changed,
                     blocker,
                     force_cleanable,
@@ -654,11 +756,20 @@ impl Core {
         })
     }
 
-    fn entry_blocker(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Passes the preloaded snapshot and repository context to avoid per-worktree DB locks and redundant git calls."
+    )]
+    fn entry_blocker_from_snapshot(
         &self,
+        git: &Git,
+        snapshot: &WorktreeDbSnapshot,
+        running_terminal_streams: &HashSet<StreamId>,
+        listed_repository_id: RepositoryId,
+        clone: &Path,
+        clone_common_dir: Option<&str>,
         kind: WorktreeKind,
         environment: Option<&Environment>,
-        clone: &Path,
         path: &Path,
         worktree: &GitWorktree,
         changed: Option<u32>,
@@ -667,7 +778,16 @@ impl Core {
             (
                 WorktreeKind::InUse | WorktreeKind::Finished | WorktreeKind::Missing,
                 Some(environment),
-            ) => match self.retire_blocker(environment, Some(worktree), changed) {
+            ) => match self.retire_blocker_from_snapshot(
+                git,
+                snapshot,
+                running_terminal_streams,
+                listed_repository_id,
+                clone_common_dir,
+                environment,
+                worktree,
+                changed,
+            ) {
                 Ok(Some(blocker)) => (
                     Some(blocker.reason),
                     kind == WorktreeKind::Finished && blocker.forceable,
@@ -676,9 +796,16 @@ impl Core {
                 Err(error) => (Some(error.to_string()), false),
             },
             (WorktreeKind::Orphaned | WorktreeKind::Missing, _) => {
-                match self.inspect_removal(clone, path, worktree.locked.as_deref()) {
-                    Ok(Some(reason)) => (Some(reason), false),
-                    Ok(None) => {
+                match Self::inspect_removal_with_git(
+                    git,
+                    clone,
+                    clone_common_dir,
+                    path,
+                    worktree.locked.as_deref(),
+                    BranchLookup::Listed(worktree.branch.as_deref()),
+                ) {
+                    Ok(RemovalCheck::Blocked(reason)) => (Some(reason), false),
+                    Ok(RemovalCheck::Safe { .. }) => {
                         if let Some(changes) = changed.filter(|n| *n > 0) {
                             (
                                 Some(changes_blocker(changes)),
@@ -739,65 +866,169 @@ impl Core {
         clone: &Path,
         path: &Path,
     ) -> Result<Option<String>, CoreError> {
+        match self.inspect_fresh_removal(clone, path)? {
+            RemovalCheck::Blocked(reason) => Ok(Some(reason)),
+            RemovalCheck::Safe { .. } => Ok(None),
+        }
+    }
+
+    fn inspect_fresh_removal(&self, clone: &Path, path: &Path) -> Result<RemovalCheck, CoreError> {
+        let git = self.git()?;
         let target = resolved(path);
-        let worktree = self
-            .git()?
+        let worktree = git
             .worktrees(clone)?
             .into_iter()
             .find(|worktree| resolved(&worktree.path) == target);
-        self.inspect_removal(
+        Self::inspect_removal_with_git(
+            &git,
             clone,
+            None,
             path,
             worktree.as_ref().and_then(|tree| tree.locked.as_deref()),
+            BranchLookup::QueryGit,
         )
     }
 
-    /// Reuse the view's inventory; mutations always fetch a fresh inventory above.
-    fn inspect_removal(
-        &self,
+    /// Checks Git's removal safety protections using consolidated `rev-parse`
+    /// and `ls-files` passes.
+    fn inspect_removal_with_git(
+        git: &Git,
         clone: &Path,
+        clone_common_dir: Option<&str>,
         path: &Path,
         locked: Option<&str>,
-    ) -> Result<Option<String>, CoreError> {
-        let git = self.git()?;
+        branch_lookup: BranchLookup<'_>,
+    ) -> Result<RemovalCheck, CoreError> {
         let target = resolved(path);
         if let Some(reason) = locked {
-            return Ok(Some(if reason.is_empty() {
+            return Ok(RemovalCheck::Blocked(if reason.is_empty() {
                 "worktree is locked".to_owned()
             } else {
                 format!("worktree is locked: {reason}")
             }));
         }
         if path.exists() {
-            let (toplevel, common_dir) = git.toplevel_and_common_dir(path)?;
-            if resolved(&toplevel) != target || common_dir != git.common_dir(clone)? {
-                return Ok(Some(
+            let paths = git.worktree_inspection_paths(path)?;
+            let fresh_common_dir;
+            let expected_common_dir = if let Some(common_dir) = clone_common_dir {
+                common_dir
+            } else {
+                fresh_common_dir = git.common_dir(clone)?;
+                fresh_common_dir.as_str()
+            };
+            if resolved(&paths.toplevel) != target || paths.common_dir != expected_common_dir {
+                return Ok(RemovalCheck::Blocked(
                     "the directory no longer belongs to this repository".to_owned(),
                 ));
             }
-            if git.current_branch(path)?.is_none() {
-                return Ok(Some("worktree is on detached HEAD; create a branch to preserve its history before removing it".to_owned()));
+            let current_branch = match branch_lookup {
+                BranchLookup::Listed(branch) => branch.map(str::to_owned),
+                BranchLookup::QueryGit => git.current_branch(path)?,
+            };
+            if current_branch.is_none() {
+                return Ok(RemovalCheck::Blocked(
+                    "worktree is on detached HEAD; create a branch to preserve its history before removing it"
+                        .to_owned(),
+                ));
             }
-            if git.has_operation_in_progress(path)? {
-                return Ok(Some(
+            if Git::git_dir_has_operation_in_progress(&paths.git_dir) {
+                return Ok(RemovalCheck::Blocked(
                     "a Git operation is in progress; finish or abort it before removing the worktree"
                         .to_owned(),
                 ));
             }
-            if git.has_hidden_index_entries(path)? {
-                return Ok(Some(
+            let index_flags = git.worktree_index_flags(path)?;
+            if index_flags.has_hidden_entries {
+                return Ok(RemovalCheck::Blocked(
                     "worktree has assume-unchanged or skip-worktree index flags; clear them and check for edits before removing it"
                         .to_owned(),
                 ));
             }
-            if git.has_submodules(path)? {
-                return Ok(Some(
+            if paths.modules_dir.exists() || index_flags.has_submodules {
+                return Ok(RemovalCheck::Blocked(
                     "worktree contains submodules; remove it manually after preserving their work"
                         .to_owned(),
                 ));
             }
+            return Ok(RemovalCheck::Safe { current_branch });
         }
-        Ok(None)
+        Ok(RemovalCheck::Safe {
+            current_branch: None,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Evaluates retirement blockers from the preloaded worktrees snapshot without DB or terminal locks."
+    )]
+    fn retire_blocker_from_snapshot(
+        &self,
+        git: &Git,
+        snapshot: &WorktreeDbSnapshot,
+        running_terminal_streams: &HashSet<StreamId>,
+        listed_repository_id: RepositoryId,
+        clone_common_dir: Option<&str>,
+        environment: &Environment,
+        worktree: &GitWorktree,
+        changed: Option<u32>,
+    ) -> Result<Option<RetireBlocker>, CoreError> {
+        if snapshot.preview_streams.contains(&environment.stream_id) {
+            return Ok(Some(RetireBlocker::hard(
+                "stop the stream's preview and clean up its resources first",
+            )));
+        }
+        if environment.state == crate::domain::EnvironmentState::Active
+            && snapshot
+                .active_session_environments
+                .contains(&environment.id)
+        {
+            return Ok(Some(RetireBlocker::hard("a session is working in it")));
+        }
+        let removes_folder = environment.kind == crate::domain::EnvironmentKind::Worktree;
+        let path = Path::new(&environment.path);
+        let mut current_branch = None;
+        if removes_folder {
+            let repo_id = environment
+                .repository_id
+                .ok_or_else(|| CoreError::invalid("A worktree requires a repository."))?;
+            let repository = match snapshot.repository(repo_id) {
+                Some(repository) => repository.clone(),
+                None => self.repository(repo_id)?,
+            };
+            let clone = Path::new(&repository.clone_path);
+            let common_dir = (repo_id == listed_repository_id)
+                .then_some(clone_common_dir)
+                .flatten();
+            match Self::inspect_removal_with_git(
+                git,
+                clone,
+                common_dir,
+                path,
+                worktree.locked.as_deref(),
+                BranchLookup::Listed(worktree.branch.as_deref()),
+            )? {
+                RemovalCheck::Blocked(reason) => return Ok(Some(RetireBlocker::hard(reason))),
+                RemovalCheck::Safe {
+                    current_branch: branch,
+                } => current_branch = branch,
+            }
+        }
+        let mut uncommitted = 0_u32;
+        if removes_folder && path.exists() {
+            if current_branch.as_deref() != Some(environment.branch.as_str()) {
+                return Ok(Some(RetireBlocker::hard(format!(
+                    "worktree is on {} instead of {}; check out the stream's branch before retiring it",
+                    current_branch.unwrap_or_else(|| "detached HEAD".to_owned()),
+                    environment.branch
+                ))));
+            }
+            uncommitted = match changed {
+                Some(count) => count,
+                None => git.changed_paths(path)?,
+            };
+        }
+        let has_terminal = running_terminal_streams.contains(&environment.stream_id);
+        Ok(Self::forceable_retire_blocker(has_terminal, uncommitted))
     }
 
     /// Why a stream's worktree can't be retired right now, if anything.
@@ -806,8 +1037,6 @@ impl Core {
     fn retire_blocker(
         &self,
         environment: &Environment,
-        worktree: Option<&GitWorktree>,
-        changed: Option<u32>,
     ) -> Result<Option<RetireBlocker>, CoreError> {
         if self.preview_in_use(environment.stream_id)? {
             return Ok(Some(RetireBlocker::hard(
@@ -823,6 +1052,7 @@ impl Core {
         // Stopping using a local checkout removes nothing, so changes there stay put.
         let removes_folder = environment.kind == crate::domain::EnvironmentKind::Worktree;
         let path = Path::new(&environment.path);
+        let mut current_branch = None;
         if removes_folder {
             let repository = self.repository(
                 environment
@@ -830,43 +1060,42 @@ impl Core {
                     .ok_or_else(|| CoreError::invalid("A worktree requires a repository."))?,
             )?;
             let clone = Path::new(&repository.clone_path);
-            let blocker = match worktree {
-                Some(tree) => self.inspect_removal(clone, path, tree.locked.as_deref())?,
-                None => self.worktree_removal_blocker(clone, path)?,
-            };
-            if let Some(reason) = blocker {
-                return Ok(Some(RetireBlocker::hard(reason)));
+            match self.inspect_fresh_removal(clone, path)? {
+                RemovalCheck::Blocked(reason) => return Ok(Some(RetireBlocker::hard(reason))),
+                RemovalCheck::Safe {
+                    current_branch: branch,
+                } => current_branch = branch,
             }
         }
         let mut uncommitted = 0_u32;
         if removes_folder && path.exists() {
-            let current = self.git()?.current_branch(path)?;
-            if current.as_deref() != Some(environment.branch.as_str()) {
+            if current_branch.as_deref() != Some(environment.branch.as_str()) {
                 return Ok(Some(RetireBlocker::hard(format!(
                     "worktree is on {} instead of {}; check out the stream's branch before retiring it",
-                    current.unwrap_or_else(|| "detached HEAD".to_owned()),
+                    current_branch.unwrap_or_else(|| "detached HEAD".to_owned()),
                     environment.branch
                 ))));
             }
-            uncommitted = match changed {
-                Some(count) => count,
-                None => self.git()?.changed_paths(path)?,
-            };
+            uncommitted = self.git()?.changed_paths(path)?;
         }
         let has_terminal = !self
             .terminals
             .running_for_stream(environment.stream_id)?
             .is_empty();
+        Ok(Self::forceable_retire_blocker(has_terminal, uncommitted))
+    }
+
+    fn forceable_retire_blocker(has_terminal: bool, uncommitted: u32) -> Option<RetireBlocker> {
         match (has_terminal, uncommitted > 0) {
-            (true, true) => Ok(Some(RetireBlocker::forceable(format!(
+            (true, true) => Some(RetireBlocker::forceable(format!(
                 "a terminal or agent is running in it, and {}",
                 changes_blocker(uncommitted)
-            )))),
-            (true, false) => Ok(Some(RetireBlocker::forceable(
-                "a terminal or agent is running in it",
             ))),
-            (false, true) => Ok(Some(RetireBlocker::forceable(changes_blocker(uncommitted)))),
-            (false, false) => Ok(None),
+            (true, false) => Some(RetireBlocker::forceable(
+                "a terminal or agent is running in it",
+            )),
+            (false, true) => Some(RetireBlocker::forceable(changes_blocker(uncommitted))),
+            (false, false) => None,
         }
     }
 
@@ -891,7 +1120,7 @@ impl Core {
             Err(error) => return Some(format!("Could not inspect the worktree: {error}")),
         };
         let environment = environment?;
-        match self.retire_blocker(&environment, None, None) {
+        match self.retire_blocker(&environment) {
             Ok(None) => self
                 .dispatch_with_device(
                     actor,
@@ -908,9 +1137,10 @@ impl Core {
         }
     }
 
-    /// Remember to retry retirement once when an agent resolved its own
-    /// stream while still working in the worktree (or retry immediately if
-    /// it finished between the initial retirement attempt and this call).
+    /// Remember to retry retirement once when a session was still winding
+    /// down in the worktree as its stream closed (the agent that resolved
+    /// it, or one closing stopped), or retry immediately if it finished
+    /// between the initial retirement attempt and this call.
     pub(crate) fn defer_retirement(&self, stream_id: StreamId, session_id: SessionId) {
         let working = self
             .lock()
@@ -943,6 +1173,13 @@ impl Core {
                 }
             };
             if still_working {
+                continue;
+            }
+            // Another session closing stopped may still be winding down.
+            if let Some(next) = self.stopping_session(stream_id)? {
+                if let Ok(mut deferred) = self.deferred_retirements.lock() {
+                    let _previous = deferred.insert(stream_id, next.id);
+                }
                 continue;
             }
             if let Ok(mut deferred) = self.deferred_retirements.lock() {
@@ -1498,6 +1735,110 @@ mod tests {
             outside_flags & UF_IMMUTABLE,
             0,
             "symlink target uchg flag must be untouched"
+        );
+    }
+
+    #[test]
+    fn worktrees_snapshot_skips_historical_pr_json_and_batches_lookups() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let mut conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+
+        // 400 streams (20 active environments, 380 retired/historical), 400 heavy PR snapshots,
+        // 2 active previews, and 2 active sessions.
+        let heavy_body = "x".repeat(16 * 1024);
+        conn.execute_batch(&format!(
+            "INSERT INTO repositories (id, github_owner, github_name, clone_path, default_branch, created_at)
+             VALUES ('00000000-0000-7000-7000-000000000001', 'acme', 'widgets', '/tmp/acme-widgets', 'main', 1);
+
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO streams (id, repository_id, title, intent, origin, attention, created_at, updated_at)
+             SELECT printf('00000000-0000-7000-8000-%012d', i),
+                    '00000000-0000-7000-7000-000000000001',
+                    'Stream ' || i, '', 'user',
+                    CASE WHEN i <= 15 THEN 'active' ELSE 'done' END,
+                    i * 10, i * 10
+             FROM n;
+
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at, retired_at)
+             SELECT printf('00000000-0000-7000-e000-%012d', i),
+                    printf('00000000-0000-7000-8000-%012d', i),
+                    '00000000-0000-7000-7000-000000000001',
+                    'worktree',
+                    '/tmp/wt-' || i,
+                    'branch-' || i,
+                    'origin/main',
+                    'abc123',
+                    CASE WHEN i <= 20 THEN 'active' ELSE 'retired' END,
+                    i * 10,
+                    CASE WHEN i <= 20 THEN NULL ELSE i * 10 + 1 END
+             FROM n;
+
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+             SELECT printf('00000000-0000-7000-c000-%012d', i),
+                    printf('00000000-0000-7000-8000-%012d', i),
+                    'acme', 'widgets', i,
+                    CASE WHEN i <= 10 THEN 'open' WHEN i % 2 = 0 THEN 'merged' ELSE 'closed' END,
+                    '{{\"notEvenValidJson\":true,\"body\":\"{heavy_body}\"}}',
+                    i * 10, i * 10
+             FROM n;
+
+             INSERT INTO stream_previews (stream_id, server_id, terminal_id, cwd, branch, teardown_command, cleanup_error, url)
+             VALUES ('00000000-0000-7000-8000-000000000001', '00000000-0000-7000-5000-000000000001', 't1', '/tmp/wt-1', 'branch-1', '', '', ''),
+                    ('00000000-0000-7000-8000-000000000002', '00000000-0000-7000-5000-000000000001', 't2', '/tmp/wt-2', 'branch-2', '', '', '');
+
+             INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id, title, brief, state, created_at, updated_at)
+             VALUES ('00000000-0000-7000-a000-000000000001', '00000000-0000-7000-8000-000000000003', '00000000-0000-7000-e000-000000000003', 'codex', 'th-1', 'S1', '', 'working', 1, 1),
+                    ('00000000-0000-7000-a000-000000000002', '00000000-0000-7000-8000-000000000004', '00000000-0000-7000-e000-000000000004', 'codex', 'th-2', 'S2', '', 'idle', 1, 1);"
+        ))
+        .unwrap();
+
+        let steps = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&steps);
+        conn.progress_handler(
+            1000,
+            Some(move || {
+                let _previous = counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let snapshot = WorktreeDbSnapshot::load(&conn).unwrap();
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        let vm_ksteps = steps.load(Ordering::Relaxed);
+
+        assert_eq!(snapshot.repositories.len(), 1);
+        assert_eq!(snapshot.environments_by_path.len(), 20);
+        assert_eq!(snapshot.streams.len(), 20);
+        assert_eq!(snapshot.pull_states.len(), 20);
+        let s1 = StreamId::parse("00000000-0000-7000-8000-000000000001").unwrap();
+        let s11 = StreamId::parse("00000000-0000-7000-8000-000000000011").unwrap();
+        let s12 = StreamId::parse("00000000-0000-7000-8000-000000000012").unwrap();
+        assert_eq!(
+            snapshot.pull_states.get(&s1).map(Vec::as_slice),
+            Some(&[PullRequestState::Open][..])
+        );
+        assert_eq!(
+            snapshot.pull_states.get(&s11).map(Vec::as_slice),
+            Some(&[PullRequestState::Closed][..])
+        );
+        assert_eq!(
+            snapshot.pull_states.get(&s12).map(Vec::as_slice),
+            Some(&[PullRequestState::Merged][..])
+        );
+        assert!(snapshot.preview_streams.contains(&s1));
+        assert!(!snapshot.preview_streams.contains(&s11));
+        let e3 = EnvironmentId::parse("00000000-0000-7000-e000-000000000003").unwrap();
+        let e4 = EnvironmentId::parse("00000000-0000-7000-e000-000000000004").unwrap();
+        assert!(snapshot.active_session_environments.contains(&e3));
+        assert!(!snapshot.active_session_environments.contains(&e4));
+        assert!(
+            vm_ksteps < 10,
+            "WorktreeDbSnapshot::load took {vm_ksteps}k VM steps over 400 heavy PRs"
         );
     }
 }

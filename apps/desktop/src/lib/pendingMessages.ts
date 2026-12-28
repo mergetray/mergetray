@@ -25,12 +25,15 @@ export interface Transcript {
   fetchedAt: number;
 }
 
+/** What the core asks for files sent without words (`prompt_with_files`). */
+export const ATTACHED_FILES_PROMPT = "Please inspect the attached files.";
+
 /** Mirrors the core's `prompt_with_files`. */
 export function promptText(text: string, files: readonly string[]): string {
   const prompt = text.trim();
   if (files.length === 0) return prompt;
   return [
-    prompt || "Please inspect the attached files.",
+    prompt || ATTACHED_FILES_PROMPT,
     "",
     "Files to inspect:",
     ...files.map((file) => `- ${file}`),

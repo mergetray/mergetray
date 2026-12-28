@@ -387,3 +387,41 @@ it("uploads picked, dropped, and pasted Finder files to the remote host for remo
     expect(host.querySelectorAll("img")).toHaveLength(1);
   });
 });
+
+it("attaches every file type, archives included: agents inspect them with their own tools", async () => {
+  mockBackend.pickFiles.mockResolvedValueOnce(["/Users/me/build.zip", "/Users/me/spec.pdf"]);
+
+  function Composer() {
+    const [files, setFiles] = useState<string[]>([]);
+    return (
+      <QueryClientProvider client={queryClient}>
+        <SessionComposer
+          streamId="stream-1"
+          provider="codex"
+          text=""
+          onTextChange={vi.fn()}
+          files={files}
+          setFiles={setFiles}
+          choice={{ model: "gpt-6", effort: "medium" }}
+          onChoiceChange={vi.fn()}
+          onSubmit={vi.fn()}
+          placeholder="Ask"
+          label="Prompt"
+          action="Send"
+          disabled={false}
+          allowDefault
+        />
+      </QueryClientProvider>
+    );
+  }
+
+  act(() => {
+    root.render(<Composer />);
+  });
+  click("Attach files");
+  await vi.waitFor(() => {
+    expect(host.querySelector('[title="/Users/me/build.zip"]')).not.toBeNull();
+    expect(host.querySelector('[title="/Users/me/spec.pdf"]')).not.toBeNull();
+  });
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+});

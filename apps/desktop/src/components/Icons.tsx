@@ -442,6 +442,31 @@ export const MicrophoneIcon = (props: IconProps) => (
   </Icon>
 );
 
+/** A document with a folded corner. */
+export const FileIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M9.5 1.5H4.5a1 1 0 00-1 1v11a1 1 0 001 1h7a1 1 0 001-1v-9z" />
+    <path d="M9.5 1.5v3h3" />
+  </Icon>
+);
+
+/** A picture: a frame with a sun and a hill. */
+export const ImageIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" />
+    <circle cx="5.5" cy="6" r="1.2" />
+    <path d="M14.5 11l-3.5-3.5-6.5 6" />
+  </Icon>
+);
+
+/** The microphone, slashed through: muted. */
+export const MicrophoneMutedIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <rect x="6" y="2" width="4" height="7" rx="2" />
+    <path d="M3.5 7.5a4.5 4.5 0 009 0M8 12v2.5M5.5 14.5h5M2.5 2l11 12" />
+  </Icon>
+);
+
 /**
  * MergeTray's mark: a circle cut by three tracks, with two branching between
  * them. Filled in the current colour, so white on dark surfaces. Traced from

@@ -26,7 +26,7 @@ Tap, swipe, long-press, type, press a key, or press a hardware button in this st
 
 **Session** · `()`
 
-Mark this session's stream Done when nothing remains needing attention. Requires ordinary permissions; pending input, other active sessions, or open required sub-streams still block completion. Does not stop the session or end its workflow; save workflow memory first when applicable.
+Mark this session's stream Done when nothing remains needing attention. Requires ordinary permissions; your own pending input or open required sub-streams still block completion. Stops everything else running in the stream, including its other sessions, but not this session or its workflow; save workflow memory first when applicable.
 
 ### `start_building`
 

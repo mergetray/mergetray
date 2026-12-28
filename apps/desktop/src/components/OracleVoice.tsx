@@ -15,7 +15,9 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
+  type Dispatch,
   type ReactNode,
+  type SetStateAction,
 } from "react";
 
 import { backend } from "../api";
@@ -25,20 +27,30 @@ import type { SessionState } from "../bindings/SessionState";
 import type { OracleConfig } from "../bindings/OracleConfig";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
+import type { StreamId } from "../bindings/StreamId";
 import { defaultApproval } from "../lib/approvalPreference";
+import { isEditableTarget, isTypingTarget } from "../lib/keyboardTargets";
 import { useSetupTools } from "../lib/useSetupTools";
 import { playChime, primeChimes } from "../lib/voice/chimes";
 import { VoiceConversation, type VoicePhase, type VoiceSnapshot } from "../lib/voice/conversation";
+import { AttachedFile } from "./AttachedFile";
 import { Button } from "./Button";
 import { ComposerVoiceContext, type ComposerVoice } from "./composerVoice";
-import { MicrophoneIcon } from "./Icons";
+import { ErrorNotice } from "./ErrorNotice";
+import { IconButton } from "./IconButton";
+import { ArrowUpIcon, ImageIcon, MicrophoneIcon, MicrophoneMutedIcon, PlusIcon } from "./Icons";
 import { Dingus } from "./Dingus";
 import { defaultOracleConfig } from "./OracleSettings";
+import { useAttachments } from "./useAttachments";
+
+/** Controls that take focus themselves when clicked. */
+const INTERACTIVE =
+  "button, a[href], input, select, textarea, summary, [contenteditable], [role='button'], [role='menuitem'], [role='tab'], [tabindex]:not([tabindex='-1'])";
 
 /** States in which his turn is still running. */
 const WORKING: readonly SessionState[] = ["starting", "working", "waiting_for_approval"];
 
-interface OracleVoice {
+export interface OracleVoice {
   enabled: boolean;
   snapshot: VoiceSnapshot;
   conversation: VoiceConversation;
@@ -51,9 +63,15 @@ interface OracleVoice {
   /** A session voice started from a new chat, for the panel to show. */
   started: SessionId | null;
   onOpenSettings: () => void;
+  /** Dingus's stream, which attached files upload to; null until it has loaded. */
+  streamId: StreamId | null;
+  /** The files that go with the next spoken turn (`snapshot.files`). */
+  setFiles: Dispatch<SetStateAction<string[]>>;
+  /** Holds listening while files are picked or uploaded. */
+  attaching: <T>(work: Promise<T>) => Promise<T>;
 }
 
-const OracleVoiceContext = createContext<OracleVoice | null>(null);
+export const OracleVoiceContext = createContext<OracleVoice | null>(null);
 
 export function useOracleVoice(): OracleVoice | null {
   return useContext(OracleVoiceContext);
@@ -117,7 +135,7 @@ function createConversation(
     cancelVoice: (id) => backend.cancelVoice(id),
     dispatch: (action) => latest.get().dispatch.mutateAsync(action),
     hasKey: () => latest.get().checkKey(),
-    startSession: async (text, onStarted) => {
+    startSession: async (text, files, onStarted) => {
       const { dispatch: run, config: chosen, detail: oracle, loadSession: load } = latest.get();
       if (oracle === null) return;
       const outcome = await run.mutateAsync({
@@ -125,7 +143,7 @@ function createConversation(
         streamId: oracle.summary.stream.id,
         provider: chosen.provider,
         prompt: text,
-        files: [],
+        files,
         model: chosen.model,
         effort: chosen.effort,
         approvalLevel: chosen.approvalLevel ?? defaultApproval[chosen.provider],
@@ -217,6 +235,17 @@ export function OracleVoiceProvider({
   const end = useCallback(() => {
     conversation.stop();
   }, [conversation]);
+  const setFiles = useCallback<Dispatch<SetStateAction<string[]>>>(
+    (next) => {
+      conversation.setFiles(next);
+    },
+    [conversation],
+  );
+  const attaching = useCallback(
+    <T,>(work: Promise<T>) => conversation.attaching(work),
+    [conversation],
+  );
+  const streamId = detail?.summary.stream.id ?? null;
   const setSession = useCallback((id: SessionId | null) => {
     setSessionId(id);
     if (id !== null) setStarted((current) => (current === id ? current : null));
@@ -233,8 +262,24 @@ export function OracleVoiceProvider({
       setSession,
       started,
       onOpenSettings,
+      streamId,
+      setFiles,
+      attaching,
     }),
-    [enabled, snapshot, conversation, start, end, fromHeight, setSession, started, onOpenSettings],
+    [
+      enabled,
+      snapshot,
+      conversation,
+      start,
+      end,
+      fromHeight,
+      setSession,
+      started,
+      onOpenSettings,
+      streamId,
+      setFiles,
+      attaching,
+    ],
   );
   const active = snapshot.phase !== "off";
   const composer = useMemo<ComposerVoice | null>(
@@ -512,114 +557,270 @@ function VoiceMeter({
 /** Takes the composer's place while the mic is on, and shows why voice stopped. */
 export function OracleVoiceBar() {
   const voice = useOracleVoice();
+  if (!voice?.enabled) return null;
+  const { problem, phase } = voice.snapshot;
+  if (phase !== "off") return <LiveVoiceBar voice={voice} />;
+  if (problem === null) return null;
+  return (
+    <div className="oracle-voice-notice" role="alert">
+      <span className="oracle-voice-notice-text">
+        {problem.kind === "no_key" ? "Add an OpenAI API key to talk to Dingus." : problem.message}
+      </span>
+      <div className="oracle-voice-notice-actions">
+        {problem.kind === "no_key" && (
+          <Button
+            size="standard"
+            variant="outline"
+            onClick={() => {
+              voice.conversation.dismiss();
+              voice.onOpenSettings();
+            }}
+          >
+            Open Settings
+          </Button>
+        )}
+        {problem.kind === "microphone" && (
+          <Button
+            size="standard"
+            variant="outline"
+            onClick={() => {
+              void backend.openMicrophoneSettings();
+            }}
+          >
+            Open System Settings
+          </Button>
+        )}
+        <Button
+          size="standard"
+          variant="ghost"
+          onClick={() => {
+            voice.conversation.dismiss();
+          }}
+        >
+          Dismiss
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The bar while the mic is on: the mic (mute), the meter, + and End. Files dragged over the
+ * panel fold the meter into a drop zone; dropped, pasted, or picked files wait in a tray
+ * above it, to go with what's said next or be sent at once from its arrow.
+ */
+function LiveVoiceBar({ voice }: { voice: OracleVoice }) {
+  const { conversation, snapshot, streamId, setFiles, attaching } = voice;
   const level = useRef<HTMLSpanElement>(null);
   const bar = useRef<HTMLDivElement>(null);
-  const on = voice !== null && voice.enabled && voice.snapshot.phase !== "off";
-  const conversation = voice?.conversation;
-  const fromHeight = voice?.fromHeight ?? null;
   const you = useMemo<VoiceSource>(
     () => ({
-      spectrum: () => conversation?.micSpectrum() ?? new Uint8Array(0),
-      level: () => conversation?.micLevel() ?? 0,
+      spectrum: () => conversation.micSpectrum(),
+      level: () => conversation.micLevel(),
     }),
     [conversation],
   );
   const dingus = useMemo<VoiceSource>(
     () => ({
-      spectrum: () => conversation?.speakingSpectrum() ?? new Uint8Array(0),
-      level: () => conversation?.speakingLevel() ?? 0,
+      spectrum: () => conversation.speakingSpectrum(),
+      level: () => conversation.speakingLevel(),
     }),
     [conversation],
   );
-  useEffect(() => {
-    if (!on || conversation === undefined) return;
-    return everyFrame(level.current, "--voice-level", () => conversation.micLevel());
-  }, [on, conversation]);
+  useEffect(
+    () => everyFrame(level.current, "--voice-level", () => conversation.micLevel()),
+    [conversation],
+  );
   // The composer shrinks into the bar rather than jumping to its height.
+  const fromHeight = useRef(voice.fromHeight);
   useLayoutEffect(() => {
     const element = bar.current;
-    if (!on || element === null || fromHeight === null) return;
+    const from = fromHeight.current;
+    if (element === null || from === null) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const to = element.getBoundingClientRect().height;
-    if (Math.abs(to - fromHeight) < 1) return;
+    if (Math.abs(to - from) < 1) return;
     const shrink = element.animate(
-      [{ height: `${String(fromHeight)}px` }, { height: `${String(to)}px` }],
+      [{ height: `${String(from)}px` }, { height: `${String(to)}px` }],
       { duration: 280, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
     );
     return () => {
       shrink.cancel();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- only as the bar first appears; the height it starts from is read then
-  }, [on]);
-  if (!voice?.enabled) return null;
-  const { snapshot } = voice;
-  const { problem } = snapshot;
-  if (snapshot.phase === "off") {
-    if (problem === null) return null;
-    return (
-      <div className="oracle-voice-notice" role="alert">
-        <span className="oracle-voice-notice-text">
-          {problem.kind === "no_key" ? "Add an OpenAI API key to talk to Dingus." : problem.message}
-        </span>
-        <div className="oracle-voice-notice-actions">
-          {problem.kind === "no_key" && (
-            <Button
-              size="standard"
-              variant="outline"
-              onClick={() => {
-                voice.conversation.dismiss();
-                voice.onOpenSettings();
-              }}
-            >
-              Open Settings
-            </Button>
-          )}
-          {problem.kind === "microphone" && (
-            <Button
-              size="standard"
-              variant="outline"
-              onClick={() => {
-                void backend.openMicrophoneSettings();
-              }}
-            >
-              Open System Settings
-            </Button>
-          )}
-          <Button
-            size="standard"
-            variant="ghost"
-            onClick={() => {
-              voice.conversation.dismiss();
-            }}
-          >
-            Dismiss
-          </Button>
-        </div>
-      </div>
-    );
-  }
+  }, []);
+
+  // Files dropped anywhere on the panel come here; the composer under it is hidden.
+  const dropZone = useCallback(
+    () => bar.current?.closest(".oracle-flyout-content") ?? bar.current,
+    [],
+  );
+  const attachments = useAttachments({ streamId, setFiles, dropZone, track: attaching });
+  const { paste, dropTarget } = attachments;
+  // With no composer to paste into, a paste of files anywhere but a text field attaches them.
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || event.clipboardData === null) return;
+      if (isEditableTarget(event.target)) return;
+      if (paste(event.clipboardData)) event.preventDefault();
+    };
+    document.addEventListener("paste", onPaste);
+    return () => {
+      document.removeEventListener("paste", onPaste);
+    };
+  }, [paste]);
+  // Space is Dingus's while the bar has real focus: it takes focus as voice starts, once the
+  // panel has finished moving, unless they're typing somewhere. Focus anywhere else (a
+  // composer, the context doc, a terminal) blurs it, and Space types there again.
+  useEffect(() => {
+    const element = bar.current;
+    if (element === null) return;
+    let cancelled = false;
+    const panel = element.closest(".oracle-flyout") ?? element;
+    // The panel opening and the composer shrinking into the bar; not endless loops.
+    const moving = panel
+      .getAnimations({ subtree: true })
+      .filter((animation) => animation.effect?.getTiming().iterations !== Infinity)
+      .map((animation) => animation.finished.catch(() => undefined));
+    void Promise.all(moving).then(() => {
+      if (cancelled || !element.isConnected) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && isTypingTarget(active) && active.checkVisibility()) {
+        return;
+      }
+      element.focus({ preventScroll: true });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  // A click on the panel's content or on the bar's own buttons gives the bar focus; another
+  // control or a text field in the panel keeps the focus it takes. Keyboard presses of a
+  // button (no pointer, so no detail) are left alone.
+  useEffect(() => {
+    const element = bar.current;
+    if (element === null) return;
+    const panel = element.closest<HTMLElement>(".oracle-flyout") ?? element;
+    const onClick = (event: MouseEvent) => {
+      if (event.detail === 0 || !(event.target instanceof Element)) return;
+      if (isTypingTarget(event.target)) return;
+      const inBar = element.contains(event.target);
+      if (!inBar && event.target.closest(INTERACTIVE) !== null) return;
+      if (element.isConnected) element.focus({ preventScroll: true });
+    };
+    panel.addEventListener("click", onClick);
+    return () => {
+      panel.removeEventListener("click", onClick);
+      // With his panel closed, nothing of his has focus.
+      conversation.setFocused(false);
+    };
+  }, [conversation]);
+  const { files, muted, focused } = snapshot;
+  const micAction = muted ? "Unmute mic" : "Mute mic";
+
   return (
     <div
       ref={bar}
       className="oracle-voice-bar"
       data-phase={snapshot.phase}
+      data-muted={muted ? "" : undefined}
+      tabIndex={-1}
+      onFocus={(event) => {
+        conversation.setFocused(event.target === event.currentTarget);
+      }}
+      onBlur={(event) => {
+        if (event.target === event.currentTarget) conversation.setFocused(false);
+      }}
+      data-drag={dropTarget ? "" : undefined}
       role="group"
       aria-label="Voice"
     >
-      <span ref={level} className="oracle-voice-level" aria-hidden="true">
-        <MicrophoneIcon />
-      </span>
-      {snapshot.notice !== null ? (
-        <span className="oracle-voice-label oracle-voice-warning" title={snapshot.notice}>
-          {snapshot.notice}
+      {files.length > 0 && streamId !== null && (
+        <div className="oracle-voice-files">
+          <div className="oracle-voice-tray">
+            <div className="session-files oracle-voice-tray-files">
+              {files.map((file) => (
+                <AttachedFile
+                  key={file}
+                  streamId={streamId}
+                  path={file}
+                  onRemove={() => {
+                    setFiles((current) => current.filter((path) => path !== file));
+                  }}
+                />
+              ))}
+            </div>
+            <IconButton
+              size="standard"
+              variant="solid"
+              className="oracle-voice-send"
+              label="Send to Dingus now"
+              title="Send now, without speaking"
+              disabled={attachments.busy}
+              onClick={() => {
+                conversation.sendFiles();
+              }}
+            >
+              <ArrowUpIcon />
+            </IconButton>
+          </div>
+          <p className="oracle-voice-caption">
+            {muted ? "Mic muted. Send with the arrow." : "Sends with what you say next"}
+          </p>
+        </div>
+      )}
+      {attachments.error !== null && (
+        <div className="oracle-voice-files">
+          <ErrorNotice error={attachments.error} />
+        </div>
+      )}
+      <IconButton
+        size="standard"
+        className="oracle-voice-mic"
+        label={micAction}
+        title={focused ? `${micAction} (Space)` : `${micAction} · click Dingus to use Space`}
+        pressed={muted}
+        onClick={() => {
+          conversation.toggleMute();
+        }}
+      >
+        <span ref={level} className="oracle-voice-level">
+          {muted ? <MicrophoneMutedIcon className="oracle-voice-muted-icon" /> : <MicrophoneIcon />}
         </span>
-      ) : (
-        <>
-          <VoiceMeter phase={snapshot.phase} you={you} dingus={dingus} />
-          <span className="sr-only" aria-live="polite">
-            {PHASE_LABEL[snapshot.phase]}
+      </IconButton>
+      {/* The meter and the drop zone share a place: the bars fold into the zone. */}
+      <div className="oracle-voice-stage">
+        {snapshot.notice !== null ? (
+          <span className="oracle-voice-label oracle-voice-warning" title={snapshot.notice}>
+            {snapshot.notice}
           </span>
-        </>
+        ) : (
+          <>
+            <VoiceMeter phase={snapshot.phase} you={you} dingus={dingus} />
+            <span className="sr-only" aria-live="polite">
+              {muted ? "Mic muted" : PHASE_LABEL[snapshot.phase]}
+            </span>
+          </>
+        )}
+        {dropTarget && (
+          <div className="oracle-voice-dropzone" role="status">
+            <ImageIcon />
+            <span>Drop to show Dingus</span>
+          </div>
+        )}
+      </div>
+      {streamId !== null && (
+        <Button
+          size="standard"
+          variant="ghost"
+          className="oracle-voice-attach"
+          title="Attach files"
+          aria-label="Attach files"
+          loading={attachments.busy}
+          disabled={attachments.busy}
+          onClick={attachments.pick}
+        >
+          <PlusIcon />
+        </Button>
       )}
       <Button
         size="standard"

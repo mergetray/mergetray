@@ -1,13 +1,22 @@
 /* Design tokens. Light by default, dark when selected or requested by macOS. */
 :root {
+  /* The focus ring, wherever focus shows: buttons, fields, and the voice bar. */
+  --focus-ring: 2px solid var(--focus);
+  --focus-ring-offset: 1px;
   --scroll-shadow: rgb(0 0 0 / 0.1);
-  /* The selected stream or nav page: a neutral grey as light as the AI tag's
-     blue (--active-bg) it replaced. */
-  --selected-bg: #eeeeeb;
-  /* Hovered rows: a step from the selection grey, toward the background. */
+  /* The selected stream, picked streams and the selected nav page: a blue
+     fill and nothing else. Text 12.9:1 and muted text 5.5:1 on it. */
+  --selected-bg: #d4e2fa;
+  /* Hovered rows: a neutral grey, so hover never looks like selection. */
   --hover-bg: #f1f1ee;
-  /* A selected row under the pointer: a step past the selection grey. */
-  --selected-hover-bg: #e9e9e5;
+  /* A selected row under the pointer: a step deeper blue. Text 11.9:1, muted
+     text 5.1:1. */
+  --selected-hover-bg: #c9daf8;
+  /* Keyboard focus on a sidebar row is a background too, never a ring: a
+     stronger grey (text 11.9:1, muted 5.1:1), or a deeper blue on a selected
+     row (text 10.9:1, muted 4.6:1). */
+  --focus-bg: #d9d9d4;
+  --selected-focus-bg: #bcd1f7;
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
@@ -110,11 +119,16 @@
   --active: #6fa0f5;
   --active-bg: #1f2c44;
   --scroll-shadow: rgb(0 0 0 / 0.45);
-  /* As light as the softened blue it replaced. */
-  --selected-bg: #19191c;
-  /* Slightly brighter than the selection grey. */
+  /* The selection blue. Text 9.5:1 and muted text 5.0:1 on it. */
+  --selected-bg: #2c3b5a;
+  /* Hovered rows stay neutral grey, so hover never looks like selection. */
   --hover-bg: #1e1e21;
-  --selected-hover-bg: #232327;
+  /* A step brighter blue. Text 8.5:1, muted text 4.5:1. */
+  --selected-hover-bg: #304264;
+  /* Focus: a stronger grey (text 9.9:1, muted 5.2:1), or a more vivid blue
+     on a selected row (text 8.7:1, muted 4.6:1). */
+  --focus-bg: #38383f;
+  --selected-focus-bg: #1a3d85;
   --snoozed: #9e9ea6;
   --snoozed-bg: #2c2c30;
   --done: #5cc38a;
@@ -253,8 +267,8 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 1px;
+    outline: var(--focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 }
 
@@ -357,14 +371,25 @@
   grid-template-rows: auto minmax(0, 1fr);
 }
 
+/* The title bar under the macOS window buttons, drawn by the page: the main
+   window's while the sidebar is hidden, and every undocked panel window's. One
+   rule for both, with the window buttons at the same spot in each
+   (`trafficLightPosition` in tauri.conf.json, which panel_window.rs reuses), so
+   the two can't drift apart. */
+.window-titlebar {
+  box-sizing: border-box;
+  height: var(--titlebar-height);
+  /* A shadow, not a border, so the line vanishes with the main window's
+     collapsed bar. */
+  box-shadow: inset 0 -1px 0 var(--border);
+  background: var(--bg);
+}
+
 .app-titlebar {
   grid-row: 1;
   grid-column: 2 / 4;
   height: 0;
   overflow: hidden;
-  /* A shadow, not a border, so the line vanishes with the collapsed bar. */
-  box-shadow: inset 0 -1px 0 var(--border);
-  background: var(--bg);
   transition: height 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -988,14 +1013,32 @@
   background: var(--hover-bg);
 }
 
-/* Where you are: a faint wash of the accent orange. */
-/* The selected page: the same grey as the selected stream. */
+/* The selected page: the same blue fill as the selected stream. */
 .nav-item-selected {
   background: var(--selected-bg);
 }
 
 .nav-item-selected:hover {
   background: var(--selected-hover-bg);
+}
+
+.nav-item-selected svg {
+  color: var(--active);
+}
+
+/* Faint text in a selected or focused row (a nav shortcut, the next-move
+   line, the note icon) takes the muted tone, which keeps 4.5:1 on the blue
+   and focus fills; the faint grey doesn't. */
+.nav-item-selected,
+.tree-row-selected,
+.tree-row-picked,
+.nav-item:focus-visible,
+.tree-row:has(
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+) {
+  --text-faint: var(--text-muted);
 }
 
 /* Planning and Delivery fill the sidebar below Settings and scroll together.
@@ -1040,10 +1083,20 @@
 }
 
 /* Planning and Delivery are always highlighted, in the neutral tone, so the
-   orange stays for what's actually selected. */
+   blue stays for what's actually selected. */
 .nav-stage,
 .nav-stage:hover {
   background: var(--surface-selected);
+}
+
+/* Keyboard focus on a nav row shows as its background, never a ring. */
+.nav-item:focus-visible {
+  outline: none;
+  background: var(--focus-bg);
+}
+
+.nav-item-selected:focus-visible {
+  background: var(--selected-focus-bg);
 }
 
 /* The stage's row, with room on the right for its action (New stream). */
@@ -1206,6 +1259,28 @@
   color: var(--text-muted);
 }
 
+/* A selected, picked or focused offline row fades only its contents, so the
+   blue or focus fill stays at full strength. The chevron and ⋯ button show
+   and hide by opacity, so they're left to their own rules. */
+.tree-row-offline:is(.tree-row-selected, .tree-row-picked),
+.tree-row-offline:has(
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+) {
+  opacity: 1;
+}
+
+.tree-row-offline:is(.tree-row-selected, .tree-row-picked) > :not(.tree-chevron, .tree-more),
+.tree-row-offline:has(
+    > .tree-label:focus-visible,
+    > .tree-chevron:focus-visible,
+    > .tree-more > .tree-more-button:focus-visible
+  )
+  > :not(.tree-chevron, .tree-more) {
+  opacity: 0.55;
+}
+
 .tree-row-unread .tree-text > :first-child {
   font-weight: 600;
 }
@@ -1215,7 +1290,7 @@
   background: var(--hover-bg);
 }
 
-/* The stream you're viewing: the selection grey, as the selected nav page. */
+/* The stream you're viewing: the selection blue, as the selected nav page. */
 .tree-row-selected {
   --tree-row-bg: var(--selected-bg);
   background: var(--selected-bg);
@@ -1226,14 +1301,34 @@
   background: var(--selected-hover-bg);
 }
 
-/* Keyboard focus rings the whole row, inside its rounded corners, rather
-   than a square box around the title that the row clips. */
-.tree-label:focus-visible {
+/* Keyboard focus on the title, its chevron or its ⋯ button shows as the whole
+   row's background, never a ring. */
+.tree-label:focus-visible,
+.tree-chevron:focus-visible {
   outline: none;
 }
 
-.tree-row:has(.tree-label:focus-visible) {
-  box-shadow: inset 0 0 0 2px var(--focus);
+.tree-row:has(
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+) {
+  --tree-row-bg: var(--focus-bg);
+  background: var(--focus-bg);
+}
+
+.tree-row-selected:has(
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+),
+.tree-row-picked:has(
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+) {
+  --tree-row-bg: var(--selected-focus-bg);
+  background: var(--selected-focus-bg);
 }
 
 /* Over the row's end rather than in its layout, so titles keep their full
@@ -1272,7 +1367,9 @@
 }
 
 .tree-more-button:hover,
+.tree-more-button:focus-visible,
 .tree-more-open .tree-more-button {
+  outline: none;
   background: var(--surface-hover);
   color: var(--text);
 }
@@ -3259,6 +3356,13 @@ button.action-summary:hover .action-chevron {
   gap: 8px;
 }
 
+.session-file-icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted);
+}
+
 .session-file {
   display: inline-flex;
   align-items: center;
@@ -3838,7 +3942,18 @@ button.action-summary:hover .action-chevron {
   display: flex;
 }
 
-/* Where a panel dragged in from another window will land. */
+/* In the native app the window's title bar sits across the top (.window-titlebar),
+   and the dock fills the rest. */
+.stream-tool-popout > .window-titlebar {
+  position: fixed;
+  inset: 0 0 auto;
+}
+
+.stream-tool-popout:has(> .window-titlebar)
+  :is(.stream-tool-window-root, .stream-tool-window, .stream-tool-window-empty) {
+  top: var(--titlebar-height);
+}
+
 /* An undocked window while no stream is open. */
 .stream-tool-window-empty {
   position: fixed;
@@ -3853,6 +3968,7 @@ button.action-summary:hover .action-chevron {
   display: none;
 }
 
+/* Where a panel dragged in from another window will land. */
 .dock-drop-hint {
   position: fixed;
   z-index: 20;
@@ -16284,6 +16400,110 @@ button.cc-quote:hover:not(:disabled) {
   flex-wrap: wrap;
 }
 
+/* Files for the next spoken turn sit on their own row above the meter and buttons. */
+.oracle-voice-bar {
+  position: relative;
+  flex-wrap: wrap;
+}
+
+.oracle-voice-files {
+  flex-basis: 100%;
+  order: -1;
+  min-width: 0;
+}
+
+/* The tray: what goes with the next thing said, in one row that scrolls sideways, and the
+   arrow that sends it now. */
+.oracle-voice-tray {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.oracle-voice-tray-files {
+  flex: 1;
+  flex-wrap: nowrap;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.oracle-voice-tray-files > * {
+  flex: none;
+}
+
+.oracle-voice-tray .oracle-voice-send {
+  border-radius: 14px;
+}
+
+.oracle-voice-caption {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* The meter and the drop zone share one place. Files dragged over the panel fold the bars
+   away and the zone opens in their place; dragged off, the bars unfold again. */
+.oracle-voice-stage {
+  display: grid;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+}
+
+.oracle-voice-stage > * {
+  grid-area: 1 / 1;
+}
+
+.oracle-voice-stage > .oracle-voice-meter {
+  width: 100%;
+  transition:
+    transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 180ms ease-out;
+}
+
+.oracle-voice-bar[data-drag] .oracle-voice-stage > .oracle-voice-meter {
+  transform: scale(0.6, 0.1);
+  opacity: 0;
+}
+
+.oracle-voice-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+  animation: oracle-voice-unfold 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.oracle-voice-dropzone svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+@keyframes oracle-voice-unfold {
+  from {
+    transform: scale(0.6, 0.2);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oracle-voice-stage > .oracle-voice-meter {
+    transition: none;
+  }
+
+  .oracle-voice-dropzone {
+    animation: none;
+  }
+}
+
 /* In the panel the bar is the composer's glass pill, corners and all, in the composer's place. */
 .oracle-flyout .oracle-voice-bar,
 .oracle-flyout .oracle-voice-notice {
@@ -16333,7 +16553,7 @@ button.cc-quote:hover:not(:disabled) {
 }
 
 /* End sits evenly inside the bar's rounded corners: their radius less the bar's padding. */
-.oracle-flyout .oracle-voice-bar button {
+.oracle-flyout .oracle-voice-bar > button {
   border-radius: 14px;
 }
 
@@ -16341,7 +16561,6 @@ button.cc-quote:hover:not(:disabled) {
 /* The meter: the person's bars in their purple (border colour), Dingus's in orange (text
    colour), and "Thinking" in muted text (caret colour). The canvas reads all three. */
 .oracle-voice-meter {
-  flex: 1;
   min-width: 0;
   height: 28px;
   border: 0 solid var(--voice-you, #8433f5);
@@ -16357,6 +16576,25 @@ button.cc-quote:hover:not(:disabled) {
 .oracle-voice-bar[data-phase="thinking"] .oracle-voice-level,
 .oracle-voice-bar[data-phase="speaking"] .oracle-voice-level {
   color: var(--text-muted);
+}
+
+/* The bar has focus, so Space mutes: the app's focus ring says whose Space it is. On
+   `:focus`, not `:focus-visible`, since it takes focus from a click (or as voice starts) and
+   still has to show it. */
+.oracle-voice-bar:focus {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+/* Muted: the mic red and slashed, with no ring, and the person's bars red and flat (the
+   conversation reports no level or bands while muted). After the phase colours, so it wins. */
+.oracle-voice-bar[data-muted] .oracle-voice-level {
+  color: var(--danger);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.oracle-voice-bar[data-muted] .oracle-voice-meter {
+  border-color: var(--danger);
 }
 
 .oracle-voice-label {

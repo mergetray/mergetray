@@ -15,11 +15,15 @@ Check **Sub-streams** before archiving a parent. If open descendants exist, Merg
 
 An **Issue** stream archives itself when its last sub-stream is archived, as long as at least one of its builds was done rather than cancelled. Reactivating a build reopens the Issue.
 
+## What archiving stops
+
+Archiving a stream, as done or cancelled, stops everything still running in it: working agent sessions are interrupted and then ended, idle ones are ended, along with the commands and dev servers they started; preview servers stop; workflow runs working in the stream are cancelled; and its terminals close. This is the same whether you archive it, an agent resolves it, or a workflow or a merged pull request closes it. Processes in other streams keep running. Archiving a branch stops each sub-stream's processes as it closes.
+
+An agent that archives its own stream keeps its session so it can finish its turn. It can't do that while its session is waiting for your answer or approval.
+
 ## If archiving stops
 
-A starting or working session can block closure. Let it finish, or stop it if you no longer need the work. If a session is waiting for an answer or approval, answer it or stop the session. Then try **Archive** again.
-
-When archiving a branch, a blocker in one child can interrupt the operation after other children have already been archived. Check which children remain open, address the blocker, and retry.
+Open required sub-streams keep a stream open. When archiving a branch, a blocker in one child can interrupt the operation after other children have already been archived. Check which children remain open, address the blocker, and retry.
 
 ## Reopen the work
 
@@ -27,6 +31,6 @@ Right after archiving, you can choose **Undo** on the confirmation toast to rest
 
 ## What happens to the files?
 
-When you archive a stream, MergeTray checks whether it can remove its managed worktree. It keeps the Git branch. Uncommitted changes or a running terminal can keep the folder in place. Look in **Settings → Worktrees** to see why it was retained. Choosing **Clean up all** removes clean worktrees first, then warns and asks for confirmation before closing running terminals and discarding uncommitted changes on the rest.
+When you archive a stream, MergeTray checks whether it can remove its managed worktree. It keeps the Git branch. Uncommitted changes, or a session or terminal that is still stopping, can keep the folder in place. Look in **Settings → Worktrees** to see why it was retained. Choosing **Clean up all** removes clean worktrees first, then warns and asks for confirmation before closing running terminals and discarding uncommitted changes on the rest.
 
 If you reactivate a stream whose managed worktree was removed, use **Recreate worktree** to work on the branch again. For a local checkout or an existing worktree you supplied, the stream instead offers to use that folder again.
