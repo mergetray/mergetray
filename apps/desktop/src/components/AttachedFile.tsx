@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useAttachedImage } from "../api/queries";
 import type { StreamId } from "../bindings/StreamId";
 import { IconButton } from "./IconButton";
-import { CloseIcon } from "./Icons";
+import { CloseIcon, FileIcon } from "./Icons";
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -30,6 +30,7 @@ export function AttachedFile({
   if (!isImage || image.isError || src === failedSrc) {
     return (
       <span className="session-file" title={path}>
+        <FileIcon className="session-file-icon" />
         {name}
         <button type="button" aria-label={`Remove ${path}`} onClick={onRemove}>
           ×

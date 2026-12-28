@@ -18,3 +18,10 @@ export function isEditableTarget(target: EventTarget | null): boolean {
     (target.closest("input, textarea, select") !== null || isContentEditableTarget(target))
   );
 }
+
+/** Whether keys pressed at `target` type: a text field, editable text, or a terminal. */
+export function isTypingTarget(target: EventTarget | null): boolean {
+  return (
+    isEditableTarget(target) || (target instanceof Element && target.closest(".xterm") !== null)
+  );
+}
