@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 
 import { fileDropOn } from "./fileDropTarget";
 
@@ -15,6 +15,7 @@ function scrolledDoc() {
 
 afterEach(() => {
   document.body.replaceChildren();
+  vi.restoreAllMocks();
 });
 
 it("takes a drop on the visible part of the doc", () => {
@@ -43,4 +44,19 @@ it("ignores drops on this window while the doc is in an undocked window", () => 
   const doc = other.body.appendChild(other.createElement("div"));
   doc.getBoundingClientRect = () => new DOMRect(0, 0, 400, 200);
   expect(fileDropOn(doc, 50, 150)).toBe(false);
+});
+
+it("ignores a drop where something else covers the doc, such as Dingus's panel", () => {
+  const doc = document.body.appendChild(document.createElement("div"));
+  doc.getBoundingClientRect = () => new DOMRect(0, 0, 400, 200);
+  const text = doc.appendChild(document.createElement("p"));
+  const panel = document.body.appendChild(document.createElement("div"));
+  const top = vi.spyOn(document, "elementFromPoint");
+  top.mockReturnValue(panel);
+  expect(fileDropOn(doc, 50, 150)).toBe(false);
+  // Its own content on top is a drop on it, and so is the page showing through.
+  top.mockReturnValue(text);
+  expect(fileDropOn(doc, 50, 150)).toBe(true);
+  top.mockReturnValue(document.body);
+  expect(fileDropOn(doc, 50, 150)).toBe(true);
 });
