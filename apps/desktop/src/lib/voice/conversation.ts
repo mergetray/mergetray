@@ -152,6 +152,8 @@ export class VoiceConversation {
   private ackStarted = false;
   /** A turn that ended, still sending its last moment of audio before it's committed. */
   private ending: { turn: TurnStream; until: number; durationMs: number } | null = null;
+  /** Committed turns still waiting to be transcribed and decided. */
+  private pendingDecisions = 0;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private session: VoiceSessionView | null = null;
   private level = 0;
@@ -271,6 +273,26 @@ export class VoiceConversation {
 
   private speaking(): boolean {
     return this.player?.speaking ?? false;
+  }
+
+  /** Whether Dingus's voice is audibly playing (not idle and not paused). */
+  private audible(): boolean {
+    return this.speaking() && !(this.player?.paused ?? false);
+  }
+
+  /** Whether a spoken turn is still open, finishing its tail, or awaiting a decision. */
+  private hasPendingSpeech(): boolean {
+    return this.turn !== null || this.ending !== null || this.pendingDecisions > 0;
+  }
+
+  /** Resumes paused playback once no spoken turn is still open or awaiting a decision. */
+  private resumeOrKeepHearing(patch: Partial<VoiceSnapshot>): void {
+    if (this.hasPendingSpeech()) {
+      this.set({ ...patch, phase: this.turn !== null ? "hearing" : "heard" });
+      return;
+    }
+    this.player?.resumePlayback();
+    this.set({ ...patch, phase: this.restingPhase() });
   }
 
   /** Clears a problem shown after voice stopped. */
@@ -410,6 +432,7 @@ export class VoiceConversation {
     this.noticeTimer = null;
     this.ending?.turn.drop();
     this.ending = null;
+    this.pendingDecisions = 0;
     this.dropAck();
     this.set({ phase: "off", problem, words: "", sending: null, notice: null });
   }
@@ -425,6 +448,7 @@ export class VoiceConversation {
     this.lastLine = -1;
     this.mutedThrough = -1;
     this.player?.cancel();
+    if (this.hasPendingSpeech()) this.player?.pause();
     if (previous !== null) {
       void this.deps.detachVoice(previous.sessionId, previous.token).catch(() => undefined);
     }
@@ -452,7 +476,7 @@ export class VoiceConversation {
         if (event.seq <= this.mutedThrough) return;
         this.lastLine = event.seq;
         this.player?.enqueue(event.pcm);
-        if (this.snapshot.phase !== "hearing" && this.snapshot.phase !== "heard") {
+        if (!this.hasPendingSpeech()) {
           // He's answering, so the chat has their message by now.
           this.set({ phase: "speaking", sending: null });
         }
@@ -496,8 +520,7 @@ export class VoiceConversation {
       this.dropAck();
       this.turn?.drop();
       this.turn = null;
-      this.player?.duck(false);
-      this.set({ phase: this.restingPhase(), words: "" });
+      this.resumeOrKeepHearing({ words: "" });
     }
   };
 
@@ -524,7 +547,7 @@ export class VoiceConversation {
       this.preroll.push(frame.samples);
       if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
     }
-    const event = this.detector.push(level, now, this.speaking() ? "speaking" : "listening");
+    const event = this.detector.push(level, now, this.audible() ? "speaking" : "listening");
     // Everything goes out while a turn is open, pauses too, so no soft last word is lost.
     this.turn?.push(frame.samples);
     this.earlyAck(now);
@@ -575,7 +598,7 @@ export class VoiceConversation {
         for (const samples of this.preroll) turn.push(samples);
         this.preroll = [];
         this.turn = turn;
-        if (event.interrupting) this.player?.duck(true);
+        this.player?.pause();
         this.set({ phase: "hearing", words: "" });
         return;
       }
@@ -583,8 +606,7 @@ export class VoiceConversation {
         this.dropAck();
         this.turn?.drop();
         this.turn = null;
-        this.player?.duck(false);
-        this.set({ phase: this.restingPhase(), words: "" });
+        this.resumeOrKeepHearing({ words: "" });
         return;
       case "speech_end": {
         const turn = this.turn;
@@ -606,6 +628,7 @@ export class VoiceConversation {
   private commit(turn: TurnStream, durationMs: number) {
     turn.commit();
     const run = this.run;
+    this.pendingDecisions += 1;
     this.queue = this.queue.then(() => this.handle(turn, durationMs, run)).catch(() => undefined);
   }
 
@@ -620,13 +643,16 @@ export class VoiceConversation {
       return;
     }
     if (run !== this.run) return;
+    this.pendingDecisions = Math.max(0, this.pendingDecisions - 1);
     // Their words stay on screen as their message until the chat shows it.
-    this.set({ words: "", sending: words.trim() === "" ? null : words });
+    this.set({
+      ...(this.turn === null && this.ending === null ? { words: "" } : {}),
+      sending: words.trim() === "" ? null : words,
+    });
     const session = this.session;
     if (isPhantom(words, durationMs)) {
       void this.deps.cancelAck().catch(() => undefined);
-      this.player?.duck(false);
-      this.set({ phase: this.restingPhase(), sending: null });
+      this.resumeOrKeepHearing({ sending: null });
       return;
     }
     const decision = decide(words, {
@@ -641,17 +667,17 @@ export class VoiceConversation {
     const hush = () => {
       this.mutedThrough = this.lastLine;
       this.player?.cancel();
+      if (this.hasPendingSpeech()) this.player?.pause();
       if (session !== null) void this.deps.cancelVoice(session.id).catch(() => undefined);
     };
     try {
       switch (decision.kind) {
         case "ignore":
-          this.player?.duck(false);
-          this.set({ phase: this.restingPhase(), sending: null });
+          this.resumeOrKeepHearing({ sending: null });
           return;
         case "hush":
           hush();
-          this.set({ phase: this.restingPhase(), sending: null });
+          this.resumeOrKeepHearing({ sending: null });
           return;
         case "interrupt":
           hush();
@@ -659,7 +685,7 @@ export class VoiceConversation {
           if (session !== null) {
             await this.deps.dispatch({ type: "interrupt_session", sessionId: session.id });
           }
-          this.set({ phase: "listening" });
+          if (run === this.run && !this.hasPendingSpeech()) this.set({ phase: "listening" });
           return;
         case "steer":
         case "queue":
@@ -707,7 +733,7 @@ export class VoiceConversation {
   /** Sends a turn to the core, thinking until he answers or turns out to be done. */
   private async send(run: number, turn: () => Promise<unknown>): Promise<void> {
     this.sendingTurn = true;
-    this.set({ phase: "thinking" });
+    if (!this.hasPendingSpeech()) this.set({ phase: "thinking" });
     await turn();
     if (run !== this.run) return;
     this.sendingTurn = false;
