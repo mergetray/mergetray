@@ -1020,10 +1020,10 @@
 .tree-row-picked,
 .nav-item:focus-visible,
 .tree-row:has(
-    > .tree-label:focus-visible,
-    > .tree-chevron:focus-visible,
-    > .tree-more > .tree-more-button:focus-visible
-  ) {
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+) {
   --text-faint: var(--text-muted);
 }
 
@@ -1250,10 +1250,10 @@
    and hide by opacity, so they're left to their own rules. */
 .tree-row-offline:is(.tree-row-selected, .tree-row-picked),
 .tree-row-offline:has(
-    > .tree-label:focus-visible,
-    > .tree-chevron:focus-visible,
-    > .tree-more > .tree-more-button:focus-visible
-  ) {
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+) {
   opacity: 1;
 }
 
@@ -1295,24 +1295,24 @@
 }
 
 .tree-row:has(
-    > .tree-label:focus-visible,
-    > .tree-chevron:focus-visible,
-    > .tree-more > .tree-more-button:focus-visible
-  ) {
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+) {
   --tree-row-bg: var(--focus-bg);
   background: var(--focus-bg);
 }
 
 .tree-row-selected:has(
-    > .tree-label:focus-visible,
-    > .tree-chevron:focus-visible,
-    > .tree-more > .tree-more-button:focus-visible
-  ),
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+),
 .tree-row-picked:has(
-    > .tree-label:focus-visible,
-    > .tree-chevron:focus-visible,
-    > .tree-more > .tree-more-button:focus-visible
-  ) {
+  > .tree-label:focus-visible,
+  > .tree-chevron:focus-visible,
+  > .tree-more > .tree-more-button:focus-visible
+) {
   --tree-row-bg: var(--selected-focus-bg);
   background: var(--selected-focus-bg);
 }
