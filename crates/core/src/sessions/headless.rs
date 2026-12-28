@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use super::headless_provider::HeadlessProvider;
+use super::headless_provider::{ApprovalResponder, HeadlessProvider};
 use super::processes::Processes;
 use super::runtime::{SessionRuntime, lock};
 use super::store;
@@ -54,9 +54,8 @@ impl Core {
         let exe = self.deps.tools.claude()?;
         self.sessions.claude.remove(session.id);
         self.revoke_control_session(session.id);
-        let brief_text = super::policy::brief_for_policy(&session.brief, &session.execution_policy);
         let brief = (launch == Launch::Start)
-            .then(|| self.launch_file(brief_text.as_bytes()))
+            .then(|| self.launch_file(session.brief.as_bytes()))
             .transpose()?;
         let generation = self.sessions.claude.next_generation();
         let scope = self.session_tool_scope(session)?;
@@ -217,6 +216,12 @@ impl HeadlessProvider for ClaudeProcess {
             &tools.path_env,
             &core.claude_models,
         ))
+    }
+}
+
+impl ApprovalResponder for ClaudeProcess {
+    fn respond_approval(&self, request_id: &Value, response: &Value) -> Result<(), CoreError> {
+        Ok(self.respond(request_id, response)?)
     }
 }
 

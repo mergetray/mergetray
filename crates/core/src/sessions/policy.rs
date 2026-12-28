@@ -13,7 +13,7 @@ pub(crate) fn validate(
     provider: SessionProvider,
 ) -> Result<(), CoreError> {
     // NOTE: Antigravity is allowed in `WorktreeOnly` (automatic) steps only
-    // in repositories with config trust (`antigravity::require_repository_trust`).
+    // in repositories with config trust (`Antigravity::check_launch`).
     // It runs with `--dangerously-skip-permissions` when
     // `allow_automatic_full_access` is enabled (the default) or Full access
     // is configured on the step, and in ACP `auto` mode otherwise. MergeTray
@@ -205,10 +205,6 @@ pub(super) fn worktree_read(
         }
     }
     has_normal || allow_root
-}
-
-pub(crate) fn brief_for_policy(brief: &str, _policy: &ExecutionPolicy) -> String {
-    brief.to_owned()
 }
 
 /// Turns off tools that can act outside the sandbox on newer Codex builds.

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::headless_provider::HeadlessProvider;
+use super::headless_provider::{ApprovalResponder, HeadlessProvider};
 use super::processes::Processes;
 use super::runtime::SessionRuntime;
 use super::store;
@@ -60,9 +60,7 @@ impl Core {
                 pi::automatic_config(pi::user_config_dir().as_deref(), cwd, &self.launch_dir())
             })
             .transpose()?;
-        let brief = self.launch_file(
-            super::policy::brief_for_policy(&session.brief, &session.execution_policy).as_bytes(),
-        )?;
+        let brief = self.launch_file(session.brief.as_bytes())?;
         let generation = self.sessions.pi.next_generation();
         let scope = self.session_tool_scope(session)?;
         let mcp = self
@@ -253,6 +251,12 @@ impl HeadlessProvider for PiProcess {
     fn models(core: &Core) -> Result<Vec<super::ModelOption>, CoreError> {
         let tools = &core.deps.tools;
         super::pi::models(&tools.pi()?, &tools.path_env)
+    }
+}
+
+impl ApprovalResponder for PiProcess {
+    fn respond_approval(&self, request_id: &Value, response: &Value) -> Result<(), CoreError> {
+        Ok(self.respond_ui(request_id, response)?)
     }
 }
 
