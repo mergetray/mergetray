@@ -1664,11 +1664,13 @@ function WindowDock({
     view.addEventListener("resize", fit);
     // Not every environment has a ResizeObserver (tests), so it may be missing.
     const target = frame.current;
-    const frameView = target ? windowOf(target) : null;
     let observer: ResizeObserver | null = null;
-    if (target && frameView && typeof frameView.ResizeObserver !== "undefined") {
-      observer = new frameView.ResizeObserver(fit);
-      observer.observe(target);
+    if (target) {
+      const frameView = windowOf(target);
+      if (typeof frameView.ResizeObserver !== "undefined") {
+        observer = new frameView.ResizeObserver(fit);
+        observer.observe(target);
+      }
     }
     fit();
     return () => {
