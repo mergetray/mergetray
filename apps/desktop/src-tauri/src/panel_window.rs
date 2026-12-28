@@ -1,14 +1,18 @@
 //! Undocked panels. The stream dock undocks a panel with
 //! `window.open("/popout.html")`; the panel moves into that window and keeps
-//! running on the main window's JavaScript, so it needs no permissions of its
-//! own. Every other `window.open` is refused, as it was before.
+//! running on the main window's JavaScript. Its only permissions of its own
+//! (`capabilities/panel-windows.json`) let its drawn title bar move and zoom
+//! the window. Every other `window.open` is refused, as it was before.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mergetray_core::error::ApiError;
 use serde::Serialize;
 use tauri::webview::{NewWindowFeatures, NewWindowResponse, Url};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, Manager, TitleBarStyle, WebviewUrl, WebviewWindowBuilder,
+    Window, WindowEvent,
+};
 
 /// The page the dock opens; it lives in the interface's `public` folder.
 const PAGE: &str = "/popout.html";
@@ -22,8 +26,6 @@ const MIN_HEIGHT: f64 = 160.0;
 /// The size a window opens at when the one asked for is missing or too small.
 const DEFAULT_WIDTH: f64 = 640.0;
 const DEFAULT_HEIGHT: f64 = 480.0;
-/// About how tall the title bar above a window's content is on macOS.
-const TITLE_BAR_HEIGHT: f64 = 28.0;
 /// How much of a window has to be on one display to count as usable.
 const VISIBLE_WIDTH: f64 = 160.0;
 const VISIBLE_HEIGHT: f64 = 80.0;
@@ -130,13 +132,13 @@ struct Display {
     height: f64,
 }
 
-/// Whether a window whose content starts at `left`, `top` would have the
-/// start of its title bar on one of `displays`, so it can be grabbed. On
-/// macOS the title bar sits above the content (about 28 points tall).
+/// Whether a window whose top left is at `left`, `top` would have the start
+/// of its title bar on one of `displays`, so it can be grabbed. The page
+/// draws the title bar across the window's top, like the main window's.
 fn title_bar_on_a_display(left: f64, top: f64, displays: &[Display]) -> bool {
-    // Past the traffic lights, and halfway up the title bar.
+    // Past the traffic lights, and partway down the title bar.
     let x = left + 80.0;
-    let y = top - 14.0;
+    let y = top + 14.0;
     displays.iter().any(|display| {
         let inside_x = x >= display.left && x < display.left + display.width;
         let inside_y = y >= display.top && y < display.top + display.height;
@@ -144,15 +146,15 @@ fn title_bar_on_a_display(left: f64, top: f64, displays: &[Display]) -> bool {
     })
 }
 
-/// Whether a window whose content starts at `left`, `top` and is `width` by
+/// Whether a window whose top left is at `left`, `top` and is `width` by
 /// `height` can be grabbed and used: the start of its title bar is on a
-/// display, and so is a usable part of it, title bar included.
+/// display, and so is a usable part of it.
 fn usable_on_a_display(left: f64, top: f64, width: f64, height: f64, displays: &[Display]) -> bool {
     if !usable_size(width, height) || !title_bar_on_a_display(left, top, displays) {
         return false;
     }
     let (window_left, window_right) = (left, left + width);
-    let (window_top, window_bottom) = (top - TITLE_BAR_HEIGHT, top + height);
+    let (window_top, window_bottom) = (top, top + height);
     displays.iter().any(|display| {
         let across = window_right.min(display.left + display.width) - window_left.max(display.left);
         let down = window_bottom.min(display.top + display.height) - window_top.max(display.top);
@@ -184,13 +186,13 @@ fn displays(app: &AppHandle) -> Vec<Display> {
         .collect()
 }
 
-/// Where an undocked panel window is: the top left of its **content**, below
-/// the title bar, in logical points from the main display's top left. That's
-/// the point `WebviewWindowBuilder::position` places on macOS, so a window
-/// opened with this `left` and `top` lands where it was; the outer position
-/// would move it down by the title bar's height on every relaunch. The
-/// interface saves this with the layout; `window.screenX` and `screenY` can't
-/// be used, since `WebKit` measures them bottom-up on macOS. `width` and
+/// Where an undocked panel window is: the top left of its content, in
+/// logical points from the main display's top left. The content fills the
+/// whole window, title bar included (`titleBarStyle: Overlay`), so this is
+/// also the window's top left, the point `WebviewWindowBuilder::position`
+/// places, and a window opened with this `left` and `top` lands where it was.
+/// The interface saves this with the layout; `window.screenX` and `screenY`
+/// can't be used, since `WebKit` measures them bottom-up on macOS. `width` and
 /// `height` are the content's size in points, or the default size while the
 /// window is too small to use.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -349,6 +351,19 @@ pub(crate) async fn close_panel_window(app: AppHandle, label: String) -> Result<
         .map_err(|error| ApiError::internal(format!("Couldn't close the window: {error}")))
 }
 
+/// Where the main window's buttons are (`trafficLightPosition` in
+/// `tauri.conf.json`), so panel windows put theirs in the same place.
+fn main_traffic_lights(app: &AppHandle) -> Option<LogicalPosition<f64>> {
+    let main = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")?;
+    let spot = main.traffic_light_position.as_ref()?;
+    Some(LogicalPosition::new(spot.x, spot.y))
+}
+
 /// Answers a `window.open` from the main window.
 pub(crate) fn open(
     app: &AppHandle,
@@ -387,6 +402,14 @@ pub(crate) fn open(
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT);
     if let Some((x, y)) = position {
         builder = builder.position(x, y);
+    }
+    // The page draws the same title bar as the main window, under the window
+    // buttons, which sit where they do in the main window.
+    builder = builder
+        .title_bar_style(TitleBarStyle::Overlay)
+        .hidden_title(true);
+    if let Some(spot) = main_traffic_lights(app) {
+        builder = builder.traffic_light_position(spot);
     }
     // No title: the window's tabs say what's in it.
     let built = builder.title("").build();
@@ -500,12 +523,12 @@ mod tests {
     }
 
     #[test]
-    fn the_title_bar_sits_above_the_content() {
-        // `top` is where the content starts, so the title bar is above it.
-        // Content right at the bottom edge still shows its title bar.
-        assert!(title_bar_on_a_display(100.0, 980.0, &[LAPTOP]));
-        // Content at the top edge would put the title bar off the screen.
-        assert!(!title_bar_on_a_display(100.0, 5.0, &[LAPTOP]));
+    fn the_title_bar_is_the_top_of_the_window() {
+        // The page draws its own title bar, so `top` is the window's top.
+        // A window at the top edge shows its title bar.
+        assert!(title_bar_on_a_display(100.0, 0.0, &[LAPTOP]));
+        // A window starting right at the bottom edge has its title bar below it.
+        assert!(!title_bar_on_a_display(100.0, 975.0, &[LAPTOP]));
     }
 
     #[test]

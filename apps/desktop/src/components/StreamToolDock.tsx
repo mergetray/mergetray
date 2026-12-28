@@ -594,7 +594,9 @@ function undockPanel(from: DockviewApi, panelId: string, at?: { x: number; y: nu
     });
     return;
   }
-  // Where the window opens: over the panel, or where it was dropped.
+  // Where the window opens: over the panel, its title bar just above it, or
+  // where it was dropped.
+  const bar = panelWindowTitleBarHeight();
   openPanelWindow(
     { first: panelId, from },
     {
@@ -604,12 +606,25 @@ function undockPanel(from: DockviewApi, panelId: string, at?: { x: number; y: nu
         : {
             from: windowLabelOf(panel.group.element.ownerDocument),
             left: box.left,
-            top: box.top,
+            top: box.top - bar,
           }),
       width: box.width,
-      height: box.height,
+      height: box.height + bar,
     },
   );
+}
+
+/**
+ * How tall, in the page's pixels, the title bar an undocked window draws is:
+ * the main window's (`.window-titlebar`), in the app only. The browser preview
+ * has no window buttons, so neither window draws one there.
+ */
+function panelWindowTitleBarHeight(): number {
+  if (backend.kind === "mock") return 0;
+  const height = Number.parseFloat(
+    getComputedStyle(document.documentElement).getPropertyValue("--titlebar-height"),
+  );
+  return Number.isFinite(height) ? height : 0;
 }
 
 /**
@@ -663,6 +678,13 @@ function openPanelWindow(
           void backend.zoom(step);
         });
       const doc = panelWindow.document;
+      // The main window's title bar, under the window buttons (panel_window.rs).
+      if (backend.kind !== "mock") {
+        const titleBar = doc.createElement("div");
+        titleBar.className = "window-titlebar";
+        titleBar.setAttribute("data-tauri-drag-region", "");
+        doc.body.append(titleBar);
+      }
       const container = doc.createElement("div");
       container.className = "stream-tool-window-root";
       const empty = doc.createElement("div");
@@ -1628,16 +1650,27 @@ function WindowDock({
   }, [dock, record]);
   // Dockview watches its size from this window, which misses another
   // window's resizes, so lay it out again when its own window changes size.
+  // It fills the window below the title bar. Where that is comes from the
+  // copied style sheets, which a built app links and so may still be loading
+  // here: the frame changes size once they apply, so fit again when it does.
+  // The observer comes from the window itself, which draws the frame.
   useEffect(() => {
     if (!dock) return;
     const view = record.window;
     const fit = () => {
-      dock.layout(view.innerWidth, view.innerHeight, true);
+      const below = frame.current?.getBoundingClientRect().top ?? 0;
+      dock.layout(view.innerWidth, view.innerHeight - below, true);
     };
     view.addEventListener("resize", fit);
+    const Observer = (view as Window & typeof globalThis).ResizeObserver as
+      | typeof ResizeObserver
+      | undefined;
+    const observer = Observer ? new Observer(fit) : null;
+    if (frame.current) observer?.observe(frame.current);
     fit();
     return () => {
       view.removeEventListener("resize", fit);
+      observer?.disconnect();
     };
   }, [dock, record.window]);
   useEffect(() => {

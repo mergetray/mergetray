@@ -972,6 +972,58 @@ it("undocks a panel into a window of its own", async () => {
   }
 });
 
+it("draws the main window's title bar across an undocked window in the app, and opens it over the panel", async () => {
+  const kind = backend.kind;
+  Object.defineProperty(backend, "kind", { value: "tauri", configurable: true });
+  document.documentElement.style.setProperty("--titlebar-height", "46px");
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const { panelWindow, opened } = fakePanelWindow();
+  const stream = await open(one);
+  try {
+    const undock = tabMenu(stream.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    // The bar goes above the panel, so the window opens that much higher.
+    const url = new URL(String(opened.mock.calls[0]?.[0]), "http://localhost");
+    const box = stream.host.getBoundingClientRect();
+    expect(Number(url.searchParams.get("top"))).toBe(Math.round(box.top - 46));
+    const bar = panelWindow.document.body.querySelector(":scope > .window-titlebar");
+    expect(bar?.hasAttribute("data-tauri-drag-region")).toBe(true);
+    expect(tabsIn(panelWindow.document)).toEqual(["Code"]);
+  } finally {
+    stream.close();
+    Object.defineProperty(backend, "kind", { value: kind, configurable: true });
+    document.documentElement.style.removeProperty("--titlebar-height");
+  }
+});
+
+it("draws no title bar in the browser preview, which has no window buttons", async () => {
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const { panelWindow } = fakePanelWindow();
+  const stream = await open(one);
+  try {
+    const undock = tabMenu(stream.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(panelWindow.document)).toEqual(["Code"]);
+    expect(panelWindow.document.querySelector(".window-titlebar")).toBeNull();
+  } finally {
+    stream.close();
+  }
+});
+
 it("offers Undock for Design, whose view follows it", async () => {
   await setAlpha([]);
   const [one] = await streamIds();
@@ -1008,8 +1060,8 @@ function fakePanelWindow() {
       return value;
     },
   });
-  vi.spyOn(window, "open").mockReturnValue(panelWindow);
-  return { panelWindow, close };
+  const opened = vi.spyOn(window, "open").mockReturnValue(panelWindow);
+  return { panelWindow, close, opened };
 }
 
 /** The tabs in the undocked window's dock. */
