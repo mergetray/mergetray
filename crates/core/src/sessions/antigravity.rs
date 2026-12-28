@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::headless_provider::HeadlessProvider;
+use super::headless_provider::{ApprovalResponder, HeadlessProvider};
 use super::processes::{Incoming, JsonlChild, Processes, Spawn, Supervised};
 use super::runtime::{SessionRuntime, lock};
 use super::{
@@ -476,7 +476,7 @@ impl Supervised for Antigravity {
     }
 }
 
-pub(crate) fn require_repository_trust(
+fn require_repository_trust(
     conn: &rusqlite::Connection,
     repository_id: Option<RepositoryId>,
 ) -> Result<(), CoreError> {
@@ -492,17 +492,27 @@ pub(crate) fn require_repository_trust(
 
 impl HeadlessProvider for Antigravity {
     const PROVIDER: SessionProvider = PROVIDER;
+    const PERSISTS_MODEL_BEFORE_SPAWN: bool = false;
+    const SUPPORTS_STEER: bool = false;
 
     fn processes(runtime: &SessionRuntime) -> &Processes<Self> {
         &runtime.antigravity
     }
 
-    fn validate_task(_task: Option<&AgentTask>) -> Result<(), CoreError> {
-        Ok(())
+    fn check_launch(
+        conn: &rusqlite::Connection,
+        repository_id: Option<RepositoryId>,
+    ) -> Result<(), CoreError> {
+        require_repository_trust(conn, repository_id)
     }
 
     fn check_effort(_effort: &str) -> Result<(), CoreError> {
         Ok(())
+    }
+
+    fn initial_thread_id() -> String {
+        // ACP assigns its own ID when the conversation opens.
+        format!("agy-pending-{}", uuid::Uuid::new_v4())
     }
 
     fn spawn(
@@ -511,7 +521,6 @@ impl HeadlessProvider for Antigravity {
         environment: &Environment,
         resume: bool,
     ) -> Result<Arc<Self>, CoreError> {
-        require_repository_trust(&*core.lock()?, environment.repository_id)?;
         let exe = core.deps.tools.agy()?;
         let cwd = Path::new(&environment.path);
         let registry = &core.sessions.antigravity;
@@ -549,9 +558,7 @@ impl HeadlessProvider for Antigravity {
                 session.id,
                 generation,
                 mcp.is_some(),
-                (!resume).then(|| {
-                    super::policy::brief_for_policy(&session.brief, &session.execution_policy)
-                }),
+                (!resume).then(|| session.brief.clone()),
                 (!resume)
                     .then(|| {
                         session
@@ -614,12 +621,6 @@ impl HeadlessProvider for Antigravity {
         Ok(false)
     }
 
-    fn steer(&self, _text: &str) -> Result<(), CoreError> {
-        Err(CoreError::invalid(
-            "Antigravity doesn't support steering mid-turn. Queue the message for the next turn instead.",
-        ))
-    }
-
     fn interrupt(runtime: &SessionRuntime, session_id: SessionId) -> bool {
         let Some(process) = runtime.antigravity.running(session_id) else {
             return false;
@@ -669,6 +670,12 @@ impl HeadlessProvider for Antigravity {
     fn models(core: &Core) -> Result<Vec<ModelOption>, CoreError> {
         let opened = Self::probe(&core.deps.tools)?;
         Ok(model_options(field(&opened, "configOptions")))
+    }
+}
+
+impl ApprovalResponder for Antigravity {
+    fn respond_approval(&self, request_id: &Value, response: &Value) -> Result<(), CoreError> {
+        self.respond(request_id, response)
     }
 }
 
