@@ -1662,11 +1662,14 @@ function WindowDock({
       dock.layout(view.innerWidth, view.innerHeight - below, true);
     };
     view.addEventListener("resize", fit);
-    const Observer = (view as Window & typeof globalThis).ResizeObserver as
-      | typeof ResizeObserver
-      | undefined;
-    const observer = Observer ? new Observer(fit) : null;
-    if (frame.current) observer?.observe(frame.current);
+    // Not every environment has a ResizeObserver (tests), so it may be missing.
+    const target = frame.current;
+    const frameView = target ? windowOf(target) : null;
+    let observer: ResizeObserver | null = null;
+    if (target && frameView && typeof frameView.ResizeObserver !== "undefined") {
+      observer = new frameView.ResizeObserver(fit);
+      observer.observe(target);
+    }
     fit();
     return () => {
       view.removeEventListener("resize", fit);
