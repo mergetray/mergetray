@@ -2729,6 +2729,9 @@
         function showComponent(name) {
           if (name === component) return;
           component = name;
+          // Edits still in flight were made in the other mode; whether they're
+          // written goes by the mode they were made in, so answers to them are void.
+          edits.clear();
           propValues = {}; // each opens at its defaults
           closePropChoices();
           document.body.classList.toggle("component", Boolean(component));
@@ -2920,8 +2923,10 @@
               else reveal(data.box);
             }
           } else if (data.type === "write") {
+            // No answer for an edit that isn't waiting (answered, or voided by a
+            // switch of page): nothing to write, and nothing the page refused.
             const writes = edits.answer(data.edit, data.writes);
-            code.write(writes, data.writes.length - writes.length);
+            if (writes) code.write(writes, data.writes.length - writes.length);
           }
           else if (data.type === "step") {
             const changes = edits.step(data.edit, data.changes, code.asked).filter(({ before, after }) => before !== after);

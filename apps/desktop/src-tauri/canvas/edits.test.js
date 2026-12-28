@@ -17,9 +17,10 @@ describe("what a page may write for a person's edit", () => {
     const edits = globalThis.createEdits();
     const edit = edits.ask(style);
     expect(edits.answer(edit, [write("color", "green")])).toEqual([write("color", "green")]);
-    expect(edits.answer(edit, [write("color", "green")])).toEqual([]);
-    expect(edits.answer(edit + 1, [write("color", "green")])).toEqual([]);
-    expect(edits.answer(undefined, [write("color", "green")])).toEqual([]);
+    // Not waiting, so no answer at all: nothing written, and nothing refused.
+    expect(edits.answer(edit, [write("color", "green")])).toBeNull();
+    expect(edits.answer(edit + 1, [write("color", "green")])).toBeNull();
+    expect(edits.answer(undefined, [write("color", "green")])).toBeNull();
   });
 
   it("refuses another value or property, and keeps the rest", () => {
@@ -32,7 +33,15 @@ describe("what a page may write for a person's edit", () => {
     const edits = globalThis.createEdits();
     const [first, second] = [edits.ask(style), edits.ask({ type: "style", changes: { color: "blue" } })];
     expect(edits.answer(second, [write("color", "blue")])).toHaveLength(1);
-    expect(edits.answer(first, [write("color", "green")])).toEqual([]);
+    expect(edits.answer(first, [write("color", "green")])).toBeNull();
+  });
+
+  it("answers nothing for an edit made before it was cleared, so nothing counts as refused", () => {
+    const edits = globalThis.createEdits();
+    const edit = edits.ask(style);
+    edits.clear();
+    expect(edits.answer(edit, [write("color", "green")])).toBeNull();
+    expect(edits.step(edit, [{ name: "color", before: null, after: "green", home: card }], () => undefined)).toEqual([]);
   });
 
   it("lets a box grow with a layout change only", () => {
