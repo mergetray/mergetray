@@ -387,6 +387,9 @@ fn force_clean_up_closes_terminals_and_discards_uncommitted_changes() {
     // 3. A finished stream with an open terminal AND uncommitted changes.
     let with_terminal = h.create("Terminal finished", Some(fixture.repository), None);
     let terminal_env = h.worktree_for(with_terminal);
+    std::fs::write(Path::new(&terminal_env.path).join("wip.txt"), "discard me").unwrap();
+    h.mark_done(with_terminal);
+    // Archiving closed its terminals; this one was opened in the kept worktree since.
     let _opened = h
         .dispatch(Action::OpenTerminal {
             stream_id: with_terminal,
@@ -394,8 +397,6 @@ fn force_clean_up_closes_terminals_and_discards_uncommitted_changes() {
             cols: 100,
         })
         .unwrap();
-    std::fs::write(Path::new(&terminal_env.path).join("wip.txt"), "discard me").unwrap();
-    h.mark_done(with_terminal);
 
     // 4. A dirty orphaned worktree.
     let dirty_orphan = stray_worktree(&fixture, &group, "dirty-orphan");
@@ -486,6 +487,10 @@ fn force_retire_respects_hard_blockers_and_policy() {
     let fixture = h.register_clone("widgets");
     let stream = h.create("Hard blocked", Some(fixture.repository), None);
     let environment = h.worktree_for(stream);
+    // Uncommitted work keeps the worktree when the stream is archived, which
+    // closes its terminals; this one is opened in the kept worktree since.
+    std::fs::write(Path::new(&environment.path).join("wip.txt"), "keep me").unwrap();
+    h.mark_done(stream);
     let _opened = h
         .dispatch(Action::OpenTerminal {
             stream_id: stream,
@@ -498,7 +503,6 @@ fn force_retire_respects_hard_blockers_and_policy() {
         &["checkout", "-q", "--detach"],
     );
     let _sha = commit(Path::new(&environment.path), "detached commit");
-    h.mark_done(stream);
 
     // Automation cannot force-retire.
     let denied = ApiError::from(

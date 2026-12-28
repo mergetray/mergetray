@@ -539,7 +539,13 @@ impl Server {
             "turn/interrupt" => {
                 self.send(&json!({ "id": id, "result": {} }));
                 let pending = self.approvals.iter().find_map(|(request, (owner, _, _))| (owner == &thread).then(|| request.clone()));
-                let turn = self.hanging.remove(&thread).or_else(|| pending.and_then(|request| self.approvals.remove(&request)).map(|(_, turn, _)| turn));
+                // Like Codex, interrupting abandons a pending question too.
+                let asking = self.asked.iter().find_map(|(request, (owner, _))| (owner == &thread).then(|| request.clone()));
+                let turn = self
+                    .hanging
+                    .remove(&thread)
+                    .or_else(|| pending.and_then(|request| self.approvals.remove(&request)).map(|(_, turn, _)| turn))
+                    .or_else(|| asking.and_then(|request| self.asked.remove(&request)).map(|(_, turn)| turn));
                 if let Some(turn) = turn {
                     self.finish(&thread, &turn, "interrupted", None);
                 }
